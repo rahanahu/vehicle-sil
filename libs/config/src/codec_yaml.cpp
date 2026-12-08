@@ -90,7 +90,8 @@ public:
             fail(loc(root_),
                  "[yaml-format-version] vehicle_sil_codec: missing required 'vehicle_sil_codec: " +
                      std::to_string(kCodecFormat) +
-                     "' header; run python3 -m vehicle_sil_control migrate-check to inspect legacy files before upgrading",
+                     "' header; inspect legacy files with python3 -m vehicle_sil_control migrate-check <file> "
+                     "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before upgrading",
                  root_.location.line);
         }
         if (!ver->is_int())

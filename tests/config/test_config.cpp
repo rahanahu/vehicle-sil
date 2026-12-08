@@ -592,12 +592,14 @@ TEST_CASE(files_that_cannot_be_read)
     // An unknown version: nothing else is reported (the keys may mean something else there).
     check_text(unreadable("unknown: 1\nvehicle_sil_simulation: 1\nnetworks: x\n"),
                "E 2 format-version: vehicle_sil_simulation is 1, but this vehicle_sil_launch reads YAML format 3 only "
-               "(YAML 1.2 Core): migrate with python3 -m vehicle_sil_control migrate-check <file>, or use the vehicle-sil that "
-               "the file was written for\n");
+               "(YAML 1.2 Core): inspect with python3 -m vehicle_sil_control migrate-check <file> "
+               "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before updating to format 3, or use the "
+               "vehicle-sil that the file was written for\n");
     check_text(unreadable("unknown: 1\nvehicle_sil_simulation: 2\nnetworks: x\n"),
                "E 2 format-version: vehicle_sil_simulation is 2, but this vehicle_sil_launch reads YAML format 3 only "
-               "(YAML 1.2 Core): migrate with python3 -m vehicle_sil_control migrate-check <file>, or use the vehicle-sil that "
-               "the file was written for\n");
+               "(YAML 1.2 Core): inspect with python3 -m vehicle_sil_control migrate-check <file> "
+               "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before updating to format 3, or use the "
+               "vehicle-sil that the file was written for\n");
     const ConfigRead syntax = read_config("vehicle_sil_simulation: 3\nnetworks: [a\nparticipants: []\n");
     CHECK(!syntax.config.has_value());
     CHECK_EQ(syntax.findings.size(), std::size_t{1});
@@ -2334,6 +2336,7 @@ TEST_CASE(simulation_v3_yaml_contract_mode_separation_and_versioning)
     CHECK_EQ(yamlFlowV2.findings.size(), std::size_t{1});
     CHECK(yamlFlowV2.findings[0].code == "format-version");
     CHECK(yamlFlowV2.findings[0].message.find("python3 -m vehicle_sil_control migrate-check") != std::string::npos);
+    CHECK(yamlFlowV2.findings[0].message.find("PYTHONPATH=<tools>/python") != std::string::npos);
 
     // Same text as explicit JSON (and Auto) accepts legacy JSON format 2 cleanly.
     const ConfigRead jsonV2 = read_config(flowV2, {}, ConfigInputFormat::Json);

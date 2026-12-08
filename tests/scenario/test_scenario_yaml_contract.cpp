@@ -61,6 +61,7 @@ TEST_CASE(scenario_yaml_v2_version_and_json_mode_boundaries)
         CHECK(!r.findings.empty());
         CHECK(r.findings[0].code == "format-version");
         CHECK(r.findings[0].message.find("python3 -m vehicle_sil_control migrate-check") != std::string::npos);
+        CHECK(r.findings[0].message.find("PYTHONPATH=<tools>/python") != std::string::npos);
     }
 
     // 2. Non-integer format versions rejected in YAML.
@@ -99,7 +100,9 @@ TEST_CASE(scenario_yaml_v2_version_and_json_mode_boundaries)
             "{ vehicle_sil_scenario: 1, steps: [{ set: { Body.level: 1 } }] }", catalog(), ctx);
         CHECK(!v1Flow.scenario.has_value());
         CHECK(std::any_of(v1Flow.findings.begin(), v1Flow.findings.end(), [](const Finding& f) {
-            return f.code == "format-version" && f.message.find("python3 -m vehicle_sil_control migrate-check") != std::string::npos;
+            return f.code == "format-version" &&
+                   f.message.find("python3 -m vehicle_sil_control migrate-check") != std::string::npos &&
+                   f.message.find("PYTHONPATH=<tools>/python") != std::string::npos;
         }));
 
         const ScenarioRead v2Flow = read_scenario(
@@ -139,7 +142,9 @@ TEST_CASE(scenario_yaml_v2_version_and_json_mode_boundaries)
             "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/old.yaml\n", catalog(), ctx);
         CHECK(!rOld.scenario.has_value());
         CHECK(std::any_of(rOld.findings.begin(), rOld.findings.end(), [](const Finding& f) {
-            return f.code == "format-version" && f.message.find("python3 -m vehicle_sil_control migrate-check") != std::string::npos;
+            return f.code == "format-version" &&
+                   f.message.find("python3 -m vehicle_sil_control migrate-check") != std::string::npos &&
+                   f.message.find("PYTHONPATH=<tools>/python") != std::string::npos;
         }));
 
         const ScenarioRead rFloat = read_scenario(
@@ -381,6 +386,7 @@ TEST_CASE(codec_yaml_v1_contract_headers_nullability_and_exact_rationals)
         CHECK(!missing.document.has_value());
         CHECK(missing.error.find("[yaml-format-version]") != std::string::npos);
         CHECK(missing.error.find("python3 -m vehicle_sil_control migrate-check") != std::string::npos);
+        CHECK(missing.error.find("PYTHONPATH=<tools>/python") != std::string::npos);
     }
     for (const char* badVer : {"2", "1.0", "\"1\"", "true", "null"})
     {

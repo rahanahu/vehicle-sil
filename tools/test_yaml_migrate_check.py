@@ -843,6 +843,359 @@ class TestYamlMigrateCheck(unittest.TestCase):
         self.assertEqual(ok_kind, "scenario")
         self.assertEqual(ok_findings, [], ok_findings)
 
+    def test_codec_schema_validation_unknown_keys_raw_min_max_and_enum_mutual_exclusion(self) -> None:
+        bad_codec = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "unknown_top: 1\n"
+            "indicator_profiles:\n"
+            "  none:\n"
+            "    values: { error: 0xFE }\n"
+            "  custom:\n"
+            "    when: { length: 8, bogus_when: 1 }\n"
+            "    values: { error: { value: 0xFE, range: [0xFE, 0xFF] } }\n"
+            "messages:\n"
+            "  - name: BadRawMin\n"
+            "    proprietary_b: 0x0A\n"
+            "    unknown_msg: 1\n"
+            "    extended: true\n"
+            "    selector: { start_bit: 0, length: 4, value: 1, extra_sel: 2 }\n"
+            "    signals:\n"
+            "      - name: s_raw\n"
+            "        start_bit: 8\n"
+            "        length: 8\n"
+            "        raw_min: 0\n"
+            "        raw_max: 200\n"
+            "        unknown_sig: 5\n"
+            "      - name: s_enum_bad\n"
+            "        start_bit: 16\n"
+            "        length: 4\n"
+            "        signed: true\n"
+            "        scale: 2\n"
+            "        offset: 1\n"
+            "        min: 0\n"
+            "        max: 10\n"
+            "        unit: rpm\n"
+            "        values: { off: 0, on: 1 }\n"
+            "  - name: BadAddrMix\n"
+            "    can_id: 0x100\n"
+            "    pgn: 0xFF00\n"
+            "    sa: 0x10\n"
+            "    signals:\n"
+            "      - name: s_ind\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            "        indicators: j1939\n"
+            "        not_available: 0xFF\n"
+        )
+        kind, findings, _ = ymc.inspect_yaml_text(bad_codec, file_display="bad_codec.yaml")
+        self.assertEqual(kind, "codec")
+        errs = {f.path: f for f in findings if f.category == "new_error"}
+        for expected_path in (
+            "unknown_top",
+            "indicator_profiles.none",
+            "indicator_profiles.custom.when.bogus_when",
+            "indicator_profiles.custom.values.error",
+            "messages[0].unknown_msg",
+            "messages[0].extended",
+            "messages[0].selector.extra_sel",
+            "messages[0].signals[0].raw_min",
+            "messages[0].signals[0].raw_max",
+            "messages[0].signals[0].unknown_sig",
+            "messages[0].signals[1].signed",
+            "messages[0].signals[1].scale",
+            "messages[0].signals[1].offset",
+            "messages[0].signals[1].min",
+            "messages[0].signals[1].max",
+            "messages[0].signals[1].unit",
+            "messages[1]",
+            "messages[1].sa",
+            "messages[1].signals[0].indicators",
+        ):
+            self.assertIn(expected_path, errs, f"missing {expected_path} in {sorted(errs)}")
+        self.assertIn("codec-schema", errs["messages[0].signals[0].raw_min"].proposed)
+        self.assertIn("min", errs["messages[0].signals[0].raw_min"].fix)
+
+        # `values` with `signed: false` is also rejected (matching codec_yaml / codec.schema.json key-presence rule).
+        signed_false_enum = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "messages:\n"
+            "  - name: BadEnumSignedFalse\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - name: mode\n"
+            "        start_bit: 0\n"
+            "        length: 2\n"
+            "        signed: false\n"
+            "        values: { off: 0, on: 1 }\n"
+        )
+        sf_kind, sf_findings, _ = ymc.inspect_yaml_text(signed_false_enum, file_display="bad_enum_sf.yaml")
+        self.assertEqual(sf_kind, "codec")
+        self.assertTrue(
+            any(f.category == "new_error" and f.path == "messages[0].signals[0].signed" for f in sf_findings),
+            sf_findings,
+        )
+
+        # Control: `values` without `signed` or scaling keys is valid and produces zero findings.
+        ok_enum_codec = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "messages:\n"
+            "  - name: OkEnum\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - name: mode\n"
+            "        start_bit: 0\n"
+            "        length: 2\n"
+            "        values: { off: 0, on: 1 }\n"
+        )
+        ok_kind, ok_findings, _ = ymc.inspect_yaml_text(ok_enum_codec, file_display="ok_enum.yaml")
+        self.assertEqual(ok_kind, "codec")
+        self.assertEqual(ok_findings, [], ok_findings)
+
+        # Legacy unheadered codec with raw_min reports both version_header and raw_min new_error.
+        legacy_raw_min = (
+            "namespace: bench\n"
+            "messages:\n"
+            "  - name: M\n"
+            "    proprietary_b: 0x0A\n"
+            "    signals:\n"
+            "      - { name: s, start_bit: 0, length: 8, raw_min: 0 }\n"
+        )
+        _, leg_findings, _ = ymc.inspect_yaml_text(legacy_raw_min, file_display="legacy_raw_min.yaml")
+        self.assertTrue(any(f.category == "version_header" and f.path == "vehicle_sil_codec" for f in leg_findings))
+        self.assertTrue(any(f.category == "new_error" and f.path == "messages[0].signals[0].raw_min" for f in leg_findings))
+
+    def test_codec_semantic_fallback_catches_codec_yaml_errors(self) -> None:
+        cases = [
+            (
+                "bit_overlap",
+                "vehicle_sil_codec: 1\nnamespace: bench\nmessages:\n"
+                "  - name: M\n    proprietary_b: 0x0A\n    signals:\n"
+                "      - { name: a, start_bit: 0, length: 8 }\n"
+                "      - { name: b, start_bit: 4, length: 8 }\n",
+                "overlaps",
+            ),
+            (
+                "zero_scale",
+                "vehicle_sil_codec: 1\nnamespace: bench\nmessages:\n"
+                "  - name: M\n    proprietary_b: 0x0A\n    signals:\n"
+                "      - { name: a, start_bit: 0, length: 8, scale: 0 }\n",
+                "must not be 0",
+            ),
+            (
+                "bad_byte_order",
+                "vehicle_sil_codec: 1\nnamespace: bench\nmessages:\n"
+                "  - name: M\n    proprietary_b: 0x0A\n    signals:\n"
+                "      - { name: a, start_bit: 0, length: 8, byte_order: middle }\n",
+                "little",
+            ),
+            (
+                "pdu1_low_byte",
+                "vehicle_sil_codec: 1\nnamespace: bench\nmessages:\n"
+                "  - name: M\n    pgn: 0xEF01\n    signals:\n"
+                "      - { name: a, start_bit: 0, length: 8 }\n",
+                "PDU1",
+            ),
+            (
+                "can_id_range",
+                "vehicle_sil_codec: 1\nnamespace: bench\nmessages:\n"
+                "  - name: M\n    can_id: 0x800\n    extended: false\n    signals:\n"
+                "      - { name: a, start_bit: 0, length: 8 }\n",
+                "outside",
+            ),
+        ]
+        for label, text, expected_sub in cases:
+            with self.subTest(case=label):
+                kind, findings, _ = ymc.inspect_yaml_text(text, file_display=f"{label}.yaml")
+                self.assertEqual(kind, "codec")
+                errs = [f for f in findings if f.category == "new_error"]
+                self.assertEqual(len(errs), 1, findings)
+                self.assertIn("codec-schema", errs[0].proposed)
+                self.assertIn(expected_sub, errs[0].proposed)
+
+    def test_yaml_11_boolean_words_on_known_boolean_fields(self) -> None:
+        sim_text = (
+            "vehicle_sil_simulation: 3\n"
+            "params:\n"
+            "  free_str: yes\n"
+            "networks:\n"
+            "  - name: on\n"
+            "    kind: ethernet\n"
+            "    external:\n"
+            "      all_frames: Y\n"
+            "participants:\n"
+            "  - name: yes\n"
+            "    command: [/usr/bin/true]\n"
+            "    describe: On\n"
+            "    required: yes\n"
+            "    enabled: n\n"
+            "    manual: OFF\n"
+            "    variables:\n"
+            "      v:\n"
+            "        absent: YES\n"
+            "  - name: OkEcu\n"
+            "    command: [/usr/bin/true]\n"
+            "    describe: false\n"
+            "    required: True\n"
+            "    enabled: TRUE\n"
+            "    manual: false\n"
+            "variants:\n"
+            "  v1:\n"
+            "    participants:\n"
+            "      OkEcu:\n"
+            "        enabled: no\n"
+            "        variables:\n"
+            "          v:\n"
+            "            absent: on\n"
+        )
+        kind, findings, _ = ymc.inspect_yaml_text(sim_text, file_display="sim_bools.yaml")
+        self.assertEqual(kind, "simulation")
+        errs = {f.path: f for f in findings if f.category == "new_error"}
+        expected_sim = {
+            "networks[0].external.all_frames": "Write true",
+            "participants[0].describe": "Write true",
+            "participants[0].required": "Write true",
+            "participants[0].enabled": "Write false",
+            "participants[0].manual": "Write false",
+            "participants[0].variables.v.absent": "Write true",
+            "variants.v1.participants.OkEcu.enabled": "Write false",
+            "variants.v1.participants.OkEcu.variables.v.absent": "Write true",
+        }
+        self.assertEqual(set(errs), set(expected_sim), findings)
+        for path, fix_prefix in expected_sim.items():
+            self.assertIn("YAML 1.1 boolean word", errs[path].proposed)
+            self.assertIn(fix_prefix, errs[path].fix)
+
+        scen_text = (
+            "vehicle_sil_scenario_template: 2\n"
+            "parameters:\n"
+            "  flag:\n"
+            "    type: boolean\n"
+            "    default: Yes\n"
+            "    values: [NO, true]\n"
+            "  label:\n"
+            "    type: string\n"
+            "    default: yes\n"
+            "inputs:\n"
+            "  Ecu.x:\n"
+            "    dither:\n"
+            "      sawtooth:\n"
+            "        amplitude: 1\n"
+            "        period_ms: 100\n"
+            "        falling: Y\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    dither:\n"
+            "      Ecu.x:\n"
+            "        sawtooth:\n"
+            "          amplitude: 1\n"
+            "          period_ms: 100\n"
+            "          falling: no\n"
+            "    wave:\n"
+            "      Ecu.y:\n"
+            "        sawtooth: { amplitude: 1, period_ms: 100, falling: ON }\n"
+            "        for_ms: 200\n"
+            "      Ecu.z:\n"
+            "        lag: { from: 0, to: 10, tau_ms: 50, settle: off }\n"
+            "        for_ms: 200\n"
+            "  - expect_can:\n"
+            "      network: CAN1\n"
+            "      within_ms: 100\n"
+            "      raw:\n"
+            "        id: 0x100\n"
+            "        extended: yes\n"
+        )
+        skind, sfindings, _ = ymc.inspect_yaml_text(scen_text, file_display="tpl_bools.yaml")
+        self.assertEqual(skind, "template")
+        serrs = {f.path: f for f in sfindings if f.category == "new_error"}
+        expected_scen = {
+            "parameters.flag.default": "Write true",
+            "parameters.flag.values[0]": "Write false",
+            'inputs["Ecu.x"].dither.sawtooth.falling': "Write true",
+            'steps[0].dither["Ecu.x"].sawtooth.falling': "Write false",
+            'steps[0].wave["Ecu.y"].sawtooth.falling': "Write true",
+            'steps[0].wave["Ecu.z"].lag.settle': "Write false",
+            "steps[1].expect_can.raw.extended": "Write true",
+        }
+        self.assertEqual(set(serrs), set(expected_scen), sfindings)
+        for path, fix_prefix in expected_scen.items():
+            self.assertIn(fix_prefix, serrs[path].fix)
+
+        codec_text = (
+            "vehicle_sil_codec: 1\n"
+            "namespace: bench\n"
+            "indicator_profiles:\n"
+            "  p1:\n"
+            "    when: { signed: On }\n"
+            "    values: { error: 0xFE }\n"
+            "  p2:\n"
+            "    - when: { signed: n }\n"
+            "      values: { error: 0xFE }\n"
+            "messages:\n"
+            "  - name: RawMsg\n"
+            "    can_id: 0x123\n"
+            "    extended: yes\n"
+            "    signals:\n"
+            "      - name: s\n"
+            "        start_bit: 0\n"
+            "        length: 8\n"
+            "        signed: OFF\n"
+        )
+        ckind, cfindings, _ = ymc.inspect_yaml_text(codec_text, file_display="codec_bools.yaml")
+        self.assertEqual(ckind, "codec")
+        cerrs = {f.path: f for f in cfindings if f.category == "new_error"}
+        expected_codec = {
+            "indicator_profiles.p1.when.signed": "Write true",
+            "indicator_profiles.p2[0].when.signed": "Write false",
+            "messages[0].extended": "Write true",
+            "messages[0].signals[0].signed": "Write false",
+        }
+        self.assertEqual(set(cerrs), set(expected_codec), cfindings)
+        for path, fix_prefix in expected_codec.items():
+            self.assertIn(fix_prefix, cerrs[path].fix)
+
+        # Dashboard: PyYAML 1.1 bool word stays both_ok_diff; mixed-case yEs is caught as new_error.
+        dash_text = (
+            "vehicle_sil_dashboard: 2\n"
+            "sections:\n"
+            "  - title: A\n"
+            "    collapsed: on\n"
+            "    items: []\n"
+            "  - title: B\n"
+            "    collapsed: yEs\n"
+            "    items: []\n"
+        )
+        dkind, dfindings, _ = ymc.inspect_yaml_text(dash_text, file_display="dash_bools.yaml")
+        self.assertEqual(dkind, "dashboard")
+        by_path = {f.path: f for f in dfindings}
+        self.assertEqual(by_path["sections[0].collapsed"].category, "both_ok_diff")
+        self.assertIn("Write true", by_path["sections[0].collapsed"].fix)
+        self.assertEqual(by_path["sections[1].collapsed"].category, "new_error")
+        self.assertIn("Write true", by_path["sections[1].collapsed"].fix)
+
+    def test_missing_pyyaml_error_includes_pythonpath_for_prebuilt_tools(self) -> None:
+        py_root = TOOLS_DIR.parent / "python"
+        if str(py_root) not in sys.path:
+            sys.path.insert(0, str(py_root))
+        from vehicle_sil_control import yaml_migrate_check as mod
+
+        orig_import = __import__
+
+        def _deny_yaml(name: str, *args: object, **kwargs: object) -> object:
+            if name == "yaml":
+                raise ImportError("No module named 'yaml'")
+            return orig_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_deny_yaml):
+            with self.assertRaises(RuntimeError) as ctx:
+                mod._get_yaml()
+        msg = str(ctx.exception)
+        self.assertIn("PYTHONPATH=<tools>/python", msg)
+        self.assertIn("--with-requirements <tools>/python/requirements.txt", msg)
+        self.assertIn("python -P -m vehicle_sil_control migrate-check", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

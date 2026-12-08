@@ -163,14 +163,33 @@ def check_format_version(
     if root.kind != "mapping":
         raise YamlContractError("yaml-type", f"expected a YAML mapping at document root, found {root.kind}", line=root.line, column=root.column, path=root.path, raw=root.raw, source=source)
     if key not in root.value:
-        raise YamlContractError("yaml-format-version", f"missing required '{key}: {expected}' header; run python3 -m vehicle_sil_control migrate-check to inspect legacy files before upgrading", line=root.line, column=root.column, path=key, source=source)
+        raise YamlContractError(
+            "yaml-format-version",
+            f"missing required '{key}: {expected}' header; inspect legacy files with "
+            "python3 -m vehicle_sil_control migrate-check <file> "
+            "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before upgrading",
+            line=root.line,
+            column=root.column,
+            path=key,
+            source=source,
+        )
     ver_node: YamlNode = root.value[key]
     if ver_node.kind != "int":
         raise YamlContractError("yaml-format-version", f"expected integer {expected} for '{key}', found {ver_node.kind} {ver_node.raw!r}", line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source)
     if ver_node.value == expected:
         return ver_node.value
     if ver_node.value in legacy_versions:
-        raise YamlContractError("yaml-format-version", f"legacy format '{key}: {ver_node.value}' is not supported by this version (expected {expected}); run python3 -m vehicle_sil_control migrate-check to check for value or type changes before updating the version", line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source)
+        raise YamlContractError(
+            "yaml-format-version",
+            f"legacy format '{key}: {ver_node.value}' is not supported by this version (expected {expected}); "
+            "inspect with python3 -m vehicle_sil_control migrate-check <file> "
+            "(set PYTHONPATH=<tools>/python with PyYAML in prebuilt tools) before updating the version",
+            line=ver_node.line,
+            column=ver_node.column,
+            path=ver_node.path,
+            raw=ver_node.raw,
+            source=source,
+        )
     raise YamlContractError("yaml-format-version", f"unsupported '{key}: {ver_node.value}' (expected {expected})", line=ver_node.line, column=ver_node.column, path=ver_node.path, raw=ver_node.raw, source=source)
 
 

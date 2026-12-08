@@ -773,33 +773,18 @@ def _parse_message(
     return msg_obj, own_indicators, inheriting_sigs
 
 
-def yaml_to_codec_json(text: str, *, filename: str = "<yaml>") -> dict[str, Any]:
-    """Parse extended CAN/J1939 Codec YAML (`vehicle_sil_codec: 1`) and return canonical Codec JSON dict (`schema_version: 1`)."""
-    if not isinstance(text, str):
-        raise CanCodecYamlError("YAML text must be a string", filename=filename)
-    try:
-        root = parse_yaml(text, source=filename)
+def _convert_codec_root(root: YamlNode, *, filename: str = "<yaml>", check_version: bool = True) -> dict[str, Any]:
+    """Validate and convert an already-parsed Codec YAML root node to canonical Codec JSON dict."""
+    if check_version:
         check_format_version(root, "vehicle_sil_codec", FORMAT, source=filename)
-    except YamlContractError as exc:
-        if exc.code == "yaml-unavailable":
-            raise CanCodecYamlError(
-                "YAML codec definitions require PyYAML (`pip install pyyaml` or `uv sync`); "
-                "canonical JSON and DBC definitions work without PyYAML",
-                filename=filename,
-            ) from exc
-        raise CanCodecYamlError(
-            str(exc),
-            filename=filename,
-            line=exc.line if exc.line and exc.line > 0 else None,
-        ) from exc
+        required_root = ["vehicle_sil_codec", "messages"]
+        optional_root = ["namespace", "indicators", "indicator_profiles", "fill"]
+    else:
+        required_root = ["messages"]
+        optional_root = ["vehicle_sil_codec", "namespace", "indicators", "indicator_profiles", "fill"]
 
     try:
-        document = _check_keys(
-            filename,
-            root,
-            ["vehicle_sil_codec", "messages"],
-            ["namespace", "indicators", "indicator_profiles", "fill"],
-        )
+        document = _check_keys(filename, root, required_root, optional_root)
         if "namespace" in document:
             _non_empty_str(filename + ".namespace", document["namespace"], optional_key="namespace")
 
@@ -853,6 +838,27 @@ def yaml_to_codec_json(text: str, *, filename: str = "<yaml>") -> dict[str, Any]
         if exc.filename is None:
             exc.filename = filename
         raise
+
+
+def yaml_to_codec_json(text: str, *, filename: str = "<yaml>") -> dict[str, Any]:
+    """Parse extended CAN/J1939 Codec YAML (`vehicle_sil_codec: 1`) and return canonical Codec JSON dict (`schema_version: 1`)."""
+    if not isinstance(text, str):
+        raise CanCodecYamlError("YAML text must be a string", filename=filename)
+    try:
+        root = parse_yaml(text, source=filename)
+        return _convert_codec_root(root, filename=filename, check_version=True)
+    except YamlContractError as exc:
+        if exc.code == "yaml-unavailable":
+            raise CanCodecYamlError(
+                "YAML codec definitions require PyYAML (`pip install pyyaml` or `uv sync`); "
+                "canonical JSON and DBC definitions work without PyYAML",
+                filename=filename,
+            ) from exc
+        raise CanCodecYamlError(
+            str(exc),
+            filename=filename,
+            line=exc.line if exc.line and exc.line > 0 else None,
+        ) from exc
 
 
 def yaml_file_to_codec_json(path: str | os.PathLike[str]) -> dict[str, Any]:
