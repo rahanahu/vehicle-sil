@@ -894,7 +894,7 @@ class ServeUnitTest(unittest.TestCase):
             ev.clear()
             if etype == "log":
                 in_callback.set()
-                release_callback.wait(timeout=5.0)
+                release_callback.wait(timeout=scaled(5.0))
                 raise RuntimeError("callback failure on log")
 
         def fake_excepthook(exc_type, exc_val, exc_tb) -> None:
@@ -914,7 +914,7 @@ class ServeUnitTest(unittest.TestCase):
                 run = runner.start()
                 # Verify on_event runs outside self._changed: while on_event is paused inside "log",
                 # reading runner.latest_status / runner.bad_lines from the main thread must not deadlock.
-                self.assertTrue(in_callback.wait(timeout=5.0))
+                self.assertTrue(in_callback.wait(timeout=scaled(5.0)))
                 self.assertIsNotNone(runner.latest_status)
                 self.assertEqual(runner.bad_lines, [])
                 release_callback.set()
@@ -980,7 +980,7 @@ class ServeUnitTest(unittest.TestCase):
 
                 t = threading.Thread(target=first_call)
                 t.start()
-                self.assertTrue(block_status.wait(timeout=2.0))
+                self.assertTrue(block_status.wait(timeout=scaled(2.0)))
                 deadline = time.monotonic() + scaled(2.0)
                 while 77 not in runner._pending and time.monotonic() < deadline:
                     time.sleep(0.005)
@@ -989,7 +989,7 @@ class ServeUnitTest(unittest.TestCase):
                     runner.status(timeout=1.0, id=77)
                 self.assertEqual(dup.exception.reason, "invalid-command")
                 procs[0].stdout.push_event({"event": "status", "seq": 14, "t_ms": 6, "id": 77, "launcher_state": "ready"})
-                t.join(timeout=5.0)
+                t.join(timeout=scaled(5.0))
                 self.assertFalse(t.is_alive())
                 self.assertEqual(first_result[0]["id"], 77)
                 self.assertEqual(runner._pending, {})
@@ -1135,7 +1135,7 @@ class ServeUnitTest(unittest.TestCase):
                         except ServeError as exc:
                             results[f"on_status_{name}"] = str(exc)
                 elif etype == "phase":
-                    run_ready.wait(timeout=5.0)
+                    run_ready.wait(timeout=scaled(5.0))
                     run = active_run_holder[0]
                     for name, fn in (
                         ("address", lambda: run.address),
@@ -1174,7 +1174,7 @@ class ServeUnitTest(unittest.TestCase):
 
                 # Trigger close() from inside on_event; must fail fast and NOT poison _closed.
                 procs[0].stdout.push_event({"event": "heartbeat", "seq": next_seq(), "t_ms": 3})
-                self.assertTrue(checked_close_event.wait(timeout=5.0))
+                self.assertTrue(checked_close_event.wait(timeout=scaled(5.0)))
                 self.assertFalse(runner._closed)
 
                 # Start a real run and verify RunHandle fail-fast before control_server/result,
@@ -1183,7 +1183,7 @@ class ServeUnitTest(unittest.TestCase):
                 active_run_holder.append(run)
                 run_ready.set()
                 procs[0].stdout.push_event({"event": "phase", "seq": next_seq(), "t_ms": 4, "run": run.id, "phase": "running"})
-                self.assertTrue(checked_phase.wait(timeout=5.0))
+                self.assertTrue(checked_phase.wait(timeout=scaled(5.0)))
                 procs[0].stdout.push_event({
                     "event": "control_server",
                     "seq": next_seq(),
@@ -1192,7 +1192,7 @@ class ServeUnitTest(unittest.TestCase):
                     "address": "127.0.0.1:41234",
                 })
                 procs[0].stdout.push_event({"event": "log", "seq": next_seq(), "t_ms": 6, "run": run.id, "text": "after cs"})
-                self.assertTrue(checked_after_cs.wait(timeout=5.0))
+                self.assertTrue(checked_after_cs.wait(timeout=scaled(5.0)))
                 run.stop()
                 self.assertEqual(run.wait()["result"], "stopped")
 
@@ -1914,10 +1914,10 @@ class ServeUnitTest(unittest.TestCase):
                     orig_on_event(ev)
                     if ev.get("event") == "participant":
                         pause_after_participant.set()
-                        resume_participant.wait(timeout=5.0)
+                        resume_participant.wait(timeout=scaled(5.0))
                     elif ev.get("event") == "result":
                         pause_after_result.set()
-                        resume_result.wait(timeout=5.0)
+                        resume_result.wait(timeout=scaled(5.0))
 
                 launch._serve._on_event = gated_on_event
                 procs[0].stdout.push_event({
@@ -1929,7 +1929,7 @@ class ServeUnitTest(unittest.TestCase):
                     "state": "started",
                     "pid": 4321,
                 })
-                self.assertTrue(pause_after_participant.wait(timeout=5.0))
+                self.assertTrue(pause_after_participant.wait(timeout=scaled(5.0)))
                 try:
                     # RunHandle has not processed this event yet, yet Launch.events and
                     # Launch.participant_pids must already agree.
@@ -1947,7 +1947,7 @@ class ServeUnitTest(unittest.TestCase):
                     "status": {"launcher_state": "ended"},
                     "result": {"result": "passed"},
                 })
-                self.assertTrue(pause_after_result.wait(timeout=5.0))
+                self.assertTrue(pause_after_result.wait(timeout=scaled(5.0)))
                 try:
                     # RunHandle has not processed result yet, yet Launch.events and Launch.result must agree.
                     self.assertTrue(any(e.get("event") == "result" for e in launch.events))
@@ -3016,7 +3016,7 @@ class ServeUnitTest(unittest.TestCase):
 
         def on_event(ev: dict) -> None:
             if ev.get("event") == "heartbeat":
-                run_ready.wait(timeout=5.0)
+                run_ready.wait(timeout=scaled(5.0))
                 run = active_run_holder[0]
                 for key, fn in (
                     ("run_scenario", lambda: run.run_scenario(yaml="steps: []", timeout=5.0)),
@@ -3058,7 +3058,7 @@ class ServeUnitTest(unittest.TestCase):
 
                 # 2. on_event reentrancy guard for both run_scenario and wait_scenario.
                 procs[0].stdout.push_event({"event": "heartbeat", "seq": next_seq(), "t_ms": 7})
-                self.assertTrue(checked_reentry.wait(timeout=5.0))
+                self.assertTrue(checked_reentry.wait(timeout=scaled(5.0)))
                 self.assertIn("on_event", reentry_errors["run_scenario"])
                 self.assertIn("on_event", reentry_errors["wait_scenario"])
 

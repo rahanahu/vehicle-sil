@@ -12,7 +12,6 @@ import sys
 import textwrap
 
 import aiohttp
-from aiohttp.test_utils import TestServer
 import pytest
 
 from conftest import BoundTestServer, Client, Gui, is_ended, scaled
@@ -819,7 +818,7 @@ def test_serve_recovery_after_failure_contamination_and_crash_without_retry(
 def test_serve_heartbeat_keeps_silence_clear(tmp_path: Path) -> None:
     async def run() -> None:
         async with _serve_gui(
-            tmp_path, variables=False, silent_after_s=0.6, env={"FAKE_SERVE_BEHAVIOR": "heartbeat-until-stop"},
+            tmp_path, variables=False, silent_after_s=scaled(0.6), env={"FAKE_SERVE_BEHAVIOR": "heartbeat-until-stop"},
         ) as (server, c, _):
             sock = await c.ws()
             await sock.until(lambda m: m["type"] == "synced")

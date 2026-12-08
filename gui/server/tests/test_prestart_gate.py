@@ -9,7 +9,6 @@ from pathlib import Path
 
 import aiohttp
 import pytest
-from aiohttp.test_utils import TestServer
 from conftest import BoundTestServer, Client, Gui, is_ended, is_synced
 from fake_runtime import FakeLauncher, FakeRun, FakeRuntime, default_check_result
 

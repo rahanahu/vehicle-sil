@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import aiohttp
-from aiohttp.test_utils import TestServer
 from conftest import CONFIGS, Client, Gui, REPLAY
 
 from vehicle_sil_gui import __version__
