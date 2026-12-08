@@ -316,14 +316,16 @@
                       >
                         <code>{{ channel.from }}</code>
                         <span>{{ channel.uses.join(', ') }}</span>
-                        <span>
-                          <ng-container i18n>MAC:</ng-container>
-                          @if (channel.mac !== null) {
-                            {{ channel.mac }}
-                          } @else {
-                            <ng-container i18n>報告なし</ng-container>
-                          }
-                        </span>
+                        @if (channel.kinds.includes('ethernet') || channel.mac !== null) {
+                          <span>
+                            <ng-container i18n>MAC:</ng-container>
+                            @if (channel.mac !== null) {
+                              {{ channel.mac }}
+                            } @else {
+                              <ng-container i18n>報告なし</ng-container>
+                            }
+                          </span>
+                        }
                         @if (channel.overriddenBy !== null) {
                           <span data-testid="overridden">
                             <ng-container i18n>variant</ng-container>

@@ -46,6 +46,9 @@ function screenText(op: OperationName, reason: { code: string; message: string }
   const time = isTimeOperation(op);
   switch (reason.code) {
     case 'already-running':
+      if (/external CAN monitor/i.test(reason.message)) {
+        return $localize`外部 CAN モニターが接続中のため開始できません（CAN 画面で切断してください）。`;
+      }
       return $localize`実行中は開始できません。`;
     case 'starting':
       return $localize`開始の応答を待っています。`;

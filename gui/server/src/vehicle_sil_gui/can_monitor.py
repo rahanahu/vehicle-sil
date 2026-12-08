@@ -425,6 +425,8 @@ class CanMonitorManager:
                 if mon.state in ("connecting", "recording"):
                     mon.state = "ended"
 
+            # Clear mon.task before notifying listeners so is_active() is False when push_allowed() runs.
+            mon.task = None
             self._broadcast_status(mon)
             self._on_can_activity()
             self._on_state_changed()

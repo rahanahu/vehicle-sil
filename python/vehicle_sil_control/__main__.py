@@ -105,6 +105,41 @@ def _fmt_scalar(value: Any, text: str | None = None) -> str:
     return str(value)
 
 
+def _fmt_call_stack_param(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, float):
+        return f"{value:g}"
+    return str(value)
+
+
+def _format_call_frame(frame: dict[str, Any]) -> str:
+    file_name = frame.get("file")
+    line = frame.get("line")
+    has_line = isinstance(line, int) and not isinstance(line, bool)
+    if file_name and has_line:
+        loc = f"{file_name}:{line}"
+    elif file_name:
+        loc = str(file_name)
+    elif has_line:
+        loc = f"line {line}"
+    else:
+        loc = "-"
+    meta: list[str] = []
+    name = frame.get("name")
+    if isinstance(name, str) and name:
+        meta.append(f"step '{name}'")
+    params = frame.get("params")
+    if isinstance(params, dict):
+        for k, v in params.items():
+            meta.append(f"{k}={_fmt_call_stack_param(v)}")
+    if meta:
+        return f"{loc} ({', '.join(meta)})"
+    return loc
+
+
 def _dump_json(payload: Any, *, compact: bool = False) -> None:
     if compact:
         print(json.dumps(payload, separators=(",", ":"), allow_nan=False))
@@ -235,6 +270,11 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
         print(f"FAILURE {target} [{fail.get('code')}]{at_part}{loc_str}{text_part}")
         if fail.get("message"):
             print(f"  message: {fail['message']}")
+        call_stack = fail.get("call_stack")
+        if isinstance(call_stack, list):
+            for frame in reversed(call_stack):
+                if isinstance(frame, dict):
+                    print(f"  called from: {_format_call_frame(frame)}")
         for cond in fail.get("conditions", []):
             actual_str = _fmt_scalar(cond.get("actual"), cond.get("actual_text"))
             print(
