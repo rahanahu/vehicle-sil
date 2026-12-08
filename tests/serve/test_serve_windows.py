@@ -202,7 +202,7 @@ class ServeWindowsAcceptanceTest(unittest.TestCase):
             ev_p = run_h.wait_for_event("participant", state="started")
             child_pid = ev_p["pid"]
             srv.process.kill()
-            srv.process.wait(10)
+            srv.process.wait(scaled(10))
             deadline = time.monotonic() + scaled(5)
             while win_pid_alive(child_pid) and time.monotonic() < deadline:
                 time.sleep(0.05)

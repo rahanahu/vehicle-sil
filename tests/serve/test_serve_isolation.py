@@ -218,7 +218,7 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait(10)
+                proc.wait(scaled(10))
             if proc.stdin:
                 proc.stdin.close()
             if proc.stderr:
@@ -312,7 +312,7 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                 ev_p = run_h.wait_for_event("participant", state="started")
                 child_pid = ev_p["pid"]
                 os.kill(srv.process.pid, signal.SIGKILL)
-                srv.process.wait(10)
+                srv.process.wait(scaled(10))
                 deadline = time.monotonic() + scaled(5)
                 while pathlib.Path(f"/proc/{child_pid}").exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
@@ -355,7 +355,9 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
         env_timeout = dict(os.environ)
         env_timeout[FAULT_CLOSE_TIMEOUT_ENV] = str(int(scaled(400)))
         env_timeout[FAULT_DELAY_ENV] = str(int(scaled(1000)))
-        with Serve(self.launch, cfg, arguments=["--participant-stop-timeout-ms", "1000"], env=env_timeout) as srv:
+        with Serve(
+            self.launch, cfg, arguments=["--participant-stop-timeout-ms", str(int(scaled(1000)))], env=env_timeout
+        ) as srv:
             old_instance = srv.instance
             srv.ready()
             run_h = srv.start(request=req_vt0)

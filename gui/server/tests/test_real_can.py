@@ -844,16 +844,16 @@ def test_real_standalone_external_can_monitor_autonomous_and_untimed(tmp_path: P
                 except OSError:
                     pass
             try:
-                writer_proc.wait(timeout=5)
+                writer_proc.wait(timeout=scaled(5))
             except subprocess.TimeoutExpired:
                 writer_proc.kill()
-                writer_proc.wait(timeout=5)
+                writer_proc.wait(timeout=scaled(5))
         reg_proc.terminate()
         try:
-            reg_proc.wait(timeout=5)
+            reg_proc.wait(timeout=scaled(5))
         except subprocess.TimeoutExpired:
             reg_proc.kill()
-            reg_proc.wait(timeout=5)
+            reg_proc.wait(timeout=scaled(5))
 
 
 def test_real_can_log_ownership_run_a_b_c_across_sdk_cli_and_gui_server(tmp_path: Path) -> None:

@@ -429,8 +429,7 @@ def test_real_hot_pre_prepare_and_run_without_prepare_idle_projects_ready(tmp_pa
     """Real vehicle_sil_launch Idle without prepare() (both pre-prepare and post-run) projects Hot ready, never Cold."""
     import asyncio
     import aiohttp
-    from aiohttp.test_utils import TestServer
-    from conftest import Gui, free_port
+    from conftest import BoundTestServer, Gui
     from vehicle_sil_gui.launcher import Launcher
     from vehicle_sil_gui.runtime import ServeRuntime
     from vehicle_sil_gui.server import GuiServer, Options
@@ -463,18 +462,18 @@ def test_real_hot_pre_prepare_and_run_without_prepare_idle_projects_ready(tmp_pa
             await rt_direct.shutdown(asyncio.Event(), 2.0)
 
         # 2. GuiServer run without prepare() -> post-run Unprepared -> execution_status() projects Hot ready.
-        port = free_port()
-
         server = GuiServer(Options(
             root=configs,
             launcher=launcher,
-            port=port,
+            port=0,
             token="test-token",
             stop_timeout_s=2.0,
             variables=False,
         ))
-        test_server = TestServer(server.app(), host="127.0.0.1", port=port)
+        test_server = BoundTestServer(server)
         await test_server.start_server()
+        port = test_server.port
+        assert port is not None
         http = aiohttp.ClientSession()
         gui = Gui(proc=None, port=port, token="test-token", url=f"http://127.0.0.1:{port}/#token=test-token",
                   stderr=tmp_path / ".err")
@@ -524,8 +523,7 @@ def test_real_hot_external_stop_does_not_escalate_on_graceful_api_stop(tmp_path:
     import signal
     import sys
     import aiohttp
-    from aiohttp.test_utils import TestServer
-    from conftest import Gui, alive, free_port, until_async
+    from conftest import BoundTestServer, Gui, alive, until_async
     from vehicle_sil_gui.launcher import Launcher, stop_command_line
     from vehicle_sil_gui.runtime import ServeRuntime
     from vehicle_sil_gui.server import GuiServer, Options
@@ -561,20 +559,20 @@ def test_real_hot_external_stop_does_not_escalate_on_graceful_api_stop(tmp_path:
         launcher = Launcher(Path(LAUNCHER))
         await launcher.probe()
 
-        port = free_port()
-
         server = GuiServer(Options(
             root=configs,
             launcher=launcher,
-            port=port,
+            port=0,
             token="test-token",
             stop_timeout_s=2.0,
             participant_start_timeout_ms=10000,
             participant_stop_timeout_ms=10000,
             variables=False,
         ))
-        test_server = TestServer(server.app(), host="127.0.0.1", port=port)
+        test_server = BoundTestServer(server)
         await test_server.start_server()
+        port = test_server.port
+        assert port is not None
         http = aiohttp.ClientSession()
         gui = Gui(proc=None, port=port, token="test-token", url=f"http://127.0.0.1:{port}/#token=test-token",
                   stderr=tmp_path / ".err")
@@ -655,8 +653,7 @@ def test_real_hot_post_result_drain_stop_is_noop_without_spurious_problem(tmp_pa
     """Real vehicle_sil_launch: POST api/stop-session during post-result drain leaves stop='none' and problems=[]."""
     import asyncio
     import aiohttp
-    from aiohttp.test_utils import TestServer
-    from conftest import Gui, free_port, scaled
+    from conftest import BoundTestServer, Gui, scaled
     from vehicle_sil_gui.launcher import Launcher
     from vehicle_sil_gui.server import GuiServer, Options
 
@@ -667,12 +664,10 @@ def test_real_hot_post_result_drain_stop_is_noop_without_spurious_problem(tmp_pa
         launcher = Launcher(Path(LAUNCHER))
         await launcher.probe()
 
-        port = free_port()
-
         server = GuiServer(Options(
             root=configs,
             launcher=launcher,
-            port=port,
+            port=0,
             token="test-token",
             stop_timeout_s=2.0,
             variables=False,
@@ -687,8 +682,10 @@ def test_real_hot_post_result_drain_stop_is_noop_without_spurious_problem(tmp_pa
             await orig_close(run_obj)
 
         server.runs._close_variables = gated_close  # type: ignore[method-assign]
-        test_server = TestServer(server.app(), host="127.0.0.1", port=port)
+        test_server = BoundTestServer(server)
         await test_server.start_server()
+        port = test_server.port
+        assert port is not None
         http = aiohttp.ClientSession()
         gui = Gui(proc=None, port=port, token="test-token", url=f"http://127.0.0.1:{port}/#token=test-token",
                   stderr=tmp_path / ".err")

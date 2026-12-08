@@ -8,6 +8,7 @@
 - Audit log records Run ID prefix and refusal lines."""
 from __future__ import annotations
 
+import os
 import unittest
 
 import grpc
@@ -128,36 +129,40 @@ class ServeGrpcAcceptanceTest(unittest.TestCase):
         scratch = Scratch("grpc_creds")
         cfg = fx.bench(scratch, ["T1"])
         req_paused = scratch.request("paused", start_paused=True, stop_at_ms=100)
-        port = free_port()
-        address = f"127.0.0.1:{port}"
         tok1 = "token-run-1-0123456789abcdef"
         tok2 = "token-run-2-fedcba9876543210"
         creds = scratch.write("creds.txt", f"admin alice {tok1}\n")
 
-        with Serve(self.launch, cfg, arguments=["--control", address, "--control-credentials", str(creds)]) as srv:
+        with Serve(self.launch, cfg, arguments=["--control", "127.0.0.1:0", "--control-credentials", str(creds)]) as srv:
             srv.ready()
             run1_h = srv.start(request=req_paused)
             run1 = run1_h.id
+            addr1 = run1_h.wait_for_event("control_server")["address"]
             run1_h.wait_for_event("state", holding=True)
-            with Control(address, token=tok1, run=run1) as c1:
+            with Control(addr1, token=tok1, run=run1) as c1:
                 c1.sim.resume()
             res1 = run1_h.wait()
             self.assertEqual(res1["result"], "passed")
 
-            # Rotate credentials before Run 2.
-            creds.write_text(f"admin bob {tok2}\n", encoding="utf-8")
+            # Rotate credentials atomically before Run 2.
+            creds_tmp = creds.with_suffix(".txt.tmp")
+            with creds_tmp.open("w", encoding="utf-8") as f:
+                f.write(f"admin bob {tok2}\n")
+                f.flush()
+            os.replace(creds_tmp, creds)
             run2_h = srv.start(request=req_paused)
             run2 = run2_h.id
+            addr2 = run2_h.wait_for_event("control_server")["address"]
             run2_h.wait_for_event("state", holding=True)
 
             # Old token is rejected with UNAUTHENTICATED.
-            with Control(address, token=tok1, run=run2) as old_tok:
+            with Control(addr2, token=tok1, run=run2) as old_tok:
                 with self.assertRaises(ControlError) as ctx:
                     old_tok.peers()
                 self.assertEqual(ctx.exception.code, grpc.StatusCode.UNAUTHENTICATED)
 
             # New token succeeds.
-            with Control(address, token=tok2, run=run2) as c2:
+            with Control(addr2, token=tok2, run=run2) as c2:
                 c2.sim.resume()
             res2 = run2_h.wait()
             self.assertEqual(res2["result"], "passed")

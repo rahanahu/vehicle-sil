@@ -11,7 +11,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
-from conftest import CONFIGS, REPLAY, REPOSITORY, Client, free_port, gui_server, is_ended, is_synced, run_async, stop_server
+from conftest import CONFIGS, REPLAY, REPOSITORY, BoundTestServer, Client, gui_server, is_ended, is_synced, run_async, stop_server
 
 from vehicle_sil_gui import timelines as timeline_files
 from vehicle_sil_gui.launcher import Launcher, serve_run_command
@@ -240,9 +240,8 @@ async def _fetch_page(server: TestServer, path: str, **headers) -> tuple[int, by
 
 def _serving_timeline(page_dir: Path | None, monkeypatch) -> tuple[GuiServer, TestServer]:
     monkeypatch.setattr(timeline_files, "find_page_dir", lambda: page_dir)
-    port = free_port()
-    server = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=port, token="t"))
-    return server, TestServer(server.app(), host="127.0.0.1", port=port)
+    server = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=0, token="t"))
+    return server, BoundTestServer(server)
 
 
 def test_the_page_is_served_without_a_token_under_the_servers_checks(tmp_path: Path, monkeypatch) -> None:

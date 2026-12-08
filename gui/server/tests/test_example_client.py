@@ -43,6 +43,14 @@ def bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
     done = shared / "example_client_bundle.ok"
     failed = shared / "example_client_bundle.err"
     lock = shared / "example_client_bundle.lock"
+
+    def publish(target: Path, text: str) -> None:
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        os.replace(tmp, target)
+
     deadline = time.monotonic() + scaled(60)
     while not done.exists():
         if failed.exists():
@@ -59,15 +67,15 @@ def bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
                 npm = shutil.which("npm")
                 if not npm:
                     msg = "npm is not on PATH: it builds the client library (npm run build:client in gui/web)"
-                    failed.write_text(msg, encoding="utf-8")
+                    publish(failed, msg)
                     pytest.fail(msg)
                 out = subprocess.run([npm, "--prefix", str(ROOT / "gui" / "web"), "run", "build:client"],
                                      capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
                 if out.returncode != 0:
                     msg = f"npm run build:client failed (it needs gui/web/node_modules):\n{out.stdout}{out.stderr}"
-                    failed.write_text(msg, encoding="utf-8")
+                    publish(failed, msg)
                     pytest.fail(msg)
-                done.write_text("ok", encoding="utf-8")
+                publish(done, "ok")
         finally:
             lock.rmdir()
     return BUNDLE

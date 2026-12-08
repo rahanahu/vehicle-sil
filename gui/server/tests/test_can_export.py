@@ -732,9 +732,7 @@ def test_can_export_http_500_sanitizes_host_temp_paths(
 def test_malformed_can_exports_paths_return_404_never_spa_html(tmp_path: Path) -> None:
     """With a built SPA `web_dir`, malformed `/can-exports/*` paths return 404 instead of 200 HTML."""
     import asyncio
-    from aiohttp.test_utils import TestServer
-
-    from conftest import CONFIGS, REPLAY, free_port
+    from conftest import CONFIGS, REPLAY, BoundTestServer
     from vehicle_sil_gui.launcher import Launcher
     from vehicle_sil_gui.server import GuiServer, Options
 
@@ -743,9 +741,8 @@ def test_malformed_can_exports_paths_return_404_never_spa_html(tmp_path: Path) -
     (web / "index.html").write_text("<!doctype html><title>SPA</title>", encoding="utf-8")
 
     async def scenario() -> None:
-        port = free_port()
-        gui = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=port, token="t", web_dir=web))
-        server = TestServer(gui.app(), host="127.0.0.1", port=port)
+        gui = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=0, token="t", web_dir=web))
+        server = BoundTestServer(gui)
         await server.start_server()
         try:
             async with aiohttp.ClientSession() as http:

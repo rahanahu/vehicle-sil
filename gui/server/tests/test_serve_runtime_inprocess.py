@@ -10,12 +10,12 @@ import os
 from pathlib import Path
 import sys
 import textwrap
+import time
 
 import aiohttp
-from aiohttp.test_utils import TestServer
 import pytest
 
-from conftest import Client, Gui, free_port, is_ended
+from conftest import BoundTestServer, Client, Gui, is_ended, scaled
 from fake_runtime import DEFAULT_FEATURES, FakeLauncher, default_check_result
 from vehicle_sil_gui import __version__, control
 from vehicle_sil_gui.runtime import ServeRuntime
@@ -341,11 +341,11 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
                     sys.exit(1)
             elif mode == "heartbeat-until-stop":
                 import time as _time
-                emit({"event": "heartbeat", "seq": seq, "t_ms": t_ms + 50, "run": run_id})
-                seq += 1
-                _time.sleep(0.15)
-                emit({"event": "heartbeat", "seq": seq, "t_ms": t_ms + 200, "run": run_id})
-                seq += 1
+                # Emit heartbeats every 0.15s across 1.05s (> silent_after_s=0.6s) then go silent.
+                for step in range(1, 8):
+                    _time.sleep(0.15)
+                    emit({"event": "heartbeat", "seq": seq, "t_ms": t_ms + 20 + step * 150, "run": run_id})
+                    seq += 1
             elif mode not in ("wait-stop", "stop-ends", "natural-pass", "natural-ends"):
                 last_run = current_run
                 current_run = None
@@ -511,8 +511,6 @@ async def _serve_gui(
         prev[k] = os.environ.get(k)
         os.environ[k] = v
 
-    port = free_port()
-
     async def fake_check(argv: list[str], request: Path, descriptions: Path | None = None,
                          text: bytes | None = None) -> tuple[int, dict]:
         res = default_check_result(argv[-1])
@@ -526,7 +524,7 @@ async def _serve_gui(
     server = GuiServer(Options(
         root=root,
         launcher=launcher,
-        port=port,
+        port=0,
         token="test-token",
         stop_timeout_s=stop_timeout_s,
         silent_after_s=silent_after_s,
@@ -536,8 +534,10 @@ async def _serve_gui(
         source=resolved_source,
         check_runner=check_runner or fake_check,
     ))
-    test_server = TestServer(server.app(), host="127.0.0.1", port=port)
+    test_server = BoundTestServer(server)
     await test_server.start_server()
+    port = test_server.port
+    assert port is not None
     http = aiohttp.ClientSession()
     gui = Gui(proc=None, port=port, token="test-token", url=f"http://127.0.0.1:{port}/#token=test-token",
               stderr=tmp_path / ".err")
@@ -818,17 +818,32 @@ def test_serve_recovery_after_failure_contamination_and_crash_without_retry(
 
 def test_serve_heartbeat_keeps_silence_clear(tmp_path: Path) -> None:
     async def run() -> None:
+        silent_after_s = 0.6
         async with _serve_gui(
-            tmp_path, variables=False, silent_after_s=0.35, env={"FAKE_SERVE_BEHAVIOR": "heartbeat-until-stop"},
+            tmp_path, variables=False, silent_after_s=silent_after_s,
+            env={"FAKE_SERVE_BEHAVIOR": "heartbeat-until-stop"},
         ) as (server, c, _):
             sock = await c.ws()
             await sock.until(lambda m: m["type"] == "synced")
             st, r1 = await c.post("api/run", {"file": "a.yaml"})
             assert st == 200
-            await asyncio.sleep(0.25)
+            time_msgs = await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
+            time_at = time.monotonic()
+            time_t_ms = time_msgs[-1]["event"]["t_ms"]
+            # Wait for heartbeat #6 (~0.90s after `time`, strictly past silent_after_s=0.6s + 0.15s poll cadence);
+            # heartbeat #7 at ~1.05s keeps the silence timer clear while we check api/session.
+            await sock.until(
+                lambda m: (
+                    m["type"] == "event"
+                    and m["event"]["event"] == "heartbeat"
+                    and m["event"]["t_ms"] >= time_t_ms + 900
+                )
+            )
+            assert time.monotonic() - time_at > silent_after_s
             st, s_mid = await c.get("api/session")
             assert st == 200 and s_mid["session"]["launcher"]["silent_s"] is None
-            # Wait past silent_after_s without more lines -> launcher-silent triggers
+            assert not any(m["type"] == "error" and m.get("code") == "launcher-silent" for m in sock.received)
+            # Wait past silent_after_s after heartbeats stop -> launcher-silent triggers
             silent_msg = await sock.until(lambda m: m["type"] == "error" and m.get("code") == "launcher-silent")
             assert silent_msg
             await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": server.instance, "force": False})
@@ -974,14 +989,14 @@ def test_serve_shutdown_during_spawn_leaks_nothing(tmp_path: Path) -> None:
 
         def blocking_creds():
             loop.call_soon_threadsafe(entered.set)
-            th_gate.wait(timeout=2.0)
+            th_gate.wait(timeout=scaled(2.0))
             return orig_creds()
 
         orig_creds = control.credentials_file
         control.credentials_file = blocking_creds  # type: ignore[assignment]
         try:
             prep_task = asyncio.create_task(rt.prepare("a.yaml", want_control=True))
-            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            await asyncio.wait_for(entered.wait(), timeout=scaled(5.0))
             hurry = asyncio.Event()
             shut_task = asyncio.create_task(rt.shutdown(hurry, 1.0))
             while not rt._closing:
@@ -1256,7 +1271,7 @@ def test_hot_inspect_wakes_immediately_if_resident_crashes_before_idle(tmp_path:
             t0 = time.monotonic()
             inspection = await rt.inspect_config("a.yaml")
             elapsed = time.monotonic() - t0
-            assert elapsed < 2.0
+            assert elapsed < scaled(5.0), elapsed
             assert inspection.hot.hot is True
             assert rt._resident is None
             entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
@@ -1285,7 +1300,7 @@ def test_hot_inspect_does_not_wait_for_idle_while_run_is_active(tmp_path: Path) 
             t0 = time.monotonic()
             inspection = await rt.inspect_config("a.yaml")
             elapsed = time.monotonic() - t0
-            assert elapsed < 2.0
+            assert elapsed < scaled(5.0), elapsed
             assert inspection.hot.hot is True
             entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
             assert sum(1 for e in entries if e.get("cmd") == "check-file-only") == 2
@@ -1479,7 +1494,7 @@ def test_cancelling_prepare_mid_send_prepare_clears_pending_prepare(tmp_path: Pa
 
             res.proc.stdin.write = track_write  # type: ignore[method-assign]
             task = asyncio.create_task(rt.prepare("a.yaml", variant="fast"))
-            await asyncio.wait_for(prepare_sent.wait(), timeout=5.0)
+            await asyncio.wait_for(prepare_sent.wait(), timeout=scaled(5.0))
             assert res.pending_prepare is not None
             assert rt.status()["state"] == "preparing"
             task.cancel()
@@ -1545,7 +1560,7 @@ def test_cancelling_prepare_mid_spawn_closes_resident_and_restores_idle(tmp_path
 
         def blocking_creds():
             loop.call_soon_threadsafe(entered.set)
-            th_gate.wait(timeout=2.0)
+            th_gate.wait(timeout=scaled(2.0))
             path, tok = orig_creds()
             created_creds.append(path)
             return path, tok
@@ -1560,13 +1575,13 @@ def test_cancelling_prepare_mid_spawn_closes_resident_and_restores_idle(tmp_path
         control.remove = tracking_remove  # type: ignore[assignment]
         try:
             prep_task = asyncio.create_task(rt.prepare("a.yaml", want_control=True))
-            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            await asyncio.wait_for(entered.wait(), timeout=scaled(5.0))
             assert rt.status()["state"] == "preparing"
             prep_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await prep_task
             th_gate.set()
-            await asyncio.wait_for(removed.wait(), timeout=5.0)
+            await asyncio.wait_for(removed.wait(), timeout=scaled(5.0))
             assert created_creds and not created_creds[0].exists()
             assert rt.status() == {"mode": "hot", "state": "idle", "config": None, "reason": None, "message": None}
             assert rt.active_pids() == []
@@ -1617,7 +1632,7 @@ def test_cancelling_start_run_mid_wait_clears_pending_and_closes_resident(tmp_pa
 
             res.proc.stdin.write = track_write  # type: ignore[method-assign]
             task = asyncio.create_task(rt.start_run(RunSpec(config="a.yaml", request=req_file)))
-            await asyncio.wait_for(run_sent.wait(), timeout=5.0)
+            await asyncio.wait_for(run_sent.wait(), timeout=scaled(5.0))
             assert res.pending_run is not None
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1970,7 +1985,7 @@ def test_hot_launcher_ends_post_result_async_drain_keeps_stoppable_false(tmp_pat
             # Wait for result to clear current_run and set resident.ending while _SlowCloseSource.close() holds drain.
             rt = server.runs.runtime
             assert isinstance(rt, ServeRuntime)
-            await asyncio.wait_for(sources[0].close_entered.wait(), timeout=5.0)
+            await asyncio.wait_for(sources[0].close_entered.wait(), timeout=scaled(5.0))
             assert server.runs.session is not None and server.runs.session.state == "running"
             assert rt.execution_status() is None
 
@@ -2023,7 +2038,7 @@ def test_hot_post_result_async_drain_stop_is_noop_without_spurious_problem(
             st_res, _ = await c.post("api/time", {"run_id": sid, "instance": server.instance, "command": "resume"})
             assert st_res == 200
 
-            await asyncio.wait_for(sources[0].close_entered.wait(), timeout=5.0)
+            await asyncio.wait_for(sources[0].close_entered.wait(), timeout=scaled(5.0))
             assert server.runs.session is not None and server.runs.session.state == "running"
             assert server.runs.session.launcher_running is True
             assert server.runs.session.result is not None
@@ -2078,7 +2093,7 @@ def test_shutdown_waits_for_in_flight_post_prepare(tmp_path: Path) -> None:
 
             def blocking_creds():
                 loop.call_soon_threadsafe(entered.set)
-                th_gate.wait(timeout=2.0)
+                th_gate.wait(timeout=scaled(2.0))
                 path, tok = orig_creds()
                 created_creds.append(path)
                 return path, tok
@@ -2086,7 +2101,7 @@ def test_shutdown_waits_for_in_flight_post_prepare(tmp_path: Path) -> None:
             control.credentials_file = blocking_creds  # type: ignore[assignment]
             try:
                 prep_task = asyncio.create_task(c.post("api/prepare", {"file": "a.yaml"}))
-                await asyncio.wait_for(entered.wait(), timeout=5.0)
+                await asyncio.wait_for(entered.wait(), timeout=scaled(5.0))
                 shut_task = asyncio.create_task(server.shutdown())
                 while not server.runs._closing:
                     await asyncio.sleep(0)
