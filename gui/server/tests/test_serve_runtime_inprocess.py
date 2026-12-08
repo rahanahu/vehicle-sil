@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import textwrap
+import time
 
 import aiohttp
 import pytest
@@ -340,11 +341,11 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
                     sys.exit(1)
             elif mode == "heartbeat-until-stop":
                 import time as _time
-                emit({"event": "heartbeat", "seq": seq, "t_ms": t_ms + 50, "run": run_id})
-                seq += 1
-                _time.sleep(0.25)
-                emit({"event": "heartbeat", "seq": seq, "t_ms": t_ms + 300, "run": run_id})
-                seq += 1
+                # Emit heartbeats every 0.15s across 1.05s (> silent_after_s=0.6s) then go silent.
+                for step in range(1, 8):
+                    _time.sleep(0.15)
+                    emit({"event": "heartbeat", "seq": seq, "t_ms": t_ms + 20 + step * 150, "run": run_id})
+                    seq += 1
             elif mode not in ("wait-stop", "stop-ends", "natural-pass", "natural-ends"):
                 last_run = current_run
                 current_run = None
@@ -817,18 +818,32 @@ def test_serve_recovery_after_failure_contamination_and_crash_without_retry(
 
 def test_serve_heartbeat_keeps_silence_clear(tmp_path: Path) -> None:
     async def run() -> None:
+        silent_after_s = 0.6
         async with _serve_gui(
-            tmp_path, variables=False, silent_after_s=scaled(0.6), env={"FAKE_SERVE_BEHAVIOR": "heartbeat-until-stop"},
+            tmp_path, variables=False, silent_after_s=silent_after_s,
+            env={"FAKE_SERVE_BEHAVIOR": "heartbeat-until-stop"},
         ) as (server, c, _):
             sock = await c.ws()
             await sock.until(lambda m: m["type"] == "synced")
             st, r1 = await c.post("api/run", {"file": "a.yaml"})
             assert st == 200
-            await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
-            await asyncio.sleep(0.30)
+            time_msgs = await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
+            time_at = time.monotonic()
+            time_t_ms = time_msgs[-1]["event"]["t_ms"]
+            # Wait for heartbeat #6 (~0.90s after `time`, strictly past silent_after_s=0.6s + 0.15s poll cadence);
+            # heartbeat #7 at ~1.05s keeps the silence timer clear while we check api/session.
+            await sock.until(
+                lambda m: (
+                    m["type"] == "event"
+                    and m["event"]["event"] == "heartbeat"
+                    and m["event"]["t_ms"] >= time_t_ms + 900
+                )
+            )
+            assert time.monotonic() - time_at > silent_after_s
             st, s_mid = await c.get("api/session")
             assert st == 200 and s_mid["session"]["launcher"]["silent_s"] is None
-            # Wait past silent_after_s without more lines -> launcher-silent triggers
+            assert not any(m["type"] == "error" and m.get("code") == "launcher-silent" for m in sock.received)
+            # Wait past silent_after_s after heartbeats stop -> launcher-silent triggers
             silent_msg = await sock.until(lambda m: m["type"] == "error" and m.get("code") == "launcher-silent")
             assert silent_msg
             await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": server.instance, "force": False})

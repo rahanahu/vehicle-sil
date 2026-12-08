@@ -363,16 +363,22 @@ def test_a_call_that_gets_no_answer_ends_in_its_time_and_does_not_hold_the_loop(
         source.start(sink)
         await sink.until("synced")
         with server.changed:  # the server's calls wait for this lock: no answer
+            call_timeout = 0.5
             started = time.monotonic()
-            call = asyncio.create_task(source.read_snapshot(["Engine"], 0.3))
+            call = asyncio.create_task(source.read_snapshot(["Engine"], call_timeout))
+            ticks = 0
             worst = 0.0
             while not call.done():
                 before = time.monotonic()
                 await asyncio.sleep(0.005)
                 worst = max(worst, time.monotonic() - before)
+                ticks += 1
+            elapsed = time.monotonic() - started
             with pytest.raises(SourceError) as e:
                 call.result()
-            assert e.value.kind == "timeout" and 0.2 < time.monotonic() - started < scaled(3.0) and worst < scaled(1.0)
+            assert e.value.kind == "timeout"
+            assert 0.4 < elapsed < scaled(3.0), elapsed
+            assert ticks >= 3 and worst < call_timeout * 0.8, (ticks, worst)
         await source.close()
     asyncio.run(main())
 
@@ -513,28 +519,32 @@ def test_close_from_other_loop_wakes_without_sleep_polling_or_blocking_loop(fake
     asyncio.run(start_on_loop_a())
     assert source._thread is not None and source._thread.is_alive()
 
-    # Add a brief delay after _notify_thread_done() so close() must run thread.join() while loop B stays responsive.
+    # Hold the reader thread after _notify_thread_done() until loop B's ticker proves
+    # close() awaits thread.join() off-loop rather than blocking loop B directly.
     real_notify = source._notify_thread_done
+    notified = threading.Event()
+    allow_exit = threading.Event()
 
-    def slow_os_exit() -> None:
+    def gated_os_exit() -> None:
         real_notify()
-        time.sleep(0.25)
+        notified.set()
+        allow_exit.wait(timeout=scaled(5.0))
 
-    monkeypatch.setattr(source, "_notify_thread_done", slow_os_exit)
+    monkeypatch.setattr(source, "_notify_thread_done", gated_os_exit)
 
     async def close_on_loop_b() -> None:
         sleeps: list[float] = []
         real_sleep = asyncio.sleep
-        ticks = 0
-        worst_gap = 0.0
+        post_notify_ticks = 0
 
         async def ticker() -> None:
-            nonlocal ticks, worst_gap
+            nonlocal post_notify_ticks
             while True:
-                before = time.monotonic()
                 await real_sleep(0.005)
-                worst_gap = max(worst_gap, time.monotonic() - before)
-                ticks += 1
+                if notified.is_set():
+                    post_notify_ticks += 1
+                    if post_notify_ticks >= 2:
+                        allow_exit.set()
 
         async def spy_sleep(delay, *args, **kwargs):
             sleeps.append(delay)
@@ -547,14 +557,15 @@ def test_close_from_other_loop_wakes_without_sleep_polling_or_blocking_loop(fake
             await source.close()
             elapsed = time.monotonic() - began
         finally:
+            allow_exit.set()
             monkeypatch.setattr(asyncio, "sleep", real_sleep)
             probe.cancel()
             await asyncio.gather(probe, return_exceptions=True)
 
         assert sleeps == [], f"cross-loop close() must not sleep-poll: {sleeps}"
         assert not source._thread.is_alive()
-        assert elapsed < scaled(1.0)
-        assert ticks >= 2 and worst_gap < scaled(0.22), (ticks, worst_gap)
+        assert notified.is_set() and post_notify_ticks >= 2, (notified.is_set(), post_notify_ticks)
+        assert elapsed < scaled(1.0), elapsed
 
     asyncio.run(close_on_loop_b())
 
