@@ -1,5 +1,5 @@
-import { setUiText as setUiTextFromMain } from '../index';
-import type { Outside } from '../index';
+import { definePanel, setUiText as setUiTextFromMain } from '../index';
+import type { DashboardPanelProps, Outside } from '../index';
 import { fakeFront, refused, viewOf } from './fake-front';
 import { pageIntent, setReasonText, setUiText } from './index';
 
@@ -376,5 +376,118 @@ describe('<vsil-outside> bridge rows and reactive setUiText', () => {
     expect(statusEl.querySelector('.vsil-state')!.textContent).toBe('ready');
     expect(runEl.querySelector('button[data-action="start"]')!.textContent).toBe('Start');
     expect(numEl.querySelector('button[type="submit"]')!.textContent).toBe('Apply');
+  });
+});
+
+describe('definePanel in real Chromium CustomElementRegistry', () => {
+  it('hot-reloads function-based panels cleanly without NotSupportedError and cleans up subscriptions', () => {
+    const front = fakeFront();
+    front.variable('Engine.e.mode');
+    const v = front.variables.get('Engine.e.mode')!;
+    v.cell.set(
+      viewOf({
+        value: 1,
+        text: 'RUN',
+        info: {
+          name: 'e.mode',
+          type: 'enum',
+          role: 'input',
+          writable: true,
+          builtin: false,
+          unit: '',
+          min: null,
+          max: null,
+          step: null,
+          description: '',
+          enum: [
+            { name: 'STOP', value: 0 },
+            { name: 'RUN', value: 1 },
+          ],
+        },
+      }),
+    );
+
+    const tag = 'vsil-test-fn-hot-panel';
+    const cleanups: string[] = [];
+
+    const first = definePanel(tag, (ctx) => {
+      const h = ctx.variable(0)!;
+      const span = document.createElement('span');
+      const render = () => {
+        span.textContent = `v1:${h.enumLabel}`;
+      };
+      render();
+      h.subscribe(render);
+      ctx.host.append(span);
+      return () => cleanups.push('v1');
+    });
+    expect(first).toEqual({ tag, hotReloaded: false, external: false });
+
+    const el = document.createElement(tag) as HTMLElement & Partial<DashboardPanelProps>;
+    el.front = front;
+    el.client = {} as DashboardPanelProps['client'];
+    el.options = {};
+    el.variables = [{ peer: 'Engine', name: 'e.mode' }];
+    document.body.append(el);
+    expect(el.textContent).toBe('v1:RUN');
+    expect(v.cell.listeners.size).toBe(1);
+
+    // Hot-reload the same tag with a new function implementation: no NotSupportedError, live instance re-mounts!
+    const second = definePanel(tag, (ctx) => {
+      const h = ctx.variable(0)!;
+      const span = document.createElement('span');
+      span.textContent = `v2:${h.enumLabel}:${h.items.length}`;
+      ctx.host.append(span);
+      return () => cleanups.push('v2');
+    });
+    expect(second).toEqual({ tag, hotReloaded: true, external: false });
+    expect(cleanups).toEqual(['v1']);
+    expect(v.cell.listeners.size).toBe(0);
+    expect(el.textContent).toBe('v2:RUN:2');
+
+    el.remove();
+    expect(cleanups).toEqual(['v1', 'v2']);
+  });
+
+  it('hot-reloads class-based HTMLElement panels in Chromium without Illegal constructor or NotSupportedError', () => {
+    const front = fakeFront();
+    const tag = 'vsil-test-cls-hot-panel';
+    const lifecycle: string[] = [];
+
+    class PanelV1 extends HTMLElement {
+      options?: Record<string, unknown>;
+      connectedCallback(): void {
+        lifecycle.push('v1:connect');
+        this.textContent = `cls-v1:${String(this.options?.['label'] ?? '')}`;
+      }
+      disconnectedCallback(): void {
+        lifecycle.push('v1:disconnect');
+      }
+    }
+    class PanelV2 extends HTMLElement {
+      options?: Record<string, unknown>;
+      connectedCallback(): void {
+        lifecycle.push('v2:connect');
+        this.textContent = `cls-v2:${String(this.options?.['label'] ?? '')}`;
+      }
+      disconnectedCallback(): void {
+        lifecycle.push('v2:disconnect');
+      }
+    }
+
+    expect(definePanel(tag, PanelV1)).toEqual({ tag, hotReloaded: false, external: false });
+    const el = document.createElement(tag) as HTMLElement & Partial<DashboardPanelProps>;
+    el.front = front;
+    el.options = { label: 'RPM' };
+    el.variables = [];
+    document.body.append(el);
+    expect(el.textContent).toBe('cls-v1:RPM');
+
+    expect(definePanel(tag, PanelV2)).toEqual({ tag, hotReloaded: true, external: false });
+    expect(el.textContent).toBe('cls-v2:RPM');
+    expect(lifecycle).toEqual(['v1:connect', 'v1:disconnect', 'v2:connect']);
+
+    el.remove();
+    expect(lifecycle).toEqual(['v1:connect', 'v1:disconnect', 'v2:connect', 'v2:disconnect']);
   });
 });

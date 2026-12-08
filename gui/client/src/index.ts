@@ -567,7 +567,24 @@ export type {
   ParsedBusGateVariable,
   PeerBusGates,
 } from './bus-gates';
-export type { DashboardPanelProps } from './panel';
+export { createPanelVariableHandle, definePanel, mountPanel } from './panel';
+export type {
+  DashboardPanelProps,
+  DefinePanelOptions,
+  DefinePanelResult,
+  PanelCleanup,
+  PanelContext,
+  PanelDefinition,
+  PanelElementConstructor,
+  PanelEnumItem,
+  PanelImplementation,
+  PanelMountFn,
+  PanelMountHandle,
+  PanelMountResult,
+  PanelMounted,
+  PanelVariableHandle,
+  PanelVariableSnapshot,
+} from './panel';
 
 /** Built-in English UI labels used across `<vsil-*>` custom elements. */
 export const DEFAULT_UI_TEXT = {

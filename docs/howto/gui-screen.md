@@ -60,7 +60,7 @@ vehicle-sil-gui --web my-screen simulation.live.yaml   # opens a browser (add --
 | `README.md` | A description of the template (not served) |
 | `README.ja.md` | The same description in Japanese (not served) |
 
-`index.html` loads the parts and the library from the GUI server, not from `my-screen/`: `/vsil/vehicle-sil-gui-elements.mjs` (the parts) and `/vsil/vehicle-sil-gui-client.mjs` (the library that the parts and `main.js` import), and `/timeline/vehicle-sil-timeline.js`. If one of them returns 404, see "Files served under `vsil/`" in [gui.md](../gui.md#files-served-under-vsil).
+`index.html` loads the baseline stylesheet, the parts, and the library from the GUI server, not from `my-screen/`: `/vsil/vehicle-sil-elements.css` (optional zero-build baseline styles for `[hidden]`, `.tabnum`, caution vs error states, and `forced-colors`), `/vsil/vehicle-sil-gui-elements.mjs` (the parts), `/vsil/vehicle-sil-gui-client.mjs` (the library that the parts and `main.js` import), and `/timeline/vehicle-sil-timeline.js`. If one of them returns 404, see "Files served under `vsil/`" in [gui.md](../gui.md#files-served-under-vsil).
 
 ### Verify the template screen
 
@@ -146,6 +146,7 @@ To see how little a page needs, replace `my-screen/index.html` with the followin
   <head>
     <meta charset="utf-8" />
     <title>Engine speed</title>
+    <link rel="stylesheet" href="/vsil/vehicle-sil-elements.css" />
     <script type="module" src="/vsil/vehicle-sil-gui-elements.mjs"></script>
   </head>
   <body>
@@ -172,11 +173,11 @@ Attributes of `<vsil-value>` that this page does not use:
 | `on`, `off` | For a bool variable: the words to show for true and false (`on="LOST" off="ok"` shows `LOST` or `ok`). Without them it shows `on` and `off`. |
 | `no-unit` | Leave the unit out (`1200` instead of `1200 rpm`). |
 
-All the parts and their attributes are in "Parts" in [gui/client/README.md](../../gui/client/README.md#parts-custom-elements): besides `<vsil-slider>`, `<vsil-value>`, and `<vsil-write>`, the library also provides typed input parts (`<vsil-number>`, `<vsil-select>`, `<vsil-switch>`), per-bus directional disconnect controls (`<vsil-bus-gates>`), time controls, and configuration/scenario selectors (`<vsil-variant-select>`, `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>`). To pass a `variant` or typed `params` from a custom screen, update `pageIntent` (`pageIntent.update({ variant, params })`) or pass `Intent` (including `session.intent` to re-run with the same settings) to `front.run.start()`.
+All the parts and their attributes are in "Parts" in [gui/client/README.md](../../gui/client/README.md#parts-custom-elements): besides `<vsil-slider>`, `<vsil-value>`, and `<vsil-write>`, the library also provides typed input parts (`<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-momentary>`), per-bus directional disconnect controls (`<vsil-bus-gates>`), time controls, and configuration/scenario selectors (`<vsil-variant-select>`, `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>`). To pass a `variant` or typed `params` from a custom screen, update `pageIntent` (`pageIntent.update({ variant, params })`) or pass `Intent` (including `session.intent` to re-run with the same settings) to `front.run.start()`. For Vite or other bundler projects, import `@vehicle-sil/gui-client/elements.css` for the same baseline stylesheet and use `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` to proxy `/api`, `/ws`, `/vsil`, `/timeline`, `/panels`, and `/can-exports` to `vehicle-sil-gui`.
 
 `<vsil-run-controls>` sends a speed only when the page has chosen one. Without it the GUI server starts the run at real time: a run that the GUI starts goes at real time by default, and one that the command line or Python starts goes as fast as possible. To start faster, call `pageIntent.update({ speed: 'max' })` from a script of your own (`pageIntent` is exported by `/vsil/vehicle-sil-gui-elements.mjs`), or set `speed` in the part's `intent` property. `<vsil-time-controls>` shows the speed of the next run before **Start** (the page's choice, else the server's default) and lets you change it; once the run has started, it changes the speed of that run.
 
-The page has no script, so `main.js` is no longer used and you can delete `main.js` and `style.css` (the template has them as the model for "a script of your own" and for styling the parts; see its README). The parts have no look of their own: the template's `style.css` shows how to style what they mark with `data-*` attributes.
+The page has no script, so `main.js` is no longer used and you can delete `main.js` and `style.css` (the template has them as the model for "a script of your own" and for customizing the theme; see its README). Linking `/vsil/vehicle-sil-elements.css` gives sensible defaults for `[hidden]`, `.tabnum`, spacing, `.vsil-caution` vs error styling, and `forced-colors`, and you can override or replace it using the `data-*` attributes shown in the template's `style.css`.
 
 Some details of this page:
 

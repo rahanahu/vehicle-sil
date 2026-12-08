@@ -185,6 +185,36 @@ const proxyCustom: VehicleSilViteProxyMap = vehicleSilViteProxy({
 void [proxyDefault, proxyCustom];
 `;
 
+const PANEL_EXAMPLE = `
+import {
+  createPanelVariableHandle,
+  definePanel,
+  mountPanel,
+} from '@vehicle-sil/gui-client/panel';
+import type {
+  DashboardPanelProps,
+  DefinePanelResult,
+  PanelContext,
+  PanelVariableHandle,
+  PanelVariableSnapshot,
+} from '@vehicle-sil/gui-client/panel';
+interface GaugeOptions extends Record<string, unknown> {
+  label?: string;
+}
+const def: DefinePanelResult = definePanel<GaugeOptions>('example-gauge-panel', (ctx: PanelContext<GaugeOptions>) => {
+  const handle: PanelVariableHandle | null = ctx.variable(0);
+  if (handle) {
+    const snap: PanelVariableSnapshot = handle.get();
+    const label: string | null = snap.enumLabel;
+    const count: number = snap.items.length;
+    const problem: string | null = snap.lastWriteProblem?.message ?? null;
+    void [label, count, problem, handle.write(1)];
+  }
+  ctx.onCleanup(() => undefined);
+});
+void [def, createPanelVariableHandle, mountPanel, null as unknown as DashboardPanelProps<GaugeOptions>];
+`;
+
 const EMPTY_MODULE =
   '// Runtime no-op module for type-only framework adapter entry points (./react, ./vue, ./svelte).\nexport {};\n';
 
@@ -503,6 +533,7 @@ async function check(packageDir, checkDir, tsc) {
     { what: 'gui/client/pack.mjs (ELEMENTS_EXAMPLE)', code: ELEMENTS_EXAMPLE },
     { what: 'gui/client/pack.mjs (FRONT_TYPES_EXAMPLE)', code: FRONT_TYPES_EXAMPLE },
     { what: 'gui/client/pack.mjs (VITE_EXAMPLE)', code: VITE_EXAMPLE },
+    { what: 'gui/client/pack.mjs (PANEL_EXAMPLE)', code: PANEL_EXAMPLE },
     ...elementsReadme().map((code) => ({
       what: 'gui/client/README.md, "## Parts (custom elements)" ```ts block',
       code,
@@ -583,6 +614,12 @@ async function check(packageDir, checkDir, tsc) {
     "if (typeof viteMod.vehicleSilViteProxy !== 'function') throw new Error('vite not exported: vehicleSilViteProxy');" +
     "const px = viteMod.vehicleSilViteProxy('ws://127.0.0.1:9000');" +
     "if (px['/ws']?.ws !== true || px['/api']?.target !== 'http://127.0.0.1:9000') throw new Error('vite proxy unexpected');" +
+    // Custom panel SDK loads cleanly in Node without DOM globals.
+    `const panelMod = await import('${NAME}/panel');` +
+    "for (const name of ['definePanel', 'mountPanel', 'createPanelVariableHandle']) " +
+    "if (typeof panelMod[name] !== 'function') throw new Error('panel not exported: ' + name);" +
+    "for (const name of ['definePanel', 'mountPanel', 'createPanelVariableHandle', 'setUiText']) " +
+    "if (typeof m[name] !== 'function') throw new Error('main entry not exported: ' + name);" +
     // The parts need a DOM, so Node does not load them: the main entry must not pull them in, and the parts must not
     // carry a copy of the main entry (two copies would make two connections).
     "const fs = await import('node:fs');" +
@@ -632,6 +669,15 @@ async function main() {
     outfile: join(packageDir, 'dist', 'vite.js'),
     logLevel: 'error',
   });
+  esbuild.buildSync({
+    entryPoints: [join(CLIENT, 'src', 'panel.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'neutral',
+    target: 'es2022',
+    outfile: join(packageDir, 'dist', 'panel.js'),
+    logLevel: 'error',
+  });
   writeFileSync(join(packageDir, 'dist', 'empty.js'), EMPTY_MODULE);
   const tsc = fromWeb.resolve('typescript/bin/tsc');
   const types = join(packageDir, 'types');
@@ -672,6 +718,7 @@ async function main() {
       '.': { types: './types/index.d.ts', default: './dist/index.js' },
       './elements': { types: './types/elements/index.d.ts', default: './dist/elements.js' },
       './elements.css': './dist/vehicle-sil-elements.css',
+      './panel': { types: './types/panel.d.ts', default: './dist/panel.js' },
       './vite': { types: './types/vite.d.ts', default: './dist/vite.js' },
       './timeline': {
         types: './timeline/vehicle-sil-timeline.d.ts',
@@ -728,9 +775,12 @@ async function main() {
     'dist/index.js',
     'dist/elements.js',
     'dist/vehicle-sil-elements.css',
+    'dist/panel.js',
+    'dist/panel.d.ts',
     'dist/vite.js',
     'dist/empty.js',
     'types/index.d.ts',
+    'types/panel.d.ts',
     'types/vite.d.ts',
     'types/elements/index.d.ts',
     'types/elements/contracts.d.ts',

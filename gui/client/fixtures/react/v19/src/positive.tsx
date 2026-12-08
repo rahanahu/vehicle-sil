@@ -25,6 +25,9 @@ export function PositiveReact19({ front }: { front: Front }) {
       <vsil-run-controls
         client={front}
         intent={{ speed: 'max' }}
+        start-paused
+        recordCan={true}
+        recordEvents={false}
         label-start="Run"
         labelStop="Halt"
         labelForceStop="Kill"
@@ -117,6 +120,7 @@ export function PositiveReact19({ front }: { front: Front }) {
         period-ms={20}
         on="ON"
         off="OFF"
+        quiet="read-only"
         onvsil-write-queued={(e) => {
           const seq: number = e.detail.seq;
           void seq;
@@ -130,6 +134,15 @@ export function PositiveReact19({ front }: { front: Front }) {
             void code;
           }
         }}
+      />
+      <vsil-momentary
+        client={front}
+        variable="Engine.e.horn"
+        on={1}
+        off={0}
+        allowWhilePaused={true}
+        label="Horn"
+        quiet="paused"
       />
       <vsil-write
         client={front}
