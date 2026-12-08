@@ -88,6 +88,24 @@ export function isQuietReason(code: string): boolean {
 }
 
 /**
+ * Parses an opt-in `quiet="<code1>,<code2>|all"` attribute into a matcher.
+ * Returns `null` when the attribute is omitted or empty (leaving the default `QUIET` set unchanged).
+ */
+export function parseQuietAttr(raw: string | null): ((code: string) => boolean) | null {
+  if (raw === null) return null;
+  const tokens = raw
+    .split(/[\s,]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) return null;
+  if (tokens.some((t) => t.toLowerCase() === 'all' || t === '*')) {
+    return () => true;
+  }
+  const set = new Set(tokens);
+  return (code: string) => set.has(code);
+}
+
+/**
  * The base of the parts. Subclasses draw into `root` in `draw()` and register what to stop with `own()`.
  *
  * - The part draws into one `<span class="vsil">` that it adds; children the page put in the element stay.

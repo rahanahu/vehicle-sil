@@ -89,11 +89,12 @@ document.body.append(timeline);
 /** What a screen writes to use the parts, type-checked against the package. */
 const ELEMENTS_EXAMPLE = `
 import '@vehicle-sil/gui-client/elements';
-import { pageIntent, setReasonText } from '@vehicle-sil/gui-client/elements';
+import { pageIntent, setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
 import type {
   VsilBusGatesElement,
   VsilCaseSelectElement,
   VsilElementContracts,
+  VsilMomentaryElement,
   VsilNumberElement,
   VsilRunControlsElement,
   VsilSelectElement,
@@ -101,6 +102,8 @@ import type {
   VsilVariantSelectElement,
 } from '@vehicle-sil/gui-client/elements';
 setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
+setUiText({ start: 'Run' });
+setUiText(null);
 pageIntent.update({ scenario: 'scenarios/a.yaml', case: 'nominal' });
 pageIntent.reset();
 const controls: VsilRunControlsElement | null = document.querySelector('vsil-run-controls');
@@ -128,6 +131,14 @@ sw.variable = 'Engine.e.enabled';
 sw.periodMs = 20;
 sw.on = 'ON';
 sw.off = 'OFF';
+sw.quiet = 'read-only';
+const mom: VsilMomentaryElement = document.createElement('vsil-momentary');
+mom.variable = 'Engine.e.horn';
+mom.on = 1;
+mom.off = 0;
+mom.allowWhilePaused = true;
+mom.label = 'Horn';
+mom.quiet = 'paused';
 const write = document.createElement('vsil-write');
 write.variable = 'Engine.e.connected';
 write.value = false;
@@ -139,12 +150,13 @@ busGates.periodMs = 50;
 const _contractChecks: (keyof VsilElementContracts)[] = [
   'vsil-bus-gates',
   'vsil-case-select',
+  'vsil-momentary',
   'vsil-number',
   'vsil-select',
   'vsil-switch',
   'vsil-variant-select',
 ];
-void [_contractChecks, busGates, caseSelect, variantSelect, num, sel, sw];
+void [_contractChecks, busGates, caseSelect, variantSelect, num, sel, sw, mom];
 document.body.append(write);
 `;
 
@@ -162,14 +174,25 @@ async function checkFrontTypes() {
 void checkFrontTypes;
 `;
 
+const VITE_EXAMPLE = `
+import { DEFAULT_VEHICLE_SIL_GUI_TARGET, vehicleSilViteProxy } from '@vehicle-sil/gui-client/vite';
+import type { VehicleSilViteProxyMap } from '@vehicle-sil/gui-client/vite';
+const proxyDefault: VehicleSilViteProxyMap = vehicleSilViteProxy();
+const proxyCustom: VehicleSilViteProxyMap = vehicleSilViteProxy({
+  target: DEFAULT_VEHICLE_SIL_GUI_TARGET,
+  changeOrigin: true,
+});
+void [proxyDefault, proxyCustom];
+`;
+
 const EMPTY_MODULE =
   '// Runtime no-op module for type-only framework adapter entry points (./react, ./vue, ./svelte).\nexport {};\n';
 
-const ALL_CONTRACTS_DTS = `// Single source of truth combining all 17 vsil-* parts and <vehicle-sil-timeline>.
+const ALL_CONTRACTS_DTS = `// Single source of truth combining all 18 vsil-* parts and <vehicle-sil-timeline>.
 import type { VsilElementContracts } from '../elements/contracts.js';
 import type { VehicleSilTimelineContract } from '../../timeline/vehicle-sil-timeline.js';
 
-/** Combined contract map for all 18 vehicle-sil custom elements. */
+/** Combined contract map for all 19 vehicle-sil custom elements. */
 export type AllElementContracts = VsilElementContracts & VehicleSilTimelineContract;
 
 /** Per-key union of HTML attributes and JS properties (avoids intersection collapse on union types). */
@@ -479,6 +502,7 @@ async function check(packageDir, checkDir, tsc) {
     { what: 'gui/client/pack.mjs (TIMELINE_EXAMPLE)', code: TIMELINE_EXAMPLE },
     { what: 'gui/client/pack.mjs (ELEMENTS_EXAMPLE)', code: ELEMENTS_EXAMPLE },
     { what: 'gui/client/pack.mjs (FRONT_TYPES_EXAMPLE)', code: FRONT_TYPES_EXAMPLE },
+    { what: 'gui/client/pack.mjs (VITE_EXAMPLE)', code: VITE_EXAMPLE },
     ...elementsReadme().map((code) => ({
       what: 'gui/client/README.md, "## Parts (custom elements)" ```ts block',
       code,
@@ -554,6 +578,11 @@ async function check(packageDir, checkDir, tsc) {
     "if (/\\bmodule\\.exports\\b/.test(tlMjs)) throw new Error('timeline ESM bundle must not contain module.exports');" +
     // Type-only framework adapter entries resolve to a no-op ES module in Node and bundlers.
     `for (const sub of ['react', 'vue', 'svelte']) await import('${NAME}/' + sub);` +
+    // Vite proxy helper has zero runtime dependencies and works in Node.
+    `const viteMod = await import('${NAME}/vite');` +
+    "if (typeof viteMod.vehicleSilViteProxy !== 'function') throw new Error('vite not exported: vehicleSilViteProxy');" +
+    "const px = viteMod.vehicleSilViteProxy('ws://127.0.0.1:9000');" +
+    "if (px['/ws']?.ws !== true || px['/api']?.target !== 'http://127.0.0.1:9000') throw new Error('vite proxy unexpected');" +
     // The parts need a DOM, so Node does not load them: the main entry must not pull them in, and the parts must not
     // carry a copy of the main entry (two copies would make two connections).
     "const fs = await import('node:fs');" +
@@ -594,6 +623,15 @@ async function main() {
   });
   // The parts import the main entry (dist/index.js) instead of copying it: the page's connection is that one's state.
   await buildElements(join(packageDir, 'dist', 'elements.js'), './index.js');
+  esbuild.buildSync({
+    entryPoints: [join(CLIENT, 'src', 'vite.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'neutral',
+    target: 'es2022',
+    outfile: join(packageDir, 'dist', 'vite.js'),
+    logLevel: 'error',
+  });
   writeFileSync(join(packageDir, 'dist', 'empty.js'), EMPTY_MODULE);
   const tsc = fromWeb.resolve('typescript/bin/tsc');
   const types = join(packageDir, 'types');
@@ -633,6 +671,8 @@ async function main() {
     exports: {
       '.': { types: './types/index.d.ts', default: './dist/index.js' },
       './elements': { types: './types/elements/index.d.ts', default: './dist/elements.js' },
+      './elements.css': './dist/vehicle-sil-elements.css',
+      './vite': { types: './types/vite.d.ts', default: './dist/vite.js' },
       './timeline': {
         types: './timeline/vehicle-sil-timeline.d.ts',
         default: './timeline/vehicle-sil-timeline.mjs',
@@ -645,6 +685,7 @@ async function main() {
     // Importing the timeline or the parts defines elements: a bundler must keep that import.
     sideEffects: [
       './dist/elements.js',
+      './dist/vehicle-sil-elements.css',
       './timeline/vehicle-sil-timeline.js',
       './timeline/vehicle-sil-timeline.mjs',
     ],
@@ -686,8 +727,11 @@ async function main() {
     'LICENSE',
     'dist/index.js',
     'dist/elements.js',
+    'dist/vehicle-sil-elements.css',
+    'dist/vite.js',
     'dist/empty.js',
     'types/index.d.ts',
+    'types/vite.d.ts',
     'types/elements/index.d.ts',
     'types/elements/contracts.d.ts',
     'types/frameworks/all-contracts.d.ts',

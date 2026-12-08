@@ -1,6 +1,8 @@
 // The parts (custom elements) of a page that uses the front door: `import '@vehicle-sil/gui-client/elements'` defines
 // them. They draw what `connect()` returns, use the page's connection (the same one as the page's own script), and have
 // no styles of their own. This entry needs a browser (DOM); the main entry does not import it.
+import { DEFAULT_UI_TEXT, setUiText } from '../index';
+import type { UiTextDictionary, UiTextInput, UiTextKey, UiTextResolver } from '../index';
 import { pageIntent } from './page-intent';
 import { setReasonText } from './reasons';
 import type { ReasonText } from './reasons';
@@ -26,6 +28,7 @@ import {
   VsilVariantSelectElement,
 } from './scenario-parts';
 import {
+  VsilMomentaryElement,
   VsilNumberElement,
   VsilSelectElement,
   VsilSliderElement,
@@ -34,11 +37,15 @@ import {
   VsilWriteElement,
 } from './variable-parts';
 
-export { pageIntent, setReasonText };
+export { DEFAULT_UI_TEXT, pageIntent, setReasonText, setUiText };
 export type {
   BooleanAttr,
   ElementContract,
   ReasonText,
+  UiTextDictionary,
+  UiTextInput,
+  UiTextKey,
+  UiTextResolver,
   VsilElementContracts,
   VsilPartProps,
   VsilWriteEventMap,
@@ -51,6 +58,7 @@ export {
   VsilBusGatesElement,
   VsilCaseSelectElement,
   VsilConnectElement,
+  VsilMomentaryElement,
   VsilNumberElement,
   VsilOutsideElement,
   VsilRunControlsElement,
@@ -77,6 +85,7 @@ declare global {
     'vsil-number': VsilNumberElement;
     'vsil-select': VsilSelectElement;
     'vsil-switch': VsilSwitchElement;
+    'vsil-momentary': VsilMomentaryElement;
     'vsil-write': VsilWriteElement;
     'vsil-scenario-select': VsilScenarioSelectElement;
     'vsil-variant-select': VsilVariantSelectElement;
@@ -98,6 +107,7 @@ const PARTS: [string, CustomElementConstructor][] = [
   ['vsil-number', VsilNumberElement],
   ['vsil-select', VsilSelectElement],
   ['vsil-switch', VsilSwitchElement],
+  ['vsil-momentary', VsilMomentaryElement],
   ['vsil-write', VsilWriteElement],
   ['vsil-scenario-select', VsilScenarioSelectElement],
   ['vsil-variant-select', VsilVariantSelectElement],

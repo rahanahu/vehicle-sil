@@ -3,23 +3,29 @@ import {
   ActionError,
   DROPPED_MESSAGE,
   WATCH_PERIODS_MS,
+  bindMomentary,
+  createMomentary,
   hasRange,
   normalizeNumberText,
   noteReasonOf,
+  onUiTextChange,
   parseVariableNumber,
+  uiText,
   watch,
 } from '../index';
 import type {
   Front,
   FrontVariable,
+  MomentaryControl,
   QueuedWrite,
   Reason,
   RunState,
   VariableRef,
   VariableView,
+  WriteValue,
 } from '../index';
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
-import { Part, h, isQuietReason, setData } from './part';
+import { Part, h, isQuietReason, parseQuietAttr, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
@@ -53,7 +59,7 @@ function enumKey(items: readonly { name: string; value: number }[] | null | unde
 const writeNote = (v: VariableView): string => {
   if (v.problem) return reasonText(v.problem);
   if (!v.can_write && v.why) return reasonText(v.why);
-  return v.writing ? 'writing…' : '';
+  return v.writing ? uiText('writing') : '';
 };
 
 /** Resolves the `Reason` for `<vsil-value>`'s non-live note, preserving synthetic `v.note` overrides. */
@@ -122,7 +128,7 @@ interface VariableDrawContext {
 
 /** A part that shows or sets the variable of its `variable` attribute (`"ECU.variable"`). */
 abstract class VariablePart extends Part {
-  static override observedAttributes = ['variable', 'period-ms'];
+  static override observedAttributes = ['variable', 'period-ms', 'quiet'];
 
   /** Whether the part writes (so that it says why it cannot and tracks `data-write-status`). */
   protected readonly writes: boolean = false;
@@ -142,9 +148,23 @@ abstract class VariablePart extends Part {
     else this.setAttribute('period-ms', String(value));
   }
 
+  get quiet(): string {
+    return this.getAttribute('quiet') ?? '';
+  }
+  set quiet(value: string | null) {
+    this.reflectNonEmpty('quiet', value);
+  }
+
   constructor() {
     super();
-    this.upgrade('variable', 'periodMs');
+    this.upgrade('variable', 'periodMs', 'quiet');
+  }
+
+  /** Whether `code` is suppressed visually by the opt-in `quiet` attribute (or default `QUIET` when `includeDefault`). */
+  protected isReasonSuppressed(code: string, includeDefault: boolean): boolean {
+    if (includeDefault && isQuietReason(code)) return true;
+    const matcher = parseQuietAttr(this.getAttribute('quiet'));
+    return matcher !== null && matcher(code);
   }
 
   /** Builds the controls once; returns what to do with each new view. */
@@ -263,8 +283,15 @@ abstract class VariablePart extends Part {
       const text = writeNote(v);
       note.textContent = text;
       setData(this, 'reason', !v.can_write && v.why ? v.why.code : null);
-      note.hidden =
-        text === '' || (!v.problem && !v.can_write && v.why !== null && isQuietReason(v.why.code));
+      if (text === '') {
+        note.hidden = true;
+      } else if (v.problem) {
+        note.hidden = this.isReasonSuppressed(v.problem.code, false);
+      } else if (!v.can_write && v.why !== null) {
+        note.hidden = this.isReasonSuppressed(v.why.code, true);
+      } else {
+        note.hidden = false;
+      }
     };
     if (this.writes) {
       this.own(
@@ -273,6 +300,13 @@ abstract class VariablePart extends Part {
             lastView &&
             (lastView.problem !== null || (!lastView.can_write && lastView.why !== null))
           ) {
+            renderWriteNote(lastView);
+          }
+        }),
+      );
+      this.own(
+        onUiTextChange(() => {
+          if (lastView && lastView.writing && lastView.problem === null && lastView.can_write) {
             renderWriteNote(lastView);
           }
         }),
@@ -441,9 +475,9 @@ abstract class WritingVariablePart extends VariablePart {
   }
 }
 
-/** `<vsil-value variable="ECU.variable" [on="LOST" off="ok"] [no-unit]>`: the value and its unit; a bool shows as the `on` and `off` text. */
+/** `<vsil-value variable="ECU.variable" [on="LOST" off="ok"] [no-unit] [quiet="..."]>`: the value and its unit; a bool shows as the `on` and `off` text. */
 export class VsilValueElement extends VariablePart {
-  static override observedAttributes = ['variable', 'period-ms', 'on', 'off', 'no-unit'];
+  static override observedAttributes = ['variable', 'period-ms', 'on', 'off', 'no-unit', 'quiet'];
 
   get on(): string {
     return this.getAttribute('on') ?? '';
@@ -479,23 +513,33 @@ export class VsilValueElement extends VariablePart {
       const reason = valueNoteReason(v);
       const text = reason ? reasonText(reason) : '';
       note.textContent = text;
-      note.hidden = text === '';
+      note.hidden = text === '' || (reason !== null && this.isReasonSuppressed(reason.code, false));
+    };
+    const renderValue = (v: VariableView): void => {
+      if (typeof v.value === 'boolean') {
+        setData(this, 'on', String(v.value));
+        output.textContent = v.value
+          ? (this.getAttribute('on') ?? uiText('on'))
+          : (this.getAttribute('off') ?? uiText('off'));
+      } else {
+        setData(this, 'on', null);
+        const unit = this.noUnit || !v.unit ? '' : ` ${v.unit}`;
+        output.textContent = v.value === null ? '-' : `${v.text}${unit}`;
+      }
     };
     this.own(
       onReasonTextChange(() => {
         if (lastView) renderNote(lastView);
       }),
     );
+    this.own(
+      onUiTextChange(() => {
+        if (lastView) renderValue(lastView);
+      }),
+    );
     return (v: VariableView) => {
       lastView = v;
-      if (typeof v.value === 'boolean') {
-        setData(this, 'on', String(v.value));
-        output.textContent = v.value ? this.text('on', 'on') : this.text('off', 'off');
-      } else {
-        setData(this, 'on', null);
-        const unit = this.noUnit || !v.unit ? '' : ` ${v.unit}`;
-        output.textContent = v.value === null ? '-' : `${v.text}${unit}`;
-      }
+      renderValue(v);
       renderNote(v);
     };
   }
@@ -503,7 +547,7 @@ export class VsilValueElement extends VariablePart {
 
 /** `<vsil-slider variable="ECU.variable">`: a number in the variable's range; it is written when the knob is released. */
 export class VsilSliderElement extends WritingVariablePart {
-  static override observedAttributes = ['variable', 'period-ms', 'step', 'min', 'max'];
+  static override observedAttributes = ['variable', 'period-ms', 'step', 'min', 'max', 'quiet'];
 
   get step(): string {
     return this.getAttribute('step') ?? '';
@@ -675,7 +719,7 @@ export class VsilSliderElement extends WritingVariablePart {
         input.step = attrStep ?? (v.step === null ? 'any' : String(v.step));
       } else if (v.can_write && !v.problem) {
         note.textContent = 'this variable has no range to set';
-        note.hidden = false;
+        note.hidden = this.isReasonSuppressed('no-range', false);
         setData(this, 'reason', 'no-range');
       }
       output.textContent = v.value === null ? '-' : `${v.text}${v.unit ? ` ${v.unit}` : ''}`;
@@ -780,9 +824,17 @@ export class VsilWriteElement extends WritingVariablePart {
   }
 }
 
-/** `<vsil-number variable="ECU.variable" [step="1"] [min="0"] [max="100"] [label="Apply"]>`: numeric input with draft preservation and explicit submit. */
+/** `<vsil-number variable="ECU.variable" [step="1"] [min="0"] [max="100"] [label="Apply"] [quiet="..."]>`: numeric input with draft preservation and explicit submit. */
 export class VsilNumberElement extends WritingVariablePart {
-  static override observedAttributes = ['variable', 'period-ms', 'step', 'min', 'max', 'label'];
+  static override observedAttributes = [
+    'variable',
+    'period-ms',
+    'step',
+    'min',
+    'max',
+    'label',
+    'quiet',
+  ];
 
   get step(): string {
     return this.getAttribute('step') ?? '';
@@ -833,9 +885,11 @@ export class VsilNumberElement extends WritingVariablePart {
       'aria-describedby': note.id,
     });
     const unit = h('span', { class: 'vsil-unit', 'aria-hidden': 'true' });
-    const submit = h('button', { type: 'submit' }, this.text('label', 'Apply'));
+    const submitLabel = () => this.getAttribute('label') ?? uiText('apply');
+    const submit = h('button', { type: 'submit' }, submitLabel());
     form.append(input, ' ', unit, ' ', submit);
     root.append(form);
+    this.own(onUiTextChange(() => (submit.textContent = submitLabel())));
 
     let editing = false;
     let sending = false;
@@ -854,8 +908,15 @@ export class VsilNumberElement extends WritingVariablePart {
       }
       const text = writeNote(v);
       note.textContent = text;
-      note.hidden =
-        text === '' || (!v.problem && !v.can_write && v.why !== null && isQuietReason(v.why.code));
+      if (text === '') {
+        note.hidden = true;
+      } else if (v.problem) {
+        note.hidden = this.isReasonSuppressed(v.problem.code, false);
+      } else if (!v.can_write && v.why !== null) {
+        note.hidden = this.isReasonSuppressed(v.why.code, true);
+      } else {
+        note.hidden = false;
+      }
     };
 
     const syncControls = (v: VariableView): void => {
@@ -1005,9 +1066,9 @@ export class VsilNumberElement extends WritingVariablePart {
   }
 }
 
-/** `<vsil-select variable="ECU.variable">`: chooses an enum variable's value from its declared enum options. */
+/** `<vsil-select variable="ECU.variable" [quiet="..."]>`: chooses an enum variable's value from its declared enum options. */
 export class VsilSelectElement extends WritingVariablePart {
-  static override observedAttributes = ['variable', 'period-ms'];
+  static override observedAttributes = ['variable', 'period-ms', 'quiet'];
 
   protected build(ctx: VariableDrawContext) {
     const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
@@ -1071,6 +1132,14 @@ export class VsilSelectElement extends WritingVariablePart {
       })();
     });
 
+    this.own(
+      onUiTextChange(() => {
+        if (!hasEnum && select.options.length === 1) {
+          select.options[0]!.textContent = uiText('no-options');
+        }
+      }),
+    );
+
     return (v: VariableView) => {
       const items = v.info?.enum ?? null;
       const nextKey = enumKey(items);
@@ -1078,7 +1147,7 @@ export class VsilSelectElement extends WritingVariablePart {
         lastKey = nextKey;
         hasEnum = nextKey !== '';
         if (!hasEnum) {
-          const empty = new Option('(no options)', '');
+          const empty = new Option(uiText('no-options'), '');
           empty.disabled = true;
           select.replaceChildren(empty);
           select.value = '';
@@ -1092,7 +1161,7 @@ export class VsilSelectElement extends WritingVariablePart {
         select.disabled = true;
         if (v.can_write && !v.problem) {
           note.textContent = 'this variable has no enum options';
-          note.hidden = false;
+          note.hidden = this.isReasonSuppressed('no-enum', false);
           setData(this, 'reason', 'no-enum');
         }
       } else {
@@ -1103,9 +1172,9 @@ export class VsilSelectElement extends WritingVariablePart {
   }
 }
 
-/** `<vsil-switch variable="ECU.variable" [on="ON" off="OFF"]>`: toggles a boolean variable. */
+/** `<vsil-switch variable="ECU.variable" [on="ON" off="OFF"] [quiet="..."]>`: toggles a boolean variable. */
 export class VsilSwitchElement extends WritingVariablePart {
-  static override observedAttributes = ['variable', 'period-ms', 'on', 'off'];
+  static override observedAttributes = ['variable', 'period-ms', 'on', 'off', 'quiet'];
 
   get on(): string {
     return this.getAttribute('on') ?? '';
@@ -1149,9 +1218,9 @@ export class VsilSwitchElement extends WritingVariablePart {
       setData(this, 'on', isBool ? String(v.value) : null);
       button.textContent =
         v.value === true
-          ? this.text('on', 'on')
+          ? (this.getAttribute('on') ?? uiText('on'))
           : v.value === false
-            ? this.text('off', 'off')
+            ? (this.getAttribute('off') ?? uiText('off'))
             : '-';
       button.setAttribute('aria-checked', String(v.value === true));
       button.setAttribute(
@@ -1159,6 +1228,7 @@ export class VsilSwitchElement extends WritingVariablePart {
         String(!canToggle(v) || v.writing || sending || trackLifecycle.hasQueued()),
       );
     };
+    this.own(onUiTextChange(() => syncButton(variable.get())));
 
     button.addEventListener('click', () => {
       if (button.getAttribute('aria-disabled') === 'true' || !alive()) return;
@@ -1208,5 +1278,252 @@ export class VsilSwitchElement extends WritingVariablePart {
     });
 
     return syncButton;
+  }
+}
+
+function coerceMomentaryValue(
+  raw: string | null,
+  isOn: boolean,
+  varType: string | null | undefined,
+): WriteValue {
+  const numeric = varType === 'integer' || varType === 'real' || varType === 'enum';
+  if (raw === null) {
+    return numeric ? (isOn ? 1 : 0) : isOn;
+  }
+  const parsed = target(raw);
+  if (varType === 'bool') {
+    if (parsed === 1) return true;
+    if (parsed === 0) return false;
+  } else if (numeric) {
+    if (parsed === true) return 1;
+    if (parsed === false) return 0;
+  }
+  return parsed;
+}
+
+/**
+ * `<vsil-momentary variable="ECU.variable" [on="1"] [off="0"] [allow-while-paused] [label="Horn"] [quiet="..."]>`:
+ * press-and-hold momentary control wrapping `createMomentary` and `bindMomentary`.
+ * Writes `on` on primary pointer press or Space/Enter (non-repeat) and reliably writes `off` on release,
+ * pointer cancel / lost capture, blur, visibility hidden, pagehide (`keepalive: true`), or disconnect.
+ */
+export class VsilMomentaryElement extends Part {
+  static override observedAttributes = [
+    'variable',
+    'period-ms',
+    'on',
+    'off',
+    'allow-while-paused',
+    'label',
+    'quiet',
+  ];
+
+  get variable(): string {
+    return this.getAttribute('variable') ?? '';
+  }
+  set variable(value: string | null) {
+    this.reflectNonEmpty('variable', value);
+  }
+
+  get periodMs(): string {
+    return this.getAttribute('period-ms') ?? '';
+  }
+  set periodMs(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('period-ms');
+    else this.setAttribute('period-ms', String(value));
+  }
+
+  get on(): string {
+    return this.getAttribute('on') ?? '';
+  }
+  set on(value: string | number | boolean | null) {
+    if (value === null || value === undefined) this.removeAttribute('on');
+    else this.setAttribute('on', String(value));
+  }
+
+  get off(): string {
+    return this.getAttribute('off') ?? '';
+  }
+  set off(value: string | number | boolean | null) {
+    if (value === null || value === undefined) this.removeAttribute('off');
+    else this.setAttribute('off', String(value));
+  }
+
+  get allowWhilePaused(): boolean {
+    const raw = this.getAttribute('allow-while-paused');
+    return raw !== null && raw.toLowerCase() !== 'false';
+  }
+  set allowWhilePaused(value: boolean) {
+    this.toggleAttribute('allow-while-paused', Boolean(value));
+  }
+
+  get label(): string {
+    return this.getAttribute('label') ?? '';
+  }
+  set label(value: string | null) {
+    this.reflectString('label', value);
+  }
+
+  get quiet(): string {
+    return this.getAttribute('quiet') ?? '';
+  }
+  set quiet(value: string | null) {
+    this.reflectNonEmpty('quiet', value);
+  }
+
+  constructor() {
+    super();
+    this.upgrade('variable', 'periodMs', 'on', 'off', 'allowWhilePaused', 'label', 'quiet');
+  }
+
+  #isSuppressed(code: string, includeDefault: boolean): boolean {
+    if (includeDefault && isQuietReason(code)) return true;
+    const matcher = parseQuietAttr(this.getAttribute('quiet'));
+    return matcher !== null && matcher(code);
+  }
+
+  protected draw(client: Front, root: HTMLElement): void {
+    const name = this.getAttribute('variable');
+    if (!name) {
+      throw new Error(
+        `<${this.localName}> needs the attribute variable="ECU.variable" (the ECU's name, a dot and the variable's name)`,
+      );
+    }
+    const rawPeriod = this.getAttribute('period-ms');
+    let periodMs: number | undefined;
+    if (rawPeriod !== null && rawPeriod !== '') {
+      const parsed = Number(rawPeriod);
+      if (
+        !Number.isFinite(parsed) ||
+        parsed < WATCH_PERIOD_MS_MIN ||
+        parsed > WATCH_PERIOD_MS_MAX
+      ) {
+        throw new ActionError(
+          'invalid-argument',
+          `period-ms must be a finite number of milliseconds between ${WATCH_PERIOD_MS_MIN} and ${WATCH_PERIOD_MS_MAX}`,
+          'refused',
+        );
+      }
+      periodMs = parsed;
+    }
+
+    const note = h('small', { id: `vsil-note-${++noteIds}`, class: 'vsil-note' });
+    const button = h(
+      'button',
+      {
+        type: 'button',
+        'aria-pressed': 'false',
+        'aria-describedby': note.id,
+      },
+      this.text('label', name),
+    );
+    root.append(button, ' ', note);
+
+    const onAttr = this.getAttribute('on');
+    const offAttr = this.getAttribute('off');
+    const allowWhilePaused = this.allowWhilePaused;
+
+    const initialType = client.variable(name).get().info?.type;
+    let currentOn = coerceMomentaryValue(onAttr, true, initialType);
+    let currentOff = coerceMomentaryValue(offAttr, false, initialType);
+    let control: MomentaryControl | null = null;
+    let unbind: (() => void) | null = null;
+    let stopState: (() => void) | null = null;
+
+    const onKeyDownPreventScroll = (event: KeyboardEvent) => {
+      if (
+        (event.code === 'Space' || event.code === 'Enter') &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        event.preventDefault();
+      }
+    };
+    const onButtonBlur = () => {
+      control?.releaseAll();
+    };
+    button.addEventListener('keydown', onKeyDownPreventScroll);
+    button.addEventListener('blur', onButtonBlur);
+
+    const renderState = () => {
+      if (!control) return;
+      const s = control.state.get();
+      button.setAttribute('aria-pressed', String(s.pressed));
+      button.setAttribute('aria-disabled', String(!s.enabled));
+      setData(this, 'pressed', String(s.pressed));
+      setData(this, 'canWrite', String(s.enabled));
+      setData(this, 'reason', !s.enabled && s.reason ? s.reason.code : null);
+      setData(this, 'writeStatus', s.writing ? 'sending' : s.problem !== null ? 'failed' : 'idle');
+      let text = '';
+      if (s.problem) {
+        text = reasonText(s.problem);
+        note.hidden = text === '' || this.#isSuppressed(s.problem.code, false);
+      } else if (!s.enabled && s.reason) {
+        text = reasonText(s.reason);
+        note.hidden = text === '' || this.#isSuppressed(s.reason.code, true);
+      } else if (s.writing) {
+        text = uiText('writing');
+        note.hidden = false;
+      } else {
+        note.hidden = true;
+      }
+      note.textContent = text;
+    };
+
+    const mountControl = (onVal: WriteValue, offVal: WriteValue) => {
+      stopState?.();
+      unbind?.();
+      control?.close();
+      currentOn = onVal;
+      currentOff = offVal;
+      control = createMomentary(client, name, {
+        on: onVal,
+        off: offVal,
+        allowWhilePaused,
+        ...(periodMs !== undefined ? { periodMs } : {}),
+      });
+      unbind = bindMomentary(control, button, {
+        activeClass: 'active',
+        syncDisabled: false,
+        pointerCapture: true,
+        releaseOnPageExit: true,
+        keys: ['Space', 'Enter'],
+        keyTarget: button,
+        shouldHandleKey: (event) => !event.ctrlKey && !event.metaKey && !event.altKey,
+      });
+      stopState = control.state.subscribe((s) => {
+        const varType = s.view.info?.type;
+        if (!s.pressed && !s.writing && varType !== undefined) {
+          const nextOn = coerceMomentaryValue(onAttr, true, varType);
+          const nextOff = coerceMomentaryValue(offAttr, false, varType);
+          if (!Object.is(nextOn, currentOn) || !Object.is(nextOff, currentOff)) {
+            mountControl(nextOn, nextOff);
+            return;
+          }
+        }
+        renderState();
+      });
+      renderState();
+    };
+
+    mountControl(currentOn, currentOff);
+
+    this.own(onReasonTextChange(renderState));
+    this.own(onUiTextChange(renderState));
+    this.own(() => {
+      button.removeEventListener('keydown', onKeyDownPreventScroll);
+      button.removeEventListener('blur', onButtonBlur);
+      stopState?.();
+      stopState = null;
+      unbind?.();
+      unbind = null;
+      control?.close();
+      control = null;
+      setData(this, 'pressed', null);
+      setData(this, 'canWrite', null);
+      setData(this, 'reason', null);
+      setData(this, 'writeStatus', null);
+    });
   }
 }

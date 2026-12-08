@@ -1,7 +1,7 @@
 // Shapes of the front door (`connect()` in front.ts). Data fields use the wire's names (snake_case: the same words as
 // the launcher's `state` event and the GUI server's `allowed`); functions use JavaScript's (`forceStop`, `runUntil`).
 import type { ClientCan } from './can';
-import type { GuiClient } from './client';
+import type { CanMonitorReadyOptions, CanMonitorStartOptions, GuiClient } from './client';
 import type { RunTarget } from './session';
 import type {
   AfterScenario,
@@ -26,6 +26,8 @@ import type {
   RunEnd,
   RuntimeStatus,
   ScenarioFile,
+  ScenarioSaveRequest,
+  ScenarioSaveResponse,
   ScenarioStatus,
   ScenarioStep,
 } from './protocol';
@@ -268,6 +270,85 @@ export interface Outside {
   to_outside: number | null;
   /** Frames that came from a device on the bus so far; null until an `outside` event has arrived on this page. */
   from_outside: number | null;
+  /** Present and `'bridge'` for a `role: bridge` participant surfaced from `check.raw.time_lock.because`. */
+  role?: 'bridge';
+  /** Present on `role: 'bridge'` rows: whether the run is locked to real time (`time_lock.locked`). */
+  time_locked?: boolean;
+}
+
+/** Scalar value accepted when staging Step-0 parameters or writing variables. */
+export type VariableScalar = WriteValue;
+
+/** One variable write entry accepted by `front.stageParameters()`. */
+export type VariableWrite =
+  | { readonly peer: string; readonly name: string; readonly value: VariableScalar }
+  | { readonly variable: string; readonly value: VariableScalar };
+
+/** Parameter staging input accepted by `front.stageParameters()`. */
+export type StagedParameterInput =
+  Readonly<Record<string, VariableScalar>> | readonly VariableWrite[];
+
+/** Options of `front.run.start()`. */
+export interface FrontStartOptions {
+  file?: string;
+  onStarted?: (started: RunAck) => void;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+/** One case executed by `front.sweep()`. */
+export interface SweepCase<T = unknown> {
+  /** Optional display name for this case (defaults to `case-<index>`). */
+  readonly name?: string;
+  /** Optional configuration file override (defaults to `options.file` or the server's start-up file). */
+  readonly file?: string;
+  /** Optional run intent merged over `options.intent` for this case. */
+  readonly intent?: Intent;
+  /** Optional Step-0 parameter values staged for this case (merged over `options.parameters`). */
+  readonly parameters?: StagedParameterInput;
+  /**
+   * Optional virtual time (ms) to advance to via `time.runUntil(runUntilMs)` before collecting variables and stopping.
+   * When omitted, waits for the run to end naturally (`run.done()`).
+   */
+  readonly runUntilMs?: number;
+  /** Optional variable refs (`"Peer.var"` or `{ peer, name }`) collected into `result.values`. */
+  readonly collect?: readonly (string | VariableRef)[];
+  /** Optional hook invoked after `runUntilMs` (or after `run.done()` when `runUntilMs` is omitted). */
+  readonly measure?: (
+    front: Front,
+    context: { readonly index: number; readonly name: string; readonly runId: string | null },
+  ) => T | Promise<T>;
+}
+
+/** Options of `front.sweep()`. */
+export interface SweepOptions {
+  /** Default configuration file for cases that omit `file`. */
+  readonly file?: string;
+  /** Base run intent merged under each case's `intent`. */
+  readonly intent?: Intent;
+  /** Base Step-0 parameters merged under each case's `parameters`. */
+  readonly parameters?: StagedParameterInput;
+  /** Abort signal to stop the sweep cleanly without leaking subscriptions. */
+  readonly signal?: AbortSignal;
+  /** Per-case timeout (ms) applied to start/ready/done waits. */
+  readonly timeoutMs?: number;
+  /** Continue subsequent cases after an operational failure (recording `error` on that case). Default: `false`. */
+  readonly continueOnError?: boolean;
+  /** Invoked after each case settles. */
+  readonly onCaseDone?: (result: SweepCaseResult<unknown>) => void;
+}
+
+/** Structured outcome of one case executed by `front.sweep()`. */
+export interface SweepCaseResult<T = unknown> {
+  readonly index: number;
+  readonly name: string;
+  readonly runId: string | null;
+  readonly ok: boolean;
+  readonly result: FrontResult | null;
+  readonly timelineUrl: string | null;
+  readonly values: Readonly<Record<string, VariableValue>>;
+  readonly output: T | undefined;
+  readonly error: ActionError | null;
 }
 
 /** Options of `until()`, `front.synced()`, `front.run.ready()`, and `front.run.done()`. */
@@ -286,10 +367,7 @@ export interface UntilOptions<T = unknown> {
 /** Operations of the run. Each resolves when the server has taken the request; whether the run began is `status.run`. */
 export interface FrontRun {
   /** Starts a run of `file` (default: the start-up file). Rejects with `check-failed` and the findings if the check refuses it. */
-  start(
-    intent?: Intent,
-    options?: { file?: string; onStarted?: (started: RunAck) => void },
-  ): Promise<void>;
+  start(intent?: Intent, options?: FrontStartOptions): Promise<void>;
   /**
    * Waits until the run reaches `'running'` or `'paused'`, rejecting immediately if the run crashes, ends, is stopping,
    * is not running, the connection fails, or the client closes.
@@ -450,10 +528,27 @@ export interface Front {
   readonly timelineUrl: Readable<string | null>;
   /** Current persistent runtime state (mode, ready/preparing/resetting/cold reason), or null until received. */
   readonly runtime: Readable<RuntimeStatus | null>;
+  /** Step-0 parameters staged for automatic application at `t=0` on the next `run.start()`. */
+  readonly stagedParameters: Readable<ReadonlyMap<string, VariableScalar>>;
   readonly run: FrontRun;
   readonly time: FrontTime;
   /** Opt-in live CAN trace stream (`watch()` / `state()` / `subscribe()` / `clear()`). */
   readonly can: ClientCan;
+  /**
+   * Stages `role: parameter` variable writes to apply automatically at `t=0` on `run.start()`.
+   * Validates targets against `role === 'parameter'` immediately when variable metadata is loaded.
+   */
+  stageParameters(writes: StagedParameterInput): void;
+  /** Clears all staged Step-0 parameters, or only the named `"Peer.variable"` keys when provided. */
+  clearStagedParameters(keys?: readonly string[]): void;
+  /**
+   * Runs sequential multi-run sweep cases cleanly with optional per-case Step-0 parameters, `runUntilMs` or
+   * completion waits, variable collection, and `AbortSignal` cleanup.
+   */
+  sweep<T = unknown>(
+    cases: readonly SweepCase<T>[],
+    options?: SweepOptions,
+  ): Promise<SweepCaseResult<T>[]>;
   /**
    * Prepares the persistent launcher for `options.file` (default: the start-up file) when eligible (`POST api/prepare`).
    */
@@ -471,9 +566,16 @@ export interface Front {
   /** Returns current or last standalone external CAN monitor summary (`GET api/can-monitor`). */
   canMonitor(): Promise<CanMonitorResponse>;
   /** Attaches a passive standalone CAN monitor to a local external SIL Kit registry (`POST api/can-monitor`). */
-  startCanMonitor(request: CanMonitorStartRequest): Promise<CanMonitorResponse>;
+  startCanMonitor(
+    request: CanMonitorStartRequest,
+    options?: CanMonitorStartOptions,
+  ): Promise<CanMonitorResponse>;
+  /** Waits until the standalone external CAN monitor reaches `state === 'recording'`. */
+  waitCanMonitorReady(options?: CanMonitorReadyOptions): Promise<CanMonitorResponse>;
   /** Disconnects the active standalone external CAN monitor (`POST api/can-monitor/stop`). */
   stopCanMonitor(): Promise<CanMonitorResponse>;
+  /** Validates and atomically saves a scenario YAML file under `scenarios/<relative>.yaml` (`POST api/scenario`). */
+  saveScenario(request: ScenarioSaveRequest): Promise<ScenarioSaveResponse>;
   /**
    * Exports a completed run's saved `.canlog` recording to a staged Vector ASC file (`POST api/runs/{run_id}/can/exports`),
    * returning the sanitized report and download paths. Failures reject with `ActionError` and do not write to `status.problem`.

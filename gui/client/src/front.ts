@@ -13,10 +13,19 @@ import {
   FrontControls,
   FrontResult,
   FrontScenario,
+  FrontStartOptions,
   FrontStatus,
+  Intent,
   Reason,
+  StagedParameterInput,
+  SweepCase,
+  SweepCaseResult,
+  SweepOptions,
   UntilOptions,
+  VariableScalar,
 } from './front-types';
+import type { CheckResult, RunAck } from './protocol';
+import { isHolding, isRunActive } from './session-state';
 import {
   Candidate,
   Snapshot,
@@ -43,8 +52,8 @@ import {
   validateFrontWriteOptions,
   variableEditorBridge,
 } from './front-variable';
-import { isAbortSignalLike } from './variables';
-import { Readable, derived } from './values';
+import { isAbortSignalLike, type VariableRef, type VariableValue } from './variables';
+import { Readable, Writable, derived } from './values';
 
 export type { UntilOptions } from './front-types';
 
@@ -57,7 +66,132 @@ export interface ConnectOptions extends ClientOptions {
 const UNTIL_OPTION_FIELDS = new Set(['timeoutMs', 'signal', 'failIf']);
 const TIMELINE_OPTION_FIELDS = new Set(['runId', 'url', 'signal']);
 const DASHBOARD_OPTION_FIELDS = new Set(['file']);
+const SWEEP_OPTION_FIELDS = new Set([
+  'file',
+  'intent',
+  'parameters',
+  'signal',
+  'timeoutMs',
+  'continueOnError',
+  'onCaseDone',
+]);
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+
+interface ParsedStagedEntry {
+  readonly key: string;
+  readonly ref: VariableRef;
+  readonly value: VariableScalar;
+}
+
+function isVariableScalar(value: unknown): value is VariableScalar {
+  return (
+    typeof value === 'boolean' ||
+    typeof value === 'string' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  );
+}
+
+function parseStagedParameters(writes: StagedParameterInput): ParsedStagedEntry[] {
+  const entries: ParsedStagedEntry[] = [];
+  if (Array.isArray(writes)) {
+    for (const item of writes) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+        throw new ActionError(
+          'invalid-argument',
+          'each staged parameter entry must be an object with { peer, name, value } or { variable, value }',
+          'refused',
+        );
+      }
+      const record = item as Record<string, unknown>;
+      const rawValue = record['value'];
+      if (!isVariableScalar(rawValue)) {
+        throw new ActionError(
+          'invalid-argument',
+          'staged parameter value must be a finite number, boolean, or string',
+          'refused',
+        );
+      }
+      let ref: VariableRef;
+      if ('variable' in record && record['variable'] !== undefined) {
+        if (typeof record['variable'] !== 'string') {
+          throw new ActionError(
+            'invalid-argument',
+            'staged parameter variable must be a "ECU.variable" string',
+            'refused',
+          );
+        }
+        ref = refOf(record['variable']);
+      } else {
+        const peer = record['peer'];
+        const name = record['name'];
+        if (
+          typeof peer !== 'string' ||
+          peer.length === 0 ||
+          typeof name !== 'string' ||
+          name.length === 0
+        ) {
+          throw new ActionError(
+            'invalid-argument',
+            'staged parameter entry requires non-empty peer and name strings (or variable)',
+            'refused',
+          );
+        }
+        ref = { peer, name };
+      }
+      entries.push({ key: `${ref.peer}.${ref.name}`, ref, value: rawValue });
+    }
+    return entries;
+  }
+  if (typeof writes !== 'object' || writes === null) {
+    throw new ActionError(
+      'invalid-argument',
+      'stageParameters expects a Record<string, VariableScalar> or readonly VariableWrite[]',
+      'refused',
+    );
+  }
+  for (const [rawKey, rawValue] of Object.entries(writes as Record<string, unknown>)) {
+    const ref = refOf(rawKey);
+    if (!isVariableScalar(rawValue)) {
+      throw new ActionError(
+        'invalid-argument',
+        `value for '${rawKey}' must be a finite number, boolean, or string`,
+        'refused',
+      );
+    }
+    entries.push({ key: `${ref.peer}.${ref.name}`, ref, value: rawValue });
+  }
+  return entries;
+}
+
+function withAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new ActionError('aborted', 'the operation was aborted', 'unknown'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(new ActionError('aborted', 'the operation was aborted', 'unknown'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 // eslint-disable-next-line no-control-regex
 const CONTROL_OR_BACKSLASH_RE = /[\u0000-\u001f\u007f\\]/;
 const TIMELINE_SENTINEL_ORIGINS = ['http://vehicle-sil.invalid/', 'https://vehicle-sil.invalid/'];
@@ -183,6 +317,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     answerTimeoutMs,
     onError,
     stamp,
+    onCheck: (result, file) => recordCheckMetadata(result, file),
   });
   // Register clock before controlsValue, writeControl, and status so subscribers to status or
   // controls reading front.clock.get() during a run switch always see the updated run's clock.
@@ -282,6 +417,430 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   const waitCancelers = new Set<() => void>();
   let closed = false;
 
+  const stagedEntries = new Map<string, ParsedStagedEntry>();
+  const stagedParametersValue = new Writable<ReadonlyMap<string, VariableScalar>>(
+    new Map(),
+    Object.is,
+    onError,
+  );
+  const stagedParameters = stagedParametersValue.readonly();
+  const checkMetadataByFile = new Map<string, Map<string, { role: string; writable: boolean }>>();
+
+  const publishStagedParameters = (): void => {
+    const next = new Map<string, VariableScalar>();
+    for (const [key, entry] of stagedEntries) next.set(key, entry.value);
+    stagedParametersValue.set(next);
+  };
+
+  const recordCheckMetadata = (result: CheckResult, fallbackFile?: string | null): void => {
+    const fileKey = result.file ?? fallbackFile ?? null;
+    if (!fileKey) return;
+    const map = new Map<string, { role: string; writable: boolean }>();
+    let hasAny = false;
+    for (const participant of result.participants) {
+      if (!participant.name || !participant.variables) continue;
+      for (const v of participant.variables) {
+        hasAny = true;
+        map.set(`${participant.name}\u0000${v.name}`, {
+          role: v.causality,
+          writable: v.causality === 'input' || v.causality === 'parameter',
+        });
+      }
+    }
+    if (hasAny) checkMetadataByFile.set(fileKey, map);
+  };
+
+  const lookupKnownMeta = (
+    ref: VariableRef,
+    targetFile?: string | null,
+  ): { role: string; writable: boolean } | null => {
+    const activeFile = status.get().file;
+    const runtimeState = low.variables.state.get();
+    if (
+      runtimeState.peers.length > 0 &&
+      (targetFile === undefined || targetFile === null || targetFile === activeFile)
+    ) {
+      const peer = runtimeState.peers.find((p) => p.name === ref.peer);
+      const info = peer?.variables.find((v) => v.name === ref.name);
+      if (info) return { role: info.role, writable: info.writable };
+    }
+    const sessionCheck = low.session.session.get()?.check ?? null;
+    if (
+      sessionCheck &&
+      (targetFile === undefined || targetFile === null || sessionCheck.file === targetFile)
+    ) {
+      const participant = sessionCheck.participants.find((p) => p.name === ref.peer);
+      const v = participant?.variables?.find((item) => item.name === ref.name);
+      if (v) {
+        return {
+          role: v.causality,
+          writable: v.causality === 'input' || v.causality === 'parameter',
+        };
+      }
+    }
+    const lookupFile = targetFile ?? activeFile ?? '';
+    if (lookupFile) {
+      const fromCheck = checkMetadataByFile.get(lookupFile)?.get(`${ref.peer}\u0000${ref.name}`);
+      if (fromCheck) return fromCheck;
+    }
+    return null;
+  };
+
+  const assertParameterMeta = (
+    key: string,
+    meta: { role: string; writable: boolean },
+  ): ActionError | null => {
+    if (!meta.writable || meta.role !== 'parameter') {
+      return new ActionError(
+        'not-parameter',
+        `'${key}' has role '${meta.role}' and cannot be staged for t=0 (only writable role: parameter variables can be staged)`,
+        'refused',
+      );
+    }
+    return null;
+  };
+
+  const stageParameters = (writes: StagedParameterInput): void => {
+    const parsed = parseStagedParameters(writes);
+    for (const entry of parsed) {
+      const meta = lookupKnownMeta(entry.ref);
+      if (meta) {
+        const problem = assertParameterMeta(entry.key, meta);
+        if (problem) throw problem;
+      }
+    }
+    if (parsed.length === 0) return;
+    for (const entry of parsed) stagedEntries.set(entry.key, entry);
+    publishStagedParameters();
+  };
+
+  const clearStagedParameters = (keys?: readonly string[]): void => {
+    if (keys === undefined) {
+      if (stagedEntries.size === 0) return;
+      stagedEntries.clear();
+      publishStagedParameters();
+      return;
+    }
+    let changed = false;
+    for (const key of keys) {
+      if (stagedEntries.delete(key)) changed = true;
+    }
+    if (changed) publishStagedParameters();
+  };
+
+  const waitPausedAtT0ForStaged = (
+    expectedRunId: string | null,
+    waitOptions?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (closed) {
+        reject(
+          new ActionError(
+            'closed',
+            'the client was closed while waiting for t=0 to apply staged parameters',
+            'refused',
+          ),
+        );
+        return;
+      }
+      const signal = waitOptions?.signal;
+      if (signal?.aborted) {
+        reject(
+          new ActionError(
+            'aborted',
+            'aborted while waiting for t=0 to apply staged parameters',
+            'unknown',
+          ),
+        );
+        return;
+      }
+      const timeoutMs = waitOptions?.timeoutMs ?? Math.max(answerTimeoutMs, 30_000);
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanups: (() => void)[] = [];
+      let unregisterClose: (() => void) | undefined;
+      const finish = (done: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unregisterClose?.();
+        unregisterClose = undefined;
+        for (const off of cleanups) off();
+        cleanups.length = 0;
+        signal?.removeEventListener('abort', onAbort);
+        done();
+      };
+      const onAbort = () =>
+        finish(() =>
+          reject(
+            new ActionError(
+              'aborted',
+              'aborted while waiting for t=0 to apply staged parameters',
+              'unknown',
+            ),
+          ),
+        );
+      const evaluate = () => {
+        if (settled) return;
+        const s = status.get();
+        if (s.link === 'rejected' || s.link === 'incompatible') {
+          finish(() => reject(new ActionError(s.link, s.problem?.message ?? s.link, 'refused')));
+          return;
+        }
+        if (s.link === 'offline') {
+          finish(() =>
+            reject(
+              new ActionError(
+                'offline',
+                s.problem?.message ?? 'the connection to the GUI server dropped before t=0',
+                'unknown',
+              ),
+            ),
+          );
+          return;
+        }
+        const session = low.session.session.get();
+        if (
+          expectedRunId !== null &&
+          session !== null &&
+          session.id !== expectedRunId &&
+          isRunActive(session)
+        ) {
+          finish(() =>
+            reject(
+              new ActionError(
+                'session-changed',
+                'another run replaced the run before staged parameters were applied',
+                'unknown',
+              ),
+            ),
+          );
+          return;
+        }
+        const matchesRun = expectedRunId === null || session?.id === expectedRunId;
+        if (matchesRun) {
+          if (s.run === 'crashed') {
+            finish(() =>
+              reject(
+                new ActionError(
+                  'launcher-crashed',
+                  s.result?.message ?? s.problem?.message ?? 'launcher crashed before t=0',
+                  'refused',
+                ),
+              ),
+            );
+            return;
+          }
+          if (s.run === 'ended') {
+            finish(() =>
+              reject(
+                new ActionError(
+                  s.result?.ok ? 'ended' : 'run-failed',
+                  s.result?.message ?? 'the run ended before staged parameters could be applied',
+                  'refused',
+                ),
+              ),
+            );
+            return;
+          }
+          if (s.run === 'stopping') {
+            finish(() =>
+              reject(
+                new ActionError(
+                  'stopping',
+                  'the run is stopping before staged parameters could be applied',
+                  'refused',
+                ),
+              ),
+            );
+            return;
+          }
+          if (s.run === 'none' && s.link === 'online' && !actions.isAwaitingRunSession()) {
+            finish(() =>
+              reject(
+                new ActionError(
+                  'not-running',
+                  'no run is active to apply staged parameters',
+                  'refused',
+                ),
+              ),
+            );
+            return;
+          }
+          const simMs = clock.get().sim_ms;
+          if (s.run === 'running' || (simMs !== null && simMs > 0)) {
+            finish(() =>
+              reject(
+                new ActionError(
+                  'parameter',
+                  'the run advanced past t=0 before staged parameters could be applied',
+                  'refused',
+                ),
+              ),
+            );
+            return;
+          }
+          const vars = low.variables.state.get();
+          const varsMatchRun =
+            expectedRunId === null ? vars.session !== null : vars.session === expectedRunId;
+          if (
+            varsMatchRun &&
+            (vars.status === 'off' || vars.status === 'failed' || vars.status === 'ended')
+          ) {
+            finish(() =>
+              reject(
+                new ActionError(
+                  'not-ready',
+                  vars.reason ??
+                    'cannot apply staged parameters: the run has no Control Server or variables failed to initialize',
+                  'refused',
+                ),
+              ),
+            );
+            return;
+          }
+          const atT0 = isHolding(session) || simMs === 0;
+          const varsReady =
+            vars.status === 'ready' && (expectedRunId === null || vars.session === expectedRunId);
+          if (s.link === 'online' && s.run === 'paused' && atT0 && varsReady) {
+            finish(() => resolve());
+          }
+        }
+      };
+
+      for (const src of [status, clock, low.session.session, low.variables.state]) {
+        cleanups.push(src.subscribe(evaluate));
+      }
+      unregisterClose = () => undefined;
+      const cancelOnClose = () =>
+        finish(() =>
+          reject(
+            new ActionError(
+              'closed',
+              'the client was closed while waiting for t=0 to apply staged parameters',
+              'unknown',
+            ),
+          ),
+        );
+      waitCancelers.add(cancelOnClose);
+      unregisterClose = () => waitCancelers.delete(cancelOnClose);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      evaluate();
+      if (!settled) {
+        timer = setTimeout(
+          () =>
+            finish(() =>
+              reject(
+                new ActionError(
+                  'timeout',
+                  `timed out waiting for paused t=0 to apply staged parameters (${timeoutMs / 1000} s)`,
+                  'unknown',
+                ),
+              ),
+            ),
+          Math.min(timeoutMs, TIMER_MAX_MS),
+        );
+      }
+    });
+
+  const startWithStagedParameters = async (
+    intent: Intent = {},
+    startOptions?: FrontStartOptions,
+  ): Promise<void> => {
+    const stagedSnapshot = [...stagedEntries.values()];
+    if (stagedSnapshot.length === 0) {
+      return actions.start(intent, startOptions);
+    }
+    const signal = startOptions?.signal;
+    if (signal?.aborted) {
+      throw new ActionError('aborted', 'the start was aborted before it was sent', 'refused');
+    }
+    const targetFile = startOptions?.file ?? initialFile();
+    if (targetFile !== null) {
+      const checkMap = checkMetadataByFile.get(targetFile);
+      if (checkMap) {
+        for (const entry of stagedSnapshot) {
+          const meta = checkMap.get(`${entry.ref.peer}\u0000${entry.ref.name}`);
+          if (meta) {
+            const problem = assertParameterMeta(entry.key, meta);
+            if (problem) throw actions.record(problem);
+          }
+        }
+      }
+    }
+
+    const keepPaused = intent.start_paused === true;
+    let startedAck: RunAck | null = null;
+    await actions.start(
+      { ...intent, start_paused: true },
+      {
+        ...(startOptions?.file !== undefined ? { file: startOptions.file } : {}),
+        onStarted: (ack) => {
+          startedAck = ack;
+          startOptions?.onStarted?.(ack);
+        },
+      },
+    );
+
+    try {
+      await waitPausedAtT0ForStaged((startedAck as RunAck | null)?.run_id ?? null, {
+        ...(signal !== undefined ? { signal } : {}),
+        ...(startOptions?.timeoutMs !== undefined ? { timeoutMs: startOptions.timeoutMs } : {}),
+      });
+
+      const peers = low.variables.state.get().peers;
+      const grouped: Record<string, Record<string, VariableScalar>> = {};
+      for (const entry of stagedSnapshot) {
+        const peer = peers.find((p) => p.name === entry.ref.peer);
+        const info = peer?.variables.find((v) => v.name === entry.ref.name);
+        if (!info) {
+          throw new ActionError(
+            'unknown-variable',
+            `staged parameter '${entry.key}' is not in this run: check the ECU and variable name`,
+            'refused',
+          );
+        }
+        const problem = assertParameterMeta(entry.key, info);
+        if (problem) throw problem;
+        const peerWrites = (grouped[entry.ref.peer] ??= {});
+        peerWrites[entry.ref.name] = entry.value;
+      }
+
+      const queued = await enqueueFrontVariables(
+        low,
+        grouped,
+        refuseWriteForLink,
+        (peer, name) => variables.get(`${peer}\u0000${name}`),
+        {
+          ...(signal !== undefined ? { signal } : {}),
+          ...(startOptions?.timeoutMs !== undefined ? { timeoutMs: startOptions.timeoutMs } : {}),
+        },
+      );
+
+      const holding = isHolding(low.session.session.get());
+      const waitOpts = {
+        ...(signal !== undefined ? { signal } : {}),
+        ...(startOptions?.timeoutMs !== undefined ? { timeoutMs: startOptions.timeoutMs } : {}),
+      };
+      if (keepPaused) {
+        if (!holding) {
+          await queued.applied(waitOpts);
+        }
+        return;
+      }
+
+      const appliedPromise = queued.applied(waitOpts);
+      appliedPromise.catch(() => undefined);
+      const target = startedAck ?? low.session.currentTarget();
+      await withAbortSignal(actions.resume(target), signal);
+      await appliedPromise;
+    } catch (error: unknown) {
+      const err = actionError(error);
+      if (err.code !== 'aborted') actions.record(err);
+      throw err;
+    }
+  };
+
   const makeCloseHook = (message: string, outcome: 'refused' | 'unknown'): CloseWaitHook => ({
     isClosed: () => closed,
     register: (cancel) => {
@@ -334,7 +893,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     });
   };
 
-  return {
+  const front: Front = {
     low,
     status,
     clock,
@@ -342,8 +901,238 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     scenario,
     timelineUrl,
     runtime: low.session.runtime,
+    stagedParameters,
     outside: outside.value,
     can: low.can,
+    stageParameters,
+    clearStagedParameters,
+    sweep: async <T = unknown>(
+      cases: readonly SweepCase<T>[],
+      sweepOptions?: SweepOptions,
+    ): Promise<SweepCaseResult<T>[]> => {
+      if (!Array.isArray(cases)) {
+        throw new ActionError('invalid-argument', 'cases must be an array', 'refused');
+      }
+      if (sweepOptions !== undefined) {
+        if (
+          typeof sweepOptions !== 'object' ||
+          sweepOptions === null ||
+          Array.isArray(sweepOptions)
+        ) {
+          throw new ActionError(
+            'invalid-argument',
+            'the options of sweep must be an object',
+            'refused',
+          );
+        }
+        const unknown = Object.keys(sweepOptions).filter((k) => !SWEEP_OPTION_FIELDS.has(k));
+        if (unknown.length > 0) {
+          throw new ActionError(
+            'unknown-field',
+            `the options of sweep have ${unknown.join(', ')}, which sweep does not know: the fields are ${[...SWEEP_OPTION_FIELDS].join(', ')}`,
+            'refused',
+          );
+        }
+        if (sweepOptions.signal !== undefined && !isAbortSignalLike(sweepOptions.signal)) {
+          throw new ActionError(
+            'invalid-argument',
+            'options.signal must be an AbortSignal',
+            'refused',
+          );
+        }
+        if (
+          sweepOptions.timeoutMs !== undefined &&
+          (typeof sweepOptions.timeoutMs !== 'number' ||
+            !Number.isFinite(sweepOptions.timeoutMs) ||
+            sweepOptions.timeoutMs <= 0)
+        ) {
+          throw new ActionError(
+            'invalid-argument',
+            'options.timeoutMs must be a finite number of milliseconds greater than 0',
+            'refused',
+          );
+        }
+      }
+      const signal = sweepOptions?.signal;
+      if (signal?.aborted) {
+        throw new ActionError('aborted', 'the sweep was aborted before it started', 'unknown');
+      }
+      const savedStaged = [...stagedEntries.entries()];
+      const results: SweepCaseResult<T>[] = [];
+      try {
+        for (let index = 0; index < cases.length; index++) {
+          if (signal?.aborted) {
+            throw new ActionError('aborted', 'the sweep was aborted', 'unknown');
+          }
+          const item = cases[index]!;
+          const name = item.name ?? `case-${index}`;
+          const caseFile = item.file ?? sweepOptions?.file;
+          let caseRunId: string | null = null;
+          let startedThisCase = false;
+          const caseUnsubs: (() => void)[] = [];
+          const collectedVars: { key: string; handle: ReturnType<Front['variable']> }[] = [];
+
+          const readCollected = (): Record<string, VariableValue> => {
+            const out: Record<string, VariableValue> = {};
+            for (const entry of collectedVars) {
+              out[entry.key] = entry.handle.get().value;
+            }
+            return out;
+          };
+
+          try {
+            clearStagedParameters();
+            if (sweepOptions?.parameters !== undefined) {
+              stageParameters(sweepOptions.parameters);
+            }
+            if (item.parameters !== undefined) {
+              stageParameters(item.parameters);
+            }
+            if (item.collect && item.collect.length > 0) {
+              for (const rawRef of item.collect) {
+                const ref = refOf(rawRef);
+                const key = `${ref.peer}.${ref.name}`;
+                const handle = front.variable(ref);
+                caseUnsubs.push(handle.subscribe(() => undefined));
+                collectedVars.push({ key, handle });
+              }
+            }
+            const mergedIntent: Intent = {
+              ...(sweepOptions?.intent ?? {}),
+              ...(item.intent ?? {}),
+            };
+            const waitOpts = {
+              ...(signal !== undefined ? { signal } : {}),
+              ...(sweepOptions?.timeoutMs !== undefined
+                ? { timeoutMs: sweepOptions.timeoutMs }
+                : {}),
+            };
+
+            let runResult: FrontResult;
+            let output: T | undefined;
+            let values: Record<string, VariableValue>;
+
+            if (item.runUntilMs !== undefined) {
+              if (!Number.isFinite(item.runUntilMs) || item.runUntilMs < 0) {
+                throw new ActionError(
+                  'invalid-argument',
+                  `case '${name}': runUntilMs must be a finite number >= 0`,
+                  'refused',
+                );
+              }
+              const startIntent: Intent =
+                mergedIntent.start_paused === undefined
+                  ? { ...mergedIntent, start_paused: true }
+                  : mergedIntent;
+              await front.run.start(startIntent, {
+                ...(caseFile !== undefined ? { file: caseFile } : {}),
+                ...waitOpts,
+                onStarted: (ack) => {
+                  caseRunId = ack.run_id;
+                  startedThisCase = true;
+                },
+              });
+              startedThisCase = true;
+              await front.run.ready(waitOpts);
+              await withAbortSignal(front.time.runUntil(item.runUntilMs), signal);
+              values = readCollected();
+              if (item.measure) {
+                output = await withAbortSignal(
+                  Promise.resolve(item.measure(front, { index, name, runId: caseRunId })),
+                  signal,
+                );
+              }
+              await withAbortSignal(front.run.stop(), signal);
+              runResult = await front.run.done(waitOpts);
+            } else {
+              await front.run.start(mergedIntent, {
+                ...(caseFile !== undefined ? { file: caseFile } : {}),
+                ...waitOpts,
+                onStarted: (ack) => {
+                  caseRunId = ack.run_id;
+                  startedThisCase = true;
+                },
+              });
+              startedThisCase = true;
+              runResult = await front.run.done(waitOpts);
+              values = readCollected();
+              if (item.measure) {
+                output = await withAbortSignal(
+                  Promise.resolve(item.measure(front, { index, name, runId: caseRunId })),
+                  signal,
+                );
+              }
+            }
+
+            const caseResult: SweepCaseResult<T> = {
+              index,
+              name,
+              runId: caseRunId ?? status.get().run_id,
+              ok: runResult.ok,
+              result: runResult,
+              timelineUrl: timelineUrl.get(),
+              values,
+              output,
+              error: null,
+            };
+            results.push(caseResult);
+            sweepOptions?.onCaseDone?.(caseResult);
+          } catch (error: unknown) {
+            const err = signal?.aborted
+              ? new ActionError('aborted', 'the sweep was aborted', 'unknown')
+              : actionError(error);
+            if (startedThisCase) {
+              const runState = status.get().run;
+              if (
+                runState === 'starting' ||
+                runState === 'waiting' ||
+                runState === 'running' ||
+                runState === 'paused'
+              ) {
+                if (signal?.aborted) {
+                  void actions.stop().catch(() => undefined);
+                } else {
+                  await actions.stop().catch(() => undefined);
+                  if (sweepOptions?.continueOnError) {
+                    await front.run
+                      .done({
+                        ...(sweepOptions?.timeoutMs !== undefined
+                          ? { timeoutMs: sweepOptions.timeoutMs }
+                          : {}),
+                      })
+                      .catch(() => undefined);
+                  }
+                }
+              }
+            }
+            if (signal?.aborted || !sweepOptions?.continueOnError) {
+              throw err;
+            }
+            const failedResult: SweepCaseResult<T> = {
+              index,
+              name,
+              runId: caseRunId,
+              ok: false,
+              result: null,
+              timelineUrl: timelineUrl.get(),
+              values: readCollected(),
+              output: undefined,
+              error: err,
+            };
+            results.push(failedResult);
+            sweepOptions.onCaseDone?.(failedResult);
+          } finally {
+            for (const off of caseUnsubs) off();
+            caseUnsubs.length = 0;
+          }
+        }
+        return results;
+      } finally {
+        stagedEntries.clear();
+        for (const [k, v] of savedStaged) stagedEntries.set(k, v);
+        publishStagedParameters();
+      }
+    },
     prepare: (prepareOptions = {}) => {
       const file = prepareOptions.file ?? initialFile();
       if (file === null) {
@@ -376,12 +1165,20 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       low.canMonitor().catch((error: unknown) => {
         throw actionError(error);
       }),
-    startCanMonitor: (request) =>
-      low.startCanMonitor(request).catch((error: unknown) => {
+    startCanMonitor: (request, startOptions) =>
+      low.startCanMonitor(request, startOptions).catch((error: unknown) => {
+        throw actionError(error);
+      }),
+    waitCanMonitorReady: (readyOptions) =>
+      low.waitCanMonitorReady(readyOptions).catch((error: unknown) => {
         throw actionError(error);
       }),
     stopCanMonitor: () =>
       low.stopCanMonitor().catch((error: unknown) => {
+        throw actionError(error);
+      }),
+    saveScenario: (request) =>
+      low.saveScenario(request).catch((error: unknown) => {
         throw actionError(error);
       }),
     exportCan: (runId, request, reqOptions) => {
@@ -620,7 +1417,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     describeAgain: (describeOptions) => actions.describeAgain(describeOptions),
     saveConfig: (saveOptions) => actions.saveConfig(saveOptions),
     run: {
-      start: (intent, startOptions) => actions.start(intent, startOptions),
+      start: (intent, startOptions) => startWithStagedParameters(intent, startOptions),
       ready: (waitOptions) =>
         waitUntil(
           status,
@@ -798,6 +1595,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       onClose();
     },
   };
+  return front;
 }
 
 /** The connection that `connect()` without options shares (a promise, so that two callers at once get one connection). */

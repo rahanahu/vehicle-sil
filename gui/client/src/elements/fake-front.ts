@@ -166,6 +166,7 @@ export function fakeFront(): FakeFront {
   });
   const scenario = new Cell<FrontScenario | null>(null);
   const timelineUrl = new Cell<string | null>(null);
+  const stagedParameters = new Cell<ReadonlyMap<string, number | boolean | string>>(new Map());
   const session = new Cell<SessionView | null>(null);
   const outside = new Cell<readonly Outside[]>([]);
   const limits = new Cell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
@@ -311,7 +312,13 @@ export function fakeFront(): FakeFront {
     controls,
     scenario,
     timelineUrl,
+    stagedParameters,
     outside,
+    stageParameters: vi.fn(),
+    clearStagedParameters: vi.fn(),
+    sweep: vi.fn(async () => []),
+    waitCanMonitorReady: vi.fn(async () => ({ instance: '1', monitor: null })),
+    saveScenario: vi.fn(async () => ({ file: 'scenarios/saved.yaml', stamp: '0'.repeat(64) })),
     scenarios: spies.scenarios,
     connections: spies.connections,
     check: spies.check,
