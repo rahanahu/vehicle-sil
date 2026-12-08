@@ -7,8 +7,8 @@ description: "Apply when starting or coordinating a Swarm (/swarm) for default w
 
 Unless the user specifies otherwise, set `model` explicitly in `swarm{action:"add"}`:
 
-- **Default (Specified Implementation / Bug Fixes / Tests / Docs / Lookups)**: `gemini-4-hydrogen-high` — default whenever the target contract, change scope, and acceptance checks are already established (including multi-file C++, Python, TypeScript/GUI, schema, test, and EN/JA doc slices). The worker implements and verifies the change.
-- **Design / Deep Trace / Independent Review & Challenger**: `gemini-4-neon-high` — for open-ended root-cause investigation, unresolved design or cross-component contract decisions, independent `challenger` / adversarial review passes, or when `hydrogen-high` gets stuck.
+- **Single-layer / Bounded Implementation, CLI/UI/SDK Extensions, Tests & Docs**: `gemini-4-hydrogen-high` — default when the contract, scope, and acceptance checks are already clear and the change stays within one layer or an established pattern (CLI flags, SDK helpers, UI/i18n tweaks, config/schema checks, tests, and EN/JA docs/skills). The worker implements and verifies the change.
+- **Design, Cross-layer Contracts, Parsers/State Machines & Challenger**: `gemini-4-neon-high` — for work starting from design or unresolved contract choices, changes spanning layer boundaries or subtle state/input invariants (parsers, wire/ABI/REST contracts, `Front` / controller state machines), root-cause traces, independent `challenger` / review passes, or when `hydrogen-high` gets stuck.
 - **High-risk / Complex Core**: `gemini-4-carbon-high` — only when truly needed (e.g., subtle C++ concurrency, object lifetime/shutdown ordering, tricky protocol invariants, or when `neon-high` gets stuck).
 
 ## Rules
