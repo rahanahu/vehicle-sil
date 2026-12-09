@@ -38,6 +38,7 @@ import {
   newest,
   runOf,
   sameData,
+  standsAt,
   statusOf,
   linkOf,
 } from './front-compose';
@@ -54,7 +55,15 @@ import {
   validateFrontWriteOptions,
   variableEditorBridge,
 } from './front-variable';
-import { isAbortSignalLike, type VariableRef, type VariableValue } from './variables';
+import {
+  currentValuesFrameGen,
+  isAbortSignalLike,
+  pausedSettlementFor,
+  readingFrameGenFor,
+  subscribeValuesSettlement,
+  type VariableRef,
+  type VariableValue,
+} from './variables';
 import { Readable, Writable, derived } from './values';
 
 export type { UntilOptions } from './front-types';
@@ -746,6 +755,334 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       }
     });
 
+  const waitCollectedSettled = (
+    entries: readonly {
+      key: string;
+      ref: VariableRef;
+      handle: ReturnType<Front['variable']>;
+    }[],
+    targetMs: number,
+    minFrameGen: number,
+    expectedRunId: string | null,
+    waitOptions?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<void> => {
+    if (entries.length === 0) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      if (closed) {
+        reject(
+          new ActionError(
+            'closed',
+            'the client was closed while waiting for collected values to settle',
+            'unknown',
+          ),
+        );
+        return;
+      }
+      const signal = waitOptions?.signal;
+      if (signal?.aborted) {
+        reject(
+          new ActionError(
+            'aborted',
+            'aborted while waiting for collected values to settle',
+            'unknown',
+          ),
+        );
+        return;
+      }
+      const timeoutMs = waitOptions?.timeoutMs ?? Math.max(answerTimeoutMs, 30_000);
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanups: (() => void)[] = [];
+      let unregisterClose: (() => void) | undefined;
+      const finish = (done: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unregisterClose?.();
+        unregisterClose = undefined;
+        for (const off of cleanups) off();
+        cleanups.length = 0;
+        signal?.removeEventListener('abort', onAbort);
+        done();
+      };
+      const onAbort = () =>
+        finish(() =>
+          reject(
+            new ActionError(
+              'aborted',
+              'aborted while waiting for collected values to settle',
+              'unknown',
+            ),
+          ),
+        );
+      const isEntrySettled = (entry: (typeof entries)[number]): boolean => {
+        const cond = entry.handle.get().condition;
+        if (cond.kind === 'paused') {
+          const reading = cond.reading;
+          const frameGen = readingFrameGenFor(low.variables, entry.ref);
+          if (
+            reading.simMs !== null &&
+            reading.simMs >= targetMs &&
+            (targetMs > 0 || (frameGen !== null && frameGen > minFrameGen))
+          ) {
+            return true;
+          }
+        }
+        const bucketPaused = pausedSettlementFor(low.variables, entry.ref);
+        if (
+          bucketPaused !== null &&
+          bucketPaused.simMs >= targetMs &&
+          bucketPaused.frameGen > minFrameGen
+        ) {
+          return true;
+        }
+        if (cond.kind === 'missing' || cond.kind === 'ended') {
+          return true;
+        }
+        if (
+          cond.kind === 'unavailable' &&
+          (cond.status === 'off' || cond.status === 'failed' || cond.status === 'ended')
+        ) {
+          return true;
+        }
+        if (cond.kind === 'stale' && cond.why === 'peer') {
+          return true;
+        }
+        return false;
+      };
+      const evaluate = () => {
+        if (settled) return;
+        const s = status.get();
+        if (s.link === 'rejected' || s.link === 'incompatible') {
+          finish(() => reject(new ActionError(s.link, s.problem?.message ?? s.link, 'refused')));
+          return;
+        }
+        if (s.link === 'offline') {
+          finish(() =>
+            reject(
+              new ActionError(
+                'offline',
+                s.problem?.message ??
+                  'the connection to the GUI server dropped while waiting for collected values to settle',
+                'unknown',
+              ),
+            ),
+          );
+          return;
+        }
+        const session = low.session.session.get();
+        if (
+          expectedRunId !== null &&
+          ((session !== null && session.id !== expectedRunId) ||
+            (s.run_id !== null && s.run_id !== expectedRunId))
+        ) {
+          finish(() =>
+            reject(
+              new ActionError(
+                'session-changed',
+                'another run replaced the sweep case run while waiting for collected values to settle',
+                'unknown',
+              ),
+            ),
+          );
+          return;
+        }
+        if (s.run === 'none' && s.link === 'online') {
+          finish(() =>
+            reject(
+              new ActionError(
+                'not-running',
+                'no run is active while waiting for collected values to settle',
+                'unknown',
+              ),
+            ),
+          );
+          return;
+        }
+        if (s.run === 'running') {
+          finish(() =>
+            reject(
+              new ActionError(
+                'not-paused',
+                'the simulation resumed before collected values settled at the paused time',
+                'unknown',
+              ),
+            ),
+          );
+          return;
+        }
+        if (s.run === 'crashed' || (s.run === 'ended' && session?.state === 'ended')) {
+          finish(() => resolve());
+          return;
+        }
+        if (entries.every(isEntrySettled)) {
+          finish(() => resolve());
+        }
+      };
+
+      for (const src of [status, low.session.session, low.variables.state]) {
+        cleanups.push(src.subscribe(evaluate));
+      }
+      cleanups.push(subscribeValuesSettlement(low.variables, evaluate));
+      for (const entry of entries) {
+        cleanups.push(entry.handle.subscribe(evaluate));
+      }
+      const cancelOnClose = () =>
+        finish(() =>
+          reject(
+            new ActionError(
+              'closed',
+              'the client was closed while waiting for collected values to settle',
+              'unknown',
+            ),
+          ),
+        );
+      waitCancelers.add(cancelOnClose);
+      unregisterClose = () => waitCancelers.delete(cancelOnClose);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      evaluate();
+      if (!settled) {
+        timer = setTimeout(
+          () =>
+            finish(() =>
+              reject(
+                new ActionError(
+                  'timeout',
+                  `timed out waiting for collected values to settle at ${targetMs} ms (${timeoutMs / 1000} s)`,
+                  'unknown',
+                ),
+              ),
+            ),
+          Math.min(timeoutMs, TIMER_MAX_MS),
+        );
+      }
+    });
+  };
+
+  const waitSessionFinalized = (
+    expectedRunId: string | null,
+    waitOptions?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (closed) {
+        reject(
+          new ActionError(
+            'closed',
+            'the client was closed while waiting for the run session to finalize',
+            'unknown',
+          ),
+        );
+        return;
+      }
+      const signal = waitOptions?.signal;
+      if (signal?.aborted) {
+        reject(
+          new ActionError(
+            'aborted',
+            'aborted while waiting for the run session to finalize',
+            'unknown',
+          ),
+        );
+        return;
+      }
+      const timeoutMs = waitOptions?.timeoutMs ?? Math.max(answerTimeoutMs, 30_000);
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanups: (() => void)[] = [];
+      let unregisterClose: (() => void) | undefined;
+      const finish = (done: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unregisterClose?.();
+        unregisterClose = undefined;
+        for (const off of cleanups) off();
+        cleanups.length = 0;
+        signal?.removeEventListener('abort', onAbort);
+        done();
+      };
+      const onAbort = () =>
+        finish(() =>
+          reject(
+            new ActionError(
+              'aborted',
+              'aborted while waiting for the run session to finalize',
+              'unknown',
+            ),
+          ),
+        );
+      const evaluate = () => {
+        if (settled) return;
+        const s = status.get();
+        if (s.link === 'rejected' || s.link === 'incompatible') {
+          finish(() => reject(new ActionError(s.link, s.problem?.message ?? s.link, 'refused')));
+          return;
+        }
+        if (s.link === 'offline') {
+          finish(() =>
+            reject(
+              new ActionError(
+                'offline',
+                s.problem?.message ??
+                  'the connection to the GUI server dropped before the run session finalized',
+                'unknown',
+              ),
+            ),
+          );
+          return;
+        }
+        const session = low.session.session.get();
+        if (expectedRunId !== null && session !== null && session.id !== expectedRunId) {
+          finish(() =>
+            reject(
+              new ActionError(
+                'session-changed',
+                'another run replaced the sweep case run before finalization completed',
+                'unknown',
+              ),
+            ),
+          );
+          return;
+        }
+        if (s.link === 'online' && (session?.state === 'ended' || s.run === 'crashed')) {
+          finish(() => resolve());
+        }
+      };
+
+      for (const src of [status, low.session.session]) {
+        cleanups.push(src.subscribe(evaluate));
+      }
+      const cancelOnClose = () =>
+        finish(() =>
+          reject(
+            new ActionError(
+              'closed',
+              'the client was closed while waiting for the run session to finalize',
+              'unknown',
+            ),
+          ),
+        );
+      waitCancelers.add(cancelOnClose);
+      unregisterClose = () => waitCancelers.delete(cancelOnClose);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      evaluate();
+      if (!settled) {
+        timer = setTimeout(
+          () =>
+            finish(() =>
+              reject(
+                new ActionError(
+                  'timeout',
+                  `timed out waiting for the run session to finalize (${timeoutMs / 1000} s)`,
+                  'unknown',
+                ),
+              ),
+            ),
+          Math.min(timeoutMs, TIMER_MAX_MS),
+        );
+      }
+    });
+
   const isActiveRunState = (run: RunState): boolean =>
     run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
 
@@ -1027,7 +1364,11 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           let caseRunAck: RunAck | null = null;
           let startedThisCase = false;
           const caseUnsubs: (() => void)[] = [];
-          const collectedVars: { key: string; handle: ReturnType<Front['variable']> }[] = [];
+          const collectedVars: {
+            key: string;
+            ref: VariableRef;
+            handle: ReturnType<Front['variable']>;
+          }[] = [];
 
           const readCollected = (): Record<string, VariableValue> => {
             const out: Record<string, VariableValue> = {};
@@ -1051,7 +1392,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 const key = `${ref.peer}.${ref.name}`;
                 const handle = front.variable(ref);
                 caseUnsubs.push(handle.subscribe(() => undefined));
-                collectedVars.push({ key, handle });
+                collectedVars.push({ key, ref, handle });
               }
             }
             const mergedIntent: Intent = {
@@ -1097,14 +1438,39 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 : null;
               stagedAppliedPromise?.catch(() => undefined);
               await front.run.ready(waitOpts);
-              const runUntilPromise = withAbortSignal(
-                front.time.runUntil(item.runUntilMs, ownedRun ?? undefined),
-                signal,
-              );
-              if (stagedAppliedPromise) {
-                await Promise.all([runUntilPromise, stagedAppliedPromise]);
-              } else {
-                await runUntilPromise;
+              let minFrameGen = currentValuesFrameGen(low.variables);
+              const startedWhileHolding = isHolding(low.session.session.get());
+              let holdingGenUnsub: (() => void) | undefined;
+              if (startedWhileHolding && item.runUntilMs === 0) {
+                holdingGenUnsub = subscribeValuesSettlement(low.variables, () => {
+                  const sess = low.session.session.get();
+                  if (isHolding(sess) && sess?.lastCommand?.name !== 'run_until') {
+                    minFrameGen = Math.max(minFrameGen, currentValuesFrameGen(low.variables));
+                  }
+                });
+              }
+              try {
+                const runUntilPromise = withAbortSignal(
+                  front.time.runUntil(item.runUntilMs, ownedRun ?? undefined),
+                  signal,
+                );
+                if (stagedAppliedPromise) {
+                  await Promise.all([runUntilPromise, stagedAppliedPromise]);
+                } else {
+                  await runUntilPromise;
+                }
+              } finally {
+                holdingGenUnsub?.();
+              }
+              const targetMs = standsAt(low.session.session.get()) ?? item.runUntilMs;
+              if (collectedVars.length > 0) {
+                await waitCollectedSettled(
+                  collectedVars,
+                  targetMs,
+                  minFrameGen,
+                  caseRunId,
+                  waitOpts,
+                );
               }
               values = readCollected();
               if (item.measure) {
@@ -1120,8 +1486,11 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                   'unknown',
                 );
               }
-              await withAbortSignal(front.run.stop(), signal);
+              if (status.get().run !== 'ended' && status.get().run !== 'crashed') {
+                await withAbortSignal(front.run.stop(), signal);
+              }
               runResult = await front.run.done(waitOpts);
+              await waitSessionFinalized(caseRunId, waitOpts);
             } else {
               const pendingStagedOp = await startWithStagedParameters(mergedIntent, {
                 ...(caseFile !== undefined ? { file: caseFile } : {}),
@@ -1146,6 +1515,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               } else {
                 runResult = await front.run.done(waitOpts);
               }
+              await waitSessionFinalized(caseRunId, waitOpts);
               values = readCollected();
               if (item.measure) {
                 output = await withAbortSignal(

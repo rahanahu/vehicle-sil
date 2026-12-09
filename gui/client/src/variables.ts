@@ -22,7 +22,8 @@ import {
   runIdOf,
   text,
 } from './variables-types';
-import { WatchLimits, WatchRegistry } from './variables-watches';
+import { PausedSettlement, WatchLimits, WatchRegistry } from './variables-watches';
+export type { PausedSettlement } from './variables-watches';
 import { readOperation, readVariables } from './variables-wire';
 import { WriteTracker } from './variables-writes';
 
@@ -71,6 +72,8 @@ export {
   validateWriteWaitOptions,
 } from './variables-wire';
 
+const feedByState = new WeakMap<Readable<VariablesState>, VariablesFeed>();
+
 /**
  * ECU variables: list and state, value watches, writes and their results. No framework needed.
  */
@@ -78,10 +81,12 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   private instanceId: string | null = null;
   private epoch = 0;
   private lastValuesSimMs: number | null = null;
+  private settlementSeq = 0;
   private readonly stateValue: Writable<VariablesState>;
   private readonly operationsValue: Writable<readonly OperationView[]>;
   private readonly problemValue: Writable<WatchProblem | null>;
   private readonly valuesSimMsValue: Writable<number | null>;
+  private readonly settlementTickValue: Writable<number>;
   private readonly watches: WatchRegistry;
   private readonly writes: WriteTracker;
 
@@ -104,10 +109,12 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     this.operationsValue = new Writable<readonly OperationView[]>([], Object.is, onError);
     this.problemValue = new Writable<WatchProblem | null>(null, Object.is, onError);
     this.valuesSimMsValue = new Writable<number | null>(null, Object.is, onError);
+    this.settlementTickValue = new Writable<number>(0, Object.is, onError);
     this.state = this.stateValue.readonly();
     this.operations = this.operationsValue.readonly();
     this.watchProblem = this.problemValue.readonly();
     this.valuesSimMs = this.valuesSimMsValue.readonly();
+    feedByState.set(this.state, this);
     this.watches = new WatchRegistry({
       send: (message) => link.send(message),
       onError,
@@ -115,6 +122,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
       defaultWatchPeriodMs,
       clearProblem: () => this.problemValue.set(null),
       ...(onMinPeriodChange ? { onMinPeriodChange } : {}),
+      onSync: () => this.settlementTickValue.set(++this.settlementSeq),
     });
     this.writes = new WriteTracker({
       http,
@@ -245,6 +253,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   private receive(batch: readonly unknown[], current: () => boolean = () => true): void {
     const touched = new Set<string>();
     let touchedAll = false;
+    let sawValues = false;
     let operations: OperationView[] | null = null;
     let fresh: OperationView[] = [];
     // Apply the operation results received so far before the run changes (so settled results that arrived in the same
@@ -367,13 +376,17 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
         }
         case 'values': {
           if (runIdOf(message['run_id']) !== this.stateValue.get().session) break;
-          this.watches.takeValues(message, touched, (simMs) => {
-            if (this.lastValuesSimMs === null || simMs > this.lastValuesSimMs) {
-              this.lastValuesSimMs = simMs;
-              this.valuesSimMsValue.set(simMs);
-              this.writes.evaluateAllWaiters();
-            }
-          });
+          if (
+            this.watches.takeValues(message, touched, (simMs) => {
+              if (this.lastValuesSimMs === null || simMs > this.lastValuesSimMs) {
+                this.lastValuesSimMs = simMs;
+                this.valuesSimMsValue.set(simMs);
+                this.writes.evaluateAllWaiters();
+              }
+            })
+          ) {
+            sawValues = true;
+          }
           break;
         }
         case 'operation': {
@@ -406,6 +419,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     flush();
     if (current() && (touchedAll || touched.size > 0))
       this.watches.publish(touchedAll ? null : touched, current);
+    if (current() && sawValues) this.settlementTickValue.set(++this.settlementSeq);
   }
 
   /** Returns whether any state changed. Only the availability table changes: `peers` keeps its identity. */
@@ -554,4 +568,44 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   runEpoch(): number {
     return this.epoch;
   }
+
+  currentFrameGen(): number {
+    return this.watches.currentFrameGen();
+  }
+
+  readingFrameGen(ref: VariableRef): number | null {
+    return this.watches.readingFrameGen(ref);
+  }
+
+  pausedSettlementFor(ref: VariableRef): PausedSettlement | null {
+    return this.watches.pausedSettlementFor(ref);
+  }
+
+  subscribeSettlement(listener: () => void): () => void {
+    return this.settlementTickValue.subscribe(listener);
+  }
+}
+
+/** Internal helper: latest monotonic `values` frame generation received by `vars`. */
+export function currentValuesFrameGen(vars: ClientVariables): number {
+  return feedByState.get(vars.state)?.currentFrameGen() ?? 0;
+}
+
+/** Internal helper: generation of the `values` frame that last reported `ref` (null if none). */
+export function readingFrameGenFor(vars: ClientVariables, ref: VariableRef): number | null {
+  return feedByState.get(vars.state)?.readingFrameGen(ref) ?? null;
+}
+
+/** Internal helper: latest paused settlement for `ref`'s owning watch bucket (null while unsynced or unseen). */
+export function pausedSettlementFor(
+  vars: ClientVariables,
+  ref: VariableRef,
+): PausedSettlement | null {
+  return feedByState.get(vars.state)?.pausedSettlementFor(ref) ?? null;
+}
+
+/** Internal helper: subscribes to every `values` frame arrival and watch-sync completion on `vars`. */
+export function subscribeValuesSettlement(vars: ClientVariables, listener: () => void): () => void {
+  const feed = feedByState.get(vars.state);
+  return feed ? feed.subscribeSettlement(listener) : () => undefined;
 }

@@ -1060,6 +1060,7 @@ class RunManager:
             on_before_end=lambda v: (
                 None if session.discarded or self._on_variables_ending is None else self._on_variables_ending(v)
             ),
+            on_wake=lambda: None if session.discarded else self._on_variables_changed(),
         )
         variables.expect() if why_not is None else variables.set_off(why_not)
         session.variables = variables.summary

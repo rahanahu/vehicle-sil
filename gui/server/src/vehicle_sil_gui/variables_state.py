@@ -250,7 +250,10 @@ def merge_snapshot_reads(good: list[SnapshotInfo]) -> tuple[TimeInfo, dict[str, 
     for answer in good:
         samples.update(answer.samples)
     earliest = min((a.time for a in good), key=lambda t: t.now_ns)
-    standing = all(a.consistent and a.time.now_ns == earliest.now_ns for a in good)
+    standing = all(
+        a.consistent and (a.settled is not False) and a.time.now_ns == earliest.now_ns
+        for a in good
+    )
     return earliest, samples, standing
 
 
@@ -317,7 +320,7 @@ def build_values_message(
             "values": values if names is None else {n: values[n] for n in names if n in values},
         }
     moment = compute_watch_moment(plan, state=state, epoch=epoch, time=time)
-    watch.sent = (run_id, state_version, moment, sum(peer.version for peer, _ in plan))
+    watch.sent = (run_id, state_version, epoch, moment, sum(peer.version for peer, _ in plan))
     paused, sim_ms = moment
     return {"type": "values", "watch_id": watch.id, "run_id": run_id, "sim_ms": sim_ms,
             "paused": paused, "peers": out_peers}

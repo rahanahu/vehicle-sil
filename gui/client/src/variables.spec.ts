@@ -370,12 +370,13 @@ describe('variables', () => {
     // Two watches on the same variable make one subscription (additions and removals are sent once, together)
     expect(sent()).toEqual([{ type: 'watch', id: 1, variables: [ENGINE, SPEED], period_ms: 500 }]);
     // When a watch with a shorter interval arrives, the variable moves to the shorter subscription (requested intervals
-    // are rounded to the tiers)
+    // are rounded to the tiers) and the modified bucket rotates its watch id so in-flight frames cannot mis-settle it
     const c = client.variables.watch([ENGINE], { periodMs: 60 });
     await vi.advanceTimersByTimeAsync(0);
     expect(sent().slice(1)).toEqual([
       { type: 'watch', id: 2, variables: [ENGINE], period_ms: 50 },
-      { type: 'watch', id: 1, variables: [SPEED], period_ms: 500 },
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 3, variables: [SPEED], period_ms: 500 },
     ]);
     // Values reach every watch that observes the variable
     await deliver(values(2, 120, false, engine(110, 40)));
@@ -389,16 +390,17 @@ describe('variables', () => {
     c.close();
     c.close();
     await vi.advanceTimersByTimeAsync(0);
-    expect(sent().slice(3)).toEqual([
+    expect(sent().slice(4)).toEqual([
       { type: 'unwatch', id: 2 },
-      { type: 'watch', id: 1, variables: [ENGINE, SPEED], period_ms: 500 },
+      { type: 'unwatch', id: 3 },
+      { type: 'watch', id: 4, variables: [ENGINE, SPEED], period_ms: 500 },
     ]);
     a.close();
     b.close();
     await vi.advanceTimersByTimeAsync(0);
-    expect(sent().slice(5)).toEqual([{ type: 'unwatch', id: 1 }]);
+    expect(sent().slice(7)).toEqual([{ type: 'unwatch', id: 4 }]);
     // A stopped watch receives nothing more
-    await deliver(values(1, 300, false, engine(290, 50)));
+    await deliver(values(4, 300, false, engine(290, 50)));
     expect(a.values.get()['Engine']?.['engine.demand']?.value).toBe(40);
     expect(a.value(ENGINE)).toBeUndefined();
   });

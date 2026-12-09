@@ -139,6 +139,9 @@ class FakeControl:
         self.role = role
         self.has_snapshot = snapshot
         self.between_reads = None  # called by GetSnapshot after it read the time, before it reads the values
+        self.snapshot_settled: bool | None = None  # optional override for GetSnapshotReply.settled
+        self.snapshot_requests: list = []  # GetSnapshotRequests taken
+        self.snapshot_error = None  # optional callable(request, context) called at start of GetSnapshot
         self.max_snapshot_peers = 1024
         self.max_snapshot_bytes = 4 * 1024 * 1024
         self.last_step_ms: int | None = None  # the time the last step that ran began at
@@ -208,6 +211,9 @@ class FakeControl:
                 outer._enter("GetSnapshot", context)
                 if not outer.has_snapshot:
                     context.abort(grpc.StatusCode.UNIMPLEMENTED, "Method not implemented!")
+                outer.snapshot_requests.append(request)
+                if outer.snapshot_error is not None:
+                    outer.snapshot_error(request, context)
                 if len(request.peers) > outer.max_snapshot_peers:
                     context.abort(grpc.StatusCode.INVALID_ARGUMENT,
                                   f"at most {outer.max_snapshot_peers} peers in one request")
@@ -227,8 +233,10 @@ class FakeControl:
                             newer = newer or sample[0] > now_ns
                             values.append(outer.pb.PeerValues(peer=name, incarnation="1",
                                                               snapshot=outer._snapshot(name, sample)))
+                consistent = time.paused and not time.ended and not newer
+                settled = consistent if outer.snapshot_settled is None else outer.snapshot_settled
                 reply = outer.pb.GetSnapshotReply(time=time, values=values,
-                                                  consistent=time.paused and not time.ended and not newer)
+                                                  consistent=consistent, settled=settled)
                 if reply.ByteSize() > outer.max_snapshot_bytes:
                     context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
                                   f"the snapshot is larger than {outer.max_snapshot_bytes} bytes: ask for fewer peers")

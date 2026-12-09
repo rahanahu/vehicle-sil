@@ -46,8 +46,14 @@ interface Handle {
 interface Bucket {
   id: number;
   periodMs: number;
-  /** What was last requested from the server (JSON; not resent if unchanged). null: nothing requested. */
-  asked: string | null;
+  /** Canonical serialized target variables for this bucket (independent of `id`). null: nothing requested. */
+  askedKey: string | null;
+}
+
+/** Latest paused `values` frame observed for a watch bucket. */
+export interface PausedSettlement {
+  readonly simMs: number;
+  readonly frameGen: number;
 }
 
 export interface WatchLimits {
@@ -63,6 +69,7 @@ export interface WatchRegistryHost {
   defaultWatchPeriodMs: number;
   clearProblem: () => void;
   onMinPeriodChange?: (minPeriodMs: number | null) => void;
+  onSync?: () => void;
 }
 
 /**
@@ -73,12 +80,17 @@ export class WatchRegistry {
   private readonly handles = new Set<Handle>();
   private readonly buckets = new Map<number, Bucket>();
   private readonly readings = new Map<string, VariableReading>();
+  /** Latest `frameGen` when each variable key appeared in a `values` frame. */
+  private readonly readingFrameGens = new Map<string, number>();
+  /** Latest paused `values` frame received per server `watch_id`. */
+  private readonly pausedByWatchId = new Map<number, PausedSettlement>();
   /** Cached keys kept across a reconnect until a post-reconnect `values` sample arrives. */
   private readonly awaitingRefresh = new Set<string>();
   private readonly histories = new HistoryStore();
   /** Variables someone watches (null: a watch observes all). */
   private watched: Set<string> | null = new Set();
   private nextId = 1;
+  private frameGen = 0;
   private syncQueued = false;
 
   constructor(private readonly host: WatchRegistryHost) {}
@@ -90,18 +102,22 @@ export class WatchRegistry {
     const messages: unknown[] = [];
     for (const [periodMs, wanted] of this.wanted()) {
       const bucket = this.bucket(periodMs);
-      const message = this.watchMessage(bucket, wanted);
-      bucket.asked = JSON.stringify(message);
+      const { message, variablesKey } = this.watchPayload(bucket, wanted);
+      bucket.askedKey = variablesKey;
       messages.push(message);
     }
     for (const [periodMs, bucket] of this.buckets) {
-      if (!messages.some((m) => (m as { id: number }).id === bucket.id))
+      if (!messages.some((m) => (m as { id: number }).id === bucket.id)) {
         this.buckets.delete(periodMs);
+        this.pausedByWatchId.delete(bucket.id);
+      }
     }
+    this.host.onSync?.();
     return messages;
   }
 
   markAwaitingRefresh(): void {
+    this.pausedByWatchId.clear();
     for (const key of this.readings.keys()) this.awaitingRefresh.add(key);
   }
 
@@ -111,6 +127,8 @@ export class WatchRegistry {
 
   clearReadingsAndHistories(): void {
     this.readings.clear();
+    this.readingFrameGens.clear();
+    this.pausedByWatchId.clear();
     this.awaitingRefresh.clear();
     this.histories.clear();
   }
@@ -126,12 +144,38 @@ export class WatchRegistry {
     return this.awaitingRefresh.has(keyOf(ref.peer, ref.name));
   }
 
-  takeValues(message: Fields, touched: Set<string>, onSimMs: (simMs: number) => void): void {
+  currentFrameGen(): number {
+    return this.frameGen;
+  }
+
+  readingFrameGen(ref: VariableRef): number | null {
+    return this.readingFrameGens.get(keyOf(ref.peer, ref.name)) ?? null;
+  }
+
+  pausedSettlementFor(ref: VariableRef): PausedSettlement | null {
+    if (this.syncQueued) return null;
+    const periodMs = this.owningPeriodFor(keyOf(ref.peer, ref.name));
+    if (periodMs === null) return null;
+    const bucket = this.buckets.get(periodMs);
+    if (!bucket || bucket.askedKey === null) return null;
+    return this.pausedByWatchId.get(bucket.id) ?? null;
+  }
+
+  takeValues(message: Fields, touched: Set<string>, onSimMs: (simMs: number) => void): boolean {
     const peers = message['peers'];
-    if (!isObject(peers)) return;
+    if (!isObject(peers)) return false;
+    const gen = ++this.frameGen;
     const simMs = numberOrNull(message['sim_ms']);
     if (simMs !== null) onSimMs(simMs);
     const paused = message['paused'] === true;
+    const watchId = numberOrNull(message['watch_id']);
+    if (watchId !== null) {
+      if (paused && simMs !== null) {
+        this.pausedByWatchId.set(watchId, { simMs, frameGen: gen });
+      } else {
+        this.pausedByWatchId.delete(watchId);
+      }
+    }
     for (const [peer, entry] of Object.entries(peers)) {
       if (!isObject(entry) || !isObject(entry['values'])) continue;
       const sampleMs = numberOrNull(entry['sample_ms']) ?? 0;
@@ -143,6 +187,7 @@ export class WatchRegistry {
         const key = keyOf(peer, name);
         // Do not keep variables nobody watches (values arriving right after a stop, extras of an "all" subscription)
         if (this.watched !== null && !this.watched.has(key)) continue;
+        this.readingFrameGens.set(key, gen);
         const refreshed = this.awaitingRefresh.delete(key);
         const before = this.readings.get(key);
         if (
@@ -160,6 +205,7 @@ export class WatchRegistry {
         this.histories.record(key, sampleMs, value);
       }
     }
+    return true;
   }
 
   /** Rebuilds values of the watches that observe the changed variables (all watches if touched is null). */
@@ -234,13 +280,14 @@ export class WatchRegistry {
 
   resyncWatches(): void {
     this.syncQueued = false;
+    this.pausedByWatchId.clear();
     const wanted = this.wanted();
     for (const [periodMs, bucket] of [...this.buckets]) {
       if (!wanted.has(periodMs)) {
         this.buckets.delete(periodMs);
-        if (bucket.asked !== null) this.host.send({ type: 'unwatch', id: bucket.id });
+        if (bucket.askedKey !== null) this.host.send({ type: 'unwatch', id: bucket.id });
       } else {
-        bucket.asked = null;
+        bucket.askedKey = null;
       }
     }
     this.sync();
@@ -299,9 +346,27 @@ export class WatchRegistry {
     for (const key of this.readings.keys()) {
       if (!seen.has(key)) {
         this.readings.delete(key);
+        this.readingFrameGens.delete(key);
         this.awaitingRefresh.delete(key);
       }
     }
+  }
+
+  /** Returns the period bucket that owns `key` under the same rules as `wanted()`, or null if unwatched. */
+  private owningPeriodFor(key: string): number | null {
+    let allPeriod: number | null = null;
+    let keyPeriod: number | null = null;
+    for (const handle of this.handles) {
+      if (handle.keys === null) {
+        allPeriod = allPeriod === null ? handle.periodMs : Math.min(allPeriod, handle.periodMs);
+      } else if (handle.keys.has(key)) {
+        keyPeriod = keyPeriod === null ? handle.periodMs : Math.min(keyPeriod, handle.periodMs);
+      }
+    }
+    if (allPeriod !== null && (keyPeriod === null || allPeriod <= keyPeriod)) {
+      return allPeriod;
+    }
+    return keyPeriod;
   }
 
   /**
@@ -338,27 +403,32 @@ export class WatchRegistry {
   private bucket(periodMs: number): Bucket {
     let bucket = this.buckets.get(periodMs);
     if (!bucket) {
-      bucket = { id: this.nextId++, periodMs, asked: null };
+      bucket = { id: this.nextId++, periodMs, askedKey: null };
       this.buckets.set(periodMs, bucket);
     }
     return bucket;
   }
 
-  private watchMessage(bucket: Bucket, wanted: Set<string> | null): unknown {
-    const message = (variables: unknown) => ({
+  private watchPayload(
+    bucket: Bucket,
+    wanted: Set<string> | null,
+  ): { message: unknown; variablesKey: string } {
+    const make = (variables: unknown) => ({
       type: 'watch',
       id: bucket.id,
       variables,
       period_ms: bucket.periodMs,
     });
-    if (wanted === null) return message('all');
-    const named = message(
-      [...wanted].sort().map((key) => {
-        const cut = key.indexOf('\u0000');
-        return { peer: key.slice(0, cut), name: key.slice(cut + 1) };
-      }),
-    );
-    return utf8Length(JSON.stringify(named)) > WATCH_MESSAGE_BYTES ? message('all') : named;
+    if (wanted === null) return { message: make('all'), variablesKey: '"all"' };
+    const list = [...wanted].sort().map((key) => {
+      const cut = key.indexOf('\u0000');
+      return { peer: key.slice(0, cut), name: key.slice(cut + 1) };
+    });
+    const named = make(list);
+    if (utf8Length(JSON.stringify(named)) > WATCH_MESSAGE_BYTES) {
+      return { message: make('all'), variablesKey: '"all"' };
+    }
+    return { message: named, variablesKey: JSON.stringify(list) };
   }
 
   /** After watches were added or removed, brings the server subscriptions in line, once for all changes. */
@@ -377,16 +447,26 @@ export class WatchRegistry {
     for (const [periodMs, bucket] of [...this.buckets]) {
       if (wanted.has(periodMs)) continue;
       this.buckets.delete(periodMs);
-      if (bucket.asked !== null) this.host.send({ type: 'unwatch', id: bucket.id });
+      this.pausedByWatchId.delete(bucket.id);
+      if (bucket.askedKey !== null) this.host.send({ type: 'unwatch', id: bucket.id });
     }
     for (const [periodMs, keys] of wanted) {
       const bucket = this.bucket(periodMs);
-      const message = this.watchMessage(bucket, keys);
-      const asked = JSON.stringify(message);
-      if (asked === bucket.asked) continue;
-      bucket.asked = asked;
+      const { variablesKey } = this.watchPayload(bucket, keys);
+      if (variablesKey === bucket.askedKey) continue;
+      if (bucket.askedKey !== null) {
+        // Rotate bucket id so in-flight `values` frames from the previous variable set cannot
+        // falsely satisfy paused settlement for newly added variables.
+        const oldId = bucket.id;
+        this.pausedByWatchId.delete(oldId);
+        this.host.send({ type: 'unwatch', id: oldId });
+        bucket.id = this.nextId++;
+      }
+      const { message } = this.watchPayload(bucket, keys);
+      bucket.askedKey = variablesKey;
       this.host.clearProblem(); // Requested again: the earlier refusal no longer applies
       this.host.send(message);
     }
+    this.host.onSync?.();
   }
 }

@@ -133,7 +133,8 @@ class Variables:
     def __init__(self, run_id: str, emit: Callable[[list[dict]], object], *, limits: Limits | None = None,
                  ending: Callable[[], bool] = lambda: False, secret: str | None = None,
                  expected_peers: int = 0,
-                 on_before_end: Callable[[Variables], object] | None = None):
+                 on_before_end: Callable[[Variables], object] | None = None,
+                 on_wake: Callable[[], object] | None = None):
         """emit(messages) sends messages to every screen. ending() says whether the run is ending (then a lost
         connection is the end, not a failure). secret: never shown in a reason (the source's token)."""
         self.run_id = str(run_id)
@@ -143,6 +144,7 @@ class Variables:
         self._secret = secret
         self._expected_peers = max(0, expected_peers)
         self._on_before_end = on_before_end
+        self._on_wake = on_wake
         self._synced = False
         self._run_active = False
         self.state = OFF
@@ -634,6 +636,8 @@ class Variables:
             self._epoch += 1
         if time.ended:
             self.read_last()
+        elif time.paused and self.state == READY and not self._closed and self._on_wake is not None:
+            self._on_wake()
 
     def unsettle(self) -> None:
         """A command that may end the standstill is on its way (this server passed it on): `paused` is not said
@@ -992,7 +996,7 @@ class Variables:
     def stamp(self, watch: Watch) -> object:
         """Changes when a `values` message for the watch would differ from the last one."""
         plan = self._plan(watch)
-        return (self.run_id, self.state_version, self._moment(plan), sum(peer.version for peer, _ in plan))
+        return (self.run_id, self.state_version, self._epoch, self._moment(plan), sum(peer.version for peer, _ in plan))
 
     def _moment(self, plan: list[tuple[_Peer, list[str] | None]]) -> tuple[bool, int | None]:
         """(`paused`, `sim_ms`) of a message with these peers: see the top of this file."""

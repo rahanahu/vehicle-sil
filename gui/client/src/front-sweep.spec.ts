@@ -1164,6 +1164,649 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(rig.front.status.get().run).toBe('running');
       expect(rig.front.status.get().run_id).toBe('2');
     });
+
+    it('waits for paused values at targetMs when pausedState(50) arrives before values(paused:true, sim_ms:50)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      let measuredValue: unknown = null;
+      const sweepPromise = rig.front.sweep(
+        [
+          {
+            name: 'settle-after-pause',
+            intent: { speed: 'max' },
+            runUntilMs: 50,
+            collect: ['Engine.speed'],
+            measure: (front) => {
+              measuredValue = front.variable('Engine.speed').get().value;
+              return measuredValue;
+            },
+          },
+        ],
+        { file: 'sim.yaml' },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(pausedState(1, 0), 1),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+        {
+          type: 'values',
+          watch_id: 1,
+          run_id: '1',
+          sim_ms: 0,
+          paused: true,
+          peers: { Engine: { sample_ms: 0, values: { speed: 200 } } },
+        },
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+
+      // Deliver pausedState(50) BEFORE values(paused:true, sim_ms:50) — real-world order.
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
+        event(pausedState(2, 50), 1),
+      );
+      await rig.turn();
+
+      // Must NOT have called stop-session or measure yet (stale value 200 must not be collected).
+      rig.http.expectNone('api/stop-session');
+      expect(measuredValue).toBeNull();
+
+      // Live (paused:false) intermediate frame at 50 ms must not satisfy paused settlement either.
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 50,
+        paused: false,
+        peers: { Engine: { sample_ms: 40, values: { speed: 900 } } },
+      });
+      await rig.turn();
+      rig.http.expectNone('api/stop-session');
+
+      // Settled paused frame arrives -> collects 1300, measures 1300, then stops.
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 50,
+        paused: true,
+        peers: { Engine: { sample_ms: 50, values: { speed: 1300 } } },
+      });
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver(endSession(1, true));
+
+      const results = await sweepPromise;
+      expect(results[0]).toMatchObject({
+        ok: true,
+        values: { 'Engine.speed': 1300 },
+        output: 1300,
+        error: null,
+      });
+    });
+
+    it('runUntilMs: 0 from pre-start hold waits for holding=false and post-step-0 values frame', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep(
+        [
+          {
+            name: 'step-zero',
+            intent: { speed: 'max' },
+            runUntilMs: 0,
+            collect: ['Engine.speed'],
+          },
+        ],
+        { file: 'sim.yaml' },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+        // Stale holding frame at sim_ms=0 with empty peers
+        {
+          type: 'values',
+          watch_id: 1,
+          run_id: '1',
+          sim_ms: 0,
+          paused: true,
+          peers: {},
+        },
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 0 });
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+
+      // In-flight holding values arriving before command(run_until) must also be ignored.
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 0,
+        paused: true,
+        peers: {},
+      });
+      await rig.turn();
+
+      // command(run_until, at_ms: 0) arrives while STILL holding -> must NOT resolve runUntil(0) prematurely!
+      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 0 }), 1));
+      await rig.turn();
+      rig.http.expectNone('api/stop-session');
+
+      // Launcher leaves holding after executing step 0 (holding: false, paused_at_ms: 0) -> still waits for post-step-0 values!
+      await rig.deliver(
+        event(
+          stateEvent(
+            3,
+            { phase: 'running', paused: true, holding: false, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+      );
+      await rig.turn();
+      rig.http.expectNone('api/stop-session');
+
+      // Post-step-0 values frame arrives -> resolves with step-0 value!
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 0,
+        paused: true,
+        peers: { Engine: { sample_ms: 0, values: { speed: 777 } } },
+      });
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver(endSession(1, true));
+
+      const results = await sweepPromise;
+      expect(results[0]).toMatchObject({
+        ok: true,
+        values: { 'Engine.speed': 777 },
+        error: null,
+      });
+    });
+
+    it('resolves unsampled peer (peers: {}) with null without hanging, while ignoring stale rotated watch_id frames', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      // Pre-existing watch at default period (id=1) so sweep's collect rotates bucket to id=2!
+      const stopExisting = rig.front.variable('Engine.other').subscribe(() => undefined);
+      await rig.turn();
+
+      const sweepPromise = rig.front.sweep(
+        [
+          {
+            name: 'unsampled-peer',
+            runUntilMs: 50,
+            collect: ['Engine.speed'],
+          },
+        ],
+        { file: 'sim.yaml' },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(pausedState(1, 0), 1),
+        readyVariablesMsg('1', [
+          { name: 'other', role: 'output' },
+          { name: 'speed', role: 'output' },
+        ]),
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
+        event(pausedState(2, 50), 1),
+      );
+      await rig.turn();
+
+      // In-flight frame carrying the OLD rotated watch_id=1 must NOT falsely settle Engine.speed!
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 50,
+        paused: true,
+        peers: {},
+      });
+      await rig.turn();
+      rig.http.expectNone('api/stop-session');
+
+      // Frame carrying the NEW rotated watch_id=2 with peers: {} settles the unsampled peer cleanly.
+      await rig.deliver({
+        type: 'values',
+        watch_id: 2,
+        run_id: '1',
+        sim_ms: 50,
+        paused: true,
+        peers: {},
+      });
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver(endSession(1, true));
+
+      const results = await sweepPromise;
+      expect(results[0]).toMatchObject({
+        ok: true,
+        values: { 'Engine.speed': null },
+        error: null,
+      });
+      stopExisting();
+    });
+
+    it('resolves missing variable without hanging', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep(
+        [{ name: 'missing-var', runUntilMs: 50, collect: ['Engine.nonexistent'] }],
+        { file: 'sim.yaml' },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(pausedState(1, 0), 1),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
+        event(pausedState(2, 50), 1),
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver(endSession(1, true));
+
+      const results = await sweepPromise;
+      expect(results[0]).toMatchObject({
+        ok: true,
+        values: { 'Engine.nonexistent': null },
+        error: null,
+      });
+    });
+
+    it('handles run ending or crashing during waitCollectedSettled without hanging or calling stop', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep(
+        [{ name: 'ends-while-settling', runUntilMs: 50, collect: ['Engine.speed'] }],
+        { file: 'sim.yaml' },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(pausedState(1, 0), 1),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
+        event(pausedState(2, 50), 1),
+      );
+      await rig.turn();
+
+      // Run crashes before paused values arrive -> resolves without hanging or sending stop-session.
+      await rig.deliver({
+        type: 'session',
+        session: summary(
+          {
+            state: 'ended',
+            result: null,
+            launcher: {
+              mode: 'cold',
+              pid: 1,
+              running: false,
+              process_alive: false,
+              exit_code: 139,
+              signal: 11,
+              silent_s: null,
+            },
+            allowed: serverAllowed(10, startOk, notRunning),
+          },
+          1,
+        ),
+      });
+
+      const results = await sweepPromise;
+      rig.http.expectNone('api/stop-session');
+      expect(results[0]).toMatchObject({
+        ok: false,
+        values: { 'Engine.speed': null },
+        error: null,
+      });
+      expect(results[0]!.result?.end).toBe('crashed');
+    });
+
+    it('rejects with ActionError(not-paused) if externally resumed during waitCollectedSettled', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front
+        .sweep([{ name: 'resumed-mid-settle', runUntilMs: 50, collect: ['Engine.speed'] }], {
+          file: 'sim.yaml',
+        })
+        .catch((e: unknown) => e);
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(pausedState(1, 0), 1),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
+        event(pausedState(2, 50), 1),
+      );
+      await rig.turn();
+
+      // Another client resumes the simulation while waitCollectedSettled is waiting.
+      await rig.deliver(event(stateEvent(3, { phase: 'running', paused: false }), 1));
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+
+      await expect(sweepPromise).resolves.toMatchObject({
+        code: 'not-paused',
+        outcome: 'unknown',
+      });
+    });
+
+    it('rejects with ActionError(session-changed) if replaced by another run during waitCollectedSettled', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front
+        .sweep([{ name: 'replaced-mid-settle', runUntilMs: 50, collect: ['Engine.speed'] }], {
+          file: 'sim.yaml',
+        })
+        .catch((e: unknown) => e);
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(pausedState(1, 0), 1),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
+        event(pausedState(2, 50), 1),
+      );
+      await rig.turn();
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', allowed: serverAllowed(5, alreadyRunning) }, 2),
+      });
+      await rig.turn();
+
+      await expect(sweepPromise).resolves.toMatchObject({
+        code: 'session-changed',
+        outcome: 'unknown',
+      });
+      rig.http.expectNone('api/stop-session');
+    });
+
+    it('rejects on AbortSignal and timeoutMs during waitCollectedSettled with zero subscription leaks', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      // 1) AbortSignal during waitCollectedSettled
+      const ac = new AbortController();
+      const abortedPromise = rig.front
+        .sweep([{ name: 'abort-settle', runUntilMs: 50, collect: ['Engine.speed'] }], {
+          file: 'sim.yaml',
+          signal: ac.signal,
+        })
+        .catch((e: unknown) => e);
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(pausedState(1, 0), 1),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+      );
+      await rig.turn();
+
+      const u1 = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const u1Id = (u1.request.body as { id: number }).id;
+      u1.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', u1Id, { at_ms: 50 }), 1),
+        event(pausedState(2, 50), 1),
+      );
+      await rig.turn();
+
+      ac.abort();
+      await expect(abortedPromise).resolves.toMatchObject({ code: 'aborted' });
+      const stop1 = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stop1.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver(endSession(1, true));
+      await rig.turn();
+      // Watch must have been unwatched (zero leaked subscriptions).
+      const sentAfterAbort = rig.socket.sent.filter(
+        (m) =>
+          (m as { type?: string }).type === 'watch' || (m as { type?: string }).type === 'unwatch',
+      );
+      expect(sentAfterAbort.at(-1)).toMatchObject({ type: 'unwatch' });
+
+      // 2) timeoutMs during waitCollectedSettled
+      const timeoutPromise = rig.front
+        .sweep([{ name: 'timeout-settle', runUntilMs: 50, collect: ['Engine.speed'] }], {
+          file: 'sim.yaml',
+          timeoutMs: 1000,
+        })
+        .catch((e: unknown) => e);
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 2) });
+      await rig.deliver(
+        event(pausedState(1, 0), 2),
+        readyVariablesMsg('2', [{ name: 'speed', role: 'output' }]),
+      );
+      await rig.turn();
+
+      const u2 = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      const u2Id = (u2.request.body as { id: number }).id;
+      u2.flush({ accepted: true });
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', u2Id, { at_ms: 50 }), 2),
+        event(pausedState(2, 50), 2),
+      );
+      await vi.advanceTimersByTimeAsync(1100);
+
+      const stop2 = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stop2.flush({ instance: 'x', run_id: '2' });
+
+      await expect(timeoutPromise).resolves.toMatchObject({ code: 'timeout', outcome: 'unknown' });
+      await rig.turn();
+      const sentAfterTimeout = rig.socket.sent.filter(
+        (m) =>
+          (m as { type?: string }).type === 'watch' || (m as { type?: string }).type === 'unwatch',
+      );
+      expect(sentAfterTimeout.at(-1)).toMatchObject({ type: 'unwatch' });
+    });
+
+    it('else branch waits for session(state=ended) after event(result) so flushed values and timelineUrl are observed', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      let measuredValue: unknown = null;
+      let measuredTimeline: string | null = null;
+      const sweepPromise = rig.front.sweep(
+        [
+          {
+            name: 'run-to-end-flush',
+            intent: { speed: 'max' },
+            collect: ['Engine.speed'],
+            measure: (front) => {
+              measuredValue = front.variable('Engine.speed').get().value;
+              measuredTimeline = front.timelineUrl.get();
+              return measuredValue;
+            },
+          },
+        ],
+        { file: 'sim.yaml' },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver(
+        { type: 'session', session: summary({ phase: 'running' }, 1) },
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+        {
+          type: 'values',
+          watch_id: 1,
+          run_id: '1',
+          sim_ms: 10,
+          paused: false,
+          peers: { Engine: { sample_ms: 10, values: { speed: 100 } } },
+        },
+      );
+      await rig.turn();
+
+      // 1. Server delivers event(result) FIRST (session.state is still 'running', status.run becomes 'ended').
+      await rig.deliver(
+        event(
+          {
+            event: 'result',
+            seq: 2,
+            t_ms: 100,
+            result: {
+              vehicle_sil_run: 3,
+              result: 'passed',
+              ok: true,
+              end: 'completed',
+              message: 'Completed.',
+              scenario: null,
+              timing: null,
+              traffic: null,
+              check: null,
+              participants: [],
+              findings: [],
+            },
+          },
+          1,
+        ),
+      );
+      await rig.turn();
+
+      // Must NOT have read collected values or run measure yet!
+      expect(measuredValue).toBeNull();
+
+      // 2. Server flushes final values + variables(state='ended'), then sends session(state='ended', timeline_url).
+      await rig.deliver(
+        {
+          type: 'values',
+          watch_id: 1,
+          run_id: '1',
+          sim_ms: 100,
+          paused: false,
+          peers: { Engine: { sample_ms: 100, values: { speed: 2450 } } },
+        },
+        {
+          ...readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+          variables: {
+            ...readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]).variables,
+            state: 'ended' as const,
+          },
+        },
+        endSession(1, true),
+      );
+
+      const results = await sweepPromise;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        ok: true,
+        timelineUrl: 'api/timeline/1',
+        values: { 'Engine.speed': 2450 },
+        output: 2450,
+        error: null,
+      });
+      expect(measuredValue).toBe(2450);
+      expect(measuredTimeline).toBe('api/timeline/1');
+    });
   });
 
   describe('role: bridge outside surfacing', () => {

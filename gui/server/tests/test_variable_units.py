@@ -562,7 +562,9 @@ def test_a_command_passed_on_ends_paused_until_it_is_read_again() -> None:
         v.unsettle()
         assert message(v)["paused"] is False
         await v.refresh()  # read at once, not put off
-        assert source.reads == [["Engine"]] and message(v)["paused"] is True and v.stamp(watch) == watch.sent
+        # unsettle() bumped _epoch so a fresh values frame is emitted even when moment/version match
+        assert source.reads == [["Engine"]] and message(v)["paused"] is True and v.stamp(watch) != watch.sent
+        assert v.values_message(watch)["paused"] is True and v.stamp(watch) == watch.sent
         # The news of the time makes the next read find the step, without waiting.
         source.time, source.values["Engine"] = standing(110), sample(100, 10)
         v.on_time(standing(110))
@@ -1454,5 +1456,61 @@ def test_ready_waits_for_expected_peers_and_flushes_on_run_active(monkeypatch: p
         assert await until_async(lambda: asyncio.sleep(0, v3.state == "ready"), timeout=2.0)
         assert v3.state == "ready" and sent3[-1]["variables"]["peers"] == []
         await v3.close()
+
+    asyncio.run(main())
+
+
+def test_merge_snapshot_reads_settled_and_on_wake_transitions() -> None:
+    """merge_snapshot_reads requires settled is not False; Variables.on_time wakes on paused transitions."""
+    from vehicle_sil_gui.variables_state import merge_snapshot_reads
+
+    t = TimeInfo(50 * MS, True, True, False)
+    _, _, standing_true = merge_snapshot_reads([SnapshotInfo(t, {"Engine": None}, True, settled=True)])
+    _, _, standing_none = merge_snapshot_reads([SnapshotInfo(t, {"Engine": None}, True, settled=None)])
+    _, _, standing_false = merge_snapshot_reads([SnapshotInfo(t, {"Engine": None}, True, settled=False)])
+    assert standing_true is True
+    assert standing_none is True
+    assert standing_false is False
+
+    wakes = 0
+
+    def on_wake() -> None:
+        nonlocal wakes
+        wakes += 1
+
+    async def main() -> None:
+        nonlocal wakes
+        v = Variables("run-wake", lambda _msgs: None, on_wake=on_wake)
+        v.expect()
+        src = Scripted()
+        v.connect(src)
+        # Before READY: paused time does not spuriously wake (on_synced wakes via variables message).
+        v.on_time(TimeInfo(0, True, False, False))
+        assert wakes == 0
+        v.on_peers([PeerInfo("Engine", "1", True, SCHEMA)], [])
+        v.on_synced()
+        assert v.state == "ready"
+
+        # Duplicate paused time does not wake.
+        v.on_time(TimeInfo(0, True, False, False))
+        assert wakes == 0
+
+        # Coalesced holding -> step 0 (running False -> True while still paused at 0) wakes.
+        v.on_time(TimeInfo(0, True, True, False))
+        assert wakes == 1
+
+        # Running (paused=False) does not wake.
+        v.on_time(TimeInfo(10 * MS, False, True, False))
+        assert wakes == 1
+
+        # Transition paused False -> True wakes.
+        v.on_time(TimeInfo(50 * MS, True, True, False))
+        assert wakes == 2
+
+        # New paused now_ns wakes.
+        v.on_time(TimeInfo(100 * MS, True, True, False))
+        assert wakes == 3
+
+        await v.close()
 
     asyncio.run(main())
