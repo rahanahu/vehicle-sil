@@ -85,7 +85,7 @@ TEST_CASE(init_generates_valid_yaml_1_2_for_all_six_kinds)
         {launch::InitKind::Codec, "codec", "codec.yaml", "vehicle_sil_codec: 1\n",
          "schema/codec.schema.json"},
         {launch::InitKind::Dashboard, "dashboard", "simulation.dashboard.yaml", "vehicle_sil_dashboard: 2\n",
-         "gui/protocol/dashboard.schema.json"},
+         "schema/dashboard.schema.json"},
         {launch::InitKind::Project, "project", "vehicle-sil.yaml", "vehicle_sil_project: 2\n",
          "schema/project.schema.json"},
     };
@@ -145,6 +145,8 @@ TEST_CASE(init_generates_valid_yaml_1_2_for_all_six_kinds)
         }
         else if (c.kind == launch::InitKind::Codec)
         {
+            CHECK(text.find("# namespace: my_ecu::messages  # optional: C++ namespace for j1939_codegen\n") !=
+                  std::string::npos);
             const auto doc = config::parse_codec_yaml_to_document(text, c.default_name);
             CHECK(doc.ok());
             CHECK(doc.document.has_value());
@@ -186,6 +188,25 @@ TEST_CASE(init_creates_nested_directories_adjusts_schema_depth_and_guards_overwr
     CHECK(replaced.ok());
     CHECK(replaced.status == launch::InitStatus::Created);
     CHECK(read_text(target).find("vehicle_sil_scenario: 2\n") != std::string::npos);
+}
+
+TEST_CASE(init_dashboard_subdirectory_uses_relative_schema_path)
+{
+    TempDir work("dashboard_subdir");
+
+    launch::InitRequest req;
+    req.kind = launch::InitKind::Dashboard;
+    req.path = "dashboards/main.dashboard.yaml";
+    req.working_directory = work.path;
+
+    const launch::InitResult created = launch::run_init(req);
+    CHECK(created.ok());
+    CHECK(created.path == "dashboards/main.dashboard.yaml");
+    const std::string text = read_text(work.path / "dashboards" / "main.dashboard.yaml");
+    CHECK(text.rfind("# yaml-language-server: $schema=../schema/dashboard.schema.json\n", 0) == 0);
+    CHECK(text.find("vehicle_sil_dashboard: 2\n") != std::string::npos);
+    const auto contract = config::detail::parse_yaml_contract_yaml(text);
+    CHECK(contract.ok());
 }
 
 TEST_CASE(init_confines_output_strictly_under_working_directory)

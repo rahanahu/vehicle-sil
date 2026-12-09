@@ -26,6 +26,8 @@ Each owned YAML file must declare its root format version as an exact unquoted i
 | GUI dashboard (`*.dashboard.yaml`) | `vehicle_sil_dashboard: 2` | [gui/protocol/dashboard.schema.json](../gui/protocol/dashboard.schema.json) | [gui.md](gui.md#dashboard-files) |
 | CAN / J1939 Codec definition | `vehicle_sil_codec: 1` | [schema/codec.schema.json](../schema/codec.schema.json) | [j1939-codec.md](j1939-codec.md) |
 
+In this repository, the canonical dashboard schema is [gui/protocol/dashboard.schema.json](../gui/protocol/dashboard.schema.json); distribution templates, `get_tools.py` user workspaces, and `vehicle_sil_launch init --kind dashboard` place or reference it at `schema/dashboard.schema.json`.
+
 ```yaml
 # Example simulation configuration (vehicle_sil_simulation: 3)
 vehicle_sil_simulation: 3

@@ -811,6 +811,10 @@ TEST_CASE(cli_request_init_options_and_validation)
 
 TEST_CASE(cli_request_check_scenario_only_options_and_rejections)
 {
+    const std::string_view check_help = help_text(Subcommand::Check, false);
+    CHECK(contains(check_help, "(requires --scenario or --scenario-only)"));
+    CHECK(contains(check_help, "(requires --scenario or --scenario-only; repeatable)"));
+
     {
         const ParsedCheck parsed = build_check_request(parse_args(
             Subcommand::Check,
