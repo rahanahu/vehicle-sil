@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
 - **Setup-only vs in-step**: Call `j1939()`, `can()`, `lin_master()`, `lin_slave()`, `ethernet()`, `input()`, `output()`, `set_agent_options()`, `on_step()`, `every()`, `at()`, and `emplace()` only in construction before the run starts (`std::logic_error` afterwards). Call `send()`, `set_availability()`, and `log()` only inside a step (or a bus/timer callback).
 - **Step order at virtual time `now`**: (1) `before_step` per-bus gate writes (`ecu.bus.<net>.{connected,tx,rx}`), (2) bus receive + `on_frame`/`on_transmit`/`on_message`, (3) regular variable writes (`ecu.connected`, `input()`), (4) `on_step`, `every`, `at` in registration order, (5) LIN `step(now)`, (6) variable sampling (`on_step_end`), (7) bus transmit (`flush`).
 - **Destruction order**: LIN nodes → J1939 networks (parts first) → raw CAN → Ethernet → Agent → `emplace()`d objects (LIFO). Keep model structs as class members or `ecu.emplace<T>()` so handlers never dangle.
-- **Virtual time**: Use `vehicle_sil::SimTime` / `SimDuration` (`std::chrono::nanoseconds`), never `steady_clock` or `system_clock`. Received `TimedFrame::time` / `Message::time` is the **bus arrival timestamp** (`< now`), not the receiver's `now`.
+- **Virtual time**: Use `vehicle_sil::SimTime` / `SimDuration` (`std::chrono::nanoseconds`), never `steady_clock` or `system_clock`. Received CAN `TimedFrame::time` / J1939 `Message::time` is the **bus arrival timestamp** (`< now`), not the receiver's `now` (for LIN, see `LinReceivedFrame::header_time` in Section 7).
 
 ## 3. Variable declarations (`input`, `output`, `parameter`, `enum`)
 
@@ -85,6 +85,7 @@ ecu.output_enum("engine.fault_state", [this] { return state_; }, {{"ok", 0}, {"w
 ```
 
 - **Causality**: `input` (writable anytime via `set`/`ramp`/`wave`/`dither`), `parameter` (`VariableOptions{.parameter = true}`, writable **only** before step 0 / `at_ms: 0`, `CommandStatus::Rejected` afterwards), `output` (read-only).
+- **`VariableOptions` designated initializer order (`agent.hpp`)**: C++20 `-Wpedantic` rejects out-of-order designated initializers. Write fields strictly in declaration order: `.unit`, `.min`, `.max`, `.step`, `.description`, `.parameter`, `.availability` (for example, placing `.description` before `.min`/`.max` fails to compile under `-Wpedantic`).
 - **Allowed types**: `bool`, signed integers up to 64-bit, unsigned integers up to 32-bit (64-bit unsigned is rejected at compile time), and floating-point (`double`/`float`).
 - **Functional `input(name, get, set, opts)`**: throwing in `set` rejects the write (`CommandStatus::Rejected`).
 - **Sampling**: Default `AgentOptions::sample_period` is `10 ms`; call `ecu.set_agent_options({.sample_period = ...})` **before** the first `input()`/`output()`/`agent()`. Scenarios pass `--sample-every-step` automatically when reading variables.
@@ -135,6 +136,12 @@ messages:
 
 - Follow YAML 1.2 Core: lowercase `0x` hex, no `010`/`0o`/`0b`/`1_000`/`<<`/anchors, quote `"on"`/`"off"` if used as strings (or enum keys), omit unused optional fields instead of `null`, use rational strings like `"1/8"` for exact scaling.
 - Include generated `<stem>.hpp` and use `codec::attach_sender<EngineStatus>(node, 20ms, fill)`, `codec::on_message<SpeedRequest>(node, fn)`, `codec::send(node, msg, dst)`, `codec::decode<M>(msg)`, or `M::decode(monitor.data())`. Signals initialize to Not Available (`value()` returns `std::optional`).
+- **Generated `values` enum types (`j1939_codegen.py`)**: A signal with `values:` generates a scoped `enum class` inside the message struct using `PascalCase` of the signal name (`Msg::SignalPascalCase::enumerator`, keeping enumerator spellings as written). For example, `name: state` in `EngineStatus` generates `EngineStatus::State::running`, and `name: engine_state` generates `EngineStatus::EngineState`:
+  ```cpp
+  EngineStatus msg;
+  msg.engine_state.set(EngineStatus::EngineState::running);
+  if (msg.engine_state.value() == EngineStatus::EngineState::running) { /* ... */ }
+  ```
 
 ## 7. LIN (`vehicle_sil::lin`) and SIL Kit determinism invariant
 
@@ -145,9 +152,11 @@ master.on_result([&](const lin::LinScheduleResult& r) { /* handle r.status == Li
 ecu.on_step([&](SimTime) { master.set_frame_data(kCmd, std::array{val}); });
 
 auto& slave = ecu.lin_slave("Door", {.subscriptions = {kCmd}});
-slave.on_frame([&](const lin::LinReceivedFrame& f) { /* read f.data */ });
+slave.on_frame([&](const lin::LinReceivedFrame& f) { /* read f.header_time, f.id, f.data */ });
 ecu.on_step([&](SimTime now) { slave.set_response(now, kStatus, std::array{resp}); }); // only headers > now
 ```
+
+- **Received timestamp (`LinReceivedFrame::header_time`)**: `LinReceivedFrame` (`lin_types.hpp`) stores the header timestamp in `f.header_time` (not `f.time`).
 
 - **SIL Kit determinism invariant (`D < S`)**: Every responding slave's ECU step size `D` **must be strictly less than** the LIN slot length `S` (`step < slot_length`), so the slave response arrives before the master's next slot step at `T + S` (`lin-slave-step-not-less-than-slot` check warning if violated). Master slot length must be a positive multiple of the master's step size.
 - **No slave-to-slave**: Only subscribe slaves to master-published frame IDs; slave-to-slave responses are unsupported and non-deterministic on SIL Kit. Diagnostic frames `0x3C`/`0x3D` use `send_master_request()` / `set_slave_response(now, data)`.
