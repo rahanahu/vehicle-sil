@@ -440,11 +440,12 @@ def descendants(pid: int, *, _proc_root: os.PathLike = "/proc") -> List[int]:
     return out
 
 
-def _listening_inodes() -> set:
+def _listening_inodes(_proc_root: os.PathLike | str = "/proc") -> set:
     inodes = set()
+    net_dir = pathlib.Path(_proc_root) / "net"
     for name in ("tcp", "tcp6"):
         try:
-            lines = pathlib.Path(f"/proc/net/{name}").read_text().splitlines()[1:]
+            lines = (net_dir / name).read_text().splitlines()[1:]
         except OSError:
             continue
         for line in lines:
@@ -476,7 +477,7 @@ def _normalize_fd_key(name: object) -> int | str:
     return int(text) if text.isdigit() else text
 
 
-def resources(pid: int, *, check_listen: bool = True, _proc_root: os.PathLike = "/proc") -> Optional[dict]:
+def resources(pid: int, *, check_listen: bool = True, _proc_root: os.PathLike | str = "/proc") -> Optional[dict]:
     """What the process `pid` holds now (Linux): descriptors, threads, RSS and anonymous memory (KiB),
     child processes, listening TCP sockets, and retained `fd_map`."""
     base = pathlib.Path(_proc_root) / str(pid)
@@ -507,7 +508,7 @@ def resources(pid: int, *, check_listen: bool = True, _proc_root: os.PathLike = 
         fd_map[key] = target
     listen = 0
     if check_listen and socket_inodes:
-        listening = _listening_inodes()
+        listening = _listening_inodes(_proc_root=_proc_root)
         listen = sum(1 for inode in socket_inodes if inode in listening)
     return {
         "fds": len(fds),
@@ -521,11 +522,14 @@ def resources(pid: int, *, check_listen: bool = True, _proc_root: os.PathLike = 
     }
 
 
+_FORMAT_RESOURCES_EXCLUDE = frozenset(("fd_map", "stable", "unstable_prev"))
+
+
 def format_resources(snapshot: Optional[Mapping]) -> dict:
-    """Return a compact scalar view of a `resources()` snapshot without `fd_map`."""
+    """Return a compact scalar view of a `resources()` snapshot without `fd_map` or stability metadata."""
     if not isinstance(snapshot, Mapping):
         return {}
-    return {k: v for k, v in snapshot.items() if k != "fd_map"}
+    return {k: v for k, v in snapshot.items() if k not in _FORMAT_RESOURCES_EXCLUDE}
 
 
 _RESOURCE_METRIC_KEYS = ("fds", "threads", "rss_kb", "anon_kb", "vm_kb", "descendants", "listen")
@@ -548,7 +552,7 @@ def _extract_fd_map(snapshot: Optional[Mapping]) -> Dict[int | str, str]:
 
 
 def _snapshot_tag(snapshot: Optional[Mapping], fd_map: Mapping, label: str) -> str:
-    if not isinstance(snapshot, Mapping):
+    if not isinstance(snapshot, Mapping) or not snapshot:
         return f"{label} [unavailable]"
     if "fd_map" not in snapshot and any(k in snapshot for k in _RESOURCE_METRIC_KEYS):
         return f"{label} [fds={snapshot.get('fds')}, no fd_map]"
@@ -635,16 +639,24 @@ def stable_resources(
     stable_keys = ("fds", "threads", "descendants", "listen", "fd_map")
     deadline = time.monotonic() + scaled(timeout)
     prev: Optional[dict] = None
+    prev_any: Optional[dict] = None
     while True:
         snap = resources(pid, check_listen=check_listen, _proc_root=_proc_root)
         if snap is not None and not _has_unobservable_fds(snap):
             if prev is not None and all(snap.get(k) == prev.get(k) for k in stable_keys):
-                return snap
+                return dict(snap, stable=True)
             prev = snap
         else:
             prev = None
         if time.monotonic() > deadline:
-            return snap
+            if snap is None:
+                return None
+            out = dict(snap, stable=False)
+            if prev_any is not None:
+                out["unstable_prev"] = prev_any
+            return out
+        if snap is not None:
+            prev_any = snap
         time.sleep(poll_interval)
 
 

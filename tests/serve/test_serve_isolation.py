@@ -461,6 +461,11 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                 srv.status(timeout=scaled(30.0))
                 idle = stable_resources(srv.process.pid)
                 self.assertIsNotNone(idle)
+                self.assertTrue(
+                    idle.get("stable"),
+                    f"resources did not stabilize at idle: {format_resources(idle)}\n"
+                    f"{format_fd_diff(idle.get('unstable_prev'), idle, before_label='idle_prev', after_label='idle_last')}",
+                )
                 self.assertFalse(
                     any(is_unobservable_fd(target) for target in idle["fd_map"].values()),
                     f"unobservable FDs at idle: {idle['fd_map']}",

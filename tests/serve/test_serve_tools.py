@@ -355,7 +355,9 @@ class ResourceDiagnosticsTest(unittest.TestCase):
         with mock.patch("serve_support.resources", side_effect=snapshots), \
              mock.patch("serve_support.time.sleep"):
             out = stable_resources(4242, timeout=5.0, poll_interval=0.0)
-        self.assertEqual(out, steady)
+        self.assertEqual(out, {**steady, "stable": True})
+        self.assertNotIn("stable", format_resources(out))
+        self.assertNotIn("fd_map", format_resources(out))
 
     def test_stable_resources_preserves_persistent_fd_leak(self):
         leaked = {
@@ -371,7 +373,218 @@ class ResourceDiagnosticsTest(unittest.TestCase):
         with mock.patch("serve_support.resources", side_effect=[leaked, leaked]), \
              mock.patch("serve_support.time.sleep"):
             out = stable_resources(4242, timeout=5.0, poll_interval=0.0)
-        self.assertEqual(out, leaked)
+        self.assertEqual(out, {**leaked, "stable": True})
+
+    def test_stable_resources_timeout_oscillating_and_test_09_rejects(self):
+        import test_serve_isolation
+
+        state_a = {
+            "fds": 8,
+            "threads": 4,
+            "rss_kb": 100,
+            "anon_kb": 50,
+            "vm_kb": 200,
+            "descendants": 0,
+            "listen": 0,
+            "fd_map": {i: f"pipe:[{i}]" for i in range(8)},
+        }
+        state_b = {
+            "fds": 9,
+            "threads": 4,
+            "rss_kb": 100,
+            "anon_kb": 50,
+            "vm_kb": 200,
+            "descendants": 0,
+            "listen": 0,
+            "fd_map": {**{i: f"pipe:[{i}]" for i in range(8)}, 8: "/dev/null"},
+        }
+
+        def make_osc():
+            count = 0
+
+            def _osc(*_args, **_kwargs):
+                nonlocal count
+                count += 1
+                return state_a if count % 2 == 1 else state_b
+
+            return _osc
+
+        clock = iter([0.0, 0.0, 0.0, 0.0, 1e9])
+        with mock.patch("serve_support.resources", side_effect=make_osc()), \
+             mock.patch("serve_support.time.monotonic", side_effect=lambda: next(clock, 1e9)), \
+             mock.patch("serve_support.time.sleep"):
+            out = stable_resources(4242, timeout=0.05, poll_interval=0.01)
+
+        self.assertIsNotNone(out)
+        self.assertFalse(out["stable"])
+        self.assertEqual(out["fds"], 9)
+        self.assertEqual(out["unstable_prev"], state_a)
+        scalar = format_resources(out)
+        self.assertNotIn("fd_map", scalar)
+        self.assertNotIn("stable", scalar)
+        self.assertNotIn("unstable_prev", scalar)
+
+        class _FakeServe:
+            def __init__(self, *_args, env=None, **_kwargs):
+                self._env = env or {}
+                self.process = mock.Mock(pid=4242)
+                self.stderr_text = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def wait(self, *_args, **_kwargs):
+                return 4
+
+            def snapshot(self):
+                return [
+                    {
+                        "event": "result",
+                        "launcher_ends": True,
+                        "result": {"result": "usage", "message": "VEHICLE_SIL_TRACE requires run"},
+                    }
+                ]
+
+            def ready(self):
+                return {}
+
+            def status(self, **_kwargs):
+                return {}
+
+            def run_once(self, *_args, **_kwargs):
+                raise AssertionError("run_once must not run when idle fails to stabilize")
+
+        tc = test_serve_isolation.ServeIsolationAcceptanceTest("test_09_trace_refused_and_bounded_resources")
+        tc.launch = pathlib.Path("/bin/true")
+        clock_09 = iter([0.0, 0.0, 0.0, 0.0, 1e9])
+        with mock.patch.object(test_serve_isolation, "WINDOWS", False), \
+             mock.patch.object(test_serve_isolation, "Scratch"), \
+             mock.patch.object(test_serve_isolation, "fx"), \
+             mock.patch.object(test_serve_isolation, "Serve", side_effect=_FakeServe), \
+             mock.patch.object(test_serve_isolation, "stream_problems", return_value=[]), \
+             mock.patch("serve_support.resources", side_effect=make_osc()), \
+             mock.patch("serve_support.time.monotonic", side_effect=lambda: next(clock_09, 1e9)), \
+             mock.patch("serve_support.time.sleep"):
+            with self.assertRaises(AssertionError) as ctx:
+                tc.test_09_trace_refused_and_bounded_resources()
+
+        msg = str(ctx.exception)
+        self.assertIn("resources did not stabilize at idle", msg)
+        self.assertIn("idle_prev [8] -> idle_last [9]", msg)
+        self.assertIn("fd 8: /dev/null", msg)
+
+    def test_stable_resources_timeout_persistent_unobservable_and_none(self):
+        unobs_1 = {
+            "fds": 3,
+            "threads": 4,
+            "rss_kb": 100,
+            "anon_kb": 50,
+            "vm_kb": 200,
+            "descendants": 0,
+            "listen": 0,
+            "fd_map": {0: "/dev/null", 1: "pipe:[1]", 2: "<unobservable: ENOENT>"},
+        }
+        unobs_2 = {
+            "fds": 3,
+            "threads": 4,
+            "rss_kb": 100,
+            "anon_kb": 50,
+            "vm_kb": 200,
+            "descendants": 0,
+            "listen": 0,
+            "fd_map": {0: "/dev/null", 1: "pipe:[1]", 2: "<unobservable: EACCES>"},
+        }
+        clock = iter([0.0, 0.0, 1e9])
+        with mock.patch("serve_support.resources", side_effect=[unobs_1, unobs_2]), \
+             mock.patch("serve_support.time.monotonic", side_effect=lambda: next(clock, 1e9)), \
+             mock.patch("serve_support.time.sleep"):
+            out = stable_resources(4242, timeout=0.05, poll_interval=0.01)
+
+        self.assertIsNotNone(out)
+        self.assertFalse(out["stable"])
+        self.assertEqual(out["fd_map"][2], "<unobservable: EACCES>")
+        self.assertEqual(out["unstable_prev"], unobs_1)
+
+        clock_none = iter([0.0, 0.0, 1e9])
+        with mock.patch("serve_support.resources", side_effect=[unobs_1, None]), \
+             mock.patch("serve_support.time.monotonic", side_effect=lambda: next(clock_none, 1e9)), \
+             mock.patch("serve_support.time.sleep"):
+            out_none = stable_resources(4242, timeout=0.05, poll_interval=0.01)
+        self.assertIsNone(out_none)
+
+    def test_format_fd_diff_empty_dict_snapshot_reports_unavailable(self):
+        baseline = {"fds": 2, "fd_map": {0: "/dev/null", 1: "pipe:[1]"}}
+        diff_empty = format_fd_diff(baseline, {}, before_label="baseline", after_label="run_1")
+        self.assertIn("baseline [2] -> run_1 [unavailable]", diff_empty)
+        self.assertIn("+0 added, -2 removed, ~0 rebound, ?0 unobservable", diff_empty)
+
+        diff_none = format_fd_diff(baseline, None, before_label="baseline", after_label="after")
+        self.assertIn("baseline [2] -> after [unavailable]", diff_none)
+
+        zero_fds = {"fds": 0, "fd_map": {}}
+        diff_zero = format_fd_diff(baseline, zero_fds, before_label="baseline", after_label="after")
+        self.assertIn("baseline [2] -> after [0]", diff_zero)
+
+    def test_resources_check_listen_reads_custom_proc_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = pathlib.Path(tmp)
+            links = {
+                0: "/dev/null",
+                3: "socket:[987654321]",
+                4: "socket:[987654322]",
+                5: "socket:[111111111]",
+            }
+            fd_dir = self._make_proc(proc_root, 4242, links)
+            net_dir = proc_root / "net"
+            net_dir.mkdir(parents=True)
+            header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            (net_dir / "tcp").write_text(
+                header
+                + "   0: 0100007F:9C40 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 987654321 1 0\n"
+                + "   1: 0100007F:9C41 0100007F:9C42 01 00000000:00000000 00:00000000 00000000 1000 0 111111111 1 0\n",
+                encoding="utf-8",
+            )
+            (net_dir / "tcp6").write_text(
+                header
+                + "   0: 00000000000000000000000000000001:9C43 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 987654322 1 0\n",
+                encoding="utf-8",
+            )
+
+            real_readlink = os.readlink
+            orig_read_text = pathlib.Path.read_text
+            read_paths = []
+
+            def fake_readlink(path):
+                p = pathlib.Path(path)
+                if WINDOWS and p.parent == fd_dir:
+                    return links[int(p.name)]
+                return real_readlink(path)
+
+            def guarded_read_text(path_self, *args, **kwargs):
+                read_paths.append(path_self)
+                if path_self.as_posix().startswith("/proc"):
+                    raise AssertionError(f"must not read host /proc: {path_self}")
+                return orig_read_text(path_self, *args, **kwargs)
+
+            with mock.patch("serve_support.os.readlink", side_effect=fake_readlink), \
+                 mock.patch.object(pathlib.Path, "read_text", autospec=True, side_effect=guarded_read_text):
+                snap = resources(4242, check_listen=True, _proc_root=proc_root)
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap["listen"], 2)
+            self.assertIn(net_dir / "tcp", read_paths)
+            self.assertIn(net_dir / "tcp6", read_paths)
+
+            # Empty custom/net/tcp{,6} must yield listen=0 (never falling back to host /proc/net).
+            (net_dir / "tcp").write_text(header, encoding="utf-8")
+            (net_dir / "tcp6").write_text(header, encoding="utf-8")
+            with mock.patch("serve_support.os.readlink", side_effect=fake_readlink), \
+                 mock.patch.object(pathlib.Path, "read_text", autospec=True, side_effect=guarded_read_text):
+                snap_empty = resources(4242, check_listen=True, _proc_root=proc_root)
+            self.assertIsNotNone(snap_empty)
+            self.assertEqual(snap_empty["listen"], 0)
 
     def test_settled_resources_checks_fd_map_when_present_in_baseline(self):
         baseline = {
