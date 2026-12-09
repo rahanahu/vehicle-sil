@@ -376,6 +376,51 @@ class TimelineDiffCliFormattingTest(unittest.TestCase):
                     self.assertIn(snippet, text_standalone)
                 self.assertNotIn("None -> None", text_standalone)
 
+    def test_print_timeline_diff_standalone_bool_vs_int_in_expected_and_compared(self) -> None:
+        base = {
+            "vehicle_sil_timeline": 3,
+            "recorded_to_ms": 100.0,
+            "scenario": {"file": "s.yaml", "name": "t", "status": "failed", "failed_at_ms": 100.0},
+            "variables": [],
+            "series": [],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "expect",
+                    "status": "failed",
+                    "at_ms": 100.0,
+                    "code": "scenario-failed",
+                    "failure": {
+                        "at_ms": 100.0,
+                        "code": "scenario-failed",
+                        "writes": [],
+                        "write": None,
+                        "conditions": [
+                            {
+                                "condition": 0,
+                                "variable": "Ecu.x",
+                                "expected": [{"op": "eq", "value": False, "tolerance": None}],
+                                "actual": 9,
+                                "sample_ms": 100.0,
+                                "compared": [{"variable": "Ecu.y", "value": False, "sample_ms": 100.0}],
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        after = copy.deepcopy(base)
+        after["steps"][0]["failure"]["conditions"][0]["expected"][0]["value"] = 0
+        after["steps"][0]["failure"]["conditions"][0]["compared"][0]["value"] = 0
+
+        data = diff_timelines(base, after)
+        self.assertFalse(data["identical"])
+        text = _capture_print_diff(data)  # standalone reasons=None call
+        self.assertIn(
+            "cond[0] Ecu.x: expected [eq false] -> [eq 0] | compared [Ecu.y=false@100 ms] -> [Ecu.y=0@100 ms] (at 100 ms)",
+            text,
+        )
+
     def test_step_kind_and_code_change_and_null_scenario_code_formatting(self) -> None:
         before = copy.deepcopy(self.cases["ex1_actual_change_under_var_filter"]["before"])
         after = copy.deepcopy(before)

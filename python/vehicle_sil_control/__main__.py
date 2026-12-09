@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from ._cli_can import (
     fmt_j1939_id as _fmt_j1939,
@@ -521,6 +521,16 @@ def _print_timeline_export(report: Any, *, stream: Any) -> None:
 def _diff_field_changed_fallback(a: Any, b: Any) -> bool:
     if type(a) is bool or type(b) is bool:
         return not (type(a) is type(b) and a == b)
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        if a.keys() != b.keys():
+            return True
+        return any(_diff_field_changed_fallback(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return True
+        return any(_diff_field_changed_fallback(x, y) for x, y in zip(a, b))
+    if isinstance(a, (Mapping, list, tuple)) or isinstance(b, (Mapping, list, tuple)):
+        return True
     return bool(a != b)
 
 
