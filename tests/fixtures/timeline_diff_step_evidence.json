@@ -1,223 +1,339 @@
 {
   "description": "Shared Python/TypeScript regression fixtures for timeline diff step verdict and evidence comparison.",
+  "default_options": {
+    "atol": 1e-09,
+    "rtol": 0.0,
+    "variables": null,
+    "participants": null,
+    "exclude_wall_clock": true
+  },
+  "timelines": {
+    "failed_expect": {
+      "vehicle_sil_timeline": 3,
+      "vehicle_sil": "0.11.0",
+      "file": "simulation.yaml",
+      "variant": null,
+      "params": [],
+      "time_step_ms": 10,
+      "scenario": {
+        "file": "scenario.yaml",
+        "name": "evidence",
+        "status": "failed",
+        "over_at_ms": 100,
+        "end_ms": null,
+        "failed_at_ms": 100
+      },
+      "recorded_to_ms": 100,
+      "variables": [],
+      "steps": [
+        {
+          "index": 1,
+          "kind": "expect",
+          "text": "expect Ecu.x",
+          "status": "failed",
+          "start_ms": 100,
+          "at_ms": 100,
+          "end_ms": 100,
+          "code": "scenario-failed",
+          "failure": {
+            "at_ms": 100,
+            "code": "scenario-failed",
+            "conditions": [
+              {
+                "condition": 0,
+                "variable": "Ecu.x",
+                "expected": [
+                  {
+                    "op": "eq",
+                    "value": 10,
+                    "tolerance": null
+                  }
+                ],
+                "actual": 9,
+                "sample_ms": 100
+              }
+            ],
+            "writes": [],
+            "write": null
+          }
+        }
+      ],
+      "series": [],
+      "lines": [],
+      "findings": [],
+      "limits": {
+        "points_per_series": 100000,
+        "points_total": 1000000,
+        "dropped": []
+      }
+    },
+    "failed_expect_with_series": {
+      "vehicle_sil_timeline": 3,
+      "vehicle_sil": "0.11.0",
+      "file": "simulation.yaml",
+      "variant": null,
+      "params": [],
+      "time_step_ms": 10,
+      "scenario": {
+        "file": "scenario.yaml",
+        "name": "evidence",
+        "status": "failed",
+        "over_at_ms": 100,
+        "end_ms": null,
+        "failed_at_ms": 100
+      },
+      "recorded_to_ms": 100,
+      "variables": [
+        {
+          "name": "Ecu.x",
+          "participant": "Ecu",
+          "type": "real",
+          "recorded": true
+        },
+        {
+          "name": "Other.y",
+          "participant": "Other",
+          "type": "real",
+          "recorded": true
+        }
+      ],
+      "steps": [
+        {
+          "index": 1,
+          "kind": "expect",
+          "text": "expect Ecu.x",
+          "status": "failed",
+          "start_ms": 100,
+          "at_ms": 100,
+          "end_ms": 100,
+          "code": "scenario-failed",
+          "failure": {
+            "at_ms": 100,
+            "code": "scenario-failed",
+            "conditions": [
+              {
+                "condition": 0,
+                "variable": "Ecu.x",
+                "expected": [
+                  {
+                    "op": "eq",
+                    "value": 10,
+                    "tolerance": null
+                  }
+                ],
+                "actual": 9,
+                "sample_ms": 100
+              }
+            ],
+            "writes": [],
+            "write": null
+          }
+        }
+      ],
+      "series": [
+        {
+          "variable": "Ecu.x",
+          "source": "sampled",
+          "encoding": "changes",
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              100,
+              9
+            ]
+          ]
+        },
+        {
+          "variable": "Other.y",
+          "source": "sampled",
+          "encoding": "changes",
+          "points": [
+            [
+              0,
+              1
+            ],
+            [
+              100,
+              1
+            ]
+          ]
+        }
+      ],
+      "lines": [],
+      "findings": [],
+      "limits": {
+        "points_per_series": 100000,
+        "points_total": 1000000,
+        "dropped": []
+      }
+    },
+    "failed_write": {
+      "vehicle_sil_timeline": 3,
+      "vehicle_sil": "0.11.0",
+      "file": "simulation.yaml",
+      "variant": null,
+      "params": [],
+      "time_step_ms": 10,
+      "scenario": {
+        "file": "scenario.yaml",
+        "name": "write",
+        "status": "failed",
+        "over_at_ms": 40,
+        "end_ms": null,
+        "failed_at_ms": 40
+      },
+      "recorded_to_ms": 40,
+      "variables": [],
+      "steps": [
+        {
+          "index": 1,
+          "kind": "set",
+          "text": "set Body.mode; Body.level",
+          "status": "failed",
+          "start_ms": 40,
+          "at_ms": 40,
+          "end_ms": 40,
+          "code": "scenario-write",
+          "failure": {
+            "at_ms": 40,
+            "code": "scenario-write",
+            "conditions": [],
+            "writes": [
+              {
+                "variable": "Body.mode",
+                "at_ms": 40,
+                "value": 2,
+                "point": 0,
+                "applied": false,
+                "reason": "errA"
+              },
+              {
+                "variable": "Body.level",
+                "at_ms": 40,
+                "value": 13,
+                "point": 1,
+                "applied": false,
+                "reason": "errB"
+              }
+            ],
+            "write": 0
+          }
+        }
+      ],
+      "series": [],
+      "lines": [],
+      "findings": [],
+      "limits": {
+        "points_per_series": 100000,
+        "points_total": 1000000,
+        "dropped": []
+      }
+    },
+    "can_evidence_j1939": {
+      "vehicle_sil_timeline": 3,
+      "vehicle_sil": "0.11.0",
+      "file": "simulation.yaml",
+      "variant": null,
+      "params": [],
+      "time_step_ms": 10,
+      "scenario": {
+        "file": "scenario.yaml",
+        "name": "can",
+        "status": "passed",
+        "over_at_ms": 260,
+        "end_ms": null
+      },
+      "recorded_to_ms": 260,
+      "variables": [],
+      "steps": [
+        {
+          "index": 1,
+          "kind": "expect_can",
+          "text": "expect_can",
+          "status": "passed",
+          "start_ms": 0,
+          "at_ms": 260,
+          "end_ms": 260,
+          "code": null,
+          "failure": null,
+          "can_evidence": {
+            "network": "J1939_CAN",
+            "kind": "j1939",
+            "pgn": 61444,
+            "sa": 0,
+            "at_ms": 260,
+            "observable_at_ms": 260,
+            "matched_count": 1,
+            "signals": []
+          }
+        }
+      ],
+      "series": [],
+      "lines": [],
+      "findings": [],
+      "limits": {
+        "points_per_series": 100000,
+        "points_total": 1000000,
+        "dropped": []
+      }
+    },
+    "scenario_failure": {
+      "vehicle_sil_timeline": 3,
+      "vehicle_sil": "0.11.0",
+      "file": "simulation.yaml",
+      "variant": null,
+      "params": [],
+      "time_step_ms": 10,
+      "scenario": {
+        "file": "scenario.yaml",
+        "name": "dither",
+        "status": "failed",
+        "over_at_ms": 220,
+        "end_ms": null,
+        "failed_at_ms": 200,
+        "code": "scenario-write"
+      },
+      "recorded_to_ms": 220,
+      "variables": [],
+      "steps": [
+        {
+          "index": 1,
+          "kind": "set",
+          "text": "set",
+          "status": "passed",
+          "start_ms": 0,
+          "at_ms": 0,
+          "end_ms": 0,
+          "code": null,
+          "failure": null
+        }
+      ],
+      "series": [],
+      "lines": [],
+      "findings": [],
+      "limits": {
+        "points_per_series": 100000,
+        "points_total": 1000000,
+        "dropped": []
+      }
+    }
+  },
   "diff_cases": [
     {
       "id": "ex1_actual_change_under_var_filter",
       "description": "Actual failure value changes 9 -> 2 while variable filter selects only Other.y.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [
-          {
-            "name": "Ecu.x",
-            "participant": "Ecu",
-            "type": "real",
-            "recorded": true
-          },
-          {
-            "name": "Other.y",
-            "participant": "Other",
-            "type": "real",
-            "recorded": true
-          }
-        ],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [
-          {
-            "variable": "Ecu.x",
-            "source": "sampled",
-            "encoding": "changes",
-            "points": [
-              [
-                0,
-                0
-              ],
-              [
-                100,
-                9
-              ]
-            ]
-          },
-          {
-            "variable": "Other.y",
-            "source": "sampled",
-            "encoding": "changes",
-            "points": [
-              [
-                0,
-                1
-              ],
-              [
-                100,
-                1
-              ]
-            ]
-          }
-        ],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [
-          {
-            "name": "Ecu.x",
-            "participant": "Ecu",
-            "type": "real",
-            "recorded": true
-          },
-          {
-            "name": "Other.y",
-            "participant": "Other",
-            "type": "real",
-            "recorded": true
-          }
-        ],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 2,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [
-          {
-            "variable": "Ecu.x",
-            "source": "sampled",
-            "encoding": "changes",
-            "points": [
-              [
-                0,
-                0
-              ],
-              [
-                100,
-                2
-              ]
-            ]
-          },
-          {
-            "variable": "Other.y",
-            "source": "sampled",
-            "encoding": "changes",
-            "points": [
-              [
-                0,
-                1
-              ],
-              [
-                100,
-                1
-              ]
-            ]
-          }
-        ],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect_with_series",
+      "after_set": {
+        "steps[0].failure.conditions[0].actual": 2,
+        "series[0].points[1][1]": 2
       },
       "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
         "variables": [
           "Other.y"
-        ],
-        "participants": null,
-        "exclude_wall_clock": true
+        ]
       },
       "expected": {
         "identical": false,
@@ -277,130 +393,18 @@
     {
       "id": "ex2_expected_tolerance_change_under_large_atol",
       "description": "Expected tolerance change 0.1 -> 0.5 must be detected even with diff atol=1.0.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "near",
-                      "value": 10.0,
-                      "tolerance": 0.1
-                    }
-                  ],
-                  "actual": 9.2,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "before_set": {
+        "steps[0].failure.conditions[0].expected[0].op": "near",
+        "steps[0].failure.conditions[0].expected[0].value": 10.0,
+        "steps[0].failure.conditions[0].expected[0].tolerance": 0.1,
+        "steps[0].failure.conditions[0].actual": 9.2
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "near",
-                      "value": 10.0,
-                      "tolerance": 0.5
-                    }
-                  ],
-                  "actual": 9.2,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "after_set": {
+        "steps[0].failure.conditions[0].expected[0].tolerance": 0.5
       },
       "options": {
-        "atol": 1.0,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+        "atol": 1.0
       },
       "expected": {
         "identical": false,
@@ -460,136 +464,9 @@
     {
       "id": "ex3a_failure_write_index_change",
       "description": "Only failure.write index changes from 0 to 1 while writes[] entries are identical.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 0
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 1
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "base": "failed_write",
+      "after_set": {
+        "steps[0].failure.write": 1
       },
       "expected": {
         "identical": false,
@@ -622,136 +499,9 @@
     {
       "id": "ex3b_failure_write_point_only_ignored",
       "description": "Changing only failure.writes[0].point is ignored.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 0
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 5,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 0
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "base": "failed_write",
+      "after_set": {
+        "steps[0].failure.writes[0].point": 5
       },
       "expected": {
         "identical": true,
@@ -763,108 +513,9 @@
     {
       "id": "ex4a_j1939_sa_change",
       "description": "Same J1939 PGN with source address changing 0 -> 3.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 3,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "base": "can_evidence_j1939",
+      "after_set": {
+        "steps[0].can_evidence.sa": 3
       },
       "expected": {
         "identical": false,
@@ -926,112 +577,14 @@
     {
       "id": "ex4b_j1939_rts_cts_at_ms_change",
       "description": "RTS/CTS transfer completion at_ms changes 250 -> 255 while ack_at_ms and observable_at_ms stay 260.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "started_at_ms": 210,
-              "at_ms": 250,
-              "observable_at_ms": 260,
-              "ack_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "can_evidence_j1939",
+      "before_set": {
+        "steps[0].can_evidence.started_at_ms": 210,
+        "steps[0].can_evidence.at_ms": 250,
+        "steps[0].can_evidence.ack_at_ms": 260
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "started_at_ms": 210,
-              "at_ms": 255,
-              "observable_at_ms": 260,
-              "ack_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "after_set": {
+        "steps[0].can_evidence.at_ms": 255
       },
       "expected": {
         "identical": false,
@@ -1093,111 +646,15 @@
     {
       "id": "ex4c_can_evidence_seq_only_ignored",
       "description": "first_seq and last_seq differences (or presence on only one side) are ignored in can_evidence.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": [],
-              "first_seq": 42,
-              "last_seq": 45
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "can_evidence_j1939",
+      "before_set": {
+        "steps[0].can_evidence.first_seq": 42,
+        "steps[0].can_evidence.last_seq": 45
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
-      },
+      "after_delete": [
+        "steps[0].can_evidence.first_seq",
+        "steps[0].can_evidence.last_seq"
+      ],
       "expected": {
         "identical": true,
         "variables_total": 0,
@@ -1333,13 +790,6 @@
           "dropped": []
         }
       },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
-      },
       "expected": {
         "identical": true,
         "variables_total": 0,
@@ -1350,92 +800,9 @@
     {
       "id": "ex5b_scenario_failure_time_diff",
       "description": "All steps passed; out-of-step scenario.failed_at_ms changes 200 -> 220.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "dither",
-          "status": "failed",
-          "over_at_ms": 220,
-          "end_ms": null,
-          "failed_at_ms": 200,
-          "code": "scenario-write"
-        },
-        "recorded_to_ms": 220,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 0,
-            "end_ms": 0,
-            "code": null,
-            "failure": null
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "dither",
-          "status": "failed",
-          "over_at_ms": 220,
-          "end_ms": null,
-          "failed_at_ms": 220,
-          "code": "scenario-write"
-        },
-        "recorded_to_ms": 220,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 0,
-            "end_ms": 0,
-            "code": null,
-            "failure": null
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "base": "scenario_failure",
+      "after_set": {
+        "scenario.failed_at_ms": 220
       },
       "expected": {
         "identical": false,
@@ -1452,92 +819,9 @@
     {
       "id": "ex5c_scenario_failure_code_diff",
       "description": "All steps passed; out-of-step scenario.code changes scenario-write -> scenario-abort.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "dither",
-          "status": "failed",
-          "over_at_ms": 220,
-          "end_ms": null,
-          "failed_at_ms": 200,
-          "code": "scenario-write"
-        },
-        "recorded_to_ms": 220,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 0,
-            "end_ms": 0,
-            "code": null,
-            "failure": null
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "dither",
-          "status": "failed",
-          "over_at_ms": 220,
-          "end_ms": null,
-          "failed_at_ms": 200,
-          "code": "scenario-abort"
-        },
-        "recorded_to_ms": 220,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 0,
-            "end_ms": 0,
-            "code": null,
-            "failure": null
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "base": "scenario_failure",
+      "after_set": {
+        "scenario.code": "scenario-abort"
       },
       "expected": {
         "identical": false,
@@ -1554,130 +838,13 @@
     {
       "id": "ex6_actual_within_atol_with_expected_change",
       "description": "Expected changes 10 -> 12 while actual drift 9 -> 9.005 stays within atol=0.01.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 12,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9.005,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "after_set": {
+        "steps[0].failure.conditions[0].expected[0].value": 12,
+        "steps[0].failure.conditions[0].actual": 9.005
       },
       "options": {
-        "atol": 0.01,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+        "atol": 0.01
       },
       "expected": {
         "identical": false,
@@ -1737,125 +904,20 @@
     {
       "id": "ex7_can_evidence_ack_at_ms_omitted_vs_null",
       "description": "Omitted ack_at_ms matches explicit null ack_at_ms via reader compat normalization.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
+      "base": "can_evidence_j1939",
+      "before_set": {
+        "steps[0].can_evidence.signals": [
           {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": [
-                {
-                  "name": "EngineSpeed",
-                  "expected": "near 1800 ± 50",
-                  "actual": "1800 rpm",
-                  "state": "valid",
-                  "matched": true
-                }
-              ]
-            }
+            "name": "EngineSpeed",
+            "expected": "near 1800 \u00b1 50",
+            "actual": "1800 rpm",
+            "state": "valid",
+            "matched": true
           }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+        ]
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": [
-                {
-                  "name": "EngineSpeed",
-                  "expected": "near 1800 ± 50",
-                  "actual": "1800 rpm",
-                  "state": "valid",
-                  "matched": true
-                }
-              ],
-              "ack_at_ms": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "after_set": {
+        "steps[0].can_evidence.ack_at_ms": null
       },
       "expected": {
         "identical": true,
@@ -1913,62 +975,11 @@
           "dropped": []
         }
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "failed",
-            "start_ms": 0,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-timeout",
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "matched_count": 0,
-              "signals": [],
-              "at_ms": null,
-              "started_at_ms": null,
-              "observable_at_ms": null,
-              "ack_at_ms": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "after_set": {
+        "steps[0].can_evidence.at_ms": null,
+        "steps[0].can_evidence.started_at_ms": null,
+        "steps[0].can_evidence.observable_at_ms": null,
+        "steps[0].can_evidence.ack_at_ms": null
       },
       "expected": {
         "identical": true,
@@ -1980,109 +991,9 @@
     {
       "id": "can_evidence_started_at_eq_at_ms_normalized",
       "description": "started_at_ms equal to at_ms normalizes to omitted.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": [],
-              "started_at_ms": 260
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "base": "can_evidence_j1939",
+      "after_set": {
+        "steps[0].can_evidence.started_at_ms": 260
       },
       "expected": {
         "identical": true,
@@ -2176,94 +1087,9 @@
           "dropped": []
         }
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [
-          {
-            "name": "Engine.peer.speed",
-            "participant": "Engine",
-            "type": "real",
-            "recorded": true
-          }
-        ],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Engine.peer.speed",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Engine.peer.speed",
-                  "expected": [
-                    {
-                      "op": "ge",
-                      "value": 1.0,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 0.2,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [
-          {
-            "variable": "Engine.peer.speed",
-            "source": "sampled",
-            "encoding": "changes",
-            "points": [
-              [
-                0,
-                1.0
-              ],
-              [
-                100,
-                0.2
-              ]
-            ]
-          }
-        ],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "after_set": {
+        "steps[0].failure.conditions[0].actual": 0.2,
+        "series[0].points[1][1]": 0.2
       },
       "expected": {
         "identical": false,
@@ -2323,131 +1149,7 @@
     {
       "id": "expected_tolerance_null_and_failure_write_null",
       "description": "Nullable expected[].tolerance and failure.write accept null and self-compare identical.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
-      },
+      "base": "failed_expect",
       "expected": {
         "identical": true,
         "variables_total": 0,
@@ -2458,130 +1160,16 @@
     {
       "id": "bool_false_vs_int_zero_distinct",
       "description": "Boolean false and integer 0 are never equal in condition actual comparison.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": true,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": false,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "before_set": {
+        "steps[0].failure.conditions[0].expected[0].value": true,
+        "steps[0].failure.conditions[0].actual": false
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": true,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 0,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "after_set": {
+        "steps[0].failure.conditions[0].actual": 0
       },
       "options": {
-        "atol": 1.0,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+        "atol": 1.0
       },
       "expected": {
         "identical": false,
@@ -2760,11 +1348,7 @@
         }
       },
       "options": {
-        "atol": 0.0,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+        "atol": 0.0
       },
       "expected": {
         "identical": true,
@@ -2776,134 +1360,17 @@
     {
       "id": "compared_empty_null_and_expected_variable_null_normalized",
       "description": "Empty/null compared and null expected[].variable normalize to omitted.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null,
-                      "variable": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100,
-                  "compared": []
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "before_set": {
+        "steps[0].failure.conditions[0].expected[0].variable": null,
+        "steps[0].failure.conditions[0].compared": []
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100,
-                  "compared": null
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "after_set": {
+        "steps[0].failure.conditions[0].compared": null
       },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
-      },
+      "after_delete": [
+        "steps[0].failure.conditions[0].expected[0].variable"
+      ],
       "expected": {
         "identical": true,
         "variables_total": 0,
@@ -2914,146 +1381,21 @@
     {
       "id": "compared_rhs_value_diff",
       "description": "RHS compared[] value changes 10 -> 12 while actual and expected remain unchanged.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
+      "base": "failed_expect",
+      "before_set": {
+        "steps[0].failure.conditions[0].expected[0].value": null,
+        "steps[0].failure.conditions[0].expected[0].variable": "Ecu.target",
+        "steps[0].failure.conditions[0].actual": 5,
+        "steps[0].failure.conditions[0].compared": [
           {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": null,
-                      "variable": "Ecu.target",
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 5,
-                  "sample_ms": 100,
-                  "compared": [
-                    {
-                      "variable": "Ecu.target",
-                      "value": 10,
-                      "sample_ms": 100
-                    }
-                  ]
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
+            "variable": "Ecu.target",
+            "value": 10,
+            "sample_ms": 100
           }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+        ]
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": null,
-                      "variable": "Ecu.target",
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 5,
-                  "sample_ms": 100,
-                  "compared": [
-                    {
-                      "variable": "Ecu.target",
-                      "value": 12,
-                      "sample_ms": 100
-                    }
-                  ]
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "after_set": {
+        "steps[0].failure.conditions[0].compared[0].value": 12
       },
       "expected": {
         "identical": false,
@@ -3127,124 +1469,21 @@
     {
       "id": "can_evidence_signal_string_diff",
       "description": "Decoded CAN signal actual string and matched flag change.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
+      "base": "can_evidence_j1939",
+      "before_set": {
+        "steps[0].can_evidence.signals": [
           {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": [
-                {
-                  "name": "EngineSpeed",
-                  "expected": "near 1800 ± 50",
-                  "actual": "1800 rpm",
-                  "state": "valid",
-                  "matched": true
-                }
-              ]
-            }
+            "name": "EngineSpeed",
+            "expected": "near 1800 \u00b1 50",
+            "actual": "1800 rpm",
+            "state": "valid",
+            "matched": true
           }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+        ]
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": [
-                {
-                  "name": "EngineSpeed",
-                  "expected": "near 1800 ± 50",
-                  "actual": "1650 rpm",
-                  "state": "valid",
-                  "matched": false
-                }
-              ]
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "after_set": {
+        "steps[0].can_evidence.signals[0].actual": "1650 rpm",
+        "steps[0].can_evidence.signals[0].matched": false
       },
       "expected": {
         "identical": false,
@@ -3301,8 +1540,8 @@
                 {
                   "name": "EngineSpeed",
                   "change": "changed",
-                  "before_expected": "near 1800 ± 50",
-                  "after_expected": "near 1800 ± 50",
+                  "before_expected": "near 1800 \u00b1 50",
+                  "after_expected": "near 1800 \u00b1 50",
                   "before_actual": "1800 rpm",
                   "after_actual": "1650 rpm",
                   "before_state": "valid",
@@ -3368,7 +1607,7 @@
               "signals": [
                 {
                   "name": "EngineSpeed",
-                  "expected": "near 1800 ± 50",
+                  "expected": "near 1800 \u00b1 50",
                   "actual": "1800 rpm",
                   "state": "valid",
                   "matched": true
@@ -3455,13 +1694,6 @@
           "points_total": 1000000,
           "dropped": []
         }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
       },
       "expected": {
         "identical": false,
@@ -3564,7 +1796,7 @@
                 {
                   "name": "EngineSpeed",
                   "change": "removed",
-                  "before_expected": "near 1800 ± 50",
+                  "before_expected": "near 1800 \u00b1 50",
                   "after_expected": null,
                   "before_actual": "1800 rpm",
                   "after_actual": null,
@@ -3582,128 +1814,39 @@
     {
       "id": "write_diffs_changed_and_added",
       "description": "Write[0] value/applied/reason changes, write[1] is added, and failure.write moves 0 -> 1.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
+      "base": "failed_write",
+      "before_set": {
+        "steps[0].failure.writes": [
           {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
+            "variable": "Body.mode",
             "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                }
-              ],
-              "write": 0
-            }
+            "value": 2,
+            "point": 0,
+            "applied": false,
+            "reason": "errA"
+          }
+        ]
+      },
+      "after_set": {
+        "steps[0].failure.writes": [
+          {
+            "variable": "Body.mode",
+            "at_ms": 40,
+            "value": 3,
+            "point": 0,
+            "applied": true,
+            "reason": null
+          },
+          {
+            "variable": "Body.level",
+            "at_ms": 40,
+            "value": 13,
+            "point": 1,
+            "applied": false,
+            "reason": "errB"
           }
         ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 3,
-                  "point": 0,
-                  "applied": true,
-                  "reason": null
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 1
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+        "steps[0].failure.write": 1
       },
       "expected": {
         "identical": false,
@@ -3765,136 +1908,10 @@
     {
       "id": "step_removed_and_added_with_failure_write",
       "description": "Removed step 1 and added step 2 preserve failure_write metadata with empty diff arrays.",
-      "before": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 0
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 2,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 1
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "base": "failed_write",
+      "after_set": {
+        "steps[0].index": 2,
+        "steps[0].failure.write": 1
       },
       "expected": {
         "identical": false,
@@ -3996,61 +2013,9 @@
           "dropped": []
         }
       },
-      "after": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "CAN0",
-              "kind": "raw",
-              "message": "WheelSpeed",
-              "can_id": 512,
-              "extended": false,
-              "at_ms": 50,
-              "observable_at_ms": 50,
-              "matched_count": 2,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
-      },
-      "options": {
-        "atol": 1e-09,
-        "rtol": 0.0,
-        "variables": null,
-        "participants": null,
-        "exclude_wall_clock": true
+      "after_set": {
+        "steps[0].can_evidence.can_id": 512,
+        "steps[0].can_evidence.matched_count": 2
       },
       "expected": {
         "identical": false,
@@ -4260,228 +2225,38 @@
     {
       "id": "non_object_condition_element",
       "description": "Non-object element in failure.conditions[] must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                "not-an-object"
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions[0]": "not-an-object"
       }
     },
     {
       "id": "non_object_write_element",
       "description": "Non-object element in failure.writes[] must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                42
-              ],
-              "write": null
-            }
-          }
+      "base": "failed_write",
+      "set": {
+        "steps[0].failure.writes": [
+          42
         ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+        "steps[0].failure.write": null
       }
     },
     {
       "id": "non_object_expected_element",
       "description": "Non-object element in expected[] must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    "eq 10"
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions[0].expected[0]": "eq 10"
       }
     },
     {
       "id": "non_object_compared_element",
       "description": "Non-object element in compared[] must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100,
-                  "compared": [
-                    null
-                  ]
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions[0].compared": [
+          null
+        ]
       }
     },
     {
@@ -4565,1039 +2340,176 @@
     {
       "id": "non_object_can_evidence_signal",
       "description": "Non-object element in can_evidence.signals[] must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": [
-                123
-              ]
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "can_evidence_j1939",
+      "set": {
+        "steps[0].can_evidence.signals": [
+          123
+        ]
       }
     },
     {
       "id": "failure_write_out_of_range_empty_writes",
       "description": "failure.write=0 with empty writes[] must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": 0
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.write": 0
       }
     },
     {
       "id": "failure_write_out_of_range_eq_len",
       "description": "failure.write == len(writes) must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
+      "base": "failed_write",
+      "set": {
+        "steps[0].failure.writes": [
           {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
+            "variable": "Body.mode",
             "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                }
-              ],
-              "write": 1
-            }
+            "value": 2,
+            "point": 0,
+            "applied": false,
+            "reason": "errA"
           }
         ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+        "steps[0].failure.write": 1
       }
     },
     {
       "id": "failure_write_negative",
       "description": "Negative failure.write must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": -1
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_write",
+      "set": {
+        "steps[0].failure.write": -1
       }
     },
     {
       "id": "failure_write_bool",
       "description": "Boolean failure.write must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": true
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_write",
+      "set": {
+        "steps[0].failure.write": true
       }
     },
     {
       "id": "writes_at_ms_explicit_null",
       "description": "Explicit null in failure.writes[].at_ms must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": "Body.mode",
-                  "at_ms": null,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 0
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_write",
+      "set": {
+        "steps[0].failure.writes[0].at_ms": null
       }
     },
     {
       "id": "condition_index_explicit_null",
       "description": "Explicit null condition index must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": null,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions[0].condition": null
       }
     },
     {
       "id": "condition_index_bool",
       "description": "Boolean condition index must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": false,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions[0].condition": false
       }
     },
     {
       "id": "condition_index_negative",
       "description": "Negative condition index must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": -1,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions[0].condition": -1
       }
     },
     {
       "id": "duplicate_condition_index",
       "description": "Duplicate condition index in failure.conditions[] must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions": [
           {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                },
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
+            "condition": 0,
+            "variable": "Ecu.x",
+            "expected": [
+              {
+                "op": "eq",
+                "value": 10,
+                "tolerance": null
+              }
+            ],
+            "actual": 9,
+            "sample_ms": 100
+          },
+          {
+            "condition": 0,
+            "variable": "Ecu.x",
+            "expected": [
+              {
+                "op": "eq",
+                "value": 10,
+                "tolerance": null
+              }
+            ],
+            "actual": 9,
+            "sample_ms": 100
           }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+        ]
       }
     },
     {
       "id": "expected_op_null",
       "description": "Explicit null expected[].op must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": null,
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": 9,
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions[0].expected[0].op": null
       }
     },
     {
       "id": "writes_variable_null",
       "description": "Explicit null failure.writes[].variable must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "write",
-          "status": "failed",
-          "over_at_ms": 40,
-          "end_ms": null,
-          "failed_at_ms": 40
-        },
-        "recorded_to_ms": 40,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "set",
-            "text": "set Body.mode; Body.level",
-            "status": "failed",
-            "start_ms": 40,
-            "at_ms": 40,
-            "end_ms": 40,
-            "code": "scenario-write",
-            "failure": {
-              "at_ms": 40,
-              "code": "scenario-write",
-              "conditions": [],
-              "writes": [
-                {
-                  "variable": null,
-                  "at_ms": 40,
-                  "value": 2,
-                  "point": 0,
-                  "applied": false,
-                  "reason": "errA"
-                },
-                {
-                  "variable": "Body.level",
-                  "at_ms": 40,
-                  "value": 13,
-                  "point": 1,
-                  "applied": false,
-                  "reason": "errB"
-                }
-              ],
-              "write": 0
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_write",
+      "set": {
+        "steps[0].failure.writes[0].variable": null
       }
     },
     {
       "id": "can_evidence_negative_at_ms",
       "description": "Negative can_evidence.at_ms must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": -5,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "can_evidence_j1939",
+      "set": {
+        "steps[0].can_evidence.at_ms": -5
       }
     },
     {
       "id": "can_evidence_bool_at_ms",
       "description": "Boolean can_evidence.at_ms must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": true,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "can_evidence_j1939",
+      "set": {
+        "steps[0].can_evidence.at_ms": true
       }
     },
     {
       "id": "can_evidence_null_network",
       "description": "Explicit null can_evidence.network must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": null,
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": 1,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "can_evidence_j1939",
+      "set": {
+        "steps[0].can_evidence.network": null
       }
     },
     {
       "id": "can_evidence_null_matched_count",
       "description": "Explicit null can_evidence.matched_count must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "can",
-          "status": "passed",
-          "over_at_ms": 260,
-          "end_ms": null
-        },
-        "recorded_to_ms": 260,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect_can",
-            "text": "expect_can",
-            "status": "passed",
-            "start_ms": 0,
-            "at_ms": 260,
-            "end_ms": 260,
-            "code": null,
-            "failure": null,
-            "can_evidence": {
-              "network": "J1939_CAN",
-              "kind": "j1939",
-              "pgn": 61444,
-              "sa": 0,
-              "at_ms": 260,
-              "observable_at_ms": 260,
-              "matched_count": null,
-              "signals": []
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "can_evidence_j1939",
+      "set": {
+        "steps[0].can_evidence.matched_count": null
       }
     },
     {
       "id": "condition_actual_string",
       "description": "String in failure.conditions[].actual must be rejected.",
-      "payload": {
-        "vehicle_sil_timeline": 3,
-        "vehicle_sil": "0.11.0",
-        "file": "simulation.yaml",
-        "variant": null,
-        "params": [],
-        "time_step_ms": 10,
-        "scenario": {
-          "file": "scenario.yaml",
-          "name": "evidence",
-          "status": "failed",
-          "over_at_ms": 100,
-          "end_ms": null,
-          "failed_at_ms": 100
-        },
-        "recorded_to_ms": 100,
-        "variables": [],
-        "steps": [
-          {
-            "index": 1,
-            "kind": "expect",
-            "text": "expect Ecu.x",
-            "status": "failed",
-            "start_ms": 100,
-            "at_ms": 100,
-            "end_ms": 100,
-            "code": "scenario-failed",
-            "failure": {
-              "at_ms": 100,
-              "code": "scenario-failed",
-              "conditions": [
-                {
-                  "condition": 0,
-                  "variable": "Ecu.x",
-                  "expected": [
-                    {
-                      "op": "eq",
-                      "value": 10,
-                      "tolerance": null
-                    }
-                  ],
-                  "actual": "not-a-scalar",
-                  "sample_ms": 100
-                }
-              ],
-              "writes": [],
-              "write": null
-            }
-          }
-        ],
-        "series": [],
-        "lines": [],
-        "findings": [],
-        "limits": {
-          "points_per_series": 100000,
-          "points_total": 1000000,
-          "dropped": []
-        }
+      "base": "failed_expect",
+      "set": {
+        "steps[0].failure.conditions[0].actual": "not-a-scalar"
       }
     }
   ],

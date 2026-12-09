@@ -9,6 +9,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,10 +26,98 @@ from vehicle_sil_control.__main__ import _print_timeline_diff  # noqa: E402
 from vehicle_sil_control.timeline import _diff_timelines_with_reasons  # noqa: E402
 
 _SHARED_FIXTURE_PATH = _REPO_ROOT / "tests" / "fixtures" / "timeline_diff_step_evidence.json"
+_PATH_TOKEN_RE = re.compile(r"[^.\[\]]+|\[\d+\]")
+
+
+def _apply_fixture_mutations(
+    base: dict[str, Any],
+    sets: dict[str, Any] | None = None,
+    deletes: list[str] | None = None,
+) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for path, value in (sets or {}).items():
+        tokens = _PATH_TOKEN_RE.findall(path)
+        if not tokens:
+            raise ValueError(f"Empty fixture path: {path!r}")
+        cur: Any = out
+        for tok in tokens[:-1]:
+            cur = cur[int(tok[1:-1])] if tok.startswith("[") else cur[tok]
+        last = tokens[-1]
+        if last.startswith("["):
+            cur[int(last[1:-1])] = copy.deepcopy(value)
+        else:
+            cur[last] = copy.deepcopy(value)
+    for path in deletes or []:
+        tokens = _PATH_TOKEN_RE.findall(path)
+        if not tokens or tokens[-1].startswith("["):
+            raise ValueError(f"Delete path must target an object key: {path!r}")
+        cur = out
+        for tok in tokens[:-1]:
+            cur = cur[int(tok[1:-1])] if tok.startswith("[") else cur[tok]
+        last = tokens[-1]
+        if last not in cur:
+            raise KeyError(f"Delete target missing in fixture: {path!r}")
+        del cur[last]
+    return out
 
 
 def _load_shared_fixture() -> dict[str, Any]:
-    return json.loads(_SHARED_FIXTURE_PATH.read_text(encoding="utf-8"))
+    raw = json.loads(_SHARED_FIXTURE_PATH.read_text(encoding="utf-8"))
+    timelines: dict[str, dict[str, Any]] = raw.get("timelines", {})
+    default_options: dict[str, Any] = raw.get("default_options", {})
+
+    diff_cases: list[dict[str, Any]] = []
+    for case in raw["diff_cases"]:
+        if "before" in case:
+            before = copy.deepcopy(case["before"])
+        else:
+            before = _apply_fixture_mutations(
+                timelines[case["base"]],
+                case.get("before_set"),
+                case.get("before_delete"),
+            )
+        if "after" in case:
+            after = copy.deepcopy(case["after"])
+        else:
+            after = _apply_fixture_mutations(
+                before,
+                case.get("after_set"),
+                case.get("after_delete"),
+            )
+        diff_cases.append(
+            {
+                "id": case["id"],
+                "description": case["description"],
+                "before": before,
+                "after": after,
+                "options": {**default_options, **case.get("options", {})},
+                "expected": case["expected"],
+            }
+        )
+
+    invalid_timelines: list[dict[str, Any]] = []
+    for case in raw["invalid_timelines"]:
+        if "raw_json" in case or "payload" in case:
+            invalid_timelines.append(case)
+        else:
+            invalid_timelines.append(
+                {
+                    "id": case["id"],
+                    "description": case["description"],
+                    "payload": _apply_fixture_mutations(
+                        timelines[case["base"]],
+                        case.get("set"),
+                        case.get("delete"),
+                    ),
+                }
+            )
+
+    return {
+        "description": raw["description"],
+        "diff_cases": diff_cases,
+        "invalid_timelines": invalid_timelines,
+        "raw_json_int_boundary_cases": raw["raw_json_int_boundary_cases"],
+    }
 
 
 def _capture_print_diff(data: dict[str, Any], reasons: Any = None) -> str:
