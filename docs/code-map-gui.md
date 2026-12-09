@@ -30,7 +30,7 @@ For an introduction, see [gui.md](gui.md).
 - Tests: `gui/server/tests` (pytest), the unit tests of `gui/client/src` and `gui/web/src/app`, `gui/web/e2e` (Playwright)
 - `ctest -R`: not in CTest. Run them with `scripts/verify-gui.py` (`-k` narrows the server tests; `--skip-web`) and `scripts/verify-web.py`.
 - Initial JS dependencies in a fresh worktree: `python3 scripts/verify-web.py --only install`.
-- Single-file iteration (`gui/client` unit spec): `npm --prefix gui/web exec -- vitest run --config ../client/vitest.config.mjs --project node src/<file>.spec.ts` (use `--project browser` for `src/elements/*.spec.ts` or `*.browser.spec.ts`).
+- Single-file iteration (`gui/client` unit spec): `npm --prefix gui/web exec -- vitest run --config gui/client/vitest.config.mjs --project node src/<file>.spec.ts` (use `--project browser` for `src/elements/*.spec.ts` or `*.browser.spec.ts`).
 - Single-file iteration (`gui/web` unit spec): `npm --prefix gui/web run bundle:timeline && npx --prefix gui/web ng test --watch=false --include=src/app/<area>/<file>.spec.ts`.
 - Single-file iteration (`gui/server` pytest): `python3 scripts/verify-gui.py gui/server/tests/test_<name>.py` (syncs `.venv` automatically on the first run; pass `--no-sync` on later runs) or `PYTHONPATH=python uv run --project gui/server --group dev pytest gui/server/tests/test_<name>.py -q`.
 - UI strings (i18n): run `python3 scripts/verify-web.py --i18n-update`, then locate untranslated entries with `rg -n '"target": null' gui/web/src/locale/messages.en.json` and edit only those matching lines instead of reading the entire 4,250-line file.
