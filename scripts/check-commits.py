@@ -2,8 +2,10 @@
 """Check commits against the rules in AGENTS.md: the message format and the files that must not be committed.
 
   scripts/check-commits.py                 the staged files (before a commit)
+  scripts/check-commits.py --staged        the staged files (explicit)
   scripts/check-commits.py --message FILE  one commit message (usable as a commit-msg hook)
   scripts/check-commits.py --range A..B    every commit in a range (for CI)
+  scripts/check-commits.py A..B            shorthand for --range A..B
   scripts/check-commits.py --changed A..B  only the files that differ between A and B, no message (for CI: a pull request)
 
 Each problem is one line, "<commit or staged>: <code>: <text>". Exit codes: 0 no problem, 1 a problem,
@@ -139,7 +141,9 @@ def main() -> int:
         "describes. Without options, checks the staged files.",
         epilog="examples:\n"
         "  scripts/check-commits.py                      # before git commit\n"
+        "  scripts/check-commits.py --staged             # same, explicitly\n"
         "  scripts/check-commits.py --message .git/COMMIT_EDITMSG\n"
+        "  scripts/check-commits.py origin/main..HEAD\n"
         "  scripts/check-commits.py --range origin/main..HEAD\n"
         "  scripts/check-commits.py --range HEAD         # the whole history\n"
         "  scripts/check-commits.py --changed origin/main...HEAD   # the files of a branch, no messages\n"
@@ -151,13 +155,17 @@ def main() -> int:
     group.add_argument("--range", metavar="RANGE", help="check every commit in RANGE (anything git rev-list takes)")
     group.add_argument("--changed", metavar="RANGE",
                        help="check only the files that differ between the two ends of RANGE (A..B), not the messages")
+    group.add_argument("--staged", action="store_true", help="check the staged files (default when no option is given)")
+    group.add_argument("positional_range", nargs="?", metavar="RANGE",
+                       help="check every commit in RANGE (same as --range RANGE)")
     args = parser.parse_args()
 
-    if args.message:
+    range_spec = args.range if args.range is not None else args.positional_range
+    if args.message is not None:
         problems, what = check_message(args.message)
-    elif args.range:
-        problems, what = check_range(args.range)
-    elif args.changed:
+    elif range_spec is not None:
+        problems, what = check_range(range_spec)
+    elif args.changed is not None:
         problems, what = check_changed(args.changed)
     else:
         problems, what = check_staged()
