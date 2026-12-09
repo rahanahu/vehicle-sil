@@ -884,20 +884,18 @@ export class CanPage {
     return normalizeTimelineApiPath(target) !== null;
   });
 
-  /** 選択中フレーム／メッセージの時刻を別タブのスタンドアロン時間の軸ページで開く URL（サーバーパスのみ。比較相手もサーバーパスなら `&compare=` を付与）。 */
+  /** 選択中フレーム／メッセージの時刻を別タブのスタンドアロン時間の軸ページで開く URL（サーバーパスのみ。比較相手もサーバーパスなら `compareRole` に応じて After/Before 順序を保って `&compare=` を付与）。 */
   protected readonly standaloneTimelineHref = computed<string | null>(() => {
     const atMs = this.selectedInspectorAtMs();
     const target = this.inspectorTimelineUrl();
     if (atMs === null || !target) return null;
     const serverTarget = normalizeTimelineApiPath(target);
     if (!serverTarget) return null;
-    const peer = this.isReplay() ? this.comparePeerToken() : null;
-    return buildStandaloneTimelineUrl(
-      serverTarget,
-      this.language.current,
-      atMs,
-      normalizeTimelineApiPath(peer),
-    );
+    const serverPeer = this.isReplay() ? normalizeTimelineApiPath(this.comparePeerToken()) : null;
+    if (this.isReplay() && this.activeCompareRole() === 'before' && serverPeer !== null) {
+      return buildStandaloneTimelineUrl(serverPeer, this.language.current, atMs, serverTarget);
+    }
+    return buildStandaloneTimelineUrl(serverTarget, this.language.current, atMs, serverPeer);
   });
 
   protected readonly tableRegionLabel = computed(() =>

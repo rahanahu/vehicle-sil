@@ -166,12 +166,19 @@ describe('CanPage replay & cross-navigation', () => {
     byId('can-open-timeline-at')?.click();
     expect(navSpy).toHaveBeenCalledWith(['/'], { queryParams: { at: 10 } });
 
-    // Clicking "ライブへ戻る" exits replay cleanly and clears compare params as well
+    // Clicking "ライブへ戻る" exits replay cleanly and clears compare/mode/view params as well
     byId('can-back-live')?.click();
     TestBed.tick();
     expect(byId('can-replay-banner')).toBeNull();
     expect(navSpy).toHaveBeenCalledWith(['/can'], {
-      queryParams: { timeline: null, compare: null, compareRole: null, at: null },
+      queryParams: {
+        timeline: null,
+        compare: null,
+        compareRole: null,
+        at: null,
+        mode: null,
+        view: null,
+      },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -506,7 +513,14 @@ describe('CanPage replay & cross-navigation', () => {
     byId('can-back-live')?.click();
     await settle();
     expect(navSpy).toHaveBeenCalledWith(['/can'], {
-      queryParams: { timeline: null, compare: null, compareRole: null, at: null },
+      queryParams: {
+        timeline: null,
+        compare: null,
+        compareRole: null,
+        at: null,
+        mode: null,
+        view: null,
+      },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -1220,7 +1234,7 @@ describe('CanPage replay & cross-navigation', () => {
       },
     });
 
-    // Standalone file picker clears timeline, compare, compareRole, and at
+    // Standalone file picker clears timeline, compare, compareRole, at, mode, and view
     const fileInput = byId<HTMLInputElement>('can-file-input')!;
     const picked = new File(
       [
@@ -1239,10 +1253,361 @@ describe('CanPage replay & cross-navigation', () => {
     fileInput.dispatchEvent(new Event('change'));
     await settle();
     expect(navSpy).toHaveBeenCalledWith(['/can'], {
-      queryParams: { timeline: null, compare: null, compareRole: null, at: null },
+      queryParams: {
+        timeline: null,
+        compare: null,
+        compareRole: null,
+        at: null,
+        mode: null,
+        view: null,
+      },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
+  });
+
+  it('does not auto-open trace-frame inspector or drift divergence at=50 across repeated Latest-view Before ⇄ After toggles and / return', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const store = TestBed.inject(TimelineCompareStore);
+
+    expect(
+      store.setLocalText(
+        'local:after',
+        timelineDoc({
+          recorded_to_ms: 240,
+          can_frames: [
+            { at_ms: 100, network: 'CAN1', id: 0x201, extended: false, dlc: 2, data: 'AA01' },
+            { at_ms: 240, network: 'CAN1', id: 0x201, extended: false, dlc: 2, data: 'AA02' },
+          ],
+        }),
+        'after.timeline.json',
+      ).ok,
+    ).toBe(true);
+    expect(
+      store.setLocalText(
+        'local:before',
+        timelineDoc({
+          recorded_to_ms: 240,
+          can_frames: [
+            { at_ms: 90, network: 'CAN1', id: 0x201, extended: false, dlc: 2, data: 'BB01' },
+            { at_ms: 240, network: 'CAN1', id: 0x201, extended: false, dlc: 2, data: 'BB02' },
+          ],
+        }),
+        'before.timeline.json',
+      ).ok,
+    ).toBe(true);
+
+    // 1. Open /can at divergence time at=50, switch to Latest view, and select row at 240 ms
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        at: '50',
+      }),
+    );
+    await settle();
+
+    byId('view-latest')?.click();
+    await settle();
+    const afterLatestRow = el().querySelector<HTMLTableRowElement>(
+      '[data-testid="can-latest-row"]',
+    );
+    expect(afterLatestRow).not.toBeNull();
+    afterLatestRow!.click();
+    await settle();
+    expect(text('inspector-time')).toBe('240.000');
+
+    // 2. Toggle to Before (nearest frame 90 ms) -> carries at=50 and view='latest'
+    byId('can-compare-before')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:before',
+        compare: 'local:after',
+        compareRole: 'before',
+        at: 50,
+        mode: 'raw',
+        view: 'latest',
+      },
+    });
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:before',
+        compare: 'local:after',
+        compareRole: 'before',
+        at: '50',
+        mode: 'raw',
+        view: 'latest',
+      }),
+    );
+    await settle();
+
+    // Latest view MUST NOT auto-open trace-frame inspector for nearest frame 90 ms
+    expect(byId('view-latest')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('can-inspector')).toBeNull();
+
+    // 3. Toggle back to After while still in Latest (unselected) -> preserves at=50 (no drift to 90)
+    byId('can-compare-after')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        at: 50,
+        mode: 'raw',
+        view: 'latest',
+      },
+    });
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        at: '50',
+        mode: 'raw',
+        view: 'latest',
+      }),
+    );
+    await settle();
+    expect(byId('can-inspector')).toBeNull();
+
+    // 4. Returning to / from Latest view (unselected OR after selecting & closing 240 ms row) keeps at=50
+    byId('can-return-timeline')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/'], {
+      queryParams: {
+        timeline: 'local:after',
+        compare: 'local:before',
+        at: 50,
+      },
+    });
+
+    el().querySelector<HTMLTableRowElement>('[data-testid="can-latest-row"]')?.click();
+    await settle();
+    expect(text('inspector-time')).toBe('240.000');
+    byId('inspector-close')?.click();
+    await settle();
+    expect(byId('can-inspector')).toBeNull();
+
+    byId('can-return-timeline')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/'], {
+      queryParams: {
+        timeline: 'local:after',
+        compare: 'local:before',
+        at: 50,
+      },
+    });
+  });
+
+  it('clears stale mode/view query params in returnToLive() and onFileSelected() so toolbar changes are not rolled back', async () => {
+    const mergeNavigate = vi
+      .spyOn(router, 'navigate')
+      .mockImplementation(async (_commands, extras) => {
+        if (extras?.queryParams) {
+          const next: Record<string, string> = {};
+          if (extras.queryParamsHandling === 'merge') {
+            for (const key of queryParams$.value.keys) {
+              const val = queryParams$.value.get(key);
+              if (val !== null) next[key] = val;
+            }
+          }
+          for (const [key, val] of Object.entries(extras.queryParams)) {
+            if (val === null || val === undefined) delete next[key];
+            else next[key] = String(val);
+          }
+          queryParams$.next(convertToParamMap(next));
+        }
+        return true;
+      });
+
+    const compareDoc = timelineDoc({
+      can_frames: [
+        {
+          at_ms: 100,
+          network: 'J1939_CAN',
+          id: 0x0cf00400,
+          extended: true,
+          dlc: 8,
+          data: '000000581B000000',
+        },
+      ],
+    });
+
+    // 1. After compare toggle with mode=j1939&view=latest in URL, user switches toolbar back to raw/trace, then calls returnToLive()
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-before',
+        compare: 'api/timeline/run-after',
+        compareRole: 'before',
+        at: '100',
+        mode: 'j1939',
+        view: 'latest',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-before').flush(JSON.stringify(compareDoc));
+    await settle();
+    expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('view-latest')?.getAttribute('aria-pressed')).toBe('true');
+
+    byId('mode-raw')?.click();
+    byId('view-trace')?.click();
+    await settle();
+    expect(byId('mode-raw')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('view-trace')?.getAttribute('aria-pressed')).toBe('true');
+
+    byId('can-back-live')?.click();
+    await settle();
+    expect(mergeNavigate).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: null,
+        compare: null,
+        compareRole: null,
+        at: null,
+        mode: null,
+        view: null,
+      },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+    expect(queryParams$.value.has('mode')).toBe(false);
+    expect(queryParams$.value.has('view')).toBe(false);
+    expect(byId('mode-raw')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('false');
+    expect(byId('view-trace')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('view-latest')?.getAttribute('aria-pressed')).toBe('false');
+
+    // 2. Same setup followed by standalone file picker (onFileSelected) with 11-bit standard CAN frame
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-before',
+        compare: 'api/timeline/run-after',
+        compareRole: 'before',
+        at: '100',
+        mode: 'j1939',
+        view: 'latest',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-before').flush(JSON.stringify(compareDoc));
+    await settle();
+
+    byId('mode-raw')?.click();
+    byId('view-trace')?.click();
+    await settle();
+
+    const comp = fixture.componentInstance as unknown as {
+      onFileSelected(ev: Event): Promise<void>;
+    };
+    const stdFrameFile = new File(
+      [
+        JSON.stringify(
+          timelineDoc({
+            can_frames: [
+              { at_ms: 15, network: 'CAN1', id: 0x123, extended: false, dlc: 2, data: 'BEEF' },
+            ],
+          }),
+        ),
+      ],
+      'std-only.timeline.json',
+      { type: 'application/json' },
+    );
+    await comp.onFileSelected({
+      target: {
+        files: [stdFrameFile],
+        value: 'std-only.timeline.json',
+      } as unknown as HTMLInputElement,
+    } as unknown as Event);
+    await settle();
+
+    expect(mergeNavigate).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: null,
+        compare: null,
+        compareRole: null,
+        at: null,
+        mode: null,
+        view: null,
+      },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+    expect(queryParams$.value.has('mode')).toBe(false);
+    expect(queryParams$.value.has('view')).toBe(false);
+    expect(byId('mode-raw')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('view-trace')?.getAttribute('aria-pressed')).toBe('true');
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain('BE EF');
+  });
+
+  it('keeps After as src and Before as compare in standaloneTimelineHref for both compareRole=after and compareRole=before', async () => {
+    const store = TestBed.inject(TimelineCompareStore);
+    const frameDoc = timelineDoc({
+      can_frames: [
+        { at_ms: 100, network: 'CAN1', id: 0x201, extended: false, dlc: 2, data: '1234' },
+      ],
+    });
+
+    // 1. compareRole=after (server × server) -> src=after, compare=before
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-after',
+        compare: 'api/timeline/run-before',
+        compareRole: 'after',
+        at: '100',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-after').flush(JSON.stringify(frameDoc));
+    await settle();
+    expect(byId('can-open-timeline-tab')?.getAttribute('href')).toBe(
+      'timeline/?src=%2Fapi%2Ftimeline%2Frun-after&compare=%2Fapi%2Ftimeline%2Frun-before&at=100&lang=ja',
+    );
+
+    // 2. compareRole=before (server × server) -> MUST keep src=after, compare=before (not inverted)
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-before',
+        compare: 'api/timeline/run-after',
+        compareRole: 'before',
+        at: '100',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-before').flush(JSON.stringify(frameDoc));
+    await settle();
+    expect(byId('can-open-timeline-tab')?.getAttribute('href')).toBe(
+      'timeline/?src=%2Fapi%2Ftimeline%2Frun-after&compare=%2Fapi%2Ftimeline%2Frun-before&at=100&lang=ja',
+    );
+
+    // 3. compareRole=before with local:before active & server peer -> hides standalone tab link (null)
+    expect(store.setLocalText('local:before', frameDoc, 'before.timeline.json').ok).toBe(true);
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:before',
+        compare: 'api/timeline/run-after',
+        compareRole: 'before',
+        at: '100',
+      }),
+    );
+    await settle();
+    expect(byId('can-open-timeline-tab')).toBeNull();
+
+    // 4. compareRole=before with server active & local:after peer -> opens active server run only (no local:* param)
+    expect(store.setLocalText('local:after', frameDoc, 'after.timeline.json').ok).toBe(true);
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-before',
+        compare: 'local:after',
+        compareRole: 'before',
+        at: '100',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-before').flush(JSON.stringify(frameDoc));
+    await settle();
+    expect(byId('can-open-timeline-tab')?.getAttribute('href')).toBe(
+      'timeline/?src=%2Fapi%2Ftimeline%2Frun-before&at=100&lang=ja',
+    );
   });
 
   it('ignores invalid ?compare= values and degrades empty local:* slots without HTTP fetch', async () => {

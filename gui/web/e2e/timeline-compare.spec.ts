@@ -221,8 +221,14 @@ test('compares normal vs failed server runs on /, toggles Before ⇄ After on /c
   await expect(page.getByTestId('filter-bus')).toHaveValue('J1939_CAN');
   await expect(page.getByTestId('filter-j1939-pgn')).toHaveValue('0xF004');
   await expect(page.getByTestId('can-row').first()).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('can-open-timeline-tab')).toHaveAttribute(
+    'href',
+    new RegExp(
+      `^timeline/\\?src=%2Fapi%2Ftimeline%2F${afterRunId}&compare=%2Fapi%2Ftimeline%2F${beforeRunId}&at=100&lang=ja$`,
+    ),
+  );
 
-  // 5. Switch to Latest view, select a row, and toggle ⇄ back to After -> preserves view=latest and at=100
+  // 5. Switch to Latest view, select a row, and toggle ⇄ back to After -> preserves view=latest and at=100 without auto-opening trace inspector
   await page.getByTestId('view-latest').click();
   await expect(page.getByTestId('can-latest-row').first()).toBeVisible({ timeout: RUN_TIMEOUT });
   await page.getByTestId('can-latest-row').first().click();
@@ -234,6 +240,7 @@ test('compares normal vs failed server runs on /, toggles Before ⇄ After on /c
   );
   await expect(page.getByTestId('view-latest')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('mode-j1939')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('can-inspector')).toHaveCount(0);
 
   // 6. Toggle to Before and return to / -> After and Before MUST NOT invert
   await page.getByTestId('can-compare-before').click();

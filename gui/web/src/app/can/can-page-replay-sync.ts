@@ -350,9 +350,10 @@ export class CanPageReplaySyncController {
         this.handleRawUrlReplay(raw, version, token);
       });
 
-    // リプレイ時に ?at=<ms> が指定されている場合、最寄りフレーム／J1939 メッセージが描画範囲に入るよう拡張し自動選択する
+    // リプレイ時に ?at=<ms> が指定されている場合、Trace ビューでのみ最寄りフレーム／J1939 メッセージが描画範囲に入るよう拡張し自動選択する
     effect(() => {
       if (!this.isReplay()) return;
+      if (this.deps.viewKind() !== 'trace') return;
       if (rt.traceScroll.hasPendingRawJump()) return;
       const atMs = this.focusAtMs();
       const model = this.replayModel();
@@ -441,9 +442,23 @@ export class CanPageReplaySyncController {
     this.runtime?.traceScroll.clearScrollIntent();
 
     const qpm = this.deps.route?.snapshot.queryParamMap;
-    if (qpm?.has('timeline') || qpm?.has('compare') || qpm?.has('compareRole') || qpm?.has('at')) {
+    if (
+      qpm?.has('timeline') ||
+      qpm?.has('compare') ||
+      qpm?.has('compareRole') ||
+      qpm?.has('at') ||
+      qpm?.has('mode') ||
+      qpm?.has('view')
+    ) {
       void this.deps.router?.navigate(['/can'], {
-        queryParams: { timeline: null, compare: null, compareRole: null, at: null },
+        queryParams: {
+          timeline: null,
+          compare: null,
+          compareRole: null,
+          at: null,
+          mode: null,
+          view: null,
+        },
         queryParamsHandling: 'merge',
         replaceUrl: true,
       });
@@ -460,7 +475,14 @@ export class CanPageReplaySyncController {
     this.compareReloadNotice.set(null);
     this.clearReplayState();
     void this.deps.router?.navigate(['/can'], {
-      queryParams: { timeline: null, compare: null, compareRole: null, at: null },
+      queryParams: {
+        timeline: null,
+        compare: null,
+        compareRole: null,
+        at: null,
+        mode: null,
+        view: null,
+      },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -472,14 +494,14 @@ export class CanPageReplaySyncController {
 
   /**
    * Before ⇄ After 切替やリプレイバーからの `/` 復帰で引き継ぐ仮想時刻（ms）を算出する。
-   * - `Latest` ビューで `latest-row` を選択中の場合は、Run 終端時刻への上書きを避けるため `focusAtMs() ?? replayCursorAtMs()` を優先する。
-   * - `Trace` ビューまたは `Latest` 未選択時は `selectedInspectorAtMs() ?? replayCursorAtMs() ?? focusAtMs()` を返す。
+   * - `Latest` ビューでは、Run 終端時刻や近傍フレームへのドリフトを避けるため `focusAtMs() ?? replayCursorAtMs()` を優先する。
+   * - `Trace` ビューでは `selectedInspectorAtMs() ?? replayCursorAtMs() ?? focusAtMs()` を返す。
    */
   computeCarryAtMs(): number | null {
     const view = untracked(() => this.deps.viewKind());
     const sel = this.runtime ? untracked(() => this.runtime!.selection()) : null;
     let rawAt: number | null;
-    if (view === 'latest' && sel?.kind === 'latest-row') {
+    if (view === 'latest') {
       rawAt = untracked(() => this.focusAtMs()) ?? untracked(() => this.replayCursorAtMs());
     } else {
       const selectedAt =
