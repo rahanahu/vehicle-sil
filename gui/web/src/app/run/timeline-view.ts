@@ -13,12 +13,14 @@ import {
 import { MatButtonModule } from '@angular/material/button';
 import { Router } from '@angular/router';
 import type {
+  TimelineDocument,
   VehicleSilTimelineElement,
   VehicleSilTimelineEventMap,
   VehicleSilTimelineLoadDetail,
   VehicleSilTimelineLoadFailure,
   VehicleSilTimelineLoadVariable,
 } from '@vehicle-sil/gui-client/timeline';
+import { normalizeTimelineApiPath } from '../can/can-replay';
 import { AuthToken } from '../core/auth/auth-token';
 import { LanguageChoice } from '../core/i18n/language-choice';
 
@@ -28,6 +30,24 @@ const defineTimeline = (): Promise<unknown> =>
   (defining ??= import('@vehicle-sil/gui-client/timeline'));
 
 export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
+
+function matchesPreset(v: VehicleSilTimelineLoadVariable, preset: SignalPreset): boolean {
+  if (preset === 'all') return true;
+  if (preset === 'related') return v.relatedToFailure;
+  if (preset === 'changed') return v.changedNearFailure || v.failing;
+  if (preset === 'inputs') return v.written || v.causality === 'input';
+  return v.causality !== 'input' && (!v.written || v.causality === 'output');
+}
+
+function matchesSearch(v: VehicleSilTimelineLoadVariable, rawQuery: string): boolean {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return true;
+  return (
+    v.name.toLowerCase().includes(query) ||
+    v.participant.toLowerCase().includes(query) ||
+    v.unit.toLowerCase().includes(query)
+  );
+}
 
 /**
  * 実行の時間の軸を、この画面の中に要素 <vehicle-sil-timeline> で出す（開閉できる）。
@@ -142,7 +162,7 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
                 ピン解除
               </button>
             }
-            @if (hasCanFrames()) {
+            @if (canNavigateToCan()) {
               <button
                 type="button"
                 class="nav-btn"
@@ -193,7 +213,7 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
                     失敗時刻へ移動
                   </button>
                 }
-                @if (f.at !== null && hasCanFrames()) {
+                @if (f.at !== null && canNavigateToCan()) {
                   <button
                     type="button"
                     class="nav-btn"
@@ -404,7 +424,12 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
           <vehicle-sil-timeline
             #timelineEl
             data-testid="timeline-element"
-            [src]="src()"
+            [src]="boundSrc()"
+            [data]="data()"
+            [fileName]="fileName() ?? ''"
+            [compareData]="compareData()"
+            [compareFileName]="compareFileName() ?? ''"
+            [divergenceAt]="divergenceAt()"
             [lang]="language"
             [token]="token()"
             [compact]="true"
@@ -660,8 +685,20 @@ export class TimelineView {
   protected readonly token = inject(AuthToken).token;
   private readonly router = inject(Router, { optional: true });
 
-  /** サーバーの、実行の時間の軸のファイル（`api/timeline/<id>`。サーバーの根からの相対）。 */
-  readonly timelineUrl = input.required<string>();
+  /** サーバーの、実行の時間の軸のファイル（`api/timeline/<id>`。サーバーの根からの相対。ローカル比較時は null）。 */
+  readonly timelineUrl = input<string | null>(null);
+  /** 真のときは要素の `src` 取得を完全に無効化し、`[data]` / `[compareData]` のみで描画する（二重 HTTP 取得防止）。 */
+  readonly dataMode = input(false);
+  /** メモリ上の主タイムライン（After）。指定時は `src` ではなく直接バインドする。 */
+  readonly data = input<TimelineDocument | null>(null);
+  /** 主タイムラインの表示ファイル名（任意）。 */
+  readonly fileName = input<string | null>(null);
+  /** メモリ上の基準タイムライン（Before）。指定時はゴースト波形を重畳する。 */
+  readonly compareData = input<TimelineDocument | null>(null);
+  /** 基準タイムラインの表示ファイル名（任意）。 */
+  readonly compareFileName = input<string | null>(null);
+  /** 最初の乖離時刻（仮想時間 ms、なければ null）。 */
+  readonly divergenceAt = input<number | null>(null);
   /** 失敗したシナリオなど、初めてこの timelineUrl を開くときに自動展開するか。 */
   readonly autoExpand = input(false);
   /** 自動展開時にフォーカスする 1 始まりの手順番号（なければ null）。 */
@@ -675,16 +712,26 @@ export class TimelineView {
   private readonly expandBtn = viewChild('expandBtn', { read: ElementRef<HTMLButtonElement> });
   private escapeConsumed = false;
   private escapeClearTimer: ReturnType<typeof setTimeout> | null = null;
+  private initialized = false;
   private lastUrl: string | null = null;
-  private autoExpandedUrl: string | null = null;
+  private lastData: TimelineDocument | null = null;
+  private autoExpandedForSource = false;
   private pendingStep: number | null = null;
   private pendingCursor: number | null = null;
+  private pendingFocusAt: number | null = null;
   private appliedInitialCursor: number | null = null;
   private pendingAutoFailure = false;
 
   /** 標準 GUI では重複する見出し・要約・操作説明・表・ツールバーを要素側で隠す。 */
   protected readonly hidden = 'header summary help tables toolbar';
-  protected readonly src = computed(() => `/${this.timelineUrl()}`);
+  protected readonly serverTimelineUrl = computed(() =>
+    normalizeTimelineApiPath(this.timelineUrl()),
+  );
+  protected readonly boundSrc = computed(() => {
+    if (this.dataMode() || this.data() !== null) return '';
+    const normalized = this.serverTimelineUrl();
+    return normalized ? `/${normalized}` : '';
+  });
   protected readonly open = signal(false);
   protected readonly expanded = signal(false);
   protected readonly mounted = signal(false);
@@ -720,6 +767,19 @@ export class TimelineView {
     () => this.meta()?.failure ?? null,
   );
   protected readonly hasCanFrames = computed(() => (this.meta()?.canFrameCount ?? 0) > 0);
+  protected readonly canNavigateToCan = computed(
+    () => this.hasCanFrames() && this.serverTimelineUrl() !== null,
+  );
+  private readonly effectiveEnd = computed<number | null>(() => {
+    const m = this.meta();
+    if (!m) return null;
+    const cmp = this.compareData();
+    const cmpEnd =
+      cmp && typeof cmp.recorded_to_ms === 'number' && Number.isFinite(cmp.recorded_to_ms)
+        ? cmp.recorded_to_ms
+        : null;
+    return cmpEnd !== null ? Math.max(m.end, cmpEnd) : m.end;
+  });
   protected readonly postFailureTailMs = computed<number | null>(() => {
     const m = this.meta();
     const f = m?.failure;
@@ -749,36 +809,22 @@ export class TimelineView {
   });
 
   protected readonly atRightEdge = computed(() => {
-    const m = this.meta();
+    const end = this.effectiveEnd();
     const r = this.viewRange();
-    return !m || !r || r.to >= m.end - 1e-6;
+    return end === null || !r || r.to >= end - 1e-6;
   });
 
   protected readonly visibleVariables = computed<VehicleSilTimelineLoadVariable[]>(() => {
     const vars = this.allVariables();
     const preset = this.preset();
-    const query = this.searchQuery().trim().toLowerCase();
+    const query = this.searchQuery();
     const hiddenVars = this.hiddenVariables();
     const hiddenParts = this.hiddenParticipants();
     return vars.filter((v) => {
       if (hiddenVars.has(v.name)) return false;
       if (hiddenParts.has(v.participant)) return false;
-      if (preset === 'related' && !v.relatedToFailure) return false;
-      if (preset === 'changed' && !v.changedNearFailure && !v.failing) return false;
-      if (preset === 'inputs' && !v.written && v.causality !== 'input') return false;
-      if (
-        preset === 'outputs' &&
-        (v.causality === 'input' || (v.written && v.causality !== 'output'))
-      )
-        return false;
-      if (
-        query &&
-        !v.name.toLowerCase().includes(query) &&
-        !v.participant.toLowerCase().includes(query) &&
-        !v.unit.toLowerCase().includes(query)
-      ) {
-        return false;
-      }
+      if (!matchesPreset(v, preset)) return false;
+      if (!matchesSearch(v, query)) return false;
       return true;
     });
   });
@@ -799,13 +845,18 @@ export class TimelineView {
   constructor() {
     effect(() => {
       const url = this.timelineUrl();
+      const doc = this.data();
       const targetCursor = this.initialCursor();
       const shouldExpand = this.autoExpand() || targetCursor !== null;
       const targetStep = this.initialStep();
-      if (url !== this.lastUrl) {
+      const sourceChanged = !this.initialized || url !== this.lastUrl || doc !== this.lastData;
+      if (sourceChanged) {
+        this.initialized = true;
         this.lastUrl = url;
-        this.autoExpandedUrl = null;
+        this.lastData = doc;
+        this.autoExpandedForSource = false;
         this.pendingStep = null;
+        this.pendingFocusAt = null;
         this.pendingCursor = targetCursor;
         this.appliedInitialCursor = targetCursor;
         this.pendingAutoFailure = shouldExpand && targetCursor === null;
@@ -827,14 +878,14 @@ export class TimelineView {
           el.to = null;
         }
         if (shouldExpand) {
-          this.autoExpandedUrl = url;
+          this.autoExpandedForSource = true;
           this.ensureDefined();
         }
         return;
       }
       if (targetCursor !== null && targetCursor !== this.appliedInitialCursor) {
         this.appliedInitialCursor = targetCursor;
-        this.autoExpandedUrl = url;
+        this.autoExpandedForSource = true;
         this.open.set(true);
         this.mounted.set(true);
         this.ensureDefined();
@@ -852,8 +903,8 @@ export class TimelineView {
       if (targetCursor === null) {
         this.appliedInitialCursor = null;
       }
-      if (shouldExpand && this.autoExpandedUrl !== url) {
-        this.autoExpandedUrl = url;
+      if (shouldExpand && !this.autoExpandedForSource) {
+        this.autoExpandedForSource = true;
         this.pendingAutoFailure = true;
         this.step.set(targetStep);
         this.open.set(true);
@@ -879,10 +930,97 @@ export class TimelineView {
     const el = this.timelineEl()?.nativeElement;
     if (el && this.meta()) {
       el.focusStep(index, { preserveZoom: true });
-      el.scrollIntoView({ block: 'nearest' });
+      el.scrollIntoView?.({ block: 'nearest' });
     } else {
       this.pendingStep = index;
     }
+  }
+
+  /** 指定した仮想時刻 `atMs` 周辺へズームし、カーソルを固定する。 */
+  focusAt(atMs: number): void {
+    if (!Number.isFinite(atMs) || atMs < 0) return;
+    this.open.set(true);
+    this.mounted.set(true);
+    this.ensureDefined();
+    const el = this.timelineEl()?.nativeElement;
+    const m = this.meta();
+    if (el && m) {
+      this.applyFocusWindow(el, m, atMs);
+    } else {
+      this.pendingFocusAt = atMs;
+      this.pendingAutoFailure = false;
+    }
+  }
+
+  /**
+   * 指定変数 `varName` を非表示・participant・プリセット・検索フィルタから確実に可視化した上で、
+   * `atMs` 周辺へズームしてカーソルを固定する。
+   */
+  revealAndFocusVariable(varName: string, atMs: number): void {
+    this.open.set(true);
+    this.mounted.set(true);
+    this.ensureDefined();
+    if (this.hiddenVariables().has(varName)) {
+      this.hiddenVariables.update((prev) => {
+        const next = new Set(prev);
+        next.delete(varName);
+        return next;
+      });
+    }
+    const variable = this.allVariables().find((v) => v.name === varName) ?? null;
+    const participant =
+      variable?.participant ??
+      (varName.includes('.') ? varName.slice(0, varName.indexOf('.')) : null);
+    if (participant && this.hiddenParticipants().has(participant)) {
+      this.hiddenParticipants.update((prev) => {
+        const next = new Set(prev);
+        next.delete(participant);
+        return next;
+      });
+    }
+    if (variable) {
+      if (this.preset() !== 'all' && !matchesPreset(variable, this.preset())) {
+        this.preset.set('all');
+      }
+      if (this.searchQuery().trim() !== '' && !matchesSearch(variable, this.searchQuery())) {
+        this.searchQuery.set('');
+      }
+    } else {
+      if (this.preset() !== 'all') this.preset.set('all');
+      if (this.searchQuery().trim() !== '') this.searchQuery.set('');
+    }
+    this.focusAt(atMs);
+  }
+
+  private applyFocusWindow(
+    el: VehicleSilTimelineElement,
+    m: VehicleSilTimelineLoadDetail,
+    atMs: number,
+  ): void {
+    const domainStart = m.start;
+    const domainEnd = this.effectiveEnd() ?? m.end;
+    const clampedAt = Math.min(domainEnd, Math.max(domainStart, atMs));
+    const span = Math.max(0, domainEnd - domainStart);
+    if (span > 0) {
+      const half = Math.max(20, span * 0.1);
+      let from = Math.max(domainStart, clampedAt - half);
+      let to = Math.min(domainEnd, clampedAt + half);
+      if (to - from < half * 2 && span > to - from) {
+        if (from === domainStart) {
+          to = Math.min(domainEnd, domainStart + half * 2);
+        } else if (to === domainEnd) {
+          from = Math.max(domainStart, domainEnd - half * 2);
+        }
+      }
+      if (to > from) {
+        el.from = from;
+        el.to = to;
+        this.viewRange.set({ from, to });
+      }
+    }
+    el.pinCursor(clampedAt);
+    this.cursor.set(el.cursor ?? clampedAt);
+    el.scrollIntoView?.({ block: 'nearest' });
   }
 
   /** 失敗時刻へ移動する（拡大中はズーム幅を維持して失敗時刻を右寄りに配置）。 */
@@ -941,7 +1079,9 @@ export class TimelineView {
   }
 
   protected openCanAt(atMs: number | null): void {
-    const queryParams: Record<string, string | number> = { timeline: this.timelineUrl() };
+    const url = this.serverTimelineUrl();
+    if (!url) return;
+    const queryParams: Record<string, string | number> = { timeline: url };
     if (atMs !== null && Number.isFinite(atMs) && atMs >= 0) {
       queryParams['at'] = atMs;
     }
@@ -1110,7 +1250,13 @@ export class TimelineView {
     const el = this.timelineEl()?.nativeElement;
     if (!el) return;
     let appliedCursor: number | null = null;
-    if (this.pendingCursor !== null) {
+    if (this.pendingFocusAt !== null) {
+      const at = this.pendingFocusAt;
+      this.pendingFocusAt = null;
+      this.pendingAutoFailure = false;
+      this.applyFocusWindow(el, detail, at);
+      appliedCursor = at;
+    } else if (this.pendingCursor !== null) {
       const at = this.pendingCursor;
       this.pendingCursor = null;
       this.pendingAutoFailure = false;

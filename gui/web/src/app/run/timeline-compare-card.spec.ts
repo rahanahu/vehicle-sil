@@ -1,0 +1,504 @@
+import { Component, signal } from '@angular/core';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { Router, provideRouter } from '@angular/router';
+import {
+  TimelineDiffResult,
+  TimelineDocument,
+  VehicleSilTimelineElement,
+  VehicleSilTimelineLoadDetail,
+  diffTimelines,
+  earliestDivergenceMs,
+} from '@vehicle-sil/gui-client/timeline';
+import { vi } from 'vitest';
+import { TimelineSourceToken } from '../core/timeline-compare-store';
+import { TimelineCompareCard } from './timeline-compare-card';
+
+function baseDoc(overrides: Partial<TimelineDocument> = {}): TimelineDocument {
+  return {
+    vehicle_sil_timeline: 3,
+    recorded_to_ms: 200,
+    scenario: {
+      name: 'brake-check',
+      file: 'scenarios/brake.yaml',
+      status: 'passed',
+      over_at_ms: 200,
+    },
+    variables: [
+      {
+        name: 'ADAS.aeb.active',
+        participant: 'ADAS',
+        type: 'bool',
+        causality: 'input',
+        unit: '',
+        written: true,
+        watched: false,
+        recorded: false,
+      },
+      {
+        name: 'Brake.hyd.pressure',
+        participant: 'Brake',
+        type: 'real',
+        causality: 'output',
+        unit: 'bar',
+        written: false,
+        watched: true,
+        recorded: true,
+      },
+    ],
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        status: 'passed',
+        at_ms: 100,
+        text: 'expect Brake.hyd.pressure ge 80',
+      },
+    ],
+    series: [
+      {
+        variable: 'ADAS.aeb.active',
+        source: 'written',
+        points: [
+          [0, false],
+          [50, true],
+        ],
+      },
+      {
+        variable: 'Brake.hyd.pressure',
+        source: 'sampled',
+        points: [
+          [0, 0],
+          [100, 90],
+          [200, 90],
+        ],
+      },
+    ],
+    events: [],
+    can_frames: [],
+    faults: [],
+    ...overrides,
+  };
+}
+
+function makeLoadDetail(): VehicleSilTimelineLoadDetail {
+  return {
+    file: 'after.timeline.json',
+    manual: false,
+    scenario: 'brake-check',
+    status: 'failed',
+    start: 0,
+    end: 200,
+    recordedTo: 200,
+    stepCount: 1,
+    eventCount: 0,
+    canFrameCount: 2,
+    failure: null,
+    variables: [
+      {
+        name: 'ADAS.aeb.active',
+        participant: 'ADAS',
+        type: 'bool',
+        causality: 'input',
+        unit: '',
+        written: true,
+        watched: false,
+        recorded: false,
+        failing: false,
+        relatedToFailure: false,
+        changedNearFailure: false,
+      },
+      {
+        name: 'Brake.hyd.pressure',
+        participant: 'Brake',
+        type: 'real',
+        causality: 'output',
+        unit: 'bar',
+        written: false,
+        watched: true,
+        recorded: true,
+        failing: true,
+        relatedToFailure: true,
+        changedNearFailure: true,
+      },
+    ],
+  };
+}
+
+@Component({
+  imports: [TimelineCompareCard],
+  template: `<app-timeline-compare-card
+    [afterToken]="afterToken()"
+    [beforeToken]="beforeToken()"
+    [afterServerUrl]="afterServerUrl()"
+    [beforeServerUrl]="beforeServerUrl()"
+    [afterLabel]="'after (#2)'"
+    [beforeLabel]="'before (#1)'"
+    [afterDoc]="afterDoc()"
+    [beforeDoc]="beforeDoc()"
+    [diff]="diff()"
+    [divergenceAt]="divergenceAt()"
+  />`,
+})
+class Host {
+  readonly afterToken = signal<TimelineSourceToken | null>('api/timeline/2');
+  readonly beforeToken = signal<TimelineSourceToken | null>('api/timeline/1');
+  readonly afterServerUrl = signal<string | null>('api/timeline/2');
+  readonly beforeServerUrl = signal<string | null>('api/timeline/1');
+  readonly afterDoc = signal<TimelineDocument | null>(null);
+  readonly beforeDoc = signal<TimelineDocument | null>(null);
+  readonly diff = signal<TimelineDiffResult | null>(null);
+  readonly divergenceAt = signal<number | null>(null);
+}
+
+describe('TimelineCompareCard', () => {
+  let fixture: ComponentFixture<Host>;
+  let router: Router;
+  const root = () => fixture.nativeElement as HTMLElement;
+  const timelineEl = () =>
+    root().querySelector<VehicleSilTimelineElement>('[data-testid="timeline-element"]');
+
+  beforeEach(async () => {
+    await TestBed.configureTestingModule({
+      imports: [Host],
+      providers: [provideRouter([])],
+    }).compileComponents();
+    router = TestBed.inject(Router);
+    fixture = TestBed.createComponent(Host);
+    await customElements.whenDefined('vehicle-sil-timeline');
+  });
+
+  function setPair(before: TimelineDocument, after: TimelineDocument): void {
+    const d = diffTimelines(before, after);
+    fixture.componentInstance.beforeDoc.set(before);
+    fixture.componentInstance.afterDoc.set(after);
+    fixture.componentInstance.diff.set(d);
+    fixture.componentInstance.divergenceAt.set(earliestDivergenceMs(d));
+    fixture.detectChanges();
+  }
+
+  it('shows green identical badge when runs match completely and passes data directly without setting src', async () => {
+    const doc = baseDoc();
+    setPair(doc, baseDoc());
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    expect(root().querySelector('[data-testid="compare-identical-badge"]')?.textContent).toContain(
+      '200 ms',
+    );
+    // Data mode binds [data] / [compareData] directly and leaves src empty (zero duplicate HTTP fetch)
+    expect(timelineEl()!.src).toBe('');
+    expect(timelineEl()!.data).toBe(fixture.componentInstance.afterDoc());
+    expect(timelineEl()!.compareData).toBe(fixture.componentInstance.beforeDoc());
+  });
+
+  it('renders Step Evidence diffs, jumps to diverged signals while clearing hidden/preset/search filters, and gates local:* /can buttons', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const before = baseDoc({
+      scenario: {
+        name: 'brake-check',
+        file: 'scenarios/brake.yaml',
+        status: 'failed',
+        over_at_ms: 200,
+        failed_at_ms: 150,
+        code: 'step-timeout',
+      },
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'failed',
+          at_ms: 100,
+          code: 'condition-unmet',
+          text: 'expect Brake.hyd.pressure ge 80',
+          failure: {
+            at_ms: 100,
+            code: 'condition-unmet',
+            write: 0,
+            conditions: [
+              {
+                condition: 0,
+                variable: 'Brake.hyd.pressure',
+                expected: [{ op: 'ge', value: 80 }],
+                actual: 60,
+                sample_ms: 100,
+              },
+            ],
+            writes: [
+              {
+                variable: 'ADAS.aeb.active',
+                at_ms: 50,
+                value: true,
+                applied: true,
+              },
+            ],
+          },
+          can_evidence: {
+            network: 'CAN1',
+            kind: 'j1939',
+            pgn: 0xf004,
+            sa: 0x0b,
+            at_ms: 100,
+            observable_at_ms: 95,
+            matched_count: 1,
+            signals: [
+              {
+                name: 'BrakePressure',
+                expected: '>= 80',
+                actual: '60',
+                state: 'ok',
+                matched: false,
+              },
+            ],
+          },
+        },
+      ],
+      events: [{ at_ms: 110, participant: 'Brake', level: 'warning', text: 'low pressure' }],
+      can_frames: [
+        {
+          at_ms: 95,
+          network: 'CAN1',
+          id: 0x18f0040b,
+          extended: true,
+          dlc: 8,
+          data: '0102030405060708',
+        },
+      ],
+    });
+
+    const after = baseDoc({
+      scenario: {
+        name: 'brake-check',
+        file: 'scenarios/brake.yaml',
+        status: 'failed',
+        over_at_ms: 200,
+        failed_at_ms: 160,
+        code: 'write-rejected',
+      },
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'failed',
+          at_ms: 120,
+          code: 'condition-unmet',
+          text: 'expect Brake.hyd.pressure ge 80',
+          failure: {
+            at_ms: 120,
+            code: 'condition-unmet',
+            write: 1,
+            conditions: [
+              {
+                condition: 0,
+                variable: 'Brake.hyd.pressure',
+                expected: [{ op: 'ge', value: 80 }],
+                actual: 45,
+                sample_ms: 120,
+              },
+            ],
+            writes: [
+              {
+                variable: 'ADAS.aeb.active',
+                at_ms: 55,
+                value: true,
+                applied: false,
+                reason: 'late',
+              },
+              {
+                variable: 'Brake.hyd.pressure',
+                at_ms: 60,
+                value: 45,
+                applied: true,
+              },
+            ],
+          },
+          can_evidence: {
+            network: 'CAN1',
+            kind: 'j1939',
+            pgn: 0xf004,
+            sa: 0x0b,
+            at_ms: 120,
+            observable_at_ms: 115,
+            matched_count: 0,
+            signals: [
+              {
+                name: 'BrakePressure',
+                expected: '>= 80',
+                actual: '45',
+                state: 'ok',
+                matched: false,
+              },
+            ],
+          },
+        },
+      ],
+      series: [
+        {
+          variable: 'ADAS.aeb.active',
+          source: 'written',
+          points: [
+            [0, false],
+            [50, true],
+          ],
+        },
+        {
+          variable: 'Brake.hyd.pressure',
+          source: 'sampled',
+          points: [
+            [0, 0],
+            [100, 45],
+            [200, 45],
+          ],
+        },
+      ],
+      events: [],
+      can_frames: [],
+    });
+
+    setPair(before, after);
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    // Step Evidence sections are rendered
+    expect(
+      root().querySelector('[data-testid="compare-earliest-divergence"]')?.textContent,
+    ).toContain('50 ms');
+    expect(
+      root().querySelector('[data-testid="compare-scenario-failure-diff"]')?.textContent,
+    ).toContain('step-timeout');
+    expect(root().querySelector('[data-testid="compare-step-failure-write"]')).not.toBeNull();
+    expect(
+      root().querySelector('[data-testid="compare-step-condition-diff"]')?.textContent,
+    ).toContain('60 → 45');
+    expect(root().querySelector('[data-testid="compare-step-write-diff"]')?.textContent).toContain(
+      'late',
+    );
+    expect(
+      root().querySelector('[data-testid="compare-step-can-evidence-diff"]')?.textContent,
+    ).toContain('PGN 0xF004');
+    expect(root().querySelector('[data-testid="compare-event-diffs"]')).not.toBeNull();
+    expect(root().querySelector('[data-testid="compare-can-diffs"]')).not.toBeNull();
+
+    // Server CAN jump buttons work with divergenceAt timestamp
+    const beforeCanBtn = root().querySelector<HTMLButtonElement>(
+      '[data-testid="compare-open-can-before"]',
+    )!;
+    const afterCanBtn = root().querySelector<HTMLButtonElement>(
+      '[data-testid="compare-open-can-after"]',
+    )!;
+    expect(beforeCanBtn.disabled).toBe(false);
+    expect(afterCanBtn.disabled).toBe(false);
+    beforeCanBtn.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/1', at: 50 },
+    });
+    afterCanBtn.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/2', at: 50 },
+    });
+
+    // Simulate TimelineView loaded with filters hiding Brake.hyd.pressure (preset=inputs, search='ADAS', hidden var & participant)
+    const el = timelineEl()!;
+    el.dispatchEvent(new CustomEvent('load', { detail: makeLoadDetail() }));
+    fixture.detectChanges();
+
+    root().querySelector<HTMLButtonElement>('[data-testid="timeline-preset-inputs"]')!.click();
+    const search = root().querySelector<HTMLInputElement>(
+      '[data-testid="timeline-signal-search"]',
+    )!;
+    search.value = 'ADAS';
+    search.dispatchEvent(new Event('input'));
+    root().querySelector<HTMLButtonElement>('[data-testid="timeline-participant-Brake"]')!.click();
+    el.dispatchEvent(
+      new CustomEvent('variablehide', {
+        detail: { variable: 'Brake.hyd.pressure' },
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    fixture.detectChanges();
+    expect(el.variables).toEqual(['ADAS.aeb.active']);
+
+    // Clicking the diverged variable clears all blocking filters, zooms around 100 ms, and pins cursor
+    const pinSpy = vi.spyOn(el, 'pinCursor').mockReturnValue(true);
+    const varJumpBtn = root().querySelector<HTMLButtonElement>(
+      '[data-testid="compare-var-jump"][data-variable="Brake.hyd.pressure"]',
+    )!;
+    varJumpBtn.click();
+    fixture.detectChanges();
+
+    expect(
+      root().querySelector('[data-testid="timeline-preset-all"]')?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(search.value).toBe('');
+    expect(root().querySelector('[data-testid="timeline-hidden-strip"]')).toBeNull();
+    expect(el.variables).toBeNull();
+    expect(el.from).toBe(80);
+    expect(el.to).toBe(120);
+    expect(pinSpy).toHaveBeenCalledWith(100);
+
+    // Replacing data() resets sticky el.from / el.to back to null
+    fixture.componentInstance.afterDoc.set(baseDoc({ recorded_to_ms: 250 }));
+    fixture.detectChanges();
+    expect(el.from).toBeNull();
+    expect(el.to).toBeNull();
+
+    // Local slots disable /can buttons so no broken /can?timeline=local:* link is emitted
+    fixture.componentInstance.beforeToken.set('local:before');
+    fixture.componentInstance.beforeServerUrl.set(null);
+    fixture.componentInstance.afterToken.set('local:after');
+    fixture.componentInstance.afterServerUrl.set(null);
+    fixture.detectChanges();
+    expect(beforeCanBtn.disabled).toBe(true);
+    expect(afterCanBtn.disabled).toBe(true);
+  });
+
+  it('renders non-timed diff reasons cleanly without "null ms" when divergenceAt is null', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const before = baseDoc({
+      recorded_to_ms: 100,
+      series: [
+        {
+          variable: 'Brake.hyd.pressure',
+          source: 'sampled',
+          points: [
+            [0, 0],
+            [100, 90],
+          ],
+        },
+      ],
+    });
+    const after = baseDoc({
+      recorded_to_ms: 200,
+      series: [
+        {
+          variable: 'Brake.hyd.pressure',
+          source: 'sampled',
+          points: [
+            [0, 0],
+            [100, 90],
+            [200, 90],
+          ],
+        },
+      ],
+    });
+    setPair(before, after);
+    await fixture.whenStable();
+
+    expect(root().querySelector('[data-testid="compare-divergence-header"]')).toBeNull();
+    const nonTimed = root().querySelector('[data-testid="compare-non-timed-diff"]')!;
+    expect(nonTimed).not.toBeNull();
+    expect(nonTimed.textContent).not.toContain('null ms');
+    expect(nonTimed.textContent).toContain('100');
+    expect(nonTimed.textContent).toContain('200');
+
+    // CAN buttons navigate without ?at=
+    root().querySelector<HTMLButtonElement>('[data-testid="compare-open-can-after"]')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/2' },
+    });
+  });
+});

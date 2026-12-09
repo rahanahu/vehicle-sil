@@ -229,7 +229,74 @@
     data-testid="run-tabpanel-overview"
     [hidden]="activeTab() !== 'overview'"
   >
-    @if (session(); as session) {
+    @if (!compare.pinnedOrCompareActive()) {
+      @if (compare.reloadNotice(); as notice) {
+        <p class="banner shown" role="status" data-testid="compare-reload-notice">
+          <span>{{ notice }}</span>
+          <button
+            matButton
+            type="button"
+            data-testid="compare-dismiss-reload-notice"
+            (click)="compare.dismissReloadNotice()"
+            i18n
+          >
+            閉じる
+          </button>
+        </p>
+      }
+      @if (compare.localFileError(); as fileErr) {
+        <p class="banner shown error" role="alert" data-testid="compare-local-file-error">
+          <span>
+            <ng-container i18n>ローカルファイルを読み込めませんでした:</ng-container>&ngsp;
+            <span lang="en">{{ fileErr }}</span>
+          </span>
+          <button
+            matButton
+            type="button"
+            data-testid="compare-dismiss-file-error"
+            (click)="compare.dismissLocalFileError()"
+            i18n
+          >
+            閉じる
+          </button>
+        </p>
+      }
+    }
+
+    @if (compare.pinnedOrCompareActive()) {
+      <app-timeline-compare-card
+        [afterToken]="compare.afterToken()"
+        [beforeToken]="compare.beforeToken()"
+        [afterServerUrl]="compare.afterServerUrl()"
+        [beforeServerUrl]="compare.beforeServerUrl()"
+        [afterLabel]="compare.afterLabel()"
+        [beforeLabel]="compare.beforeLabel()"
+        [afterDoc]="compare.afterDoc()"
+        [beforeDoc]="compare.beforeDoc()"
+        [afterLoading]="compare.afterLoading()"
+        [beforeLoading]="compare.beforeLoading()"
+        [afterError]="compare.afterError()"
+        [beforeError]="compare.beforeError()"
+        [diff]="compare.diff()"
+        [divergenceAt]="compare.divergenceAt()"
+        [retainedTimelines]="compare.retainedTimelines()"
+        [localAfterName]="compare.localAfterName()"
+        [localBeforeName]="compare.localBeforeName()"
+        [standaloneHref]="compare.standaloneTimelineHref()"
+        [localFileError]="compare.localFileError()"
+        [reloadNotice]="compare.reloadNotice()"
+        [liveRunBanner]="compare.liveRunBanner()"
+        [initialCursor]="initialTimelineCursor()"
+        (selectAfter)="compare.selectAfter($event)"
+        (selectBefore)="compare.selectBefore($event)"
+        (selectAfterFile)="compare.selectLocalFile('after', $event)"
+        (selectBeforeFile)="compare.selectLocalFile('before', $event)"
+        (swapSides)="compare.swapSides()"
+        (returnToLive)="compare.returnToLive()"
+        (dismissLocalFileError)="compare.dismissLocalFileError()"
+        (dismissReloadNotice)="compare.dismissReloadNotice()"
+      />
+    } @else if (session(); as session) {
       @let status = run.status();
       @if (session.scenario; as scenario) {
         @if (session.timelineUrl; as url) {
@@ -256,8 +323,11 @@
                 [crashed]="status.run === 'crashed'"
                 [rerunAllowed]="!running() ? rerunAllowed() : null"
                 [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
+                [retainedTimelines]="compare.retainedTimelines()"
                 (rerun)="rerunSession()"
                 (rerunWithTail)="rerunSessionWithTail($event)"
+                (compareWithServer)="compare.startCompareWithServer(url, $event)"
+                (compareWithFile)="compare.startCompareWithLocalFile(url, $event)"
               />
             </mat-card-content>
           </mat-card>
@@ -272,17 +342,58 @@
             <mat-card-title>
               <h2 id="run-timeline" tabindex="-1" i18n>時間の軸</h2>
             </mat-card-title>
-            <a
-              class="timeline-link"
-              [href]="manualTimelineHref(url)"
-              target="_blank"
-              rel="opener"
-              data-testid="manual-timeline-link"
-              i18n-title
-              title="記録した信号を時間の軸の図で見る（新しいタブ）"
-              i18n
-              >時間の軸</a
-            >
+            <div class="next">
+              <a
+                class="timeline-link"
+                [href]="manualTimelineHref(url)"
+                target="_blank"
+                rel="opener"
+                data-testid="manual-timeline-link"
+                i18n-title
+                title="記録した信号を時間の軸の図で見る（新しいタブ）"
+                i18n
+                >時間の軸</a
+              >
+              <button
+                matButton="outlined"
+                type="button"
+                data-testid="manual-compare-btn"
+                [matMenuTriggerFor]="manualCompareMenu"
+                i18n
+              >
+                比較…
+              </button>
+              <mat-menu #manualCompareMenu="matMenu" xPosition="before">
+                @for (item of manualCompareCandidates(); track item.run_id) {
+                  <button
+                    mat-menu-item
+                    type="button"
+                    data-testid="manual-compare-option"
+                    [attr.data-run-id]="item.run_id"
+                    (click)="compare.startCompareWithServer(url, item.timeline_url)"
+                  >
+                    {{ formatCompareCandidate(item) }}
+                  </button>
+                }
+                <button
+                  mat-menu-item
+                  type="button"
+                  data-testid="manual-compare-local-file"
+                  (click)="manualCompareFileInput.click()"
+                  i18n
+                >
+                  ローカル .timeline.json を選ぶ…
+                </button>
+              </mat-menu>
+              <input
+                #manualCompareFileInput
+                type="file"
+                [attr.accept]="'.json,.timeline.json,application/json'"
+                hidden
+                data-testid="manual-compare-file-input"
+                (change)="onManualCompareFile(url, $event)"
+              />
+            </div>
           </mat-card-header>
           <mat-card-content>
             <app-timeline-view
