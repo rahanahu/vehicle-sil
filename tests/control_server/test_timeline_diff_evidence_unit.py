@@ -1,0 +1,562 @@
+# SPDX-License-Identifier: MIT
+"""Unit tests for timeline diff step verdict & evidence comparison (stdlib only, python -S safe)."""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import math
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from typing import Any
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_PYTHON_DIR = _REPO_ROOT / "python"
+if str(_PYTHON_DIR) not in sys.path:
+    sys.path.insert(0, str(_PYTHON_DIR))
+
+from vehicle_sil_control import Timeline, TimelineError, diff_timelines  # noqa: E402
+from vehicle_sil_control.__main__ import _print_timeline_diff  # noqa: E402
+from vehicle_sil_control.timeline import _diff_timelines_with_reasons  # noqa: E402
+
+_SHARED_FIXTURE_PATH = _REPO_ROOT / "tests" / "fixtures" / "timeline_diff_step_evidence.json"
+_PATH_TOKEN_RE = re.compile(r"[^.\[\]]+|\[\d+\]")
+
+
+def _apply_fixture_mutations(
+    base: dict[str, Any],
+    sets: dict[str, Any] | None = None,
+    deletes: list[str] | None = None,
+) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for path, value in (sets or {}).items():
+        tokens = _PATH_TOKEN_RE.findall(path)
+        if not tokens:
+            raise ValueError(f"Empty fixture path: {path!r}")
+        cur: Any = out
+        for tok in tokens[:-1]:
+            cur = cur[int(tok[1:-1])] if tok.startswith("[") else cur[tok]
+        last = tokens[-1]
+        if last.startswith("["):
+            cur[int(last[1:-1])] = copy.deepcopy(value)
+        else:
+            cur[last] = copy.deepcopy(value)
+    for path in deletes or []:
+        tokens = _PATH_TOKEN_RE.findall(path)
+        if not tokens or tokens[-1].startswith("["):
+            raise ValueError(f"Delete path must target an object key: {path!r}")
+        cur = out
+        for tok in tokens[:-1]:
+            cur = cur[int(tok[1:-1])] if tok.startswith("[") else cur[tok]
+        last = tokens[-1]
+        if last not in cur:
+            raise KeyError(f"Delete target missing in fixture: {path!r}")
+        del cur[last]
+    return out
+
+
+def _load_shared_fixture() -> dict[str, Any]:
+    raw = json.loads(_SHARED_FIXTURE_PATH.read_text(encoding="utf-8"))
+    timelines: dict[str, dict[str, Any]] = raw.get("timelines", {})
+    default_options: dict[str, Any] = raw.get("default_options", {})
+
+    diff_cases: list[dict[str, Any]] = []
+    for case in raw["diff_cases"]:
+        if "before" in case:
+            before = copy.deepcopy(case["before"])
+        else:
+            before = _apply_fixture_mutations(
+                timelines[case["base"]],
+                case.get("before_set"),
+                case.get("before_delete"),
+            )
+        if "after" in case:
+            after = copy.deepcopy(case["after"])
+        else:
+            after = _apply_fixture_mutations(
+                before,
+                case.get("after_set"),
+                case.get("after_delete"),
+            )
+        diff_cases.append(
+            {
+                "id": case["id"],
+                "description": case["description"],
+                "before": before,
+                "after": after,
+                "options": {**default_options, **case.get("options", {})},
+                "expected": case["expected"],
+            }
+        )
+
+    invalid_timelines: list[dict[str, Any]] = []
+    for case in raw["invalid_timelines"]:
+        if "raw_json" in case or "payload" in case:
+            invalid_timelines.append(case)
+        else:
+            invalid_timelines.append(
+                {
+                    "id": case["id"],
+                    "description": case["description"],
+                    "payload": _apply_fixture_mutations(
+                        timelines[case["base"]],
+                        case.get("set"),
+                        case.get("delete"),
+                    ),
+                }
+            )
+
+    return {
+        "description": raw["description"],
+        "diff_cases": diff_cases,
+        "invalid_timelines": invalid_timelines,
+        "raw_json_int_boundary_cases": raw["raw_json_int_boundary_cases"],
+    }
+
+
+def _capture_print_diff(data: dict[str, Any], reasons: Any = None) -> str:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        if reasons is None:
+            _print_timeline_diff(data)
+        else:
+            _print_timeline_diff(data, reasons)
+    return buf.getvalue()
+
+
+class SharedStepEvidenceFixtureTest(unittest.TestCase):
+    """Runs the shared Python/TypeScript step-evidence regression fixture."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = _load_shared_fixture()
+
+    def test_shared_diff_cases(self) -> None:
+        self.assertGreater(len(self.fixture["diff_cases"]), 0)
+        for case in self.fixture["diff_cases"]:
+            with self.subTest(case=case["id"]):
+                opts = case["options"]
+                before_snap = copy.deepcopy(case["before"])
+                after_snap = copy.deepcopy(case["after"])
+                result = diff_timelines(
+                    case["before"],
+                    case["after"],
+                    atol=opts["atol"],
+                    rtol=opts["rtol"],
+                    variables=opts["variables"],
+                    participants=opts["participants"],
+                    exclude_wall_clock=opts["exclude_wall_clock"],
+                )
+                # Caller dicts must never be mutated.
+                self.assertEqual(case["before"], before_snap)
+                self.assertEqual(case["after"], after_snap)
+
+                exp = case["expected"]
+                self.assertEqual(result["identical"], exp["identical"])
+                self.assertEqual(result["variables"]["total"], exp["variables_total"])
+                self.assertEqual(result["scenario_failure_diff"], exp["scenario_failure_diff"])
+                self.assertEqual(result["step_diffs"], exp["step_diffs"])
+
+                # Public JSON must be strict RFC 8259 JSON with no internal reason keys.
+                encoded = json.dumps(result, allow_nan=False)
+                self.assertNotIn("_reasons", encoded)
+                self.assertNotIn("changed_fields", encoded)
+
+    def test_shared_invalid_timelines_rejected(self) -> None:
+        self.assertGreater(len(self.fixture["invalid_timelines"]), 0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            for case in self.fixture["invalid_timelines"]:
+                with self.subTest(case=case["id"]):
+                    if "raw_json" in case:
+                        p = tmp_path / f"{case['id']}.timeline.json"
+                        p.write_text(case["raw_json"], encoding="utf-8")
+                        with self.assertRaises(TimelineError):
+                            Timeline.load(p)
+                    else:
+                        with self.assertRaises(TimelineError):
+                            Timeline.from_dict(case["payload"])
+
+    def test_shared_raw_json_int_boundary_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            for case in self.fixture["raw_json_int_boundary_cases"]:
+                with self.subTest(case=case["id"]):
+                    pb = tmp_path / f"{case['id']}_before.timeline.json"
+                    pa = tmp_path / f"{case['id']}_after.timeline.json"
+                    pb.write_text(case["before_json"], encoding="utf-8")
+                    pa.write_text(case["after_json"], encoding="utf-8")
+                    # Both load cleanly without error even above 2^53 - 1.
+                    with Timeline.load(pb) as tlb, Timeline.load(pa) as tla:
+                        res = tlb.diff(tla)
+                        self.assertEqual(res["identical"], case["expected_identical_py"])
+
+
+class TimelineEvidenceNormalizationAndValidationTest(unittest.TestCase):
+    """Covers canonical to_dict(), in-memory non-finite floats, and edge validation rules."""
+
+    def test_to_dict_omits_null_can_evidence_times_and_normalizes_fields(self) -> None:
+        raw = {
+            "vehicle_sil_timeline": 3,
+            "recorded_to_ms": 260,
+            "scenario": {
+                "file": "s.yaml",
+                "name": "norm",
+                "status": "failed",
+                "failed_at_ms": -0.0,
+            },
+            "variables": [],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "expect",
+                    "status": "failed",
+                    "at_ms": -0.0,
+                    "failure": {
+                        "at_ms": -0.0,
+                        "code": "scenario-failed",
+                        "conditions": [
+                            {
+                                "variable": "Ecu.x",
+                                "expected": [{"op": "eq", "value": -0.0, "variable": None}],
+                                "actual": -0.0,
+                                "sample_ms": -0.0,
+                                "compared": [],
+                            }
+                        ],
+                        "writes": [],
+                    },
+                },
+                {
+                    "index": 2,
+                    "kind": "expect_can",
+                    "status": "passed",
+                    "at_ms": 260,
+                    "can_evidence": {
+                        "network": "J1939_CAN",
+                        "kind": "j1939",
+                        "pgn": 61444,
+                        "sa": 0,
+                        "da": None,
+                        "message": None,
+                        "at_ms": 260,
+                        "started_at_ms": 260,
+                        "observable_at_ms": 260,
+                        "ack_at_ms": None,
+                        "matched_count": 1,
+                        "signals": [],
+                    },
+                },
+            ],
+            "series": [],
+        }
+        tl = Timeline.from_dict(raw)
+        out = tl.to_dict()
+
+        # Negative zero normalized to +0.0.
+        self.assertGreater(math.copysign(1.0, out["scenario"]["failed_at_ms"]), 0.0)
+        cond0 = out["steps"][0]["failure"]["conditions"][0]
+        self.assertEqual(cond0["condition"], 0)
+        self.assertGreater(math.copysign(1.0, cond0["actual"]), 0.0)
+        self.assertGreater(math.copysign(1.0, cond0["sample_ms"]), 0.0)
+        self.assertNotIn("variable", cond0["expected"][0])
+        self.assertIsNone(cond0["expected"][0]["tolerance"])
+        self.assertNotIn("compared", cond0)
+        self.assertIsNone(out["steps"][0]["failure"]["write"])
+
+        # Canonical can_evidence output never emits null for timing keys and drops started_at_ms == at_ms.
+        ce = out["steps"][1]["can_evidence"]
+        for tkey in ("started_at_ms", "ack_at_ms", "da", "message"):
+            self.assertNotIn(tkey, ce)
+        self.assertEqual(ce["at_ms"], 260.0)
+        self.assertEqual(ce["observable_at_ms"], 260.0)
+
+        # Round-trip remains identical.
+        self.assertTrue(diff_timelines(tl, Timeline.from_dict(out))["identical"])
+
+    def test_in_memory_non_finite_floats_rejected_in_from_dict(self) -> None:
+        base = {
+            "vehicle_sil_timeline": 3,
+            "recorded_to_ms": 100,
+            "scenario": {"file": "s.yaml", "name": "nf", "status": "failed", "failed_at_ms": 100},
+            "variables": [],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "expect",
+                    "status": "failed",
+                    "at_ms": 100,
+                    "failure": {
+                        "at_ms": 100,
+                        "code": "scenario-failed",
+                        "conditions": [
+                            {
+                                "condition": 0,
+                                "variable": "Ecu.x",
+                                "expected": [{"op": "near", "value": 10.0, "tolerance": 0.1}],
+                                "actual": 9.0,
+                                "sample_ms": 100.0,
+                                "compared": [{"variable": "Ecu.y", "value": 10.0, "sample_ms": 100.0}],
+                            }
+                        ],
+                        "writes": [
+                            {"variable": "Ecu.x", "at_ms": 50.0, "value": 1.0, "point": 0, "applied": False, "reason": "r"}
+                        ],
+                        "write": 0,
+                    },
+                    "can_evidence": {
+                        "network": "CAN0",
+                        "kind": "raw",
+                        "can_id": 256,
+                        "extended": False,
+                        "at_ms": 50.0,
+                        "observable_at_ms": 50.0,
+                        "matched_count": 1,
+                        "signals": [],
+                    },
+                }
+            ],
+            "series": [],
+        }
+        # Baseline is valid.
+        Timeline.from_dict(base)
+
+        mutators: list[tuple[str, Any]] = [
+            ("actual", lambda d, v: d["steps"][0]["failure"]["conditions"][0].__setitem__("actual", v)),
+            ("sample_ms", lambda d, v: d["steps"][0]["failure"]["conditions"][0].__setitem__("sample_ms", v)),
+            ("expected.value", lambda d, v: d["steps"][0]["failure"]["conditions"][0]["expected"][0].__setitem__("value", v)),
+            ("expected.tolerance", lambda d, v: d["steps"][0]["failure"]["conditions"][0]["expected"][0].__setitem__("tolerance", v)),
+            ("compared.value", lambda d, v: d["steps"][0]["failure"]["conditions"][0]["compared"][0].__setitem__("value", v)),
+            ("compared.sample_ms", lambda d, v: d["steps"][0]["failure"]["conditions"][0]["compared"][0].__setitem__("sample_ms", v)),
+            ("writes.at_ms", lambda d, v: d["steps"][0]["failure"]["writes"][0].__setitem__("at_ms", v)),
+            ("writes.value", lambda d, v: d["steps"][0]["failure"]["writes"][0].__setitem__("value", v)),
+            ("can_evidence.at_ms", lambda d, v: d["steps"][0]["can_evidence"].__setitem__("at_ms", v)),
+        ]
+        for label, mutate in mutators:
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(field=label, bad=bad):
+                    cand = copy.deepcopy(base)
+                    mutate(cand, bad)
+                    with self.assertRaises(TimelineError):
+                        Timeline.from_dict(cand)
+
+    def test_writes_at_ms_omitted_allowed_but_explicit_null_rejected(self) -> None:
+        base = {
+            "vehicle_sil_timeline": 3,
+            "recorded_to_ms": 100,
+            "scenario": {"file": "s.yaml", "name": "w", "status": "failed", "failed_at_ms": 20},
+            "variables": [],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "set",
+                    "status": "failed",
+                    "at_ms": 20,
+                    "failure": {
+                        "at_ms": 20,
+                        "code": "scenario-write",
+                        "conditions": [],
+                        "writes": [{"variable": "Body.mode", "point": 0, "applied": False}],
+                        "write": 0,
+                    },
+                }
+            ],
+            "series": [],
+        }
+        tl = Timeline.from_dict(base)
+        self.assertTrue(tl.diff(tl)["identical"])
+
+        with_null = copy.deepcopy(base)
+        with_null["steps"][0]["failure"]["writes"][0]["at_ms"] = None
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(with_null)
+
+    def test_omitted_condition_index_defaults_and_detects_collision(self) -> None:
+        base = {
+            "vehicle_sil_timeline": 3,
+            "recorded_to_ms": 100,
+            "scenario": {"file": "s.yaml", "name": "c", "status": "failed", "failed_at_ms": 100},
+            "variables": [],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "expect",
+                    "status": "failed",
+                    "at_ms": 100,
+                    "failure": {
+                        "at_ms": 100,
+                        "code": "scenario-failed",
+                        "conditions": [
+                            {"variable": "Ecu.a", "expected": [{"op": "eq", "value": 1, "tolerance": None}], "actual": 0, "sample_ms": 100},
+                            {"variable": "Ecu.b", "expected": [{"op": "eq", "value": 2, "tolerance": None}], "actual": 0, "sample_ms": 100},
+                        ],
+                        "writes": [],
+                        "write": None,
+                    },
+                }
+            ],
+            "series": [],
+        }
+        tl = Timeline.from_dict(base)
+        conds = tl.to_dict()["steps"][0]["failure"]["conditions"]
+        self.assertEqual([c["condition"] for c in conds], [0, 1])
+
+        colliding = copy.deepcopy(base)
+        colliding["steps"][0]["failure"]["conditions"][1]["condition"] = 0
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(colliding)
+
+
+class TimelineDiffCliFormattingTest(unittest.TestCase):
+    """Covers _print_timeline_diff with reasons, standalone reasons=None, and python -S CLI."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cases = {c["id"]: c for c in _load_shared_fixture()["diff_cases"]}
+
+    def test_example_6_suppresses_within_atol_actual_when_reasons_passed(self) -> None:
+        c = self.cases["ex6_actual_within_atol_with_expected_change"]
+        data, reasons = _diff_timelines_with_reasons(
+            c["before"], c["after"], atol=c["options"]["atol"]
+        )
+        # Public JSON still preserves context values 9 and 9.005.
+        cd = data["step_diffs"][0]["condition_diffs"][0]
+        self.assertEqual(cd["before_actual"], 9)
+        self.assertEqual(cd["after_actual"], 9.005)
+
+        text = _capture_print_diff(data, reasons)
+        self.assertIn("cond[0] Ecu.x: expected [eq 10] -> [eq 12] (at 100 ms)", text)
+        self.assertNotIn("9 -> 9.005", text)
+        self.assertNotIn("actual", text)
+
+    def test_print_timeline_diff_standalone_reasons_none_compat(self) -> None:
+        for cid, expected_snippets in (
+            ("ex1_actual_change_under_var_filter", ["cond[0] Ecu.x (eq 10): actual 9 -> 2 (at 100 ms)"]),
+            ("ex2_expected_tolerance_change_under_large_atol", ["cond[0] Ecu.x: expected [near 10 ± 0.1] -> [near 10 ± 0.5] (at 100 ms)"]),
+            ("ex3a_failure_write_index_change", ["failure_write: [0] Body.mode -> [1] Body.level"]),
+            ("ex4a_j1939_sa_change", ["can_evidence J1939_CAN j1939 (pgn=61444): sa 0 -> 3"]),
+            ("ex4b_j1939_rts_cts_at_ms_change", ["at_ms 250 ms -> 255 ms", "observable_at 260 ms", "ack_at 260 ms"]),
+            ("ex5b_scenario_failure_time_diff", ["scenario_failure_diff: failed_at_ms 200 ms -> 220 ms | code=scenario-write"]),
+            ("compared_rhs_value_diff", ["compared [Ecu.target=10@100 ms] -> [Ecu.target=12@100 ms]"]),
+            ("write_diffs_changed_and_added", ["write[0] Body.mode:", "value 2 -> 3", "write[1] (added): Body.level"]),
+            ("can_evidence_signal_string_diff", ["signal EngineSpeed: actual 1800 rpm -> 1650 rpm | matched true -> false"]),
+            ("one_sided_failure_and_can_evidence", ["cond[0] (added): Ecu.x", "can_evidence (removed):", "signal EngineSpeed (removed):"]),
+        ):
+            with self.subTest(case=cid):
+                c = self.cases[cid]
+                opts = c["options"]
+                data = diff_timelines(
+                    c["before"],
+                    c["after"],
+                    atol=opts["atol"],
+                    rtol=opts["rtol"],
+                    variables=opts["variables"],
+                    participants=opts["participants"],
+                    exclude_wall_clock=opts["exclude_wall_clock"],
+                )
+                text_standalone = _capture_print_diff(data)
+                for snippet in expected_snippets:
+                    self.assertIn(snippet, text_standalone)
+                self.assertNotIn("None -> None", text_standalone)
+
+    def test_print_timeline_diff_standalone_bool_vs_int_in_expected_and_compared(self) -> None:
+        base = {
+            "vehicle_sil_timeline": 3,
+            "recorded_to_ms": 100.0,
+            "scenario": {"file": "s.yaml", "name": "t", "status": "failed", "failed_at_ms": 100.0},
+            "variables": [],
+            "series": [],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "expect",
+                    "status": "failed",
+                    "at_ms": 100.0,
+                    "code": "scenario-failed",
+                    "failure": {
+                        "at_ms": 100.0,
+                        "code": "scenario-failed",
+                        "writes": [],
+                        "write": None,
+                        "conditions": [
+                            {
+                                "condition": 0,
+                                "variable": "Ecu.x",
+                                "expected": [{"op": "eq", "value": False, "tolerance": None}],
+                                "actual": 9,
+                                "sample_ms": 100.0,
+                                "compared": [{"variable": "Ecu.y", "value": False, "sample_ms": 100.0}],
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        after = copy.deepcopy(base)
+        after["steps"][0]["failure"]["conditions"][0]["expected"][0]["value"] = 0
+        after["steps"][0]["failure"]["conditions"][0]["compared"][0]["value"] = 0
+
+        data = diff_timelines(base, after)
+        self.assertFalse(data["identical"])
+        text = _capture_print_diff(data)  # standalone reasons=None call
+        self.assertIn(
+            "cond[0] Ecu.x: expected [eq false] -> [eq 0] | compared [Ecu.y=false@100 ms] -> [Ecu.y=0@100 ms] (at 100 ms)",
+            text,
+        )
+
+    def test_step_kind_and_code_change_and_null_scenario_code_formatting(self) -> None:
+        before = copy.deepcopy(self.cases["ex1_actual_change_under_var_filter"]["before"])
+        after = copy.deepcopy(before)
+        after["scenario"]["failed_at_ms"] = 110
+        after["steps"][0]["kind"] = "wait_until"
+        after["steps"][0]["code"] = "scenario-timeout"
+        data, reasons = _diff_timelines_with_reasons(before, after)
+        text = _capture_print_diff(data, reasons)
+        self.assertIn("scenario_failure_diff: failed_at_ms 100 ms -> 110 ms", text)
+        self.assertNotIn("code=", text)
+        self.assertIn("code: scenario-failed -> scenario-timeout", text)
+        self.assertIn("kind: expect -> wait_until", text)
+
+    def test_cli_subprocess_under_python_s_text_and_json(self) -> None:
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        c6 = self.cases["ex6_actual_within_atol_with_expected_change"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "before.timeline.json"
+            pa = tmp_path / "after.timeline.json"
+            pb.write_text(json.dumps(c6["before"]), encoding="utf-8")
+            pa.write_text(json.dumps(c6["after"]), encoding="utf-8")
+
+            proc_txt = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa), "--atol", "0.01"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+            self.assertIn("cond[0] Ecu.x: expected [eq 10] -> [eq 12] (at 100 ms)", proc_txt.stdout)
+            self.assertNotIn("9 -> 9.005", proc_txt.stdout)
+
+            proc_json = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa), "--atol", "0.01", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            parsed = json.loads(proc_json.stdout)
+            self.assertFalse(parsed["identical"])
+            self.assertIsNone(parsed["scenario_failure_diff"])
+            self.assertEqual(parsed["step_diffs"][0]["condition_diffs"][0]["after_actual"], 9.005)
+
+
+if __name__ == "__main__":
+    unittest.main()
