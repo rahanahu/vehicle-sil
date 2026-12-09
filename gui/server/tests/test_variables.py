@@ -1279,3 +1279,249 @@ def test_ws_gateway_flush_watches_isolates_per_watch_exception() -> None:
     asyncio.run(verify_isolation())
 
 
+def test_ended_on_lost_then_close_preserves_watch_stamp_and_blocks_post_ended_values(tmp_path: Path) -> None:
+    """When on_lost() already flushed final values and emitted variables(state='ended'), subsequent
+    close() and late source/unsettle callbacks must keep watch.sent == stamp(watch) so _tick()
+    never emits a duplicate values frame after variables(state='ended'), while new post-end watches
+    still receive the final snapshot once."""
+    from fake_runtime import in_process_gui
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
+    from vehicle_sil_gui.variables import Variables, Watch
+
+    async def verify_unit() -> None:
+        emitted: list[dict] = []
+        watch = Watch(1, None, 1.0, 0.0, lambda _w: None)
+        flushed: list[tuple[str, int, int]] = []
+
+        def on_before_end(var: Variables) -> None:
+            var.values_message(watch)
+            flushed.append((var.state, var._epoch, var.state_version))
+
+        v = Variables("run-lost-close", emitted.extend, ending=lambda: True, on_before_end=on_before_end)
+        v.expect()
+        v.on_peers([
+            PeerInfo(
+                name="Engine",
+                incarnation="inc-1",
+                connected=True,
+                variables=[
+                    {"name": "engine.throttle", "type": "real", "role": "input", "availability": "active"},
+                    {"name": "engine.speed", "type": "integer", "role": "output"},
+                ],
+            )
+        ], [])
+        v.on_synced()
+        v.on_samples({"Engine": ListSample("inc-1", 50_000_000, 1, [50.0, 2400])})
+        v.on_time(TimeInfo(now_ns=50_000_000, paused=False, running=False, ended=True))
+        v.on_lost("eof", fatal=False)
+
+        assert flushed == [("ended", v._epoch, v.state_version)]
+        stamp_at_end = v.stamp(watch)
+        assert watch.sent == stamp_at_end
+        epoch_at_end = v._epoch
+
+        # Late callbacks or commands between on_lost() and close() must not mutate ended state/stamp.
+        v.on_lost("second-eof", fatal=False)
+        v.on_time(TimeInfo(now_ns=60_000_000, paused=True, running=False, ended=False))
+        v.on_samples({"Engine": ListSample("inc-1", 60_000_000, 2, [0.0, 0])})
+        v.on_peers([PeerInfo(name="Brake", incarnation="inc-b", connected=True, variables=[])], ["Engine"])
+        v.on_availability("Engine", "inc-1", ["inactive", "active"])
+        v.on_synced()
+        v.unsettle()
+        assert v.state == "ended"
+        assert v._epoch == epoch_at_end
+        assert v.stamp(watch) == stamp_at_end == watch.sent
+
+        await v.close()
+        assert v.state == "ended"
+        assert v._epoch == epoch_at_end
+        assert v.stamp(watch) == stamp_at_end == watch.sent
+
+    asyncio.run(verify_unit())
+
+    class _StreamEndsBeforeCloseSource:
+        def __init__(self) -> None:
+            self.sink = None
+            self.closed = False
+
+        def start(self, sink) -> None:
+            self.sink = sink
+
+        def emit_and_drop_stream(self) -> None:
+            assert self.sink is not None
+            self.sink.on_peers([
+                PeerInfo(
+                    name="Engine",
+                    incarnation="inc-race-1",
+                    connected=True,
+                    variables=[
+                        {"name": "engine.throttle", "type": "real", "role": "input"},
+                        {"name": "engine.speed", "type": "integer", "role": "output"},
+                    ],
+                )
+            ], [])
+            self.sink.on_synced()
+            self.sink.on_samples({"Engine": ListSample("inc-race-1", 50_000_000, 3, [50.0, 2800])})
+            self.sink.on_time(TimeInfo(now_ns=50_000_000, paused=False, running=False, ended=True))
+            self.sink.on_lost("eof", fatal=False)
+
+        async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+            return []
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
+            return SnapshotInfo(
+                time=TimeInfo(now_ns=50_000_000, paused=False, running=False, ended=True),
+                samples={
+                    "Engine": ListSample("inc-race-1", 50_000_000, 3, [50.0, 2800]),
+                },
+                consistent=False,
+            )
+
+        async def read_operation(self, seq: int, timeout_s: float):
+            return None
+
+        async def wait_queued(self, seq: int, timeout_s: float):
+            return None
+
+        async def write(self, writes, at_ns, late, timeout_s: float) -> int:
+            raise AssertionError("unexpected write")
+
+        async def close(self) -> None:
+            self.closed = True
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "fast.yaml").write_text("vehicle_sil_simulation: 3\nparticipants: []\n", encoding="utf-8")
+    sources: list[_StreamEndsBeforeCloseSource] = []
+
+    async def verify_ws_no_post_ended_values() -> None:
+        async with in_process_gui(
+            root,
+            variables=True,
+            source=lambda _addr, _tok: sources.append(_StreamEndsBeforeCloseSource()) or sources[-1],
+        ) as app:
+            c = app.client
+            ws = await c.ws()
+            await ws.until(is_synced)
+            await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 1000})
+
+            before = len(ws.received)
+            st, started = await c.post("api/run", {"file": "fast.yaml", "speed": "max"})
+            assert st == 200, started
+            run_id = started["run_id"]
+            run = app.runtime.runs[0]
+            run.emit("control_server", address="127.0.0.1:43124", tls=False, credentials=True)
+            run.emit("phase", phase="running")
+            run.emit("phase", phase="stopping")
+            run.emit("phase", phase="ended")
+            run.emit(
+                "result",
+                status="failed",
+                launcher_ends=True,
+                result={
+                    "result": "failed",
+                    "end": "scenario_failed",
+                    "simulation": "ended",
+                    "timing": {"sim_ms": 50},
+                },
+            )
+            # Source stream drops while ending BEFORE run.finish() calls Variables.close().
+            sources[0].emit_and_drop_stream()
+            # Yield once so wake_watches() / _tick() could observe any stamp mismatch if one existed.
+            await asyncio.sleep(0)
+            await run.finish(returncode=1)
+            if not any(is_ended(m) for m in ws.received[before:]):
+                await ws.until(is_ended)
+
+            frames = [
+                m for m in ws.received[before:]
+                if m.get("run_id") == run_id or (m.get("type") == "session" and m["session"]["id"] == run_id)
+            ]
+            val_indices = [i for i, m in enumerate(frames) if m["type"] == "values" and m["watch_id"] == 1]
+            idx_vars_ended = next(
+                i for i, m in enumerate(frames)
+                if m["type"] == "variables" and m["variables"]["state"] == "ended"
+            )
+            idx_sess_ended = next(
+                i for i, m in enumerate(frames)
+                if m["type"] == "session" and m["session"]["state"] == "ended"
+            )
+            assert val_indices, f"missing values frame before ended: {[m['type'] for m in frames]}"
+            assert val_indices[-1] < idx_vars_ended < idx_sess_ended, [
+                (i, m["type"], m.get("variables", {}).get("state") or m.get("session", {}).get("state"))
+                for i, m in enumerate(frames)
+            ]
+
+            # A new watch registered after the run ended still receives the final values once.
+            after_end = len(ws.received)
+            await ws.send({"type": "watch", "id": 2, "variables": "all", "period_ms": 1000})
+            got = await ws.until(is_values(2))
+            post_end_vals = [
+                m for m in ws.received[after_end:]
+                if m["type"] == "values" and m["watch_id"] == 2
+            ]
+            assert len(post_end_vals) == 1, got
+            assert post_end_vals[0]["peers"]["Engine"]["values"] == {
+                "engine.throttle": 50.0,
+                "engine.speed": 2800,
+            }
+            await ws.close()
+
+    asyncio.run(verify_ws_no_post_ended_values())
+
+
+def test_ws_gateway_flush_watches_drops_deferred_even_when_stamp_matches() -> None:
+    """WsGateway.flush_watches() drops any already-queued deferred watch even when watch.sent already
+    matches variables.stamp(watch), so no stale deferred render runs after variables(state='ended')."""
+    from types import SimpleNamespace
+
+    from vehicle_sil_gui.hub import Client, Outgoing
+    from vehicle_sil_gui.source import ListSample, PeerInfo
+    from vehicle_sil_gui.variables import Variables, Watch
+    from vehicle_sil_gui.ws_gateway import WsGateway
+
+    async def _noop_send(_text: str) -> None:
+        return None
+
+    async def verify_drop_deferred() -> None:
+        runs = SimpleNamespace(next_stream_seq=lambda: 1)
+        gw = WsGateway(runs, auth=False)  # type: ignore[arg-type]
+
+        v = Variables("run-drop", lambda _msgs: None)
+        v.expect()
+        v.on_peers(
+            [
+                PeerInfo(
+                    name="Engine",
+                    incarnation="inc-1",
+                    connected=True,
+                    variables=[{"name": "engine.speed", "type": "integer", "role": "output"}],
+                )
+            ],
+            [],
+        )
+        v.on_samples({"Engine": ListSample("inc-1", 10_000_000, 1, [3200])})
+        v.on_synced()
+
+        client = Client(_noop_send)
+        client.variables_of = "run-drop"
+        gw.hub.clients.add(client)
+
+        watch = Watch(1, None, 1.0, 0.0, lambda _w: "")
+        gw._watching[watch] = client
+
+        # Simulate watch.sent already matching stamp(watch) while watch is still in client's deferred queue.
+        v.values_message(watch)
+        assert v.stamp(watch) == watch.sent
+        client.put_deferred(watch)
+        assert watch in client.deferred and watch in client.items
+
+        gw.flush_watches(v)
+
+        assert watch not in client.deferred
+        assert watch not in client.items
+        assert [it for it in client.items if isinstance(it, Outgoing)] == []
+
+    asyncio.run(verify_drop_deferred())
+
+
