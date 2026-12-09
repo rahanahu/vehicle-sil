@@ -12,6 +12,7 @@ import type {
   TimelineStepCanEvidenceDiff,
   TimelineStepDiff,
 } from '@vehicle-sil/gui-client/timeline';
+import { CanCompareRole } from '../can/can-replay';
 import { TimelineSourceToken } from '../core/timeline-compare-store';
 import {
   type LiveRunBanner,
@@ -181,9 +182,8 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                       type="button"
                       class="inline-btn"
                       data-testid="compare-open-can-before"
-                      [disabled]="beforeServerUrl() === null"
-                      [attr.title]="beforeCanTitle()"
-                      (click)="openCan(beforeServerUrl(), atMs)"
+                      [disabled]="beforeToken() === null"
+                      (click)="openCan('before', atMs)"
                       i18n
                     >
                       Before の {{ atMs }} ms の CAN を開く
@@ -192,9 +192,8 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                       type="button"
                       class="inline-btn"
                       data-testid="compare-open-can-after"
-                      [disabled]="afterServerUrl() === null"
-                      [attr.title]="afterCanTitle()"
-                      (click)="openCan(afterServerUrl(), atMs)"
+                      [disabled]="afterToken() === null"
+                      (click)="openCan('after', atMs)"
                       i18n
                     >
                       After の {{ atMs }} ms の CAN を開く
@@ -216,9 +215,8 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                       type="button"
                       class="inline-btn"
                       data-testid="compare-open-can-before"
-                      [disabled]="beforeServerUrl() === null"
-                      [attr.title]="beforeCanTitle()"
-                      (click)="openCan(beforeServerUrl(), null)"
+                      [disabled]="beforeToken() === null"
+                      (click)="openCan('before', null)"
                       i18n
                     >
                       Before の CAN を開く
@@ -227,9 +225,8 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                       type="button"
                       class="inline-btn"
                       data-testid="compare-open-can-after"
-                      [disabled]="afterServerUrl() === null"
-                      [attr.title]="afterCanTitle()"
-                      (click)="openCan(afterServerUrl(), null)"
+                      [disabled]="afterToken() === null"
+                      (click)="openCan('after', null)"
                       i18n
                     >
                       After の CAN を開く
@@ -589,7 +586,8 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
           <app-timeline-view
             #timelineView
             [dataMode]="true"
-            [timelineUrl]="afterServerUrl()"
+            [timelineUrl]="afterToken()"
+            [compareUrl]="beforeToken()"
             [data]="doc"
             [fileName]="afterLabel()"
             [compareData]="beforeDoc()"
@@ -822,14 +820,6 @@ export class TimelineCompareCard {
   readonly dismissLocalFileError = output();
   readonly dismissReloadNotice = output();
 
-  protected readonly localCanUnavailableHint = $localize`ローカルファイルの CAN リプレイ連携はサーバー保持 Run でのみ利用できます`;
-  protected readonly beforeCanTitle = computed(() =>
-    this.beforeServerUrl() === null ? this.localCanUnavailableHint : null,
-  );
-  protected readonly afterCanTitle = computed(() =>
-    this.afterServerUrl() === null ? this.localCanUnavailableHint : null,
-  );
-
   protected readonly nonTimedReasons = computed(() => {
     const d = this.diff();
     if (!d || d.identical || this.divergenceAt() !== null) return [];
@@ -917,9 +907,15 @@ export class TimelineCompareCard {
     }
   }
 
-  protected openCan(serverTimelineUrl: string | null, atMs: number | null): void {
-    if (!serverTimelineUrl) return;
-    const queryParams: Record<string, string | number> = { timeline: serverTimelineUrl };
+  protected openCan(role: CanCompareRole, atMs: number | null): void {
+    const target = role === 'before' ? this.beforeToken() : this.afterToken();
+    if (!target) return;
+    const peer = role === 'before' ? this.afterToken() : this.beforeToken();
+    const queryParams: Record<string, string | number> = { timeline: target };
+    if (peer !== null) {
+      queryParams['compare'] = peer;
+      queryParams['compareRole'] = role;
+    }
     if (isFiniteNonNegative(atMs)) {
       queryParams['at'] = atMs;
     }

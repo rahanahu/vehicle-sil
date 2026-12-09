@@ -101,6 +101,8 @@ function makeLoadDetail(
   imports: [TimelineView],
   template: `<app-timeline-view
     [timelineUrl]="url()"
+    [compareUrl]="compareUrl()"
+    [compareRole]="compareRole()"
     [autoExpand]="autoExpand()"
     [initialStep]="initialStep()"
     [initialCursor]="initialCursor()"
@@ -108,6 +110,8 @@ function makeLoadDetail(
 })
 class Host {
   readonly url = signal('api/timeline/1');
+  readonly compareUrl = signal<string | null>(null);
+  readonly compareRole = signal<'after' | 'before' | null>(null);
   readonly autoExpand = signal(true);
   readonly initialStep = signal<number | null>(10);
   readonly initialCursor = signal<number | null>(null);
@@ -509,6 +513,35 @@ describe('TimelineView', () => {
     navCanBtn!.click();
     expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
       queryParams: { timeline: 'api/timeline/1', at: 250 },
+    });
+
+    // When comparing, openCanAt forwards compare & compareRole (default 'after', or explicit 'before') and allows local:* tokens
+    fixture.componentInstance.compareUrl.set('api/timeline/0');
+    fixture.detectChanges();
+    navCanBtn!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'api/timeline/1',
+        compare: 'api/timeline/0',
+        compareRole: 'after',
+        at: 250,
+      },
+    });
+
+    fixture.componentInstance.url.set('local:after');
+    fixture.componentInstance.compareUrl.set('local:before');
+    fixture.componentInstance.compareRole.set('before');
+    fixture.detectChanges();
+    emitLoad(makeLoadDetail({ canFrameCount: 3 }));
+    await fixture.whenStable();
+    expect(timelineEl()!.src).toBe('');
+    root().querySelector<HTMLButtonElement>('[data-testid="timeline-open-can"]')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'before',
+      },
     });
   });
 

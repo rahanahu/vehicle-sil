@@ -39,7 +39,13 @@ import { CanMonitor } from '../core/session/can-monitor';
 import { GUI_CLIENT, readableSignal } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
+import {
+  TimelineCompareStore,
+  isLocalTimelineSlot,
+  normalizeTimelineSourceToken,
+} from '../core/timeline-compare-store';
 import { CanCodecPanel } from './can-codec-panel';
+import { CanCompareBar } from './can-compare-bar';
 import { CanDecodeCell } from './can-decode-cell';
 import { CanDensityBar } from './can-density-bar';
 import { CanExportPanel } from './can-export-panel';
@@ -84,6 +90,7 @@ import {
 import { CanPageQuerySyncController } from './can-page-query-sync';
 import { CanPageReplaySyncController } from './can-page-replay-sync';
 import {
+  CanCompareRole,
   CanReplayFault,
   CanReplayLoader,
   activeFaultsAt,
@@ -157,6 +164,7 @@ export {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     CanCodecPanel,
+    CanCompareBar,
     CanDecodeCell,
     CanDensityBar,
     CanExportPanel,
@@ -182,9 +190,13 @@ export class CanPage {
   private readonly destroyRef = inject(DestroyRef);
   private readonly language = inject(LanguageChoice);
   private readonly replayLoader = inject(CanReplayLoader);
+  private readonly compareStore = inject(TimelineCompareStore);
   private readonly route = inject(ActivatedRoute, { optional: true });
   private readonly router = inject(Router, { optional: true });
   private readonly variablesState = readableSignal(this.guiClient.variables.state);
+  private readonly sessionTimelineUrl = computed<string | null>(
+    () => this.server.session()?.timelineUrl ?? null,
+  );
 
   protected readonly rowDecode = new CanRowDecodeController(this.guiClient);
   protected readonly latestDecodeLookup = (frame: CanFrame) =>
@@ -320,10 +332,12 @@ export class CanPage {
       this.dataFilter().trim().length > 0,
   );
 
-  // --- 局所コントローラ 1: リプレイ状態・URL 復元・フォーカス調停 ---
+  // --- 局所コントローラ 1: リプレイ状態・URL 復元・比較切替・フォーカス調停 ---
   private readonly replaySync = new CanPageReplaySyncController({
     destroyRef: this.destroyRef,
     replayLoader: this.replayLoader,
+    compareStore: this.compareStore,
+    sessionTimelineUrl: this.sessionTimelineUrl,
     route: this.route,
     router: this.router,
     viewKind: this.viewKind,
@@ -338,6 +352,13 @@ export class CanPage {
   protected readonly isServerReplay = this.replaySync.isServerReplay;
   protected readonly focusAtMs = this.replaySync.focusAtMs;
   protected readonly replayCursorAtMs = this.replaySync.replayCursorAtMs;
+  protected readonly isCompareReplay = this.replaySync.isCompareReplay;
+  protected readonly activeCompareRole = this.replaySync.activeCompareRole;
+  protected readonly comparePeerToken = this.replaySync.comparePeerToken;
+  protected readonly compareAfterLabel = this.replaySync.compareAfterLabel;
+  protected readonly compareBeforeLabel = this.replaySync.compareBeforeLabel;
+  protected readonly compareReloadNotice = this.replaySync.compareReloadNotice;
+  protected readonly canReturnToTimeline = this.replaySync.canReturnToTimeline;
 
   /** ライブ実行またはリプレイ切替を識別するキー。 */
   private readonly activeSourceKey = computed(() =>
@@ -833,10 +854,10 @@ export class CanPage {
     return 'other';
   });
 
-  /** 選択中フレームに対応するタイムライン API パス（リプレイ元 URL または現在の実行のタイムライン）。 */
+  /** 選択中フレームに対応するタイムライン識別子（`api/timeline/<id>` / `local:after` / `local:before` または現在の実行のタイムライン）。 */
   protected readonly inspectorTimelineUrl = computed<string | null>(() => {
     if (this.isReplay()) {
-      return this.replayModel()?.sourceUrl ?? null;
+      return normalizeTimelineSourceToken(this.replayModel()?.sourceUrl ?? null);
     }
     if (this.externalMonitor() !== null) {
       return null;
@@ -852,20 +873,29 @@ export class CanPage {
     return msg !== null ? msg.at_ms : null;
   });
 
-  /** Run 画面（`/`）のタイムラインへ直接 Router 遷移できるか（現在のセッションと一致する場合）。 */
+  /** Run 画面（`/`）のタイムラインへ直接 Router 遷移できるか（有効なサーバーパスまたは有効なローカルスロットで時刻選択済み）。 */
   protected readonly canOpenInRunTimeline = computed(() => {
     const target = this.inspectorTimelineUrl();
-    const sessionUrl = normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null);
     const atMs = this.selectedInspectorAtMs();
-    return target !== null && sessionUrl !== null && target === sessionUrl && atMs !== null;
+    if (target === null || atMs === null) return false;
+    if (isLocalTimelineSlot(target)) {
+      return this.compareStore.getLocal(target) !== null;
+    }
+    return normalizeTimelineApiPath(target) !== null;
   });
 
-  /** 選択中フレーム／メッセージの時刻を別タブのスタンドアロン時間の軸ページで開く URL。 */
+  /** 選択中フレーム／メッセージの時刻を別タブのスタンドアロン時間の軸ページで開く URL（サーバーパスのみ。比較相手もサーバーパスなら `compareRole` に応じて After/Before 順序を保って `&compare=` を付与）。 */
   protected readonly standaloneTimelineHref = computed<string | null>(() => {
     const atMs = this.selectedInspectorAtMs();
     const target = this.inspectorTimelineUrl();
     if (atMs === null || !target) return null;
-    return buildStandaloneTimelineUrl(target, this.language.current, atMs);
+    const serverTarget = normalizeTimelineApiPath(target);
+    if (!serverTarget) return null;
+    const serverPeer = this.isReplay() ? normalizeTimelineApiPath(this.comparePeerToken()) : null;
+    if (this.isReplay() && this.activeCompareRole() === 'before' && serverPeer !== null) {
+      return buildStandaloneTimelineUrl(serverPeer, this.language.current, atMs, serverTarget);
+    }
+    return buildStandaloneTimelineUrl(serverTarget, this.language.current, atMs, serverPeer);
   });
 
   protected readonly tableRegionLabel = computed(() =>
@@ -1071,6 +1101,22 @@ export class CanPage {
 
   protected openTimelineAt(atMs: number | null): void {
     this.replaySync.openTimelineAt(atMs);
+  }
+
+  protected returnToTimeline(atMs: number | null = this.replaySync.computeCarryAtMs()): void {
+    this.replaySync.returnToTimeline(atMs);
+  }
+
+  protected switchCompareRole(role: CanCompareRole): void {
+    this.replaySync.switchCompareSide(role);
+  }
+
+  protected swapCompareSide(): void {
+    this.replaySync.switchCompareSide();
+  }
+
+  protected dismissCompareReloadNotice(): void {
+    this.replaySync.dismissReloadNotice();
   }
 
   protected isFocusNearest(frame: CanFrame): boolean {

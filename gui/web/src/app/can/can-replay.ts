@@ -164,22 +164,35 @@ export function parseCanModeParam(raw: string | null | undefined): 'raw' | 'j193
   return raw === 'raw' || raw === 'j1939' ? raw : null;
 }
 
+/** `/can` 比較リプレイでの現在表示ロール（After 主 / Before 基準）。 */
+export type CanCompareRole = 'after' | 'before';
+
+/** クエリ引数 `compareRole` を検証する。 */
+export function parseCanCompareRole(raw: string | null | undefined): CanCompareRole | null {
+  return raw === 'after' || raw === 'before' ? raw : null;
+}
+
 /**
- * 別タブで開くスタンドアロン時間の軸ページ（`timeline/?src=...&at=...&lang=...`）の URL を組み立てる。
+ * 別タブで開くスタンドアロン時間の軸ページ（`timeline/?src=...&compare=...&at=...&lang=...`）の URL を組み立てる。
  * トークンは URL に入れず、`rel="opener"` による sessionStorage 継承を使う。
  */
 export function buildStandaloneTimelineUrl(
   timelineUrl: string | null | undefined,
   language: string,
   atMs?: number | null,
+  compareUrl?: string | null,
 ): string | null {
   const normalized = normalizeTimelineApiPath(timelineUrl);
   if (!normalized) return null;
+  const compareNormalized = normalizeTimelineApiPath(compareUrl);
+  const comparePart = compareNormalized
+    ? `&compare=${encodeURIComponent(`/${compareNormalized}`)}`
+    : '';
   const atPart =
     atMs !== null && atMs !== undefined && Number.isFinite(atMs) && atMs >= 0
       ? `&at=${encodeURIComponent(String(atMs))}`
       : '';
-  return `timeline/?src=${encodeURIComponent(`/${normalized}`)}${atPart}&lang=${encodeURIComponent(language)}`;
+  return `timeline/?src=${encodeURIComponent(`/${normalized}`)}${comparePart}${atPart}&lang=${encodeURIComponent(language)}`;
 }
 
 /** サーバーウィンドウの前後ページ有無（ウィンドウ外フォーカス時刻への誤ハイライト抑止用）。 */
