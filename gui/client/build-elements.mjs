@@ -24,6 +24,17 @@ export const PANEL_DTS = `// Standalone type declarations for vehicle-sil custom
 //
 //   /** @typedef {import('/vsil/panel.d.ts').PanelContext} PanelContext */
 //   import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+//
+// To resolve '/vsil/panel.d.ts' with local \`tsc --checkJs\`, add a \`paths\` mapping in tsconfig.json:
+//
+//   {
+//     "compilerOptions": {
+//       "checkJs": true,
+//       "paths": {
+//         "/vsil/panel.d.ts": ["./tools/current/client/panel.d.ts"]
+//       }
+//     }
+//   }
 
 export type PanelVariableScalar = number | boolean | string;
 export type PanelVariableValue = number | boolean | null;
