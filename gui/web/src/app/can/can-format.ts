@@ -51,6 +51,16 @@ export function formatIntervalMs(value: number | null): string {
   return value.toFixed(3);
 }
 
+/**
+ * インスペクタの物理値を IEEE 754 浮動小数点の丸めノイズを抑えて整形する。
+ * 64-bit 整数厳密値（`sig.raw` / `sig.raw_hex`）には使用しない。
+ */
+export function formatInspectorPhysical(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  if (Number.isInteger(value)) return String(value);
+  return Number(value.toPrecision(12)).toString();
+}
+
 export function formatCanDestText(frame: CanFrame): string {
   const j = frame.j1939;
   if (!j) return '—';

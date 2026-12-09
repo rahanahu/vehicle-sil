@@ -12,6 +12,7 @@ import {
   createLazyCanFrame,
 } from '@vehicle-sil/gui-client';
 import { CanInspector, SelectedLatestMeta } from './can-inspector';
+import { formatInspectorPhysical } from './can-format';
 import { CanTraceMode } from './can-search';
 
 @Component({
@@ -624,5 +625,147 @@ describe('CanInspector', () => {
     host.decodeResult.set(null);
     fixture.detectChanges();
     expect(disclosure()?.open).toBe(true);
+  });
+
+  it('formats inspector physical values without IEEE 754 noise while keeping 64-bit raw and enum strings untouched', () => {
+    expect(formatInspectorPhysical(24.200000000000003)).toBe('24.2');
+    expect(formatInspectorPhysical(0.30000000000000004)).toBe('0.3');
+    expect(formatInspectorPhysical(0.000125)).toBe('0.000125');
+    expect(formatInspectorPhysical(1500)).toBe('1500');
+    expect(formatInspectorPhysical(-0)).toBe('0');
+    expect(formatInspectorPhysical(Number.NaN)).toBe('—');
+    expect(formatInspectorPhysical(Number.POSITIVE_INFINITY)).toBe('—');
+
+    host.frame.set(sampleFrame('CAN1'));
+    host.codecCountForBus.set(1);
+    host.decodeResult.set({
+      kind: 'raw',
+      network: 'CAN1',
+      matched: true,
+      status: 'decoded',
+      transfer_status: null,
+      source_id: 'codec-1',
+      filename: 'powertrain.dbc',
+      definition: null,
+      payload_length: 8,
+      expected_length: 8,
+      reason: null,
+      signals: [
+        sampleSignal({
+          name: 'BatteryVoltage',
+          raw: '242',
+          raw_hex: '0xF2',
+          physical: 24.200000000000003,
+          unit: 'V',
+        }),
+        sampleSignal({
+          name: 'DutyRatio',
+          raw: '3',
+          raw_hex: '0x03',
+          physical: 0.30000000000000004,
+          unit: '',
+          enum_name: 'LowDuty',
+        }),
+        sampleSignal({
+          name: 'ExactU64',
+          raw: '18446744073709551615',
+          raw_hex: '0xFFFFFFFFFFFFFFFF',
+          physical: 18446744073709552000,
+          unit: '',
+          length: 64,
+        }),
+      ],
+    });
+    fixture.detectChanges();
+
+    const rows = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>(
+        '[data-testid="inspector-signal-row"]',
+      ),
+    ];
+    expect(
+      rows[0].querySelector('[data-testid="inspector-signal-physical"]')?.textContent?.trim(),
+    ).toBe('24.2 V');
+    expect(
+      rows[1].querySelector('[data-testid="inspector-signal-physical"]')?.textContent,
+    ).toContain('LowDuty');
+    expect(rows[1].querySelector('.sig-phys')?.textContent?.trim()).toBe('0.3');
+    expect(rows[2].querySelector('[data-testid="inspector-signal-raw"]')?.textContent).toContain(
+      '18446744073709551615',
+    );
+    expect(rows[2].querySelector('[data-testid="inspector-signal-raw"]')?.textContent).toContain(
+      '0xFFFFFFFFFFFFFFFF',
+    );
+  });
+
+  it('orders Decoded signals first in insp-body (after incomplete J1939 banner when present) before insp-meta and payload collapse', () => {
+    const orderInBody = (testids: string[]) => {
+      const body = (fixture.nativeElement as HTMLElement).querySelector('.insp-body')!;
+      const els = testids.map((id) => body.querySelector(`[data-testid="${id}"]`)!);
+      for (const el of els) expect(el).not.toBeNull();
+      for (let i = 0; i + 1 < els.length; i++) {
+        const pos = els[i].compareDocumentPosition(els[i + 1]);
+        expect(pos & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      }
+    };
+
+    // Raw CAN frame: signals -> meta -> payload disclosure
+    host.frame.set(sampleFrame('CAN1'));
+    host.decodeResult.set(null);
+    fixture.detectChanges();
+    orderInBody(['inspector-signals', 'inspector-meta', 'inspector-payload-disclosure']);
+
+    // Complete J1939 message: signals -> meta -> payload disclosure -> constituent frames
+    const completeMsg: CanJ1939MessageItem = {
+      seq: 14,
+      first_seq: 14,
+      last_seq: 14,
+      at_ns: 14_000_000,
+      at_ms: 14,
+      started_at_ns: 14_000_000,
+      started_at_ms: 14,
+      ack_at_ns: null,
+      ack_at_ms: null,
+      network: 'CAN1',
+      transport: 'single',
+      status: 'complete',
+      abort_reason: 0,
+      priority: 3,
+      pgn: 0xf004,
+      pgn_hex: '0xF004',
+      pdu1: false,
+      sa: 0,
+      sa_hex: '0x00',
+      da: null,
+      da_hex: null,
+      da_kind: 'none',
+      length: 8,
+      expected_length: 8,
+      packets_expected: 0,
+      packets_received: 0,
+      frame_count: 1,
+      retransmit_count: 0,
+      conflicting_packets: 0,
+      data: '000000E02E000000',
+    };
+    host.frame.set(null);
+    host.j1939Message.set(completeMsg);
+    fixture.detectChanges();
+    orderInBody([
+      'inspector-signals',
+      'inspector-meta',
+      'inspector-payload-disclosure',
+      'inspector-j1939-frames',
+    ]);
+
+    // Incomplete J1939 message: incomplete banner -> signals -> meta -> constituent frames
+    host.j1939Message.set({ ...completeMsg, status: 'aborted_by_sender', abort_reason: 2 });
+    fixture.detectChanges();
+    orderInBody([
+      'inspector-j1939-incomplete-note',
+      'inspector-signals',
+      'inspector-meta',
+      'inspector-j1939-frames',
+    ]);
   });
 });

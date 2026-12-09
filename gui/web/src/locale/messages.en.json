@@ -111,8 +111,8 @@
       "target": "DBC multiplexed signals (M / m0 / m1) are not supported in v0.10.0."
     },
     "canCodecSyncWarningsTitle": {
-      "source": " simulation.yaml のシグナル定義同期で警告があります（他の定義や実行は継続しています）。 ",
-      "target": "Warnings while syncing signal definitions from simulation.yaml (other definitions and runs continue)."
+      "source": " {$INTERPOLATION} のシグナル定義同期で警告があります（他の定義や実行は継続しています）。 ",
+      "target": "Warnings while syncing signal definitions from {$INTERPOLATION} (other definitions and runs continue)."
     },
     "canCodecLoading": {
       "source": "シグナル定義を読み込んでいます…",
@@ -129,10 +129,6 @@
     "canCodecClearNetworkBtn": {
       "source": " このバスの定義を解除 ",
       "target": "Clear bus definitions"
-    },
-    "canCodecOriginConfigTitle": {
-      "source": "simulation.yaml から自動同期",
-      "target": "Auto-synced from simulation.yaml"
     },
     "canCodecOriginConfig": {
       "source": "設定",
@@ -153,6 +149,14 @@
     "canCodecUnregisterBtn": {
       "source": " 解除 ",
       "target": "Unregister"
+    },
+    "canCodecConfigFileFallback": {
+      "source": "構成ファイル",
+      "target": "the configuration file"
+    },
+    "canCodecOriginConfigTitle": {
+      "source": "{$source} から自動同期",
+      "target": "Auto-synced from {$source}"
     },
     "canCodecFileReadError": {
       "source": "シグナル定義ファイルを読み込めませんでした。",
@@ -630,6 +634,10 @@
       "source": "J1939 メッセージ詳細 #{$INTERPOLATION}",
       "target": "J1939 message details #{$INTERPOLATION}"
     },
+    "canJ1939IncompletePayloadNote": {
+      "source": " この転送は完了していません（{$INTERPOLATION}）。部分ペイロードは完了データとして表示せず、下の構成フレームから生データを確認できます。 ",
+      "target": " This transfer did not complete ({$INTERPOLATION}). Partial bytes are withheld from the complete payload view; inspect raw bytes in the constituent frames below. "
+    },
     "canJ1939MsgTimeLabel": {
       "source": "メッセージ時刻 (ms)",
       "target": "Message time (ms)"
@@ -689,10 +697,6 @@
     "canJ1939PayloadLabel": {
       "source": "再構成ペイロード (Hex)",
       "target": "Reconstructed payload (Hex)"
-    },
-    "canJ1939IncompletePayloadNote": {
-      "source": " この転送は完了していません（{$INTERPOLATION}）。部分ペイロードは完了データとして表示せず、下の構成フレームから生データを確認できます。 ",
-      "target": " This transfer did not complete ({$INTERPOLATION}). Partial bytes are withheld from the complete payload view; inspect raw bytes in the constituent frames below. "
     },
     "canJ1939ConstituentFramesTitle": {
       "source": " 構成フレーム（時系列・クリックで Raw CAN へ移動） ",
@@ -1029,6 +1033,10 @@
     "2925041956708817357": {
       "source": "この実行では CAN 記録がオフです:",
       "target": "CAN recording is off for this run:"
+    },
+    "canEnableRecordingNextRunCta": {
+      "source": " 次回実行向けに CAN 録画を有効にして実行画面へ ",
+      "target": " Enable CAN recording for next run "
     },
     "1363958190104799403": {
       "source": " CAN 記録を開始しました。仮想バス上のフレームが届くのを待っています。 ",

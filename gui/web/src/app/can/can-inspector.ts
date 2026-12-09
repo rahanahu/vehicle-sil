@@ -14,6 +14,7 @@ import {
 import {
   formatAsciiPreview,
   formatDeltaMs,
+  formatInspectorPhysical,
   formatIntervalMs,
   formatJ1939FullDataSpaced,
   formatJ1939LengthText,
@@ -103,6 +104,8 @@ export interface SelectedLatestMeta {
           </div>
         }
         <mat-card-content class="insp-body">
+          <ng-container [ngTemplateOutlet]="signalsSection" />
+
           <div class="insp-meta" data-testid="inspector-meta">
             <div class="meta-strip">
               <span class="meta-kv">
@@ -270,8 +273,6 @@ export interface SelectedLatestMeta {
               }
             </div>
           </details>
-
-          <ng-container [ngTemplateOutlet]="signalsSection" />
         </mat-card-content>
       </mat-card>
     } @else if (j1939Message(); as msg) {
@@ -329,6 +330,20 @@ export interface SelectedLatestMeta {
           </div>
         }
         <mat-card-content class="insp-body">
+          @if (msg.status !== 'complete') {
+            <p
+              class="banner pad t-err j1939-incomplete-box"
+              data-testid="inspector-j1939-incomplete-note"
+              i18n="@@canJ1939IncompletePayloadNote"
+            >
+              この転送は完了していません（{{
+                j1939StatusLabel(msg.status)
+              }}）。部分ペイロードは完了データとして表示せず、下の構成フレームから生データを確認できます。
+            </p>
+          }
+
+          <ng-container [ngTemplateOutlet]="signalsSection" />
+
           <div class="insp-meta" data-testid="inspector-meta">
             <div class="meta-strip">
               <span class="meta-kv">
@@ -506,19 +521,7 @@ export interface SelectedLatestMeta {
                 }
               </div>
             </details>
-          } @else {
-            <p
-              class="banner pad t-err j1939-incomplete-box"
-              data-testid="inspector-j1939-incomplete-note"
-              i18n="@@canJ1939IncompletePayloadNote"
-            >
-              この転送は完了していません（{{
-                j1939StatusLabel(msg.status)
-              }}）。部分ペイロードは完了データとして表示せず、下の構成フレームから生データを確認できます。
-            </p>
           }
-
-          <ng-container [ngTemplateOutlet]="signalsSection" />
 
           <div class="insp-sec" data-testid="inspector-j1939-frames">
             <h3 i18n="@@canJ1939ConstituentFramesTitle">
@@ -699,7 +702,9 @@ export interface SelectedLatestMeta {
                           }
                           @if (sig.physical !== null) {
                             <span class="pw-mono sig-phys" lang="en">{{
-                              sig.unit ? sig.physical + ' ' + sig.unit : sig.physical
+                              sig.unit
+                                ? formatPhysical(sig.physical) + ' ' + sig.unit
+                                : formatPhysical(sig.physical)
                             }}</span>
                           }
                           @if (sig.state !== 'valid') {
@@ -958,22 +963,24 @@ export interface SelectedLatestMeta {
 
     .insp-meta {
       display: grid;
-      gap: 4px;
-      margin-block-end: 6px;
+      gap: 3px;
+      margin-block: 6px 4px;
+      padding-block-start: 5px;
+      border-block-start: 1px solid var(--b);
     }
 
     .meta-strip {
       display: flex;
       flex-wrap: wrap;
       align-items: baseline;
-      gap: 2px 10px;
+      gap: 1px 8px;
       font: var(--mat-sys-body-small);
       font-size: 12px;
-      line-height: 1.35;
+      line-height: 1.3;
     }
 
     .meta-j1939 {
-      padding-block-start: 4px;
+      padding-block-start: 3px;
       border-block-start: 1px dashed var(--b);
     }
 
@@ -1095,6 +1102,12 @@ export interface SelectedLatestMeta {
       border-block-start: 1px solid var(--b);
     }
 
+    .insp-sec:first-child {
+      margin-block-start: 0;
+      padding-block-start: 0;
+      border-block-start: 0;
+    }
+
     .insp-sec h3 {
       font: var(--mat-sys-title-small);
       font-size: 0.8rem;
@@ -1208,6 +1221,7 @@ export class CanInspector {
   protected readonly formatTime = formatTimeMs;
   protected readonly formatDelta = formatDeltaMs;
   protected readonly formatInterval = formatIntervalMs;
+  protected readonly formatPhysical = formatInspectorPhysical;
   protected readonly j1939LengthText = formatJ1939LengthText;
   protected readonly j1939FullDataSpaced = formatJ1939FullDataSpaced;
   protected readonly j1939TransportLabel = j1939TransportLabel;

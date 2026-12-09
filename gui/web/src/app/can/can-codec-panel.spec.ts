@@ -18,6 +18,7 @@ import { CanCodecPanel } from './can-codec-panel';
       [unavailableReason]="unavailableReason()"
       [items]="items()"
       [syncWarnings]="syncWarnings()"
+      [configFile]="configFile()"
       [availableBuses]="availableBuses()"
       [loading]="loading()"
       [busy]="busy()"
@@ -34,6 +35,7 @@ class CanCodecPanelHost {
   readonly unavailableReason = signal<string | null>(null);
   readonly items = signal<readonly CanCodecInfo[]>([]);
   readonly syncWarnings = signal<readonly CanCodecSyncWarning[]>([]);
+  readonly configFile = signal<string | null>(null);
   readonly availableBuses = signal<readonly string[]>([]);
   readonly loading = signal(false);
   readonly busy = signal(false);
@@ -470,5 +472,19 @@ describe('CanCodecPanel', () => {
     expect(
       codecItems[1].querySelector('[data-testid="can-codec-origin"]')?.getAttribute('data-origin'),
     ).toBe('user');
+
+    // Dynamic configFile: falls back to generic label when null and uses active config file when provided
+    expect(warnBanner?.textContent).toContain('構成ファイル');
+    expect(
+      codecItems[0].querySelector('[data-testid="can-codec-origin"]')?.getAttribute('title'),
+    ).toContain('構成ファイル');
+
+    host.configFile.set('configs/j1939.yaml');
+    fixture.detectChanges();
+    expect(warnBanner?.textContent).toContain('configs/j1939.yaml');
+    expect(warnBanner?.textContent).not.toContain('simulation.yaml');
+    expect(
+      codecItems[0].querySelector('[data-testid="can-codec-origin"]')?.getAttribute('title'),
+    ).toContain('configs/j1939.yaml');
   });
 });

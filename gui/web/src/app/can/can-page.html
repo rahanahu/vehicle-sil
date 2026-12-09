@@ -102,7 +102,7 @@
           type="button"
           class="tool-btn"
           data-testid="can-export-toggle"
-          [disabled]="exportableRunId() === null"
+          [attr.aria-disabled]="exportableRunId() === null ? 'true' : null"
           [title]="exportDisabledReason() ?? ''"
           [attr.aria-pressed]="exportPanelOpen()"
           (click)="toggleExportPanel()"
@@ -231,6 +231,7 @@
       [unavailableReason]="codecsUnavailableReason()"
       [items]="codecs()"
       [syncWarnings]="codecSyncWarnings()"
+      [configFile]="activeConfigFile()"
       [availableBuses]="availableBuses()"
       [loading]="codecsLoading()"
       [busy]="codecsBusy()"
@@ -500,16 +501,28 @@
                 }
               }
             </span>
-            @if (notRecordingReasonKind() === 'not-requested' && !isLiveRunning()) {
-              <a
-                class="tool-btn"
-                routerLink="/"
-                [queryParams]="{ recordCan: '1' }"
-                data-testid="can-enable-recording-cta"
-                i18n
-              >
-                CAN 録画を有効にして実行画面へ
-              </a>
+            @if (notRecordingReasonKind() === 'not-requested') {
+              @if (isLiveRunning()) {
+                <a
+                  class="tool-btn"
+                  routerLink="/"
+                  [queryParams]="{ recordCan: '1' }"
+                  data-testid="can-enable-recording-cta"
+                  i18n="@@canEnableRecordingNextRunCta"
+                >
+                  次回実行向けに CAN 録画を有効にして実行画面へ
+                </a>
+              } @else {
+                <a
+                  class="tool-btn"
+                  routerLink="/"
+                  [queryParams]="{ recordCan: '1' }"
+                  data-testid="can-enable-recording-cta"
+                  i18n
+                >
+                  CAN 録画を有効にして実行画面へ
+                </a>
+              }
             }
           </div>
         }
