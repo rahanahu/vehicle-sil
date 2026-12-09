@@ -1164,6 +1164,102 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(rig.front.status.get().run).toBe('running');
       expect(rig.front.status.get().run_id).toBe('2');
     });
+
+    it('cancels Step-0 staged wait and sweep measure cleanly on front.close() and restores staged parameters', async () => {
+      // 1. close() while waiting for t=0 rejects staged run.start() with code 'closed' (outcome 'unknown')
+      const rigStaged = await open();
+      await syncIdle(rigStaged);
+      rigStaged.front.stageParameters({ 'Engine.p_gain': 2.5 });
+      const startPromise = rigStaged.front.run.start({}, { file: 'sim.yaml' });
+      const runReq = rigStaged.http.expectOne('api/run');
+      runReq.flush({ instance: 'x', run_id: '1' });
+      await rigStaged.turn();
+      rigStaged.front.close();
+      await expect(startPromise).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'unknown',
+      });
+
+      // 2. close() during an async sweep measure() cancels via shared CloseWaitHook and restores staged entries
+      const rigSweep = await open();
+      await syncIdle(rigSweep);
+      rigSweep.front.stageParameters({ 'Engine.prior': 9 });
+      let measureStarted!: () => void;
+      const onMeasureStarted = new Promise<void>((resolve) => {
+        measureStarted = resolve;
+      });
+      const sweepPromise = rigSweep.front.sweep(
+        [
+          {
+            name: 'hang-measure',
+            parameters: { 'Engine.p_gain': 3 },
+            measure: () => {
+              measureStarted();
+              return new Promise<void>(() => undefined);
+            },
+          },
+        ],
+        { file: 'sim.yaml' },
+      );
+      const sweepRunReq = rigSweep.http.expectOne('api/run');
+      sweepRunReq.flush({ instance: 'x', run_id: '1' });
+      await rigSweep.turn();
+      await rigSweep.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
+      });
+      await rigSweep.deliver(
+        event(
+          stateEvent(
+            1,
+            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'p_gain', role: 'parameter' }]),
+      );
+      await rigSweep.turn();
+      const writeReq = rigSweep.http.expectOne('api/write');
+      writeReq.flush({ run_id: '1', operation: 1 });
+      await rigSweep.turn();
+      const resumeReq = rigSweep.http.expectOne('api/time');
+      const resumeId = (resumeReq.request.body as { id: number }).id;
+      resumeReq.flush({ accepted: true });
+      await rigSweep.deliver(event(commandEvent(2, 'resume', resumeId), 1), {
+        type: 'operation',
+        run_id: '1',
+        seq: 1,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 0,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      await rigSweep.deliver(endSession(1, true));
+      await onMeasureStarted;
+      rigSweep.front.close();
+      await expect(sweepPromise).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'unknown',
+      });
+      expect(rigSweep.front.stagedParameters.get().get('Engine.prior')).toBe(9);
+      expect(rigSweep.front.stagedParameters.get().has('Engine.p_gain')).toBe(false);
+    });
   });
 
   describe('role: bridge outside surfacing', () => {
