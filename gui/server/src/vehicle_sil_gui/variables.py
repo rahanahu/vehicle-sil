@@ -159,7 +159,7 @@ class Variables:
         self.schema_version = 0
         self.state_version = 0  # counts the changes of the state
         self._epoch = 0  # grows when a standstill that was read may be over (see _Read.epoch)
-        self._last: tuple[bool, int] | None = None  # the last read: (standing, the time)
+        self._last: tuple[bool, int, bool] | None = None  # the last read: (standing, the time, holding)
         self._per_call: int | None = None  # at most this many peers in one call (None: any): more did not fit
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
         self._live_sample_gen = 0
@@ -531,12 +531,13 @@ class Variables:
         *,
         live_sample_gen: int | None = None,
     ) -> None:
-        if (standing, time.now_ns) != self._last:
-            self._last = (standing, time.now_ns)
+        holding = standing and not time.running
+        if (standing, time.now_ns, holding) != self._last:
+            self._last = (standing, time.now_ns, holding)
             self._epoch += 1  # it moved, or stands elsewhere: what was read standing before is not "now" any more
         if time.ended:
             self._last_read_ended = True
-        read = _Read(time.now_ns, standing, self._epoch, asyncio.get_running_loop().time())
+        read = _Read(time.now_ns, standing, self._epoch, asyncio.get_running_loop().time(), holding=holding)
         read_gen = self._live_sample_gen if live_sample_gen is None else live_sample_gen
         for name, sample in samples.items():
             peer = self.peers.get(name)
@@ -631,7 +632,9 @@ class Variables:
             return
         self.time = time
         self._news = True
-        if self._last is not None and self._last[0] and (time.ended or time.now_ns > self._last[1]):
+        if self._last is not None and self._last[0] and (
+            time.ended or time.now_ns > self._last[1] or (self._last[2] and time.running)
+        ):
             self._last = None
             self._epoch += 1
         if time.ended:
@@ -998,8 +1001,8 @@ class Variables:
         plan = self._plan(watch)
         return (self.run_id, self.state_version, self._epoch, self._moment(plan), sum(peer.version for peer, _ in plan))
 
-    def _moment(self, plan: list[tuple[_Peer, list[str] | None]]) -> tuple[bool, int | None]:
-        """(`paused`, `sim_ms`) of a message with these peers: see the top of this file."""
+    def _moment(self, plan: list[tuple[_Peer, list[str] | None]]) -> tuple[bool, int | None, bool]:
+        """(`paused`, `sim_ms`, `holding`) of a message with these peers: see the top of this file."""
         return compute_watch_moment(plan, state=self.state, epoch=self._epoch, time=self.time)
 
     def _plan(self, watch: Watch) -> list[tuple[_Peer, list[str] | None]]:

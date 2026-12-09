@@ -972,7 +972,16 @@ def test_read_snapshot_settle_fallback_does_not_blacklist_too_large_or_fake_paus
             assert v._read_failures == 0
             assert v.values_message(watch)["paused"] is False
 
-            # 4. Genuine reply-too-large RESOURCE_EXHAUSTED on settle_timeout_ms=0 still maps to "too-large".
+            # 4. Short-timeout caller (timeout_s <= 0.5) caps settle_timeout_ms strictly below timeout_s
+            #    so the server settle timeout returns before the client deadline and falls back cleanly.
+            server.snapshot_requests.clear()
+            server.snapshot_settled = False
+            server.snapshot_error = settle_deadline
+            short_snap = await source.read_snapshot(["Engine"], 0.3)
+            assert [r.settle_timeout_ms for r in server.snapshot_requests] == [150, 0]
+            assert short_snap.consistent is True and short_snap.settled is False
+
+            # 5. Genuine reply-too-large RESOURCE_EXHAUSTED on settle_timeout_ms=0 still maps to "too-large".
             server.snapshot_error = None
             server.snapshot_settled = None
             server.snapshot_requests.clear()

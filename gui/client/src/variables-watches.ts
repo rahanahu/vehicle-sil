@@ -161,6 +161,13 @@ export class WatchRegistry {
     return this.pausedByWatchId.get(bucket.id) ?? null;
   }
 
+  private hasActiveBucketId(watchId: number): boolean {
+    for (const bucket of this.buckets.values()) {
+      if (bucket.id === watchId && bucket.askedKey !== null) return true;
+    }
+    return false;
+  }
+
   takeValues(message: Fields, touched: Set<string>, onSimMs: (simMs: number) => void): boolean {
     const peers = message['peers'];
     if (!isObject(peers)) return false;
@@ -168,9 +175,10 @@ export class WatchRegistry {
     const simMs = numberOrNull(message['sim_ms']);
     if (simMs !== null) onSimMs(simMs);
     const paused = message['paused'] === true;
+    const holding = message['holding'] === true;
     const watchId = numberOrNull(message['watch_id']);
     if (watchId !== null) {
-      if (paused && simMs !== null) {
+      if (paused && !holding && simMs !== null && this.hasActiveBucketId(watchId)) {
         this.pausedByWatchId.set(watchId, { simMs, frameGen: gen });
       } else {
         this.pausedByWatchId.delete(watchId);
@@ -187,7 +195,7 @@ export class WatchRegistry {
         const key = keyOf(peer, name);
         // Do not keep variables nobody watches (values arriving right after a stop, extras of an "all" subscription)
         if (this.watched !== null && !this.watched.has(key)) continue;
-        this.readingFrameGens.set(key, gen);
+        if (!holding) this.readingFrameGens.set(key, gen);
         const refreshed = this.awaitingRefresh.delete(key);
         const before = this.readings.get(key);
         if (

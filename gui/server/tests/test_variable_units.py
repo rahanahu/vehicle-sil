@@ -1514,3 +1514,76 @@ def test_merge_snapshot_reads_settled_and_on_wake_transitions() -> None:
         await v.close()
 
     asyncio.run(main())
+
+
+def test_pre_start_hold_values_sets_holding_flag_and_post_step0_omits_it() -> None:
+    """Pre-start hold (running=False, paused=True) emits holding=True on values; post-step-0 pause omits it."""
+    from vehicle_sil_gui.contracts import WS_SERVER_MESSAGE_ADAPTER, WsValuesMessage
+    from vehicle_sil_gui.variables_state import merge_snapshot_reads
+
+    # Split snapshot reads mixing pre-start hold (running=False) and post-step-0 (running=True) at 0 ms are not standing.
+    t_hold = TimeInfo(0, True, False, False)
+    t_post0 = TimeInfo(0, True, True, False)
+    _, _, mixed_standing = merge_snapshot_reads([
+        SnapshotInfo(t_hold, {"Engine": None}, True, settled=True),
+        SnapshotInfo(t_post0, {"Body": None}, True, settled=True),
+    ])
+    assert mixed_standing is False
+
+    wakes = 0
+
+    def on_wake() -> None:
+        nonlocal wakes
+        wakes += 1
+
+    async def main() -> None:
+        nonlocal wakes
+        v = Variables("run-hold", lambda _msgs: None, on_wake=on_wake)
+        v.expect()
+        src = Scripted()
+        v.connect(src)
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        v.on_synced()
+
+        # Pre-start hold: running=False, paused=True -> paused=True, holding=True, empty peers.
+        src.time = t_hold
+        v.on_time(t_hold)
+        await v.refresh({"Engine"})
+        watch = Watch(1, None, 0.02, 0.0, lambda _w: None)
+        hold_msg = v.values_message(watch)
+        assert hold_msg == {
+            "type": "values",
+            "watch_id": 1,
+            "run_id": "run-hold",
+            "sim_ms": 0,
+            "paused": True,
+            "holding": True,
+            "peers": {},
+        }
+        WsValuesMessage.model_validate(hold_msg)
+        WS_SERVER_MESSAGE_ADAPTER.validate_python(hold_msg)
+        assert v.stamp(watch) == watch.sent
+
+        # Transition running False -> True while still paused at 0 ms ends holding standstill and wakes immediately.
+        wakes_before = wakes
+        v.on_time(t_post0)
+        assert wakes == wakes_before + 1
+        assert v.stamp(watch) != watch.sent
+        mid_msg = message(v)
+        assert mid_msg["paused"] is False and "holding" not in mid_msg
+
+        # Post-step-0 snapshot read: running=True, paused=True -> paused=True with holding omitted.
+        src.time = t_post0
+        src.values["Engine"] = sample(0, 1, rpm=800)
+        await v.refresh({"Engine"})
+        post_msg = v.values_message(watch)
+        assert post_msg["paused"] is True
+        assert post_msg["sim_ms"] == 0
+        assert "holding" not in post_msg
+        assert post_msg["peers"]["Engine"]["values"]["rpm"] == 800
+        WsValuesMessage.model_validate(post_msg)
+        WS_SERVER_MESSAGE_ADAPTER.validate_python(post_msg)
+
+        await v.close()
+
+    asyncio.run(main())

@@ -239,6 +239,7 @@ def test_unsettle_and_same_sim_ms_empty_sample_reemits_values_via_epoch() -> Non
         await v.refresh({"Engine"})
         first = v.values_message(watch)
         assert (first["paused"], first["sim_ms"], first["peers"]) == (True, 0, {})
+        assert first.get("holding") is True
         assert v.stamp(watch) == watch.sent
 
         # run_until(0) calls unsettle() -> step 0 runs with peer still unsampled -> pauses at t=0 again.
@@ -249,6 +250,7 @@ def test_unsettle_and_same_sim_ms_empty_sample_reemits_values_via_epoch() -> Non
 
         second = v.values_message(watch)
         assert (second["paused"], second["sim_ms"], second["peers"]) == (True, 0, {})
+        assert "holding" not in second
         assert v.stamp(watch) == watch.sent
 
     asyncio.run(main())

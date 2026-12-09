@@ -1438,29 +1438,15 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 : null;
               stagedAppliedPromise?.catch(() => undefined);
               await front.run.ready(waitOpts);
-              let minFrameGen = currentValuesFrameGen(low.variables);
-              const startedWhileHolding = isHolding(low.session.session.get());
-              let holdingGenUnsub: (() => void) | undefined;
-              if (startedWhileHolding && item.runUntilMs === 0) {
-                holdingGenUnsub = subscribeValuesSettlement(low.variables, () => {
-                  const sess = low.session.session.get();
-                  if (isHolding(sess) && sess?.lastCommand?.name !== 'run_until') {
-                    minFrameGen = Math.max(minFrameGen, currentValuesFrameGen(low.variables));
-                  }
-                });
-              }
-              try {
-                const runUntilPromise = withAbortSignal(
-                  front.time.runUntil(item.runUntilMs, ownedRun ?? undefined),
-                  signal,
-                );
-                if (stagedAppliedPromise) {
-                  await Promise.all([runUntilPromise, stagedAppliedPromise]);
-                } else {
-                  await runUntilPromise;
-                }
-              } finally {
-                holdingGenUnsub?.();
+              const minFrameGen = currentValuesFrameGen(low.variables);
+              const runUntilPromise = withAbortSignal(
+                front.time.runUntil(item.runUntilMs, ownedRun ?? undefined),
+                signal,
+              );
+              if (stagedAppliedPromise) {
+                await Promise.all([runUntilPromise, stagedAppliedPromise]);
+              } else {
+                await runUntilPromise;
               }
               const targetMs = standsAt(low.session.session.get()) ?? item.runUntilMs;
               if (collectedVars.length > 0) {

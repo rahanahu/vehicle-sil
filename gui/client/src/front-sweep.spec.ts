@@ -1292,7 +1292,8 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
           1,
         ),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
-        // Stale holding frame at sim_ms=0 with empty peers
+        // Stale holding frame at sim_ms=0 with empty peers (legacy server without holding flag
+        // before runUntil(0) is still filtered via minFrameGen).
         {
           type: 'values',
           watch_id: 1,
@@ -1309,13 +1310,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       const untilId = (untilReq.request.body as { id: number }).id;
       untilReq.flush({ accepted: true });
 
-      // In-flight holding values arriving before command(run_until) must also be ignored.
+      // In-flight holding values arriving before command(run_until) carry holding: true and are ignored.
       await rig.deliver({
         type: 'values',
         watch_id: 1,
         run_id: '1',
         sim_ms: 0,
         paused: true,
+        holding: true,
         peers: {},
       });
       await rig.turn();
@@ -1365,6 +1367,208 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(results[0]).toMatchObject({
         ok: true,
         values: { 'Engine.speed': 777 },
+        error: null,
+      });
+    });
+
+    it('runUntilMs: 0 resolves without timeout when post-step-0 values arrive before event(command) and event(state)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep(
+        [
+          {
+            name: 'step-zero-values-first',
+            intent: { speed: 'max' },
+            runUntilMs: 0,
+            collect: ['Engine.speed'],
+          },
+        ],
+        { file: 'sim.yaml', timeoutMs: 2000 },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+        {
+          type: 'values',
+          watch_id: 1,
+          run_id: '1',
+          sim_ms: 0,
+          paused: true,
+          holding: true,
+          peers: {},
+        },
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 0 });
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+
+      // Cross-channel race: post-step-0 values (holding omitted) arrive BEFORE
+      // event(command: run_until) and event(state: holding=false). Must NOT be discarded!
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 0,
+        paused: true,
+        peers: { Engine: { sample_ms: 0, values: { speed: 800 } } },
+      });
+      await rig.turn();
+
+      // Launcher events arrive afterwards -> must settle immediately with 800 without waiting for another values frame.
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', untilId, { at_ms: 0 }), 1),
+        event(
+          stateEvent(
+            3,
+            { phase: 'running', paused: true, holding: false, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+      );
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver(endSession(1, true));
+
+      const results = await sweepPromise;
+      expect(results[0]).toMatchObject({
+        ok: true,
+        values: { 'Engine.speed': 800 },
+        error: null,
+      });
+    });
+
+    it('runUntilMs: 0 ignores holding values arriving after event(command) and before state(holding=false)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const sweepPromise = rig.front.sweep(
+        [
+          {
+            name: 'step-zero-late-holding-frame',
+            intent: { speed: 'max' },
+            runUntilMs: 0,
+            collect: ['Engine.speed'],
+          },
+        ],
+        { file: 'sim.yaml', timeoutMs: 2000 },
+      );
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+        readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
+      );
+      await rig.turn();
+
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 0 });
+      const untilId = (untilReq.request.body as { id: number }).id;
+      untilReq.flush({ accepted: true });
+
+      // Cross-channel race: event(command: run_until) arrives first, THEN a stale
+      // holding values(holding: true, peers: {}) frame arrives, THEN event(state: holding=false).
+      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 0 }), 1));
+      await rig.turn();
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 0,
+        paused: true,
+        holding: true,
+        peers: {},
+      });
+      await rig.turn();
+      await rig.deliver(
+        event(
+          stateEvent(
+            3,
+            { phase: 'running', paused: true, holding: false, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          1,
+        ),
+      );
+      await rig.turn();
+      // Must NOT have settled prematurely with null!
+      rig.http.expectNone('api/stop-session');
+
+      // Now real post-step-0 values frame arrives -> resolves with 800.
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 0,
+        paused: true,
+        peers: { Engine: { sample_ms: 0, values: { speed: 800 } } },
+      });
+      await rig.turn();
+
+      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver(endSession(1, true));
+
+      const results = await sweepPromise;
+      expect(results[0]).toMatchObject({
+        ok: true,
+        values: { 'Engine.speed': 800 },
         error: null,
       });
     });

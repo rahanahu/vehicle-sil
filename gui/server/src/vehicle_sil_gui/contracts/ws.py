@@ -21,6 +21,7 @@ from .base import (
     OmitNonEmptyStr,
     OmitNonNegInt,
     OmitOnly,
+    OmitOptionalBool,
     OmitPosInt,
     PosInt,
     RuntimeStatus,
@@ -191,6 +192,7 @@ class WsValuesMessage(ContractModel):
     run_id: NonEmptyStr
     sim_ms: StrictInt | None
     paused: StrictBool
+    holding: OmitOptionalBool = None
     peers: dict[StrictStr, PeerValuesSnapshot]
 
 

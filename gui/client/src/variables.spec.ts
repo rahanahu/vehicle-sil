@@ -1,6 +1,7 @@
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
 import { HttpError } from './http';
+import { readServerMessage } from './protocol';
 import { isHolding } from './session-state';
 import { FakeHttp } from './testing/fake-http';
 import { FakeSocket, FakeWebSockets } from './testing/fake-web-socket';
@@ -11,9 +12,11 @@ import {
   HISTORY_TOTAL_MAX,
   OPERATIONS_KEPT,
   WriteError,
+  pausedSettlementFor,
   readOperation,
   readVariables,
 } from './variables';
+import { WatchRegistry } from './variables-watches';
 
 const ENGINE = { peer: 'Engine', name: 'engine.demand' };
 const SPEED = { peer: 'Engine', name: 'engine.speed' };
@@ -2197,5 +2200,147 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await Promise.all([pa, pl]);
     expect(stateA).toMatchObject({ seq: 1, state: 'applied' });
     expect(stateL).toMatchObject({ kind: 'failed', code: 'mixed' });
+  });
+
+  it('ignores holding values and rotated/inactive watch_ids in pausedByWatchId and parses optional holding', async () => {
+    const parsedHold = readServerMessage({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 0,
+      paused: true,
+      holding: true,
+      peers: {},
+    });
+    expect(parsedHold).toEqual({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 0,
+      paused: true,
+      holding: true,
+      peers: {},
+    });
+    const parsedPostStep0 = readServerMessage({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 0,
+      paused: true,
+      peers: {},
+    });
+    expect(parsedPostStep0).toEqual({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 0,
+      paused: true,
+      peers: {},
+    });
+    expect('holding' in (parsedPostStep0 ?? {})).toBe(false);
+
+    // Direct WatchRegistry check: late frames for rotated-out watch_id must not accumulate dead entries.
+    const sentMsgs: unknown[] = [];
+    const reg = new WatchRegistry({
+      send: (m) => sentMsgs.push(m),
+      onError: () => undefined,
+      limits: () => ({}),
+      defaultWatchPeriodMs: 100,
+      clearProblem: () => undefined,
+    });
+    const w1 = reg.watch([ENGINE], { periodMs: 100 });
+    await Promise.resolve();
+    const w2 = reg.watch([SPEED], { periodMs: 100 });
+    await Promise.resolve();
+    // Bucket rotated from id=1 to id=2.
+    expect(
+      sentMsgs.some(
+        (m) =>
+          (m as { type?: string; id?: number }).type === 'unwatch' &&
+          (m as { id?: number }).id === 1,
+      ),
+    ).toBe(true);
+
+    const touched = new Set<string>();
+    // 1. Late in-flight frame for dead watch_id=1 must not re-insert id=1 into pausedByWatchId.
+    reg.takeValues(
+      { type: 'values', watch_id: 1, run_id: '1', sim_ms: 50, paused: true, peers: {} },
+      touched,
+      () => undefined,
+    );
+    const pausedMap = (reg as unknown as { pausedByWatchId: Map<number, unknown> }).pausedByWatchId;
+    expect(pausedMap.size).toBe(0);
+    expect(reg.pausedSettlementFor(SPEED)).toBeNull();
+
+    // 2. Holding frame for active watch_id=2 must not populate pausedByWatchId.
+    reg.takeValues(
+      {
+        type: 'values',
+        watch_id: 2,
+        run_id: '1',
+        sim_ms: 0,
+        paused: true,
+        holding: true,
+        peers: {},
+      },
+      touched,
+      () => undefined,
+    );
+    expect(pausedMap.size).toBe(0);
+    expect(reg.pausedSettlementFor(SPEED)).toBeNull();
+
+    // 3. Post-step-0 frame (holding omitted) for active watch_id=2 populates pausedByWatchId.
+    reg.takeValues(
+      { type: 'values', watch_id: 2, run_id: '1', sim_ms: 0, paused: true, peers: {} },
+      touched,
+      () => undefined,
+    );
+    expect(pausedMap.size).toBe(1);
+    expect(reg.pausedSettlementFor(SPEED)).toMatchObject({ simMs: 0 });
+
+    // 4. Holding frame arriving afterwards clears pausedByWatchId for active watch_id=2.
+    reg.takeValues(
+      {
+        type: 'values',
+        watch_id: 2,
+        run_id: '1',
+        sim_ms: 0,
+        paused: true,
+        holding: true,
+        peers: {},
+      },
+      touched,
+      () => undefined,
+    );
+    expect(pausedMap.size).toBe(0);
+
+    // 5. Via full client, pausedSettlementFor stays null for holding: true frames and sets for non-holding frames.
+    const { client, deliver } = setup();
+    await deliver(hello('1', ready()), { type: 'synced', run_id: '1', last_seq: null });
+    const cw = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 0,
+      paused: true,
+      holding: true,
+      peers: {},
+    });
+    expect(pausedSettlementFor(client.variables, ENGINE)).toBeNull();
+    await deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 0,
+      paused: true,
+      peers: engine(0, 12),
+    });
+    expect(pausedSettlementFor(client.variables, ENGINE)).toMatchObject({ simMs: 0 });
+
+    cw.close();
+    w1.close();
+    w2.close();
   });
 });

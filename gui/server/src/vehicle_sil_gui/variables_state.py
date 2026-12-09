@@ -99,6 +99,7 @@ class _Read:
     standing: bool  # it stood still at now_ns, and the values read are those of that moment
     epoch: int  # Variables._epoch then: `standing` counts as long as that has not changed
     at: float  # when it was taken (the event loop's clock)
+    holding: bool = False  # True while standing in pre-start hold (paused, not yet running)
 
 
 class _Peer:
@@ -251,7 +252,10 @@ def merge_snapshot_reads(good: list[SnapshotInfo]) -> tuple[TimeInfo, dict[str, 
         samples.update(answer.samples)
     earliest = min((a.time for a in good), key=lambda t: t.now_ns)
     standing = all(
-        a.consistent and (a.settled is not False) and a.time.now_ns == earliest.now_ns
+        a.consistent
+        and (a.settled is not False)
+        and a.time.now_ns == earliest.now_ns
+        and a.time.running == earliest.running
         for a in good
     )
     return earliest, samples, standing
@@ -288,13 +292,14 @@ def compute_watch_moment(
     state: str,
     epoch: int,
     time: TimeInfo | None,
-) -> tuple[bool, int | None]:
-    """(`paused`, `sim_ms`) of a `values` message covering `plan`."""
+) -> tuple[bool, int | None, bool]:
+    """(`paused`, `sim_ms`, `holding`) of a `values` message covering `plan`."""
     reads = [peer.read for peer, _ in plan]
     times = {read.now_ns for read in reads if read is not None}
     paused = state == READY and len(times) == 1 and all(read_stands(read, epoch) for read in reads)
+    holding = paused and any(read is not None and read.holding for read in reads)
     now_ns = min(times) if times else time.now_ns if time is not None else None
-    return paused, None if now_ns is None else now_ns // NS_PER_MS
+    return paused, None if now_ns is None else now_ns // NS_PER_MS, holding
 
 
 def build_values_message(
@@ -321,6 +326,15 @@ def build_values_message(
         }
     moment = compute_watch_moment(plan, state=state, epoch=epoch, time=time)
     watch.sent = (run_id, state_version, epoch, moment, sum(peer.version for peer, _ in plan))
-    paused, sim_ms = moment
-    return {"type": "values", "watch_id": watch.id, "run_id": run_id, "sim_ms": sim_ms,
-            "paused": paused, "peers": out_peers}
+    paused, sim_ms, holding = moment
+    msg: dict = {
+        "type": "values",
+        "watch_id": watch.id,
+        "run_id": run_id,
+        "sim_ms": sim_ms,
+        "paused": paused,
+        "peers": out_peers,
+    }
+    if holding:
+        msg["holding"] = True
+    return msg

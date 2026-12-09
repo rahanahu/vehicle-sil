@@ -245,7 +245,9 @@ class GrpcSource:
     async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
         deadline = time.monotonic() + timeout_s
         if self._supports_settle_timeout:
-            settle_timeout_ms = min(500, max(1, int(timeout_s * 1000)))
+            # Cap settle_timeout_ms strictly below timeout_s so short-timeout callers retain margin for
+            # the server's settle timeout response and immediate settle_timeout_ms=0 fallback.
+            settle_timeout_ms = min(500, max(1, int(timeout_s * 500)))
             try:
                 reply = await self._unary(
                     self._stub.GetSnapshot,
