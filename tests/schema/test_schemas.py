@@ -2462,7 +2462,7 @@ class TimelineOfARun(unittest.TestCase):
                           ("Dashboard.dashboard.engine_speed", "sampled")})
         self.assertTrue(all(s["points"] for s in data["series"]))
 
-    def test_the_timeline_with_record_can_is_valid(self):
+    def test_the_timeline_with_record_can_sidecar_is_valid(self):
         import hashlib
 
         example = Path(EXAMPLE_DIR)
