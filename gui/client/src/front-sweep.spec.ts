@@ -2011,6 +2011,256 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(measuredValue).toBe(2450);
       expect(measuredTimeline).toBe('api/timeline/1');
     });
+
+    it('rejects staged parameters combined with intent.scenario in front.run.start() and all sweep() combinations before POST api/run', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.k_p': 2.5 });
+
+      await expect(
+        rig.front.run.start({ scenario: 'scenarios/brake.yaml' }, { file: 'sim.yaml' }),
+      ).rejects.toMatchObject({
+        name: 'ActionError',
+        code: 'staged-parameters-with-scenario',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/run');
+      expect(rig.front.status.get().problem?.code).toBe('staged-parameters-with-scenario');
+      const errMsg = rig.front.status.get().problem?.message ?? '';
+      expect(errMsg).toMatch(/intent\.params/);
+      expect(errMsg).toMatch(/runUntilMs/);
+
+      // 1) sweepOptions.intent.scenario + item.parameters
+      await expect(
+        rig.front.sweep([{ name: 'c1', parameters: { 'Engine.k_p': 1 } }], {
+          file: 'sim.yaml',
+          intent: { scenario: 'scenarios/brake.yaml' },
+        }),
+      ).rejects.toMatchObject({
+        code: 'staged-parameters-with-scenario',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/run');
+
+      // 2) sweepOptions.parameters + item.intent.scenario
+      await expect(
+        rig.front.sweep([{ name: 'c2', intent: { scenario: 'scenarios/brake.yaml' } }], {
+          file: 'sim.yaml',
+          parameters: { 'Engine.k_p': 1 },
+        }),
+      ).rejects.toMatchObject({
+        code: 'staged-parameters-with-scenario',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/run');
+
+      // 3) item.intent.scenario + item.parameters
+      await expect(
+        rig.front.sweep(
+          [
+            {
+              name: 'c3',
+              intent: { scenario: 'scenarios/brake.yaml' },
+              parameters: { 'Engine.k_p': 1 },
+            },
+          ],
+          { file: 'sim.yaml' },
+        ),
+      ).rejects.toMatchObject({
+        code: 'staged-parameters-with-scenario',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/run');
+      // Prior staged parameters remain intact after sweep failure
+      expect(rig.front.stagedParameters.get().get('Engine.k_p')).toBe(2.5);
+    });
+
+    it('allows empty parameters: {} with scenario, { scenario: undefined } / whitespace overrides, and continueOnError restores staged params', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      rig.front.stageParameters({ 'Engine.saved': 42 });
+
+      const sweepPromise = rig.front.sweep(
+        [
+          {
+            name: 'empty-params-with-scenario',
+            parameters: {},
+            intent: { scenario: 'scenarios/brake.yaml' },
+          },
+          {
+            name: 'scenario-undefined-override',
+            parameters: { 'Engine.k_p': 1.5 },
+            intent: { scenario: undefined },
+          },
+          {
+            name: 'refused-with-scenario',
+            parameters: { 'Engine.k_p': 2.0 },
+            intent: { scenario: 'scenarios/brake.yaml' },
+          },
+          {
+            name: 'whitespace-scenario-override',
+            parameters: { 'Engine.k_p': 3.0 },
+            intent: { scenario: '   ' },
+          },
+        ],
+        {
+          file: 'sim.yaml',
+          intent: { scenario: 'scenarios/default.yaml' },
+          continueOnError: true,
+        },
+      );
+
+      // Case 0: sweepOptions.intent.scenario + parameters: {} + item.intent.scenario -> allowed (no staged params)
+      const run0 = rig.http.expectOne('api/run');
+      expect(run0.request.body).toMatchObject({
+        file: 'sim.yaml',
+        scenario: 'scenarios/brake.yaml',
+      });
+      expect(run0.request.body).not.toHaveProperty('start_paused', true);
+      run0.flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      await rig.deliver(endSession(1, true));
+      await rig.turn();
+
+      // Case 1: item.intent { scenario: undefined } overrides sweepOptions.intent.scenario -> allowed with staged params
+      const run1 = await vi.waitFor(() => rig.http.expectOne('api/run'));
+      expect(run1.request.body).toMatchObject({ file: 'sim.yaml', start_paused: true });
+      run1.flush({ instance: 'x', run_id: '2' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 2) });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          2,
+        ),
+        readyVariablesMsg('2', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+      rig.http.expectOne('api/write').flush({ run_id: '2', operation: 1 });
+      await rig.turn();
+      const res1 = rig.http.expectOne('api/time');
+      const res1Id = (res1.request.body as { id: number }).id;
+      res1.flush({ accepted: true });
+      await rig.deliver(event(commandEvent(2, 'resume', res1Id), 2), {
+        type: 'operation',
+        run_id: '2',
+        seq: 1,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 0,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      await rig.turn();
+      await rig.deliver(endSession(2, true));
+      await rig.turn();
+
+      // Case 2: refused pre-flight without POST api/run; Case 3 runs immediately after
+      const run3 = await vi.waitFor(() => rig.http.expectOne('api/run'));
+      expect(run3.request.body).toMatchObject({
+        file: 'sim.yaml',
+        scenario: '   ',
+        start_paused: true,
+      });
+      run3.flush({ instance: 'x', run_id: '3' });
+      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 3) });
+      await rig.deliver(
+        event(
+          stateEvent(
+            1,
+            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              pause: ok,
+              resume: ok,
+              step: { ...ok, min_ms: 1, max_ms: 1000 },
+              speed: { ...ok, min: 0.1, max: 100 },
+              run_until: ok,
+              write: ok,
+            },
+          ),
+          3,
+        ),
+        readyVariablesMsg('3', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+      rig.http.expectOne('api/write').flush({ run_id: '3', operation: 1 });
+      await rig.turn();
+      const res3 = rig.http.expectOne('api/time');
+      const res3Id = (res3.request.body as { id: number }).id;
+      res3.flush({ accepted: true });
+      await rig.deliver(event(commandEvent(2, 'resume', res3Id), 3), {
+        type: 'operation',
+        run_id: '3',
+        seq: 1,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 0,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      await rig.turn();
+      await rig.deliver(endSession(3, true));
+
+      const results = await sweepPromise;
+      expect(results).toHaveLength(4);
+      expect(results[0]).toMatchObject({
+        index: 0,
+        name: 'empty-params-with-scenario',
+        ok: true,
+        error: null,
+      });
+      expect(results[1]).toMatchObject({
+        index: 1,
+        name: 'scenario-undefined-override',
+        ok: true,
+        error: null,
+      });
+      expect(results[2]).toMatchObject({
+        index: 2,
+        name: 'refused-with-scenario',
+        runId: null,
+        ok: false,
+        result: null,
+      });
+      expect(results[2]!.error).toMatchObject({
+        name: 'ActionError',
+        code: 'staged-parameters-with-scenario',
+        outcome: 'refused',
+      });
+      expect(results[3]).toMatchObject({
+        index: 3,
+        name: 'whitespace-scenario-override',
+        ok: true,
+        error: null,
+      });
+      expect(rig.front.stagedParameters.get().get('Engine.saved')).toBe(42);
+    });
   });
 
   describe('role: bridge outside surfacing', () => {

@@ -89,6 +89,7 @@ document.body.append(timeline);
 /** What a screen writes to use the parts, type-checked against the package. */
 const ELEMENTS_EXAMPLE = `
 import '@vehicle-sil/gui-client/elements';
+import '@vehicle-sil/gui-client/elements.css';
 import { pageIntent, setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
 import type {
   VsilBusGatesElement,
@@ -240,6 +241,9 @@ void [panelFront, panelVar, panelView, panelViewFromReal, panelWriteResult, hand
 
 const EMPTY_MODULE =
   '// Runtime no-op module for type-only framework adapter entry points (./react, ./vue, ./svelte).\nexport {};\n';
+
+const ELEMENTS_CSS_DTS =
+  '// Side-effect stylesheet entry for @vehicle-sil/gui-client/elements.css.\nexport {};\n';
 
 const ALL_CONTRACTS_DTS = `// Single source of truth combining all 18 vsil-* parts and <vehicle-sil-timeline>.
 import type { VsilElementContracts } from '../elements/contracts.js';
@@ -711,6 +715,7 @@ async function main() {
   const types = join(packageDir, 'types');
   node(tsc, ['-p', join(CLIENT, 'tsconfig.package.json'), '--declarationDir', types], CLIENT);
   addExtensions(types);
+  writeFileSync(join(types, 'elements-css.d.ts'), ELEMENTS_CSS_DTS);
   const frameworksDir = join(types, 'frameworks');
   mkdirSync(frameworksDir, { recursive: true });
   writeFileSync(join(frameworksDir, 'all-contracts.d.ts'), ALL_CONTRACTS_DTS);
@@ -745,7 +750,11 @@ async function main() {
     exports: {
       '.': { types: './types/index.d.ts', default: './dist/index.js' },
       './elements': { types: './types/elements/index.d.ts', default: './dist/elements.js' },
-      './elements.css': './dist/vehicle-sil-elements.css',
+      './elements.css': {
+        types: './types/elements-css.d.ts',
+        style: './dist/vehicle-sil-elements.css',
+        default: './dist/vehicle-sil-elements.css',
+      },
       './panel': { types: './types/panel.d.ts', default: './dist/panel.js' },
       './vite': { types: './types/vite.d.ts', default: './dist/vite.js' },
       './timeline': {
@@ -812,6 +821,7 @@ async function main() {
     'types/vite.d.ts',
     'types/elements/index.d.ts',
     'types/elements/contracts.d.ts',
+    'types/elements-css.d.ts',
     'types/frameworks/all-contracts.d.ts',
     'types/frameworks/react.d.ts',
     'types/frameworks/vue.d.ts',
