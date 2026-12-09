@@ -4,6 +4,7 @@ import { Router, convertToParamMap } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
+import { TimelineCompareStore } from '../core/timeline-compare-store';
 import { CanPage, DEFAULT_RENDER_WINDOW } from './can-page';
 import { createCanPageHarness } from './can-page-test-harness';
 
@@ -165,12 +166,12 @@ describe('CanPage replay & cross-navigation', () => {
     byId('can-open-timeline-at')?.click();
     expect(navSpy).toHaveBeenCalledWith(['/'], { queryParams: { at: 10 } });
 
-    // Clicking "ライブへ戻る" exits replay cleanly
+    // Clicking "ライブへ戻る" exits replay cleanly and clears compare params as well
     byId('can-back-live')?.click();
     TestBed.tick();
     expect(byId('can-replay-banner')).toBeNull();
     expect(navSpy).toHaveBeenCalledWith(['/can'], {
-      queryParams: { timeline: null, at: null },
+      queryParams: { timeline: null, compare: null, compareRole: null, at: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -219,7 +220,8 @@ describe('CanPage replay & cross-navigation', () => {
     expect(byId('can-dropped-banner')).not.toBeNull();
     expect(text('can-dropped-banner')).toContain('4');
 
-    // 3. non-active run with frames shows standalone timeline link without Run-page button
+    // 3. non-active run with frames shows BOTH SPA Run-timeline jump button (pinned) and standalone timeline link
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/older-run', at: '20' }));
     TestBed.tick();
     httpMock.expectOne('api/timeline/older-run').flush(
@@ -240,7 +242,11 @@ describe('CanPage replay & cross-navigation', () => {
     );
     await settle();
     expect(rows()).toHaveLength(1);
-    expect(byId('can-open-timeline-at')).toBeNull();
+    expect(byId('can-open-timeline-at')).not.toBeNull();
+    byId('can-open-timeline-at')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/'], {
+      queryParams: { timeline: 'api/timeline/older-run', at: 20 },
+    });
     expect(byId('can-open-timeline-tab')?.getAttribute('href')).toBe(
       'timeline/?src=%2Fapi%2Ftimeline%2Folder-run&at=20&lang=ja',
     );
@@ -500,7 +506,7 @@ describe('CanPage replay & cross-navigation', () => {
     byId('can-back-live')?.click();
     await settle();
     expect(navSpy).toHaveBeenCalledWith(['/can'], {
-      queryParams: { timeline: null, at: null },
+      queryParams: { timeline: null, compare: null, compareRole: null, at: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -891,6 +897,424 @@ describe('CanPage replay & cross-navigation', () => {
     }
     await settle();
     expect(byId('can-external-error')).toBeNull();
+  });
+
+  it('toggles Before ⇄ After while preserving mode, view, filters, decode cache, and non-inverted / return (including atMs === null)', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const afterDoc = timelineDoc({
+      scenario: { file: 'scenarios/fails.yaml', name: 'after-run', status: 'failed' },
+      recorded_to_ms: 900,
+      can_frames: [
+        {
+          at_ms: 100,
+          network: 'J1939_CAN',
+          id: 0x0cf00400,
+          extended: true,
+          dlc: 8,
+          data: '000000581B000000',
+        },
+        {
+          at_ms: 900,
+          network: 'J1939_CAN',
+          id: 0x0cf00400,
+          extended: true,
+          dlc: 8,
+          data: '0000006009000000',
+        },
+      ],
+    });
+    const beforeDoc = timelineDoc({
+      scenario: { file: 'scenarios/throttle.yaml', name: 'before-run', status: 'passed' },
+      recorded_to_ms: 900,
+      can_frames: [
+        {
+          at_ms: 100,
+          network: 'J1939_CAN',
+          id: 0x0cf00400,
+          extended: true,
+          dlc: 8,
+          data: '000000581B000000',
+        },
+      ],
+    });
+
+    // Open in compare mode (After active, initial URL mode=raw&view=trace)
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-after',
+        compare: 'api/timeline/run-before',
+        compareRole: 'after',
+        at: '100',
+        mode: 'raw',
+        view: 'trace',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-after').flush(JSON.stringify(afterDoc));
+    await settle();
+
+    expect(byId('can-compare-bar')).not.toBeNull();
+    expect(byId('can-compare-after')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('can-compare-before')?.getAttribute('aria-pressed')).toBe('false');
+    // Standalone tab link appends &compare=/api/timeline/run-before
+    expect(byId('can-open-timeline-tab')?.getAttribute('href')).toBe(
+      'timeline/?src=%2Fapi%2Ftimeline%2Frun-after&compare=%2Fapi%2Ftimeline%2Frun-before&at=100&lang=ja',
+    );
+
+    // Seed inline decode cache via observeRevision + ingestFramesResponse to confirm it stays warm across Before ⇄ After toggle
+    const pageInternals = fixture.componentInstance as unknown as {
+      rowDecode: {
+        cache: {
+          observeRevision: (rev: number) => boolean;
+          ingestFramesResponse: (resp: unknown) => void;
+          getFrame: (frame: {
+            network: string;
+            id: number;
+            extended: boolean;
+            rtr: boolean;
+            dataHex: string;
+          }) => unknown;
+          state: () => { revision: number; size: number };
+        };
+      };
+    };
+    pageInternals.rowDecode.cache.observeRevision(7);
+    pageInternals.rowDecode.cache.ingestFramesResponse({
+      codec_revision: 7,
+      networks: ['J1939_CAN'],
+      items: [
+        {
+          seq: 1,
+          at_ns: 100_000_000,
+          at_ms: 100,
+          network: 'J1939_CAN',
+          id: 0x0cf00400,
+          id_hex: '0x0CF00400',
+          extended: true,
+          rtr: false,
+          fd: false,
+          dlc: 8,
+          data: '000000581B000000',
+          decode: {
+            status: 'decoded',
+            definition_name: 'EEC1',
+            signals: [{ name: 'EngineSpeed', physical: 875, unit: 'rpm', state: 'valid' }],
+            hidden_error_count: 0,
+            total_signals: 1,
+          },
+        },
+      ],
+    });
+    const probeFrame = {
+      network: 'J1939_CAN',
+      id: 0x0cf00400,
+      extended: true,
+      rtr: false,
+      dataHex: '000000581B000000',
+    };
+    expect(pageInternals.rowDecode.cache.getFrame(probeFrame)).toBeTruthy();
+
+    // User switches to J1939 mode and sets bus + PGN filters (without touching URL)
+    byId('mode-j1939')?.click();
+    await settle();
+    const busSelect = byId<HTMLSelectElement>('filter-bus');
+    if (busSelect) {
+      busSelect.value = 'J1939_CAN';
+      busSelect.dispatchEvent(new Event('change'));
+    }
+    const pgnInput = byId<HTMLInputElement>('filter-j1939-pgn');
+    if (pgnInput) {
+      pgnInput.value = '0xF004';
+      pgnInput.dispatchEvent(new Event('input'));
+    }
+    await settle();
+
+    // Clicking Before carries explicit mode='j1939' & view='trace' and at=100
+    byId('can-compare-before')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'api/timeline/run-before',
+        compare: 'api/timeline/run-after',
+        compareRole: 'before',
+        at: 100,
+        mode: 'j1939',
+        view: 'trace',
+      },
+    });
+
+    // Simulate Router applying the flipped params
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-before',
+        compare: 'api/timeline/run-after',
+        compareRole: 'before',
+        at: '100',
+        mode: 'j1939',
+        view: 'trace',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-before').flush(JSON.stringify(beforeDoc));
+    await settle();
+
+    // Mode, filters, and inline decode cache stay preserved on Before side
+    expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId<HTMLSelectElement>('filter-bus')?.value).toBe('J1939_CAN');
+    expect(byId<HTMLInputElement>('filter-j1939-pgn')?.value).toBe('0xF004');
+    expect(byId('can-compare-before')?.getAttribute('aria-pressed')).toBe('true');
+    expect(pageInternals.rowDecode.cache.state().revision).toBe(7);
+    expect(pageInternals.rowDecode.cache.getFrame(probeFrame)).toBeTruthy();
+
+    // Returning to / while viewing compareRole=before MUST NOT invert After and Before
+    byId('can-return-timeline')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/'], {
+      queryParams: {
+        timeline: 'api/timeline/run-after',
+        compare: 'api/timeline/run-before',
+        at: 100,
+      },
+    });
+
+    // Return to / works even when atMs === null (omits ?at= while preserving timeline & compare)
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-before',
+        compare: 'api/timeline/run-after',
+        compareRole: 'before',
+      }),
+    );
+    await settle();
+    byId('inspector-close')?.click();
+    await settle();
+    byId('can-return-timeline')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/'], {
+      queryParams: {
+        timeline: 'api/timeline/run-after',
+        compare: 'api/timeline/run-before',
+      },
+    });
+  });
+
+  it('preserves divergence focusAtMs instead of end-of-run Latest timestamp when toggling Before ⇄ After in Latest view', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const doc = timelineDoc({
+      recorded_to_ms: 950,
+      can_frames: [
+        { at_ms: 100, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: '0001' },
+        { at_ms: 950, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: '0002' },
+      ],
+    });
+
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-after',
+        compare: 'api/timeline/run-before',
+        compareRole: 'after',
+        at: '100',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-after').flush(JSON.stringify(doc));
+    await settle();
+
+    // Switch to Latest view and click the row whose latest frame is at 950 ms (end of run)
+    byId('view-latest')?.click();
+    await settle();
+    const latestRow = el().querySelector<HTMLTableRowElement>('[data-testid="can-latest-row"]');
+    expect(latestRow).not.toBeNull();
+    latestRow!.click();
+    await settle();
+    expect(text('inspector-time')).toBe('950.000');
+
+    // Toggling Before ⇄ After must carry focusAtMs (100), NOT 950, and carry view='latest'
+    byId('can-compare-swap')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'api/timeline/run-before',
+        compare: 'api/timeline/run-after',
+        compareRole: 'before',
+        at: 100,
+        mode: 'raw',
+        view: 'latest',
+      },
+    });
+  });
+
+  it('resolves local:after / local:before from TimelineCompareStore with zero HTTP fetch, hides standalone link, and clears compare params on standalone file picker', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const store = TestBed.inject(TimelineCompareStore);
+
+    const afterRes = store.setLocalText(
+      'local:after',
+      timelineDoc({
+        scenario: { file: 'scenarios/after.yaml', name: 'local-after', status: 'failed' },
+        can_frames: [
+          { at_ms: 50, network: 'CAN1', id: 0x201, extended: false, dlc: 2, data: 'AA55' },
+        ],
+      }),
+      'after.timeline.json',
+    );
+    const beforeRes = store.setLocalText(
+      'local:before',
+      timelineDoc({
+        scenario: { file: 'scenarios/before.yaml', name: 'local-before', status: 'passed' },
+        can_frames: [
+          { at_ms: 50, network: 'CAN1', id: 0x201, extended: false, dlc: 2, data: '1122' },
+        ],
+      }),
+      'before.timeline.json',
+    );
+    expect(afterRes.ok).toBe(true);
+    expect(beforeRes.ok).toBe(true);
+
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        at: '50',
+      }),
+    );
+    await settle();
+
+    // Zero HTTP requests for local:* slots
+    expect(httpMock.match((r) => r.url.includes('local'))).toHaveLength(0);
+    expect(byId('can-replay-banner')).not.toBeNull();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain('AA 55');
+    // Inspector allows SPA / return, but hides standalone tab link for local:*
+    expect(byId('can-open-timeline-at')).not.toBeNull();
+    expect(byId('can-open-timeline-tab')).toBeNull();
+
+    // Flip to local:before
+    byId('can-compare-before')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:before',
+        compare: 'local:after',
+        compareRole: 'before',
+        at: 50,
+        mode: 'raw',
+        view: 'trace',
+      },
+    });
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:before',
+        compare: 'local:after',
+        compareRole: 'before',
+        at: '50',
+      }),
+    );
+    await settle();
+    expect(httpMock.match((r) => r.url.includes('local'))).toHaveLength(0);
+    expect(rows()[0].textContent).toContain('11 22');
+
+    // Return to / from local:before preserves local:after as timeline and local:before as compare
+    byId('can-open-timeline-at')?.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/'], {
+      queryParams: {
+        timeline: 'local:after',
+        compare: 'local:before',
+        at: 50,
+      },
+    });
+
+    // Standalone file picker clears timeline, compare, compareRole, and at
+    const fileInput = byId<HTMLInputElement>('can-file-input')!;
+    const picked = new File(
+      [
+        JSON.stringify(
+          timelineDoc({
+            can_frames: [
+              { at_ms: 10, network: 'CAN1', id: 0x300, extended: false, dlc: 1, data: 'FF' },
+            ],
+          }),
+        ),
+      ],
+      'picked.timeline.json',
+      { type: 'application/json' },
+    );
+    Object.defineProperty(fileInput, 'files', { value: [picked], configurable: true });
+    fileInput.dispatchEvent(new Event('change'));
+    await settle();
+    expect(navSpy).toHaveBeenCalledWith(['/can'], {
+      queryParams: { timeline: null, compare: null, compareRole: null, at: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+  });
+
+  it('ignores invalid ?compare= values and degrades empty local:* slots without HTTP fetch', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+
+    // 1. Invalid ?compare= is ignored with no compare toggle and no HTTP fetch for it
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-safe',
+        compare: 'https://evil.example/api/timeline/1',
+        compareRole: 'after',
+      }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-safe').flush(
+      JSON.stringify(
+        timelineDoc({
+          can_frames: [
+            { at_ms: 10, network: 'CAN1', id: 0x100, extended: false, dlc: 1, data: '01' },
+          ],
+        }),
+      ),
+    );
+    await settle();
+    expect(byId('can-compare-toggle')).toBeNull();
+    expect(httpMock.match((r) => r.url.includes('evil.example'))).toHaveLength(0);
+
+    // 2. Empty local:after with surviving server compare falls back to the server run + shows notice banner
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        compare: 'api/timeline/run-surviving',
+        compareRole: 'after',
+      }),
+    );
+    await settle();
+    expect(httpMock.match((r) => r.url.includes('local'))).toHaveLength(0);
+    expect(byId('can-compare-reload-notice')).not.toBeNull();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/run-surviving', compare: null, compareRole: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+    httpMock.expectOne('api/timeline/run-surviving').flush(
+      JSON.stringify(
+        timelineDoc({
+          can_frames: [
+            { at_ms: 20, network: 'CAN1', id: 0x100, extended: false, dlc: 1, data: '02' },
+          ],
+        }),
+      ),
+    );
+    await settle();
+    expect(rows()).toHaveLength(1);
+
+    // 3. Empty local:after with empty local:before degrades safely to live mode + notice banner
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+      }),
+    );
+    await settle();
+    expect(httpMock.match((r) => r.url.includes('local'))).toHaveLength(0);
+    expect(byId('can-compare-reload-notice')).not.toBeNull();
+    expect(byId('can-replay-banner')).toBeNull();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: null, compare: null, compareRole: null, at: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
   });
 });
 

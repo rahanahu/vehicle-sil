@@ -20,9 +20,10 @@ import type {
   VehicleSilTimelineLoadFailure,
   VehicleSilTimelineLoadVariable,
 } from '@vehicle-sil/gui-client/timeline';
-import { normalizeTimelineApiPath } from '../can/can-replay';
+import { CanCompareRole, normalizeTimelineApiPath } from '../can/can-replay';
 import { AuthToken } from '../core/auth/auth-token';
 import { LanguageChoice } from '../core/i18n/language-choice';
+import { TimelineSourceToken, normalizeTimelineSourceToken } from '../core/timeline-compare-store';
 
 /** 要素 <vehicle-sil-timeline> を定義するスクリプトを、初めて表示するときに 1 度だけ読む（初めの読み込みを重くしない）。 */
 let defining: Promise<unknown> | null = null;
@@ -685,8 +686,12 @@ export class TimelineView {
   protected readonly token = inject(AuthToken).token;
   private readonly router = inject(Router, { optional: true });
 
-  /** サーバーの、実行の時間の軸のファイル（`api/timeline/<id>`。サーバーの根からの相対。ローカル比較時は null）。 */
+  /** サーバーの、実行の時間の軸のファイル（`api/timeline/<id>`）またはローカル比較トークン（`local:after` / `local:before`）。 */
   readonly timelineUrl = input<string | null>(null);
+  /** 比較相手（Before 基準）のタイムライントークン（`api/timeline/<id>` または `local:after` / `local:before`）。 */
+  readonly compareUrl = input<string | null>(null);
+  /** 比較時の現在ロール（既定は `'after'`）。 */
+  readonly compareRole = input<CanCompareRole | null>(null);
   /** 真のときは要素の `src` 取得を完全に無効化し、`[data]` / `[compareData]` のみで描画する（二重 HTTP 取得防止）。 */
   readonly dataMode = input(false);
   /** メモリ上の主タイムライン（After）。指定時は `src` ではなく直接バインドする。 */
@@ -726,6 +731,12 @@ export class TimelineView {
   protected readonly hidden = 'header summary help tables toolbar';
   protected readonly serverTimelineUrl = computed(() =>
     normalizeTimelineApiPath(this.timelineUrl()),
+  );
+  protected readonly timelineSourceToken = computed<TimelineSourceToken | null>(() =>
+    normalizeTimelineSourceToken(this.timelineUrl()),
+  );
+  protected readonly compareSourceToken = computed<TimelineSourceToken | null>(() =>
+    normalizeTimelineSourceToken(this.compareUrl()),
   );
   protected readonly boundSrc = computed(() => {
     if (this.dataMode() || this.data() !== null) return '';
@@ -768,7 +779,7 @@ export class TimelineView {
   );
   protected readonly hasCanFrames = computed(() => (this.meta()?.canFrameCount ?? 0) > 0);
   protected readonly canNavigateToCan = computed(
-    () => this.hasCanFrames() && this.serverTimelineUrl() !== null,
+    () => this.hasCanFrames() && this.timelineSourceToken() !== null,
   );
   private readonly effectiveEnd = computed<number | null>(() => {
     const m = this.meta();
@@ -1079,9 +1090,14 @@ export class TimelineView {
   }
 
   protected openCanAt(atMs: number | null): void {
-    const url = this.serverTimelineUrl();
-    if (!url) return;
-    const queryParams: Record<string, string | number> = { timeline: url };
+    const target = this.timelineSourceToken();
+    if (!target) return;
+    const queryParams: Record<string, string | number> = { timeline: target };
+    const peer = this.compareSourceToken();
+    if (peer !== null) {
+      queryParams['compare'] = peer;
+      queryParams['compareRole'] = this.compareRole() ?? 'after';
+    }
     if (atMs !== null && Number.isFinite(atMs) && atMs >= 0) {
       queryParams['at'] = atMs;
     }

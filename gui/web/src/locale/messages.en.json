@@ -162,6 +162,34 @@
       "source": "シグナル定義ファイルを読み込めませんでした。",
       "target": "Could not read the signal definition file."
     },
+    "canCompareBarAria": {
+      "source": "タイムライン比較と復帰",
+      "target": "Timeline comparison and return"
+    },
+    "canCompareToggleAria": {
+      "source": "Before / After の切替",
+      "target": "Switch between Before and After"
+    },
+    "canCompareBeforeBtn": {
+      "source": " Before ",
+      "target": " Before "
+    },
+    "canCompareAfterBtn": {
+      "source": " After ",
+      "target": " After "
+    },
+    "canReturnToTimelineCompare": {
+      "source": "タイムライン比較へ戻る",
+      "target": "Back to timeline comparison"
+    },
+    "canReturnToTimeline": {
+      "source": "タイムラインへ戻る",
+      "target": "Back to timeline"
+    },
+    "canCompareSwapAria": {
+      "source": "Before と After を切り替える",
+      "target": "Switch between Before and After"
+    },
     "canDecodeTpIncomplete": {
       "source": "TP未完了",
       "target": "TP incomplete"
@@ -1133,6 +1161,10 @@
     "4726570481029330088": {
       "source": "実行終了",
       "target": "Ended"
+    },
+    "canCompareLocalReloadNotice": {
+      "source": "ローカルのタイムラインファイルは再読み込み後に保持されないため、実行画面から比較するファイルをもう一度選択してください。",
+      "target": "Local timeline files are not kept after reload; reselect the comparison files from the Run screen."
     },
     "870048647450167629": {
       "source": "CAN モニター",
@@ -3210,6 +3242,26 @@
       "source": "{$phase}（中断）",
       "target": "{$phase} (interrupted)"
     },
+    "4643958915845943779": {
+      "source": "共通区間 0–{$commonEnd} ms は一致・記録終端のみ相違（Before {$beforeEnd} ms vs After {$afterEnd} ms）",
+      "target": "Common range 0–{$commonEnd} ms matches; only recorded end differs (Before {$beforeEnd} ms vs After {$afterEnd} ms)"
+    },
+    "1634435280705645128": {
+      "source": "追加・削除された信号のみ相違（+{$added} / -{$removed}）",
+      "target": "Only added/removed signals differ (+{$added} / -{$removed})"
+    },
+    "5813608535763167172": {
+      "source": "CAN リング欠落により完全一致判定不可",
+      "target": "CAN ring eviction prevents confirming exact equality"
+    },
+    "704027559271693014": {
+      "source": "シナリオ結果が相違（{$before} → {$after}）",
+      "target": "Scenario status differs ({$before} → {$after})"
+    },
+    "6327487306825370631": {
+      "source": "共通区間 0–{$commonEnd} ms 内に時刻付きの乖離はありませんが、メタデータまたは構成に差分があります。",
+      "target": "No timestamped divergence within 0–{$commonEnd} ms, but metadata or structure differs."
+    },
     "3861272152913807321": {
       "source": "ローカルのタイムラインファイルは再読み込み後に保持されないため、比較するファイルをもう一度選択してください。",
       "target": "Local timeline files are not kept across page reloads; please select the file again."
@@ -3410,26 +3462,6 @@
       "source": "{$label}（キャッシュ保持）",
       "target": "{$label} (cached)"
     },
-    "4643958915845943779": {
-      "source": "共通区間 0–{$commonEnd} ms は一致・記録終端のみ相違（Before {$beforeEnd} ms vs After {$afterEnd} ms）",
-      "target": "Common range 0–{$commonEnd} ms matches; only recorded end differs (Before {$beforeEnd} ms vs After {$afterEnd} ms)"
-    },
-    "1634435280705645128": {
-      "source": "追加・削除された信号のみ相違（+{$added} / -{$removed}）",
-      "target": "Only added/removed signals differ (+{$added} / -{$removed})"
-    },
-    "5813608535763167172": {
-      "source": "CAN リング欠落により完全一致判定不可",
-      "target": "CAN ring eviction prevents confirming exact equality"
-    },
-    "704027559271693014": {
-      "source": "シナリオ結果が相違（{$before} → {$after}）",
-      "target": "Scenario status differs ({$before} → {$after})"
-    },
-    "6327487306825370631": {
-      "source": "共通区間 0–{$commonEnd} ms 内に時刻付きの乖離はありませんが、メタデータまたは構成に差分があります。",
-      "target": "No timestamped divergence within 0–{$commonEnd} ms, but metadata or structure differs."
-    },
     "2879020656302934965": {
       "source": "タイムライン比較",
       "target": "Timeline comparison"
@@ -3569,10 +3601,6 @@
     "3575753531480302287": {
       "source": "（リング欠落あり）",
       "target": "(ring eviction)"
-    },
-    "929240406600150058": {
-      "source": "ローカルファイルの CAN リプレイ連携はサーバー保持 Run でのみ利用できます",
-      "target": "Opening CAN replay is only available for server-retained runs"
     },
     "8740020504692323756": {
       "source": "時間の軸を閉じる",

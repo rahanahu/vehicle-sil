@@ -193,7 +193,7 @@ describe('TimelineCompareCard', () => {
     expect(timelineEl()!.compareData).toBe(fixture.componentInstance.beforeDoc());
   });
 
-  it('renders Step Evidence diffs, jumps to diverged signals while clearing hidden/preset/search filters, and gates local:* /can buttons', async () => {
+  it('renders Step Evidence diffs, jumps to diverged signals while clearing hidden/preset/search filters, and forwards compare/local:* /can navigation', async () => {
     const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
     const before = baseDoc({
       scenario: {
@@ -393,11 +393,21 @@ describe('TimelineCompareCard', () => {
     expect(afterCanBtn.disabled).toBe(false);
     beforeCanBtn.click();
     expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
-      queryParams: { timeline: 'api/timeline/1', at: 50 },
+      queryParams: {
+        timeline: 'api/timeline/1',
+        compare: 'api/timeline/2',
+        compareRole: 'before',
+        at: 50,
+      },
     });
     afterCanBtn.click();
     expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
-      queryParams: { timeline: 'api/timeline/2', at: 50 },
+      queryParams: {
+        timeline: 'api/timeline/2',
+        compare: 'api/timeline/1',
+        compareRole: 'after',
+        at: 50,
+      },
     });
 
     // Simulate TimelineView loaded with filters hiding Brake.hyd.pressure (preset=inputs, search='ADAS', hidden var & participant)
@@ -446,14 +456,33 @@ describe('TimelineCompareCard', () => {
     expect(el.from).toBeNull();
     expect(el.to).toBeNull();
 
-    // Local slots disable /can buttons so no broken /can?timeline=local:* link is emitted
+    // Local slots enable /can buttons with compare/compareRole and keep element src empty (zero GET /local:*)
     fixture.componentInstance.beforeToken.set('local:before');
     fixture.componentInstance.beforeServerUrl.set(null);
     fixture.componentInstance.afterToken.set('local:after');
     fixture.componentInstance.afterServerUrl.set(null);
     fixture.detectChanges();
-    expect(beforeCanBtn.disabled).toBe(true);
-    expect(afterCanBtn.disabled).toBe(true);
+    expect(el.src).toBe('');
+    expect(beforeCanBtn.disabled).toBe(false);
+    expect(afterCanBtn.disabled).toBe(false);
+    beforeCanBtn.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:before',
+        compare: 'local:after',
+        compareRole: 'before',
+        at: 50,
+      },
+    });
+    afterCanBtn.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        at: 50,
+      },
+    });
   });
 
   it('renders non-timed diff reasons cleanly without "null ms" when divergenceAt is null', async () => {
@@ -495,10 +524,22 @@ describe('TimelineCompareCard', () => {
     expect(nonTimed.textContent).toContain('100');
     expect(nonTimed.textContent).toContain('200');
 
-    // CAN buttons navigate without ?at=
+    // CAN buttons navigate without ?at= while preserving compare and compareRole
     root().querySelector<HTMLButtonElement>('[data-testid="compare-open-can-after"]')!.click();
     expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
-      queryParams: { timeline: 'api/timeline/2' },
+      queryParams: {
+        timeline: 'api/timeline/2',
+        compare: 'api/timeline/1',
+        compareRole: 'after',
+      },
+    });
+    root().querySelector<HTMLButtonElement>('[data-testid="compare-open-can-before"]')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'api/timeline/1',
+        compare: 'api/timeline/2',
+        compareRole: 'before',
+      },
     });
   });
 
@@ -676,14 +717,24 @@ describe('TimelineCompareCard', () => {
       expect(btn!.textContent).toContain('0 ms');
     }
 
-    // CAN buttons pass at: 0
+    // CAN buttons pass at: 0 with compare and compareRole
     root().querySelector<HTMLButtonElement>('[data-testid="compare-open-can-before"]')!.click();
     expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
-      queryParams: { timeline: 'api/timeline/1', at: 0 },
+      queryParams: {
+        timeline: 'api/timeline/1',
+        compare: 'api/timeline/2',
+        compareRole: 'before',
+        at: 0,
+      },
     });
     root().querySelector<HTMLButtonElement>('[data-testid="compare-open-can-after"]')!.click();
     expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
-      queryParams: { timeline: 'api/timeline/2', at: 0 },
+      queryParams: {
+        timeline: 'api/timeline/2',
+        compare: 'api/timeline/1',
+        compareRole: 'after',
+        at: 0,
+      },
     });
   });
 });

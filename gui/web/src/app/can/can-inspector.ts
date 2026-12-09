@@ -73,7 +73,11 @@ export interface SelectedLatestMeta {
             閉じる
           </button>
         </mat-card-header>
-        @if (frame.atMs !== null && timelineUrl()) {
+        @if (
+          frame.atMs !== null &&
+          timelineUrl() &&
+          (canOpenInRunTimeline() || standaloneTimelineHref())
+        ) {
           <div class="row insp-actions" data-testid="inspector-timeline-actions">
             @if (canOpenInRunTimeline()) {
               <button
@@ -299,7 +303,7 @@ export interface SelectedLatestMeta {
             閉じる
           </button>
         </mat-card-header>
-        @if (timelineUrl()) {
+        @if (timelineUrl() && (canOpenInRunTimeline() || standaloneTimelineHref())) {
           <div class="row insp-actions" data-testid="inspector-timeline-actions">
             @if (canOpenInRunTimeline()) {
               <button

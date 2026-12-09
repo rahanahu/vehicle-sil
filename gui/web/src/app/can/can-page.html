@@ -261,7 +261,39 @@
     />
   }
 
+  @if (compareReloadNotice(); as notice) {
+    <div
+      class="row between pad mb2 banner t-ter"
+      role="status"
+      data-testid="can-compare-reload-notice"
+    >
+      <span>{{ notice }}</span>
+      <button
+        type="button"
+        class="tool-btn"
+        data-testid="can-dismiss-reload-notice"
+        (click)="dismissCompareReloadNotice()"
+        i18n
+      >
+        閉じる
+      </button>
+    </div>
+  }
+
   @if (isReplay()) {
+    @if (isCompareReplay() || canReturnToTimeline()) {
+      <app-can-compare-bar
+        [compareActive]="isCompareReplay()"
+        [activeRole]="activeCompareRole()"
+        [beforeLabel]="compareBeforeLabel()"
+        [afterLabel]="compareAfterLabel()"
+        [canReturnToTimeline]="canReturnToTimeline()"
+        (selectRole)="switchCompareRole($event)"
+        (swapSide)="swapCompareSide()"
+        (returnToTimeline)="returnToTimeline()"
+      />
+    }
+
     @if (replayLoading()) {
       <p class="pad mb2 banner t-sec" role="status" data-testid="can-replay-loading" i18n>
         タイムラインの CAN 記録を読み込んでいます…
