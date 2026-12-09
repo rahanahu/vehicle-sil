@@ -66,6 +66,7 @@ CONTROL_STDLIB_MODULES = (
     "__main__.py",
     "_cli_can.py",
     "_native_can_log.py",
+    "_timeline_diff.py",
     "can_codec.py",
     "can_export.py",
     "can_log.py",

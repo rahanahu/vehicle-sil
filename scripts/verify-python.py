@@ -308,6 +308,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             s.run([python, "-S", "-c",
                    "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, "
                    "vehicle_sil_control.can_export, vehicle_sil_control._native_can_log, "
+                   "vehicle_sil_control._timeline_diff, "
                    "vehicle_sil_control.can_codec, vehicle_sil_control.dbc_convert, vehicle_sil_control.codec_yaml, "
                    "vehicle_sil_control.yaml_contract, vehicle_sil_control.yaml_migrate_check; "
                    "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
