@@ -394,6 +394,92 @@ class TestCheckRepoRules(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, code)
                 self.assertIn("test-min-scaled-cap", proc.stdout)
 
+    def test_py_duplicate_defs(self) -> None:
+        # Valid: distinct names, @overload, @prop.setter/.deleter, if/else & try/except branches, separate classes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "pkg/ok.py",
+                (
+                    "import os\n"
+                    "import typing\n"
+                    "from typing import overload\n\n"
+                    "@overload\n"
+                    "def parse(x: int) -> int: ...\n"
+                    "@overload\n"
+                    "def parse(x: str) -> str: ...\n"
+                    "def parse(x):\n"
+                    "    return x\n\n"
+                    "@typing.overload\n"
+                    "def fmt(x: int) -> str: ...\n"
+                    "@typing.overload\n"
+                    "def fmt(x: str) -> str: ...\n"
+                    "def fmt(x) -> str:\n"
+                    "    return str(x)\n\n"
+                    "if os.name == 'nt':\n"
+                    "    def platform_fn() -> str:\n"
+                    "        return 'win'\n"
+                    "else:\n"
+                    "    def platform_fn() -> str:\n"
+                    "        return 'posix'\n\n"
+                    "try:\n"
+                    "    def fallback() -> int:\n"
+                    "        return 1\n"
+                    "except RuntimeError:\n"
+                    "    def fallback() -> int:\n"
+                    "        return 2\n\n"
+                    "class PropHolder:\n"
+                    "    @property\n"
+                    "    def value(self) -> int:\n"
+                    "        return 0\n"
+                    "    @value.setter\n"
+                    "    def value(self, v: int) -> None:\n"
+                    "        pass\n"
+                    "    @value.deleter\n"
+                    "    def value(self) -> None:\n"
+                    "        pass\n\n"
+                    "class A:\n"
+                    "    def test_x(self) -> None:\n"
+                    "        pass\n\n"
+                    "class B:\n"
+                    "    def test_x(self) -> None:\n"
+                    "        pass\n"
+                ),
+            )
+            proc = run_check(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # Violations: duplicate method in class, duplicate module-level function, duplicate async/if-body def.
+        for rel, code, expected in (
+            (
+                "tests/test_dup_method.py",
+                "class C:\n    def test_x(self):\n        pass\n    def test_x(self):\n        pass\n",
+                "tests/test_dup_method.py: py-duplicate-def: duplicate function/method 'test_x' at line 4 (first defined at line 2)",
+            ),
+            (
+                "pkg/dup_fn.py",
+                "def helper():\n    return 1\n\ndef helper():\n    return 2\n",
+                "pkg/dup_fn.py: py-duplicate-def: duplicate function/method 'helper' at line 4 (first defined at line 1)",
+            ),
+            (
+                "pkg/dup_async.py",
+                "async def work():\n    pass\nasync def work():\n    pass\n",
+                "pkg/dup_async.py: py-duplicate-def: duplicate function/method 'work' at line 3 (first defined at line 1)",
+            ),
+            (
+                "pkg/dup_in_if.py",
+                "if True:\n    def inner():\n        pass\n    def inner():\n        pass\n",
+                "pkg/dup_in_if.py: py-duplicate-def: duplicate function/method 'inner' at line 4 (first defined at line 2)",
+            ),
+        ):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_file(root, rel, code)
+                proc = run_check(root)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(expected, proc.stdout)
+
 
 class SwarmTelemetryScriptTest(unittest.TestCase):
     """Tests for .agents/scripts/swarm-telemetry.py."""
