@@ -934,7 +934,7 @@ Not in the YAML. Add what you need in an editor after saving:
 
 ## Dashboard files
 
-`GET api/dashboard?file=<configuration file>` reads `<name without extension>.dashboard.yaml` next to the configuration file, checks its shape, and returns it as JSON (for how to write it, see "Dashboard files" in [docs/gui.md](../../docs/gui.md#dashboard-files); the JSON Schema is [dashboard.schema.json](dashboard.schema.json)). It works without a run.
+`GET api/dashboard?file=<configuration file>` reads `<name without extension>.dashboard.yaml` next to the configuration file, checks its shape, and returns it as JSON (for how to write it, see "Dashboard files" in [docs/gui-screens.md](../../docs/gui-screens.md#dashboard-files); the JSON Schema is [dashboard.schema.json](dashboard.schema.json)). It works without a run.
 
 | Field | Contents |
 |---|---|

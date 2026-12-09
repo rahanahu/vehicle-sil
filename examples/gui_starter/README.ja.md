@@ -54,7 +54,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 | ビルド済みのツール | `cp -r <tools>/gui_starter my-screen` |
 | リポジトリ | `cp -r examples/gui_starter my-screen` |
 
-そのうえで `--web my-screen` を付けてサーバーを起動します。渡すのは `index.html` のあるディレクトリです。配信のルール（配信するファイル、CSP、トークン）は [docs/gui.md](../../docs/ja/gui.md#自分の画面のリファレンス) の「自分の画面のリファレンス」にあります。
+そのうえで `--web my-screen` を付けてサーバーを起動します。渡すのは `index.html` のあるディレクトリです。配信のルール（配信するファイル、CSP、トークン）は [docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md#自分の画面のリファレンス) の「自分の画面のリファレンス」にあります。
 
 作り方は 3 つの層で、必要なところまで使えば足ります。
 
@@ -179,4 +179,4 @@ export function readableSignal<T>(readable: Readable<T>) {
 
 - どの状態も `Readable` です。`get()` と `subscribe(fn)` を持つ、読み取り専用の値です。自分のフレームワークの状態（React の `useSyncExternalStore`、Vue の `ref`、Svelte のストア、Angular の signal など）にするには、`subscribe` で変換します（上の signal が一例です。パッケージ自体にフレームワークのコードはありません）。
 - Vite などのバンドラー環境で `<vsil-*>` のベースライン CSS を使うときは、`@vehicle-sil/gui-client/elements` と合わせて `@vehicle-sil/gui-client/elements.css` を import します。
-- 開発サーバー（Vite など）で接続したまま開発するには、`vite.config.ts` の `server.proxy` に `@vehicle-sil/gui-client/vite` の `vehicleSilViteProxy()` を渡し、[docs/gui.md](../../docs/ja/gui.md#開発サーバーを使う) の「開発サーバーを使う」を見てください。
+- 開発サーバー（Vite など）で接続したまま開発するには、`vite.config.ts` の `server.proxy` に `@vehicle-sil/gui-client/vite` の `vehicleSilViteProxy()` を渡し、[docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md#開発サーバーを使う) の「開発サーバーを使う」を見てください。

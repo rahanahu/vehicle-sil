@@ -79,8 +79,8 @@ ECU ごとに実行ファイルを作り、それらを SIL Kit の 1 つのシ�
 | `simulation.yaml` | 2 つの ECU を 1 つのシミュレーションにする設定ファイルで、`vehicle_sil_launch check` で照合し、`vehicle_sil_launch run` で動かせます（[docs/simulation-config.md](../docs/ja/simulation-config.md)）。 |
 | `simulation.live.yaml` | 同じ 2 つを等速で、止めるまで動かす設定ファイルで、GUI で値を見ながら操作するときに使います（リポジトリからは `scripts/run-gui.py` がこれで GUI を起動します）。 |
 | `simulation.two-pcs.yaml` | 同じ 2 つを 2 台の PC に分けて動かす設定ファイルです（[docs/howto/multi-pc.md](../docs/ja/howto/multi-pc.md)）。 |
-| `simulation.dashboard.yaml` | ブラウザの GUI で変数をどう並べるかです（[docs/gui.md](../docs/ja/gui.md) の「ダッシュボードのファイル」）。 |
-| `panels/rpm-bar.js` | ダッシュボードに置く自作のパネル（素の JavaScript）です（[docs/gui.md](../docs/ja/gui.md) の「カスタムパネル」）。 |
+| `simulation.dashboard.yaml` | ブラウザの GUI で変数をどう並べるかです（[docs/ja/gui-screens.md](../docs/ja/gui-screens.md#ダッシュボードのファイル) の「ダッシュボードのファイル」）。 |
+| `panels/rpm-bar.js` | ダッシュボードに置く自作のパネル（素の JavaScript）です（[docs/ja/gui-screens.md](../docs/ja/gui-screens.md#カスタムパネル) の「カスタムパネル」）。 |
 
 ### integrate_ecus
 
@@ -148,13 +148,13 @@ GUI と同じ API（[gui/protocol](../gui/protocol/README.ja.md)）で、自分�
 | `run-with-library.mjs` | クライアントのライブラリ（[gui/client](../gui/client/README.ja.md)）を 1 つにまとめたファイルを使います。 |
 | `variables.mjs` | 同じライブラリで ECU の変数を読み書きします（止めて始め、最初のステップの前に 1 つ書き込み、進めて止めて、値を確認する。Control Server を持つランチャーが必要です）。 |
 
-CMake には入っていません（`scripts/verify-gui.py` が、流し直すランチャーを相手に動かして確認します）。使い方は [docs/gui.md](../docs/ja/gui.md) の「画面のないツールから使う」にあります。
+CMake には入っていません（`scripts/verify-gui.py` が、流し直すランチャーを相手に動かして確認します）。使い方は [docs/ja/gui-custom-screen.md](../docs/ja/gui-custom-screen.md#画面のないツールから使う) の「画面のないツールから使う」にあります。
 
 ### gui_starter
 
 GUI サーバーに配信させる自分の画面（`vehicle-sil-gui --web <dir>`）を、フレームワークの有無を問わず作るときに読みます。部品（`<vsil-run-controls>`、`<vsil-slider>`、`<vsil-value>` など）を並べた画面で、変数の名前を自分の ECU のものに変えて使い、部品にないことは短い自分のスクリプトで足します。部品とライブラリは GUI サーバーから読み込むので、コピーするものはありません。TypeScript と好きなフレームワークで作るときの、ライブラリのパッケージ（`.tgz`）の使い方も [README](gui_starter/README.ja.md) にあります。
 
-CMake には入っていません（`scripts/verify-gui.py` が、流し直すランチャーを相手に `--web` で配信してブラウザで確認します）。使い方は [docs/gui.md](../docs/ja/gui.md) の「自分の画面を作る」にあります。
+CMake には入っていません（`scripts/verify-gui.py` が、流し直すランチャーを相手に `--web` で配信してブラウザで確認します）。使い方は [docs/ja/gui-custom-screen.md](../docs/ja/gui-custom-screen.md#自分の画面を作る) の「自分の画面を作る」にあります。
 
 ### low_level
 

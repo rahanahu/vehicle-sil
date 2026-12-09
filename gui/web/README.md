@@ -183,7 +183,7 @@ The variable widgets are: value display, number input, slider, switch, lamp, cho
 | `control-labels.ts`   | The words for why an operation is not possible now (used by the Run and Design screens)   |
 | `findings-list.ts`    | The list of findings (used by the Run and Design screens)                                 |
 
-The code in this directory uses only the wrapper's public API (the same way you add a widget yourself; see "The Variables screen and widgets" in docs/gui.md).
+The code in this directory uses only the wrapper's public API (the same way you add a widget yourself; see "The Variables screen and widgets" in docs/gui-screens.md).
 
 ### `e2e/`
 
@@ -450,9 +450,9 @@ cd public && magick -background none -density 384 favicon.svg -define icon:auto-
 
 ## See also
 
-| To find                                                                                   | Document                                                                          |
-| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Adding a part to these screens (custom panels), and when to build your own screen instead | "Build your own screen" in [docs/gui.md](../../docs/gui.md#build-your-own-screen) |
-| Building your own screen from scratch                                                     | [Build your own screen for the browser GUI](../../docs/howto/gui-screen.md)       |
-| The public API of the client library                                                      | [gui/client](../client/README.md)                                                 |
-| The shapes of the server API                                                              | [gui/protocol](../protocol/README.md)                                             |
+| To find                                                                                   | Document                                                                                                      |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Adding a part to these screens (custom panels), and when to build your own screen instead | "Build your own screen" in [docs/gui-custom-screen.md](../../docs/gui-custom-screen.md#build-your-own-screen) |
+| Building your own screen from scratch                                                     | [Build your own screen for the browser GUI](../../docs/howto/gui-screen.md)                                   |
+| The public API of the client library                                                      | [gui/client](../client/README.md)                                                                             |
+| The shapes of the server API                                                              | [gui/protocol](../protocol/README.md)                                                                         |

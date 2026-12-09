@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | `src/index.ts` | `@vehicle-sil/gui-client` | 公開 API（下の「[公開 API](#公開-api)」）。互換を保証するのはここと `./elements` |
 | `src/elements/index.ts`（`dist/index.js` を import する `dist/elements.js`） | `@vehicle-sil/gui-client/elements` | 17 個の `vsil-*` カスタム要素、`pageIntent`（`reset()` を含む）、`setReasonText`、および要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM を要します。本体の入口はこれを import しません |
-| `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`readFaults`、`buildModel`、`modelMetadata`、`valueAt`、`isFaultActiveAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui.md](gui.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
+| `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`readFaults`、`buildModel`、`modelMetadata`、`valueAt`、`isFaultActiveAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
 | `types/frameworks/react.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
 | `types/frameworks/vue.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
 | `types/frameworks/svelte.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/svelte` | `AllElementContracts` から導出された Svelte 5 向け型専用の `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし） |
@@ -280,7 +280,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 - ブラウザと Web Worker では、`origin` を渡しません。ブラウザが付けます（Worker の WebSocket はハンドシェイクのヘッダーを付けられません）。
 - HTTP の実装を差し替えるには `http`（`HttpTransport`）、WebSocket を差し替えるには `socket`（`SocketFactory`）を渡します。
 
-ライブラリが代行しないルール（照合と開始のリクエストのフィールド、変数に書き込めるか、値が古いか）は、[docs/ja/gui.md](gui.md#画面を作るときのルール) の「画面を作るときのルール」にあります。
+ライブラリが代行しないルール（照合と開始のリクエストのフィールド、変数に書き込めるか、値が古いか）は、[docs/ja/gui-custom-screen.md](gui-custom-screen.md#画面を作るときのルール) の「画面を作るときのルール」にあります。
 
 ## ECU の変数
 
@@ -420,7 +420,7 @@ watch.close();
 **その他のオプションと状態**:
 
 - 書き込みは、指定した仮想時間（`atMs`。省くと次のステップ）のステップで反映されるので、止まっている間は確定しません。`enqueue()` が ECU キュー到達を待つため、`await client.variables.enqueue(...)` → `step()` / `runUntil()` → `await queued.applied()` の順で `sleep()` なしに決定論的に書けます。
-- `keepalive`（`WriteOptions.keepalive`、`HttpRequest.keepalive` を通じて `fetch(..., { keepalive })` へ転送）を使うと、ブラウザの `pagehide` ハンドラから送る解除書き込みに `Authorization` と `Origin` ヘッダーを付けたままページ離脱後も完了させられます。[docs/ja/gui.md](gui.md#保持入力切断復帰バス観測) の「保持入力・切断復帰・バス観測」を参照してください。
+- `keepalive`（`WriteOptions.keepalive`、`HttpRequest.keepalive` を通じて `fetch(..., { keepalive })` へ転送）を使うと、ブラウザの `pagehide` ハンドラから送る解除書き込みに `Authorization` と `Origin` ヘッダーを付けたままページ離脱後も完了させられます。[docs/ja/gui-custom-screen.md](gui-custom-screen.md#保持入力切断復帰バス観測) の「保持入力・切断復帰・バス観測」を参照してください。
 - 最近の操作（ほかのクライアントの書き込みも。シナリオ自身の書き込みは除く）は `client.variables.operations` で読めます。
 - 時間の軸を記録した実行の終了後（`--speed max` 実行を含む）に全ステップ精度の値を調べるには、ライブポーリングではなく `client.session.session.get()?.timelineUrl`（または `front.timelineUrl.get()`）から `GET api/timeline/<run_id>` を取得してください。
 
@@ -610,9 +610,9 @@ throttle.close();
 | 知りたいこと | ドキュメント |
 | --- | --- |
 | 入門、正面の口 `connect()`、レシピ、17 部品、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
-| GUI に自分のコードを足す道（カスタムパネル、自分の画面、ツール）の使い分け | [docs/ja/gui.md](gui.md#自分の画面を作る) の「自分の画面を作る」 |
+| GUI に自分のコードを足す道（カスタムパネル、自分の画面、ツール）の使い分け | [docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面を作る) の「自分の画面を作る」 |
 | 自分の画面を作り、GUI サーバーに配信させる手順 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | サーバーの API（HTTP と WebSocket の形、バージョンと互換のルール、認証） | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) |
-| ライブラリが肩代わりしないルール | [docs/ja/gui.md](gui.md#画面を作るときのルール) の「画面を作るときのルール」 |
+| ライブラリが肩代わりしないルール | [docs/ja/gui-custom-screen.md](gui-custom-screen.md#画面を作るときのルール) の「画面を作るときのルール」 |
 | 自分の画面の出発点にするファイル | 画面のテンプレート [examples/gui_starter](../../examples/gui_starter/) |
 | 画面を使わずに Node から使う例 | [examples/gui_client](../../examples/gui_client/) |

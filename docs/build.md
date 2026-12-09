@@ -201,7 +201,7 @@ The archive contains the items below. The `README.md` in the archive describes t
 
 The Vector XL CAN Bridge is not in the archive, because it cannot be built without the Vector XL Driver Library (see "[Build](bridges.md#build)" in bridges.md).
 
-To build your own screen for the browser GUI, install the client library of the same version with `npm install @vehicle-sil/gui-client@<version>` (from the npm registry), or `vehicle-sil-gui-client-<version>.tgz` from the releases page with `npm install <its URL or the file>`. You can then use the client library as `@vehicle-sil/gui-client` (see "Build your own screen" in [gui.md](gui.md#build-your-own-screen)). The same file is also in `client/` of the tools archive.
+To build your own screen for the browser GUI, install the client library of the same version with `npm install @vehicle-sil/gui-client@<version>` (from the npm registry), or `vehicle-sil-gui-client-<version>.tgz` from the releases page with `npm install <its URL or the file>`. You can then use the client library as `@vehicle-sil/gui-client` (see "Build your own screen" in [gui-custom-screen.md](gui-custom-screen.md#build-your-own-screen)). The same file is also in `client/` of the tools archive.
 
 `scripts/package.py` creates the archives.
 

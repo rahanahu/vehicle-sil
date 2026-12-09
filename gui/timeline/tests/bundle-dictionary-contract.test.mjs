@@ -91,7 +91,7 @@ test('the colours: public --vst- properties read once with a default, never set,
   const used = new Set([...css.matchAll(/var\(--_([\w-]+)\)/g)].map((m) => m[1]));
   assert.deepEqual([...used].sort(), [...names].sort());
   // The tables of the docs name exactly these
-  for (const docs of ['gui.md', path.join('ja', 'gui.md')]) {
+  for (const docs of ['gui-custom-screen.md', path.join('ja', 'gui-custom-screen.md')]) {
     const docText = fs.readFileSync(path.join(REPO_ROOT, 'docs', docs), 'utf8');
     const rows = docText.split('\n').filter((line) => line.startsWith('| `--vst-'));
     const listed = rows.flatMap((row) => [...row.matchAll(/`--vst-([\w-]+)`/g)].map((m) => m[1]));
