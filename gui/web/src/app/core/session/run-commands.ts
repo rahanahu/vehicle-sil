@@ -112,6 +112,13 @@ export class RunCommands {
 
   private readonly localStartErrorState = signal<RunCommandFailure | null>(null);
 
+  private readonly selfRunStartedSeqState = signal(0);
+  /**
+   * Incremented strictly after this tab's `front.run.start(...)` promise resolves normally.
+   * Never increments on pre-validation refusals, HTTP 409 / ActionError rejections, or `starting()`.
+   */
+  readonly selfRunStartedSeq = this.selfRunStartedSeqState.asReadonly();
+
   private readonly activeFileState = signal<string | null>(null);
   /** Active configuration file selected on the Run or Design page, shared across routes. */
   readonly activeFile = this.activeFileState.asReadonly();
@@ -196,7 +203,11 @@ export class RunCommands {
     if (!options.preserveIntentSpeed) {
       this.draftSpeedState.set(undefined);
     }
-    this.send('start', () => this.front.run.start(effective, { file }));
+    this.send('start', () =>
+      this.front.run.start(effective, { file }).then(() => {
+        this.selfRunStartedSeqState.update((n) => n + 1);
+      }),
+    );
   }
 
   /**

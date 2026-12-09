@@ -1,8 +1,11 @@
 import { TestBed } from '@angular/core/testing';
+import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { FakeWebSockets, protocolExamples, repoSchemas } from '@vehicle-sil/gui-client/testing';
+import { BehaviorSubject } from 'rxjs';
 import { RunCommands } from '../core/session/run-commands';
+import { TimelineCompareStore } from '../core/timeline-compare-store';
 import {
   CHECK_DELAY_MS,
   MANUAL_STAYS,
@@ -783,6 +786,157 @@ describe('RunPage', () => {
     expect(text(fixture, 'session-variant')).toBe('バリアント: fast');
     expect(text(fixture, 'session-record')).toBe('追加で記録する信号: Engine.engine.speed');
     expect(text(fixture, 'session-record-after-fail')).toBe('失敗後の追加記録 (ms): 250');
+  });
+
+  it('renders dedicated compare card independent of session, preserves compare & ?at on 409 and external sweep, and clears only on self-start success', async () => {
+    const initialMap = convertToParamMap({
+      timeline: 'api/timeline/after-2',
+      compare: 'api/timeline/before-1',
+      at: '50',
+    });
+    const queryParams$ = new BehaviorSubject(initialMap);
+    const routeMock = {
+      snapshot: { queryParamMap: initialMap },
+      queryParamMap: queryParams$.asObservable(),
+    };
+    await harness.reconfigure([{ provide: ActivatedRoute, useValue: routeMock }]);
+    const router = TestBed.inject(Router);
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const store = TestBed.inject(TimelineCompareStore);
+
+    const makeTimeline = (speedAt50: number) => ({
+      vehicle_sil_timeline: 3,
+      recorded_to_ms: 100,
+      scenario: { name: 'cmp', file: 'scenarios/cmp.yaml', status: 'passed', over_at_ms: 100 },
+      variables: [
+        {
+          name: 'Engine.engine.speed',
+          participant: 'Engine',
+          type: 'real',
+          causality: 'output',
+          unit: 'rpm',
+          written: false,
+          watched: true,
+          recorded: true,
+        },
+      ],
+      steps: [],
+      series: [
+        {
+          variable: 'Engine.engine.speed',
+          source: 'sampled',
+          points: [
+            [0, 1000],
+            [50, speedAt50],
+            [100, speedAt50],
+          ],
+        },
+      ],
+    });
+    // Seed a local slot to verify 409 does not wipe it, while self-start success clears it
+    store.setLocalText('local:before', makeTimeline(900), 'local.timeline.json');
+
+    const fixture = harness.createFixture();
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush(response('app'));
+    harness.http.expectOne('api/configs').flush(response('configs'));
+    // Exactly one GET per server timeline (no duplicate fetch from <vehicle-sil-timeline>)
+    harness.http.expectOne('api/timeline/after-2').flush(makeTimeline(1500));
+    harness.http.expectOne('api/timeline/before-1').flush(makeTimeline(1200));
+
+    // WS hello with session: null — compare card still renders cleanly
+    harness.fake.last().open();
+    harness.fake.last().send({ ...(server('ws-pass')[0] as object), session: null });
+    harness.fake.last().send(server('ws-pass')[1]);
+    await advance(BATCH_MS);
+    await settle();
+
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="timeline-compare-card"]'),
+    ).not.toBeNull();
+    expect(text(fixture, 'compare-earliest-divergence')).toContain('50 ms');
+    harness.http.expectNone('api/timeline/after-2');
+    harness.http.expectNone('api/timeline/before-1');
+
+    const page = harness.runPage<{ initialTimelineCursor: () => number | null }>(fixture);
+    expect(page.initialTimelineCursor()).toBe(50);
+
+    // Ready for start check
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+    await advance(1);
+    await settle();
+
+    // 1. Self-tab start rejected with HTTP 409 must NOT clear compare query, ?at, or local slots
+    navSpy.mockClear();
+    button(fixture, 'start').click();
+    TestBed.tick();
+    harness.http
+      .expectOne('api/run')
+      .flush(
+        { error: { code: 'already-running', message: 'busy', detail: null } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await settle();
+    expect(page.initialTimelineCursor()).toBe(50);
+    expect(store.localBefore()).not.toBeNull();
+    expect(navSpy).not.toHaveBeenCalled();
+
+    // 2. External / sweep session transition preserves compare card & ?at, and shows live-run banner
+    const baseEnded = (server('ws-pass')[3] as { session: Record<string, unknown> }).session;
+    const baseLauncher = baseEnded['launcher'] as Record<string, unknown>;
+    harness.fake.last().send({
+      type: 'session',
+      stream_seq: 10,
+      session: {
+        ...baseEnded,
+        id: 'sweep-77',
+        state: 'running',
+        launcher: { ...baseLauncher, running: true, exit_code: null, signal: null },
+        result: null,
+      },
+    });
+    await advance(BATCH_MS);
+    await settle();
+    expect(page.initialTimelineCursor()).toBe(50);
+    expect(text(fixture, 'compare-live-run-banner')).toContain('sweep-77');
+    expect(navSpy).not.toHaveBeenCalled();
+
+    // End external run so start button becomes enabled again
+    const ok = { ok: true, reason: null, message: null };
+    harness.fake.last().send({
+      type: 'session',
+      stream_seq: 11,
+      session: {
+        ...baseEnded,
+        id: 'sweep-77',
+        state: 'ended',
+        allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      },
+    });
+    harness.fake.last().send({ type: 'synced', stream_seq: 12, run_id: 'sweep-77', last_seq: 1 });
+    await advance(BATCH_MS);
+    await settle();
+    await advance(CHECK_DELAY_MS);
+    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
+    answerScenarios();
+    await settle();
+    await advance(1);
+    await settle();
+
+    // 3. Self-tab start succeeding clears local slots and strips ?timeline, ?compare, ?at
+    button(fixture, 'start').click();
+    TestBed.tick();
+    harness.http.expectOne('api/run').flush(response('run'));
+    await settle();
+    expect(store.localBefore()).toBeNull();
+    expect(page.initialTimelineCursor()).toBeNull();
+    expect(navSpy).toHaveBeenCalledWith([], {
+      relativeTo: routeMock as unknown as ActivatedRoute,
+      queryParams: { timeline: null, compare: null, at: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
   });
 });
 

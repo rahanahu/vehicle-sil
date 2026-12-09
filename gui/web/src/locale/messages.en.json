@@ -370,6 +370,50 @@
       "source": "開始時刻 (ms) は終了時刻 (ms) 以下にしてください。",
       "target": "From (ms) must be less than or equal to To (ms)."
     },
+    "8275434322351113824": {
+      "source": "外部 SIL Kit レジストリ接続",
+      "target": "External SIL Kit registry attach"
+    },
+    "5804242800628076121": {
+      "source": "レジストリ URI",
+      "target": "Registry URI"
+    },
+    "6302265096968565611": {
+      "source": "ネットワーク",
+      "target": "Networks"
+    },
+    "3553278379313277519": {
+      "source": "参加者名",
+      "target": "Participant"
+    },
+    "6737373052763466256": {
+      "source": "任意",
+      "target": "Optional"
+    },
+    "2449188085720541481": {
+      "source": " 切断 ",
+      "target": " Disconnect "
+    },
+    "8188722294316131505": {
+      "source": " 接続 ",
+      "target": " Connect "
+    },
+    "8847034727859295180": {
+      "source": " このランチャーはスタンドアロン外部 CAN モニター（can-monitor）に対応していません。 ",
+      "target": " This launcher does not support standalone external CAN monitor (can-monitor). "
+    },
+    "1774519206660698041": {
+      "source": "外部 SIL Kit レジストリへの接続に失敗しました。",
+      "target": "Failed to connect to the external SIL Kit registry."
+    },
+    "4001050361888376788": {
+      "source": "Registry URI を入力してください（例: silkit://127.0.0.1:8500）。",
+      "target": "Enter a Registry URI (e.g. silkit://127.0.0.1:8500)."
+    },
+    "1850733118754003061": {
+      "source": "監視する CAN ネットワーク名を 1 つ以上入力してください。",
+      "target": "Enter at least one CAN network name to monitor."
+    },
     "canFaultChipsAria": {
       "source": "注入された通信障害へ移動",
       "target": "Jump to injected communication faults"
@@ -417,6 +461,142 @@
     "canFaultChipUnapplied": {
       "source": "{$start} ms (未適用)",
       "target": "{$start} ms (not applied)"
+    },
+    "926694502025552561": {
+      "source": "フィルター",
+      "target": "Filters"
+    },
+    "3988267319937717269": {
+      "source": "バス",
+      "target": "Bus"
+    },
+    "7129416215527586830": {
+      "source": "すべて",
+      "target": "All"
+    },
+    "4927704734264257758": {
+      "source": "形式",
+      "target": "Format"
+    },
+    "8419980193284167922": {
+      "source": "STD (11-bit)",
+      "target": "STD (11-bit)"
+    },
+    "8309405281910362180": {
+      "source": "EXT (29-bit)",
+      "target": "EXT (29-bit)"
+    },
+    "5542124630203765685": {
+      "source": "CAN ID (16進)",
+      "target": "CAN ID (hex)"
+    },
+    "4995107278954758503": {
+      "source": "Src (16進)",
+      "target": "Src (hex)"
+    },
+    "2503548978004190493": {
+      "source": "Dest",
+      "target": "Dest"
+    },
+    "3119342418173303285": {
+      "source": " 個別 (0x00..0xFE) ",
+      "target": "Specific (0x00..0xFE)"
+    },
+    "8440523202508231084": {
+      "source": " 0xFF (PDU1 / BAM) ",
+      "target": " 0xFF (PDU1 / BAM) "
+    },
+    "8232554474428947439": {
+      "source": "なし (PDU2)",
+      "target": "None (PDU2)"
+    },
+    "3130518437738653362": {
+      "source": "Dest アドレス",
+      "target": "Dest address"
+    },
+    "3582730878614446478": {
+      "source": "PGN (16進)",
+      "target": "PGN (hex)"
+    },
+    "2364672991938220700": {
+      "source": "データ / 検索",
+      "target": "Data / Search"
+    },
+    "480198490848614370": {
+      "source": " フィルターを解除 ",
+      "target": " Clear filters "
+    },
+    "4897078602098580640": {
+      "source": "0 件（未走査の範囲あり）",
+      "target": "0 frames (unscanned range remains)"
+    },
+    "canJ1939MatchCount": {
+      "source": "{$INTERPOLATION} 件の J1939 メッセージ",
+      "target": "{$INTERPOLATION} J1939 messages"
+    },
+    "6456600802234331963": {
+      "source": "{$INTERPOLATION} 件中 {$INTERPOLATION_1} 件を表示",
+      "target": "Showing {$INTERPOLATION_1} of {$INTERPOLATION} frames"
+    },
+    "5071677279642165205": {
+      "source": "{$INTERPOLATION} 件のフレーム",
+      "target": "{$INTERPOLATION} frames"
+    },
+    "654838499033621848": {
+      "source": "ID 別最新値を集計しています…",
+      "target": "Aggregating latest values by ID…"
+    },
+    "995723720151930507": {
+      "source": "ID 別最新値の取得に失敗しました",
+      "target": "Failed to load latest values by ID"
+    },
+    "7363274810556756162": {
+      "source": "{$INTERPOLATION} 件の ID 中 {$INTERPOLATION_1} 件を表示（{$INTERPOLATION_2} フレームから集計）",
+      "target": "Showing {$INTERPOLATION_1} of {$INTERPOLATION} IDs (from {$INTERPOLATION_2} frames)"
+    },
+    "208626910806043834": {
+      "source": "{$INTERPOLATION} 件の ID（{$INTERPOLATION_1} フレームから集計）",
+      "target": "{$INTERPOLATION} IDs (from {$INTERPOLATION_1} frames)"
+    },
+    "canLatestScopeRingFull": {
+      "source": "対象: 保持リング全体",
+      "target": "Scope: Full retained ring"
+    },
+    "canLatestScopeRingEvicted": {
+      "source": "対象: 保持リング範囲（押し出し後）",
+      "target": "Scope: Retained ring window (evicted)"
+    },
+    "canLatestScopeWsTail": {
+      "source": "対象: ライブ受信末尾（最大 4,000 件）",
+      "target": "Scope: Live stream tail (max 4,000 frames)"
+    },
+    "canLatestScopeInlineTimeline": {
+      "source": "対象: タイムライン内フレームのみ",
+      "target": "Scope: Inline timeline frames only"
+    },
+    "3694987559736047611": {
+      "source": " さらに表示 ",
+      "target": " Load earlier "
+    },
+    "canJ1939LoadNewer": {
+      "source": " 新しいメッセージを読み込む ",
+      "target": " Load newer messages "
+    },
+    "7872881865245278517": {
+      "source": " 最新末尾へ戻る ",
+      "target": " Return to live tail "
+    },
+    "3972575990637072908": {
+      "source": "最新 {$INTERPOLATION} 件を描画中（古い {$INTERPOLATION_1} 件を省略）",
+      "target": "Rendering latest {$INTERPOLATION} frames ({$INTERPOLATION_1} earlier omitted)"
+    },
+    "300822777020077534": {
+      "source": " 新しいフレームを読み込む ",
+      "target": " Load newer frames "
+    },
+    "6114924418406179054": {
+      "source": " 最新 {$INTERPOLATION} 件に戻す ",
+      "target": " Back to latest {$INTERPOLATION} "
     },
     "canJ1939TransportSingle": {
       "source": "単一フレーム",
@@ -538,25 +718,9 @@
       "source": "Δt (ms)",
       "target": "Δt (ms)"
     },
-    "3988267319937717269": {
-      "source": "バス",
-      "target": "Bus"
-    },
     "6403851100179384240": {
       "source": "Raw CAN ID",
       "target": "Raw CAN ID"
-    },
-    "4927704734264257758": {
-      "source": "形式",
-      "target": "Format"
-    },
-    "8309405281910362180": {
-      "source": "EXT (29-bit)",
-      "target": "EXT (29-bit)"
-    },
-    "8419980193284167922": {
-      "source": "STD (11-bit)",
-      "target": "STD (11-bit)"
     },
     "1874556206035318103": {
       "source": "DLC",
@@ -830,10 +994,6 @@
       "source": "Src",
       "target": "Src"
     },
-    "2503548978004190493": {
-      "source": "Dest",
-      "target": "Dest"
-    },
     "722845946731755797": {
       "source": "Pri",
       "target": "Pri"
@@ -849,6 +1009,130 @@
     "3543400303505679840": {
       "source": "更新中",
       "target": "Active"
+    },
+    "canExportDisabledExternal": {
+      "source": "外部 CAN モニター接続には .canlog 記録がないためエクスポートできません。",
+      "target": "External CAN monitor sessions have no .canlog recording to export."
+    },
+    "canExportDisabledInline": {
+      "source": "インラインまたはローカルのタイムラインには .canlog サイドカーがないためエクスポートできません。",
+      "target": "Inline or local timelines have no server .canlog sidecar to export."
+    },
+    "canExportDisabledLive": {
+      "source": "実行を停止すると保存済み .canlog から ASC エクスポートできます。",
+      "target": "Stop the run to export ASC from the saved .canlog recording."
+    },
+    "canExportDisabledNoCanLog": {
+      "source": "保存済み .canlog 記録がある終了済み実行またはサーバーリプレイでのみエクスポートできます。",
+      "target": "ASC export requires a completed run or server replay with a saved .canlog recording."
+    },
+    "1421302112652391662": {
+      "source": "不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。",
+      "target": "Invalid timeline URL. Only same-origin api/timeline/<run_id> paths are allowed."
+    },
+    "4229978855844497438": {
+      "source": "認証トークンが必要です。GUI サーバーが示した URL から開き直してください。",
+      "target": "Authentication token required. Open this screen from the URL printed by the GUI server."
+    },
+    "8590926706216447898": {
+      "source": "指定されたタイムラインが見つかりませんでした（HTTP 404）。",
+      "target": "The requested timeline was not found (HTTP 404)."
+    },
+    "8532811863940744631": {
+      "source": "タイムラインの取得に失敗しました（HTTP {$status}）。",
+      "target": "Failed to fetch the timeline (HTTP {$status})."
+    },
+    "2376967149006407419": {
+      "source": "タイムラインファイルを読み込めませんでした。",
+      "target": "Could not read the timeline file."
+    },
+    "770781286811708734": {
+      "source": "JSON として読み込めませんでした。壊れたファイルまたは JSON 形式ではありません。",
+      "target": "Could not parse JSON. The file is corrupted or not valid JSON."
+    },
+    "8340635036292499247": {
+      "source": "vehicle-sil のタイムラインファイル（.timeline.json）ではありません。",
+      "target": "This file is not a vehicle-sil timeline (.timeline.json)."
+    },
+    "5862793802652253684": {
+      "source": "未対応のタイムライン形式（バージョン {$version}）です。形式 2 または 3 のみ開けます。",
+      "target": "Unsupported timeline format (version {$version}). Only format 2 or 3 is supported."
+    },
+    "3736179730542200223": {
+      "source": "タイムラインファイルの構造が不正です（{$field}）。",
+      "target": "Invalid timeline file structure ({$field})."
+    },
+    "5572276503272732392": {
+      "source": "時刻なし除外",
+      "target": "Untimed excluded"
+    },
+    "4739631797019767543": {
+      "source": "記録上限超過",
+      "target": "Recording limit exceeded"
+    },
+    "6485660565677151248": {
+      "source": "キュー超過",
+      "target": "Queue overflow"
+    },
+    "3643237384656720898": {
+      "source": "ストリーム欠落",
+      "target": "Stream dropped"
+    },
+    "99539236353065190": {
+      "source": "サーバーバッファ上限",
+      "target": "Server buffer limit"
+    },
+    "212377017413824786": {
+      "source": "クライアント遅延スキップ",
+      "target": "Client slow-consumer skipped"
+    },
+    "3672070838000242601": {
+      "source": "読み込み中",
+      "target": "Loading"
+    },
+    "467372745978955851": {
+      "source": "読み込みエラー",
+      "target": "Load error"
+    },
+    "1303345691963509297": {
+      "source": "リプレイ",
+      "target": "Replay"
+    },
+    "6837938088720755855": {
+      "source": "外部接続中",
+      "target": "Connecting"
+    },
+    "3490035059681101888": {
+      "source": "外部監視中",
+      "target": "External monitor"
+    },
+    "5157982884052026762": {
+      "source": "接続失敗",
+      "target": "Connection failed"
+    },
+    "2733031749929064051": {
+      "source": "切断済み",
+      "target": "Disconnected"
+    },
+    "871108098716324405": {
+      "source": "未接続",
+      "target": "Unattached"
+    },
+    "1246479628828617694": {
+      "source": "記録オフ",
+      "target": "Recording off"
+    },
+    "1301276980482358704": {
+      "source": "待機中",
+      "target": "Waiting"
+    },
+    "1623599923656861323": {
+      "source": "記録中",
+      "target": "Recording"
+    },
+    "4726570481029330088": {
+      "source": "実行終了",
+      "target": "Ended"
     },
     "870048647450167629": {
       "source": "CAN モニター",
@@ -933,38 +1217,6 @@
     "5736206032389882690": {
       "source": "時刻なし (非同期送信) — Time: —",
       "target": "Untimed (asynchronous) — Time: —"
-    },
-    "8275434322351113824": {
-      "source": "外部 SIL Kit レジストリ接続",
-      "target": "External SIL Kit registry attach"
-    },
-    "5804242800628076121": {
-      "source": "レジストリ URI",
-      "target": "Registry URI"
-    },
-    "6302265096968565611": {
-      "source": "ネットワーク",
-      "target": "Networks"
-    },
-    "3553278379313277519": {
-      "source": "参加者名",
-      "target": "Participant"
-    },
-    "6737373052763466256": {
-      "source": "任意",
-      "target": "Optional"
-    },
-    "2449188085720541481": {
-      "source": " 切断 ",
-      "target": " Disconnect "
-    },
-    "8188722294316131505": {
-      "source": " 接続 ",
-      "target": " Connect "
-    },
-    "8847034727859295180": {
-      "source": " このランチャーはスタンドアロン外部 CAN モニター（can-monitor）に対応していません。 ",
-      "target": " This launcher does not support standalone external CAN monitor (can-monitor). "
     },
     "3316315145716312767": {
       "source": " タイムラインの CAN 記録を読み込んでいます… ",
@@ -1122,122 +1374,6 @@
       "source": " 11-bit 標準フレーム {$INTERPOLATION} 件は J1939 対象外のため除外しています（Raw CAN モードで確認できます）。 ",
       "target": " Excluded {$INTERPOLATION} 11-bit standard frames in J1939 mode (switch to Raw CAN mode to view them). "
     },
-    "926694502025552561": {
-      "source": "フィルター",
-      "target": "Filters"
-    },
-    "7129416215527586830": {
-      "source": "すべて",
-      "target": "All"
-    },
-    "5542124630203765685": {
-      "source": "CAN ID (16進)",
-      "target": "CAN ID (hex)"
-    },
-    "4995107278954758503": {
-      "source": "Src (16進)",
-      "target": "Src (hex)"
-    },
-    "3119342418173303285": {
-      "source": " 個別 (0x00..0xFE) ",
-      "target": "Specific (0x00..0xFE)"
-    },
-    "8440523202508231084": {
-      "source": " 0xFF (PDU1 / BAM) ",
-      "target": " 0xFF (PDU1 / BAM) "
-    },
-    "8232554474428947439": {
-      "source": "なし (PDU2)",
-      "target": "None (PDU2)"
-    },
-    "3130518437738653362": {
-      "source": "Dest アドレス",
-      "target": "Dest address"
-    },
-    "3582730878614446478": {
-      "source": "PGN (16進)",
-      "target": "PGN (hex)"
-    },
-    "2364672991938220700": {
-      "source": "データ / 検索",
-      "target": "Data / Search"
-    },
-    "480198490848614370": {
-      "source": " フィルターを解除 ",
-      "target": " Clear filters "
-    },
-    "4897078602098580640": {
-      "source": "0 件（未走査の範囲あり）",
-      "target": "0 frames (unscanned range remains)"
-    },
-    "canJ1939MatchCount": {
-      "source": "{$INTERPOLATION} 件の J1939 メッセージ",
-      "target": "{$INTERPOLATION} J1939 messages"
-    },
-    "6456600802234331963": {
-      "source": "{$INTERPOLATION} 件中 {$INTERPOLATION_1} 件を表示",
-      "target": "Showing {$INTERPOLATION_1} of {$INTERPOLATION} frames"
-    },
-    "5071677279642165205": {
-      "source": "{$INTERPOLATION} 件のフレーム",
-      "target": "{$INTERPOLATION} frames"
-    },
-    "654838499033621848": {
-      "source": "ID 別最新値を集計しています…",
-      "target": "Aggregating latest values by ID…"
-    },
-    "995723720151930507": {
-      "source": "ID 別最新値の取得に失敗しました",
-      "target": "Failed to load latest values by ID"
-    },
-    "7363274810556756162": {
-      "source": "{$INTERPOLATION} 件の ID 中 {$INTERPOLATION_1} 件を表示（{$INTERPOLATION_2} フレームから集計）",
-      "target": "Showing {$INTERPOLATION_1} of {$INTERPOLATION} IDs (from {$INTERPOLATION_2} frames)"
-    },
-    "208626910806043834": {
-      "source": "{$INTERPOLATION} 件の ID（{$INTERPOLATION_1} フレームから集計）",
-      "target": "{$INTERPOLATION} IDs (from {$INTERPOLATION_1} frames)"
-    },
-    "canLatestScopeRingFull": {
-      "source": "対象: 保持リング全体",
-      "target": "Scope: Full retained ring"
-    },
-    "canLatestScopeRingEvicted": {
-      "source": "対象: 保持リング範囲（押し出し後）",
-      "target": "Scope: Retained ring window (evicted)"
-    },
-    "canLatestScopeWsTail": {
-      "source": "対象: ライブ受信末尾（最大 4,000 件）",
-      "target": "Scope: Live stream tail (max 4,000 frames)"
-    },
-    "canLatestScopeInlineTimeline": {
-      "source": "対象: タイムライン内フレームのみ",
-      "target": "Scope: Inline timeline frames only"
-    },
-    "3694987559736047611": {
-      "source": " さらに表示 ",
-      "target": " Load earlier "
-    },
-    "canJ1939LoadNewer": {
-      "source": " 新しいメッセージを読み込む ",
-      "target": " Load newer messages "
-    },
-    "7872881865245278517": {
-      "source": " 最新末尾へ戻る ",
-      "target": " Return to live tail "
-    },
-    "3972575990637072908": {
-      "source": "最新 {$INTERPOLATION} 件を描画中（古い {$INTERPOLATION_1} 件を省略）",
-      "target": "Rendering latest {$INTERPOLATION} frames ({$INTERPOLATION_1} earlier omitted)"
-    },
-    "300822777020077534": {
-      "source": " 新しいフレームを読み込む ",
-      "target": " Load newer frames "
-    },
-    "6114924418406179054": {
-      "source": " 最新 {$INTERPOLATION} 件に戻す ",
-      "target": " Back to latest {$INTERPOLATION} "
-    },
     "canRawQueryError": {
       "source": "CAN フレームの取得に失敗しました: {$INTERPOLATION}",
       "target": "Failed to load CAN frames: {$INTERPOLATION}"
@@ -1306,134 +1442,6 @@
       "source": "データ",
       "target": "Data"
     },
-    "1421302112652391662": {
-      "source": "不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。",
-      "target": "Invalid timeline URL. Only same-origin api/timeline/<run_id> paths are allowed."
-    },
-    "4229978855844497438": {
-      "source": "認証トークンが必要です。GUI サーバーが示した URL から開き直してください。",
-      "target": "Authentication token required. Open this screen from the URL printed by the GUI server."
-    },
-    "8590926706216447898": {
-      "source": "指定されたタイムラインが見つかりませんでした（HTTP 404）。",
-      "target": "The requested timeline was not found (HTTP 404)."
-    },
-    "8532811863940744631": {
-      "source": "タイムラインの取得に失敗しました（HTTP {$status}）。",
-      "target": "Failed to fetch the timeline (HTTP {$status})."
-    },
-    "2376967149006407419": {
-      "source": "タイムラインファイルを読み込めませんでした。",
-      "target": "Could not read the timeline file."
-    },
-    "770781286811708734": {
-      "source": "JSON として読み込めませんでした。壊れたファイルまたは JSON 形式ではありません。",
-      "target": "Could not parse JSON. The file is corrupted or not valid JSON."
-    },
-    "8340635036292499247": {
-      "source": "vehicle-sil のタイムラインファイル（.timeline.json）ではありません。",
-      "target": "This file is not a vehicle-sil timeline (.timeline.json)."
-    },
-    "5862793802652253684": {
-      "source": "未対応のタイムライン形式（バージョン {$version}）です。形式 2 または 3 のみ開けます。",
-      "target": "Unsupported timeline format (version {$version}). Only format 2 or 3 is supported."
-    },
-    "3736179730542200223": {
-      "source": "タイムラインファイルの構造が不正です（{$field}）。",
-      "target": "Invalid timeline file structure ({$field})."
-    },
-    "canExportDisabledExternal": {
-      "source": "外部 CAN モニター接続には .canlog 記録がないためエクスポートできません。",
-      "target": "External CAN monitor sessions have no .canlog recording to export."
-    },
-    "canExportDisabledInline": {
-      "source": "インラインまたはローカルのタイムラインには .canlog サイドカーがないためエクスポートできません。",
-      "target": "Inline or local timelines have no server .canlog sidecar to export."
-    },
-    "canExportDisabledLive": {
-      "source": "実行を停止すると保存済み .canlog から ASC エクスポートできます。",
-      "target": "Stop the run to export ASC from the saved .canlog recording."
-    },
-    "canExportDisabledNoCanLog": {
-      "source": "保存済み .canlog 記録がある終了済み実行またはサーバーリプレイでのみエクスポートできます。",
-      "target": "ASC export requires a completed run or server replay with a saved .canlog recording."
-    },
-    "1774519206660698041": {
-      "source": "外部 SIL Kit レジストリへの接続に失敗しました。",
-      "target": "Failed to connect to the external SIL Kit registry."
-    },
-    "5572276503272732392": {
-      "source": "時刻なし除外",
-      "target": "Untimed excluded"
-    },
-    "4739631797019767543": {
-      "source": "記録上限超過",
-      "target": "Recording limit exceeded"
-    },
-    "6485660565677151248": {
-      "source": "キュー超過",
-      "target": "Queue overflow"
-    },
-    "3643237384656720898": {
-      "source": "ストリーム欠落",
-      "target": "Stream dropped"
-    },
-    "99539236353065190": {
-      "source": "サーバーバッファ上限",
-      "target": "Server buffer limit"
-    },
-    "212377017413824786": {
-      "source": "クライアント遅延スキップ",
-      "target": "Client slow-consumer skipped"
-    },
-    "3672070838000242601": {
-      "source": "読み込み中",
-      "target": "Loading"
-    },
-    "467372745978955851": {
-      "source": "読み込みエラー",
-      "target": "Load error"
-    },
-    "1303345691963509297": {
-      "source": "リプレイ",
-      "target": "Replay"
-    },
-    "6837938088720755855": {
-      "source": "外部接続中",
-      "target": "Connecting"
-    },
-    "3490035059681101888": {
-      "source": "外部監視中",
-      "target": "External monitor"
-    },
-    "5157982884052026762": {
-      "source": "接続失敗",
-      "target": "Connection failed"
-    },
-    "2733031749929064051": {
-      "source": "切断済み",
-      "target": "Disconnected"
-    },
-    "871108098716324405": {
-      "source": "未接続",
-      "target": "Unattached"
-    },
-    "1246479628828617694": {
-      "source": "記録オフ",
-      "target": "Recording off"
-    },
-    "1301276980482358704": {
-      "source": "待機中",
-      "target": "Waiting"
-    },
-    "1623599923656861323": {
-      "source": "記録中",
-      "target": "Recording"
-    },
-    "4726570481029330088": {
-      "source": "実行終了",
-      "target": "Ended"
-    },
     "2537045269850338035": {
       "source": "ID 別最新 CAN 値一覧",
       "target": "Per-ID latest CAN values table"
@@ -1441,14 +1449,6 @@
     "5615140625976570843": {
       "source": "CAN トレース一覧",
       "target": "CAN trace table"
-    },
-    "4001050361888376788": {
-      "source": "Registry URI を入力してください（例: silkit://127.0.0.1:8500）。",
-      "target": "Enter a Registry URI (e.g. silkit://127.0.0.1:8500)."
-    },
-    "1850733118754003061": {
-      "source": "監視する CAN ネットワーク名を 1 つ以上入力してください。",
-      "target": "Enter at least one CAN network name to monitor."
     },
     "disconnectMonitorFailed": {
       "source": "外部モニターの切断に失敗しました:",
@@ -2902,6 +2902,10 @@
       "source": "件の注意・誤り",
       "target": "warnings or errors"
     },
+    "3025335045015027611": {
+      "source": "ローカルファイルを読み込めませんでした:",
+      "target": "Could not load local file:"
+    },
     "8272081683521140291": {
       "source": "前の実行の結果です（現在の選択とは異なります）:",
       "target": "Result from a previous run (differs from the current selection):"
@@ -2913,6 +2917,14 @@
     "7320582354976429030": {
       "source": "記録した信号を時間の軸の図で見る（新しいタブ）",
       "target": "See the recorded signals on a timeline chart (new tab)"
+    },
+    "6998908014311331513": {
+      "source": " 比較… ",
+      "target": " Compare… "
+    },
+    "3945688344182375180": {
+      "source": " ローカル .timeline.json を選ぶ… ",
+      "target": " Choose local .timeline.json… "
     },
     "2087017814750198809": {
       "source": " 一覧を更新 ",
@@ -3198,6 +3210,10 @@
       "source": "{$phase}（中断）",
       "target": "{$phase} (interrupted)"
     },
+    "3861272152913807321": {
+      "source": "ローカルのタイムラインファイルは再読み込み後に保持されないため、比較するファイルをもう一度選択してください。",
+      "target": "Local timeline files are not kept across page reloads; please select the file again."
+    },
     "8930339233208026921": {
       "source": "手順と値を時間の軸の図で見る（新しいタブ）",
       "target": "See the steps and values on a timeline chart (new tab)"
@@ -3353,6 +3369,210 @@
     "1241904257650615775": {
       "source": "前のステップ送りで進む量: {$ms} ms（ランチャーが刻みの倍数に切り上げます）。",
       "target": "The last step advanced {$ms} ms (the launcher rounds a step up to whole time steps)."
+    },
+    "326982354498639880": {
+      "source": "After（比較対象）",
+      "target": "After (target)"
+    },
+    "4810433912497104415": {
+      "source": " ファイル… ",
+      "target": " File… "
+    },
+    "2389284557911481645": {
+      "source": "Before（基準）",
+      "target": "Before (baseline)"
+    },
+    "7418726733553022152": {
+      "source": "なし（単独表示）",
+      "target": "None (single view)"
+    },
+    "2988229626508333847": {
+      "source": "比較を時間の軸の図で開く（新しいタブ）",
+      "target": "Open comparison in the timeline view (new tab)"
+    },
+    "1541400101868824328": {
+      "source": "別タブで開く",
+      "target": "Open in new tab"
+    },
+    "9140408999041134037": {
+      "source": " ライブ表示に戻る ",
+      "target": " Return to live view "
+    },
+    "3374107707213484835": {
+      "source": "Before と After を入れ替える",
+      "target": "Swap Before and After"
+    },
+    "6932702278588235813": {
+      "source": "ローカル: {$fileName}",
+      "target": "Local: {$fileName}"
+    },
+    "8902412825362612544": {
+      "source": "{$label}（キャッシュ保持）",
+      "target": "{$label} (cached)"
+    },
+    "4643958915845943779": {
+      "source": "共通区間 0–{$commonEnd} ms は一致・記録終端のみ相違（Before {$beforeEnd} ms vs After {$afterEnd} ms）",
+      "target": "Common range 0–{$commonEnd} ms matches; only recorded end differs (Before {$beforeEnd} ms vs After {$afterEnd} ms)"
+    },
+    "1634435280705645128": {
+      "source": "追加・削除された信号のみ相違（+{$added} / -{$removed}）",
+      "target": "Only added/removed signals differ (+{$added} / -{$removed})"
+    },
+    "5813608535763167172": {
+      "source": "CAN リング欠落により完全一致判定不可",
+      "target": "CAN ring eviction prevents confirming exact equality"
+    },
+    "704027559271693014": {
+      "source": "シナリオ結果が相違（{$before} → {$after}）",
+      "target": "Scenario status differs ({$before} → {$after})"
+    },
+    "6327487306825370631": {
+      "source": "共通区間 0–{$commonEnd} ms 内に時刻付きの乖離はありませんが、メタデータまたは構成に差分があります。",
+      "target": "No timestamped divergence within 0–{$commonEnd} ms, but metadata or structure differs."
+    },
+    "2879020656302934965": {
+      "source": "タイムライン比較",
+      "target": "Timeline comparison"
+    },
+    "7117322471248279572": {
+      "source": "時間の軸（ピン留め表示）",
+      "target": "Timeline (pinned view)"
+    },
+    "8755135409027485288": {
+      "source": "ライブ実行が進行中です",
+      "target": "A live run is in progress"
+    },
+    "4934875093995051265": {
+      "source": "別の実行が完了しました",
+      "target": "Another run completed"
+    },
+    "8783793142539465822": {
+      "source": " タイムラインを読み込んでいます… ",
+      "target": " Loading timelines… "
+    },
+    "3362516500314967372": {
+      "source": "After タイムラインを取得できませんでした:",
+      "target": "Could not load After timeline:"
+    },
+    "3752464822219098640": {
+      "source": "Before タイムラインを取得できませんでした:",
+      "target": "Could not load Before timeline:"
+    },
+    "7560676752907338018": {
+      "source": " 判定・波形・イベント・CAN・Fault すべて一致（共通終端 {$INTERPOLATION} ms） ",
+      "target": " Verdict, signals, events, CAN, and faults all match (common end {$INTERPOLATION} ms) "
+    },
+    "2497823520071987416": {
+      "source": " 最初の乖離: {$INTERPOLATION} ms ",
+      "target": " First divergence: {$INTERPOLATION} ms "
+    },
+    "4288595253811883706": {
+      "source": " 乖離箇所へズーム ",
+      "target": " Zoom to divergence "
+    },
+    "4893317225455594199": {
+      "source": " Before の {$INTERPOLATION} ms の CAN を開く ",
+      "target": " Open Before CAN at {$INTERPOLATION} ms "
+    },
+    "7442024112350326102": {
+      "source": " After の {$INTERPOLATION} ms の CAN を開く ",
+      "target": " Open After CAN at {$INTERPOLATION} ms "
+    },
+    "6462699175401847214": {
+      "source": "時刻付き乖離なし（非時刻差分）",
+      "target": "No timestamped divergence (non-timed differences)"
+    },
+    "6228170042808537420": {
+      "source": " Before の CAN を開く ",
+      "target": " Open Before CAN "
+    },
+    "3521724407894225361": {
+      "source": " After の CAN を開く ",
+      "target": " Open After CAN "
+    },
+    "3373396370373241617": {
+      "source": " シナリオ・ステップ判定差分（{$INTERPOLATION} 件） ",
+      "target": " Scenario & step verdict differences ({$INTERPOLATION}) "
+    },
+    "5036222546137046763": {
+      "source": "シナリオ結果:",
+      "target": "Scenario result:"
+    },
+    "3616039021084131901": {
+      "source": "ステップ外失敗",
+      "target": "Out-of-step failure"
+    },
+    "2218259092925946113": {
+      "source": " {$INTERPOLATION} ms へ移動 ",
+      "target": " Go to {$INTERPOLATION} ms "
+    },
+    "615116983653336225": {
+      "source": "原因書込み:",
+      "target": "Failed write:"
+    },
+    "4601143202919893676": {
+      "source": "条件 #{$INTERPOLATION}:",
+      "target": "Condition #{$INTERPOLATION}:"
+    },
+    "1890310082675678843": {
+      "source": " {$INTERPOLATION} ms ",
+      "target": " {$INTERPOLATION} ms "
+    },
+    "3481644028696919953": {
+      "source": "書込み #{$INTERPOLATION}:",
+      "target": "Write #{$INTERPOLATION}:"
+    },
+    "833048278784751753": {
+      "source": "CAN 根拠:",
+      "target": "CAN evidence:"
+    },
+    "4124115624595787444": {
+      "source": "乖離した信号（{$INTERPOLATION} 件）",
+      "target": "Diverged signals ({$INTERPOLATION})"
+    },
+    "337603476674440935": {
+      "source": " 最大差 {$INTERPOLATION} ",
+      "target": " Max diff {$INTERPOLATION} "
+    },
+    "6871219852252964625": {
+      "source": " ほかに {$INTERPOLATION} 件の乖離信号があります。 ",
+      "target": " {$INTERPOLATION} more diverged signals are not shown. "
+    },
+    "8381574731695772801": {
+      "source": "After のみ:",
+      "target": "After only:"
+    },
+    "4199560137393428994": {
+      "source": "Before のみ:",
+      "target": "Before only:"
+    },
+    "4492337953305065270": {
+      "source": "Fault・イベント・インライン CAN 差分",
+      "target": "Fault, event, and inline CAN differences"
+    },
+    "5781490949940824658": {
+      "source": " Fault 差分: Before のみ {$INTERPOLATION} 件 / After のみ {$INTERPOLATION_1} 件 ",
+      "target": " Fault differences: {$INTERPOLATION} only in Before / {$INTERPOLATION_1} only in After "
+    },
+    "6409298443368096206": {
+      "source": " 先頭 {$INTERPOLATION} ms へ移動 ",
+      "target": " Go to first at {$INTERPOLATION} ms "
+    },
+    "4136432794669384183": {
+      "source": " イベント差分: Before のみ {$INTERPOLATION} 件 / After のみ {$INTERPOLATION_1} 件 ",
+      "target": " Event differences: {$INTERPOLATION} only in Before / {$INTERPOLATION_1} only in After "
+    },
+    "8360930882331082220": {
+      "source": " インライン CAN 差分: Before のみ {$INTERPOLATION} 件 / After のみ {$INTERPOLATION_1} 件 ",
+      "target": " Inline CAN differences: {$INTERPOLATION} only in Before / {$INTERPOLATION_1} only in After "
+    },
+    "3575753531480302287": {
+      "source": "（リング欠落あり）",
+      "target": "(ring eviction)"
+    },
+    "929240406600150058": {
+      "source": "ローカルファイルの CAN リプレイ連携はサーバー保持 Run でのみ利用できます",
+      "target": "Opening CAN replay is only available for server-retained runs"
     },
     "8740020504692323756": {
       "source": "時間の軸を閉じる",
