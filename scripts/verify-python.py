@@ -281,8 +281,6 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
                     s.run([python, "tests/scripts/test_trace_report.py"]),
                     s.run([python, "tests/scripts/test_benchmark_vtime.py"]),
                     s.run([python, "tests/scripts/test_package.py"]),
-                    s.run([python, "tests/scripts/test_package_version.py"]),
-                    s.run([python, "tests/scripts/test_package_archives.py"]),
                     s.run([python, "tests/scripts/test_watch_prs.py"]),
                     s.run([python, "tests/unit/test_timeout_scale.py"])])
 

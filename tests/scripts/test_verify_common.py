@@ -45,13 +45,57 @@ class VerifyCommonTest(unittest.TestCase):
         on_disk = sorted(p.name for p in scripts_dir.glob("test_*.py"))
         cmake_text = (scripts_dir / "CMakeLists.txt").read_text(encoding="utf-8")
         verify_py_text = (ROOT / "scripts" / "verify-python.py").read_text(encoding="utf-8")
+        # Split modules re-exported by an aggregate entrypoint stay standalone-runnable
+        # without being registered a second time in CTest or verify-python.py.
+        aggregated_into = {
+            "test_package_archives.py": "test_package.py",
+            "test_package_version.py": "test_package.py",
+        }
         for name in on_disk:
+            if name in aggregated_into:
+                parent = aggregated_into[name]
+                self.assertNotIn(
+                    name,
+                    cmake_text,
+                    f"{name} is aggregated by {parent} and should not be registered in tests/scripts/CMakeLists.txt",
+                )
+                self.assertNotIn(
+                    f"tests/scripts/{name}",
+                    verify_py_text,
+                    f"tests/scripts/{name} is aggregated by {parent} and should not be registered in scripts/verify-python.py",
+                )
+                continue
             self.assertIn(name, cmake_text, f"{name} is missing from tests/scripts/CMakeLists.txt")
             self.assertIn(
                 f"tests/scripts/{name}",
                 verify_py_text,
                 f"tests/scripts/{name} is missing from scripts/verify-python.py",
             )
+
+        def collect_test_ids(filename: str) -> list[str]:
+            spec = importlib.util.spec_from_file_location(f"_sync_check_{Path(filename).stem}", scripts_dir / filename)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            ids: list[str] = []
+
+            def walk(suite: unittest.TestSuite) -> None:
+                for item in suite:
+                    if isinstance(item, unittest.TestSuite):
+                        walk(item)
+                    else:
+                        ids.append(f"{item.__class__.__name__}.{item._testMethodName}")
+
+            walk(unittest.defaultTestLoader.loadTestsFromModule(mod))
+            return ids
+
+        for child, parent in aggregated_into.items():
+            self.assertIn(parent, on_disk)
+            parent_ids = collect_test_ids(parent)
+            child_ids = collect_test_ids(child)
+            self.assertEqual(len(parent_ids), len(set(parent_ids)), f"duplicate test IDs in {parent}")
+            missing = sorted(set(child_ids) - set(parent_ids))
+            self.assertEqual(missing, [], f"{parent} does not re-export tests from {child}: {missing}")
 
     def test_cli_help_exits_zero(self) -> None:
         env = {k: v for k, v in os.environ.items()
