@@ -137,6 +137,20 @@ Main classes and functions:
 - Tests: `tests/integration`
 - `ctest -R`: `^integration\.`
 
+### `libs/can_log` (recorded J1939 message reconstruction)
+
+Reconstructs 1-message=1-row J1939 views over recorded `.canlog` files and live `CanRingLog` snapshots using `vehicle_sil::j1939::TransferSniffer` (jump with `git grep -n <Symbol> libs/can_log/`). See [Timeline files](code-map-scenario.md#timeline-files) for ring log storage, C ABI, and `RunCanRecorder`.
+
+| Purpose | Key symbols & location |
+|---|---|
+| J1939 TP reconstruction (1 message = 1 row, session tracking) | `J1939SessionTracker` (`feed()`, `feed_frame()`, `advance()`), `BusReconstructor`, `ActiveSessionTrace`, `OpenOrphanGroup` (`vehicle_sil/can_log/j1939_messages.hpp`, `src/j1939_messages.cpp`) |
+| Checkpoint restore & chunk cache | `J1939SessionSnapshot` (`snapshot()`, `restore()`), `BusCheckpoint`, `CachedChunkEntry`, `ChunkJ1939Summary`, `J1939IndexCache` (`vehicle_sil/can_log/j1939_messages.hpp`, `src/j1939_messages.cpp`) |
+| Message list query (composite `(at_ns, seq)` cursor & filters) | `query_j1939_messages()`, `CompiledJ1939Filter` (`vehicle_sil/can_log/j1939_messages.hpp`, `src/j1939_messages.cpp`) |
+| Constituent-frame detail lookup | `get_j1939_message_detail()`, `CanJ1939ConstituentFrame` (`vehicle_sil/can_log/j1939_messages.hpp`, `src/j1939_messages.cpp`) |
+
+- Tests: `tests/can_log/test_j1939_messages.cpp`
+- `ctest -R`: `^can_log\.`
+
 ## Dependency direction
 
 See the [diagram legend and layers](code-map-core.md#dependency-direction) and [boundary tests](code-map-testing.md#boundary-tests).
