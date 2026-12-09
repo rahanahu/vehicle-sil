@@ -22,9 +22,7 @@ import { extractRemediationCommands, sanitizeCliWording } from './labels';
                 >{{ finding.file }}{{ finding.line !== null ? ':' + finding.line : '' }}</span
               >
             }
-            <span class="message" [attr.lang]="entry.rewritten ? null : 'en'">{{
-              entry.message
-            }}</span>
+            <span class="message" lang="en">{{ entry.message }}</span>
             @if (entry.commands.length > 0) {
               <div class="remediations" data-testid="finding-remediations">
                 @for (cmd of entry.commands; track $index) {
@@ -147,7 +145,6 @@ export class FindingsList {
         return {
           finding,
           message,
-          rewritten: message !== finding.message,
           commands,
         };
       }),

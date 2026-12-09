@@ -132,7 +132,9 @@ export interface HeaderActionError {
             alert.summary
           }}</span>
           @if (alert.detail; as detail) {
-            <span class="crash-alert-detail" data-testid="crash-alert-detail">{{ detail }}</span>
+            <span class="crash-alert-detail" data-testid="crash-alert-detail" lang="en">{{
+              detail
+            }}</span>
           }
           @if (!crashTailOpen() && alert.previewLine; as preview) {
             <code class="crash-alert-preview" data-testid="crash-alert-preview" lang="en">{{
@@ -518,9 +520,17 @@ class ControlBarAlerts {
               role="status"
               [attr.title]="stagedParametersTooltip()"
             >
-              <span class="pw-mono" data-testid="header-staged-count" i18n="@@headerStagedCount"
-                >Step-0: {{ stagedParameterCount() }} 件</span
-              >
+              <span class="pw-mono" data-testid="header-staged-count">
+                @if (isRunActiveOrStarting()) {
+                  <ng-container i18n="@@headerStagedCountActive"
+                    >次回 Step-0: {{ stagedParameterCount() }} 件（ロック中）</ng-container
+                  >
+                } @else {
+                  <ng-container i18n="@@headerStagedCount"
+                    >次回 Step-0: {{ stagedParameterCount() }} 件</ng-container
+                  >
+                }
+              </span>
               <button
                 type="button"
                 class="staged-clear-btn"
@@ -1279,7 +1289,7 @@ export class ControlBar {
     return this.hasActiveManualParticipant() && force.reason?.code === 'not-stopping';
   });
 
-  protected readonly forceArmed = settledAfter(this.forceEnabled, this.guardMs);
+  protected readonly forceArmed = this.forceEnabled;
 
   protected readonly startBlocked = computed<string | null>(() => {
     const control = this.runCommands.controls().start;
@@ -1410,7 +1420,11 @@ export class ControlBar {
   protected readonly stagedParametersTooltip = computed(() => {
     const map = this.runCommands.stagedParameters?.();
     if (!map || map.size === 0) return '';
-    return [...map.entries()].map(([k, v]) => `${k}=${String(v)}`).join(', ');
+    const summary = [...map.entries()].map(([k, v]) => `${k}=${String(v)}`).join(', ');
+    if (this.isRunActiveOrStarting()) {
+      return $localize`:@@headerStagedTooltipActive:次回実行時の t=0 に自動適用されます（実行中は変更・クリアできません）: ${summary}:params:`;
+    }
+    return $localize`:@@headerStagedTooltipIdle:次回実行時の t=0 に自動適用されます: ${summary}:params:`;
   });
 
   protected readonly showHandoverSpeedWarn = computed(() => {

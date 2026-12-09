@@ -873,7 +873,7 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
     expect(Number(getComputedStyle(freeRunBtn).opacity)).toBeGreaterThanOrEqual(0.95);
     expect(stopBtn.textContent).toContain('停止');
     expect(stopBtn.textContent).not.toContain('止めています');
-    expect(stopBtn.getAttribute('title')).toBe('止めるよう頼みました。');
+    expect(stopBtn.getAttribute('title')).toBe('停止を要求しました。');
 
     // Active run with scenario reflects scenario mode (aria-pressed=false)
     session.set({
@@ -1207,9 +1207,10 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     expect(el.querySelector('[data-testid="crash-alert-summary"]')?.textContent).toContain(
       "participant 'Engine'",
     );
-    expect(el.querySelector('[data-testid="crash-alert-detail"]')?.textContent).not.toContain(
-      'the lines [Engine] above',
-    );
+    const detailEl = el.querySelector('[data-testid="crash-alert-detail"]');
+    expect(detailEl?.getAttribute('lang')).toBe('en');
+    expect(detailEl?.textContent).not.toContain('the lines [Engine] above');
+    expect(detailEl?.textContent).toContain('check the Logs tab for [Engine] output');
     expect(el.querySelector('[data-testid="crash-alert-tail"]')).toBeNull();
 
     // 1-click inline stderr/log tail disclosure
@@ -1370,9 +1371,13 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
       { intent: { connect: { ETH_EXT: 'fake0' } }, file: 'connect.yaml' },
     ]);
 
-    // 3. Staged Step-0 parameter count pill & clear button
+    // 3. Staged Step-0 parameter count pill, tooltip, & clear button (idle vs active)
+    const stagedPill = el.querySelector('[data-testid="header-staged-params"]');
     expect(el.querySelector('[data-testid="header-staged-count"]')?.textContent).toContain(
-      'Step-0: 1 件',
+      '次回 Step-0: 1 件',
+    );
+    expect(stagedPill?.getAttribute('title')).toContain(
+      '次回実行時の t=0 に自動適用されます: Engine.engine.mode=1',
     );
     (el.querySelector('[data-testid="header-staged-clear"]') as HTMLButtonElement).click();
     await fixture.whenStable();
@@ -1417,6 +1422,19 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     const forceBtn = el.querySelector<HTMLButtonElement>('[data-testid="force-stop"]');
     expect(forceBtn).not.toBeNull();
     expect(forceBtn!.textContent).toContain('強制停止');
+
+    // While running with staged parameters, pill clearly marks next-run reservation and read-only lock
+    staged.set(new Map([['Engine.engine.mode', 2]]));
+    await fixture.whenStable();
+    expect(el.querySelector('[data-testid="header-staged-count"]')?.textContent).toContain(
+      '次回 Step-0: 1 件（ロック中）',
+    );
+    expect(
+      el.querySelector('[data-testid="header-staged-params"]')?.getAttribute('title'),
+    ).toContain('実行中は変更・クリアできません');
+    expect(
+      el.querySelector<HTMLButtonElement>('[data-testid="header-staged-clear"]')?.disabled,
+    ).toBe(true);
 
     const dialogAnswer = new Subject<boolean>();
     vi.spyOn(TestBed.inject(MatDialog), 'open').mockReturnValue({
@@ -1548,5 +1566,94 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     await fixture.whenStable();
     expect(clearStagedCalls).toHaveLength(1);
     expect(el.querySelector('[data-testid="header-action-error"]')).toBeNull();
+  });
+
+  it('arms Force stop immediately without an 800 ms guard delay', async () => {
+    const runTarget = { run_id: 'r10', instance: 'inst-10' };
+    const ok = { ok: true, reason: null, caution: null };
+    const no = { ok: false, reason: null, caution: null };
+    await TestBed.configureTestingModule({
+      imports: [ControlBar],
+      providers: [
+        { provide: ACTION_GUARD, useValue: 800 },
+        {
+          provide: ServerConnection,
+          useValue: {
+            connectionState: signal('open'),
+            session: signal({
+              id: 'r10',
+              state: 'running',
+              file: 'sim.yaml',
+              participants: [],
+              findings: [],
+              problems: [],
+              logs: [],
+              result: null,
+              stopRequests: 1,
+              launcher: {
+                running: true,
+                mode: 'cold',
+                processAlive: true,
+                exitCode: null,
+                signal: null,
+                silentSeconds: null,
+              },
+            } as unknown as SessionView),
+            currentTarget: () => runTarget,
+          },
+        },
+        {
+          provide: SimulationTime,
+          useValue: {
+            target: signal(runTarget),
+            stepText: signal('100'),
+            simMs: signal(null),
+            speed: signal(1),
+            actualSpeed: signal(null),
+            paused: signal(false),
+            paced: signal(false),
+            behind: signal(false),
+            lateness: signal(null),
+            controls: () => ({
+              start: no,
+              stop: no,
+              force_stop: ok,
+              pause: no,
+              resume: no,
+              step: { ...no, min_ms: 1, max_ms: 60000 },
+              run_until: no,
+              speed: { ...no, min: 0.1, max: 10, fastest: true },
+            }),
+          },
+        },
+        {
+          provide: RunCommands,
+          useValue: {
+            status: signal<FrontStatus>({
+              link: 'online',
+              run: 'stopping',
+              run_id: 'r10',
+              file: 'sim.yaml',
+              result: null,
+              problem: null,
+            }),
+            starting: signal(false),
+            controls: () => ({ start: no, stop: no, force_stop: ok }),
+            start: vi.fn(),
+            stop: vi.fn(),
+            forceStop: vi.fn(),
+          },
+        },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ControlBar);
+    await fixture.whenStable();
+    const forceBtn = (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>(
+      '[data-testid="force-stop"]',
+    );
+    expect(forceBtn).not.toBeNull();
+    expect(forceBtn!.getAttribute('data-armed')).toBe('true');
+    expect(forceBtn!.getAttribute('aria-disabled')).toBeNull();
   });
 });

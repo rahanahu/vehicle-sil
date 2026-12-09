@@ -99,12 +99,14 @@ describe('FindingsList', () => {
     expect(style.overflowWrap).toBe('anywhere');
     expect(style.textOverflow).not.toBe('ellipsis');
 
-    const messages = [
+    const messageEls = [
       ...(fixture.nativeElement as HTMLElement).querySelectorAll(
         '[data-testid="finding"] .message',
       ),
-    ].map((el) => el.textContent);
-    expect(messages[1]).toContain('「ログ」タブの [Engine] の出力を確認してください');
+    ];
+    const messages = messageEls.map((el) => el.textContent);
+    expect(messages[1]).toContain('check the Logs tab for [Engine] output');
     expect(messages[1]).not.toContain('the lines [Engine] above');
+    expect(messageEls.every((el) => el.getAttribute('lang') === 'en')).toBe(true);
   });
 });

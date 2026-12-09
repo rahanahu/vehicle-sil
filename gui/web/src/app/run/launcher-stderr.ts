@@ -61,16 +61,23 @@ export interface GlobalCrashAlert {
   readonly targetFragment: 'run-stderr' | 'run-log';
 }
 
-const NON_SCENARIO_FAILURE_CODES = new Set([
-  'participant-failed',
-  'simulation',
-  'connect-failed',
-  'connect-lost',
-  'before-start',
-  'setup-failed',
-  'timeout',
-  'control-error',
-]);
+const FAILURE_CODE_LABELS: Record<string, string> = {
+  'participant-failed': $localize`:@@crashAlertCodeParticipantFailed:参加プロセスの異常終了`,
+  simulation: $localize`:@@crashAlertCodeSimulation:シミュレーション異常`,
+  'connect-failed': $localize`:@@crashAlertCodeConnectFailed:外部接続の失敗`,
+  'connect-lost': $localize`:@@crashAlertCodeConnectLost:外部接続の切断`,
+  'before-start': $localize`:@@crashAlertCodeBeforeStart:開始前エラー`,
+  'setup-failed': $localize`:@@crashAlertCodeSetupFailed:初期化エラー`,
+  timeout: $localize`:@@crashAlertCodeTimeout:タイムアウト`,
+  'control-error': $localize`:@@crashAlertCodeControlError:制御エラー`,
+};
+
+const NON_SCENARIO_FAILURE_CODES = new Set(Object.keys(FAILURE_CODE_LABELS));
+
+/** Returns a localized headline reason for known launcher failure codes, or the raw code if unknown. */
+export function failureCodeLabel(code: string): string {
+  return Object.hasOwn(FAILURE_CODE_LABELS, code) ? FAILURE_CODE_LABELS[code] : code;
+}
 
 /** Extracts the recent stderr and failed-participant log tail for inline alert display. */
 export function extractStderrTail(
@@ -199,7 +206,8 @@ export function extractCrashAlert(
     const rawDetail = worstErrorFinding?.message ?? status.result?.message ?? null;
     detail = rawDetail ? sanitizeCliWording(rawDetail) : null;
   } else if (worstErrorFinding) {
-    summary = $localize`:@@crashAlertUnexpectedFailure:実行が予期せず失敗しました（${worstErrorFinding.code}:code:）`;
+    const reason = failureCodeLabel(worstErrorFinding.code);
+    summary = $localize`:@@crashAlertUnexpectedFailure:実行が予期せず失敗しました（${reason}:reason:）`;
     kindKey = `finding:${worstErrorFinding.code}`;
     detail = sanitizeCliWording(worstErrorFinding.message);
   } else {

@@ -253,6 +253,14 @@ export function failureLine(
       english: false,
     };
   }
+  if (problem.code === 'staged-parameters-with-scenario') {
+    return {
+      text: failure.localized
+        ? problem.message
+        : $localize`:@@startRefusedStagedWithScenario:シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。`,
+      english: false,
+    };
+  }
   return { text: problem.message, english: !failure.localized };
 }
 

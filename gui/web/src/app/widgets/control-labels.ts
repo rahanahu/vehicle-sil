@@ -7,6 +7,8 @@ export const WAITING_TEXT = $localize`送った命令へのランチャーの答
 /** サーバーと揃うまで操作できないときの文。 */
 export const CONNECTING_TEXT = $localize`サーバーと揃うまで、操作できません。`;
 
+const STOP_REQUESTED_TEXT = $localize`:@@controlStopRequested:停止を要求しました。`;
+
 /**
  * 正面の口が言う、操作できない理由（`controls.<op>.reason`）の、画面の言葉。持ち主（ランチャー、GUI サーバー、
  * 接続）の理由の code から引き、op（どの操作の理由か）で言い分ける。表にない code は、理由の英語の文をそのまま出す。
@@ -71,12 +73,12 @@ function screenText(op: OperationName, reason: { code: string; message: string }
       if (op === 'start') return $localize`開始の応答を待っています。`;
       if (time) return WAITING_TEXT;
       return op === 'force_stop'
-        ? $localize`:@@controlBusyForceStop:強制停止を頼みました。`
-        : $localize`止めるよう頼みました。`;
+        ? $localize`:@@controlBusyForceStop:強制停止を要求しました。`
+        : STOP_REQUESTED_TEXT;
     case 'already-stopping':
-      return $localize`止めるよう頼みました。`;
+      return STOP_REQUESTED_TEXT;
     case 'already-forced':
-      return $localize`:@@controlAlreadyForced:強制停止を頼みました。`;
+      return $localize`:@@controlAlreadyForced:強制停止を要求しました。`;
     case 'not-stopping':
       return $localize`:@@controlNotStopping:先に「停止」を押してください（終わらない場合は「強制停止」を使用できます）。`;
     case 'not-running':

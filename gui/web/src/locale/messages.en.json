@@ -1482,9 +1482,13 @@
       "source": " 1x に変更 ",
       "target": " Set 1x "
     },
+    "headerStagedCountActive": {
+      "source": "次回 Step-0: {$INTERPOLATION} 件（ロック中）",
+      "target": "Next Step-0: {$INTERPOLATION} (locked)"
+    },
     "headerStagedCount": {
-      "source": "Step-0: {$INTERPOLATION} 件",
-      "target": "Step-0: {$INTERPOLATION}"
+      "source": "次回 Step-0: {$INTERPOLATION} 件",
+      "target": "Next Step-0: {$INTERPOLATION}"
     },
     "3733201445584599627": {
       "source": "目標速度",
@@ -1601,6 +1605,14 @@
     "headerRealTimeLockTitle": {
       "source": "外部接続または bridge により実時間 (1x) に固定されています",
       "target": "Locked to real time (1x) by an external connection or bridge participant"
+    },
+    "headerStagedTooltipActive": {
+      "source": "次回実行時の t=0 に自動適用されます（実行中は変更・クリアできません）: {$params}",
+      "target": "Queued for automatic application at t=0 on the next run (read-only while running): {$params}"
+    },
+    "headerStagedTooltipIdle": {
+      "source": "次回実行時の t=0 に自動適用されます: {$params}",
+      "target": "Queued for automatic application at t=0 on the next run: {$params}"
     },
     "5129112349886741575": {
       "source": "時刻の補足欄の一部を省いています",
@@ -1766,9 +1778,9 @@
       "source": "describe: false（申告を読まない）",
       "target": "describe: false (its description is not read)"
     },
-    "5080596488336446120": {
-      "source": "MAC:",
-      "target": "MAC:"
+    "designChannelMac": {
+      "source": "MAC",
+      "target": "MAC"
     },
     "6021256028984459213": {
       "source": "報告なし",
@@ -2246,6 +2258,38 @@
       "source": "変数: {$state}",
       "target": "Variables: {$state}"
     },
+    "crashAlertCodeParticipantFailed": {
+      "source": "参加プロセスの異常終了",
+      "target": "participant failure"
+    },
+    "crashAlertCodeSimulation": {
+      "source": "シミュレーション異常",
+      "target": "simulation error"
+    },
+    "crashAlertCodeConnectFailed": {
+      "source": "外部接続の失敗",
+      "target": "external connection failed"
+    },
+    "crashAlertCodeConnectLost": {
+      "source": "外部接続の切断",
+      "target": "external connection lost"
+    },
+    "crashAlertCodeBeforeStart": {
+      "source": "開始前エラー",
+      "target": "pre-start error"
+    },
+    "crashAlertCodeSetupFailed": {
+      "source": "初期化エラー",
+      "target": "setup failed"
+    },
+    "crashAlertCodeTimeout": {
+      "source": "タイムアウト",
+      "target": "timeout"
+    },
+    "crashAlertCodeControlError": {
+      "source": "制御エラー",
+      "target": "control error"
+    },
     "crashAlertParticipantExitCode": {
       "source": "participant '{$name}' が終了コード {$code} で異常終了しました",
       "target": "Participant '{$name}' exited with code {$code}"
@@ -2275,8 +2319,8 @@
       "target": "Launcher crashed unexpectedly"
     },
     "crashAlertUnexpectedFailure": {
-      "source": "実行が予期せず失敗しました（{$code}）",
-      "target": "Run failed unexpectedly ({$code})"
+      "source": "実行が予期せず失敗しました（{$reason}）",
+      "target": "Run failed unexpectedly ({$reason})"
     },
     "crashAlertRunFailed": {
       "source": "実行が予期せず失敗しました",
@@ -2706,13 +2750,13 @@
       "source": "まだ実行していません。",
       "target": "Nothing has run yet."
     },
-    "4347575089504127812": {
-      "source": "残っている participant を強制終了するのを待っています",
-      "target": "Waiting for the remaining participants to be killed"
+    "runOutcomeForcingParticipants": {
+      "source": "残っている参加プロセスの強制終了を待っています",
+      "target": "Waiting for remaining participants to be killed"
     },
-    "1310325384570851397": {
-      "source": "participant が終わるのを待っています",
-      "target": "Waiting for the participants to exit"
+    "runOutcomeWaitingParticipants": {
+      "source": "参加プロセスの終了を待っています",
+      "target": "Waiting for participants to exit"
     },
     "1524206275876348327": {
       "source": "{$outcome}（ランチャーが終わるのを待っています）",
@@ -3153,6 +3197,10 @@
     "3287454081564764144": {
       "source": " 失敗後も +{$INTERPOLATION} ms 記録して再実行 ",
       "target": " Rerun with +{$INTERPOLATION} ms after failure "
+    },
+    "scenarioNameParen": {
+      "source": "（{$START_TAG_SPAN}{$INTERPOLATION}{$CLOSE_TAG_SPAN}）",
+      "target": "({$START_TAG_SPAN}{$INTERPOLATION}{$CLOSE_TAG_SPAN})"
     },
     "6098288126835780294": {
       "source": "行",
@@ -3806,6 +3854,10 @@
       "source": "サーバーと揃うまで、操作できません。",
       "target": "Cannot be used until the page is in sync with the server."
     },
+    "controlStopRequested": {
+      "source": "停止を要求しました。",
+      "target": "Stop requested."
+    },
     "4130830253012338054": {
       "source": "外部 CAN モニターが接続中のため開始できません（CAN 画面で切断してください）。",
       "target": "Cannot start while an external CAN monitor is connected (disconnect it on the CAN screen)."
@@ -3827,15 +3879,11 @@
       "target": "The connection to the server is down. Press again once it has reconnected."
     },
     "controlBusyForceStop": {
-      "source": "強制停止を頼みました。",
+      "source": "強制停止を要求しました。",
       "target": "Force stop requested."
     },
-    "8870991040093646901": {
-      "source": "止めるよう頼みました。",
-      "target": "Stop requested."
-    },
     "controlAlreadyForced": {
-      "source": "強制停止を頼みました。",
+      "source": "強制停止を要求しました。",
       "target": "Force stop requested."
     },
     "controlNotStopping": {
@@ -4149,34 +4197,6 @@
     "1691053984771303038": {
       "source": "{$peer} をバスにつなぐ",
       "target": "Connect {$peer} to the bus"
-    },
-    "guiCliLinesBridgeShow": {
-      "source": "「ログ」タブの [{$name}] のブリッジ出力を確認してください",
-      "target": "check the [{$name}] bridge output in the Logs tab"
-    },
-    "guiCliLinesParticipantShow": {
-      "source": "「ログ」タブの [{$name}] の出力を確認してください",
-      "target": "check the [{$name}] output in the Logs tab"
-    },
-    "guiCliLinesParticipantsShow": {
-      "source": "「ログ」タブで participant の出力を確認してください",
-      "target": "check the participant output in the Logs tab"
-    },
-    "guiCliLinesFindingsEnded": {
-      "source": "他の所見と「ログ」タブで終了理由を確認してください",
-      "target": "check the other findings and the Logs tab to see why the simulation ended"
-    },
-    "guiCliLinesWhichOne": {
-      "source": "「ログ」タブでどの participant か確認してください",
-      "target": "check the Logs tab to see which participant stopped it"
-    },
-    "guiCliLinesParticipantRef": {
-      "source": "「ログ」タブの [{$name}] の出力",
-      "target": "the [{$name}] output in the Logs tab"
-    },
-    "guiCliLinesRef": {
-      "source": "「ログ」タブの出力",
-      "target": "the output in the Logs tab"
     },
     "6497667756406747543": {
       "source": "書く値",

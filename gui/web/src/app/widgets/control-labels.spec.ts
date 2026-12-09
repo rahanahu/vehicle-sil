@@ -61,10 +61,14 @@ describe('control-labels', () => {
       '外部 CAN モニターが接続中のため開始できません（CAN 画面で切断してください）。',
     );
     expect(reasonText('force_stop', { code: 'already-forced', message: 'forced' })).toBe(
-      '強制停止を頼みました。',
+      '強制停止を要求しました。',
     );
     expect(reasonText('force_stop', { code: 'busy', message: 'busy' })).toBe(
-      '強制停止を頼みました。',
+      '強制停止を要求しました。',
+    );
+    expect(reasonText('stop', { code: 'busy', message: 'busy' })).toBe('停止を要求しました。');
+    expect(reasonText('stop', { code: 'already-stopping', message: 'stopping' })).toBe(
+      '停止を要求しました。',
     );
     expect(reasonText('force_stop', { code: 'not-stopping', message: 'stop first' })).toContain(
       '強制停止',
