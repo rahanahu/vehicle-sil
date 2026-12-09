@@ -1,0 +1,446 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { diffTimelines } from '../src/diff.ts';
+import { text as i18nText } from '../src/i18n.ts';
+import { readTimeline } from '../src/reader.ts';
+import { REPO_ROOT } from './support.mjs';
+
+const SHARED_FIXTURE_PATH = path.join(
+  REPO_ROOT,
+  'tests',
+  'fixtures',
+  'timeline_diff_step_evidence.json',
+);
+
+const SHARED_FIXTURE = JSON.parse(fs.readFileSync(SHARED_FIXTURE_PATH, 'utf8'));
+
+/** Keys whose array elements remain raw snake_case timeline document entries. */
+const DOCUMENT_PAYLOAD_KEYS = new Set([
+  'before_expected',
+  'after_expected',
+  'before_compared',
+  'after_compared',
+]);
+
+function snakeKeyToCamel(key) {
+  return key.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase());
+}
+
+/**
+ * Converts Python snake_case diff structures (`scenario_failure_diff`, `step_diffs`, etc.)
+ * to TypeScript camelCase while preserving raw document payload keys inside `beforeExpected`,
+ * `afterExpected`, `beforeCompared`, and `afterCompared`.
+ */
+function convertDiffPayloadToCamel(value, preserveKeys = false) {
+  if (Array.isArray(value)) {
+    return value.map((item) => convertDiffPayloadToCamel(item, preserveKeys));
+  }
+  if (value !== null && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (preserveKeys) {
+        out[k] = convertDiffPayloadToCamel(v, true);
+      } else {
+        const camel = snakeKeyToCamel(k);
+        out[camel] = convertDiffPayloadToCamel(v, DOCUMENT_PAYLOAD_KEYS.has(k));
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function cloneDeep(value) {
+  if (Array.isArray(value)) return value.map((item) => cloneDeep(item));
+  if (value !== null && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = cloneDeep(v);
+    return out;
+  }
+  return value;
+}
+
+test('shared fixture diff_cases: exact Python<->TS parity on identical, scenarioFailureDiff, and stepDiffs', () => {
+  assert.ok(SHARED_FIXTURE.diff_cases.length > 0);
+  for (const tc of SHARED_FIXTURE.diff_cases) {
+    const opts = tc.options;
+    const beforeSnap = cloneDeep(tc.before);
+    const afterSnap = cloneDeep(tc.after);
+    const diffOpts = {
+      atol: opts.atol,
+      rtol: opts.rtol,
+      variables: opts.variables,
+      participants: opts.participants,
+      excludeWallClock: opts.exclude_wall_clock,
+    };
+
+    const result = diffTimelines(tc.before, tc.after, diffOpts);
+
+    // Caller objects must never be mutated.
+    assert.deepEqual(tc.before, beforeSnap, `${tc.id}: before mutated`);
+    assert.deepEqual(tc.after, afterSnap, `${tc.id}: after mutated`);
+
+    const expectedScenarioFailureDiff = convertDiffPayloadToCamel(
+      tc.expected.scenario_failure_diff,
+    );
+    const expectedStepDiffs = convertDiffPayloadToCamel(tc.expected.step_diffs);
+
+    assert.equal(result.identical, tc.expected.identical, `${tc.id}: identical`);
+    assert.equal(result.variables.total, tc.expected.variables_total, `${tc.id}: variables.total`);
+    assert.deepEqual(
+      result.scenarioFailureDiff,
+      expectedScenarioFailureDiff,
+      `${tc.id}: scenarioFailureDiff`,
+    );
+    assert.deepEqual(result.stepDiffs, expectedStepDiffs, `${tc.id}: stepDiffs`);
+
+    // JSON string inputs produce identical output and strict JSON contains no internal metadata keys.
+    const fromStrings = diffTimelines(
+      JSON.stringify(tc.before),
+      JSON.stringify(tc.after),
+      diffOpts,
+    );
+    assert.deepEqual(fromStrings, result, `${tc.id}: string vs object parity`);
+    const encoded = JSON.stringify(result);
+    assert.equal(encoded.includes('_reasons'), false, `${tc.id}: no _reasons`);
+    assert.equal(encoded.includes('changed_fields'), false, `${tc.id}: no changed_fields`);
+  }
+});
+
+test('shared fixture invalid_timelines: readTimeline returns localized { error } and diffTimelines throws', () => {
+  assert.ok(SHARED_FIXTURE.invalid_timelines.length > 0);
+  const validBaseline = SHARED_FIXTURE.diff_cases[0].before;
+  for (const tc of SHARED_FIXTURE.invalid_timelines) {
+    const input = 'raw_json' in tc ? tc.raw_json : tc.payload;
+    const enRes = readTimeline(input, `${tc.id}.timeline.json`);
+    assert.equal(enRes.timeline, undefined, `${tc.id}: expected timeline undefined`);
+    assert.equal(typeof enRes.error, 'string', `${tc.id}: expected error string`);
+    assert.ok(enRes.error.length > 0, `${tc.id}: non-empty error`);
+
+    const jaRes = readTimeline(input, `${tc.id}.timeline.json`, (key, args) =>
+      i18nText('ja', key, args),
+    );
+    assert.equal(jaRes.timeline, undefined, `${tc.id}: expected ja timeline undefined`);
+    assert.equal(typeof jaRes.error, 'string', `${tc.id}: expected ja error string`);
+    assert.ok(jaRes.error.length > 0, `${tc.id}: non-empty ja error`);
+
+    assert.throws(() => diffTimelines(input, validBaseline), Error, `${tc.id}: before throws`);
+    assert.throws(() => diffTimelines(validBaseline, input), Error, `${tc.id}: after throws`);
+  }
+});
+
+test('shared fixture raw_json_int_boundary_cases: 53-bit safe integer parity and above-2^53 acceptance', () => {
+  assert.ok(SHARED_FIXTURE.raw_json_int_boundary_cases.length > 0);
+  for (const tc of SHARED_FIXTURE.raw_json_int_boundary_cases) {
+    const resBefore = readTimeline(tc.before_json, `${tc.id}_before.timeline.json`);
+    const resAfter = readTimeline(tc.after_json, `${tc.id}_after.timeline.json`);
+    assert.equal(resBefore.error, undefined, `${tc.id}: before accepted`);
+    assert.equal(resAfter.error, undefined, `${tc.id}: after accepted`);
+
+    const diff = diffTimelines(tc.before_json, tc.after_json);
+    assert.equal(diff.identical, tc.expected_identical_ts, `${tc.id}: expected_identical_ts`);
+  }
+});
+
+test('readTimeline canonical normalization: -0 -> +0, optional keys, can_evidence compat nulls and started_at_ms === at_ms', () => {
+  const raw = {
+    vehicle_sil_timeline: 3,
+    recorded_to_ms: -0,
+    scenario: {
+      file: 's.yaml',
+      name: 'norm',
+      status: 'failed',
+      failed_at_ms: -0,
+    },
+    variables: [],
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        status: 'failed',
+        at_ms: -0,
+        failure: {
+          at_ms: -0,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              variable: 'Ecu.x',
+              expected: [{ op: 'eq', value: -0, variable: null }],
+              actual: -0,
+              sample_ms: -0,
+              compared: [],
+            },
+          ],
+          writes: [],
+        },
+      },
+      {
+        index: 2,
+        kind: 'expect_can',
+        status: 'passed',
+        at_ms: 260,
+        can_evidence: {
+          network: 'J1939_CAN',
+          kind: 'j1939',
+          pgn: 61444,
+          sa: 0,
+          da: null,
+          message: null,
+          at_ms: 260,
+          started_at_ms: 260,
+          observable_at_ms: 260,
+          ack_at_ms: null,
+          matched_count: 1,
+          signals: [],
+        },
+      },
+    ],
+    series: [],
+  };
+
+  const parsed = readTimeline(raw);
+  assert.equal(parsed.error, undefined, parsed.error);
+  const tl = parsed.timeline;
+
+  assert.equal(Object.is(tl.recorded_to_ms, 0), true);
+  assert.equal(Object.is(tl.scenario.failed_at_ms, 0), true);
+  assert.equal(Object.is(tl.steps[0].at_ms, 0), true);
+  assert.equal(Object.is(tl.steps[0].failure.at_ms, 0), true);
+
+  const cond0 = tl.steps[0].failure.conditions[0];
+  assert.equal(cond0.condition, 0);
+  assert.equal(Object.is(cond0.actual, 0), true);
+  assert.equal(Object.is(cond0.sample_ms, 0), true);
+  assert.equal(Object.is(cond0.expected[0].value, 0), true);
+  assert.equal('variable' in cond0.expected[0], false);
+  assert.equal(cond0.expected[0].tolerance, null);
+  assert.equal('compared' in cond0, false);
+  assert.equal(tl.steps[0].failure.write, null);
+
+  const ce = tl.steps[1].can_evidence;
+  for (const omitted of ['started_at_ms', 'ack_at_ms', 'da', 'message']) {
+    assert.equal(omitted in ce, false, `${omitted} should be omitted`);
+  }
+  assert.equal(ce.at_ms, 260);
+  assert.equal(ce.observable_at_ms, 260);
+
+  assert.equal(diffTimelines(raw, tl).identical, true);
+});
+
+test('readTimeline rejects in-memory NaN / Infinity / -Infinity across failure, writes, scenario, and can_evidence', () => {
+  const base = {
+    vehicle_sil_timeline: 3,
+    recorded_to_ms: 100,
+    scenario: { file: 's.yaml', name: 'nf', status: 'failed', failed_at_ms: 100 },
+    variables: [],
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        status: 'failed',
+        at_ms: 100,
+        failure: {
+          at_ms: 100,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Ecu.x',
+              expected: [{ op: 'near', value: 10.0, tolerance: 0.1 }],
+              actual: 9.0,
+              sample_ms: 100.0,
+              compared: [{ variable: 'Ecu.y', value: 10.0, sample_ms: 100.0 }],
+            },
+          ],
+          writes: [
+            {
+              variable: 'Ecu.x',
+              at_ms: 50.0,
+              value: 1.0,
+              point: 0,
+              applied: false,
+              reason: 'r',
+            },
+          ],
+          write: 0,
+        },
+        can_evidence: {
+          network: 'CAN0',
+          kind: 'raw',
+          can_id: 256,
+          extended: false,
+          at_ms: 50.0,
+          observable_at_ms: 50.0,
+          matched_count: 1,
+          signals: [],
+        },
+      },
+    ],
+    series: [],
+  };
+
+  assert.equal(readTimeline(base).error, undefined);
+
+  const mutators = [
+    ['scenario.failed_at_ms', (d, v) => (d.scenario.failed_at_ms = v)],
+    ['failure.at_ms', (d, v) => (d.steps[0].failure.at_ms = v)],
+    ['actual', (d, v) => (d.steps[0].failure.conditions[0].actual = v)],
+    ['sample_ms', (d, v) => (d.steps[0].failure.conditions[0].sample_ms = v)],
+    ['expected.value', (d, v) => (d.steps[0].failure.conditions[0].expected[0].value = v)],
+    ['expected.tolerance', (d, v) => (d.steps[0].failure.conditions[0].expected[0].tolerance = v)],
+    ['compared.value', (d, v) => (d.steps[0].failure.conditions[0].compared[0].value = v)],
+    ['compared.sample_ms', (d, v) => (d.steps[0].failure.conditions[0].compared[0].sample_ms = v)],
+    ['writes.at_ms', (d, v) => (d.steps[0].failure.writes[0].at_ms = v)],
+    ['writes.value', (d, v) => (d.steps[0].failure.writes[0].value = v)],
+    ['can_evidence.at_ms', (d, v) => (d.steps[0].can_evidence.at_ms = v)],
+    ['can_evidence.observable_at_ms', (d, v) => (d.steps[0].can_evidence.observable_at_ms = v)],
+  ];
+  for (const [label, mutate] of mutators) {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const cand = cloneDeep(base);
+      mutate(cand, bad);
+      const res = readTimeline(cand);
+      assert.equal(res.timeline, undefined, `${label}=${String(bad)} should fail`);
+      assert.ok(typeof res.error === 'string' && res.error.length > 0);
+    }
+  }
+});
+
+test('writes[].at_ms omitted is allowed while explicit null is rejected, and omitted condition indices default and reject collisions', () => {
+  const writeBase = {
+    vehicle_sil_timeline: 3,
+    recorded_to_ms: 100,
+    scenario: { file: 's.yaml', name: 'w', status: 'failed', failed_at_ms: 20 },
+    variables: [],
+    steps: [
+      {
+        index: 1,
+        kind: 'set',
+        status: 'failed',
+        at_ms: 20,
+        failure: {
+          at_ms: 20,
+          code: 'scenario-write',
+          conditions: [],
+          writes: [{ variable: 'Body.mode', point: 0, applied: false }],
+          write: 0,
+        },
+      },
+    ],
+    series: [],
+  };
+  assert.equal(readTimeline(writeBase).error, undefined);
+  assert.equal(diffTimelines(writeBase, writeBase).identical, true);
+
+  const writeWithNullAtMs = cloneDeep(writeBase);
+  writeWithNullAtMs.steps[0].failure.writes[0].at_ms = null;
+  assert.notEqual(readTimeline(writeWithNullAtMs).error, undefined);
+
+  const condBase = {
+    vehicle_sil_timeline: 3,
+    recorded_to_ms: 100,
+    scenario: { file: 's.yaml', name: 'c', status: 'failed', failed_at_ms: 100 },
+    variables: [],
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        status: 'failed',
+        at_ms: 100,
+        failure: {
+          at_ms: 100,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              variable: 'Ecu.a',
+              expected: [{ op: 'eq', value: 1, tolerance: null }],
+              actual: 0,
+              sample_ms: 100,
+            },
+            {
+              variable: 'Ecu.b',
+              expected: [{ op: 'eq', value: 2, tolerance: null }],
+              actual: 0,
+              sample_ms: 100,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      },
+    ],
+    series: [],
+  };
+  const parsedCond = readTimeline(condBase);
+  assert.equal(parsedCond.error, undefined);
+  assert.deepEqual(
+    parsedCond.timeline.steps[0].failure.conditions.map((c) => c.condition),
+    [0, 1],
+  );
+
+  const colliding = cloneDeep(condBase);
+  colliding.steps[0].failure.conditions[1].condition = 0;
+  assert.notEqual(readTimeline(colliding).error, undefined);
+});
+
+test('diffTimelines structural comparison is independent of expected[] / compared[] object key order', () => {
+  const before = {
+    vehicle_sil_timeline: 3,
+    recorded_to_ms: 100,
+    scenario: { file: 's.yaml', name: 'ko', status: 'failed', failed_at_ms: 100 },
+    variables: [],
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        status: 'failed',
+        at_ms: 100,
+        code: 'scenario-failed',
+        failure: {
+          at_ms: 100,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Ecu.x',
+              expected: [{ op: 'near', value: 10, tolerance: 0.5 }],
+              actual: 9,
+              sample_ms: 100,
+              compared: [{ variable: 'Ecu.y', value: 10, sample_ms: 100 }],
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      },
+    ],
+    series: [],
+  };
+  const after = {
+    ...before,
+    steps: [
+      {
+        ...before.steps[0],
+        failure: {
+          ...before.steps[0].failure,
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Ecu.x',
+              expected: [{ tolerance: 0.5, value: 10, op: 'near' }],
+              actual: 9,
+              sample_ms: 100,
+              compared: [{ sample_ms: 100, value: 10, variable: 'Ecu.y' }],
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  const diff = diffTimelines(before, after);
+  assert.equal(diff.identical, true);
+  assert.deepEqual(diff.stepDiffs, []);
+});
