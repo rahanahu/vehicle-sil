@@ -18,7 +18,8 @@ Run <command> with stdout and stderr redirected to a unique file under
 
   On success (exit 0): prints a single summary line with duration and log path.
   On failure (exit != 0): prints exit code, duration, log path, and up to the
-  last 40 lines of the log, then exits with the command's exit code.
+  last 40 lines of the log (capped at RUN_LOGGED_MAX_TAIL_BYTES, default 8192
+  bytes), then exits with the command's exit code.
 EOF
 }
 
@@ -141,8 +142,43 @@ if [ "$rc" -eq 0 ]; then
 else
     printf 'run-logged: FAIL (exit=%d, %s) log=%s\n' "$rc" "$duration" "$log_display"
     if [ -s "$log_file" ]; then
-        printf '%s\n' '--- tail (max 40 lines) ---'
-        tail -n 40 -- "$log_file"
+        default_max_tail_bytes=8192
+        raw_max_tail_bytes=${RUN_LOGGED_MAX_TAIL_BYTES:-$default_max_tail_bytes}
+        case "$raw_max_tail_bytes" in
+            ''|*[!0-9]*)
+                printf 'run-logged: warning: invalid RUN_LOGGED_MAX_TAIL_BYTES=%q; using %d\n' \
+                    "$raw_max_tail_bytes" "$default_max_tail_bytes" >&2
+                max_tail_bytes=$default_max_tail_bytes
+                ;;
+            *)
+                if [ "${#raw_max_tail_bytes}" -gt 12 ]; then
+                    printf 'run-logged: warning: out-of-range RUN_LOGGED_MAX_TAIL_BYTES=%q; using %d\n' \
+                        "$raw_max_tail_bytes" "$default_max_tail_bytes" >&2
+                    max_tail_bytes=$default_max_tail_bytes
+                else
+                    # Force base-10 so leading zeros (e.g. 08192) are not parsed as octal.
+                    max_tail_bytes=$((10#$raw_max_tail_bytes))
+                fi
+                ;;
+        esac
+
+        tail_bytes=$(tail -n 40 -- "$log_file" | LC_ALL=C wc -c 2>/dev/null)
+        tail_bytes=${tail_bytes//[[:space:]]/}
+        case "$tail_bytes" in
+            ''|*[!0-9]*) tail_bytes=0 ;;
+        esac
+
+        if [ "$max_tail_bytes" -eq 0 ]; then
+            printf -- '--- tail suppressed (RUN_LOGGED_MAX_TAIL_BYTES=0; %d bytes in last 40 lines, see %s) ---\n' \
+                "$tail_bytes" "$log_display"
+        elif [ "$tail_bytes" -gt "$max_tail_bytes" ]; then
+            printf -- '--- tail (last %d of %d bytes from last 40 lines; truncated at RUN_LOGGED_MAX_TAIL_BYTES=%d, see %s) ---\n' \
+                "$max_tail_bytes" "$tail_bytes" "$max_tail_bytes" "$log_display"
+            tail -n 40 -- "$log_file" | tail -c "$max_tail_bytes"
+        else
+            printf '%s\n' '--- tail (max 40 lines) ---'
+            tail -n 40 -- "$log_file"
+        fi
     fi
 fi
 
