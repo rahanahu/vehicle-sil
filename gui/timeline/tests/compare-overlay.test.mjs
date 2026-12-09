@@ -756,6 +756,108 @@ test('element compare overlay renders independent written/sampled ghosts, readou
   });
 });
 
+test('switching from a longer baseline to a shorter baseline clamps out-of-domain and overlapping zoomed views', async () => {
+  await withMockDom(async ({ Element }) => {
+    const el = new Element();
+    wireObserved(el, Element.observedAttributes);
+
+    const primaryDoc = makeBaseDoc();
+    const longBaseline = makeBaseDoc({
+      recorded_to_ms: 300,
+      scenario: { file: 's.yaml', name: 'long', status: 'passed', over_at_ms: 300, end_ms: 300 },
+      series: [
+        makeSeries('Engine.throttle', 'written', [
+          [0, 10],
+          [300, 75],
+        ]),
+        makeSeries(
+          'Engine.throttle',
+          'sampled',
+          [
+            [0, 10],
+            [300, 74],
+          ],
+          { last_ms: 300 },
+        ),
+      ],
+    });
+    const shortBaseline = makeBaseDoc({
+      recorded_to_ms: 80,
+      scenario: { file: 's.yaml', name: 'short', status: 'passed', over_at_ms: 80, end_ms: 80 },
+      series: [
+        makeSeries('Engine.throttle', 'written', [
+          [0, 10],
+          [80, 40],
+        ]),
+        makeSeries(
+          'Engine.throttle',
+          'sampled',
+          [
+            [0, 10],
+            [80, 38],
+          ],
+          { last_ms: 80 },
+        ),
+      ],
+    });
+    const primaryEnd = model(primaryDoc).domain[1];
+
+    el.data = primaryDoc;
+    el.compareData = longBaseline;
+    el.connectedCallback();
+    await flush();
+
+    // 1. Zoom strictly inside the extended baseline tail [180, 258], then switch to shorter baseline.
+    el.from = 180;
+    el.to = 258;
+    await flush();
+    assert.equal(el.from, 180);
+    assert.equal(el.to, 258);
+
+    el.compareData = shortBaseline;
+    await flush();
+    assert.equal(el.from, 0);
+    assert.equal(el.to, primaryEnd);
+    assert.match(el._shadow.getElementById('range').textContent, /Showing 0 ms to/);
+
+    // Subsequent zoom operations work normally after clamping.
+    el.from = 20;
+    el.to = 60;
+    await flush();
+    assert.equal(el.from, 20);
+    assert.equal(el.to, 60);
+    el.zoomOut();
+    assert.ok(el.from < 20 && el.to > 60 && el.to <= primaryEnd);
+
+    // 2. Partial overlap [50, 220] clamps upper bound to primaryEnd while keeping lower bound 50.
+    el.compareData = longBaseline;
+    await flush();
+    el.from = 50;
+    el.to = 220;
+    await flush();
+    assert.equal(el.from, 50);
+    assert.equal(el.to, 220);
+
+    el.compareData = shortBaseline;
+    await flush();
+    assert.equal(el.from, 50);
+    assert.equal(el.to, primaryEnd);
+
+    // 3. In-bounds zoom [20, 60] is preserved unchanged across baseline switches.
+    el.from = 20;
+    el.to = 60;
+    await flush();
+    el.compareData = longBaseline;
+    await flush();
+    assert.equal(el.from, 20);
+    assert.equal(el.to, 60);
+    el.compareData = shortBaseline;
+    await flush();
+    assert.equal(el.from, 20);
+    assert.equal(el.to, 60);
+  });
+});
+
 test('type mismatch suppresses ghost shapes while still showing Before -> After readout without delta', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
@@ -989,20 +1091,28 @@ test('page.js supports ?compare=, BroadcastChannel token for compare, auto diver
     const navigated = [];
     const listeners = new Map();
     const attrs = new Map();
-    const makeEl = (id, dataset = {}) => ({
-      id,
-      hidden: id === 'clear-compare',
-      textContent: '',
-      value: '',
-      dataset,
-      classList: { add() {}, remove() {} },
-      addEventListener() {},
-      replaceChildren() {},
-      click() {},
-      setAttribute(k, v) {
-        attrs.set(`${id}:${k}`, v);
-      },
-    });
+    const makeEl = (id, dataset = {}) => {
+      const elListeners = new Map();
+      return {
+        id,
+        hidden: id === 'clear-compare',
+        textContent: '',
+        value: '',
+        dataset,
+        classList: { add() {}, remove() {} },
+        addEventListener(type, fn) {
+          if (!elListeners.has(type)) elListeners.set(type, []);
+          elListeners.get(type).push(fn);
+        },
+        replaceChildren() {},
+        click() {
+          for (const fn of elListeners.get('click') ?? []) fn({});
+        },
+        setAttribute(k, v) {
+          attrs.set(`${id}:${k}`, v);
+        },
+      };
+    };
     const openCompareEl = makeEl('open-compare', {
       text: 'page.openCompare',
       label: 'page.openCompareLabel',
@@ -1120,6 +1230,7 @@ test('page.js supports ?compare=, BroadcastChannel token for compare, auto diver
     };
     return {
       timeline,
+      byId,
       navigated,
       attrs,
       fire,
@@ -1139,6 +1250,14 @@ test('page.js supports ?compare=, BroadcastChannel token for compare, auto diver
   assert.equal(p1.timeline.src, 'static.json');
   assert.equal(p1.timeline.compareSrc, '/api/timeline/base1');
   assert.equal(p1.attrs.get('open-compare:aria-label'), MESSAGES.ja['page.openCompareLabel']);
+  // Keep #open-compare accessible name disjoint from #open so button name locators stay unambiguous.
+  for (const l of LANGUAGES) {
+    assert.equal(
+      String(MESSAGES[l]['page.openCompareLabel']).includes(String(MESSAGES[l]['page.open'])),
+      false,
+      `page.openCompareLabel (${l}) must not contain page.open`,
+    );
+  }
 
   // 2. Auto-computes divergenceAt once both loadedTimeline and loadedCompareTimeline are ready
   const beforeDoc = makeBaseDoc();
@@ -1167,6 +1286,18 @@ test('page.js supports ?compare=, BroadcastChannel token for compare, auto diver
   p2.fire('opencan', { atMs: 40, fault: { index: 0 } });
   assert.deepEqual(p2.navigated, [
     '../can?timeline=api/timeline/after1&compare=api/timeline/before1&at=40',
+  ]);
+
+  // Clicking #clear-compare removes compareSrc so subsequent opencan does not revive initial ?compare=
+  p2.fire('compareload', { file: 'before1' });
+  assert.equal(p2.byId.get('clear-compare').hidden, false);
+  p2.byId.get('clear-compare').click();
+  assert.equal(p2.byId.get('clear-compare').hidden, true);
+  assert.equal(p2.timeline.compareSrc, '');
+  p2.fire('opencan', { atMs: 55, fault: { index: 0 } });
+  assert.deepEqual(p2.navigated, [
+    '../can?timeline=api/timeline/after1&compare=api/timeline/before1&at=40',
+    '../can?timeline=api/timeline/after1&at=55',
   ]);
 
   const p3 = runPage({

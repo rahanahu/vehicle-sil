@@ -74,6 +74,15 @@ export function syncAriaBusy(c: TimelineContext): void {
   else c.host.removeAttribute('aria-busy');
 }
 
+/** Clamps the current view into effectiveDomain(c), falling back to the full domain if disjoint. */
+function clampViewToDomain(c: TimelineContext): void {
+  if (!c.state.view) return;
+  const [d0, d1] = effectiveDomain(c);
+  const t0 = Math.max(d0, Math.min(c.state.view[0], d1));
+  const t1 = Math.min(d1, Math.max(c.state.view[1], d0));
+  c.state.view = t1 > t0 ? [t0, t1] : [d0, d1];
+}
+
 /** Reports why the baseline comparison file cannot be shown, without clearing the primary timeline. */
 export function showCompareError(
   c: TimelineContext,
@@ -98,12 +107,7 @@ export function showCompareError(
     box.hidden = false;
   }
   if (hadCompare && c.state.model) {
-    if (c.state.view) {
-      const [d0, d1] = effectiveDomain(c);
-      const t0 = Math.max(d0, Math.min(c.state.view[0], d1));
-      const t1 = Math.min(d1, Math.max(c.state.view[1], d0));
-      c.state.view = t1 > t0 ? [t0, t1] : [d0, d1];
-    }
+    clampViewToDomain(c);
     renderChart(c);
   }
   if (!again) c.emit('compareerror', { message, status: status ?? null }, true);
@@ -215,6 +219,8 @@ export function loadCompare(
   if (c.state.model) {
     if (!again && wasFull && !isNum(c.options.from) && !isNum(c.options.to)) {
       c.state.view = effectiveDomain(c);
+    } else {
+      clampViewToDomain(c);
     }
     renderChart(c);
   }
@@ -431,12 +437,7 @@ export function clearCompare(c: TimelineContext): void {
   c.state.compareFile = null;
   clearCompareError(c);
   if (c.state.model) {
-    if (c.state.view) {
-      const [d0, d1] = effectiveDomain(c);
-      const t0 = Math.max(d0, Math.min(c.state.view[0], d1));
-      const t1 = Math.min(d1, Math.max(c.state.view[1], d0));
-      c.state.view = t1 > t0 ? [t0, t1] : [d0, d1];
-    }
+    clampViewToDomain(c);
     if (hadCompare) renderChart(c);
   }
 }

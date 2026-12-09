@@ -324,7 +324,7 @@
     if (!apiPath) return;
     const compareApiPath =
       timeline.compareData === null || timeline.compareData === undefined
-        ? resolveSafeApiTimelinePath(timeline.compareSrc || compare)
+        ? resolveSafeApiTimelinePath(timeline.compareSrc)
         : null;
     const comparePart = compareApiPath ? `&compare=${compareApiPath}` : '';
     const target = `../can?timeline=${apiPath}${comparePart}&at=${encodeURIComponent(String(atMs))}`;

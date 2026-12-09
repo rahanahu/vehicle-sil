@@ -653,7 +653,7 @@ const ja: MessageDictionary = {
   'page.scenario': 'シナリオ',
   'page.open': 'ファイルを開く',
   'page.openCompare': '基準と比較…',
-  'page.openCompareLabel': '比較する基準タイムラインファイルを開く',
+  'page.openCompareLabel': '比較する基準タイムラインを選択',
   'page.clearCompare': '比較を解除',
   'page.drop': [
     ['strong', '時間の軸のファイルをここに落とす'],
