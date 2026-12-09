@@ -634,7 +634,7 @@ The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "
 
 - When `true`, the values of every step that started before `sim_ms` are included, and no value of a step after `sim_ms` is.
 - When `false`, the values are not older than `sim_ms` (they may be newer). If nothing has been read yet, `sim_ms` is the last virtual time the server knows (`null` if unknown).
-- While paused before the first step (`start_paused`), `sim_ms` is 0, `paused` is `true`, and `peers` is empty.
+- While paused before the first step (`start_paused`), `sim_ms` is 0, `paused` is `true`, `holding` is `true` (omitted once the simulation has started running or when not paused), and `peers` is empty.
 
 Whether the values of a step that starts exactly at `sim_ms` are included is not defined (they may arrive later while paused). If they arrive, another notification comes with the same `sim_ms`, `paused` `true`, and different values. While paused, the server reads again at the longer of the watch's `period_ms` and about 0.25 seconds. For a watch with a long period, this comes correspondingly later. The per-participant `sample_ms` tells whether they are included.
 

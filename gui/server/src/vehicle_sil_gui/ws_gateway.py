@@ -36,6 +36,7 @@ MAX_SOCKETS = 32  # authenticated WebSocket connections
 MAX_UNAUTHENTICATED = 16  # connections waiting for their auth; when full, the oldest is closed for a new one
 AUTH_TIMEOUT_S = 5
 WS_CLOSE_TIMEOUT_S = 2  # waiting for the screen's answer to a close
+MAX_READ_BACKOFF_S = 0.05  # bound read_again backoff so settle waits never stall follow-up reads
 
 log = logging.getLogger("vehicle_sil_gui")
 
@@ -85,16 +86,18 @@ class WsGateway:
         self._watching: dict[Watch, Client] = {}  # every watch of every connection, with its connection's queue
         self._ticker: asyncio.Task | None = None
         self._tick_now = asyncio.Event()
+        self._wake_urgent = False
         self._can_watching: dict[CanWatch, Client] = {}
         self._can_ticker: asyncio.Task | None = None
         self._can_tick_now = asyncio.Event()
 
     def wake_watches(self) -> None:
-        """Marks every active watch due immediately (called when variable state or schema changes)."""
+        """Marks every active watch due immediately (called when variable state, schema, or paused time changes)."""
         if self._watching:
             now = time.monotonic()
             for watch in self._watching:
                 watch.due = now
+            self._wake_urgent = True
             self._tick_now.set()
 
     def flush_watches(self, variables: Variables) -> None:
@@ -490,16 +493,23 @@ class WsGateway:
         while self._watching and not self._runs.closing:
             self._tick_now.clear()
             now = time.monotonic()
+            urgent = self._wake_urgent
+            self._wake_urgent = False  # clear before await so a wake while refresh() is in flight re-triggers
             try:
                 due = [(watch, client) for watch, client in self._watching.items() if watch.due <= now]
                 for watch, _ in due:
                     watch.due = max(watch.due + watch.period_s, now + watch.period_s / 2)
                 run = self._runs.current
-                if due and run is not None and run.variables.state == "ready" and now >= read_again:
-                    names = {name for watch, _ in due for name in run.variables.peer_names(watch)}
-                    if names:
-                        await run.variables.refresh(names)  # ends within the read's timeout; never raises
-                        read_again = time.monotonic() + (time.monotonic() - now)
+                if due and run is not None and run.variables.state == "ready":
+                    if urgent or now >= read_again:
+                        names = {name for watch, _ in due for name in run.variables.peer_names(watch)}
+                        if names:
+                            await run.variables.refresh(names)  # ends within the read's timeout; never raises
+                            finished = time.monotonic()
+                            read_again = finished + min(finished - now, MAX_READ_BACKOFF_S)
+                    else:
+                        for watch, _ in due:
+                            watch.due = min(watch.due, read_again)
                 run = self._runs.current
                 variables = run.variables if run is not None and run.variables.has_values else None
                 for watch, client in due:
@@ -507,6 +517,8 @@ class WsGateway:
                         client.put_deferred(watch)
             except Exception:  # a bug must not end the values of every screen
                 log.exception("sending the values of the watches")
+            if not self._watching or self._runs.closing:
+                break
             wake = min([now + 1.0, *(watch.due for watch in self._watching)])
             try:
                 async with asyncio.timeout(max(wake - time.monotonic(), 0.001)):

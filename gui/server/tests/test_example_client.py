@@ -533,3 +533,89 @@ try {
     assert gui.stderr_text() == ""
 
 
+@pytest.mark.skipif(not REAL or not real_configs.usable(real_configs.examples_dir(REAL)),
+                    reason="no real launcher with the ecu_main example next to it (scripts/verify-gui.py --launcher)")
+def test_sweep_max_speed_run_until_collect_matches_timeline_with_real_launcher(tmp_path: Path,
+                                                                               bundle: Path) -> None:
+    """Real C++ launcher + ecu_main: front.sweep() with speed:'max' + runUntilMs + collect (including
+    runUntilMs: 0 from holding, mid-ramp runUntilMs: 120, and run-to-end stop_at_ms: 120) collects values
+    matching the recorded Timeline's final values with zero fixed sleep."""
+    import json
+    from vehicle_sil_control.timeline import Timeline
+
+    configs = tmp_path / "configs"
+    real_configs.write(configs, real_configs.examples_dir(REAL))
+    code = """
+const { connect } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
+const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
+u.hash = '';
+const front = await connect({ baseUrl: u.href, token, waitForSync: true });
+try {
+  const results = await front.sweep(
+    [
+      {
+        name: 'step-zero',
+        intent: { speed: 'max', record: ['Engine.engine.speed', 'Dashboard.dashboard.engine_speed'] },
+        runUntilMs: 0,
+        collect: ['Engine.engine.speed', 'Dashboard.dashboard.engine_speed'],
+      },
+      {
+        name: 'mid-ramp-120',
+        intent: { speed: 'max', record: ['Engine.engine.speed', 'Dashboard.dashboard.engine_speed'] },
+        runUntilMs: 120,
+        collect: ['Engine.engine.speed', 'Dashboard.dashboard.engine_speed'],
+      },
+      {
+        name: 'run-to-end-120',
+        intent: {
+          speed: 'max',
+          record: ['Engine.engine.speed', 'Dashboard.dashboard.engine_speed'],
+          stop_at_ms: 120,
+        },
+        collect: ['Engine.engine.speed', 'Dashboard.dashboard.engine_speed'],
+      },
+    ],
+    { file: 'forever.yaml', timeoutMs: 30_000 },
+  );
+  const timelines = [];
+  for (const r of results) {
+    if (!r.timelineUrl) {
+      throw new Error(`missing timelineUrl for case ${r.name}`);
+    }
+    timelines.push(await front.timeline({ url: r.timelineUrl }));
+  }
+  console.log(JSON.stringify({ results, timelines }));
+} finally {
+  front.close();
+}
+"""
+    with gui_server(tmp_path, root=configs, launcher=Path(REAL)) as gui:
+        out = _run_node_module(bundle, gui.url, code)
+    assert out.returncode == 0, out.stdout + out.stderr
+    payload = json.loads(out.stdout.strip().splitlines()[-1])
+    results = payload["results"]
+    timelines = payload["timelines"]
+    assert len(results) == 3 and len(timelines) == 3
+
+    target_ms_by_case = [0, 120, 120]
+    for case_res, raw_tl, target_ms in zip(results, timelines, target_ms_by_case):
+        assert case_res["ok"] is True and case_res["error"] is None, case_res
+        assert case_res["timelineUrl"], case_res
+        tl = Timeline.from_dict(raw_tl)
+        for var_key, collected in case_res["values"].items():
+            assert collected is not None, (case_res["name"], var_key, case_res["values"])
+            expected = tl.value_at(var_key, target_ms)
+            assert expected is not None, (case_res["name"], var_key, target_ms)
+            assert collected == expected, (
+                f"{case_res['name']} {var_key}: collected={collected!r} != timeline({target_ms}ms)={expected!r}"
+            )
+
+    # Sanity-check engine speed actually progressed across step 0 -> 120 ms (not stuck at 0):
+    assert results[0]["values"]["Engine.engine.speed"] > 0, results[0]
+    assert results[1]["values"]["Engine.engine.speed"] > results[0]["values"]["Engine.engine.speed"], results
+    assert results[2]["values"]["Engine.engine.speed"] >= results[1]["values"]["Engine.engine.speed"] - 50, results
+    assert gui.stderr_text() == ""
+
+
+
