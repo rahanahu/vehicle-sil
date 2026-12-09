@@ -337,7 +337,8 @@
                         <span>{{ channel.uses.join(', ') }}</span>
                         @if (channel.kinds.includes('ethernet')) {
                           <span class="meta-chip" data-testid="channel-mac">
-                            <span class="meta-key" i18n>MAC:</span>{{ ' ' }}
+                            <span class="meta-key" lang="en" i18n="@@designChannelMac">MAC</span
+                            >{{ ' ' }}
                             @if (channel.mac !== null) {
                               <code class="pw-mono" lang="en">{{ channel.mac }}</code>
                             } @else {

@@ -112,13 +112,13 @@ export function computeRunOutcome(input: RunOutcomeInput): RunOutcome {
         return {
           tone: 'active',
           mark: '●',
-          text: $localize`残っている participant を強制終了するのを待っています`,
+          text: $localize`:@@runOutcomeForcingParticipants:残っている参加プロセスの強制終了を待っています`,
         };
       if (stopRequests >= 1)
         return {
           tone: 'active',
           mark: '●',
-          text: $localize`participant が終わるのを待っています`,
+          text: $localize`:@@runOutcomeWaitingParticipants:参加プロセスの終了を待っています`,
         };
       break;
     case 'ended': {

@@ -362,7 +362,7 @@ test('a double click on stop does not stop without waiting', async ({ page }) =>
   await expect(stopButton(page)).toHaveAttribute('data-armed', 'true');
   await stopButton(page).dblclick();
   // 2 回目のクリックより後に、サーバーが停止を受けた知らせが届いた
-  await expect(page.getByTestId('outcome')).toContainText('participant が終わるのを待っています');
+  await expect(page.getByTestId('outcome')).toContainText('参加プロセスの終了を待っています');
   await expect(stopButton(page)).toHaveText(/停止/);
   await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
   // 待たずに止めてはいない（サーバーの要約でも）

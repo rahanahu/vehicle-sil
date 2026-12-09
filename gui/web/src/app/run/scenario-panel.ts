@@ -124,7 +124,10 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
     <p class="file">
       <code data-testid="scenario-file">{{ s.file }}</code>
       @if (s.name) {
-        <span lang="en">（{{ s.name }}）</span>
+        <span i18n="@@scenarioNameParen"
+          >（<span lang="en">{{ s.name }}</span
+          >）</span
+        >
       }
       @if (s.case) {
         <span class="case" lang="en" data-testid="scenario-case">[{{ s.case }}]</span>

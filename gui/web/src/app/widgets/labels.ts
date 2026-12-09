@@ -281,41 +281,37 @@ export const busToggleLabel = (peer: string): string => $localize`${peer}:peer: 
 
 /**
  * Replaces CLI-only diagnostic wording (such as `"the lines [X] above show what it wrote"`)
- * with clear GUI wording referring to the Logs tab / stderr output in the active locale.
+ * with English GUI wording referring to the Logs tab, keeping launcher diagnostics strictly
+ * in English (`lang="en"`) without mixing Japanese into English sentences.
  */
 export function sanitizeCliWording(message: string): string {
   if (!/lines\s+(?:\[[^\]]+\]\s+)?above/i.test(message)) return message;
   return message
     .replace(
       /\bthe lines \[([^\]]+)\] above show what the bridge wrote\b/gi,
-      (_, name: string) =>
-        $localize`:@@guiCliLinesBridgeShow:「ログ」タブの [${name}:name:] のブリッジ出力を確認してください`,
+      (_, name: string) => `check the Logs tab for [${name}] bridge output`,
     )
     .replace(
       /\bthe lines \[([^\]]+)\] above show what it wrote\b/gi,
-      (_, name: string) =>
-        $localize`:@@guiCliLinesParticipantShow:「ログ」タブの [${name}:name:] の出力を確認してください`,
+      (_, name: string) => `check the Logs tab for [${name}] output`,
     )
     .replace(
       /\bthe lines above show what the participants wrote\b/gi,
-      () =>
-        $localize`:@@guiCliLinesParticipantsShow:「ログ」タブで participant の出力を確認してください`,
+      () => 'check the Logs tab for participant output',
     )
     .replace(
       /\bthe other findings and the lines above say why the simulation ended\b/gi,
-      () =>
-        $localize`:@@guiCliLinesFindingsEnded:他の所見と「ログ」タブで終了理由を確認してください`,
+      () => 'check the other findings and the Logs tab to see why the simulation ended',
     )
     .replace(
       /\bthe lines above show which one\b/gi,
-      () => $localize`:@@guiCliLinesWhichOne:「ログ」タブでどの participant か確認してください`,
+      () => 'check the Logs tab to see which participant stopped it',
     )
     .replace(
       /\bthe lines \[([^\]]+)\] above\b/gi,
-      (_, name: string) =>
-        $localize`:@@guiCliLinesParticipantRef:「ログ」タブの [${name}:name:] の出力`,
+      (_, name: string) => `the [${name}] output in the Logs tab`,
     )
-    .replace(/\bthe lines above\b/gi, () => $localize`:@@guiCliLinesRef:「ログ」タブの出力`);
+    .replace(/\bthe lines above\b/gi, () => 'the output in the Logs tab');
 }
 
 const REMEDIATION_COMMAND_RE =

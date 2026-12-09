@@ -655,17 +655,17 @@ describe('DesignPage', () => {
     });
 
     const ethNoMac = text(fixture, `channel-${participantName}-ETH_NOMAC`);
-    expect(ethNoMac).toContain('MAC:');
-    expect(ethNoMac).toContain('報告なし');
+    expect(ethNoMac).toContain('MAC 報告なし');
+    expect(ethNoMac).not.toContain('MAC:');
 
     const ethWithMac = text(fixture, `channel-${participantName}-ETH_MAC`);
-    expect(ethWithMac).toContain('MAC:');
-    expect(ethWithMac).toContain('02:00:00:00:00:01');
+    expect(ethWithMac).toContain('MAC 02:00:00:00:00:01');
+    expect(ethWithMac).not.toContain('MAC:');
 
     for (const ch of ['CAN_CH', 'J1939_CH', 'LIN_CH']) {
       const chText = text(fixture, `channel-${participantName}-${ch}`);
       expect(chText).toContain(ch);
-      expect(chText).not.toContain('MAC:');
+      expect(chText).not.toContain('MAC');
       expect(chText).not.toContain('報告なし');
     }
   });
@@ -729,7 +729,7 @@ describe('DesignPage', () => {
     expect(j1939Text).toContain('NAME 0x8000000000000001');
     expect(j1939Text).toContain('AAC');
     expect(j1939Text).toContain('controller J1939_CAN');
-    expect(j1939Text).not.toContain('MAC:');
+    expect(j1939Text).not.toContain('MAC');
 
     const linMasterText = text(fixture, `channel-${participantName}-BODY_LIN`);
     expect(linMasterText).toContain('LIN Master');

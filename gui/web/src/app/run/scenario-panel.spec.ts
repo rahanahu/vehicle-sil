@@ -204,6 +204,9 @@ describe('ScenarioPanel', () => {
     await fixture.whenStable();
 
     const root = fixture.nativeElement as HTMLElement;
+    const nameSpan = root.querySelector('.file > span:not(.case):not(.variant-badge)');
+    expect(nameSpan?.textContent).toBe('（load cases）');
+    expect(nameSpan?.querySelector('span[lang="en"]')?.textContent).toBe('load cases');
     expect(root.querySelector('[data-testid="scenario-case"]')?.textContent).toContain('定格');
 
     const rows = root.querySelectorAll<HTMLTableRowElement>('[data-testid="scenario-step"]');
