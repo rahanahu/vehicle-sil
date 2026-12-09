@@ -117,9 +117,9 @@ class WsGateway:
                 )
                 if not knows_run:
                     continue
+                client.drop_deferred(watch)
                 if variables.stamp(watch) != watch.sent:
                     msg = Outgoing(variables.values_message(watch))
-                    client.drop_deferred(watch)
                     client.put(msg)
             except Exception:
                 log.exception("flushing final watched variable values for watch %s", getattr(watch, "id", "?"))
