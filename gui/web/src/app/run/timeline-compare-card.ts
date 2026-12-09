@@ -13,152 +13,31 @@ import type {
   TimelineStepDiff,
 } from '@vehicle-sil/gui-client/timeline';
 import { TimelineSourceToken } from '../core/timeline-compare-store';
-import type { LiveRunBanner } from './run-timeline-compare';
+import {
+  type LiveRunBanner,
+  canEvidenceJumpMs,
+  formatCanEvidenceTarget,
+  formatComparedValues,
+  formatDiffScalar,
+  formatExpectedComparisons,
+  nonTimedDiffReasons,
+  stepDiffJumpMs,
+} from './run-timeline-compare';
 import { TimelineCompareBar } from './timeline-compare-bar';
 import { TimelineView } from './timeline-view';
 
+export {
+  canEvidenceJumpMs,
+  formatCanEvidenceTarget,
+  formatComparedValues,
+  formatDiffScalar,
+  formatExpectedComparisons,
+  nonTimedDiffReasons,
+  stepDiffJumpMs,
+};
+
 function isFiniteNonNegative(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
-}
-
-/** Format a scalar timeline value concisely for diff rows. */
-export function formatDiffScalar(value: TimelineScalarValue): string {
-  if (value === null || value === undefined) return '—';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'number') {
-    return Number.isInteger(value) ? String(value) : String(Number(value.toPrecision(6)));
-  }
-  return String(value);
-}
-
-/** Format expected watch comparisons (`op value` / `op variable`). */
-export function formatExpectedComparisons(
-  comps: readonly TimelineDocumentComparison[] | null | undefined,
-): string {
-  if (!comps || comps.length === 0) return '';
-  return comps
-    .map((c) => {
-      const rhs = c.variable ? c.variable : formatDiffScalar(c.value);
-      const tol = c.tolerance !== null && c.tolerance !== undefined ? ` ± ${c.tolerance}` : '';
-      return `${c.op} ${rhs}${tol}`;
-    })
-    .join(', ');
-}
-
-/** Format right-hand compared variables recorded on a failed condition. */
-export function formatComparedValues(
-  compared: readonly TimelineDocumentFailedCompared[] | null | undefined,
-): string {
-  if (!compared || compared.length === 0) return '';
-  return compared
-    .map((item) => {
-      const name = item.variable ?? '?';
-      const val = formatDiffScalar(item.value);
-      const at = isFiniteNonNegative(item.sample_ms) ? ` @ ${item.sample_ms} ms` : '';
-      return `${name}=${val}${at}`;
-    })
-    .join(', ');
-}
-
-/** Format PGN/SA/DA or CAN ID summary for a step's `canEvidenceDiff`. */
-export function formatCanEvidenceTarget(ce: TimelineStepCanEvidenceDiff): string {
-  const parts: string[] = [];
-  const net = ce.afterNetwork ?? ce.beforeNetwork;
-  if (net) parts.push(net);
-  const msg = ce.afterMessage ?? ce.beforeMessage;
-  if (msg) parts.push(msg);
-  const pgn = ce.afterPgn ?? ce.beforePgn;
-  if (pgn !== null) {
-    parts.push(`PGN 0x${pgn.toString(16).toUpperCase()}`);
-    const sa = ce.afterSa ?? ce.beforeSa;
-    const da = ce.afterDa ?? ce.beforeDa;
-    if (sa !== null) parts.push(`SA 0x${sa.toString(16).toUpperCase().padStart(2, '0')}`);
-    if (da !== null) parts.push(`DA 0x${da.toString(16).toUpperCase().padStart(2, '0')}`);
-  } else {
-    const id = ce.afterCanId ?? ce.beforeCanId;
-    if (id !== null) parts.push(`ID 0x${id.toString(16).toUpperCase()}`);
-  }
-  return parts.join(' · ');
-}
-
-/** Return the earliest finite non-negative timestamp associated with a `canEvidenceDiff`. */
-export function canEvidenceJumpMs(ce: TimelineStepCanEvidenceDiff): number | null {
-  const pairs: readonly [number | null, number | null][] = [
-    [ce.beforeObservableAtMs, ce.afterObservableAtMs],
-    [ce.beforeAtMs, ce.afterAtMs],
-    [ce.beforeAckAtMs, ce.afterAckAtMs],
-    [ce.beforeStartedAtMs, ce.afterStartedAtMs],
-  ];
-  const changed: number[] = [];
-  for (const [b, a] of pairs) {
-    if (b !== a) {
-      if (isFiniteNonNegative(b)) changed.push(b);
-      if (isFiniteNonNegative(a)) changed.push(a);
-    }
-  }
-  if (changed.length > 0) return Math.min(...changed);
-  const fallback = [
-    ce.afterObservableAtMs,
-    ce.beforeObservableAtMs,
-    ce.afterAtMs,
-    ce.beforeAtMs,
-    ce.afterAckAtMs,
-    ce.beforeAckAtMs,
-    ce.afterStartedAtMs,
-    ce.beforeStartedAtMs,
-  ].filter(isFiniteNonNegative);
-  return fallback.length > 0 ? Math.min(...fallback) : null;
-}
-
-/** Return the best timestamp to focus for a step diff entry. */
-export function stepDiffJumpMs(sd: TimelineStepDiff): number | null {
-  const candidates: number[] = [];
-  if (isFiniteNonNegative(sd.afterAtMs)) candidates.push(sd.afterAtMs);
-  if (isFiniteNonNegative(sd.beforeAtMs)) candidates.push(sd.beforeAtMs);
-  for (const cd of sd.conditionDiffs) {
-    if (isFiniteNonNegative(cd.afterSampleMs)) candidates.push(cd.afterSampleMs);
-    if (isFiniteNonNegative(cd.beforeSampleMs)) candidates.push(cd.beforeSampleMs);
-  }
-  for (const wd of sd.writeDiffs) {
-    if (isFiniteNonNegative(wd.afterAtMs)) candidates.push(wd.afterAtMs);
-    if (isFiniteNonNegative(wd.beforeAtMs)) candidates.push(wd.beforeAtMs);
-  }
-  if (sd.canEvidenceDiff) {
-    const ceMs = canEvidenceJumpMs(sd.canEvidenceDiff);
-    if (ceMs !== null) candidates.push(ceMs);
-  }
-  return candidates.length > 0 ? Math.min(...candidates) : null;
-}
-
-/** Human-readable localized reasons when `diff.identical === false` and `divergenceAt === null`. */
-export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
-  const reasons: string[] = [];
-  if (diff.endTimeDiffMs > 0 || diff.beforeRecordedToMs !== diff.afterRecordedToMs) {
-    const beforeEnd = diff.beforeRecordedToMs !== null ? `${diff.beforeRecordedToMs}` : '—';
-    const afterEnd = diff.afterRecordedToMs !== null ? `${diff.afterRecordedToMs}` : '—';
-    reasons.push(
-      $localize`共通区間 0–${diff.commonEndMs}:commonEnd: ms は一致・記録終端のみ相違（Before ${beforeEnd}:beforeEnd: ms vs After ${afterEnd}:afterEnd: ms）`,
-    );
-  }
-  if (diff.addedVariables.length > 0 || diff.removedVariables.length > 0) {
-    reasons.push(
-      $localize`追加・削除された信号のみ相違（+${diff.addedVariables.length}:added: / -${diff.removedVariables.length}:removed:）`,
-    );
-  }
-  if (diff.can.requestedEvictedBefore || diff.can.requestedEvictedAfter) {
-    reasons.push($localize`CAN リング欠落により完全一致判定不可`);
-  }
-  if (diff.beforeStatus !== diff.afterStatus) {
-    const b = diff.beforeStatus ?? '—';
-    const a = diff.afterStatus ?? '—';
-    reasons.push($localize`シナリオ結果が相違（${b}:before: → ${a}:after:）`);
-  }
-  if (reasons.length === 0) {
-    reasons.push(
-      $localize`共通区間 0–${diff.commonEndMs}:commonEnd: ms 内に時刻付きの乖離はありませんが、メタデータまたは構成に差分があります。`,
-    );
-  }
-  return reasons;
 }
 
 /**
@@ -279,7 +158,8 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
                 </span>
               </div>
             } @else {
-              @if (divergenceAt(); as atMs) {
+              @let atMs = divergenceAt();
+              @if (atMs !== null) {
                 <div class="diff-banner diverged" data-testid="compare-divergence-header">
                   <div class="diff-head-info">
                     <span class="divergence-pill" data-testid="compare-earliest-divergence" i18n>
@@ -383,7 +263,8 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
                             {{ formatMs(sfd.beforeFailedAtMs) }} →
                             {{ formatMs(sfd.afterFailedAtMs) }}
                           </span>
-                          @if (scenarioFailureJumpMs(); as t) {
+                          @let t = scenarioFailureJumpMs();
+                          @if (t !== null) {
                             <button
                               type="button"
                               class="jump-link"
@@ -474,10 +355,12 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
                             @if (formatCompared(cd.afterCompared); as ac) {
                               <span class="mono muted" lang="en">{{ 'After: ' + ac }}</span>
                             }
-                            @if (cd.afterSampleMs ?? cd.beforeSampleMs; as sampleAt) {
+                            @let sampleAt = cd.afterSampleMs ?? cd.beforeSampleMs;
+                            @if (sampleAt !== null) {
                               <button
                                 type="button"
                                 class="jump-link"
+                                data-testid="compare-condition-jump"
                                 (click)="focusAt(sampleAt)"
                                 i18n
                               >
@@ -509,10 +392,12 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
                                 {{ wd.beforeReason ?? '—' }} → {{ wd.afterReason ?? '—' }}
                               </span>
                             }
-                            @if (wd.afterAtMs ?? wd.beforeAtMs; as writeAt) {
+                            @let writeAt = wd.afterAtMs ?? wd.beforeAtMs;
+                            @if (writeAt !== null) {
                               <button
                                 type="button"
                                 class="jump-link"
+                                data-testid="compare-write-jump"
                                 (click)="focusAt(writeAt)"
                                 i18n
                               >
@@ -552,8 +437,15 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
                                 }
                               </span>
                             }
-                            @if (canJumpMs(ce); as ceMs) {
-                              <button type="button" class="jump-link" (click)="focusAt(ceMs)" i18n>
+                            @let ceMs = canJumpMs(ce);
+                            @if (ceMs !== null) {
+                              <button
+                                type="button"
+                                class="jump-link"
+                                data-testid="compare-can-evidence-jump"
+                                (click)="focusAt(ceMs)"
+                                i18n
+                              >
                                 {{ ceMs }} ms
                               </button>
                             }
@@ -624,7 +516,8 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
                             Fault 差分: Before のみ {{ d.faults.totalBefore }} 件 / After のみ
                             {{ d.faults.totalAfter }} 件
                           </span>
-                          @if (earliestFaultMs(); as fMs) {
+                          @let fMs = earliestFaultMs();
+                          @if (fMs !== null) {
                             <button
                               type="button"
                               class="jump-link"
@@ -643,7 +536,8 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
                             イベント差分: Before のみ {{ d.events.totalBefore }} 件 / After のみ
                             {{ d.events.totalAfter }} 件
                           </span>
-                          @if (earliestEventMs(); as eMs) {
+                          @let eMs = earliestEventMs();
+                          @if (eMs !== null) {
                             <button
                               type="button"
                               class="jump-link"
@@ -669,7 +563,8 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
                           @if (d.can.requestedEvictedBefore || d.can.requestedEvictedAfter) {
                             <span class="eviction-tag" i18n>（リング欠落あり）</span>
                           }
-                          @if (earliestCanMs(); as cMs) {
+                          @let cMs = earliestCanMs();
+                          @if (cMs !== null) {
                             <button
                               type="button"
                               class="jump-link"

@@ -1,8 +1,24 @@
-import { Component, computed, input, output } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  Injector,
+  afterNextRender,
+  computed,
+  effect,
+  inject,
+  input,
+  output,
+  viewChild,
+} from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { RetainedTimelineSummary } from '@vehicle-sil/gui-client';
 import { TimelineSourceToken, isLocalTimelineSlot } from '../core/timeline-compare-store';
 import { formatRetainedTimelineOption } from './scenario-panel';
+
+interface SelectOption {
+  readonly value: string;
+  readonly label: string;
+}
 
 /**
  * Source selection bar for 2-run timeline comparison (After target × Before baseline).
@@ -18,23 +34,17 @@ import { formatRetainedTimelineOption } from './scenario-panel';
         <label class="slot-label" for="compare-after-select" i18n>After（比較対象）</label>
         <div class="slot-controls">
           <select
+            #afterSelectEl
             id="compare-after-select"
             class="slot-select"
             data-testid="compare-after-select"
             [value]="afterToken() ?? ''"
             (change)="onAfterSelectChange($event)"
           >
-            @if (afterFallbackOption(); as fallback) {
-              <option [value]="fallback.value">{{ fallback.label }}</option>
-            }
-            @if (localAfterName(); as name) {
-              <option value="local:after">{{ formatLocalOption(name) }}</option>
-            }
-            @if (localBeforeName(); as name) {
-              <option value="local:before">{{ formatLocalOption(name) }}</option>
-            }
-            @for (item of reversedRetained(); track item.run_id) {
-              <option [value]="item.timeline_url">{{ formatOption(item) }}</option>
+            @for (opt of afterOptions(); track opt.value) {
+              <option [value]="opt.value" [selected]="opt.value === (afterToken() ?? '')">
+                {{ opt.label }}
+              </option>
             }
           </select>
           <button
@@ -73,24 +83,18 @@ import { formatRetainedTimelineOption } from './scenario-panel';
         <label class="slot-label" for="compare-before-select" i18n>Before（基準）</label>
         <div class="slot-controls">
           <select
+            #beforeSelectEl
             id="compare-before-select"
             class="slot-select"
             data-testid="compare-before-select"
             [value]="beforeToken() ?? ''"
             (change)="onBeforeSelectChange($event)"
           >
-            <option value="" i18n>なし（単独表示）</option>
-            @if (beforeFallbackOption(); as fallback) {
-              <option [value]="fallback.value">{{ fallback.label }}</option>
-            }
-            @if (localBeforeName(); as name) {
-              <option value="local:before">{{ formatLocalOption(name) }}</option>
-            }
-            @if (localAfterName(); as name) {
-              <option value="local:after">{{ formatLocalOption(name) }}</option>
-            }
-            @for (item of reversedRetained(); track item.run_id) {
-              <option [value]="item.timeline_url">{{ formatOption(item) }}</option>
+            <option value="" [selected]="beforeToken() === null" i18n>なし（単独表示）</option>
+            @for (opt of beforeOptions(); track opt.value) {
+              <option [value]="opt.value" [selected]="opt.value === (beforeToken() ?? '')">
+                {{ opt.label }}
+              </option>
             }
           </select>
           <button
@@ -259,6 +263,8 @@ import { formatRetainedTimelineOption } from './scenario-panel';
   `,
 })
 export class TimelineCompareBar {
+  private readonly injector = inject(Injector);
+
   readonly afterToken = input<TimelineSourceToken | null>(null);
   readonly beforeToken = input<TimelineSourceToken | null>(null);
   readonly afterLabel = input('');
@@ -277,6 +283,9 @@ export class TimelineCompareBar {
   readonly returnToLive = output();
   readonly dismissLocalFileError = output();
 
+  private readonly afterSelectEl = viewChild<ElementRef<HTMLSelectElement>>('afterSelectEl');
+  private readonly beforeSelectEl = viewChild<ElementRef<HTMLSelectElement>>('beforeSelectEl');
+
   protected readonly swapLabel = $localize`Before と After を入れ替える`;
 
   protected readonly reversedRetained = computed(() => [...this.retainedTimelines()].reverse());
@@ -284,15 +293,29 @@ export class TimelineCompareBar {
     () => this.afterToken() !== null && this.beforeToken() !== null,
   );
 
-  protected readonly afterFallbackOption = computed(() =>
-    this.fallbackOptionFor(this.afterToken(), this.afterLabel()),
+  protected readonly afterOptions = computed<readonly SelectOption[]>(() =>
+    this.buildOptions(this.afterToken(), this.afterLabel(), 'after'),
   );
-  protected readonly beforeFallbackOption = computed(() =>
-    this.fallbackOptionFor(this.beforeToken(), this.beforeLabel()),
+  protected readonly beforeOptions = computed<readonly SelectOption[]>(() =>
+    this.buildOptions(this.beforeToken(), this.beforeLabel(), 'before'),
   );
 
-  protected formatOption(item: RetainedTimelineSummary): string {
-    return formatRetainedTimelineOption(item);
+  constructor() {
+    effect(() => {
+      const targetAfter = this.afterToken() ?? '';
+      const targetBefore = this.beforeToken() ?? '';
+      this.afterOptions();
+      this.beforeOptions();
+      afterNextRender(
+        () => {
+          const afterEl = this.afterSelectEl()?.nativeElement;
+          if (afterEl && afterEl.value !== targetAfter) afterEl.value = targetAfter;
+          const beforeEl = this.beforeSelectEl()?.nativeElement;
+          if (beforeEl && beforeEl.value !== targetBefore) beforeEl.value = targetBefore;
+        },
+        { injector: this.injector },
+      );
+    });
   }
 
   protected formatLocalOption(fileName: string): string {
@@ -318,13 +341,43 @@ export class TimelineCompareBar {
     else this.selectBeforeFile.emit(file);
   }
 
-  private fallbackOptionFor(
-    token: TimelineSourceToken | null,
-    label: string,
-  ): { readonly value: string; readonly label: string } | null {
-    if (token === null || isLocalTimelineSlot(token)) return null;
-    if (this.retainedTimelines().some((item) => item.timeline_url === token)) return null;
-    const display = label || token;
-    return { value: token, label: $localize`${display}:label:（キャッシュ保持）` };
+  private buildOptions(
+    activeToken: TimelineSourceToken | null,
+    activeLabel: string,
+    role: 'after' | 'before',
+  ): SelectOption[] {
+    const options: SelectOption[] = [];
+    const seen = new Set<string>();
+    const add = (value: string, label: string) => {
+      if (seen.has(value)) return;
+      seen.add(value);
+      options.push({ value, label });
+    };
+
+    const retained = this.reversedRetained();
+    if (
+      activeToken !== null &&
+      !isLocalTimelineSlot(activeToken) &&
+      !retained.some((item) => item.timeline_url === activeToken)
+    ) {
+      const display = activeLabel || activeToken;
+      add(activeToken, $localize`${display}:label:（キャッシュ保持）`);
+    }
+
+    const firstLocal =
+      role === 'after'
+        ? (['local:after', this.localAfterName()] as const)
+        : (['local:before', this.localBeforeName()] as const);
+    const secondLocal =
+      role === 'after'
+        ? (['local:before', this.localBeforeName()] as const)
+        : (['local:after', this.localAfterName()] as const);
+    if (firstLocal[1] !== null) add(firstLocal[0], this.formatLocalOption(firstLocal[1]));
+    if (secondLocal[1] !== null) add(secondLocal[0], this.formatLocalOption(secondLocal[1]));
+
+    for (const item of retained) {
+      add(item.timeline_url, formatRetainedTimelineOption(item));
+    }
+    return options;
   }
 }

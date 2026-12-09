@@ -1,4 +1,4 @@
-import { signal } from '@angular/core';
+import { Component, inject, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import {
   ActivatedRoute,
@@ -254,5 +254,111 @@ describe('RunTimelineCompare', () => {
       queryParamsHandling: 'merge',
       replaceUrl: false,
     });
+  });
+
+  it('picks the unoccupied local slot when uploading a local file after swapSides()', async () => {
+    setup();
+    const fileA = new File([JSON.stringify(makeDoc('fileA', 1100))], 'fileA.timeline.json');
+    const fileB = new File([JSON.stringify(makeDoc('fileB', 1600))], 'fileB.timeline.json');
+
+    // 1. Start with server After x local:before (fileA), then swap -> After=local:before, Before=server
+    await compare.startCompareWithLocalFile('api/timeline/after-2', fileA);
+    pushParams({ timeline: 'api/timeline/after-2', compare: 'local:before' });
+    compare.swapSides();
+    pushParams({ timeline: 'local:before', compare: 'api/timeline/after-2' });
+
+    // Uploading fileB into Before must write to local:after so fileA in local:before is preserved
+    const okBefore = await compare.selectLocalFile('before', fileB);
+    expect(okBefore).toBe(true);
+    expect(store.localBefore()?.fileName).toBe('fileA.timeline.json');
+    expect(store.localAfter()?.fileName).toBe('fileB.timeline.json');
+    expect(navSpy).toHaveBeenLastCalledWith([], {
+      relativeTo: routeMock,
+      queryParams: { timeline: 'local:before', compare: 'local:after' },
+      queryParamsHandling: 'merge',
+      replaceUrl: false,
+    });
+    pushParams({ timeline: 'local:before', compare: 'local:after' });
+    expect(compare.afterLabel()).toBe('fileA.timeline.json');
+    expect(compare.beforeLabel()).toBe('fileB.timeline.json');
+    expect(compare.diff()?.identical).toBe(false);
+
+    // 2. Reverse direction: After=server, Before=local:after (fileB) -> upload fileC into After writes to local:before
+    pushParams({ timeline: 'api/timeline/after-2', compare: 'local:after' });
+    const fileC = new File([JSON.stringify(makeDoc('fileC', 1800))], 'fileC.timeline.json');
+    const okAfter = await compare.selectLocalFile('after', fileC);
+    expect(okAfter).toBe(true);
+    expect(store.localBefore()?.fileName).toBe('fileC.timeline.json');
+    expect(store.localAfter()?.fileName).toBe('fileB.timeline.json');
+    expect(navSpy).toHaveBeenLastCalledWith([], {
+      relativeTo: routeMock,
+      queryParams: { timeline: 'local:before', compare: 'local:after' },
+      queryParamsHandling: 'merge',
+      replaceUrl: false,
+    });
+  });
+
+  it('clears local:* comparisons via clearForSelfRunStart() with a real Router without triggering reload degradation or stuck URLs', async () => {
+    @Component({
+      template: '',
+      providers: [RunTimelineCompare],
+    })
+    class RealRouterHost {
+      readonly compare = inject(RunTimelineCompare);
+    }
+
+    const realTimelines = new Cell<RetainedTimelineSummary[]>([]);
+    const realSession = signal<SessionView | null>(null);
+    const realFetch = vi.fn(async (opts?: { url?: string }) =>
+      opts?.url === 'api/timeline/before-1' ? makeDoc('before-1', 1200) : makeDoc('after-2', 1500),
+    );
+    TestBed.configureTestingModule({
+      providers: [
+        provideRouter([{ path: '', component: RealRouterHost }]),
+        {
+          provide: GUI_FRONT,
+          useValue: { timelines: realTimelines, timeline: realFetch } as unknown as Front,
+        },
+        { provide: RunSession, useValue: { session: realSession } },
+      ],
+    });
+    const router = TestBed.inject(Router);
+    const realStore = TestBed.inject(TimelineCompareStore);
+
+    // Case A: server After x local:before
+    realStore.setLocalText('local:before', makeDoc('local-base', 1100), 'base.timeline.json');
+    await router.navigateByUrl('/?timeline=api/timeline/after-2&compare=local:before&at=50');
+    const fixture = TestBed.createComponent(RealRouterHost);
+    TestBed.tick();
+    const realCompare = fixture.componentInstance.compare;
+    expect(realCompare.pinnedOrCompareActive()).toBe(true);
+
+    realCompare.clearForSelfRunStart();
+    TestBed.tick();
+    await fixture.whenStable();
+    TestBed.tick();
+
+    expect(router.url).toBe('/');
+    expect(realCompare.pinnedOrCompareActive()).toBe(false);
+    expect(realCompare.reloadNotice()).toBeNull();
+    expect(realStore.localBefore()).toBeNull();
+
+    // Case B: local:after x local:before
+    realStore.setLocalText('local:after', makeDoc('local-a', 1500), 'a.timeline.json');
+    realStore.setLocalText('local:before', makeDoc('local-b', 1100), 'b.timeline.json');
+    await router.navigateByUrl('/?timeline=local:after&compare=local:before&at=50');
+    TestBed.tick();
+    expect(realCompare.pinnedOrCompareActive()).toBe(true);
+
+    realCompare.clearForSelfRunStart();
+    TestBed.tick();
+    await fixture.whenStable();
+    TestBed.tick();
+
+    expect(router.url).toBe('/');
+    expect(realCompare.pinnedOrCompareActive()).toBe(false);
+    expect(realCompare.reloadNotice()).toBeNull();
+    expect(realStore.localAfter()).toBeNull();
+    expect(realStore.localBefore()).toBeNull();
   });
 });

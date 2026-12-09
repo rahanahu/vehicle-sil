@@ -501,4 +501,189 @@ describe('TimelineCompareCard', () => {
       queryParams: { timeline: 'api/timeline/2' },
     });
   });
+
+  it('renders 0 ms (Step 0) divergence header and all 0 ms jump buttons without treating 0 as falsy', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const before = baseDoc({
+      scenario: {
+        name: 'step0-check',
+        file: 'scenarios/step0.yaml',
+        status: 'failed',
+        over_at_ms: 100,
+        failed_at_ms: 0,
+        code: 'before-step0',
+      },
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'failed',
+          at_ms: 0,
+          code: 'condition-unmet',
+          text: 'expect Brake.hyd.pressure ge 80',
+          failure: {
+            at_ms: 0,
+            code: 'condition-unmet',
+            conditions: [
+              {
+                condition: 0,
+                variable: 'Brake.hyd.pressure',
+                expected: [{ op: 'ge', value: 80 }],
+                actual: 10,
+                sample_ms: 0,
+              },
+            ],
+            writes: [
+              {
+                variable: 'ADAS.aeb.active',
+                at_ms: 0,
+                value: false,
+                applied: true,
+              },
+            ],
+          },
+          can_evidence: {
+            network: 'CAN1',
+            kind: 'raw',
+            can_id: 0x123,
+            at_ms: 0,
+            observable_at_ms: 0,
+            matched_count: 1,
+            signals: [],
+          },
+        },
+      ],
+      series: [
+        {
+          variable: 'Brake.hyd.pressure',
+          source: 'sampled',
+          points: [
+            [0, 10],
+            [100, 10],
+          ],
+        },
+      ],
+      faults: [
+        {
+          index: 0,
+          placement: 'can_bus_simulator',
+          network: 'CAN1',
+          network_kind: 'can',
+          participant: 'Brake',
+          direction: 'rx',
+          requested_start_ms: 0,
+          requested_end_ms: 50,
+          effective_start_ms: 0,
+          effective_end_ms: 50,
+          end_reason: 'requested_end',
+          matched_controllers: 1,
+        },
+      ],
+      events: [{ at_ms: 0, participant: 'Brake', level: 'warning', text: 'step0 warn' }],
+      can_frames: [{ at_ms: 0, network: 'CAN1', id: 0x123, extended: false, dlc: 1, data: '01' }],
+    });
+
+    const after = baseDoc({
+      scenario: {
+        name: 'step0-check',
+        file: 'scenarios/step0.yaml',
+        status: 'failed',
+        over_at_ms: 100,
+        failed_at_ms: 0,
+        code: 'after-step0',
+      },
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'failed',
+          at_ms: 0,
+          code: 'condition-unmet',
+          text: 'expect Brake.hyd.pressure ge 80',
+          failure: {
+            at_ms: 0,
+            code: 'condition-unmet',
+            conditions: [
+              {
+                condition: 0,
+                variable: 'Brake.hyd.pressure',
+                expected: [{ op: 'ge', value: 80 }],
+                actual: 20,
+                sample_ms: 0,
+              },
+            ],
+            writes: [
+              {
+                variable: 'ADAS.aeb.active',
+                at_ms: 0,
+                value: true,
+                applied: false,
+                reason: 'late',
+              },
+            ],
+          },
+          can_evidence: {
+            network: 'CAN1',
+            kind: 'raw',
+            can_id: 0x123,
+            at_ms: 0,
+            observable_at_ms: 0,
+            matched_count: 0,
+            signals: [],
+          },
+        },
+      ],
+      series: [
+        {
+          variable: 'Brake.hyd.pressure',
+          source: 'sampled',
+          points: [
+            [0, 20],
+            [100, 20],
+          ],
+        },
+      ],
+      faults: [],
+      events: [],
+      can_frames: [],
+    });
+
+    setPair(before, after);
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    expect(fixture.componentInstance.divergenceAt()).toBe(0);
+    expect(root().querySelector('[data-testid="compare-non-timed-diff"]')).toBeNull();
+    expect(root().querySelector('[data-testid="compare-divergence-header"]')).not.toBeNull();
+    expect(
+      root().querySelector('[data-testid="compare-earliest-divergence"]')?.textContent,
+    ).toContain('0 ms');
+
+    // All 7 zero-ms jump buttons must render cleanly
+    for (const id of [
+      'compare-scenario-failure-jump',
+      'compare-condition-jump',
+      'compare-write-jump',
+      'compare-can-evidence-jump',
+      'compare-fault-jump',
+      'compare-event-jump',
+      'compare-can-jump',
+    ]) {
+      const btn = root().querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
+      expect(btn, `expected ${id} button for 0 ms`).not.toBeNull();
+      expect(btn!.textContent).toContain('0 ms');
+    }
+
+    // CAN buttons pass at: 0
+    root().querySelector<HTMLButtonElement>('[data-testid="compare-open-can-before"]')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/1', at: 0 },
+    });
+    root().querySelector<HTMLButtonElement>('[data-testid="compare-open-can-after"]')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/2', at: 0 },
+    });
+  });
 });

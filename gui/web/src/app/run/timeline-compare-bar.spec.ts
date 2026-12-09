@@ -150,4 +150,43 @@ describe('TimelineCompareBar', () => {
     root().querySelector<HTMLButtonElement>('[data-testid="compare-dismiss-file-error"]')!.click();
     expect(fixture.componentInstance.dismisses).toBe(1);
   });
+
+  it('keeps After and Before <select> values synced before and after async retainedTimelines arrival', async () => {
+    // Re-create starting with empty retainedTimelines (pre-WS hello) and older run ids 1 & 2
+    TestBed.resetTestingModule();
+    const fresh = TestBed.createComponent(Host);
+    fresh.componentInstance.retained.set([]);
+    fresh.componentInstance.afterToken.set('api/timeline/1');
+    fresh.componentInstance.beforeToken.set('api/timeline/2');
+    fresh.componentInstance.afterLabel.set('baseline (#1)');
+    fresh.componentInstance.beforeLabel.set('candidate (#2)');
+    fresh.detectChanges();
+    await fresh.whenStable();
+
+    const el = fresh.nativeElement as HTMLElement;
+    const afterSelect = el.querySelector<HTMLSelectElement>(
+      '[data-testid="compare-after-select"]',
+    )!;
+    const beforeSelect = el.querySelector<HTMLSelectElement>(
+      '[data-testid="compare-before-select"]',
+    )!;
+    expect(afterSelect.value).toBe('api/timeline/1');
+    expect(beforeSelect.value).toBe('api/timeline/2');
+
+    // Async WS hello arrives with [1, 2, 3] (newest run 3 at index 0) -> selections must stay 1 & 2
+    fresh.componentInstance.retained.set([
+      ...RETAINED,
+      {
+        ...RETAINED[1]!,
+        run_id: '3',
+        timeline_url: 'api/timeline/3',
+        scenario_name: 'newest',
+      },
+    ]);
+    fresh.detectChanges();
+    await fresh.whenStable();
+
+    expect(afterSelect.value).toBe('api/timeline/1');
+    expect(beforeSelect.value).toBe('api/timeline/2');
+  });
 });
