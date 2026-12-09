@@ -395,6 +395,24 @@ struct EngineStatus
 | 信号ごとに 1 つの列挙型 | `values` のある信号は、それぞれ自分の列挙型を持ちます。2 つの信号の `values` が同じでも同じです。型は別々で、互いに変換されません。 |
 | 列挙型の名前の衝突 | ほかの信号の名前、ほかの列挙型、メッセージの名前、生成される型が使う名前と同じだと、生成器が失敗します（[使えない名前](#使えない名前)）。信号の名前を変えてください。 |
 
+たとえば `EngineStatus` 内の信号 `engine_state` は `EngineStatus::EngineState` を生成します。
+
+```yaml
+# Definition inside message EngineStatus
+- name: engine_state
+  start_bit: 16
+  length: 2
+  values: { stopped: 0, running: 1 }
+```
+
+```cpp
+EngineStatus msg;
+msg.engine_state.set(EngineStatus::EngineState::running);
+if (msg.engine_state.value() == EngineStatus::EngineState::running) {
+    // ...
+}
+```
+
 ### 信号の API（`vehicle_sil/j1939/codec.hpp`）
 
 | | 意味 |

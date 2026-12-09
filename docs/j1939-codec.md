@@ -395,6 +395,24 @@ struct EngineStatus
 | One enum type per signal | Each signal with `values` gets its own enum type, even when 2 signals have the same `values`. The types are distinct and do not convert into each other. |
 | An enum type name that clashes | The generator fails when the name equals another signal's name, another enum type, the message's name or a name of the generated type (see [Reserved names](#reserved-names)). Rename the signal. |
 
+For example, a signal `engine_state` in `EngineStatus` generates `EngineStatus::EngineState`:
+
+```yaml
+# Definition inside message EngineStatus
+- name: engine_state
+  start_bit: 16
+  length: 2
+  values: { stopped: 0, running: 1 }
+```
+
+```cpp
+EngineStatus msg;
+msg.engine_state.set(EngineStatus::EngineState::running);
+if (msg.engine_state.value() == EngineStatus::EngineState::running) {
+    // ...
+}
+```
+
 ### Signal API (`vehicle_sil/j1939/codec.hpp`)
 
 | | Meaning |

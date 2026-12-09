@@ -192,7 +192,7 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `params` | `template` | Arguments (`name: value`) passed to the template's declared `parameters`. |
 | `timeout_ms: <ms>` | `wait_until` (required) | If the condition does not hold within this time, the step fails. |
 | `within_ms: <ms>` | `expect`, `expect_can` (required) | For `expect`: passes if the condition holds at least once in `[T, T + within_ms]`. For `expect_can`: inclusive virtual-time window `[T, T + within_ms]` to wait for a matching CAN/J1939 message. The scenario moves to the next step as soon as the step passes. |
-| `hold_for_ms: <ms>` | `expect` | Checks that the condition holds in every sample of `[T, T + hold_for_ms]`, both ends included (see [Values that conditions see](#values-that-conditions-see)). |
+| `hold_for_ms: <ms>` | `expect` | Checks that the condition holds in every sample of `[T, T + hold_for_ms]`, both ends included; add `after_ms` of at least one ECU step before a following `set` on a watched variable (see [Values that conditions see](#values-that-conditions-see)). |
 | `expect: { <variable>: <condition>, ... }` | `ramp`, `wave` | Checks that the condition holds all the time the value moves (from the step's time to its end). |
 | `undersampled: ok` | `wave`, `dither` | The check does not report the step's waveform even if it is finer than the ECU step. |
 
@@ -453,7 +453,7 @@ When a `dither` write that belongs to no step is refused, the message says which
   - wave: { Engine.engine.throttle: { sine: { amplitude: 5, period_ms: 100 }, for_ms: 200 } }
 ```
 
-For each variable, write one waveform, and beside it the duration (`for_ms`) and the center (`around`). One step can have several variables (each variable once). The step ends when its longest waveform ends.
+For each variable, write one waveform, and beside it the duration (`for_ms`) and, optionally, the center (`around`). One step can have several variables (each variable once). The step ends when its longest waveform ends.
 
 ### Waveform types
 
@@ -521,7 +521,7 @@ These 3 keys go beside the waveform, at the same level:
 | `interpolate` | How the points of `points` are joined. | `points` only. |
 
 - **Period**: either `period_ms` (an integer, 1 or more) or `frequency_hz` (a number greater than 0). Write a period shorter than 1 ms with `frequency_hz`.
-- **Center** (`around`): without it, the center is the variable's value when the step starts, decided the same way as `from` of `ramp` (see [Writes](#writes)). If there is no value, the step fails, so write `around`.
+- **Center** (`around`): when omitted, `around` uses the value written by a prior step—or, if the scenario has not written that variable yet, the current ECU sample value—as its baseline (decided the same way as `from` of `ramp`; see [Writes](#writes)). At `t = 0`, writes are handed over before the first simulation step so no sample has arrived yet; omitting `around` on an unwritten variable at `t = 0` therefore fails with `scenario-write`, so specify `around` explicitly (or `set` the variable in an earlier step).
 - **`pulse`** takes no `around`. When it ends, a number returns to the value at the start and a bool becomes the opposite of `value` (to set another value, `set` it in the next step). A numeric `pulse` fails if there is no value at the start, so `set` one in an earlier step.
 - **Start value**: write it as `from` for `lag` and `chatter`, and as the first point for `points`.
 - `${name}` can also go in a numeric position inside a waveform (`amplitude: "${amp}"`).
