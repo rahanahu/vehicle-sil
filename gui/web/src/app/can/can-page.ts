@@ -610,6 +610,11 @@ export class CanPage {
     this.isReplay() ? (this.replayModel()?.title ?? null) : (this.server.session()?.file ?? null),
   );
 
+  /** シグナル定義同期バナーおよびツールチップに表示する構成ファイル名。 */
+  protected readonly activeConfigFile = computed<string | null>(
+    () => this.server.session()?.file ?? this.server.runtime()?.config ?? null,
+  );
+
   /** J1939 モードで TP.CM / TP.DT を保護するため引き継がないフィルターが有効か。 */
   protected readonly hasActiveJ1939Filters = computed(
     () =>

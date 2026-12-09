@@ -157,8 +157,13 @@ describe('CanPage', () => {
     };
   }
 
-  function sendHello(can: CanSummary | null, runId: string | null = 'run-1') {
+  function sendHello(
+    can: CanSummary | null,
+    runId: string | null = 'run-1',
+    sessionState?: 'running' | 'ended',
+  ) {
     const ok = { ok: true, reason: null, message: null, caution: null };
+    const effectiveState = sessionState ?? (can?.state === 'ended' ? 'ended' : 'running');
     fake.last().send({
       type: 'hello',
       vehicle_sil_gui: 5,
@@ -174,8 +179,8 @@ describe('CanPage', () => {
               run_t0_ms: 0,
               file: 'simulation.yaml',
               speed: 'max',
-              state: can?.state === 'ended' ? 'ended' : 'running',
-              phase: can?.state === 'ended' ? 'ended' : 'running',
+              state: effectiveState,
+              phase: effectiveState,
               stop: 'none',
               last_seq: 1,
               last_t_ms: 0,
@@ -192,8 +197,8 @@ describe('CanPage', () => {
               launcher: {
                 mode: 'cold',
                 pid: 1,
-                running: can?.state !== 'ended',
-                process_alive: can?.state !== 'ended',
+                running: effectiveState !== 'ended',
+                process_alive: effectiveState !== 'ended',
                 exit_code: null,
                 signal: null,
                 silent_s: null,
@@ -263,26 +268,39 @@ describe('CanPage', () => {
     expect(text('can-banner-unattached')).toContain('仮想時刻付き CAN フレームを記録');
     expect(byId('can-enable-recording-cta')?.getAttribute('href')).toBe('/?recordCan=1');
 
-    // not-recording: not-requested (running -> CTA hidden until stopped; wording unified)
+    // not-recording: not-requested (running -> shows next-run CTA so user can enable CAN recording for next run)
     sendHello(baseCanSummary({ state: 'off', reason: 'not-requested', networks: [] }), 'run-off-1');
     await advance();
     expect(byId('can-banner-not-recording')?.getAttribute('data-reason')).toBe('not-requested');
     expect(text('can-banner-not-recording')).toContain('詳細オプション');
     expect(text('can-banner-not-recording')).toContain('仮想時刻付き CAN フレームを記録');
-    expect(byId('can-enable-recording-cta')).toBeNull();
+    expect(byId('can-enable-recording-cta')?.getAttribute('href')).toBe('/?recordCan=1');
+    expect(text('can-enable-recording-cta')).toContain('次回実行向けに');
 
-    // not-recording: no-can-networks
+    // not-recording: not-requested when ended -> shows standard CTA wording
+    sendHello(
+      baseCanSummary({ state: 'off', reason: 'not-requested', networks: [] }),
+      'run-off-ended',
+      'ended',
+    );
+    await advance();
+    expect(byId('can-enable-recording-cta')?.getAttribute('href')).toBe('/?recordCan=1');
+    expect(text('can-enable-recording-cta')).toBe('CAN 録画を有効にして実行画面へ');
+
+    // not-recording: no-can-networks (CTA hidden)
     sendHello(
       baseCanSummary({ state: 'off', reason: 'no-can-networks', networks: [] }),
       'run-off-2',
     );
     await advance();
     expect(text('can-banner-not-recording')).toContain('CAN ネットワークが定義されていません');
+    expect(byId('can-enable-recording-cta')).toBeNull();
 
-    // not-recording: unsupported
+    // not-recording: unsupported (CTA hidden)
     sendHello(baseCanSummary({ state: 'off', reason: 'unsupported', networks: [] }), 'run-off-3');
     await advance();
     expect(text('can-banner-not-recording')).toContain('対応していません');
+    expect(byId('can-enable-recording-cta')).toBeNull();
 
     // waiting -> shows observation note too
     sendHello(baseCanSummary({ state: 'waiting' }), 'run-wait');
@@ -7853,8 +7871,12 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     }
     await settle();
     const toggleBtn = byId<HTMLButtonElement>('can-export-toggle')!;
-    expect(toggleBtn.disabled).toBe(true);
+    expect(toggleBtn.disabled).toBe(false);
+    expect(toggleBtn.getAttribute('aria-disabled')).toBe('true');
     expect(toggleBtn.title.length).toBeGreaterThan(0);
+    toggleBtn.click();
+    await settle();
+    expect(byId('can-export-panel')).toBeNull();
 
     // 2. Run ends with saved .canlog (timeline_url matches run_id) -> enabled!
     const ok = { ok: true, reason: null, message: null, caution: null };
@@ -7897,7 +7919,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       });
     }
     await settle();
-    expect(toggleBtn.disabled).toBe(false);
+    expect(toggleBtn.getAttribute('aria-disabled')).toBeNull();
 
     // 3. External monitor -> disabled!
     fake.last().send({
@@ -7925,7 +7947,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
-    expect(toggleBtn.disabled).toBe(true);
+    expect(toggleBtn.getAttribute('aria-disabled')).toBe('true');
 
     // 4. Inline timeline (no can_log) -> disabled!
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-inline' }));
@@ -7943,7 +7965,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       r.flush({ format: null, retention: { ...retention, chunk_count: 0 }, networks: [] });
     }
     await settle();
-    expect(toggleBtn.disabled).toBe(true);
+    expect(toggleBtn.getAttribute('aria-disabled')).toBe('true');
 
     // 5. Server .canlog replay in J1939 mode with active PGN/Src/Dest/Data filters -> enabled,
     //    carries over ONLY Bus filter, displays can-export-j1939-note, and posts clean request!
@@ -8010,7 +8032,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     }
     await settle();
 
-    expect(toggleBtn.disabled).toBe(false);
+    expect(toggleBtn.getAttribute('aria-disabled')).toBeNull();
 
     // Apply Bus + J1939 PGN/Src/Dest/Data filters
     const busSel = byId<HTMLSelectElement>('filter-bus')!;
@@ -8210,7 +8232,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
 
     // Before /can/summary resolves, toggle must remain disabled
     const toggleBtn = byId<HTMLButtonElement>('can-export-toggle')!;
-    expect(toggleBtn.disabled).toBe(true);
+    expect(toggleBtn.getAttribute('aria-disabled')).toBe('true');
 
     for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-ended-no-max/can/'))) {
       r.flush({
@@ -8228,7 +8250,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       });
     }
     await settle();
-    expect(toggleBtn.disabled).toBe(false);
+    expect(toggleBtn.getAttribute('aria-disabled')).toBeNull();
 
     // 2. Ended run whose WS can_status had max_bytes, but authoritative /can/summary returns format: null
     //    (inline-only timeline, no .canlog) -> stays DISABLED!
@@ -8271,7 +8293,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       });
     }
     await settle();
-    expect(toggleBtn.disabled).toBe(true);
+    expect(toggleBtn.getAttribute('aria-disabled')).toBe('true');
   });
 
   it('renders raw query error banner instead of 0 matching frames on HTTP 404/503 and recovers on retry (F-2)', async () => {
@@ -12015,7 +12037,9 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     byId('can-codec-toggle')!.click();
     await settle();
     expect(byId('can-codec-sync-warnings')?.textContent).toContain('codecs/broken.yaml');
+    expect(byId('can-codec-sync-warnings')?.textContent).toContain('simulation.yaml');
     expect(byId('can-codec-origin')?.getAttribute('data-origin')).toBe('config');
+    expect(byId('can-codec-origin')?.getAttribute('title')).toContain('simulation.yaml');
 
     // Only CAN1 row is batched via POST api/can-codecs/decode-batch (CAN2 has 0 codecs)
     const batchReq = httpMock.expectOne('api/can-codecs/decode-batch');

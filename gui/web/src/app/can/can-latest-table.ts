@@ -283,6 +283,11 @@ export interface CanLatestRow {
       text-align: end;
     }
 
+    .decode-col {
+      max-inline-size: 460px;
+      overflow: hidden;
+    }
+
     .id,
     .pill {
       font-weight: 600;

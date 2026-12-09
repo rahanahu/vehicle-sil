@@ -166,4 +166,67 @@ describe('CanDecodeCell', () => {
       elEmptySpecial.querySelector('[data-testid="can-row-decode-sig"] .sig-val')?.textContent,
     ).toBe('SPEC');
   });
+
+  it('truncates long signal names with ellipsis while protecting msg/!N/+N pills from shrinking and keeping full names in tooltip', () => {
+    const el = renderSummary({
+      status: 'decoded',
+      transfer_status: null,
+      source_id: 's1',
+      message_name: 'EEC1_LongMessage',
+      total_signals: 12,
+      error_count: 2,
+      signals: [
+        {
+          name: 'DriverDemandEnginePercentTorque',
+          state: 'valid',
+          physical: 75,
+          unit: '%',
+          label: null,
+        },
+        {
+          name: 'ActualEnginePercentTorqueHighResolution',
+          state: 'valid',
+          physical: 74.5,
+          unit: '%',
+          label: null,
+        },
+        {
+          name: 'EngineCoolantTemperature',
+          state: 'valid',
+          physical: 90,
+          unit: 'C',
+          label: null,
+        },
+      ],
+    });
+
+    const sigName = el.querySelector<HTMLElement>('.sig-name')!;
+    const sigStrip = el.querySelector<HTMLElement>('.sig-strip')!;
+    const msgPill = el.querySelector<HTMLElement>('[data-testid="can-row-decode-msg"]')!;
+    const errBadge = el.querySelector<HTMLElement>('[data-testid="can-row-decode-errors"]')!;
+    const moreBadge = el.querySelector<HTMLElement>('[data-testid="can-row-decode-more"]')!;
+
+    const nameStyle = getComputedStyle(sigName);
+    expect(Number.parseFloat(nameStyle.maxInlineSize)).toBeGreaterThan(0);
+    expect(Number.parseFloat(nameStyle.maxInlineSize)).toBeLessThan(100);
+    expect(nameStyle.textOverflow).toBe('ellipsis');
+    expect(nameStyle.overflow).toBe('hidden');
+    expect(nameStyle.whiteSpace).toBe('nowrap');
+
+    const stripStyle = getComputedStyle(sigStrip);
+    expect(stripStyle.minInlineSize).toBe('0px');
+    expect(stripStyle.overflow).toBe('hidden');
+
+    expect(getComputedStyle(msgPill).flexShrink).toBe('0');
+    expect(getComputedStyle(errBadge).flexShrink).toBe('0');
+    expect(getComputedStyle(moreBadge).flexShrink).toBe('0');
+    expect(moreBadge.textContent?.trim()).toBe('+9');
+
+    const title = el.querySelector('.decode-inline')?.getAttribute('title') ?? '';
+    expect(title).toContain('DriverDemandEnginePercentTorque=75 %');
+    expect(title).toContain('ActualEnginePercentTorqueHighResolution=74.50 %');
+    expect(title).toContain('EngineCoolantTemperature=90 C');
+    expect(title).toContain('(+9)');
+    expect(title).toContain('[!2]');
+  });
 });

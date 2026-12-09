@@ -173,7 +173,7 @@ th,
 }
 
 .seg-btn:hover:not(:disabled):not([aria-pressed='true']),
-.tool-btn:hover:not(:disabled) {
+.tool-btn:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--pw-surface-muted, var(--mat-sys-surface-container));
   color: var(--mat-sys-on-surface);
 }
@@ -202,7 +202,8 @@ th,
   color: var(--pw-accent-ink, var(--mat-sys-on-secondary-container));
 }
 
-.tool-btn:disabled {
+.tool-btn:disabled,
+.tool-btn[aria-disabled='true'] {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -446,4 +447,9 @@ td {
 
 .codec-count-pill {
   margin-inline-start: 6px;
+}
+
+.decode-col {
+  max-inline-size: 460px;
+  overflow: hidden;
 }
