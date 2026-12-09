@@ -54,7 +54,7 @@ Copy the starter to another directory and build your screen there.
 | Prebuilt tools | `cp -r <tools>/gui_starter my-screen` |
 | Repository | `cp -r examples/gui_starter my-screen` |
 
-Then start the server with `--web my-screen`. It takes the directory that contains `index.html`; for the serving rules (which files are served, CSP, token), see "Reference for your own screen" in [docs/gui.md](../../docs/gui.md#reference-for-your-own-screen).
+Then start the server with `--web my-screen`. It takes the directory that contains `index.html`; for the serving rules (which files are served, CSP, token), see "Reference for your own screen" in [docs/gui-custom-screen.md](../../docs/gui-custom-screen.md#reference-for-your-own-screen).
 
 There are 3 layers, and you use only as many as you need:
 
@@ -179,4 +179,4 @@ export function readableSignal<T>(readable: Readable<T>) {
 
 - Every state is a `Readable`: a read-only value with `get()` and `subscribe(fn)`. To turn it into your framework's state (React `useSyncExternalStore`, a Vue `ref`, a Svelte store, an Angular signal and so on), convert it with `subscribe` (the signal above is an example; the package itself has no framework code).
 - For baseline `<vsil-*>` styles in Vite/bundler builds, import `@vehicle-sil/gui-client/elements.css` alongside `@vehicle-sil/gui-client/elements`.
-- To develop on a development server (Vite and others) while connected, pass `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` to `server.proxy` in `vite.config.ts` and see "Use a development server" in [docs/gui.md](../../docs/gui.md#use-a-development-server).
+- To develop on a development server (Vite and others) while connected, pass `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` to `server.proxy` in `vite.config.ts` and see "Use a development server" in [docs/gui-custom-screen.md](../../docs/gui-custom-screen.md#use-a-development-server).

@@ -8,7 +8,7 @@ Entry index for external tools, scripts, and custom screens that integrate with 
 
 Protocol v5 (`vehicle_sil_gui: 5`) requires both `instance` and `run_id` uniformly on `POST /api/stop-session`, `POST /api/time`, and `POST /api/write`.
 
-Every `/api/*` request sends `Authorization: Bearer <token>`, where the token is the part after `#token=` of the URL that `vehicle-sil-gui` prints (the `url` of `--json`); the WebSocket sends it in its first message (`auth`). A server started with `--no-auth` needs neither. A `POST` and the WebSocket also send `Origin` (the server's own origin). For a `curl` check in CI (`GET /api/dashboard`), see "Dashboard files" in [gui.md](gui.md#dashboard-files).
+Every `/api/*` request sends `Authorization: Bearer <token>`, where the token is the part after `#token=` of the URL that `vehicle-sil-gui` prints (the `url` of `--json`); the WebSocket sends it in its first message (`auth`). A server started with `--no-auth` needs neither. A `POST` and the WebSocket also send `Origin` (the server's own origin). For a `curl` check in CI (`GET /api/dashboard`), see "Dashboard files" in [gui-screens.md](gui-screens.md#dashboard-files).
 
 | Resource | Path | Contents |
 |---|---|---|
@@ -44,7 +44,7 @@ For scenario files, **validate syntax with JSON Schema, and validate against the
 | Area | Document |
 |---|---|
 | Shared YAML 1.2 Core input contract and migration | [yaml-input-contract.md](yaml-input-contract.md) |
-| Browser GUI guide, security, and custom screens | [gui.md](gui.md), [Build your own screen for the browser GUI](howto/gui-screen.md) |
+| Browser GUI guide, security, and custom screens | [gui.md](gui.md), [gui-screens.md](gui-screens.md), [gui-custom-screen.md](gui-custom-screen.md), [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | Scenarios reference and test guide | [scenario.md](scenario.md), [Write tests with scenarios](howto/scenario-tests.md) |
 | Simulation configuration and `check` | [simulation-config.md](simulation-config.md), [simulation-check.md](simulation-check.md) |
 | Running simulations (`run`, `test`, `serve`) | [simulation-run.md](simulation-run.md) |

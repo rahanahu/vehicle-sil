@@ -23,7 +23,7 @@ Each owned YAML file must declare its root format version as an exact unquoted i
 | Scenario | `vehicle_sil_scenario: 2` | [schema/scenario.schema.json](../schema/scenario.schema.json) | [scenario.md](scenario.md) |
 | Scenario template | `vehicle_sil_scenario_template: 2` | [schema/scenario-template.schema.json](../schema/scenario-template.schema.json) | [scenario.md](scenario.md#step-templates-template-vehicle_sil_scenario_template) |
 | GUI project defaults (`vehicle-sil.yaml`) | `vehicle_sil_project: 2` | [schema/project.schema.json](../schema/project.schema.json) | [gui.md](gui.md#project-configuration-vehicle-silyaml) |
-| GUI dashboard (`*.dashboard.yaml`) | `vehicle_sil_dashboard: 2` | [gui/protocol/dashboard.schema.json](../gui/protocol/dashboard.schema.json) | [gui.md](gui.md#dashboard-files) |
+| GUI dashboard (`*.dashboard.yaml`) | `vehicle_sil_dashboard: 2` | [gui/protocol/dashboard.schema.json](../gui/protocol/dashboard.schema.json) | [gui-screens.md](gui-screens.md#dashboard-files) |
 | CAN / J1939 Codec definition | `vehicle_sil_codec: 1` | [schema/codec.schema.json](../schema/codec.schema.json) | [j1939-codec.md](j1939-codec.md) |
 
 In this repository, the canonical dashboard schema is [gui/protocol/dashboard.schema.json](../gui/protocol/dashboard.schema.json); distribution templates, `get_tools.py` user workspaces, and `vehicle_sil_launch init --kind dashboard` place or reference it at `schema/dashboard.schema.json`.

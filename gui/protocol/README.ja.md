@@ -934,7 +934,7 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 
 ## ダッシュボードのファイル
 
-`GET api/dashboard?file=<configuration file>` は、設定ファイルの隣の `<name without extension>.dashboard.yaml` を読み、形を確認して JSON で返します（書き方は [docs/gui.md](../../docs/ja/gui.md) の「ダッシュボードのファイル」、JSON Schema は [dashboard.schema.json](dashboard.schema.json)）。実行がなくても読めます。
+`GET api/dashboard?file=<configuration file>` は、設定ファイルの隣の `<name without extension>.dashboard.yaml` を読み、形を確認して JSON で返します（書き方は [docs/ja/gui-screens.md](../../docs/ja/gui-screens.md#ダッシュボードのファイル) の「ダッシュボードのファイル」、JSON Schema は [dashboard.schema.json](dashboard.schema.json)）。実行がなくても読めます。
 
 | フィールド | 内容 |
 |---|---|

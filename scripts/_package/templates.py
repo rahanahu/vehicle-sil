@@ -442,7 +442,8 @@ is left untouched so local edits and links are preserved—review any local chan
 (`ln -s ../../.agents/skills/<name> .claude/skills/<name>`).
 
 Documentation: https://github.com/rahanahu/vehicle-sil/tree/v{version} (README.md, docs/howto/first-ecu.md,
-docs/simulation-run.md, docs/gui.md, docs/control-api.md, docs/ai-workflow.md, docs/ethernet-bridge.md).
+docs/simulation-run.md, docs/gui.md, docs/gui-screens.md, docs/gui-custom-screen.md, docs/control-api.md,
+docs/ai-workflow.md, docs/ethernet-bridge.md).
 """
 
 __all__ = [

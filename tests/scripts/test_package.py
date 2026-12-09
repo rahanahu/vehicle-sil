@@ -1349,15 +1349,19 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             stage / "client" / "vehicle-sil-timeline.js",
         ):
             self.assertEqual(staged_tl.read_text(encoding="utf-8"), "// fake timeline bundle\n")
-        for starter_readme in ("README.md", "README.ja.md"):
+        version = pkg_version.project_version()
+        blob_prefix = f"https://github.com/rahanahu/vehicle-sil/blob/v{version}/"
+        for starter_readme, custom_doc in (
+            ("README.md", "docs/gui-custom-screen.md"),
+            ("README.ja.md", "docs/ja/gui-custom-screen.md"),
+        ):
             starter_text = (stage / "gui_starter" / starter_readme).read_text(encoding="utf-8")
             self.assertNotIn("](../../", starter_text, f"{starter_readme} still contains broken repo-relative links")
             self.assertIn("https://github.com/rahanahu/vehicle-sil/blob/v", starter_text)
-        version = pkg_version.project_version()
-        blob_prefix = f"https://github.com/rahanahu/vehicle-sil/blob/v{version}/"
-        for client_readme, protocol_doc, gui_doc in (
-            ("README.md", "gui/protocol/README.md", "docs/gui.md"),
-            ("README.ja.md", "gui/protocol/README.ja.md", "docs/ja/gui.md"),
+            self.assertIn(f"]({blob_prefix}{custom_doc}#", starter_text)
+        for client_readme, protocol_doc, gui_doc, custom_doc in (
+            ("README.md", "gui/protocol/README.md", "docs/gui.md", "docs/gui-custom-screen.md"),
+            ("README.ja.md", "gui/protocol/README.ja.md", "docs/ja/gui.md", "docs/ja/gui-custom-screen.md"),
         ):
             staged_readme = stage / "client" / client_readme
             self.assertTrue(staged_readme.is_file(), f"missing staged client/{client_readme}")
@@ -1365,6 +1369,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             self.assertNotIn("](../", client_text, f"client/{client_readme} still contains repo-relative '../' links")
             self.assertIn(f"]({blob_prefix}{protocol_doc})", client_text)
             self.assertIn(f"]({blob_prefix}{gui_doc}", client_text)
+            self.assertIn(f"]({blob_prefix}{custom_doc}", client_text)
             self.assertIn(f"]({blob_prefix}examples/gui_client/)", client_text)
         self.assertIn("client/README.md", readme)
         self.assertIn("README.ja.md", readme)

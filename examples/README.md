@@ -79,8 +79,8 @@ Read this to build one executable per ECU and run them in one SIL Kit simulation
 | `simulation.yaml` | The configuration file that combines the 2 ECUs into one simulation. Check it with `vehicle_sil_launch check` and run it with `vehicle_sil_launch run` ([docs/simulation-config.md](../docs/simulation-config.md)). |
 | `simulation.live.yaml` | A configuration file that runs the same 2 ECUs at real-time speed until you stop them. Use it to watch and change values in the GUI (from the repository, `scripts/run-gui.py` starts the GUI with it). |
 | `simulation.two-pcs.yaml` | A configuration file that runs the same 2 ECUs split across 2 computers ([docs/howto/multi-pc.md](../docs/howto/multi-pc.md)). |
-| `simulation.dashboard.yaml` | How the browser GUI lays out the variables (see "Dashboard files" in [docs/gui.md](../docs/gui.md#dashboard-files)). |
-| `panels/rpm-bar.js` | A custom panel (plain JavaScript) placed on the dashboard (see "Custom panels" in [docs/gui.md](../docs/gui.md#custom-panels)). |
+| `simulation.dashboard.yaml` | How the browser GUI lays out the variables (see "Dashboard files" in [docs/gui-screens.md](../docs/gui-screens.md#dashboard-files)). |
+| `panels/rpm-bar.js` | A custom panel (plain JavaScript) placed on the dashboard (see "Custom panels" in [docs/gui-screens.md](../docs/gui-screens.md#custom-panels)). |
 
 ### integrate_ecus
 
@@ -148,13 +148,13 @@ Read this to build your own tool on the same API as the GUI ([gui/protocol](../g
 | `run-with-library.mjs` | Uses the client library ([gui/client](../gui/client/README.md)) bundled into one file. |
 | `variables.mjs` | Reads and writes ECU variables with the same library: starts paused, writes one variable before the first step, advances, pauses and checks the value. Needs a launcher with a Control Server. |
 
-It is not part of the CMake build (`scripts/verify-gui.py` runs it against a stand-in launcher that replays the output of the real one, and checks it). For how to use it, see "Use from tools without a screen" in [docs/gui.md](../docs/gui.md#use-from-tools-without-a-screen).
+It is not part of the CMake build (`scripts/verify-gui.py` runs it against a stand-in launcher that replays the output of the real one, and checks it). For how to use it, see "Use from tools without a screen" in [docs/gui-custom-screen.md](../docs/gui-custom-screen.md#use-from-tools-without-a-screen).
 
 ### gui_starter
 
 Read this to build your own screen, served by the GUI server (`vehicle-sil-gui --web <dir>`), with or without a framework. It is a screen of parts (`<vsil-run-controls>`, `<vsil-slider>`, `<vsil-value>` and others) that you change to your own ECU's variables, with a short script of your own for what the parts do not have. The page loads the parts and the library from the GUI server, so there is nothing to copy. Its [README](gui_starter/README.md) also explains how to use the library package (`.tgz`) with TypeScript and the framework of your choice.
 
-It is not part of the CMake build (`scripts/verify-gui.py` serves it with `--web` against a stand-in launcher that replays the output of the real one, and checks it in a browser). For how to use it, see "Build your own screen" in [docs/gui.md](../docs/gui.md#build-your-own-screen).
+It is not part of the CMake build (`scripts/verify-gui.py` serves it with `--web` against a stand-in launcher that replays the output of the real one, and checks it in a browser). For how to use it, see "Build your own screen" in [docs/gui-custom-screen.md](../docs/gui-custom-screen.md#build-your-own-screen).
 
 ### low_level
 

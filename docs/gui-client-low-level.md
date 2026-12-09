@@ -22,7 +22,7 @@ The front door (`connect()` / `createFront()`) is built directly on `createClien
 | --- | --- | --- |
 | `src/index.ts` | `@vehicle-sil/gui-client` | The public API ([Public API](#public-api) below). This entry point and `./elements` are kept compatible |
 | `src/elements/index.ts` (`dist/elements.js`, which imports `dist/index.js`) | `@vehicle-sil/gui-client/elements` | The 17 `vsil-*` custom elements, `pageIntent` (including `reset()`), `setReasonText`, and element/event types (`VsilElementContracts`, `WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`). Needs a DOM; the main entry does not import it |
-| `../timeline/vehicle-sil-timeline.js` (`timeline/vehicle-sil-timeline.mjs`) | `@vehicle-sil/gui-client/timeline` | The `<vehicle-sil-timeline>` element (when a DOM is present), named headless analysis exports (`readTimeline`, `readFaults`, `buildModel`, `modelMetadata`, `valueAt`, `isFaultActiveAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`), and element/event/model types ("Putting a timeline on your own screen" in [docs/gui.md](gui.md#putting-a-timeline-on-your-own-screen)) |
+| `../timeline/vehicle-sil-timeline.js` (`timeline/vehicle-sil-timeline.mjs`) | `@vehicle-sil/gui-client/timeline` | The `<vehicle-sil-timeline>` element (when a DOM is present), named headless analysis exports (`readTimeline`, `readFaults`, `buildModel`, `modelMetadata`, `valueAt`, `isFaultActiveAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`), and element/event/model types ("Putting a timeline on your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#putting-a-timeline-on-your-own-screen)) |
 | `types/frameworks/react.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/react` | Type-only React 18/19 JSX intrinsic element declarations derived from `AllElementContracts` (no runtime dependency on `react`) |
 | `types/frameworks/vue.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/vue` | Type-only Vue 3 `GlobalComponents` declarations derived from `AllElementContracts` (no runtime dependency on `vue`) |
 | `types/frameworks/svelte.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/svelte` | Type-only Svelte 5 `SvelteHTMLElements` declarations derived from `AllElementContracts` (no runtime dependency on `svelte`) |
@@ -280,7 +280,7 @@ The library parses each part separately.
 - In the browser and in Web Workers, do not pass `origin`: the browser sets it (a Worker's WebSocket cannot set handshake headers).
 - To replace the HTTP implementation, pass `http` (`HttpTransport`); to replace the WebSocket, pass `socket` (`SocketFactory`).
 
-For the rules the library does not enforce for you (the fields of check and start requests, whether a variable is writable, whether a value is stale), see "Rules for building a screen" in [docs/gui.md](gui.md#rules-for-building-a-screen).
+For the rules the library does not enforce for you (the fields of check and start requests, whether a variable is writable, whether a value is stale), see "Rules for building a screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#rules-for-building-a-screen).
 
 ## ECU variables
 
@@ -420,7 +420,7 @@ The `kind` of a `WriteError`:
 **Other options and state**:
 
 - A write is applied in the step at the given virtual time (`atMs`; if omitted, the next step), so it does not complete while the simulation is paused. Because `enqueue()` awaits the ECU queue barrier, you can `await client.variables.enqueue(...)`, then call `step()` / `runUntil()`, then `await queued.applied()` with zero `sleep()` calls.
-- `keepalive` (`WriteOptions.keepalive`, forwarded via `HttpRequest.keepalive` to `fetch(..., { keepalive })`) lets a release write sent from a browser `pagehide` handler outlive page unload while keeping `Authorization` and `Origin` headers. See "[Held inputs, reconnect recovery, and bus observation](gui.md#held-inputs-reconnect-recovery-and-bus-observation)" in `docs/gui.md`.
+- `keepalive` (`WriteOptions.keepalive`, forwarded via `HttpRequest.keepalive` to `fetch(..., { keepalive })`) lets a release write sent from a browser `pagehide` handler outlive page unload while keeping `Authorization` and `Origin` headers. See "[Held inputs, reconnect recovery, and bus observation](gui-custom-screen.md#held-inputs-reconnect-recovery-and-bus-observation)" in `docs/gui-custom-screen.md`.
 - `client.variables.operations` lists recent operations, including writes from other clients, but not a scenario's own writes.
 - After a run with a recorded timeline finishes (including `--speed max` runs), read `client.session.session.get()?.timelineUrl` (or `front.timelineUrl.get()`) and fetch `GET api/timeline/<run_id>` for step-accurate values across the run rather than relying on live polling.
 
@@ -610,9 +610,9 @@ The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.
 | To find | Document |
 | --- | --- |
 | Onboarding, `connect()` front door, recipes, 17 custom elements, and 5-framework setup | [gui/client/README.md](../gui/client/README.md) |
-| Which way to add your own code to the GUI: a custom panel, your own screen or a tool | "Build your own screen" in [docs/gui.md](gui.md#build-your-own-screen) |
+| Which way to add your own code to the GUI: a custom panel, your own screen or a tool | "Build your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#build-your-own-screen) |
 | How to build your own screen and have the GUI server serve it | [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | The server API (HTTP and WebSocket shapes, versioning and compatibility rules, authentication) | [gui/protocol/README.md](../gui/protocol/README.md) |
-| The rules the library does not enforce for you | "Rules for building a screen" in [docs/gui.md](gui.md#rules-for-building-a-screen) |
+| The rules the library does not enforce for you | "Rules for building a screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#rules-for-building-a-screen) |
 | Files to start your own screen from | The screen template [examples/gui_starter](../examples/gui_starter/) |
 | Examples that use the library from Node, without a screen | [examples/gui_client](../examples/gui_client/) |
