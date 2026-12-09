@@ -246,11 +246,25 @@ def _prescan_text(text: str | bytes, *, source: str | None, max_bytes: int | Non
     return clean
 
 
+def pyyaml_missing_message(what: str, *, extra_note: str | None = None) -> str:
+    """Return unified guidance when PyYAML is unavailable (e.g. under `python -S` or missing venv)."""
+    msg = (
+        f"{what} requires PyYAML ("
+        "packaged tools: run `python3 get_tools.py --setup-venv` then use `bin/vehicle-sil-control` "
+        "(or `tools/current/bin/vehicle-sil-control`); "
+        "source/direct Python: `pip install \"vehicle-sil-control[yaml]\"` or `uv sync`, and run without `-S`"
+        ")"
+    )
+    if extra_note:
+        msg = f"{msg}; {extra_note}"
+    return msg
+
+
 def _get_yaml_module(source: str | None) -> Any:
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError as exc:  # pragma: no cover - exercised under python -S without PyYAML
-        raise YamlContractError("yaml-unavailable", "YAML parsing requires PyYAML (`pip install pyyaml` or `uv sync`)", source=source) from exc
+        raise YamlContractError("yaml-unavailable", pyyaml_missing_message("YAML parsing"), source=source) from exc
     return yaml
 
 

@@ -326,6 +326,38 @@ class TestYamlContractModuleIsolationAndHelpers(unittest.TestCase):
             parse_yaml("{ -: 1 }\n")
         self.assertEqual(ctx.exception.code, "yaml-syntax")
 
+    def test_missing_pyyaml_error_under_python_S(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(PYTHON_DIR)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                (
+                    "import json; "
+                    "from vehicle_sil_control.yaml_contract import YamlContractError, parse_yaml\n"
+                    "try:\n"
+                    "    parse_yaml('a: 1\\n')\n"
+                    "except YamlContractError as exc:\n"
+                    "    print(json.dumps({'code': exc.code, 'message': exc.message}))\n"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["code"], "yaml-unavailable")
+        msg = payload["message"]
+        self.assertIn("bin/vehicle-sil-control", msg)
+        self.assertIn("tools/current/bin/vehicle-sil-control", msg)
+        self.assertIn("get_tools.py --setup-venv", msg)
+        self.assertIn('pip install "vehicle-sil-control[yaml]"', msg)
+        self.assertIn("uv sync", msg)
+        self.assertIn("-S", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

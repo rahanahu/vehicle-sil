@@ -77,13 +77,7 @@ ARCHIVE_SCHEMAS: dict[str, Path] = {
 }
 # Canonical schemas copied into schema/ of the project template archive (and during `package.py verify`).
 TEMPLATE_SCHEMAS: dict[str, Path] = {
-    "simulation.schema.json": ROOT / "schema" / "simulation.schema.json",
-    "scenario.schema.json": ROOT / "schema" / "scenario.schema.json",
-    "scenario-template.schema.json": ROOT / "schema" / "scenario-template.schema.json",
-    "run-request.schema.json": ROOT / "schema" / "run-request.schema.json",
-    "dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
-    "project.schema.json": ROOT / "schema" / "project.schema.json",
-    "codec.schema.json": ROOT / "schema" / "codec.schema.json",
+    Path(dst_rel).name: src for dst_rel, src in ARCHIVE_SCHEMAS.items()
 }
 # Official user-facing agent skills (canonical source: skills/<name>/, kept outside .agents/skills/
 # so agents developing vehicle-sil itself do not auto-load end-user skills).
