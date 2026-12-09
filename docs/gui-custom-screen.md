@@ -298,7 +298,7 @@ The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your o
 |---|---|
 | A screen that the GUI server serves (`--web`, custom panels) | `timeline/vehicle-sil-timeline.js` of the server (served without the token, as the screen's files) |
 | Prebuilt tools | `client/vehicle-sil-timeline.js`, with its types `client/vehicle-sil-timeline.d.ts` |
-| The npm package of the client library | `import '@vehicle-sil/gui-client/timeline'` (an ES module with its types; defines `<vehicle-sil-timeline>` when a DOM is present and exports headless analysis helpers `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, and `TIMELINE_MESSAGES` plus element, event, and model types) |
+| The npm package of the client library | `import '@vehicle-sil/gui-client/timeline'` (an ES module with its types; defines `<vehicle-sil-timeline>` when a DOM is present and exports headless analysis helpers `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `diffTimelines`, `earliestDivergenceMs`, `isWallClockVariable`, `WALL_CLOCK_VARIABLES`, and `TIMELINE_MESSAGES` plus element, event, and model types) |
 | Repository | `build/gui-timeline/vehicle-sil-timeline.js` and `.d.ts` (built by `npm --prefix gui/web run bundle:timeline`). The smallest page is `build/gui-timeline/example.html` |
 
 - The run of a GUI server: `src` is `/` and top-level `timeline_url` of the session summary (`front.timelineUrl` / `session.timelineUrl` in the library), or fetch the JSON directly with `await front.timeline()`. Without a script, put the element inside `<vsil-timeline>` (a part of the client library, as in `examples/gui_starter/index.html`): it fetches the timeline JSON through the authenticated client (`client.timeline()`) and assigns `data` (and `hidden`) on the inner `<vehicle-sil-timeline>`, aborts in-flight fetches and clears `data = null` when `client.timelineUrl` becomes `null`, and sets `data-timeline="missing-element"` with a one-time console warning if `<vehicle-sil-timeline>` has not been defined yet (switching to `shown` once defined). Other attributes remain yours.
@@ -319,33 +319,39 @@ Every option below can be changed after the element is on the page. The element 
 |---|---|---|---|---|
 | `src` | `src` | string | none | Address of a timeline file on the page's own server. A change loads it |
 | `file-name` | `fileName` | string | The name the server gives, else the last part of `src` | The name shown for the file |
+| `compare-src` | `compareSrc` | string (`string \| null \| undefined` on setter) | none | Address of a baseline timeline file on the same origin to overlay as a ghost comparison waveform |
+| `compare-file-name` | `compareFileName` | string (`string \| null \| undefined` on setter) | The name the server gives, else the last part of `compare-src` | The name reported for the baseline file |
 | | `data` | object or string | `null` | The file itself (its parsed JSON or its text). While it is not `null`, it is shown instead of `src` |
-| | `token` | string | The GUI's token of the tab | The token sent with `src`. A property only, so that it stays out of the page's markup |
-| | `headers` | object | `null` | More request headers sent with `src` (string values), for a file behind your own server |
+| | `compareData` | object or string | `null` | The baseline comparison file (parsed JSON or text). While not `null`, it is overlaid instead of `compareSrc` |
+| | `token` | string | The GUI's token of the tab | The token sent with `src` and `compareSrc`. A property only, so that it stays out of the page's markup |
+| | `headers` | object | `null` | More request headers sent with `src` and `compareSrc` (string values), for a file behind your own server |
 | `lang` | `lang` | `'en'`, `'ja'`, or a language in `messages` | The browser's language, else `'en'` | The language of the texts (attribute and JS property) |
 | | `messages` | object | `null` | Texts to add or change: `{ <language>: { <key>: <text or function> } }`, with the keys of `VehicleSilTimeline.MESSAGES.en` (on `globalThis` once the script is loaded; the source is `gui/timeline/src/messages.ts`). A language here can be named in `lang`. A key it lacks comes in English |
 | `cursor` | `cursor` | number (ms) | none | The cursor time |
 | `step` | `step` | number | none | The chosen step (its `index`): marked on the chart and in the table, and shown |
 | `from`, `to` | `from`, `to` | number (ms) | Around the failure, else the whole run | The part of the run shown |
+| `divergence-at` | `divergenceAt` | number (ms) | `null` | Draws a dash-dot divergence marker at the given virtual timestamp (`>= 0`) and enables the **Show divergence** toolbar button |
 | `variables` | `variables` | Names separated by commas or spaces; an array of strings | All | The lanes to draw, in this order: a variable name, or a prefix ending in `*`. Without it, the inputs of the scenario come first, then the others |
 | | `labels` | object | `null` | A label for a variable, by its name, shown in its lane above the name |
 | `hide` | `hide` | Words separated by spaces (or commas) | none | The parts to leave out: `header`, `summary`, `toolbar`, `help`, `steps` (the lane of the steps), `events` (the ECU events strip and drawer), `can` (the CAN frames drawer), `faults` (the fault bands, Faults strip, summary, and drawer), `readout`, `legend`, `tables` |
 | `compact` | `compact` | boolean (presence enables; `compact="false"` disables and removes the attribute) | off | Narrower lane heads, lower number lanes and smaller text, for a small box |
 | `theme` | `theme` | `light`, `dark`, `auto` | `auto` | The colours. `auto` takes the `color-scheme` of the page around the element: with `light dark` (as the sample screens and the timeline page declare), the browser's light or dark setting; where the page declares none, light |
 
-The getters of `cursor`, `step`, `from` and `to` return what the element shows now, also after the user has changed it. The methods are `reload()` (loads `src` again), `jumpToFailure(options?)` (jumps to the failure timestamp, pins the cursor, selects the failed step, preserves current zoom span by default when zoomed in, or frames an explicit `leadMs` / `trailMs` window around failure without writing sticky `from`/`to`), `focusStep(index, options?)` (focuses a 1-based step index, pins the cursor to its virtual timestamp, and preserves the viewport when `{ preserveZoom: true }`), `resetView()` (shows the whole run), `pan(fraction)` (shifts the view horizontally by a fraction of its span), `zoomOut()` (widens the view around its midpoint), `pinCursor(atMs)` (clamps and pins the cursor at `atMs`, panning into view if needed, and emits `cursorchange`), and `unpinCursor()` (clears a pinned cursor and any `Δt` reference). When `variables` is set, the element hides its built-in participant checkboxes so host-managed filters never conflict.
+The getters of `cursor`, `step`, `from` and `to` return what the element shows now, also after the user has changed it. Read-only getters `loadedTimeline` and `loadedCompareTimeline` return the parsed primary and baseline `TimelineDocument` objects currently loaded (or `null`) so hosts can run `diffTimelines()` / `earliestDivergenceMs()` without a second fetch. The methods are `reload()` (loads `src` — and `compareSrc`, if set — again), `jumpToFailure(options?)` (jumps to the failure timestamp, pins the cursor, selects the failed step, preserves current zoom span by default when zoomed in, or frames an explicit `leadMs` / `trailMs` window around failure without writing sticky `from`/`to`), `focusStep(index, options?)` (focuses a 1-based step index, pins the cursor to its virtual timestamp, and preserves the viewport when `{ preserveZoom: true }`), `resetView()` (shows the whole run), `pan(fraction)` (shifts the view horizontally by a fraction of its span), `zoomOut()` (widens the view around its midpoint), `pinCursor(atMs)` (clamps and pins the cursor at `atMs`, panning into view if needed, and emits `cursorchange`), and `unpinCursor()` (clears a pinned cursor and any `Δt` reference). When `variables` is set, the element hides its built-in participant checkboxes so host-managed filters never conflict.
 
 | Event | When | `detail` |
 |---|---|---|
 | `load` | A file is shown | `{ file, manual, scenario, status, start, end, recordedTo, stepCount, eventCount, canFrameCount, failure, variables, faults }` (`status` as the file writes it; `start` and `end`: the whole run in ms; `variables`: metadata including `relatedToFailure` and `changedNearFailure`; `faults`: parsed `faults[]` entries, empty when absent) |
 | `error` | A file cannot be shown. The element shows the reason too | `{ message, status }` (`status`: the HTTP status, or `null`) |
+| `compareload` | A baseline comparison file is loaded and overlaid | `{ file }` |
+| `compareerror` | A baseline comparison file cannot be shown (the primary timeline stays visible and the reason appears in the dedicated comparison alert) | `{ message, status }` (`status`: the HTTP status, or `null`) |
 | `cursorchange` | The user moves or pins the cursor (the pointer, the arrow keys, jump methods) | `{ cursor }` |
 | `stepselect` | The user chooses a step (on the chart, its number in the table, or `jumpToFailure()` / `focusStep()`) | `{ step }` |
 | `viewchange` | The user zooms or moves the view (including `jumpToFailure()`, `focusStep()`, `resetView()`, `pan()`, `zoomOut()`) | `{ from, to }` |
 | `variablehide` | The user clicks a variable lane's hide (`×`) button (bubbles, cancelable; call `preventDefault()` when the host manages `variables`) | `{ variable }` |
 | `opencan` | The user activates a fault bar in the **Faults** strip or clicks **Open CAN** in the **Communication faults** drawer (pins cursor at fault start; standalone `page.js` navigates to `../can?timeline=api/timeline/<run_id>&at=<ms>` for same-origin `/api/timeline/<id>` sources) | `{ atMs, fault }` |
 
-- The events are `CustomEvent`. `load` and `error` do not bubble; the others do.
+- The events are `CustomEvent`. `load`, `error`, `compareload`, and `compareerror` do not bubble; the others do.
 - A change made through a property or an attribute raises no event. So a screen can keep two timelines, or a timeline and its own chart, in step without a loop: `a.addEventListener('viewchange', (e) => Object.assign(b, e.detail));`.
 - Size: the element is a block as wide as its container and as high as its contents. Give it a height (`max-height`, for example) and it scrolls inside.
 - The slot `actions` puts your own buttons at the right of its header (the timeline page puts **Open a file** there).
@@ -358,7 +364,7 @@ Its look is inside its shadow root: the CSS of your page does not reach in, and 
 | `--vst-bg`, `--vst-panel`, `--vst-fg`, `--vst-muted`, `--vst-border`, `--vst-grid` | The background, the panels, the text, the lines |
 | `--vst-sent`, `--vst-seen`, `--vst-base`, `--vst-true` | The values the scenario sent, the values seen, the base of a line, a true bool |
 | `--vst-ok`, `--vst-ok-fill`, `--vst-ok-bg`, `--vst-bad`, `--vst-bad-fill`, `--vst-bad-bg`, `--vst-warn`, `--vst-warn-fill`, `--vst-warn-bg`, `--vst-neutral`, `--vst-neutral-fill` | Passed, failed, warnings, and steps without a result |
-| `--vst-unrecorded`, `--vst-e0`, `--vst-e1`, `--vst-e2`, `--vst-cursor`, `--vst-selection` | The time after the record, the states of an enum, the cursor, a selection |
+| `--vst-unrecorded`, `--vst-e0`, `--vst-e1`, `--vst-e2`, `--vst-cursor`, `--vst-divergence`, `--vst-selection` | The time after the record, the states of an enum, the cursor, the earliest-divergence marker, a selection |
 
 In Angular, allow the element with `CUSTOM_ELEMENTS_SCHEMA`, import the script once, and bind properties to signals and events to methods. The working model is `gui/web/src/app/run/timeline-view.ts` (the **Show the timeline here** of the sample screens, which imports the script when it is first shown):
 

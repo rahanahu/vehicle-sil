@@ -1,4 +1,4 @@
-import { fmtMs, fmtValue } from './format.ts';
+import { fmtMs, fmtNum, fmtValue } from './format.ts';
 import { faultDirectionWord, faultEndReasonWord, faultPlacementWord, t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import {
@@ -39,8 +39,8 @@ export function makeScale(t0: number, t1: number, width: number): Scale {
 }
 
 /** The view when the page opens: pre-failure lead-in (~80% pre-failure / ~20% tail) respecting recordedTo, or all. */
-export function initialView(model: TimelineModel): TimelineView {
-  const [d0, d1] = model.domain;
+export function initialView(model: TimelineModel, domainOverride?: TimelineView): TimelineView {
+  const [d0, d1] = domainOverride ?? model.domain;
   const f = model.failure;
   if (!f || !isNum(f.at)) return [d0, d1];
   const start = f.step && isNum(f.step.start_ms) ? Math.min(f.step.start_ms, f.at) : f.at;
@@ -73,7 +73,12 @@ export function panView(
 }
 
 /** View for a step; caps failed steps at recordedTo so unrecorded tails do not dominate. */
-export function stepViewFor(model: TimelineModel, st: RawStep): TimelineView {
+export function stepViewFor(
+  model: TimelineModel,
+  st: RawStep,
+  domainOverride?: TimelineView,
+): TimelineView {
+  const [d0, d1] = domainOverride ?? model.domain;
   const from = st.start_ms as number;
   const stepFail = stepFailureOf(st);
   const failAt =
@@ -88,17 +93,17 @@ export function stepViewFor(model: TimelineModel, st: RawStep): TimelineView {
     const right = Math.max(failAt, model.recordedTo ?? failAt);
     const span = Math.max(
       right - Math.min(from, failAt),
-      (model.domain[1] - model.domain[0]) * 0.2,
+      (d1 - d0) * 0.2,
       (model.timeStep ?? 1) * 4,
     );
-    const t0 = Math.max(model.domain[0], Math.min(from - span * 0.3, failAt - span * 0.8));
-    const t1 = Math.min(model.domain[1], right + span * 0.15);
+    const t0 = Math.max(d0, Math.min(from - span * 0.3, failAt - span * 0.8));
+    const t1 = Math.min(d1, right + span * 0.15);
     return [t0, Math.max(t1, t0 + 1e-9)];
   }
   const ends = [st.end_ms, st.at_ms, isObject(st.watch) ? st.watch.to_ms : null].filter(isNum);
   const to = Math.max(from, ...ends);
   const pad = Math.max((to - from) * 0.25, (model.timeStep ?? 1) * 3);
-  return [Math.max(model.domain[0], from - pad), Math.min(model.domain[1], to + pad)];
+  return [Math.max(d0, from - pad), Math.min(d1, to + pad)];
 }
 
 /** View for jumping to the failure: honors explicit leadMs/trailMs, or preserves zoom span (~80% pre-failure) when zoomed in. */
@@ -106,10 +111,12 @@ export function failureJumpView(
   model: TimelineModel,
   currentView: TimelineView | null,
   optionsOrPreserve: boolean | VehicleSilTimelineFocusOptions = true,
+  domainOverride?: TimelineView,
 ): TimelineView {
   const f = model.failure;
-  if (!f || !isNum(f.at)) return currentView ?? model.domain;
-  const [d0, d1] = model.domain;
+  const dom = domainOverride ?? model.domain;
+  if (!f || !isNum(f.at)) return currentView ?? dom;
+  const [d0, d1] = dom;
   const opts: VehicleSilTimelineFocusOptions = isObject(optionsOrPreserve)
     ? (optionsOrPreserve as VehicleSilTimelineFocusOptions)
     : { preserveZoom: optionsOrPreserve !== false };
@@ -137,7 +144,7 @@ export function failureJumpView(
     }
     return [t0, Math.max(t1, t0 + 1e-9)];
   }
-  return initialView(model);
+  return initialView(model, dom);
 }
 
 /** View for focusing a step: preserves viewport when already visible (including whole-run zoom) if preserveZoom is true. */
@@ -146,9 +153,11 @@ export function stepFocusView(
   st: RawStep | null | undefined,
   currentView: TimelineView | null,
   preserveZoom = false,
+  domainOverride?: TimelineView,
 ): TimelineView {
-  if (!st || !isNum(st.start_ms)) return currentView ?? model.domain;
-  const [d0, d1] = model.domain;
+  const dom = domainOverride ?? model.domain;
+  if (!st || !isNum(st.start_ms)) return currentView ?? dom;
+  const [d0, d1] = dom;
   const domainSpan = d1 - d0;
   const curSpan = currentView ? currentView[1] - currentView[0] : domainSpan;
   const stepFail = stepFailureOf(st);
@@ -169,7 +178,7 @@ export function stepFocusView(
     if (leftOk && rightOk) return [currentView[0], currentView[1]];
   }
   if (st.status === 'failed' && model.failure && model.failure.step?.index === st.index) {
-    return failureJumpView(model, currentView, preserveZoom);
+    return failureJumpView(model, currentView, preserveZoom, dom);
   }
   if (preserveZoom && currentView && curSpan > 0 && curSpan < domainSpan * 0.98) {
     let t0 = target - curSpan * 0.5;
@@ -183,7 +192,7 @@ export function stepFocusView(
     }
     return [t0, Math.max(t1, t0 + 1e-9)];
   }
-  return stepViewFor(model, st);
+  return stepViewFor(model, st, dom);
 }
 
 /** Conservative rendered width in px for SVG labels (ASCII vs wide/CJK characters). */
@@ -563,6 +572,79 @@ export function readoutText(
   return tr('readout.notApplied', { value, has });
 }
 
+function formatCompareScalar(
+  res: ValueAtResult | null | undefined,
+  info: RawVariable | null | undefined,
+  tr: Translator,
+): string {
+  if (!res) return '—';
+  if (res.missing) return tr('readout.compareMissing');
+  if (res.value === undefined) return '?';
+  const base = fmtValue(res.value, info);
+  if (res.state === 'not-applied') return `${base}${tr('state.notAppliedSuffix')}`;
+  if (res.state === 'not-known') return `${base}${tr('state.notKnownSuffix')}`;
+  return base;
+}
+
+function isNumericVariableInfo(info?: RawVariable | null): boolean {
+  return !info || (info.type !== 'bool' && info.type !== 'enum');
+}
+
+/**
+ * Formats one series ('sent' or 'seen') cursor readout when comparing a baseline (`before`) against
+ * the primary timeline (`after`). Identical values reuse `readoutText()`; differences format as
+ * `<word> <before> → <after> (Δ <diff>)` for numeric values and `<word> <before> → <after>` for
+ * discrete, missing, or type-mismatched values.
+ */
+export function compareReadoutText(
+  source: string,
+  after: ValueAtResult | null,
+  before: ValueAtResult | null,
+  afterInfo?: RawVariable | null,
+  beforeInfo?: RawVariable | null,
+  tr: Translator = t,
+): string | null {
+  if (!after && !before) return null;
+  if (after && before) {
+    const bothMissing = Boolean(after.missing && before.missing);
+    const sameValue =
+      !after.missing &&
+      !before.missing &&
+      after.value !== undefined &&
+      before.value !== undefined &&
+      typeof after.value === typeof before.value &&
+      after.value === before.value &&
+      (after.state ?? null) === (before.state ?? null);
+    if (bothMissing || sameValue) {
+      return readoutText(source, after, afterInfo, tr);
+    }
+  }
+  const word = tr(`word.${source}`);
+  const beforeStr = formatCompareScalar(before, beforeInfo, tr);
+  const afterStr = formatCompareScalar(after, afterInfo, tr);
+  if (
+    before &&
+    after &&
+    !before.missing &&
+    !after.missing &&
+    isNum(before.value) &&
+    isNum(after.value) &&
+    isNumericVariableInfo(beforeInfo) &&
+    isNumericVariableInfo(afterInfo)
+  ) {
+    const diff = Number((after.value - before.value).toPrecision(6));
+    const normalized = diff === 0 ? 0 : diff;
+    const sign = normalized > 0 ? '+' : '';
+    return tr('readout.compareDelta', {
+      word,
+      before: beforeStr,
+      after: afterStr,
+      delta: `${sign}${fmtNum(normalized)}`,
+    });
+  }
+  return tr('readout.compare', { word, before: beforeStr, after: afterStr });
+}
+
 export interface WriteWordsResult {
   heading: string;
   explain: string;
@@ -598,11 +680,31 @@ export function writeWords(
   return { heading: tr('writes.heading', { at: fmtMs(at) }), explain, cause };
 }
 
-/** The value range of a numeric lane: the declared min and max, or (fit) the values with some room. */
-export function laneRange(v: VariableModel, fit?: boolean): [number, number] {
+/** The value range of a numeric lane: the declared min and max (expanded if compareV exceeds them), or (fit) the values with some room. */
+export function laneRange(
+  v: VariableModel,
+  fit?: boolean,
+  compareV: VariableModel | null = null,
+): [number, number] {
   const info = v.info;
-  if (!fit && isNum(info.min) && isNum(info.max) && info.max > info.min)
-    return [info.min, info.max];
+  if (!fit && isNum(info.min) && isNum(info.max) && info.max > info.min) {
+    let lo = info.min;
+    let hi = info.max;
+    if (compareV) {
+      const takeCompare = (x: unknown) => {
+        if (isNum(x)) {
+          lo = Math.min(lo, x);
+          hi = Math.max(hi, x);
+        }
+      };
+      for (const s of [compareV.written, compareV.sampled]) {
+        if (!s) continue;
+        s.v.forEach(takeCompare);
+        if (s.base) s.base.forEach(takeCompare);
+      }
+    }
+    return [lo, hi];
+  }
   let lo = Infinity;
   let hi = -Infinity;
   const take = (x: unknown) => {
@@ -611,7 +713,7 @@ export function laneRange(v: VariableModel, fit?: boolean): [number, number] {
       hi = Math.max(hi, x);
     }
   };
-  for (const s of [v.written, v.sampled]) {
+  for (const s of [v.written, v.sampled, compareV?.written, compareV?.sampled]) {
     if (!s) continue;
     s.v.forEach(take);
     if (s.base) s.base.forEach(take);
@@ -650,10 +752,10 @@ export function laneRange(v: VariableModel, fit?: boolean): [number, number] {
  * Whether a numeric lane starts scaled to its values: when the values use less than a fifth of the declared
  * range (min to max), a lane in the declared range would show a flat line. The lane's button switches.
  */
-export function defaultFit(v: VariableModel): boolean {
+export function defaultFit(v: VariableModel, compareV: VariableModel | null = null): boolean {
   const info = v.info;
   if (!(isNum(info.min) && isNum(info.max) && info.max > info.min)) return true;
-  const [lo, hi] = laneRange(v, true);
+  const [lo, hi] = laneRange(v, true, compareV);
   return hi - lo < (info.max - info.min) / 5;
 }
 

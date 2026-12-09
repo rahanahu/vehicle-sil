@@ -1,5 +1,6 @@
 export type {
   VehicleSilTimelineAttributes,
+  VehicleSilTimelineCompareLoadDetail,
   VehicleSilTimelineComparison,
   VehicleSilTimelineContract,
   VehicleSilTimelineElement,
@@ -76,6 +77,7 @@ export const SVG = 'http://www.w3.org/2000/svg';
 export const LANE_NUMBER_HEIGHT = 76;
 export const COMPACT_NUMBER_HEIGHT = 44;
 export const BAND_HEIGHT = 24;
+export const COMPARE_BAND_EXTRA = 6;
 export const STRIP_HEIGHT = 16;
 export const STEP_ROW = 22;
 export const FAULT_ROW = 20;

@@ -1,4 +1,5 @@
 import { expectedAt } from './bands.ts';
+import { effectiveDomain } from './context.ts';
 import type { TimelineContext } from './context.ts';
 import { h, s } from './dom.ts';
 import {
@@ -21,6 +22,7 @@ import {
 } from './format.ts';
 import { faultDirectionWord, faultEndReasonWord, faultPlacementWord } from './i18n.ts';
 import {
+  compareReadoutText,
   failureJumpView,
   faultDirectionClass,
   faultEffectiveText,
@@ -315,13 +317,31 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
     '--cursor-room',
     `${Math.max(0, Math.floor((right ? scale.width - x : x) - 8))}px`,
   );
+  const cm = st.compareModel;
   for (const { el, hoverValue, hoverExpect, v } of st.readouts) {
     const parts: string[] = [];
     const end = m.recordedTo;
     const w = valueAt(v.written, at, end, v.gaps.written);
     const sv = valueAt(v.sampled, at, end, v.gaps.sampled);
-    if (w) parts.push(readoutText('sent', w, v.info, c.t));
-    if (sv) parts.push(readoutText('seen', sv, v.info, c.t));
+    const compareV = cm?.byName.get(v.name) ?? null;
+    if (cm && compareV) {
+      const cRec = cm.recordedTo;
+      const cw =
+        compareV.written && !(isNum(cRec) && at > cRec)
+          ? valueAt(compareV.written, at, cRec, compareV.gaps.written)
+          : null;
+      const csv =
+        compareV.sampled && !(isNum(cRec) && at > cRec)
+          ? valueAt(compareV.sampled, at, cRec, compareV.gaps.sampled)
+          : null;
+      const sentText = compareReadoutText('sent', w, cw, v.info, compareV.info, c.t);
+      const seenText = compareReadoutText('seen', sv, csv, v.info, compareV.info, c.t);
+      if (sentText) parts.push(sentText);
+      if (seenText) parts.push(seenText);
+    } else {
+      if (w) parts.push(readoutText('sent', w, v.info, c.t));
+      if (sv) parts.push(readoutText('seen', sv, v.info, c.t));
+    }
     const values = parts.join(' · ');
     const exp = expectedAt(v, at, sv, c.t);
     const full = exp ? (values ? `${values} · ${exp.text}` : exp.text) : values;
@@ -436,6 +456,20 @@ export function renderChart(c: TimelineContext): void {
         })
       : '';
   }
+  const compareNote = c.$('compare-note');
+  if (compareNote) {
+    const cm = c.state.compareModel;
+    const onlyInCompare = cm
+      ? cm.vars.filter((cv) => !m.byName.has(cv.name)).map((cv) => cv.name)
+      : [];
+    compareNote.hidden = onlyInCompare.length === 0;
+    compareNote.textContent = onlyInCompare.length
+      ? c.t('compare.baselineOnlyVars', {
+          count: onlyInCompare.length,
+          names: onlyInCompare.slice(0, 5).join(', ') + (onlyInCompare.length > 5 ? ', …' : ''),
+        })
+      : '';
+  }
   if (inputs.length) {
     if (groups) children.push(h('div', { class: 'group', text: c.t('chart.inputs') }));
     children.push(...inputs.map((v) => variableLane(c, m, v, scale, redraw)));
@@ -504,19 +538,25 @@ export function renderChart(c: TimelineContext): void {
   );
   const detailsEl = c.$('step-details');
   if (detailsEl) delete detailsEl.dataset['step'];
+  const dom = effectiveDomain(c);
   const rangeEl = c.$('range');
   if (rangeEl) {
     rangeEl.textContent = c.t('chart.showing', {
       from: fmtMs(scale.t0),
       to: fmtMs(scale.t1),
-      start: fmtMs(m.domain[0]),
-      end: fmtMs(m.domain[1]),
+      start: fmtMs(dom[0]),
+      end: fmtMs(dom[1]),
     });
   }
   const showFailureBtn = c.$('show-failure');
   if (showFailureBtn) showFailureBtn.hidden = !(m.failure && isNum(m.failure.at));
-  const atLeft = scale.t0 <= m.domain[0] + 1e-6;
-  const atRight = scale.t1 >= m.domain[1] - 1e-6;
+  const showDivergenceBtn = c.$('show-divergence');
+  if (showDivergenceBtn) {
+    const divAt = c.options.divergenceAt;
+    showDivergenceBtn.hidden = !(divAt !== null && isNum(divAt) && divAt >= 0);
+  }
+  const atLeft = scale.t0 <= dom[0] + 1e-6;
+  const atRight = scale.t1 >= dom[1] - 1e-6;
   const panLeftBtn = c.$<HTMLButtonElement>('pan-left');
   if (panLeftBtn) panLeftBtn.disabled = atLeft;
   const panRightBtn = c.$<HTMLButtonElement>('pan-right');
@@ -547,7 +587,7 @@ export function renderAll(c: TimelineContext): void {
 export function setView(c: TimelineContext, view: TimelineView, noDraw?: boolean): void {
   const m = c.state.model;
   if (!m) return;
-  const [d0, d1] = m.domain;
+  const [d0, d1] = effectiveDomain(c);
   let [t0, t1] = view;
   t0 = Math.max(d0, t0);
   t1 = Math.min(d1, t1);
@@ -575,9 +615,10 @@ export function showStep(
   c.state.step = st ? st.index : null;
   syncStepSelection(c);
   if (st && isNum(st.start_ms) && c.state.model) {
+    const dom = effectiveDomain(c);
     const next = options?.preserveZoom
-      ? stepFocusView(c.state.model, st, c.state.view, true)
-      : stepViewFor(c.state.model, st);
+      ? stepFocusView(c.state.model, st, c.state.view, true, dom)
+      : stepViewFor(c.state.model, st, dom);
     setView(c, next);
   } else {
     renderChart(c);
@@ -595,7 +636,12 @@ export function jumpToFailureImpl(
   const f = m?.failure;
   if (!m || !f || !isNum(f.at)) return false;
   const targetAt = f.at;
-  const next = failureJumpView(m, c.state.view, options ?? { preserveZoom: true });
+  const next = failureJumpView(
+    m,
+    c.state.view,
+    options ?? { preserveZoom: true },
+    effectiveDomain(c),
+  );
   const targetStep = f.step ? f.step.index : null;
   const stepChanged = targetStep !== c.state.step;
   const cursorChanged = targetAt !== c.state.cursor;
@@ -611,6 +657,31 @@ export function jumpToFailureImpl(
   if (cursorChanged) c.emit('cursorchange', { cursor: c.state.cursor });
   if (stepChanged) c.emit('stepselect', { step: c.state.step });
   return true;
+}
+
+/** Zooms around `divergenceAt` (clamped to effectiveDomain) and pins the cursor there. */
+export function jumpToDivergenceImpl(c: TimelineContext): boolean {
+  const m = c.state.model;
+  const at = c.options.divergenceAt;
+  if (!m || at === null || !isNum(at) || at < 0) return false;
+  const [d0, d1] = effectiveDomain(c);
+  const clamped = Math.min(d1, Math.max(d0, at));
+  const domainSpan = Math.max(0, d1 - d0);
+  const half = Math.max(20, domainSpan * 0.1, (m.timeStep ?? 1) * 4);
+  let t0 = clamped - half;
+  let t1 = clamped + half;
+  if (t1 - t0 >= domainSpan) {
+    t0 = d0;
+    t1 = d1;
+  } else if (t0 < d0) {
+    t0 = d0;
+    t1 = Math.min(d1, d0 + half * 2);
+  } else if (t1 > d1) {
+    t1 = d1;
+    t0 = Math.max(d0, d1 - half * 2);
+  }
+  setView(c, [t0, Math.max(t1, t0 + 1e-9)]);
+  return pinCursorImpl(c, clamped);
 }
 
 /** Focuses a step by index, pinning cursor to its virtual timestamp and optionally preserving zoom. */
@@ -648,7 +719,8 @@ export function focusStepImpl(
     c.state.pinnedCursor = targetAt;
   }
   syncStepSelection(c);
-  if (isNum(st.start_ms)) setView(c, stepFocusView(m, st, c.state.view, preserve));
+  if (isNum(st.start_ms))
+    setView(c, stepFocusView(m, st, c.state.view, preserve, effectiveDomain(c)));
   else renderChart(c);
   if (cursorChanged) c.emit('cursorchange', { cursor: c.state.cursor });
   if (stepChanged) c.emit('stepselect', { step: c.state.step });
@@ -680,7 +752,7 @@ export function focusClusterImpl(
   if (inView) {
     renderChart(c);
   } else {
-    const [d0, d1] = m.domain;
+    const [d0, d1] = effectiveDomain(c);
     let t0 = clusterAt - span * 0.5;
     let t1 = t0 + span;
     if (t0 < d0) {
@@ -712,7 +784,7 @@ export function pinCursorImpl(
 ): boolean {
   const m = c.state.model;
   if (!m || !isNum(atMs) || !c.state.view) return false;
-  const [d0, d1] = m.domain;
+  const [d0, d1] = effectiveDomain(c);
   const clamped = Math.min(d1, Math.max(d0, atMs));
   const prevCursor = c.state.cursor;
   const wasPinned = c.state.pinned;
@@ -1147,7 +1219,7 @@ export function attachChartPointer(c: TimelineContext): void {
       if (Math.abs(dx) > 2) {
         const span = panOrigin[1] - panOrigin[0];
         const delta = -(dx / Math.max(1, c.state.width)) * span;
-        setView(c, panView(c.state.model.domain, panOrigin, delta));
+        setView(c, panView(effectiveDomain(c), panOrigin, delta));
       }
       return;
     }
@@ -1273,7 +1345,7 @@ export function attachChartPointer(c: TimelineContext): void {
       if (savedShift && savedOrigin) {
         const span = savedOrigin[1] - savedOrigin[0];
         const delta = -(dx / Math.max(1, c.state.width)) * span;
-        setView(c, panView(c.state.model.domain, savedOrigin, delta));
+        setView(c, panView(effectiveDomain(c), savedOrigin, delta));
       } else {
         const scale = makeScale(c.state.view[0], c.state.view[1], c.state.width);
         setView(c, [scale.t(Math.min(x, savedDown)), scale.t(Math.max(x, savedDown))]);
@@ -1340,7 +1412,7 @@ export function attachChartPointer(c: TimelineContext): void {
       }
       return;
     }
-    if (plotOf(e.target)) setView(c, c.state.model.domain);
+    if (plotOf(e.target)) setView(c, effectiveDomain(c));
   });
 }
 
@@ -1395,8 +1467,11 @@ export function attachControls(c: TimelineContext): void {
   c.$('show-failure')?.addEventListener('click', () =>
     jumpToFailureImpl(c, { preserveZoom: true }),
   );
+  c.$('show-divergence')?.addEventListener('click', () => {
+    jumpToDivergenceImpl(c);
+  });
   c.$('show-all')?.addEventListener('click', () => {
-    if (c.state.model) setView(c, c.state.model.domain);
+    if (c.state.model) setView(c, effectiveDomain(c));
   });
   c.$('zoom-out')?.addEventListener('click', () => {
     if (!c.state.view) return;
@@ -1407,12 +1482,12 @@ export function attachControls(c: TimelineContext): void {
   c.$('pan-left')?.addEventListener('click', () => {
     if (!c.state.model || !c.state.view) return;
     const span = c.state.view[1] - c.state.view[0];
-    setView(c, panView(c.state.model.domain, c.state.view, -span * 0.25));
+    setView(c, panView(effectiveDomain(c), c.state.view, -span * 0.25));
   });
   c.$('pan-right')?.addEventListener('click', () => {
     if (!c.state.model || !c.state.view) return;
     const span = c.state.view[1] - c.state.view[0];
-    setView(c, panView(c.state.model.domain, c.state.view, span * 0.25));
+    setView(c, panView(effectiveDomain(c), c.state.view, span * 0.25));
   });
   c.$('unpin-cursor')?.addEventListener('click', () => {
     c.state.pinned = false;

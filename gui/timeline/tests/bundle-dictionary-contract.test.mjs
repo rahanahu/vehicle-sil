@@ -58,6 +58,8 @@ test('the one file is what the sources make, gives the same functions and CSS, a
     'decodeJ1939Id',
     'filterCanFrames',
     'filterEcuEvents',
+    'diffTimelines',
+    'earliestDivergenceMs',
     'TIMELINE_MESSAGES',
   ]) {
     assert.match(esm, new RegExp(`\\b${name}\\b`), `ESM bundle exports ${name}`);
@@ -252,11 +254,25 @@ test('the types (vehicle-sil-timeline.d.ts) name every option of the element, an
     types.indexOf('export interface VehicleSilTimelineElement'),
     types.indexOf('  addEventListener<'),
   );
-  const typed = [...element.matchAll(/^ {2}(\w+)(?:\(\))?: /gm)].map((m) => m[1]);
+  const typed = [...element.matchAll(/^ {2}(?:readonly |get )?(\w+)(?:\(\))?: /gm)].map(
+    (m) => m[1],
+  );
   assert.deepEqual(
     typed.sort(),
-    [...options, ...properties, 'reload', 'resetView', 'zoomOut', 'unpinCursor', 'download'].sort(),
+    [
+      ...options,
+      ...properties,
+      'loadedTimeline',
+      'loadedCompareTimeline',
+      'reload',
+      'resetView',
+      'zoomOut',
+      'unpinCursor',
+      'download',
+    ].sort(),
   );
+  assert.match(element, /^ {2}set compareSrc\(value: string \| null \| undefined\);/m);
+  assert.match(element, /^ {2}set compareFileName\(value: string \| null \| undefined\);/m);
   // Additive methods and events are declared on VehicleSilTimelineElement / VehicleSilTimelineEventMap
   assert.match(types, /^ {2}jumpToFailure\(options\?: VehicleSilTimelineFocusOptions\): boolean;/m);
   assert.match(
@@ -265,6 +281,8 @@ test('the types (vehicle-sil-timeline.d.ts) name every option of the element, an
   );
   assert.match(types, /^ {2}pan\(fraction: number\): void;/m);
   assert.match(types, /^ {2}pinCursor\(atMs: number\): boolean;/m);
+  assert.match(types, /^ {2}compareload: CustomEvent<VehicleSilTimelineCompareLoadDetail>;/m);
+  assert.match(types, /^ {2}compareerror: CustomEvent<VehicleSilTimelineErrorDetail>;/m);
   assert.match(types, /^ {2}variablehide: CustomEvent<\{ variable: string \}>;/m);
   assert.match(types, /^ {2}opencan: CustomEvent<VehicleSilTimelineOpenCanDetail>;/m);
   // HTML attributes and JS properties declare boolean-attr compact and lang.
