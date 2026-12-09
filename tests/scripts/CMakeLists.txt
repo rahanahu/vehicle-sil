@@ -45,6 +45,12 @@ if(VEHICLE_SIL_J1939_CODEGEN_PYTHON)
   add_test(NAME scripts.package
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_package.py)
   set_tests_properties(scripts.package PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
+  add_test(NAME scripts.package_version
+           COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_package_version.py)
+  set_tests_properties(scripts.package_version PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
+  add_test(NAME scripts.package_archives
+           COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_package_archives.py)
+  set_tests_properties(scripts.package_archives PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
   add_test(NAME scripts.benchmark_vtime
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_benchmark_vtime.py)
   set_tests_properties(scripts.benchmark_vtime PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
