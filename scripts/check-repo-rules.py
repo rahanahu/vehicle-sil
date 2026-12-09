@@ -37,6 +37,9 @@ Checks:
      'USERPROFILE' in the same scope (Windows Path.home() reads USERPROFILE).
  12. test-min-scaled-cap: tests/**/*.py and gui/server/tests/**/*.py do not
      cap scaled(...)/scaled_timeout(...) inside min(scaled(...), cap).
+ 13. py-duplicate-def: tracked Python files (excluding external/) do not
+     redefine sibling functions/methods with the same name in the same
+     statement list (ignoring @overload, .setter, and .deleter).
 
 Each problem is one line, "<path>: <code>: <message>". Exit codes: 0 ok,
 1 problem found, 2 usage error. Requires Python 3.11+ (standard library only).
@@ -48,6 +51,7 @@ import argparse
 import ast
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -1091,6 +1095,90 @@ def check_test_min_scaled_cap(root: Path) -> list[str]:
     return problems
 
 
+_SKIP_PY_PARTS = frozenset({".git", "external", "build", ".venv", "__pycache__", "node_modules", ".local"})
+
+
+def _iter_repo_python_files(root: Path) -> list[Path]:
+    if (root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "ls-files", "-z", "--", "*.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0:
+            files: list[Path] = []
+            for rel in sorted(proc.stdout.split("\0")):
+                if not rel or rel.startswith("external/"):
+                    continue
+                candidate = root / rel
+                if candidate.is_file():
+                    files.append(candidate)
+            return files
+    return [
+        path
+        for path in sorted(root.rglob("*.py"))
+        if not (_SKIP_PY_PARTS & set(path.relative_to(root).parts)) and path.is_file()
+    ]
+
+
+def _is_exempt_duplicate_def(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id == "overload":
+            return True
+        if isinstance(dec, ast.Attribute) and dec.attr in ("overload", "setter", "deleter"):
+            return True
+    return False
+
+
+def _collect_duplicate_defs_in_stmts(
+    stmts: list[ast.stmt],
+    rel: str,
+    problems: list[str],
+) -> None:
+    seen: dict[str, int] = {}
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_exempt_duplicate_def(stmt):
+            first_lineno = seen.get(stmt.name)
+            if first_lineno is not None:
+                problems.append(
+                    f"{rel}: py-duplicate-def: duplicate function/method '{stmt.name}' "
+                    f"at line {stmt.lineno} (first defined at line {first_lineno})"
+                )
+            else:
+                seen[stmt.name] = stmt.lineno
+    for stmt in stmts:
+        for _field, value in ast.iter_fields(stmt):
+            if isinstance(value, list) and value:
+                if all(isinstance(item, ast.stmt) for item in value):
+                    _collect_duplicate_defs_in_stmts(value, rel, problems)
+                else:
+                    for item in value:
+                        if isinstance(item, ast.AST):
+                            for _sub_field, sub_val in ast.iter_fields(item):
+                                if (
+                                    isinstance(sub_val, list)
+                                    and sub_val
+                                    and all(isinstance(sub_item, ast.stmt) for sub_item in sub_val)
+                                ):
+                                    _collect_duplicate_defs_in_stmts(sub_val, rel, problems)
+
+
+def check_py_duplicate_defs(root: Path) -> list[str]:
+    problems: list[str] = []
+    for path in _iter_repo_python_files(root):
+        rel = path.relative_to(root).as_posix()
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=rel)
+        except SyntaxError as exc:
+            problems.append(f"{rel}:{exc.lineno}: py-syntax: {exc.msg}")
+            continue
+        _collect_duplicate_defs_in_stmts(tree.body, rel, problems)
+    return problems
+
+
 CHECKS = (
     check_agents_budget,
     check_challenger_sync,
@@ -1104,6 +1192,7 @@ CHECKS = (
     check_e2e_wait_for_timeout,
     check_test_home_without_userprofile,
     check_test_min_scaled_cap,
+    check_py_duplicate_defs,
 )
 
 
@@ -1122,7 +1211,7 @@ def main() -> int:
         description="Check mechanical repository rules (AGENTS.md size budget, challenger sync, CLAUDE.md pointer, "
         "scripts/ stdlib-only, no .local/ links in docs/, tests/ CMake isolation, stdlib-only control SDK, "
         "skill frontmatter/placement hygiene, CTest raw TIMEOUT, E2E waitForTimeout, test HOME without USERPROFILE, "
-        "and min(scaled(...), cap)).",
+        "min(scaled(...), cap), and duplicate sibling Python defs).",
         epilog="exit codes: 0 ok, 1 problem found, 2 usage error",
     )
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root to check (default: this repo)")
