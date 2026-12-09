@@ -3,13 +3,19 @@ import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { FORMAT, KNOWN, SUPPORTED_FORMATS, isNum, isObject, knows } from './types.ts';
 import type {
+  RawCanEvidence,
+  RawCanEvidenceSignal,
+  RawComparison,
   RawFailed,
+  RawFailedCompared,
   RawFailedCondition,
   RawFailedWrite,
   RawLimits,
+  RawScenario,
   RawSeries,
   RawStep,
   RawTimeline,
+  RawWatch,
   ScalarValue,
   SeriesGap,
   SeriesModel,
@@ -22,65 +28,516 @@ export type ReadTimelineResult =
 
 const SUPPORTED_FORMAT_LABEL = SUPPORTED_FORMATS.join(' / ');
 const VALID_NETWORK_KINDS = new Set<string>(['can', 'lin', 'ethernet']);
+const CAN_EVIDENCE_TIME_KEYS = ['at_ms', 'started_at_ms', 'observable_at_ms', 'ack_at_ms'] as const;
+const CAN_EVIDENCE_INT_BOUNDS: readonly (readonly [string, number])[] = [
+  ['can_id', 0x1fffffff],
+  ['pgn', 0x3ffff],
+  ['sa', 255],
+  ['da', 255],
+];
+const CAN_EVIDENCE_SEQ_KEYS = ['seq', 'first_seq', 'last_seq'] as const;
 
-function normalizeFailureObject(rawFail: RawFailed, rawWatch: RawStep['watch']): RawFailed {
-  const watchConds =
-    isObject(rawWatch) && Array.isArray(rawWatch.conditions) ? rawWatch.conditions : [];
-  const conditions: RawFailedCondition[] = Array.isArray(rawFail.conditions)
-    ? rawFail.conditions.map((fc) => {
-        if (!isObject(fc)) return fc;
-        const condIdx = fc.condition;
-        const wc =
-          typeof condIdx === 'number' && Number.isInteger(condIdx) && isObject(watchConds[condIdx])
-            ? watchConds[condIdx]
-            : null;
-        const out: RawFailedCondition = { ...fc };
-        if (!('actual' in out)) {
-          out.actual = 'value' in fc ? fc.value : null;
-        }
-        delete out.value;
-        if (typeof out.variable !== 'string' && wc && typeof wc.variable === 'string') {
-          out.variable = wc.variable;
-        }
-        if (!Array.isArray(out.expected) && wc && Array.isArray(wc.compare)) {
-          out.expected = wc.compare.map((cmp) => (isObject(cmp) ? { ...cmp } : cmp));
-        }
-        return out;
-      })
-    : [];
-  const writes: RawFailedWrite[] = Array.isArray(rawFail.writes)
-    ? rawFail.writes.map((w) => (isObject(w) ? { ...w, reason: w.reason ?? null } : w))
-    : [];
-  return { ...rawFail, conditions, writes };
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
-function normalizeTimelineSteps(raw: Record<string, unknown>, fmt: number): RawTimeline {
-  const rawSteps = raw['steps'] as Record<string, unknown>[];
-  let anyChanged = fmt !== FORMAT;
-  const normalizedSteps = rawSteps.map((st) => {
-    const step = st as unknown as RawStep;
-    const hasFailureKey = 'failure' in step;
-    const rawFail = hasFailureKey
-      ? isObject(step.failure)
-        ? step.failure
-        : null
-      : fmt === 2 && isObject(step.failed)
-        ? step.failed
-        : null;
-    if (fmt === 2 || isObject(step.failure) || 'failed' in step) {
-      anyChanged = true;
-      const copy: RawStep = { ...step };
-      delete copy.failed;
-      copy.failure = rawFail ? normalizeFailureObject(rawFail, copy.watch) : null;
-      return copy;
+function fieldPath(...parts: readonly string[]): string {
+  return parts.join('.');
+}
+
+function isStrictInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v);
+}
+
+function validateFiniteNumber(v: unknown): number | null {
+  if (!isNum(v)) return null;
+  return v === 0 ? 0 : v;
+}
+
+function validateNonNegFiniteNumber(v: unknown): number | null {
+  if (!isNum(v) || v < 0) return null;
+  return v === 0 ? 0 : v;
+}
+
+function validateNullableScalar(
+  v: unknown,
+): { ok: true; value: number | boolean | null } | { ok: false } {
+  if (v === null || v === undefined) return { ok: true, value: null };
+  if (typeof v === 'boolean') return { ok: true, value: v };
+  if (isNum(v)) return { ok: true, value: v === 0 ? 0 : v };
+  return { ok: false };
+}
+
+type NormalizeResult<T> = { value: T; errorField?: undefined } | { errorField: string };
+
+function normalizeComparisons(
+  rawList: readonly unknown[],
+  prefix: string,
+): NormalizeResult<RawComparison[]> {
+  const out: RawComparison[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const rawExp = rawList[i];
+    const itemPath = `${prefix}[${i}]`;
+    if (!isObject(rawExp)) return { errorField: itemPath };
+    const exp: Record<string, unknown> = { ...rawExp };
+    if (!hasOwn(exp, 'op') || typeof exp['op'] !== 'string') {
+      return { errorField: fieldPath(itemPath, 'op') };
     }
-    return step;
-  });
-  if (!anyChanged) return raw as unknown as RawTimeline;
+    const valRes = validateNullableScalar(hasOwn(exp, 'value') ? exp['value'] : null);
+    if (!valRes.ok) return { errorField: fieldPath(itemPath, 'value') };
+    exp['value'] = valRes.value;
+
+    const tolRaw = hasOwn(exp, 'tolerance') ? exp['tolerance'] : null;
+    if (tolRaw === null || tolRaw === undefined) {
+      exp['tolerance'] = null;
+    } else {
+      const tol = validateFiniteNumber(tolRaw);
+      if (tol === null) return { errorField: fieldPath(itemPath, 'tolerance') };
+      exp['tolerance'] = tol;
+    }
+
+    if (hasOwn(exp, 'variable')) {
+      if (exp['variable'] === null || exp['variable'] === undefined) {
+        delete exp['variable'];
+      } else if (typeof exp['variable'] !== 'string') {
+        return { errorField: fieldPath(itemPath, 'variable') };
+      }
+    }
+    out.push(exp as RawComparison);
+  }
+  return { value: out };
+}
+
+function normalizeCanEvidence(rawCe: unknown, prefix: string): NormalizeResult<RawCanEvidence> {
+  if (!isObject(rawCe)) return { errorField: prefix };
+  const ce: Record<string, unknown> = { ...rawCe };
+  for (const reqStr of ['network', 'kind'] as const) {
+    if (!hasOwn(ce, reqStr) || typeof ce[reqStr] !== 'string') {
+      return { errorField: fieldPath(prefix, reqStr) };
+    }
+  }
+  if (
+    !hasOwn(ce, 'matched_count') ||
+    !isStrictInt(ce['matched_count']) ||
+    ce['matched_count'] < 0
+  ) {
+    return { errorField: fieldPath(prefix, 'matched_count') };
+  }
+  if (ce['matched_count'] === 0) ce['matched_count'] = 0;
+  if (!hasOwn(ce, 'signals') || !Array.isArray(ce['signals'])) {
+    return { errorField: fieldPath(prefix, 'signals') };
+  }
+
+  for (const tkey of CAN_EVIDENCE_TIME_KEYS) {
+    if (hasOwn(ce, tkey)) {
+      if (ce[tkey] === null || ce[tkey] === undefined) {
+        delete ce[tkey];
+      } else {
+        const val = validateNonNegFiniteNumber(ce[tkey]);
+        if (val === null) return { errorField: fieldPath(prefix, tkey) };
+        ce[tkey] = val;
+      }
+    }
+  }
+  if (hasOwn(ce, 'started_at_ms') && hasOwn(ce, 'at_ms') && ce['started_at_ms'] === ce['at_ms']) {
+    delete ce['started_at_ms'];
+  }
+
+  if (hasOwn(ce, 'message')) {
+    if (ce['message'] === null || ce['message'] === undefined) {
+      delete ce['message'];
+    } else if (typeof ce['message'] !== 'string') {
+      return { errorField: fieldPath(prefix, 'message') };
+    }
+  }
+  if (hasOwn(ce, 'extended')) {
+    if (ce['extended'] === null || ce['extended'] === undefined) {
+      delete ce['extended'];
+    } else if (typeof ce['extended'] !== 'boolean') {
+      return { errorField: fieldPath(prefix, 'extended') };
+    }
+  }
+  for (const [ikey, maxVal] of CAN_EVIDENCE_INT_BOUNDS) {
+    if (hasOwn(ce, ikey)) {
+      if (ce[ikey] === null || ce[ikey] === undefined) {
+        delete ce[ikey];
+      } else if (!isStrictInt(ce[ikey]) || ce[ikey] < 0 || ce[ikey] > maxVal) {
+        return { errorField: fieldPath(prefix, ikey) };
+      } else if (ce[ikey] === 0) {
+        ce[ikey] = 0;
+      }
+    }
+  }
+  for (const skey of CAN_EVIDENCE_SEQ_KEYS) {
+    if (hasOwn(ce, skey)) {
+      if (ce[skey] === null || ce[skey] === undefined) {
+        delete ce[skey];
+      } else if (!isStrictInt(ce[skey]) || ce[skey] < 1) {
+        return { errorField: fieldPath(prefix, skey) };
+      }
+    }
+  }
+
+  const rawSignals = ce['signals'] as unknown[];
+  const normSignals: RawCanEvidenceSignal[] = [];
+  for (let sidx = 0; sidx < rawSignals.length; sidx++) {
+    const rawSig = rawSignals[sidx];
+    const sigPath = `${fieldPath(prefix, 'signals')}[${sidx}]`;
+    if (!isObject(rawSig)) return { errorField: sigPath };
+    const sig: Record<string, unknown> = { ...rawSig };
+    for (const sf of ['name', 'expected', 'actual', 'state'] as const) {
+      if (!hasOwn(sig, sf) || typeof sig[sf] !== 'string') {
+        return { errorField: fieldPath(sigPath, sf) };
+      }
+    }
+    if (!hasOwn(sig, 'matched') || typeof sig['matched'] !== 'boolean') {
+      return { errorField: fieldPath(sigPath, 'matched') };
+    }
+    normSignals.push(sig as RawCanEvidenceSignal);
+  }
+  ce['signals'] = normSignals;
+  return { value: ce as RawCanEvidence };
+}
+
+function normalizeFailureObject(
+  rawFail: Record<string, unknown>,
+  rawWatch: RawStep['watch'],
+  prefix: string,
+): NormalizeResult<RawFailed> {
+  const out: Record<string, unknown> = { ...rawFail };
+  if (hasOwn(out, 'at_ms') && out['at_ms'] !== null && out['at_ms'] !== undefined) {
+    const atMs = validateFiniteNumber(out['at_ms']);
+    if (atMs === null) return { errorField: fieldPath(prefix, 'at_ms') };
+    out['at_ms'] = atMs;
+  }
+  if (
+    hasOwn(out, 'code') &&
+    out['code'] !== null &&
+    out['code'] !== undefined &&
+    typeof out['code'] !== 'string'
+  ) {
+    return { errorField: fieldPath(prefix, 'code') };
+  }
+
+  const watchConds =
+    isObject(rawWatch) && Array.isArray(rawWatch.conditions) ? rawWatch.conditions : [];
+
+  const normConds: RawFailedCondition[] = [];
+  if (hasOwn(out, 'conditions') && out['conditions'] !== undefined) {
+    const rawConds = out['conditions'];
+    const condsPath = fieldPath(prefix, 'conditions');
+    if (!Array.isArray(rawConds)) return { errorField: condsPath };
+    const seenCondIndices = new Set<number>();
+    for (let cidx = 0; cidx < rawConds.length; cidx++) {
+      const rawFc = rawConds[cidx];
+      const fcPath = `${condsPath}[${cidx}]`;
+      if (!isObject(rawFc)) return { errorField: fcPath };
+      const fc: Record<string, unknown> = { ...rawFc };
+
+      let condIdx: number;
+      if (!hasOwn(fc, 'condition') || fc['condition'] === undefined) {
+        condIdx = cidx;
+        fc['condition'] = condIdx;
+      } else {
+        const condRaw = fc['condition'];
+        if (!isStrictInt(condRaw) || condRaw < 0) {
+          return { errorField: fieldPath(fcPath, 'condition') };
+        }
+        condIdx = condRaw === 0 ? 0 : condRaw;
+        fc['condition'] = condIdx;
+      }
+      if (seenCondIndices.has(condIdx)) {
+        return { errorField: fieldPath(fcPath, 'condition') };
+      }
+      seenCondIndices.add(condIdx);
+
+      const wc =
+        condIdx >= 0 && condIdx < watchConds.length && isObject(watchConds[condIdx])
+          ? watchConds[condIdx]
+          : null;
+
+      let rawActual: unknown;
+      if (!hasOwn(fc, 'actual')) {
+        rawActual = hasOwn(fc, 'value') ? fc['value'] : null;
+      } else {
+        rawActual = fc['actual'];
+      }
+      delete fc['value'];
+      const actualRes = validateNullableScalar(rawActual);
+      if (!actualRes.ok) return { errorField: fieldPath(fcPath, 'actual') };
+      fc['actual'] = actualRes.value;
+
+      if (
+        hasOwn(fc, 'variable') &&
+        fc['variable'] !== null &&
+        fc['variable'] !== undefined &&
+        typeof fc['variable'] !== 'string'
+      ) {
+        return { errorField: fieldPath(fcPath, 'variable') };
+      }
+      if (typeof fc['variable'] !== 'string' && wc && typeof wc.variable === 'string') {
+        fc['variable'] = wc.variable;
+      }
+
+      if (hasOwn(fc, 'expected') && fc['expected'] !== undefined) {
+        const expPath = fieldPath(fcPath, 'expected');
+        if (!Array.isArray(fc['expected'])) return { errorField: expPath };
+        const expRes = normalizeComparisons(fc['expected'], expPath);
+        if (expRes.errorField !== undefined) return expRes;
+        fc['expected'] = expRes.value;
+      } else if (wc && Array.isArray(wc.compare)) {
+        const expRes = normalizeComparisons(wc.compare, fieldPath(fcPath, 'expected'));
+        if (expRes.errorField !== undefined) return expRes;
+        fc['expected'] = expRes.value;
+      }
+
+      if (hasOwn(fc, 'sample_ms') && fc['sample_ms'] !== null && fc['sample_ms'] !== undefined) {
+        const sampleMs = validateFiniteNumber(fc['sample_ms']);
+        if (sampleMs === null) return { errorField: fieldPath(fcPath, 'sample_ms') };
+        fc['sample_ms'] = sampleMs;
+      }
+
+      if (hasOwn(fc, 'compared')) {
+        const rawCmp = fc['compared'];
+        const cmpPath = fieldPath(fcPath, 'compared');
+        if (rawCmp === null || rawCmp === undefined) {
+          delete fc['compared'];
+        } else if (!Array.isArray(rawCmp)) {
+          return { errorField: cmpPath };
+        } else if (rawCmp.length === 0) {
+          delete fc['compared'];
+        } else {
+          const normCmp: RawFailedCompared[] = [];
+          for (let cmIdx = 0; cmIdx < rawCmp.length; cmIdx++) {
+            const rawCm = rawCmp[cmIdx];
+            const cmPath = `${cmpPath}[${cmIdx}]`;
+            if (!isObject(rawCm)) return { errorField: cmPath };
+            const cm: Record<string, unknown> = { ...rawCm };
+            if (typeof cm['variable'] !== 'string') {
+              return { errorField: fieldPath(cmPath, 'variable') };
+            }
+            const cmValRes = validateNullableScalar(hasOwn(cm, 'value') ? cm['value'] : null);
+            if (!cmValRes.ok) return { errorField: fieldPath(cmPath, 'value') };
+            cm['value'] = cmValRes.value;
+            if (cm['sample_ms'] !== null && cm['sample_ms'] !== undefined) {
+              const cmMs = validateFiniteNumber(cm['sample_ms']);
+              if (cmMs === null) return { errorField: fieldPath(cmPath, 'sample_ms') };
+              cm['sample_ms'] = cmMs;
+            } else {
+              cm['sample_ms'] = null;
+            }
+            normCmp.push(cm as RawFailedCompared);
+          }
+          fc['compared'] = normCmp;
+        }
+      }
+
+      normConds.push(fc as RawFailedCondition);
+    }
+  }
+  out['conditions'] = normConds;
+
+  const normWrites: RawFailedWrite[] = [];
+  if (hasOwn(out, 'writes') && out['writes'] !== undefined) {
+    const rawFw = out['writes'];
+    const writesPath = fieldPath(prefix, 'writes');
+    if (!Array.isArray(rawFw)) return { errorField: writesPath };
+    for (let widx = 0; widx < rawFw.length; widx++) {
+      const rawW = rawFw[widx];
+      const wPath = `${writesPath}[${widx}]`;
+      if (!isObject(rawW)) return { errorField: wPath };
+      const fw: Record<string, unknown> = { ...rawW };
+      if (!hasOwn(fw, 'variable') || typeof fw['variable'] !== 'string') {
+        return { errorField: fieldPath(wPath, 'variable') };
+      }
+      if (hasOwn(fw, 'at_ms')) {
+        if (fw['at_ms'] === null) {
+          return { errorField: fieldPath(wPath, 'at_ms') };
+        }
+        if (fw['at_ms'] !== undefined) {
+          const wAtMs = validateFiniteNumber(fw['at_ms']);
+          if (wAtMs === null) return { errorField: fieldPath(wPath, 'at_ms') };
+          fw['at_ms'] = wAtMs;
+        }
+      }
+      if (hasOwn(fw, 'value') && fw['value'] !== undefined) {
+        const wValRes = validateNullableScalar(fw['value']);
+        if (!wValRes.ok) return { errorField: fieldPath(wPath, 'value') };
+        fw['value'] = wValRes.value;
+      }
+      if (
+        hasOwn(fw, 'applied') &&
+        fw['applied'] !== null &&
+        fw['applied'] !== undefined &&
+        typeof fw['applied'] !== 'boolean'
+      ) {
+        return { errorField: fieldPath(wPath, 'applied') };
+      }
+      if (!hasOwn(fw, 'reason') || fw['reason'] === undefined) {
+        fw['reason'] = null;
+      } else if (fw['reason'] !== null && typeof fw['reason'] !== 'string') {
+        return { errorField: fieldPath(wPath, 'reason') };
+      }
+      if (hasOwn(fw, 'point') && fw['point'] !== null && fw['point'] !== undefined) {
+        if (!isStrictInt(fw['point']) || fw['point'] < 0) {
+          return { errorField: fieldPath(wPath, 'point') };
+        }
+      }
+      normWrites.push(fw as unknown as RawFailedWrite);
+    }
+  }
+  out['writes'] = normWrites;
+
+  if (!hasOwn(out, 'write') || out['write'] === null || out['write'] === undefined) {
+    out['write'] = null;
+  } else {
+    const wIdx = out['write'];
+    if (!isStrictInt(wIdx) || wIdx < 0 || wIdx >= normWrites.length) {
+      return { errorField: fieldPath(prefix, 'write') };
+    }
+    if (wIdx === 0) out['write'] = 0;
+  }
+
+  return { value: out as RawFailed };
+}
+
+function normalizeScenario(rawSc: Record<string, unknown>): NormalizeResult<RawScenario> {
+  const sc: Record<string, unknown> = { ...rawSc };
+  if (
+    hasOwn(sc, 'failed_at_ms') &&
+    sc['failed_at_ms'] !== null &&
+    sc['failed_at_ms'] !== undefined
+  ) {
+    const failAt = validateNonNegFiniteNumber(sc['failed_at_ms']);
+    if (failAt === null) return { errorField: fieldPath('scenario', 'failed_at_ms') };
+    sc['failed_at_ms'] = failAt;
+  }
+  for (const sf of ['code', 'message', 'failed_file', 'failed_name'] as const) {
+    if (hasOwn(sc, sf) && sc[sf] !== null && sc[sf] !== undefined && typeof sc[sf] !== 'string') {
+      return { errorField: fieldPath('scenario', sf) };
+    }
+  }
+  if (hasOwn(sc, 'failed_line') && sc['failed_line'] !== null && sc['failed_line'] !== undefined) {
+    if (!isStrictInt(sc['failed_line']) || sc['failed_line'] < 1) {
+      return { errorField: fieldPath('scenario', 'failed_line') };
+    }
+  }
+  return { value: sc as RawScenario };
+}
+
+function normalizeTimelineDocument(
+  raw: Record<string, unknown>,
+  fmt: number,
+): NormalizeResult<RawTimeline> {
+  let normalizedScenario: RawScenario | null = null;
+  if (isObject(raw['scenario'])) {
+    const scRes = normalizeScenario(raw['scenario']);
+    if (scRes.errorField !== undefined) return scRes;
+    normalizedScenario = scRes.value;
+  }
+
+  const rawRecTo = raw['recorded_to_ms'];
+  const normalizedRecTo =
+    rawRecTo === null ? null : (rawRecTo as number) === 0 ? 0 : (rawRecTo as number);
+
+  const rawSteps = raw['steps'] as Record<string, unknown>[];
+  const normalizedSteps: RawStep[] = [];
+  for (let i = 0; i < rawSteps.length; i++) {
+    const step = rawSteps[i];
+    const stepPath = `steps[${i}]`;
+    const copy: Record<string, unknown> = { ...step };
+
+    if (hasOwn(copy, 'index') && copy['index'] !== null && copy['index'] !== undefined) {
+      if (!isStrictInt(copy['index'])) {
+        return { errorField: fieldPath(stepPath, 'index') };
+      }
+    }
+    for (const tfield of ['start_ms', 'at_ms', 'end_ms'] as const) {
+      if (hasOwn(copy, tfield) && copy[tfield] !== null && copy[tfield] !== undefined) {
+        const val = validateFiniteNumber(copy[tfield]);
+        if (val === null) return { errorField: fieldPath(stepPath, tfield) };
+        copy[tfield] = val;
+      }
+    }
+
+    if (isObject(copy['watch'])) {
+      const watchCopy: Record<string, unknown> = { ...copy['watch'] };
+      if (Array.isArray(watchCopy['conditions'])) {
+        const rawWConds = watchCopy['conditions'] as unknown[];
+        const normWConds: unknown[] = [];
+        for (let wci = 0; wci < rawWConds.length; wci++) {
+          const wc = rawWConds[wci];
+          if (isObject(wc) && Array.isArray(wc['compare'])) {
+            const cmpPrefix = fieldPath(
+              `${fieldPath(stepPath, 'watch', 'conditions')}[${wci}]`,
+              'compare',
+            );
+            const cmpRes = normalizeComparisons(wc['compare'], cmpPrefix);
+            if (cmpRes.errorField !== undefined) return cmpRes;
+            normWConds.push({ ...wc, compare: cmpRes.value });
+          } else {
+            normWConds.push(wc);
+          }
+        }
+        watchCopy['conditions'] = normWConds;
+      }
+      copy['watch'] = watchCopy as RawWatch;
+    }
+
+    const hasFailureKey = hasOwn(copy, 'failure');
+    const hasFailure = hasFailureKey && copy['failure'] !== null && copy['failure'] !== undefined;
+    if (hasFailure && !isObject(copy['failure'])) {
+      return { errorField: fieldPath(stepPath, 'failure') };
+    }
+    if (
+      fmt === 2 &&
+      hasOwn(copy, 'failed') &&
+      copy['failed'] !== null &&
+      copy['failed'] !== undefined &&
+      !isObject(copy['failed'])
+    ) {
+      return { errorField: fieldPath(stepPath, 'failed') };
+    }
+
+    const rawLegacyFailed = fmt === 2 && hasOwn(copy, 'failed') ? copy['failed'] : undefined;
+    delete copy['failed'];
+
+    let rawFail: Record<string, unknown> | null = null;
+    if (hasFailure) {
+      rawFail = copy['failure'] as Record<string, unknown>;
+    } else if (fmt === 2 && !hasFailureKey && isObject(rawLegacyFailed)) {
+      rawFail = rawLegacyFailed;
+    }
+
+    if (rawFail !== null) {
+      const failRes = normalizeFailureObject(
+        rawFail,
+        copy['watch'] as RawStep['watch'],
+        fieldPath(stepPath, 'failure'),
+      );
+      if (failRes.errorField !== undefined) return failRes;
+      copy['failure'] = failRes.value;
+    } else if (hasFailureKey || fmt === 2) {
+      copy['failure'] = null;
+    }
+
+    if (hasOwn(copy, 'can_evidence')) {
+      const ceRes = normalizeCanEvidence(copy['can_evidence'], fieldPath(stepPath, 'can_evidence'));
+      if (ceRes.errorField !== undefined) return ceRes;
+      copy['can_evidence'] = ceRes.value;
+    }
+
+    normalizedSteps.push(copy as unknown as RawStep);
+  }
+
   return {
-    ...(raw as unknown as RawTimeline),
-    vehicle_sil_timeline: FORMAT,
-    steps: normalizedSteps,
+    value: {
+      ...(raw as unknown as RawTimeline),
+      vehicle_sil_timeline: FORMAT,
+      recorded_to_ms: normalizedRecTo,
+      scenario: normalizedScenario,
+      steps: normalizedSteps,
+    },
   };
 }
 
@@ -144,7 +601,11 @@ export function readTimeline(
   if (variables.some((v) => typeof v['name'] !== 'string')) {
     return { error: tr('read.noName', { label, how }) };
   }
-  return { timeline: normalizeTimelineSteps(data, rawFormat) };
+  const normalized = normalizeTimelineDocument(data, rawFormat);
+  if (normalized.errorField !== undefined) {
+    return { error: tr('read.invalidField', { label, field: normalized.errorField, how }) };
+  }
+  return { timeline: normalized.value };
 }
 
 /** Whether a value fits its variable's type. null fits all (a real that is no number); a type not known takes all. */

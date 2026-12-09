@@ -418,6 +418,38 @@ export interface TimelineDocumentFailed {
   writes?: TimelineDocumentFailedWrite[];
 }
 
+/** Per-signal decode result inside `steps[].can_evidence.signals[]`. */
+export interface TimelineDocumentCanEvidenceSignal {
+  name: string;
+  expected: string;
+  actual: string;
+  state: string;
+  matched: boolean;
+  [key: string]: unknown;
+}
+
+/** CAN or J1939 assertion evidence recorded on a decided `expect_can` step. */
+export interface TimelineDocumentCanEvidence {
+  network: string;
+  kind: string;
+  message?: string;
+  can_id?: number;
+  extended?: boolean;
+  pgn?: number;
+  sa?: number;
+  da?: number;
+  at_ms?: number;
+  started_at_ms?: number;
+  observable_at_ms?: number;
+  ack_at_ms?: number;
+  seq?: number;
+  first_seq?: number;
+  last_seq?: number;
+  matched_count: number;
+  signals: TimelineDocumentCanEvidenceSignal[];
+  [key: string]: unknown;
+}
+
 /** Scenario call-stack frame inside a serialized step. */
 export interface TimelineCallStackFrame {
   file?: string | null;
@@ -445,6 +477,7 @@ export interface TimelineStep {
   watch?: TimelineDocumentWatch | null;
   failure?: TimelineDocumentFailed | null;
   failed?: TimelineDocumentFailed | null;
+  can_evidence?: TimelineDocumentCanEvidence;
   call_stack?: TimelineCallStackFrame[] | null;
   [key: string]: unknown;
 }
@@ -933,11 +966,98 @@ export interface TimelineDiffOptions {
   maxFaults?: number;
 }
 
+/** Out-of-step scenario failure difference reported by `diffTimelines()`. */
+export interface TimelineScenarioFailureDiff {
+  readonly beforeFailedAtMs: number | null;
+  readonly afterFailedAtMs: number | null;
+  readonly beforeCode: string | null;
+  readonly afterCode: string | null;
+}
+
+/** Per-condition failure evidence difference inside `TimelineStepDiff.conditionDiffs`. */
+export interface TimelineStepConditionDiff {
+  readonly condition: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeVariable: string | null;
+  readonly afterVariable: string | null;
+  readonly beforeExpected: TimelineDocumentComparison[] | null;
+  readonly afterExpected: TimelineDocumentComparison[] | null;
+  readonly beforeActual: TimelineScalarValue;
+  readonly afterActual: TimelineScalarValue;
+  readonly beforeSampleMs: number | null;
+  readonly afterSampleMs: number | null;
+  readonly beforeCompared: TimelineDocumentFailedCompared[] | null;
+  readonly afterCompared: TimelineDocumentFailedCompared[] | null;
+}
+
+/** Per-write failure evidence difference inside `TimelineStepDiff.writeDiffs`. */
+export interface TimelineStepWriteDiff {
+  readonly index: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeVariable: string | null;
+  readonly afterVariable: string | null;
+  readonly beforeAtMs: number | null;
+  readonly afterAtMs: number | null;
+  readonly beforeValue: TimelineScalarValue;
+  readonly afterValue: TimelineScalarValue;
+  readonly beforeApplied: boolean | null;
+  readonly afterApplied: boolean | null;
+  readonly beforeReason: string | null;
+  readonly afterReason: string | null;
+}
+
+/** Per-signal CAN/J1939 assertion evidence difference inside `TimelineStepCanEvidenceDiff.signalDiffs`. */
+export interface TimelineStepCanSignalDiff {
+  readonly name: string;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeExpected: string | null;
+  readonly afterExpected: string | null;
+  readonly beforeActual: string | null;
+  readonly afterActual: string | null;
+  readonly beforeState: string | null;
+  readonly afterState: string | null;
+  readonly beforeMatched: boolean | null;
+  readonly afterMatched: boolean | null;
+}
+
+/** CAN/J1939 assertion evidence difference inside `TimelineStepDiff.canEvidenceDiff`. */
+export interface TimelineStepCanEvidenceDiff {
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeNetwork: string | null;
+  readonly afterNetwork: string | null;
+  readonly beforeKind: string | null;
+  readonly afterKind: string | null;
+  readonly beforeMessage: string | null;
+  readonly afterMessage: string | null;
+  readonly beforeCanId: number | null;
+  readonly afterCanId: number | null;
+  readonly beforeExtended: boolean | null;
+  readonly afterExtended: boolean | null;
+  readonly beforePgn: number | null;
+  readonly afterPgn: number | null;
+  readonly beforeSa: number | null;
+  readonly afterSa: number | null;
+  readonly beforeDa: number | null;
+  readonly afterDa: number | null;
+  readonly beforeAtMs: number | null;
+  readonly afterAtMs: number | null;
+  readonly beforeStartedAtMs: number | null;
+  readonly afterStartedAtMs: number | null;
+  readonly beforeObservableAtMs: number | null;
+  readonly afterObservableAtMs: number | null;
+  readonly beforeAckAtMs: number | null;
+  readonly afterAckAtMs: number | null;
+  readonly beforeMatchedCount: number | null;
+  readonly afterMatchedCount: number | null;
+  readonly signalDiffs: TimelineStepCanSignalDiff[];
+}
+
 /** Step-level difference reported by `diffTimelines()`. */
 export interface TimelineStepDiff {
   readonly index: number;
   readonly change: 'added' | 'removed' | 'changed';
   readonly kind: string | null;
+  readonly beforeKind: string | null;
   readonly text: string | null;
   readonly beforeStatus: string | null;
   readonly afterStatus: string | null;
@@ -945,6 +1065,13 @@ export interface TimelineStepDiff {
   readonly afterAtMs: number | null;
   readonly beforeCode: string | null;
   readonly afterCode: string | null;
+  readonly beforeFailureWrite: number | null;
+  readonly afterFailureWrite: number | null;
+  readonly beforeFailureWriteVariable: string | null;
+  readonly afterFailureWriteVariable: string | null;
+  readonly conditionDiffs: TimelineStepConditionDiff[];
+  readonly writeDiffs: TimelineStepWriteDiff[];
+  readonly canEvidenceDiff: TimelineStepCanEvidenceDiff | null;
 }
 
 /** Variable series divergence reported by `diffTimelines()`. */
@@ -990,6 +1117,7 @@ export interface TimelineDiffResult {
   readonly endTimeDiffMs: number;
   readonly beforeStatus: string | null;
   readonly afterStatus: string | null;
+  readonly scenarioFailureDiff: TimelineScenarioFailureDiff | null;
   readonly stepDiffs: TimelineStepDiff[];
   readonly addedVariables: string[];
   readonly removedVariables: string[];

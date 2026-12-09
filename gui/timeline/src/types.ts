@@ -204,6 +204,36 @@ export interface RawFailed {
   writes?: RawFailedWrite[];
 }
 
+export interface RawCanEvidenceSignal {
+  name: string;
+  expected: string;
+  actual: string;
+  state: string;
+  matched: boolean;
+  [key: string]: unknown;
+}
+
+export interface RawCanEvidence {
+  network: string;
+  kind: string;
+  message?: string;
+  can_id?: number;
+  extended?: boolean;
+  pgn?: number;
+  sa?: number;
+  da?: number;
+  at_ms?: number;
+  started_at_ms?: number;
+  observable_at_ms?: number;
+  ack_at_ms?: number;
+  seq?: number;
+  first_seq?: number;
+  last_seq?: number;
+  matched_count: number;
+  signals: RawCanEvidenceSignal[];
+  [key: string]: unknown;
+}
+
 export interface RawCallStackFrame {
   file?: string | null;
   line?: number | null;
@@ -229,6 +259,7 @@ export interface RawStep {
   watch?: RawWatch | null;
   failure?: RawFailed | null;
   failed?: RawFailed | null;
+  can_evidence?: RawCanEvidence;
   call_stack?: RawCallStackFrame[] | null;
   [key: string]: unknown;
 }

@@ -38,6 +38,8 @@ const en: MessageDictionary = {
     `${label}: ${key}[${index}] is not an object, so the file cannot be read. ${how}`,
   'read.noName': ({ label, how }) =>
     `${label}: a variable has no "name", so the file cannot be read. ${how}`,
+  'read.invalidField': ({ label, field, how }) =>
+    `${label}: "${field}" has an invalid value, so the file cannot be read. ${how}`,
 
   // --- what the page says about parts it does not draw
   'compare.and': ' and ',
@@ -562,6 +564,8 @@ const ja: MessageDictionary = {
     `${label}: ${key}[${index}] がオブジェクトではないので、ファイルを読めません。${how}`,
   'read.noName': ({ label, how }) =>
     `${label}: "name" のない変数があるので、ファイルを読めません。${how}`,
+  'read.invalidField': ({ label, field, how }) =>
+    `${label}: "${field}" の値が不正なので、ファイルを読めません。${how}`,
 
   // --- 描かない部分について
   'compare.and': ' かつ ',

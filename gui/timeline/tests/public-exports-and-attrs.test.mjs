@@ -449,11 +449,14 @@ test('TL-1 & TL-2: vehicle-sil-timeline.d.ts type-checks standalone (nodenext & 
       `
 import {
   TIMELINE_MESSAGES,
+  WALL_CLOCK_VARIABLES,
   buildModel,
   decodeJ1939Id,
+  diffTimelines,
   filterCanFrames,
   filterEcuEvents,
   isFaultActiveAt,
+  isWallClockVariable,
   modelMetadata,
   readFaults,
   readTimeline,
@@ -465,11 +468,21 @@ import type {
   J1939Decoded,
   ReadTimelineResult,
   TimelineCanFrame,
+  TimelineDiffOptions,
+  TimelineDiffResult,
   TimelineDocument,
+  TimelineDocumentCanEvidence,
+  TimelineDocumentCanEvidenceSignal,
   TimelineEcuEvent,
   TimelineModel,
+  TimelineScenarioFailureDiff,
   TimelineSeries,
   TimelineSeriesGap,
+  TimelineStepCanEvidenceDiff,
+  TimelineStepCanSignalDiff,
+  TimelineStepConditionDiff,
+  TimelineStepDiff,
+  TimelineStepWriteDiff,
   TimelineValueAtResult,
   TimelineVariable,
   VehicleSilTimelineAttributes,
@@ -533,7 +546,20 @@ if (parsed.timeline) {
     void [detail.atMs, detail.fault.placement, detail.fault.dropCounts.txCanceled];
   });
 
-  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, faultActive, metaFaults, faultPart];
+  const diffOpts: TimelineDiffOptions = { atol: 1e-9, rtol: 0, excludeWallClock: true };
+  const diffRes: TimelineDiffResult = diffTimelines(doc, doc, diffOpts);
+  const scFailDiff: TimelineScenarioFailureDiff | null = diffRes.scenarioFailureDiff;
+  const firstStepDiff: TimelineStepDiff | undefined = diffRes.stepDiffs[0];
+  const condDiff: TimelineStepConditionDiff | undefined = firstStepDiff?.conditionDiffs[0];
+  const writeDiff: TimelineStepWriteDiff | undefined = firstStepDiff?.writeDiffs[0];
+  const canEvDiff: TimelineStepCanEvidenceDiff | null | undefined = firstStepDiff?.canEvidenceDiff;
+  const canSigDiff: TimelineStepCanSignalDiff | undefined = canEvDiff?.signalDiffs[0];
+  const canEvDoc: TimelineDocumentCanEvidence | undefined = doc.steps[0]?.can_evidence;
+  const canSigDoc: TimelineDocumentCanEvidenceSignal | undefined = canEvDoc?.signals[0];
+  const wallVars: readonly ['peer.speed', 'peer.app_time_max_us'] = WALL_CLOCK_VARIABLES;
+  const isWall: boolean = isWallClockVariable('Engine.peer.speed');
+
+  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, faultActive, metaFaults, faultPart, scFailDiff, condDiff, writeDiff, canSigDiff, canSigDoc, wallVars, isWall];
 }
 `,
     );
@@ -587,6 +613,9 @@ const check: {
   decodeJ1939Id: typeof Dts.decodeJ1939Id;
   filterCanFrames: typeof Dts.filterCanFrames;
   filterEcuEvents: typeof Dts.filterEcuEvents;
+  WALL_CLOCK_VARIABLES: typeof Dts.WALL_CLOCK_VARIABLES;
+  isWallClockVariable: typeof Dts.isWallClockVariable;
+  diffTimelines: typeof Dts.diffTimelines;
 } = impl;
 void check;
 `,

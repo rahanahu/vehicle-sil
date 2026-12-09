@@ -2,9 +2,15 @@ import { formatCanIdHex } from './events-can.ts';
 import { participantOf, readFaults, readTimeline } from './reader.ts';
 import { isNum, isObject } from './types.ts';
 import type {
+  RawCanEvidence,
+  RawCanEvidenceSignal,
   RawCanFrame,
+  RawComparison,
   RawDropped,
   RawEcuEvent,
+  RawFailedCompared,
+  RawFailedCondition,
+  RawFailedWrite,
   RawSeries,
   RawStep,
   RawTimeline,
@@ -56,10 +62,92 @@ export interface TimelineDiffOptions {
   maxFaults?: number;
 }
 
+export interface TimelineScenarioFailureDiff {
+  readonly beforeFailedAtMs: number | null;
+  readonly afterFailedAtMs: number | null;
+  readonly beforeCode: string | null;
+  readonly afterCode: string | null;
+}
+
+export interface TimelineStepConditionDiff {
+  readonly condition: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeVariable: string | null;
+  readonly afterVariable: string | null;
+  readonly beforeExpected: RawComparison[] | null;
+  readonly afterExpected: RawComparison[] | null;
+  readonly beforeActual: ScalarValue;
+  readonly afterActual: ScalarValue;
+  readonly beforeSampleMs: number | null;
+  readonly afterSampleMs: number | null;
+  readonly beforeCompared: RawFailedCompared[] | null;
+  readonly afterCompared: RawFailedCompared[] | null;
+}
+
+export interface TimelineStepWriteDiff {
+  readonly index: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeVariable: string | null;
+  readonly afterVariable: string | null;
+  readonly beforeAtMs: number | null;
+  readonly afterAtMs: number | null;
+  readonly beforeValue: ScalarValue;
+  readonly afterValue: ScalarValue;
+  readonly beforeApplied: boolean | null;
+  readonly afterApplied: boolean | null;
+  readonly beforeReason: string | null;
+  readonly afterReason: string | null;
+}
+
+export interface TimelineStepCanSignalDiff {
+  readonly name: string;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeExpected: string | null;
+  readonly afterExpected: string | null;
+  readonly beforeActual: string | null;
+  readonly afterActual: string | null;
+  readonly beforeState: string | null;
+  readonly afterState: string | null;
+  readonly beforeMatched: boolean | null;
+  readonly afterMatched: boolean | null;
+}
+
+export interface TimelineStepCanEvidenceDiff {
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeNetwork: string | null;
+  readonly afterNetwork: string | null;
+  readonly beforeKind: string | null;
+  readonly afterKind: string | null;
+  readonly beforeMessage: string | null;
+  readonly afterMessage: string | null;
+  readonly beforeCanId: number | null;
+  readonly afterCanId: number | null;
+  readonly beforeExtended: boolean | null;
+  readonly afterExtended: boolean | null;
+  readonly beforePgn: number | null;
+  readonly afterPgn: number | null;
+  readonly beforeSa: number | null;
+  readonly afterSa: number | null;
+  readonly beforeDa: number | null;
+  readonly afterDa: number | null;
+  readonly beforeAtMs: number | null;
+  readonly afterAtMs: number | null;
+  readonly beforeStartedAtMs: number | null;
+  readonly afterStartedAtMs: number | null;
+  readonly beforeObservableAtMs: number | null;
+  readonly afterObservableAtMs: number | null;
+  readonly beforeAckAtMs: number | null;
+  readonly afterAckAtMs: number | null;
+  readonly beforeMatchedCount: number | null;
+  readonly afterMatchedCount: number | null;
+  readonly signalDiffs: TimelineStepCanSignalDiff[];
+}
+
 export interface TimelineStepDiff {
   readonly index: number;
   readonly change: 'added' | 'removed' | 'changed';
   readonly kind: string | null;
+  readonly beforeKind: string | null;
   readonly text: string | null;
   readonly beforeStatus: string | null;
   readonly afterStatus: string | null;
@@ -67,6 +155,13 @@ export interface TimelineStepDiff {
   readonly afterAtMs: number | null;
   readonly beforeCode: string | null;
   readonly afterCode: string | null;
+  readonly beforeFailureWrite: number | null;
+  readonly afterFailureWrite: number | null;
+  readonly beforeFailureWriteVariable: string | null;
+  readonly afterFailureWriteVariable: string | null;
+  readonly conditionDiffs: TimelineStepConditionDiff[];
+  readonly writeDiffs: TimelineStepWriteDiff[];
+  readonly canEvidenceDiff: TimelineStepCanEvidenceDiff | null;
 }
 
 export interface TimelineVariableDiff {
@@ -108,6 +203,7 @@ export interface TimelineDiffResult {
   readonly endTimeDiffMs: number;
   readonly beforeStatus: string | null;
   readonly afterStatus: string | null;
+  readonly scenarioFailureDiff: TimelineScenarioFailureDiff | null;
   readonly stepDiffs: TimelineStepDiff[];
   readonly addedVariables: string[];
   readonly removedVariables: string[];
@@ -543,6 +639,474 @@ function diffFaultLists(
   return { onlyBefore, onlyAfter };
 }
 
+function cloneJson<T>(val: T): T {
+  if (Array.isArray(val)) {
+    return val.map((item) => cloneJson(item)) as unknown as T;
+  }
+  if (isObject(val)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = cloneJson(v);
+    }
+    return out as T;
+  }
+  return val;
+}
+
+function strictScalarEqual(a: unknown, b: unknown): boolean {
+  const na = a === undefined ? null : a;
+  const nb = b === undefined ? null : b;
+  if (na === null || nb === null) return na === null && nb === null;
+  if (typeof na === 'boolean' || typeof nb === 'boolean') {
+    return typeof na === 'boolean' && typeof nb === 'boolean' && na === nb;
+  }
+  if (isNum(na) && isNum(nb)) {
+    return na === nb;
+  }
+  return typeof na === typeof nb && na === nb;
+}
+
+function expectedEqual(
+  expA: readonly RawComparison[] | null,
+  expB: readonly RawComparison[] | null,
+): boolean {
+  if (expA === null || expB === null) return expA === null && expB === null;
+  if (expA.length !== expB.length) return false;
+  for (let i = 0; i < expA.length; i++) {
+    const ca = expA[i];
+    const cb = expB[i];
+    if (ca.op !== cb.op) return false;
+    if (!strictScalarEqual(ca.value ?? null, cb.value ?? null)) return false;
+    if ((ca.variable ?? null) !== (cb.variable ?? null)) return false;
+    if (!strictScalarEqual(ca.tolerance ?? null, cb.tolerance ?? null)) return false;
+  }
+  return true;
+}
+
+function comparedEqual(
+  cmpA: readonly RawFailedCompared[] | null,
+  cmpB: readonly RawFailedCompared[] | null,
+  atol: number,
+  rtol: number,
+): boolean {
+  if (cmpA === null || cmpB === null) return cmpA === null && cmpB === null;
+  if (cmpA.length !== cmpB.length) return false;
+  for (let i = 0; i < cmpA.length; i++) {
+    const xa = cmpA[i];
+    const xb = cmpB[i];
+    if ((xa.variable ?? null) !== (xb.variable ?? null)) return false;
+    if (!valuesClose(xa.value ?? null, xb.value ?? null, atol, rtol).isClose) return false;
+    if (!valuesClose(xa.sample_ms ?? null, xb.sample_ms ?? null, atol, rtol).isClose) return false;
+  }
+  return true;
+}
+
+function stepFailureWriteInfo(step: RawStep | undefined): {
+  write: number | null;
+  variable: string | null;
+} {
+  if (!isObject(step) || !isObject(step.failure)) return { write: null, variable: null };
+  const wIdx = step.failure.write;
+  if (typeof wIdx !== 'number' || !Number.isInteger(wIdx)) {
+    return { write: null, variable: null };
+  }
+  const writes = step.failure.writes;
+  if (Array.isArray(writes) && wIdx >= 0 && wIdx < writes.length && isObject(writes[wIdx])) {
+    const v = writes[wIdx].variable;
+    return { write: wIdx, variable: typeof v === 'string' ? v : null };
+  }
+  return { write: wIdx, variable: null };
+}
+
+function diffStepConditions(
+  sa: RawStep,
+  sb: RawStep,
+  atol: number,
+  rtol: number,
+): TimelineStepConditionDiff[] {
+  const fa = isObject(sa.failure) ? sa.failure : null;
+  const fb = isObject(sb.failure) ? sb.failure : null;
+  const rawA = fa && Array.isArray(fa.conditions) ? fa.conditions : [];
+  const rawB = fb && Array.isArray(fb.conditions) ? fb.conditions : [];
+  const condsA = new Map<number, RawFailedCondition>();
+  const condsB = new Map<number, RawFailedCondition>();
+  rawA.forEach((c, i) => {
+    if (!isObject(c)) return;
+    const cid = typeof c.condition === 'number' && Number.isInteger(c.condition) ? c.condition : i;
+    condsA.set(cid, c);
+  });
+  rawB.forEach((c, i) => {
+    if (!isObject(c)) return;
+    const cid = typeof c.condition === 'number' && Number.isInteger(c.condition) ? c.condition : i;
+    condsB.set(cid, c);
+  });
+
+  const allCids = [...new Set<number>([...condsA.keys(), ...condsB.keys()])].sort((a, b) => a - b);
+  const diffs: TimelineStepConditionDiff[] = [];
+  for (const cid of allCids) {
+    const ca = condsA.get(cid);
+    const cb = condsB.get(cid);
+    if (!ca && cb) {
+      const expB = Array.isArray(cb.expected) ? cloneJson(cb.expected) : null;
+      const cmpB =
+        Array.isArray(cb.compared) && cb.compared.length > 0 ? cloneJson(cb.compared) : null;
+      diffs.push({
+        condition: cid,
+        change: 'added',
+        beforeVariable: null,
+        afterVariable: typeof cb.variable === 'string' ? cb.variable : null,
+        beforeExpected: null,
+        afterExpected: expB,
+        beforeActual: null,
+        afterActual: cb.actual === undefined ? null : cb.actual,
+        beforeSampleMs: null,
+        afterSampleMs: isNum(cb.sample_ms) ? cb.sample_ms : null,
+        beforeCompared: null,
+        afterCompared: cmpB,
+      });
+    } else if (ca && !cb) {
+      const expA = Array.isArray(ca.expected) ? cloneJson(ca.expected) : null;
+      const cmpA =
+        Array.isArray(ca.compared) && ca.compared.length > 0 ? cloneJson(ca.compared) : null;
+      diffs.push({
+        condition: cid,
+        change: 'removed',
+        beforeVariable: typeof ca.variable === 'string' ? ca.variable : null,
+        afterVariable: null,
+        beforeExpected: expA,
+        afterExpected: null,
+        beforeActual: ca.actual === undefined ? null : ca.actual,
+        afterActual: null,
+        beforeSampleMs: isNum(ca.sample_ms) ? ca.sample_ms : null,
+        afterSampleMs: null,
+        beforeCompared: cmpA,
+        afterCompared: null,
+      });
+    } else if (ca && cb) {
+      const varA = typeof ca.variable === 'string' ? ca.variable : null;
+      const varB = typeof cb.variable === 'string' ? cb.variable : null;
+      const expA = Array.isArray(ca.expected) ? ca.expected : null;
+      const expB = Array.isArray(cb.expected) ? cb.expected : null;
+      const actA: ScalarValue = ca.actual === undefined ? null : ca.actual;
+      const actB: ScalarValue = cb.actual === undefined ? null : cb.actual;
+      const msA = isNum(ca.sample_ms) ? ca.sample_ms : null;
+      const msB = isNum(cb.sample_ms) ? cb.sample_ms : null;
+      const cmpA = Array.isArray(ca.compared) && ca.compared.length > 0 ? ca.compared : null;
+      const cmpB = Array.isArray(cb.compared) && cb.compared.length > 0 ? cb.compared : null;
+
+      const changed =
+        varA !== varB ||
+        !expectedEqual(expA, expB) ||
+        !valuesClose(actA, actB, atol, rtol).isClose ||
+        !valuesClose(msA, msB, atol, rtol).isClose ||
+        !comparedEqual(cmpA, cmpB, atol, rtol);
+      if (changed) {
+        diffs.push({
+          condition: cid,
+          change: 'changed',
+          beforeVariable: varA,
+          afterVariable: varB,
+          beforeExpected: expA !== null ? cloneJson(expA) : null,
+          afterExpected: expB !== null ? cloneJson(expB) : null,
+          beforeActual: actA,
+          afterActual: actB,
+          beforeSampleMs: msA,
+          afterSampleMs: msB,
+          beforeCompared: cmpA !== null ? cloneJson(cmpA) : null,
+          afterCompared: cmpB !== null ? cloneJson(cmpB) : null,
+        });
+      }
+    }
+  }
+  return diffs;
+}
+
+function diffStepWrites(
+  sa: RawStep,
+  sb: RawStep,
+  atol: number,
+  rtol: number,
+): TimelineStepWriteDiff[] {
+  const fa = isObject(sa.failure) ? sa.failure : null;
+  const fb = isObject(sb.failure) ? sb.failure : null;
+  const writesA: RawFailedWrite[] = fa && Array.isArray(fa.writes) ? fa.writes : [];
+  const writesB: RawFailedWrite[] = fb && Array.isArray(fb.writes) ? fb.writes : [];
+  const count = Math.max(writesA.length, writesB.length);
+  const diffs: TimelineStepWriteDiff[] = [];
+  for (let widx = 0; widx < count; widx++) {
+    const wa = widx < writesA.length ? writesA[widx] : undefined;
+    const wb = widx < writesB.length ? writesB[widx] : undefined;
+    if (!wa && wb) {
+      diffs.push({
+        index: widx,
+        change: 'added',
+        beforeVariable: null,
+        afterVariable: typeof wb.variable === 'string' ? wb.variable : null,
+        beforeAtMs: null,
+        afterAtMs: isNum(wb.at_ms) ? wb.at_ms : null,
+        beforeValue: null,
+        afterValue: wb.value === undefined ? null : wb.value,
+        beforeApplied: null,
+        afterApplied: typeof wb.applied === 'boolean' ? wb.applied : null,
+        beforeReason: null,
+        afterReason: typeof wb.reason === 'string' ? wb.reason : null,
+      });
+    } else if (wa && !wb) {
+      diffs.push({
+        index: widx,
+        change: 'removed',
+        beforeVariable: typeof wa.variable === 'string' ? wa.variable : null,
+        afterVariable: null,
+        beforeAtMs: isNum(wa.at_ms) ? wa.at_ms : null,
+        afterAtMs: null,
+        beforeValue: wa.value === undefined ? null : wa.value,
+        afterValue: null,
+        beforeApplied: typeof wa.applied === 'boolean' ? wa.applied : null,
+        afterApplied: null,
+        beforeReason: typeof wa.reason === 'string' ? wa.reason : null,
+        afterReason: null,
+      });
+    } else if (wa && wb) {
+      const varA = typeof wa.variable === 'string' ? wa.variable : null;
+      const varB = typeof wb.variable === 'string' ? wb.variable : null;
+      const atA = isNum(wa.at_ms) ? wa.at_ms : null;
+      const atB = isNum(wb.at_ms) ? wb.at_ms : null;
+      const valA: ScalarValue = wa.value === undefined ? null : wa.value;
+      const valB: ScalarValue = wb.value === undefined ? null : wb.value;
+      const appA = typeof wa.applied === 'boolean' ? wa.applied : null;
+      const appB = typeof wb.applied === 'boolean' ? wb.applied : null;
+      const reasonA = typeof wa.reason === 'string' ? wa.reason : null;
+      const reasonB = typeof wb.reason === 'string' ? wb.reason : null;
+      const changed =
+        varA !== varB ||
+        !valuesClose(atA, atB, atol, rtol).isClose ||
+        !valuesClose(valA, valB, atol, rtol).isClose ||
+        !strictScalarEqual(appA, appB) ||
+        reasonA !== reasonB;
+      if (changed) {
+        diffs.push({
+          index: widx,
+          change: 'changed',
+          beforeVariable: varA,
+          afterVariable: varB,
+          beforeAtMs: atA,
+          afterAtMs: atB,
+          beforeValue: valA,
+          afterValue: valB,
+          beforeApplied: appA,
+          afterApplied: appB,
+          beforeReason: reasonA,
+          afterReason: reasonB,
+        });
+      }
+    }
+  }
+  return diffs;
+}
+
+const CAN_EVIDENCE_STRICT_FIELDS = [
+  'network',
+  'kind',
+  'message',
+  'can_id',
+  'extended',
+  'pgn',
+  'sa',
+  'da',
+  'matched_count',
+] as const;
+
+const CAN_EVIDENCE_TIME_FIELDS = [
+  'at_ms',
+  'started_at_ms',
+  'observable_at_ms',
+  'ack_at_ms',
+] as const;
+
+const CAN_SIGNAL_FIELDS = ['expected', 'actual', 'state', 'matched'] as const;
+
+function buildCanEvidenceDiffEntry(
+  change: 'added' | 'removed' | 'changed',
+  cea: RawCanEvidence | null,
+  ceb: RawCanEvidence | null,
+  signalDiffs: TimelineStepCanSignalDiff[],
+): TimelineStepCanEvidenceDiff {
+  return {
+    change,
+    beforeNetwork: cea && typeof cea.network === 'string' ? cea.network : null,
+    afterNetwork: ceb && typeof ceb.network === 'string' ? ceb.network : null,
+    beforeKind: cea && typeof cea.kind === 'string' ? cea.kind : null,
+    afterKind: ceb && typeof ceb.kind === 'string' ? ceb.kind : null,
+    beforeMessage: cea && typeof cea.message === 'string' ? cea.message : null,
+    afterMessage: ceb && typeof ceb.message === 'string' ? ceb.message : null,
+    beforeCanId: cea && isNum(cea.can_id) ? cea.can_id : null,
+    afterCanId: ceb && isNum(ceb.can_id) ? ceb.can_id : null,
+    beforeExtended: cea && typeof cea.extended === 'boolean' ? cea.extended : null,
+    afterExtended: ceb && typeof ceb.extended === 'boolean' ? ceb.extended : null,
+    beforePgn: cea && isNum(cea.pgn) ? cea.pgn : null,
+    afterPgn: ceb && isNum(ceb.pgn) ? ceb.pgn : null,
+    beforeSa: cea && isNum(cea.sa) ? cea.sa : null,
+    afterSa: ceb && isNum(ceb.sa) ? ceb.sa : null,
+    beforeDa: cea && isNum(cea.da) ? cea.da : null,
+    afterDa: ceb && isNum(ceb.da) ? ceb.da : null,
+    beforeAtMs: cea && isNum(cea.at_ms) ? cea.at_ms : null,
+    afterAtMs: ceb && isNum(ceb.at_ms) ? ceb.at_ms : null,
+    beforeStartedAtMs: cea && isNum(cea.started_at_ms) ? cea.started_at_ms : null,
+    afterStartedAtMs: ceb && isNum(ceb.started_at_ms) ? ceb.started_at_ms : null,
+    beforeObservableAtMs: cea && isNum(cea.observable_at_ms) ? cea.observable_at_ms : null,
+    afterObservableAtMs: ceb && isNum(ceb.observable_at_ms) ? ceb.observable_at_ms : null,
+    beforeAckAtMs: cea && isNum(cea.ack_at_ms) ? cea.ack_at_ms : null,
+    afterAckAtMs: ceb && isNum(ceb.ack_at_ms) ? ceb.ack_at_ms : null,
+    beforeMatchedCount: cea && isNum(cea.matched_count) ? cea.matched_count : null,
+    afterMatchedCount: ceb && isNum(ceb.matched_count) ? ceb.matched_count : null,
+    signalDiffs,
+  };
+}
+
+function indexCanSignals(ce: RawCanEvidence): Map<string, RawCanEvidenceSignal> {
+  const map = new Map<string, RawCanEvidenceSignal>();
+  if (Array.isArray(ce.signals)) {
+    for (const s of ce.signals) {
+      if (isObject(s) && typeof s.name === 'string') {
+        map.set(s.name, s);
+      }
+    }
+  }
+  return map;
+}
+
+function diffStepCanEvidence(
+  sa: RawStep,
+  sb: RawStep,
+  atol: number,
+  rtol: number,
+): TimelineStepCanEvidenceDiff | null {
+  const cea = isObject(sa.can_evidence) ? (sa.can_evidence as RawCanEvidence) : null;
+  const ceb = isObject(sb.can_evidence) ? (sb.can_evidence as RawCanEvidence) : null;
+  if (!cea && !ceb) return null;
+  if (!cea && ceb) {
+    const sigsB = indexCanSignals(ceb);
+    const sigDiffs: TimelineStepCanSignalDiff[] = [...sigsB.keys()]
+      .sort(compareTextAsc)
+      .map((name) => {
+        const sg = sigsB.get(name)!;
+        return {
+          name,
+          change: 'added',
+          beforeExpected: null,
+          afterExpected: typeof sg.expected === 'string' ? sg.expected : null,
+          beforeActual: null,
+          afterActual: typeof sg.actual === 'string' ? sg.actual : null,
+          beforeState: null,
+          afterState: typeof sg.state === 'string' ? sg.state : null,
+          beforeMatched: null,
+          afterMatched: typeof sg.matched === 'boolean' ? sg.matched : null,
+        };
+      });
+    return buildCanEvidenceDiffEntry('added', null, ceb, sigDiffs);
+  }
+  if (cea && !ceb) {
+    const sigsA = indexCanSignals(cea);
+    const sigDiffs: TimelineStepCanSignalDiff[] = [...sigsA.keys()]
+      .sort(compareTextAsc)
+      .map((name) => {
+        const sg = sigsA.get(name)!;
+        return {
+          name,
+          change: 'removed',
+          beforeExpected: typeof sg.expected === 'string' ? sg.expected : null,
+          afterExpected: null,
+          beforeActual: typeof sg.actual === 'string' ? sg.actual : null,
+          afterActual: null,
+          beforeState: typeof sg.state === 'string' ? sg.state : null,
+          afterState: null,
+          beforeMatched: typeof sg.matched === 'boolean' ? sg.matched : null,
+          afterMatched: null,
+        };
+      });
+    return buildCanEvidenceDiffEntry('removed', cea, null, sigDiffs);
+  }
+
+  const ceA = cea!;
+  const ceB = ceb!;
+  let ceChanged = false;
+  for (const field of CAN_EVIDENCE_STRICT_FIELDS) {
+    if (!strictScalarEqual(ceA[field] ?? null, ceB[field] ?? null)) {
+      ceChanged = true;
+      break;
+    }
+  }
+  if (!ceChanged) {
+    for (const field of CAN_EVIDENCE_TIME_FIELDS) {
+      if (!valuesClose(ceA[field] ?? null, ceB[field] ?? null, atol, rtol).isClose) {
+        ceChanged = true;
+        break;
+      }
+    }
+  }
+
+  const sigsA = indexCanSignals(ceA);
+  const sigsB = indexCanSignals(ceB);
+  const allNames = [...new Set<string>([...sigsA.keys(), ...sigsB.keys()])].sort(compareTextAsc);
+  const sigDiffs: TimelineStepCanSignalDiff[] = [];
+  for (const name of allNames) {
+    const sga = sigsA.get(name);
+    const sgb = sigsB.get(name);
+    if (!sga && sgb) {
+      sigDiffs.push({
+        name,
+        change: 'added',
+        beforeExpected: null,
+        afterExpected: typeof sgb.expected === 'string' ? sgb.expected : null,
+        beforeActual: null,
+        afterActual: typeof sgb.actual === 'string' ? sgb.actual : null,
+        beforeState: null,
+        afterState: typeof sgb.state === 'string' ? sgb.state : null,
+        beforeMatched: null,
+        afterMatched: typeof sgb.matched === 'boolean' ? sgb.matched : null,
+      });
+    } else if (sga && !sgb) {
+      sigDiffs.push({
+        name,
+        change: 'removed',
+        beforeExpected: typeof sga.expected === 'string' ? sga.expected : null,
+        afterExpected: null,
+        beforeActual: typeof sga.actual === 'string' ? sga.actual : null,
+        afterActual: null,
+        beforeState: typeof sga.state === 'string' ? sga.state : null,
+        afterState: null,
+        beforeMatched: typeof sga.matched === 'boolean' ? sga.matched : null,
+        afterMatched: null,
+      });
+    } else if (sga && sgb) {
+      let sigChanged = false;
+      for (const sf of CAN_SIGNAL_FIELDS) {
+        if (!strictScalarEqual(sga[sf] ?? null, sgb[sf] ?? null)) {
+          sigChanged = true;
+          break;
+        }
+      }
+      if (sigChanged) {
+        sigDiffs.push({
+          name,
+          change: 'changed',
+          beforeExpected: typeof sga.expected === 'string' ? sga.expected : null,
+          afterExpected: typeof sgb.expected === 'string' ? sgb.expected : null,
+          beforeActual: typeof sga.actual === 'string' ? sga.actual : null,
+          afterActual: typeof sgb.actual === 'string' ? sgb.actual : null,
+          beforeState: typeof sga.state === 'string' ? sga.state : null,
+          afterState: typeof sgb.state === 'string' ? sgb.state : null,
+          beforeMatched: typeof sga.matched === 'boolean' ? sga.matched : null,
+          afterMatched: typeof sgb.matched === 'boolean' ? sgb.matched : null,
+        });
+      }
+    }
+  }
+
+  if (!ceChanged && sigDiffs.length === 0) return null;
+  return buildCanEvidenceDiffEntry('changed', ceA, ceB, sigDiffs);
+}
+
 function selectVariables(
   doc: RawTimeline,
   varFilter: Set<string> | null,
@@ -623,7 +1187,30 @@ export function diffTimelines(
       ? docB.scenario.status
       : null;
 
-  // Step differences
+  const beforeFailedAtMs =
+    isObject(docA.scenario) && isNum(docA.scenario.failed_at_ms)
+      ? docA.scenario.failed_at_ms
+      : null;
+  const afterFailedAtMs =
+    isObject(docB.scenario) && isNum(docB.scenario.failed_at_ms)
+      ? docB.scenario.failed_at_ms
+      : null;
+  const beforeScCode =
+    isObject(docA.scenario) && typeof docA.scenario.code === 'string' ? docA.scenario.code : null;
+  const afterScCode =
+    isObject(docB.scenario) && typeof docB.scenario.code === 'string' ? docB.scenario.code : null;
+  const scAtSame = valuesClose(beforeFailedAtMs, afterFailedAtMs, atol, rtol).isClose;
+  const scenarioFailureDiff: TimelineScenarioFailureDiff | null =
+    !scAtSame || beforeScCode !== afterScCode
+      ? {
+          beforeFailedAtMs,
+          afterFailedAtMs,
+          beforeCode: beforeScCode,
+          afterCode: afterScCode,
+        }
+      : null;
+
+  // Step differences (unaffected by variable/participant/wall-clock filters)
   const stepsA = new Map<number, RawStep>();
   const stepsB = new Map<number, RawStep>();
   (docA.steps || []).forEach((s, i) => {
@@ -642,10 +1229,12 @@ export function diffTimelines(
     const sa = stepsA.get(idx);
     const sb = stepsB.get(idx);
     if (!sa && sb) {
+      const fwB = stepFailureWriteInfo(sb);
       stepDiffs.push({
         index: idx,
         change: 'added',
         kind: typeof sb.kind === 'string' ? sb.kind : null,
+        beforeKind: null,
         text: typeof sb.text === 'string' ? sb.text : null,
         beforeStatus: null,
         afterStatus: typeof sb.status === 'string' ? sb.status : null,
@@ -653,12 +1242,22 @@ export function diffTimelines(
         afterAtMs: isNum(sb.at_ms) ? sb.at_ms : null,
         beforeCode: null,
         afterCode: typeof sb.code === 'string' ? sb.code : null,
+        beforeFailureWrite: null,
+        afterFailureWrite: fwB.write,
+        beforeFailureWriteVariable: null,
+        afterFailureWriteVariable: fwB.variable,
+        conditionDiffs: [],
+        writeDiffs: [],
+        canEvidenceDiff: null,
       });
     } else if (sa && !sb) {
+      const fwA = stepFailureWriteInfo(sa);
+      const kindA = typeof sa.kind === 'string' ? sa.kind : null;
       stepDiffs.push({
         index: idx,
         change: 'removed',
-        kind: typeof sa.kind === 'string' ? sa.kind : null,
+        kind: kindA,
+        beforeKind: kindA,
         text: typeof sa.text === 'string' ? sa.text : null,
         beforeStatus: typeof sa.status === 'string' ? sa.status : null,
         afterStatus: null,
@@ -666,6 +1265,13 @@ export function diffTimelines(
         afterAtMs: null,
         beforeCode: typeof sa.code === 'string' ? sa.code : null,
         afterCode: null,
+        beforeFailureWrite: fwA.write,
+        afterFailureWrite: null,
+        beforeFailureWriteVariable: fwA.variable,
+        afterFailureWriteVariable: null,
+        conditionDiffs: [],
+        writeDiffs: [],
+        canEvidenceDiff: null,
       });
     } else if (sa && sb) {
       const atA = isNum(sa.at_ms) ? sa.at_ms : null;
@@ -677,11 +1283,26 @@ export function diffTimelines(
       const codeB = typeof sb.code === 'string' ? sb.code : null;
       const kindA = typeof sa.kind === 'string' ? sa.kind : null;
       const kindB = typeof sb.kind === 'string' ? sb.kind : null;
-      if (statusA !== statusB || codeA !== codeB || !atSame || kindA !== kindB) {
+      const fwA = stepFailureWriteInfo(sa);
+      const fwB = stepFailureWriteInfo(sb);
+      const conditionDiffs = diffStepConditions(sa, sb, atol, rtol);
+      const writeDiffs = diffStepWrites(sa, sb, atol, rtol);
+      const canEvidenceDiff = diffStepCanEvidence(sa, sb, atol, rtol);
+      if (
+        statusA !== statusB ||
+        codeA !== codeB ||
+        !atSame ||
+        kindA !== kindB ||
+        fwA.write !== fwB.write ||
+        conditionDiffs.length > 0 ||
+        writeDiffs.length > 0 ||
+        canEvidenceDiff !== null
+      ) {
         stepDiffs.push({
           index: idx,
           change: 'changed',
           kind: kindB,
+          beforeKind: kindA,
           text: typeof sb.text === 'string' ? sb.text : null,
           beforeStatus: statusA,
           afterStatus: statusB,
@@ -689,6 +1310,13 @@ export function diffTimelines(
           afterAtMs: atB,
           beforeCode: codeA,
           afterCode: codeB,
+          beforeFailureWrite: fwA.write,
+          afterFailureWrite: fwB.write,
+          beforeFailureWriteVariable: fwA.variable,
+          afterFailureWriteVariable: fwB.variable,
+          conditionDiffs,
+          writeDiffs,
+          canEvidenceDiff,
         });
       }
     }
@@ -937,6 +1565,7 @@ export function diffTimelines(
   const identical =
     endEqual &&
     beforeStatus === afterStatus &&
+    scenarioFailureDiff === null &&
     stepDiffs.length === 0 &&
     addedVariables.length === 0 &&
     removedVariables.length === 0 &&
@@ -955,6 +1584,7 @@ export function diffTimelines(
     endTimeDiffMs,
     beforeStatus,
     afterStatus,
+    scenarioFailureDiff,
     stepDiffs,
     addedVariables,
     removedVariables,
