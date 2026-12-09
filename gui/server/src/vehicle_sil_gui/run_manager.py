@@ -56,6 +56,7 @@ from .run_state import (
     build_app_payload,
     build_recording_for_run,
     build_recording_payload,
+    build_retained_timeline_summary,
     build_session_intent,
     can_request_stop,
     check_failed_message,
@@ -327,7 +328,8 @@ class RunManager:
     def get_session_payload(self) -> str:
         # Strict JSON encoding matching WebSocket (never bare NaN or Infinity).
         return encode({"instance": self.instance, "session": self.session_summary(),
-                       "allowed": self.allowed(), "runtime": self.runtime.status()})
+                       "allowed": self.allowed(), "runtime": self.runtime.status(),
+                       "timelines": self.timelines.summaries()})
 
     def get_recording(self, *, directory: str | None = None) -> dict:
         run = self.current
@@ -1311,9 +1313,18 @@ class RunManager:
             return
         whole = written_whole(run.session.result)
         failed = _is_failed_run(run.session)
-        if await asyncio.to_thread(self.timelines.finish, run.session.id, run.timeline, whole,
-                                   run.session.scenario or run.session.file, failed=failed):
-            run.session.timeline_url = api_path(run.session.id)
+        url = api_path(run.session.id)
+        summary = build_retained_timeline_summary(run.session, timeline_url=url)
+        if await asyncio.to_thread(
+            self.timelines.finish,
+            run.session.id,
+            run.timeline,
+            whole,
+            run.session.scenario or run.session.file,
+            failed=failed,
+            summary=summary,
+        ):
+            run.session.timeline_url = url
 
     def _remove_credentials(self, run: Run, last: bool = False) -> None:
         if control.remove(run.credentials):

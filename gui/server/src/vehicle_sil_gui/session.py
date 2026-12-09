@@ -661,8 +661,15 @@ class Session:
             self.exit_code, self.signal = returncode, None
         return [self.message(allowed=self.allowed(facts, execution_status))] if tell else []
 
-    def ended(self, output_cut: bool = False, *, launcher_alive: bool = False,
-              facts: Facts | None = None, execution_status: dict | None = None) -> list[dict]:
+    def ended(
+        self,
+        output_cut: bool = False,
+        *,
+        launcher_alive: bool = False,
+        facts: Facts | None = None,
+        execution_status: dict | None = None,
+        timelines: list[dict[str, Any]] | None = None,
+    ) -> list[dict]:
         """The run has ended and its output is read (or, output_cut, given up on)."""
         out: list[dict] = self._stderr_end()
         if output_cut:
@@ -678,9 +685,10 @@ class Session:
         self.state = "ended"
         self.launcher_running = False
         self.launcher_process_alive = bool(launcher_alive)
-        self.ended_at = now_iso()
+        if self.ended_at is None:
+            self.ended_at = now_iso()
         self.can_trace.end()
-        return out + [self.message(allowed=self.allowed(facts, execution_status))]
+        return out + [self.message(allowed=self.allowed(facts, execution_status), timelines=timelines)]
 
     @staticmethod
     def _clean_utf8(text: str) -> str:
@@ -732,11 +740,19 @@ class Session:
         """What this server accepts now: start, stop, force (see allowed.py)."""
         return allowed_of(facts if facts is not None else Facts(), self.run_facts(execution_status))
 
-    def message(self, *, allowed: dict | None = None) -> dict:
+    def message(
+        self,
+        *,
+        allowed: dict | None = None,
+        timelines: list[dict[str, Any]] | None = None,
+    ) -> dict:
         """The summary for the screens that are connected. Without `variables`: they are large, change seldom,
         and have a message of their own when they do (`variables`); hello and the HTTP answers have them."""
-        return {"type": "session", "stream_seq": self.next_stream_seq(),
-                "session": self.summary(variables=False, allowed=allowed)}
+        msg = {"type": "session", "stream_seq": self.next_stream_seq(),
+               "session": self.summary(variables=False, allowed=allowed)}
+        if timelines is not None:
+            msg["timelines"] = timelines
+        return msg
 
     def replay(self, after_stream_seq: int | None) -> tuple[dict | None, list[dict]]:
         """(the dropped message, or None when nothing is missing; the log events to send), for a screen that

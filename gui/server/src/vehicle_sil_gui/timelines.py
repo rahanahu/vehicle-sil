@@ -142,6 +142,15 @@ def _clone_latest_result(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _copy_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of one retained timeline summary safe from caller mutation."""
+    out = dict(summary)
+    params = out.get("params")
+    if isinstance(params, dict):
+        out["params"] = dict(params)
+    return out
+
+
 def _read_can_log_contract(timeline_path: Path) -> Any:
     """Read the optional top-level ``can_log`` ownership contract from ``timeline_path`` (stdlib-only).
 
@@ -247,6 +256,7 @@ class Timelines:
         self.kept = kept
         self.directory: Path | None = None
         self.ready: OrderedDict[str, tuple[Path, str]] = OrderedDict()  # run_id -> (file, name), oldest first
+        self._summaries: OrderedDict[str, dict[str, Any]] = OrderedDict()  # run_id -> summary, oldest first
         self._can_logs: dict[str, _CanLogSpec] = {}  # run_id -> owned sibling .canlog path + contract
         self._can_readers: OrderedDict[str, _ReaderEntry] = OrderedDict()
         self._failed: set[str] = set()
@@ -274,7 +284,16 @@ class Timelines:
                 self.directory = Path(tempfile.mkdtemp(prefix="vehicle-sil-gui-timelines-"))
             return self.directory / f"{secrets.token_hex(8)}.timeline.json"
 
-    def finish(self, run_id: str, path: Path, usable: bool, scenario: str, *, failed: bool = False) -> bool:
+    def finish(
+        self,
+        run_id: str,
+        path: Path,
+        usable: bool,
+        scenario: str,
+        *,
+        failed: bool = False,
+        summary: dict[str, Any] | None = None,
+    ) -> bool:
         """The run has ended: keeps its file (and registers sibling ``.canlog`` only when
         ``timeline.json`` declares ``can_log``) when the launcher wrote a whole one (usable, and the
         file is not empty), and removes older files beyond ``kept`` (evicting passing runs before
@@ -283,6 +302,7 @@ class Timelines:
         to_close: list[_ReaderEntry] = []
         to_remove: list[Path] = []
         kept = False
+        sidecar = can_log_path_for(path)
         can_log_contract: dict[str, Any] | None = None
         if usable:
             try:
@@ -290,9 +310,9 @@ class Timelines:
                     can_log_contract = _read_can_log_contract(path)
             except OSError:
                 pass
+        has_can_log = isinstance(can_log_contract, dict) and sidecar.is_file()
         with self._lock:
             key = str(run_id)
-            sidecar = can_log_path_for(path)
             try:
                 kept = usable and path.stat().st_size > 0
             except OSError:
@@ -300,6 +320,7 @@ class Timelines:
             if not kept:
                 self._detach_reader_locked(key, to_close)
                 prev_spec = self._can_logs.pop(key, None)
+                self._summaries.pop(key, None)
                 to_remove.append(path)
                 if not any(s.path == sidecar for s in self._can_logs.values()) and (
                     (prev_spec is not None and prev_spec.path == sidecar)
@@ -317,6 +338,13 @@ class Timelines:
                         to_remove.append(prev_spec.path)
                 self.ready[key] = (path, f"{stem}.timeline.json")
                 self.ready.move_to_end(key)
+                if summary is not None:
+                    entry = _copy_summary(summary)
+                    entry["has_can_log"] = has_can_log
+                    self._summaries[key] = entry
+                    self._summaries.move_to_end(key)
+                else:
+                    self._summaries.pop(key, None)
                 self._detach_reader_locked(key, to_close)
                 if can_log_contract is not None:
                     self._can_logs[key] = _CanLogSpec(sidecar, can_log_contract)
@@ -334,6 +362,7 @@ class Timelines:
                     if victim is None:
                         victim = next(iter(self.ready))
                     old, _ = self.ready.pop(victim)
+                    self._summaries.pop(victim, None)
                     self._detach_reader_locked(victim, to_close)
                     old_spec = self._can_logs.pop(victim, None)
                     self._failed.discard(victim)
@@ -345,6 +374,11 @@ class Timelines:
         for p in to_remove:
             _remove(p)
         return kept
+
+    def summaries(self) -> list[dict[str, Any]]:
+        """Retained timeline summaries in retention order (oldest first); performs no disk I/O."""
+        with self._lock:
+            return [_copy_summary(s) for s in self._summaries.values()]
 
     def file_of(self, run_id: str) -> tuple[Path, str] | None:
         """(the file, the name it is served under) of a run whose file is kept."""
@@ -540,6 +574,7 @@ class Timelines:
             self._closed = True
             self._detach_all_readers_locked(to_close)
             self.ready.clear()
+            self._summaries.clear()
             self._can_logs.clear()
             self._failed.clear()
             directory = self.directory

@@ -36,6 +36,7 @@ from .session import (
     CanMonitorSummary,
     CanSummary,
     OperationRecord,
+    RetainedTimelineSummary,
     SessionSummary,
     SessionWsSummary,
     VariablesSummary,
@@ -139,6 +140,7 @@ class WsHelloMessage(ContractModel):
     replay: ReplayInfo | None
     runtime: RuntimeStatus
     can_monitor: CanMonitorSummary | None = None
+    timelines: list[RetainedTimelineSummary] = Field(default_factory=list)
 
 
 class WsSyncedMessage(ContractModel):
@@ -152,6 +154,7 @@ class WsSessionMessage(ContractModel):
     type: Literal["session"]
     stream_seq: NonNegInt
     session: SessionWsSummary
+    timelines: Annotated[list[RetainedTimelineSummary] | None, OmitOnly] = None
 
 
 class WsEventMessage(ContractModel):

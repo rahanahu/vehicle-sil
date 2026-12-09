@@ -1107,3 +1107,109 @@ def test_multicase_check_usage_and_subdirectory_intent_rerun_http(tmp_path: Path
 
     with gui_server(tmp_path, root=root) as gui:
         run_async(main, gui)
+
+
+def test_retained_timelines_in_session_hello_and_ended_frames(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "simulation.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
+    scen_dir = root / "scenarios"
+    scen_dir.mkdir()
+    (scen_dir / "fails.yaml").write_text("vehicle_sil_scenario: 2\nname: fail check\nsteps: []\n", encoding="utf-8")
+    (scen_dir / "cases.yaml").write_text(
+        "vehicle_sil_scenario: 2\n"
+        "name: case demo\n"
+        "params:\n"
+        "  mode: normal\n"
+        "cases:\n"
+        "  idle:\n"
+        "    params: { mode: eco }\n"
+        "steps:\n"
+        "  - set: { Engine.engine.throttle: 50 }\n",
+        encoding="utf-8",
+    )
+
+    async def main(c: Client) -> None:
+        # 1. Idle state: GET api/session and WS hello report empty timelines list.
+        st, idle = await c.get("api/session")
+        assert st == 200 and idle["timelines"] == []
+
+        ws = await c.ws()
+        try:
+            hello = await ws.until(is_synced)
+            assert hello[0]["type"] == "hello" and hello[0]["timelines"] == []
+
+            # 2. Failed scenario run: intermediate running session omits `timelines`,
+            #    final ended session carries it atomically with matching `ended_at`.
+            st, ack1 = await c.post("api/run", {"file": "simulation.yaml", "scenario": "scenarios/fails.yaml"})
+            assert st == 200
+            r1_id = ack1["run_id"]
+            r1_msgs = await ws.until(is_ended)
+            r1_sessions = [m for m in r1_msgs if m.get("type") == "session"]
+            assert any(m["session"]["state"] == "running" and "timelines" not in m for m in r1_sessions)
+            r1_end = r1_sessions[-1]
+            assert r1_end["session"]["state"] == "ended"
+            assert len(r1_end["timelines"]) == 1
+            t1 = r1_end["timelines"][0]
+            assert t1["run_id"] == r1_id
+            assert t1["timeline_url"] == f"api/timeline/{r1_id}"
+            assert t1["file"] == "simulation.yaml"
+            assert t1["scenario"] == "scenarios/fails.yaml"
+            assert t1["status"] == "failed"
+            assert t1["ended_at"] == r1_end["session"]["ended_at"]
+            assert t1["started_at"] == r1_end["session"]["started_at"]
+            assert isinstance(t1["has_can_log"], bool)
+
+            # 3. Passed scenario run with case + explicit params override.
+            st, ack2 = await c.post(
+                "api/run",
+                {
+                    "file": "simulation.yaml",
+                    "scenario": "scenarios/cases.yaml",
+                    "case": "idle",
+                    "params": {"mode": "sport"},
+                },
+            )
+            assert st == 200
+            r2_id = ack2["run_id"]
+            r2_msgs = await ws.until(is_ended)
+            r2_end = [m for m in r2_msgs if m.get("type") == "session"][-1]
+            assert [t["run_id"] for t in r2_end["timelines"]] == [r1_id, r2_id]
+            t2 = r2_end["timelines"][1]
+            assert t2["status"] == "passed"
+            assert t2["case"] == "idle"
+            assert t2["params"] == {"mode": "sport"}
+            assert t2["ended_at"] == r2_end["session"]["ended_at"]
+
+            # 4. Third run (manual with record_events) with keep_runs=2 evicts passing r2, preserving failed r1.
+            st, ack3 = await c.post(
+                "api/run",
+                {"file": "simulation.yaml", "stop_at_ms": 500, "record_events": True},
+            )
+            assert st == 200
+            r3_id = ack3["run_id"]
+            r3_msgs = await ws.until(is_ended)
+            r3_end = [m for m in r3_msgs if m.get("type") == "session"][-1]
+            assert [t["run_id"] for t in r3_end["timelines"]] == [r1_id, r3_id]
+            t3 = r3_end["timelines"][1]
+            assert t3["status"] == "ended"
+            assert t3["scenario"] is None
+            assert t3["params"] is None
+            assert t3["ended_at"] == r3_end["session"]["ended_at"]
+        finally:
+            await ws.close()
+
+        # 5. GET api/session and a fresh WS hello match the post-eviction retained list.
+        st, snap = await c.get("api/session")
+        assert st == 200
+        assert [t["run_id"] for t in snap["timelines"]] == [r1_id, r3_id]
+        ws2 = await c.ws()
+        try:
+            hello2 = await ws2.until(is_synced)
+            assert [t["run_id"] for t in hello2[0]["timelines"]] == [r1_id, r3_id]
+        finally:
+            await ws2.close()
+
+    with gui_server(tmp_path, root=root, args=("--keep-runs", "2")) as gui:
+        run_async(main, gui)
+

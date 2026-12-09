@@ -1728,3 +1728,103 @@ def test_fault_event_v4_passthrough_and_ws_contract() -> None:
         assert dumped["event"] == ev
 
 
+def test_retained_timeline_summary_and_envelope_contracts() -> None:
+    base = {
+        "run_id": "inst-1",
+        "timeline_url": "api/timeline/inst-1",
+        "file": "simulation.yaml",
+        "variant": "fast",
+        "scenario": "scenarios/a.yaml",
+        "scenario_name": "Step 0 check",
+        "case": "idle",
+        "params": {"limit": 10, "strict": True, "mode": "eco", "gain": 1.5},
+        "status": "passed",
+        "started_at": "2026-01-01T00:00:00.000Z",
+        "ended_at": "2026-01-01T00:00:01.000Z",
+        "ended_sim_ms": 0,
+        "has_can_log": False,
+    }
+    parsed = C.RetainedTimelineSummary.model_validate(base)
+    assert parsed.ended_sim_ms == 0
+    assert parsed.has_can_log is False
+
+    # Optional fields default to None when omitted; ended_sim_ms=None is allowed.
+    minimal = {
+        "run_id": "inst-2",
+        "timeline_url": "api/timeline/inst-2",
+        "file": "simulation.yaml",
+        "status": "ended",
+        "started_at": "2026-01-01T00:00:00.000Z",
+        "ended_at": "2026-01-01T00:00:02.000Z",
+        "has_can_log": True,
+    }
+    parsed_min = C.RetainedTimelineSummary.model_validate(minimal)
+    assert parsed_min.ended_sim_ms is None and parsed_min.params is None
+
+    # Invalid boundaries: negative / bool / float ended_sim_ms, invalid status, lone surrogates, extra field.
+    for bad in (
+        {**base, "ended_sim_ms": -1},
+        {**base, "ended_sim_ms": True},
+        {**base, "ended_sim_ms": 1.5},
+        {**base, "status": "running"},
+        {**base, "file": "bad\ud800.yaml"},
+        {**base, "variant": "bad\ud800"},
+        {**base, "scenario": "bad\ud800"},
+        {**base, "scenario_name": "bad\ud800"},
+        {**base, "case": "bad\ud800"},
+        {**base, "params": {"bad\ud800": 1}},
+        {**base, "params": {"ok": "bad\ud800"}},
+        {**base, "extra_field": 1},
+    ):
+        with pytest.raises(ValidationError):
+            C.RetainedTimelineSummary.model_validate(bad)
+
+    # SessionResponse and WsHelloMessage default timelines to [] when omitted.
+    allowed = {
+        "start": {"ok": True, "reason": None, "message": None},
+        "stop": {"ok": False, "reason": "not-running", "message": "none"},
+        "force": {"ok": False, "reason": "not-running", "message": "none"},
+        "save": {"ok": True, "reason": None, "message": None, "caution": None},
+    }
+    runtime = {"mode": "cold", "state": "idle", "config": None, "reason": None, "message": None}
+    sr = C.SessionResponse.model_validate({"instance": "i1", "session": None, "allowed": allowed, "runtime": runtime})
+    assert sr.timelines == []
+    sr_with = C.SessionResponse.model_validate(
+        {"instance": "i1", "session": None, "allowed": allowed, "runtime": runtime, "timelines": [base]}
+    )
+    assert len(sr_with.timelines) == 1
+
+    hello = C.WsHelloMessage.model_validate({
+        "type": "hello", "vehicle_sil_gui": 5, "version": "0.1.0", "instance": "i1",
+        "stream_seq": 0, "session": None, "allowed": allowed, "replay": None, "runtime": runtime,
+    })
+    assert hello.timelines == []
+
+    # WsSessionMessage.timelines is OmitOnly: omitted or list allowed, explicit null rejected.
+    session_ws = {
+        "id": "i1-1", "run_t0_ms": 0, "file": "simulation.yaml", "speed": 1,
+        "started_at": "2026-01-01T00:00:00.000Z", "ended_at": None, "state": "running",
+        "launcher": {"pid": 1, "running": True, "exit_code": None, "signal": None, "silent_s": None, "mode": "cold", "process_alive": True},
+        "stop": "none", "phase": "running", "last_seq": None, "last_t_ms": None,
+        "time": None, "check": None, "registry": None, "participants": [], "participants_omitted": 0,
+        "findings": [], "findings_omitted": 0, "last_command": None, "launcher_state": None,
+        "allowed": allowed, "result": None, "log": {}, "problems": [], "problems_omitted": 0,
+        "scenario": None, "timeline_url": None, "intent": {},
+        "can": {
+            "state": "off", "reason": None, "networks": [], "total_frames": 0, "kept_frames": 0,
+            "oldest_seq": None, "latest_seq": 0, "ring_log_backed": False,
+            "dropped": {"total": 0, "queue": 0, "stream": 0, "untimed": 0, "buffer": 0, "by_network": {}},
+        },
+    }
+    C.WsSessionMessage.model_validate({"type": "session", "stream_seq": 1, "session": session_ws})
+    C.WsSessionMessage.model_validate({"type": "session", "stream_seq": 2, "session": session_ws, "timelines": []})
+    C.WsSessionMessage.model_validate({"type": "session", "stream_seq": 3, "session": session_ws, "timelines": [base]})
+    with pytest.raises(ValidationError, match="null is not allowed"):
+        C.WsSessionMessage.model_validate({"type": "session", "stream_seq": 4, "session": session_ws, "timelines": None})
+
+    schema = C.WsSessionMessage.model_json_schema(schema_generator=C.ContractJsonSchemaGenerator)
+    assert "timelines" not in schema.get("required", [])
+    assert schema["properties"]["timelines"].get("type") == "array"
+
+
+
