@@ -40,8 +40,6 @@ import {
   CanLatestEntry,
   CanQueryState,
   CanVisibilityState,
-  DEFAULT_CAN_QUERY_PAGE_SIZE,
-  HttpError,
   MAX_WINDOW_ROWS,
   createCanQueryController,
   errorMessage,
@@ -63,7 +61,43 @@ import { CanCodecPanel } from './can-codec-panel';
 import { CanDecodeCell } from './can-decode-cell';
 import { CanDensityBar } from './can-density-bar';
 import { CanExportPanel } from './can-export-panel';
+import { CanExternalPanel } from './can-external-panel';
 import { CanFaultBanner } from './can-fault-banner';
+import { CanFilterBar } from './can-filter-bar';
+import {
+  ActiveDecodeTarget,
+  CAN_TRACE_HEADER_PX,
+  CanQueryTarget,
+  CanSelection,
+  CanTraceStreamMode,
+  CanViewKind,
+  DEFAULT_RENDER_WINDOW,
+  DropBreakdownItem,
+  FOCUS_SCROLL_RETRY_MS,
+  LIVE_LATEST_REFRESH_MS,
+  LIVE_UPDATE_THROTTLE_MS,
+  LatestScopeKind,
+  LiveDisplaySlice,
+  MAX_FOCUS_SCROLL_RETRIES,
+  RENDER_WINDOW_STEP,
+  SERVER_FILTER_DEBOUNCE_MS,
+  SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
+  TraceScrollIntent,
+  buildFocusKey,
+  buildFocusRequestKey,
+  computeExternalMonitorVisibilityLabel,
+  computeLiveDropBreakdown,
+  computeLiveVisibilityLabel,
+  computeReplayDropBreakdown,
+  computeReplayVisibilityLabel,
+  computeServerReplayDropBreakdown,
+  formatJ1939QueryKey,
+  isAbortError,
+  j1939DetailSyncSig,
+  replayErrorText,
+  sameDecodeTarget,
+  sameQueryTarget,
+} from './can-page-helpers';
 import { CanRowDecodeController } from './can-row-decode';
 import {
   CAN_TRACE_ROW_PX,
@@ -125,13 +159,20 @@ export type {
   CanLatestRow,
   CanLatestStatus,
   CanSearchCriteria,
+  CanSelection,
   CanServerQueryPlan,
   CanTraceMode,
+  CanTraceStreamMode,
+  CanViewKind,
+  DropBreakdownItem,
   J1939DestFilterMode,
   SelectedLatestMeta,
 };
 export {
   CAN_TRACE_ROW_PX,
+  DEFAULT_RENDER_WINDOW,
+  LIVE_UPDATE_THROTTLE_MS,
+  RENDER_WINDOW_STEP,
   buildCanJ1939QueryPlan,
   buildCanServerQueryPlan,
   formatAsciiPreview,
@@ -142,136 +183,6 @@ export {
   matchesJ1939Pgn,
   matchesRawCanId,
 };
-
-/** 表示ビューの種類: 時系列トレースまたは ID 別最新値（固定行）。 */
-export type CanViewKind = 'trace' | 'latest';
-
-/**
- * Trace ストリームの動作モード（`viewKind` タブ切替から独立）。
- * - `'raw'`: Raw CAN フレーム表示
- * - `'j1939-reconstructed'`: C++ バックエンドによる 1 メッセージ = 1 行の J1939 再構成
- * - `'j1939-degraded'`: 単一フレームの 29-bit ID 解釈のみ（外部モニター・インラインタイムライン・未対応バックエンド）
- */
-export type CanTraceStreamMode = 'raw' | 'j1939-reconstructed' | 'j1939-degraded';
-
-/** インスペクターで選択中の行を表す単一の判別共用体 SSOT。 */
-export type CanSelection =
-  | { readonly kind: 'trace-frame'; readonly frame: CanFrame }
-  | { readonly kind: 'latest-row'; readonly frame: CanFrame; readonly meta: SelectedLatestMeta }
-  | { readonly kind: 'j1939-message'; readonly message: CanJ1939MessageItem }
-  | null;
-
-type CanQueryTarget =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'live'; readonly runId: string }
-  | { readonly kind: 'server-replay'; readonly runId: string };
-
-type ActiveDecodeTarget =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'unavailable'; readonly reason: string | null }
-  | {
-      readonly kind: 'decode';
-      readonly key: string;
-      readonly request: CanCodecDecodeRequest;
-    };
-
-function sameQueryTarget(a: CanQueryTarget, b: CanQueryTarget): boolean {
-  if (a.kind !== b.kind) return false;
-  return a.kind === 'none' || (b.kind !== 'none' && a.runId === b.runId);
-}
-
-function sameDecodeTarget(a: ActiveDecodeTarget, b: ActiveDecodeTarget): boolean {
-  if (a.kind !== b.kind) return false;
-  switch (a.kind) {
-    case 'none':
-      return true;
-    case 'unavailable':
-      return b.kind === 'unavailable' && a.reason === b.reason;
-    case 'decode':
-      return b.kind === 'decode' && a.key === b.key;
-  }
-}
-
-function j1939DetailSyncSig(msg: CanJ1939MessageItem): string {
-  return `${msg.seq}|${msg.status}|${msg.at_ns}|${msg.ack_at_ns ?? ''}|${msg.length}|${msg.packets_received}|${msg.frame_count}|${msg.retransmit_count}|${msg.conflicting_packets}`;
-}
-
-/** 既定で DOM に描画する最新フレーム件数の上限（仮想スクロールと併用して古い範囲を段階表示）。 */
-export const DEFAULT_RENDER_WINDOW = 300;
-/** 「さらに表示」で広げる件数。 */
-export const RENDER_WINDOW_STEP = 500;
-/** 仮想スクロール表ヘッダーの目安高さ（px）。 */
-const CAN_TRACE_HEADER_PX = 34;
-/** ライブ追従中の WS `can_frames` バーストを UI シグナルへ反映する最小間隔（10 Hz）。 */
-export const LIVE_UPDATE_THROTTLE_MS = 100;
-/** ライブ実行中に ID 別最新値（`/can/latest`）を再取得する最小間隔（ms）。 */
-const LIVE_LATEST_REFRESH_MS = 150;
-/** サーバー検索フィルターのデバウンス間隔（ms）。 */
-const SERVER_FILTER_DEBOUNCE_MS = 150;
-/** サーバーリプレイで `?at=<ms>` フォーカス先へジャンプする際に前方へ含める文脈フレーム件数。 */
-const SERVER_REPLAY_JUMP_CONTEXT_BEFORE = Math.floor(DEFAULT_CAN_QUERY_PAGE_SIZE / 2);
-/** 仮想スクロールのスペーサー反映待ちリトライ間隔（ms）と上限回数。 */
-const FOCUS_SCROLL_RETRY_MS = 16;
-const MAX_FOCUS_SCROLL_RETRIES = 12;
-
-interface LiveDisplaySlice {
-  readonly runId: string | null;
-  readonly frames: readonly CanFrame[];
-  readonly latest: readonly CanLatestEntry[];
-  readonly maxAtMs: number | null;
-}
-
-/**
- * トレース表のプログラム的なスクロール意図（単一の調停状態）。
- *
- * - `none`: 進行中のジャンプなし（ライブ実行中かつ追従中は末尾へ自動追従）
- * - `focus-time`: リプレイ `?at=<ms>`・失敗時刻・通信障害ジャンプによる最寄り行へのスクロール待ち
- * - `raw-seq`: J1939 構成フレームから Raw CAN 指定 seq へのジャンプ待ち（`focus-time` より優先し、
- *   リプレイの `?at=` 自動選択に横取りさせない）
- */
-type TraceScrollIntent =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'focus-time'; retries: number }
-  | { readonly kind: 'raw-seq'; readonly seq: number; retries: number };
-
-function isAbortError(error: unknown): boolean {
-  if (error instanceof HttpError) {
-    return error.status === 0 && error.statusText === 'aborted';
-  }
-  return error instanceof Error && error.name === 'AbortError';
-}
-
-function replayErrorText(result: Extract<CanReplayLoadResult, { ok: false }>): string {
-  switch (result.code) {
-    case 'invalid-url':
-      return $localize`不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。`;
-    case 'http-error':
-      if (result.status === 401) {
-        return $localize`認証トークンが必要です。GUI サーバーが示した URL から開き直してください。`;
-      }
-      if (result.status === 404) {
-        return $localize`指定されたタイムラインが見つかりませんでした（HTTP 404）。`;
-      }
-      return $localize`タイムラインの取得に失敗しました（HTTP ${result.status ?? 0}:status:）。`;
-    case 'file-read-error':
-      return $localize`タイムラインファイルを読み込めませんでした。`;
-    case 'invalid-json':
-      return $localize`JSON として読み込めませんでした。壊れたファイルまたは JSON 形式ではありません。`;
-    case 'not-timeline':
-      return $localize`vehicle-sil のタイムラインファイル（.timeline.json）ではありません。`;
-    case 'unsupported-format':
-      return $localize`未対応のタイムライン形式（バージョン ${result.detail ?? '?'}:version:）です。形式 2 または 3 のみ開けます。`;
-    case 'invalid-structure':
-      return $localize`タイムラインファイルの構造が不正です（${result.detail ?? '?'}:field:）。`;
-  }
-}
-
-/** 欠落カウントの内訳 1 項目。 */
-export interface DropBreakdownItem {
-  key: 'queue' | 'stream' | 'untimed' | 'buffer' | 'client';
-  label: string;
-  count: number;
-}
 
 /**
  * ライブ CAN トレースおよびポストラン・リプレイ画面（`/can`）。
@@ -290,7 +201,9 @@ export interface DropBreakdownItem {
     CanDecodeCell,
     CanDensityBar,
     CanExportPanel,
+    CanExternalPanel,
     CanFaultBanner,
+    CanFilterBar,
     CanInspector,
     CanLatestTable,
     MatButtonModule,
@@ -524,17 +437,8 @@ export class CanPage {
     return sel?.kind === 'j1939-message' ? sel.message : null;
   });
 
-  /** 外部 SIL Kit レジストリ接続パネルの状態と入力。 */
+  /** 外部 SIL Kit レジストリ接続パネルの開閉状態。 */
   protected readonly externalPanelOpen = signal(false);
-  protected readonly externalUri = signal('silkit://127.0.0.1:8500');
-  protected readonly externalNetworks = signal('CAN1');
-  protected readonly externalParticipantName = signal('');
-  protected readonly externalBusy = signal(false);
-  protected readonly externalActionError = linkedSignal<string, string | null>({
-    source: this.activeSourceKey,
-    computation: () => null,
-  });
-  private externalInputsDirty = false;
 
   /** CAN / J1939 シグナル定義（サーバー単位・ネットワーク単位）と選択行デコード状態。 */
   protected readonly codecPanelOpen = signal(false);
@@ -610,6 +514,11 @@ export class CanPage {
     this.isReplay() ? (this.replayModel()?.title ?? null) : (this.server.session()?.file ?? null),
   );
 
+  /** シグナル定義同期バナーおよびツールチップに表示する構成ファイル名。 */
+  protected readonly activeConfigFile = computed<string | null>(
+    () => this.server.session()?.file ?? this.server.runtime()?.config ?? null,
+  );
+
   /** J1939 モードで TP.CM / TP.DT を保護するため引き継がないフィルターが有効か。 */
   protected readonly hasActiveJ1939Filters = computed(
     () =>
@@ -647,15 +556,6 @@ export class CanPage {
   protected readonly isExternalActive = computed(() => {
     const state = this.externalMonitor()?.state;
     return state === 'connecting' || state === 'recording';
-  });
-  protected readonly externalErrorMessage = computed<string | null>(() => {
-    const actionErr = this.externalActionError();
-    if (actionErr) return actionErr;
-    const ext = this.externalMonitor();
-    if (ext?.state === 'failed') {
-      return ext.error || $localize`外部 SIL Kit レジストリへの接続に失敗しました。`;
-    }
-    return null;
   });
   protected readonly hasUntimedFrames = computed(() =>
     this.displayFrames().some((frame) => frame.atMs === null),
@@ -1114,9 +1014,7 @@ export class CanPage {
   });
 
   /** ID 別最新値ビューの集計対象スコープ区分。 */
-  protected readonly latestScopeKind = computed<
-    'ring-full' | 'ring-evicted' | 'ws-tail' | 'inline-timeline' | null
-  >(() => {
+  protected readonly latestScopeKind = computed<LatestScopeKind | null>(() => {
     if (this.hasServerRingLog()) {
       return (this.serverRetention()?.dropped_frames ?? 0) > 0 ? 'ring-evicted' : 'ring-full';
     }
@@ -1251,51 +1149,13 @@ export class CanPage {
   /** 欠落カウントの内訳（0 より大きい項目のみ）。 */
   protected readonly dropBreakdown = computed<readonly DropBreakdownItem[]>(() => {
     if (this.isServerReplay()) {
-      const untimed = this.serverRetention()?.untimed_dropped ?? 0;
-      return untimed > 0
-        ? [{ key: 'untimed', label: $localize`時刻なし除外`, count: untimed }]
-        : [];
+      return computeServerReplayDropBreakdown(this.serverRetention()?.untimed_dropped ?? 0);
     }
     if (this.isReplay()) {
-      const dropped = this.replayModel()?.dropped;
-      if (!dropped || dropped.total <= 0) return [];
-      const items: DropBreakdownItem[] = [];
-      if (dropped.limit > 0) {
-        items.push({ key: 'buffer', label: $localize`記録上限超過`, count: dropped.limit });
-      }
-      if (dropped.untimed > 0) {
-        items.push({ key: 'untimed', label: $localize`時刻なし除外`, count: dropped.untimed });
-      }
-      return items;
+      return computeReplayDropBreakdown(this.replayModel()?.dropped);
     }
     const snap = this.snapshot();
-    const summaryDrops = snap.summary?.dropped;
-    const clientDropped = snap.clientDropped;
-    const items: DropBreakdownItem[] = [];
-    if ((summaryDrops?.queue ?? 0) > 0) {
-      items.push({ key: 'queue', label: $localize`キュー超過`, count: summaryDrops!.queue });
-    }
-    if ((summaryDrops?.stream ?? 0) > 0) {
-      items.push({ key: 'stream', label: $localize`ストリーム欠落`, count: summaryDrops!.stream });
-    }
-    if ((summaryDrops?.untimed ?? 0) > 0) {
-      items.push({ key: 'untimed', label: $localize`時刻なし除外`, count: summaryDrops!.untimed });
-    }
-    if (!snap.ringLogBacked && (summaryDrops?.buffer ?? 0) > 0) {
-      items.push({
-        key: 'buffer',
-        label: $localize`サーバーバッファ上限`,
-        count: summaryDrops!.buffer,
-      });
-    }
-    if (clientDropped > 0) {
-      items.push({
-        key: 'client',
-        label: $localize`クライアント遅延スキップ`,
-        count: clientDropped,
-      });
-    }
-    return items;
+    return computeLiveDropBreakdown(snap.summary?.dropped, snap.ringLogBacked, snap.clientDropped);
   });
 
   /** 欠落の合計（リプレイ時は記録欠落、ライブ時は `CanFeed` の実欠落集計）。 */
@@ -1325,36 +1185,14 @@ export class CanPage {
   /** 状態のラベル。 */
   protected readonly visibilityLabel = computed(() => {
     if (this.isReplay()) {
-      if (this.replayLoading()) return $localize`読み込み中`;
-      if (this.replayError()) return $localize`読み込みエラー`;
-      return $localize`リプレイ`;
+      return computeReplayVisibilityLabel(this.replayLoading(), Boolean(this.replayError()));
     }
     const ext = this.externalMonitor();
     if (ext) {
-      switch (ext.state) {
-        case 'connecting':
-          return $localize`外部接続中`;
-        case 'recording':
-          return $localize`外部監視中`;
-        case 'failed':
-          return $localize`接続失敗`;
-        case 'ended':
-          return $localize`切断済み`;
-      }
+      const extLabel = computeExternalMonitorVisibilityLabel(ext.state);
+      if (extLabel !== null) return extLabel;
     }
-    const v: CanVisibilityState = this.visibility();
-    switch (v) {
-      case 'unattached':
-        return $localize`未接続`;
-      case 'not-recording':
-        return $localize`記録オフ`;
-      case 'waiting':
-        return $localize`待機中`;
-      case 'recording':
-        return $localize`記録中`;
-      case 'ended':
-        return $localize`実行終了`;
-    }
+    return computeLiveVisibilityLabel(this.visibility());
   });
 
   /** `not-recording` 時の理由区分。 */
@@ -1441,7 +1279,6 @@ export class CanPage {
     this.viewKind() === 'latest' ? $localize`ID 別最新 CAN 値一覧` : $localize`CAN トレース一覧`,
   );
 
-  protected readonly defaultRenderWindow = DEFAULT_RENDER_WINDOW;
   protected readonly formatTime = formatTimeMs;
   protected readonly formatDelta = formatDeltaMs;
   protected readonly destText = formatCanDestText;
@@ -1645,16 +1482,6 @@ export class CanPage {
       if (this.isReplay()) return;
       const stopWatch = this.monitor.watchManual();
       onCleanup(() => stopWatch());
-    });
-
-    // 未編集の入力欄は接続中の外部モニター設定へ同期する
-    effect(() => {
-      const ext = this.externalMonitor();
-      if (ext !== null && !this.externalInputsDirty) {
-        this.externalUri.set(ext.registry_uri);
-        this.externalNetworks.set(ext.networks.join(', '));
-        this.externalParticipantName.set(ext.participant_name ?? '');
-      }
     });
 
     // 単一 `queryTarget` 投影に基づいて `CanQueryController` 束縛・タイマークリア・ライブ概要同期を一元化する
@@ -2452,18 +2279,6 @@ export class CanPage {
     this.clearIncompatibleSelectionForMode(next);
   }
 
-  protected setFormatFilter(value: string): void {
-    if (value === 'all' || value === 'std' || value === 'ext') {
-      this.formatFilter.set(value);
-    }
-  }
-
-  protected setJ1939DestMode(value: string): void {
-    if (value === 'all' || value === 'specific' || value === 'global' || value === 'none') {
-      this.j1939DestMode.set(value);
-    }
-  }
-
   protected openFilePicker(): void {
     this.fileInput()?.nativeElement.click();
   }
@@ -2734,72 +2549,6 @@ export class CanPage {
 
   protected toggleExternalPanel(): void {
     this.externalPanelOpen.update((open) => !open);
-  }
-
-  protected onExternalUriInput(value: string): void {
-    this.externalInputsDirty = true;
-    this.externalUri.set(value);
-  }
-
-  protected onExternalNetworksInput(value: string): void {
-    this.externalInputsDirty = true;
-    this.externalNetworks.set(value);
-  }
-
-  protected onExternalNameInput(value: string): void {
-    this.externalInputsDirty = true;
-    this.externalParticipantName.set(value);
-  }
-
-  protected async connectExternal(): Promise<void> {
-    const uri = this.externalUri().trim();
-    const networks = [
-      ...new Set(
-        this.externalNetworks()
-          .split(',')
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0),
-      ),
-    ];
-    if (!uri) {
-      this.externalActionError.set(
-        $localize`Registry URI を入力してください（例: silkit://127.0.0.1:8500）。`,
-      );
-      return;
-    }
-    if (networks.length === 0) {
-      this.externalActionError.set(
-        $localize`監視する CAN ネットワーク名を 1 つ以上入力してください。`,
-      );
-      return;
-    }
-    const name = this.externalParticipantName().trim();
-    this.externalActionError.set(null);
-    this.externalBusy.set(true);
-    try {
-      await this.monitor.startExternalMonitor({
-        registry_uri: uri,
-        networks,
-        ...(name ? { participant_name: name } : {}),
-      });
-      this.externalInputsDirty = false;
-    } catch (error) {
-      this.externalActionError.set(errorMessage(error));
-    } finally {
-      this.externalBusy.set(false);
-    }
-  }
-
-  protected async disconnectExternal(): Promise<void> {
-    this.externalActionError.set(null);
-    this.externalBusy.set(true);
-    try {
-      await this.monitor.stopExternalMonitor();
-    } catch (error) {
-      this.externalActionError.set(errorMessage(error));
-    } finally {
-      this.externalBusy.set(false);
-    }
   }
 
   protected returnToLiveTail(): void {
@@ -3168,7 +2917,11 @@ export class CanPage {
   }
 
   private buildFocusRequestKey(atMs: number, reqSeq: number): string {
-    return `${untracked(() => this.replayVersion())}:${atMs}:${reqSeq}`;
+    return buildFocusRequestKey(
+      untracked(() => this.replayVersion()),
+      atMs,
+      reqSeq,
+    );
   }
 
   private buildFocusKey(
@@ -3177,7 +2930,13 @@ export class CanPage {
     atMs: number,
     reqSeq: number,
   ): string {
-    return `${this.buildFocusRequestKey(atMs, reqSeq)}:${kind}:${mode}`;
+    return buildFocusKey(
+      untracked(() => this.replayVersion()),
+      kind,
+      mode,
+      atMs,
+      reqSeq,
+    );
   }
 
   private retireCurrentReplayFocus(): void {
@@ -3461,7 +3220,7 @@ export class CanPage {
     unsatisfiable: boolean,
     retryStage: string,
   ): string {
-    return JSON.stringify([runId, params, dataQuery, unsatisfiable, retryStage]);
+    return formatJ1939QueryKey(runId, params, dataQuery, unsatisfiable, retryStage);
   }
 
   private syncLastJ1939QueryKey(runId: string): void {

@@ -401,7 +401,7 @@ std::string_view init_schema_path(InitKind kind) noexcept
     case InitKind::Codec:
         return "schema/codec.schema.json";
     case InitKind::Dashboard:
-        return "gui/protocol/dashboard.schema.json";
+        return "schema/dashboard.schema.json";
     case InitKind::Project:
         return "schema/project.schema.json";
     }
@@ -461,6 +461,7 @@ std::string init_template(InitKind kind, std::string_view schema_ref)
         break;
     case InitKind::Codec:
         out += "vehicle_sil_codec: 1\n"
+               "# namespace: my_ecu::messages  # optional: C++ namespace for j1939_codegen\n"
                "indicators: j1939\n"
                "\n"
                "messages:\n"

@@ -50,6 +50,11 @@ export class HttpError extends Error {
     return this.problem?.code;
   }
 
+  /** Optional structured error detail (`this.problem?.detail`), or undefined when omitted or no server problem is present. */
+  get detail(): unknown {
+    return this.problem?.detail;
+  }
+
   /** Error for a request given up after the timeout. */
   static noAnswer(method: string, path: string, timeoutMs: number): HttpError {
     return new HttpError(

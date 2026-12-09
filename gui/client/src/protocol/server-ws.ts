@@ -263,6 +263,8 @@ export interface ValuesMessage {
   sim_ms: number | null;
   /** true: paused, and the values include every step that began before sim_ms. */
   paused: boolean;
+  /** true while paused before the first step (`start_paused` pre-start hold); omitted otherwise. */
+  holding?: boolean;
   /**
    * Per participant, the virtual time of the step that read the values, and the values (null for a non-finite real).
    */
@@ -533,13 +535,15 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
         run_id: field(f, path, 'run_id', nonEmptyString),
         variables: field(f, path, 'variables', readVariables),
       };
-    case 'values':
+    case 'values': {
+      const holding = f['holding'] === undefined ? undefined : field(f, path, 'holding', boolean);
       return {
         type,
         watch_id: field(f, path, 'watch_id', integer),
         run_id: field(f, path, 'run_id', nonEmptyString),
         sim_ms: field(f, path, 'sim_ms', nullable(number)),
         paused: field(f, path, 'paused', boolean),
+        ...(holding === undefined ? {} : { holding }),
         peers: field(
           f,
           path,
@@ -561,6 +565,7 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
           }),
         ),
       };
+    }
     case 'operation':
       return {
         type,

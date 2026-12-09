@@ -227,7 +227,8 @@ async function readFileAsText(file: File, isDbc: boolean): Promise<string> {
         <div class="pad mt2 banner t-warn" role="status" data-testid="can-codec-sync-warnings">
           <p class="m0 mb1">
             <strong i18n="@@canCodecSyncWarningsTitle">
-              simulation.yaml のシグナル定義同期で警告があります（他の定義や実行は継続しています）。
+              {{ syncSourceLabel() }}
+              のシグナル定義同期で警告があります（他の定義や実行は継続しています）。
             </strong>
           </p>
           <ul class="conflict-list">
@@ -294,8 +295,7 @@ async function readFileAsText(file: File, isDbc: boolean): Promise<string> {
                           class="pill origin-pill origin-config"
                           data-testid="can-codec-origin"
                           [attr.data-origin]="'config'"
-                          title="simulation.yaml から自動同期"
-                          i18n-title="@@canCodecOriginConfigTitle"
+                          [title]="configOriginTitle()"
                           i18n="@@canCodecOriginConfig"
                           >設定</span
                         >
@@ -631,6 +631,7 @@ export class CanCodecPanel {
   readonly unavailableReason = input<string | null>(null);
   readonly items = input<readonly CanCodecInfo[]>([]);
   readonly syncWarnings = input<readonly CanCodecSyncWarning[]>([]);
+  readonly configFile = input<string | null>(null);
   readonly availableBuses = input<readonly string[]>([]);
   readonly loading = input(false);
   readonly busy = input(false);
@@ -674,6 +675,17 @@ export class CanCodecPanel {
     if (this.activeConflict() !== null) return null;
     if (this.isMultiplexError()) return null;
     return this.error();
+  });
+
+  protected readonly syncSourceLabel = computed(() => {
+    const file = this.configFile()?.trim();
+    if (file) return file;
+    return $localize`:@@canCodecConfigFileFallback:構成ファイル`;
+  });
+
+  protected readonly configOriginTitle = computed(() => {
+    const source = this.syncSourceLabel();
+    return $localize`:@@canCodecOriginConfigTitle:${source}:source: から自動同期`;
   });
 
   protected readonly networkGroups = computed<readonly CodecNetworkGroup[]>(() => {

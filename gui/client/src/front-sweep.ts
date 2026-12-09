@@ -1,5 +1,7 @@
 // Sequential multi-run parameter sweep engine (`front.sweep()`). Internal module.
+import type { GuiClient } from './client';
 import { FrontActions, actionError } from './front-actions';
+import { standsAt } from './front-compose';
 import { type StagedParameterController, isActiveRunState } from './front-staged';
 import {
   ActionError,
@@ -12,10 +14,18 @@ import {
   type SweepOptions,
 } from './front-types';
 import { refOf } from './front-variable';
-import { type CloseWaitHook, withAbortSignal } from './front-wait';
+import { type CloseWaitHook, TIMER_MAX_MS, withAbortSignal } from './front-wait';
 import type { RunAck } from './protocol';
 import type { Readable } from './values';
-import { isAbortSignalLike, type VariableValue } from './variables';
+import {
+  currentValuesFrameGen,
+  isAbortSignalLike,
+  pausedSettlementFor,
+  readingFrameGenFor,
+  subscribeValuesSettlement,
+  type VariableRef,
+  type VariableValue,
+} from './variables';
 
 export const SWEEP_OPTION_FIELDS = new Set([
   'file',
@@ -29,11 +39,322 @@ export const SWEEP_OPTION_FIELDS = new Set([
 
 export interface FrontSweepContext {
   readonly front: Front;
+  readonly low: GuiClient;
   readonly status: Readable<FrontStatus>;
   readonly timelineUrl: Readable<string | null>;
   readonly actions: Pick<FrontActions, 'stop'>;
   readonly staged: StagedParameterController;
+  readonly answerTimeoutMs: number;
   readonly makeCloseHook: (message: string, outcome: 'refused' | 'unknown') => CloseWaitHook;
+}
+
+interface CollectedSweepEntry {
+  readonly key: string;
+  readonly ref: VariableRef;
+  readonly handle: ReturnType<Front['variable']>;
+}
+
+function waitCollectedSettled(
+  ctx: FrontSweepContext,
+  entries: readonly CollectedSweepEntry[],
+  targetMs: number,
+  minFrameGen: number,
+  expectedRunId: string | null,
+  waitOptions?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<void> {
+  if (entries.length === 0) return Promise.resolve();
+  const { low, status, answerTimeoutMs, makeCloseHook } = ctx;
+  return new Promise<void>((resolve, reject) => {
+    const closeHook = makeCloseHook(
+      'the client was closed while waiting for collected values to settle',
+      'unknown',
+    );
+    if (closeHook.isClosed()) {
+      reject(closeHook.error());
+      return;
+    }
+    const signal = waitOptions?.signal;
+    if (signal?.aborted) {
+      reject(
+        new ActionError(
+          'aborted',
+          'aborted while waiting for collected values to settle',
+          'unknown',
+        ),
+      );
+      return;
+    }
+    const timeoutMs = waitOptions?.timeoutMs ?? Math.max(answerTimeoutMs, 30_000);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanups: (() => void)[] = [];
+    let unregisterClose: (() => void) | undefined;
+    const finish = (done: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unregisterClose?.();
+      unregisterClose = undefined;
+      for (const off of cleanups) off();
+      cleanups.length = 0;
+      signal?.removeEventListener('abort', onAbort);
+      done();
+    };
+    const onAbort = () =>
+      finish(() =>
+        reject(
+          new ActionError(
+            'aborted',
+            'aborted while waiting for collected values to settle',
+            'unknown',
+          ),
+        ),
+      );
+    const isEntrySettled = (entry: CollectedSweepEntry): boolean => {
+      const cond = entry.handle.get().condition;
+      if (cond.kind === 'paused') {
+        const reading = cond.reading;
+        const frameGen = readingFrameGenFor(low.variables, entry.ref);
+        if (
+          reading.simMs !== null &&
+          reading.simMs >= targetMs &&
+          (targetMs > 0 || (frameGen !== null && frameGen > minFrameGen))
+        ) {
+          return true;
+        }
+      }
+      const bucketPaused = pausedSettlementFor(low.variables, entry.ref);
+      if (
+        bucketPaused !== null &&
+        bucketPaused.simMs >= targetMs &&
+        bucketPaused.frameGen > minFrameGen
+      ) {
+        return true;
+      }
+      if (cond.kind === 'missing' || cond.kind === 'ended') {
+        return true;
+      }
+      if (
+        cond.kind === 'unavailable' &&
+        (cond.status === 'off' || cond.status === 'failed' || cond.status === 'ended')
+      ) {
+        return true;
+      }
+      if (cond.kind === 'stale' && cond.why === 'peer') {
+        return true;
+      }
+      return false;
+    };
+    const evaluate = () => {
+      if (settled) return;
+      const s = status.get();
+      if (s.link === 'rejected' || s.link === 'incompatible') {
+        finish(() => reject(new ActionError(s.link, s.problem?.message ?? s.link, 'refused')));
+        return;
+      }
+      if (s.link === 'offline') {
+        finish(() =>
+          reject(
+            new ActionError(
+              'offline',
+              s.problem?.message ??
+                'the connection to the GUI server dropped while waiting for collected values to settle',
+              'unknown',
+            ),
+          ),
+        );
+        return;
+      }
+      const session = low.session.session.get();
+      if (
+        expectedRunId !== null &&
+        ((session !== null && session.id !== expectedRunId) ||
+          (s.run_id !== null && s.run_id !== expectedRunId))
+      ) {
+        finish(() =>
+          reject(
+            new ActionError(
+              'session-changed',
+              'another run replaced the sweep case run while waiting for collected values to settle',
+              'unknown',
+            ),
+          ),
+        );
+        return;
+      }
+      if (s.run === 'none' && s.link === 'online') {
+        finish(() =>
+          reject(
+            new ActionError(
+              'not-running',
+              'no run is active while waiting for collected values to settle',
+              'unknown',
+            ),
+          ),
+        );
+        return;
+      }
+      if (s.run === 'running') {
+        finish(() =>
+          reject(
+            new ActionError(
+              'not-paused',
+              'the simulation resumed before collected values settled at the paused time',
+              'unknown',
+            ),
+          ),
+        );
+        return;
+      }
+      if (s.run === 'crashed' || (s.run === 'ended' && session?.state === 'ended')) {
+        finish(() => resolve());
+        return;
+      }
+      if (entries.every(isEntrySettled)) {
+        finish(() => resolve());
+      }
+    };
+
+    for (const src of [status, low.session.session, low.variables.state]) {
+      cleanups.push(src.subscribe(evaluate));
+    }
+    cleanups.push(subscribeValuesSettlement(low.variables, evaluate));
+    for (const entry of entries) {
+      cleanups.push(entry.handle.subscribe(evaluate));
+    }
+    unregisterClose = closeHook.register(() => finish(() => reject(closeHook.error())));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    evaluate();
+    if (!settled) {
+      timer = setTimeout(
+        () =>
+          finish(() =>
+            reject(
+              new ActionError(
+                'timeout',
+                `timed out waiting for collected values to settle at ${targetMs} ms (${timeoutMs / 1000} s)`,
+                'unknown',
+              ),
+            ),
+          ),
+        Math.min(timeoutMs, TIMER_MAX_MS),
+      );
+    }
+  });
+}
+
+function waitSessionFinalized(
+  ctx: FrontSweepContext,
+  expectedRunId: string | null,
+  waitOptions?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<void> {
+  const { low, status, answerTimeoutMs, makeCloseHook } = ctx;
+  return new Promise<void>((resolve, reject) => {
+    const closeHook = makeCloseHook(
+      'the client was closed while waiting for the run session to finalize',
+      'unknown',
+    );
+    if (closeHook.isClosed()) {
+      reject(closeHook.error());
+      return;
+    }
+    const signal = waitOptions?.signal;
+    if (signal?.aborted) {
+      reject(
+        new ActionError(
+          'aborted',
+          'aborted while waiting for the run session to finalize',
+          'unknown',
+        ),
+      );
+      return;
+    }
+    const timeoutMs = waitOptions?.timeoutMs ?? Math.max(answerTimeoutMs, 30_000);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanups: (() => void)[] = [];
+    let unregisterClose: (() => void) | undefined;
+    const finish = (done: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unregisterClose?.();
+      unregisterClose = undefined;
+      for (const off of cleanups) off();
+      cleanups.length = 0;
+      signal?.removeEventListener('abort', onAbort);
+      done();
+    };
+    const onAbort = () =>
+      finish(() =>
+        reject(
+          new ActionError(
+            'aborted',
+            'aborted while waiting for the run session to finalize',
+            'unknown',
+          ),
+        ),
+      );
+    const evaluate = () => {
+      if (settled) return;
+      const s = status.get();
+      if (s.link === 'rejected' || s.link === 'incompatible') {
+        finish(() => reject(new ActionError(s.link, s.problem?.message ?? s.link, 'refused')));
+        return;
+      }
+      if (s.link === 'offline') {
+        finish(() =>
+          reject(
+            new ActionError(
+              'offline',
+              s.problem?.message ??
+                'the connection to the GUI server dropped before the run session finalized',
+              'unknown',
+            ),
+          ),
+        );
+        return;
+      }
+      const session = low.session.session.get();
+      if (expectedRunId !== null && session !== null && session.id !== expectedRunId) {
+        finish(() =>
+          reject(
+            new ActionError(
+              'session-changed',
+              'another run replaced the sweep case run before finalization completed',
+              'unknown',
+            ),
+          ),
+        );
+        return;
+      }
+      if (s.link === 'online' && (session?.state === 'ended' || s.run === 'crashed')) {
+        finish(() => resolve());
+      }
+    };
+
+    for (const src of [status, low.session.session]) {
+      cleanups.push(src.subscribe(evaluate));
+    }
+    unregisterClose = closeHook.register(() => finish(() => reject(closeHook.error())));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    evaluate();
+    if (!settled) {
+      timer = setTimeout(
+        () =>
+          finish(() =>
+            reject(
+              new ActionError(
+                'timeout',
+                `timed out waiting for the run session to finalize (${timeoutMs / 1000} s)`,
+                'unknown',
+              ),
+            ),
+          ),
+        Math.min(timeoutMs, TIMER_MAX_MS),
+      );
+    }
+  });
 }
 
 export async function runFrontSweep<T = unknown>(
@@ -81,7 +402,7 @@ export async function runFrontSweep<T = unknown>(
     throw new ActionError('aborted', 'the sweep was aborted before it started', 'unknown');
   }
 
-  const { front, status, timelineUrl, actions, staged, makeCloseHook } = ctx;
+  const { front, low, status, timelineUrl, actions, staged, makeCloseHook } = ctx;
   const measureCloseHook = makeCloseHook('the client was closed during sweep', 'unknown');
   const savedStaged = staged.snapshotEntries();
   const results: SweepCaseResult<T>[] = [];
@@ -97,7 +418,7 @@ export async function runFrontSweep<T = unknown>(
       let caseRunAck: RunAck | null = null;
       let startedThisCase = false;
       const caseUnsubs: (() => void)[] = [];
-      const collectedVars: { key: string; handle: ReturnType<Front['variable']> }[] = [];
+      const collectedVars: CollectedSweepEntry[] = [];
 
       const readCollected = (): Record<string, VariableValue> => {
         const out: Record<string, VariableValue> = {};
@@ -121,7 +442,7 @@ export async function runFrontSweep<T = unknown>(
             const key = `${ref.peer}.${ref.name}`;
             const handle = front.variable(ref);
             caseUnsubs.push(handle.subscribe(() => undefined));
-            collectedVars.push({ key, handle });
+            collectedVars.push({ key, ref, handle });
           }
         }
         const mergedIntent: Intent = {
@@ -163,6 +484,7 @@ export async function runFrontSweep<T = unknown>(
           const stagedAppliedPromise = pendingStagedOp ? pendingStagedOp.applied(waitOpts) : null;
           stagedAppliedPromise?.catch(() => undefined);
           await front.run.ready(waitOpts);
+          const minFrameGen = currentValuesFrameGen(low.variables);
           const runUntilPromise = withAbortSignal(
             front.time.runUntil(item.runUntilMs, ownedRun ?? undefined),
             signal,
@@ -171,6 +493,17 @@ export async function runFrontSweep<T = unknown>(
             await Promise.all([runUntilPromise, stagedAppliedPromise]);
           } else {
             await runUntilPromise;
+          }
+          const targetMs = standsAt(low.session.session.get()) ?? item.runUntilMs;
+          if (collectedVars.length > 0) {
+            await waitCollectedSettled(
+              ctx,
+              collectedVars,
+              targetMs,
+              minFrameGen,
+              caseRunId,
+              waitOpts,
+            );
           }
           values = readCollected();
           if (item.measure) {
@@ -187,8 +520,11 @@ export async function runFrontSweep<T = unknown>(
               'unknown',
             );
           }
-          await withAbortSignal(front.run.stop(), signal);
+          if (status.get().run !== 'ended' && status.get().run !== 'crashed') {
+            await withAbortSignal(front.run.stop(), signal);
+          }
           runResult = await front.run.done(waitOpts);
+          await waitSessionFinalized(ctx, caseRunId, waitOpts);
         } else {
           const pendingStagedOp = await staged.startWithStagedParameters(mergedIntent, {
             ...(caseFile !== undefined ? { file: caseFile } : {}),
@@ -211,6 +547,7 @@ export async function runFrontSweep<T = unknown>(
           } else {
             runResult = await front.run.done(waitOpts);
           }
+          await waitSessionFinalized(ctx, caseRunId, waitOpts);
           values = readCollected();
           if (item.measure) {
             output = await withAbortSignal(

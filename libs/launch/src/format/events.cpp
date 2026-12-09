@@ -222,6 +222,8 @@ struct EventStream::State
     bool on_closed_done = false; ///< on_closed has returned, or need not be called
     std::string reason;
     bool ending = false; ///< shutdown() / the destructor runs
+    bool writer_started = false;
+    bool watch_started = false;
     bool writer_done = false;
     bool watch_done = false;
 
@@ -315,6 +317,15 @@ EventStream::EventStream(Write write, OnClosed on_closed, EventStreamOptions opt
         writer_.join();
         throw;
     }
+    // Wait until both background threads have entered their loops so callers observing
+    // process thread/FD state right after construction never race with thread/sanitizer startup.
+    {
+        std::unique_lock lock(state_->mutex);
+        state_->changed.wait(lock, [this] {
+            return (state_->writer_started || state_->writer_done) &&
+                   (state_->watch_started || state_->watch_done);
+        });
+    }
 }
 
 EventStream::~EventStream()
@@ -392,6 +403,8 @@ void EventStream::write_lines(const std::shared_ptr<State>& state)
             s.changed.notify_all();
         }
     } guard{s, lock};
+    s.writer_started = true;
+    s.changed.notify_all();
     while (true)
     {
         const auto ready = [&s] { return !s.queue.empty() || s.closed || s.ending; };
@@ -572,6 +585,8 @@ void EventStream::watch(const std::shared_ptr<State>& state)
             s.changed.notify_all();
         }
     } guard{s, lock};
+    s.watch_started = true;
+    s.changed.notify_all();
     const auto limit = s.options.stall_timeout;
     const auto look = std::clamp(limit / 8, std::chrono::milliseconds(1), std::chrono::milliseconds(200));
     while (!s.ending && !s.finished)

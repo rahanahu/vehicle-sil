@@ -7,7 +7,7 @@ Prints one compact JSON line per conversation ID (stripping response text so the
 Coordinator's own context stays lean) with `model`, `ctx`, `idle_min`,
 `checkpoint_action` (`continue` when ctx < 250,000 else `rotate`),
 `wake_action` (`reuse` when ctx < 85,000 or (ctx < 380,000 and idle_min < 3.5
-for hydrogen models or < 8.5 for neon/carbon/unknown), else `rotate`), and
+for hydrogen models or < 11.5 for neon/carbon/unknown), else `rotate`), and
 `escalate_action` (`model` when `wake_action == "reuse"` and ctx < 150,000,
 else `rotate`; a `"stopped"` worker in `swarm{action:"status"}` must always
 rotate).
@@ -28,7 +28,7 @@ ESCALATE_INPLACE_MAX_CTX = 150_000
 CHECKPOINT_ROTATE_CTX = 250_000
 WAKE_WARM_MAX_CTX = 380_000
 WAKE_WARM_MAX_IDLE_MIN_HYDROGEN = 3.5
-WAKE_WARM_MAX_IDLE_MIN_DEFAULT = 8.5
+WAKE_WARM_MAX_IDLE_MIN_DEFAULT = 11.5
 WAKE_WARM_MAX_IDLE_MIN = WAKE_WARM_MAX_IDLE_MIN_DEFAULT
 TAIL_WINDOWS = (262_144, 2_097_152)
 

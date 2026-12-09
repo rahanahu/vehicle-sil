@@ -73,34 +73,50 @@ describe('failureLine', () => {
     // 停止の not-running（止める前に実行が終わった）は、いまどおり帯の下に出す
     expect(failureLine(failure('stop', 'not-running'))?.text).toBe('english not-running');
   });
+
+  it('localizes staged-parameters-with-scenario when unlocalized and preserves localized messages', () => {
+    expect(failureLine(failure('start', 'staged-parameters-with-scenario'))).toEqual({
+      text: 'シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。',
+      english: false,
+    });
+    expect(
+      failureLine({
+        op: 'start',
+        problem: {
+          code: 'staged-parameters-with-scenario',
+          message: 'カスタム翻訳メッセージ',
+        },
+        localized: true,
+      }),
+    ).toEqual({
+      text: 'カスタム翻訳メッセージ',
+      english: false,
+    });
+  });
 });
 
 describe('sanitizeCliWording', () => {
-  it('replaces CLI-only "the lines [X] above" phrases with GUI Logs-tab wording', () => {
+  it('replaces CLI-only "the lines [X] above" phrases with English GUI Logs-tab wording', () => {
     expect(
       sanitizeCliWording(
         "network 'CAN': connection lost; the lines [can_bridge] above show what the bridge wrote",
       ),
-    ).toBe(
-      "network 'CAN': connection lost; 「ログ」タブの [can_bridge] のブリッジ出力を確認してください",
-    );
+    ).toBe("network 'CAN': connection lost; check the Logs tab for [can_bridge] bridge output");
     expect(
       sanitizeCliWording(
         "participant 'Engine' exited with code 139: the lines [Engine] above show what it wrote",
       ),
-    ).toBe(
-      "participant 'Engine' exited with code 139: 「ログ」タブの [Engine] の出力を確認してください",
-    );
+    ).toBe("participant 'Engine' exited with code 139: check the Logs tab for [Engine] output");
     expect(
       sanitizeCliWording(
         'the simulation was aborted: the lines above show what the participants wrote',
       ),
-    ).toBe('the simulation was aborted: 「ログ」タブで participant の出力を確認してください');
+    ).toBe('the simulation was aborted: check the Logs tab for participant output');
     expect(
       sanitizeCliWording('the other findings and the lines above say why the simulation ended'),
-    ).toBe('他の所見と「ログ」タブで終了理由を確認してください');
+    ).toBe('check the other findings and the Logs tab to see why the simulation ended');
     expect(sanitizeCliWording('if that is not expected, the lines above show which one')).toBe(
-      'if that is not expected, 「ログ」タブでどの participant か確認してください',
+      'if that is not expected, check the Logs tab to see which participant stopped it',
     );
     expect(sanitizeCliWording('normal finding message without CLI wording')).toBe(
       'normal finding message without CLI wording',

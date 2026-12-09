@@ -634,7 +634,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 
 - `true` のとき、`sim_ms` より前に始まったステップの値は全部入っていて、`sim_ms` より後のステップの値は 1 つも入っていません。
 - `false` のとき、値は `sim_ms` より古くありません（値のほうが新しいことはあります）。まだ読んでいなければ、`sim_ms` はサーバーが最後に知った仮想時間です（わからなければ `null`）。
-- 最初のステップの前で止まっている間（`start_paused`）は、`sim_ms` 0、`paused` `true` で、`peers` は空です。
+- 最初のステップの前で止まっている間（`start_paused`）は、`sim_ms` 0、`paused` `true`、`holding` `true`（実行開始後または停止中でないときは省略）で、`peers` は空です。
 
 ちょうど `sim_ms` に始まるステップの値は、入っているかどうか決まりません（止まっている間に、後から届くことがあります）。届いたら、同じ `sim_ms`、`paused` `true` で、値の違う通知がもう 1 回届きます。止まっている間、サーバーが読み直すのは、watch の `period_ms` と約 0.25 秒の長いほうの間隔です。間隔の長い watch では、その分だけ後になります。入っているかは、participant ごとの `sample_ms` でわかります。
 
@@ -934,7 +934,7 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 
 ## ダッシュボードのファイル
 
-`GET api/dashboard?file=<configuration file>` は、設定ファイルの隣の `<name without extension>.dashboard.yaml` を読み、形を確認して JSON で返します（書き方は [docs/gui.md](../../docs/ja/gui.md) の「ダッシュボードのファイル」、JSON Schema は [dashboard.schema.json](dashboard.schema.json)）。実行がなくても読めます。
+`GET api/dashboard?file=<configuration file>` は、設定ファイルの隣の `<name without extension>.dashboard.yaml` を読み、形を確認して JSON で返します（書き方は [docs/ja/gui-screens.md](../../docs/ja/gui-screens.md#ダッシュボードのファイル) の「ダッシュボードのファイル」、JSON Schema は [dashboard.schema.json](dashboard.schema.json)）。実行がなくても読めます。
 
 | フィールド | 内容 |
 |---|---|

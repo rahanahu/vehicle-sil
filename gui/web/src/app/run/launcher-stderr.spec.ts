@@ -1,6 +1,11 @@
 import { FrontStatus, SessionView, readServerMessage } from '@vehicle-sil/gui-client';
 import { webSocketExamples } from '@vehicle-sil/gui-client/testing';
-import { extractCrashAlert, extractStderrTail, launcherStderr } from './launcher-stderr';
+import {
+  extractCrashAlert,
+  extractStderrTail,
+  failureCodeLabel,
+  launcherStderr,
+} from './launcher-stderr';
 
 const line = (text: string) => ({
   code: 'launcher-stderr',
@@ -104,7 +109,7 @@ describe('extractCrashAlert', () => {
     expect(alert!.summary).toContain("participant 'Engine'");
     expect(alert!.summary).toContain('139');
     expect(alert!.detail).not.toContain('the lines [Engine] above');
-    expect(alert!.detail).toContain('「ログ」タブの [Engine] の出力を確認してください');
+    expect(alert!.detail).toContain('check the Logs tab for [Engine] output');
     expect(alert!.tailLines).toEqual(['[Engine] fatal: null deref']);
     expect(alert!.previewLine).toBe('[Engine] fatal: null deref');
     expect(alert!.targetFragment).toBe('run-log');
@@ -255,5 +260,48 @@ describe('extractCrashAlert', () => {
         }),
       ),
     ).toBeNull();
+  });
+
+  it('uses localized failure code labels in crash alert summary and falls back only for unknown codes', () => {
+    expect(failureCodeLabel('simulation')).toBe('シミュレーション異常');
+    expect(failureCodeLabel('connect-failed')).toBe('外部接続の失敗');
+    expect(failureCodeLabel('unknown-future-code')).toBe('unknown-future-code');
+
+    const knownAlert = extractCrashAlert(
+      sessionOf({
+        findings: [
+          {
+            severity: 'error',
+            code: 'simulation',
+            message: 'the simulation was aborted: the lines above show what the participants wrote',
+          } as unknown as SessionView['findings'][number],
+        ],
+      }),
+      statusOf({ run: 'running', result: null }),
+    );
+    expect(knownAlert).not.toBeNull();
+    expect(knownAlert!.summary).toBe('実行が予期せず失敗しました（シミュレーション異常）');
+    expect(knownAlert!.detail).toBe(
+      'the simulation was aborted: check the Logs tab for participant output',
+    );
+
+    const unknownAlert = extractCrashAlert(
+      sessionOf({
+        result: {
+          result: 'failed',
+          end: 'failed',
+          ok: false,
+          message: 'failed',
+          findings: [{ severity: 'error', code: 'new-launcher-code', message: 'something failed' }],
+          participants: [],
+        } as unknown as SessionView['result'],
+      }),
+      statusOf({
+        run: 'ended',
+        result: { end: 'failed', scenario: null, ok: false, message: 'failed' },
+      }),
+    );
+    expect(unknownAlert).not.toBeNull();
+    expect(unknownAlert!.summary).toBe('実行が予期せず失敗しました（new-launcher-code）');
   });
 });

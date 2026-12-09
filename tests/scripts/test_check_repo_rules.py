@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ntpath
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -533,7 +534,7 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
                         "step_index": 99,
                         "type": "PLANNER_RESPONSE",
                         "model": "gemini-4-neon-high",
-                        "created_at": "2026-12-08T06:21:30Z",
+                        "created_at": "2026-12-08T06:18:30Z",
                         "input_tokens": 20_000,
                         "cache_read_tokens": 65_000,
                     }
@@ -547,11 +548,15 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
             self.assertEqual(r_big["step"], 99)
             self.assertEqual(r_big["model"], "gemini-4-neon-high")
             self.assertEqual(r_big["ctx"], 85_000)
-            self.assertEqual(r_big["idle_min"], 8.5)
+            self.assertEqual(r_big["idle_min"], 11.5)
             self.assertEqual(r_big["wake_action"], "rotate")
 
             self.assertEqual(r_part["escalate_action"], "model")
             self.assertEqual(r_big["escalate_action"], "rotate")
+
+            self.assertEqual(self.mod.WAKE_WARM_MAX_IDLE_MIN_DEFAULT, 11.5)
+            self.assertEqual(self.mod.WAKE_WARM_MAX_IDLE_MIN, 11.5)
+            self.assertEqual(self.mod.WAKE_WARM_MAX_IDLE_MIN_HYDROGEN, 3.5)
 
             cases = [
                 ("c-e-ok", "gemini-4-hydrogen-high", "2026-12-08T06:26:36Z", 149_999, "continue", "reuse", "model"),
@@ -561,6 +566,11 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
                 ("c-h-cold", "gemini-4-hydrogen-high", "2026-12-08T06:26:30Z", 250_000, "rotate", "rotate", "rotate"),
                 ("c-n-warm", "gemini-4-carbon-medium", "2026-12-08T06:21:36Z", 379_999, "rotate", "reuse", "rotate"),
                 ("c-n-cap", "gemini-4-carbon-medium", "2026-12-08T06:29:00Z", 380_000, "rotate", "rotate", "rotate"),
+                ("c-n-warm-85", "gemini-4-neon-high", "2026-12-08T06:21:30Z", 85_000, "continue", "reuse", "model"),
+                ("c-n-warm-114", "gemini-4-carbon-medium", "2026-12-08T06:18:36Z", 379_999, "rotate", "reuse", "rotate"),
+                ("c-n-cold-115", "gemini-4-carbon-medium", "2026-12-08T06:18:30Z", 120_000, "continue", "rotate", "rotate"),
+                ("c-u-warm-114", None, "2026-12-08T06:18:36Z", 120_000, "continue", "reuse", "model"),
+                ("c-u-cold-115", None, "2026-12-08T06:18:30Z", 120_000, "continue", "rotate", "rotate"),
             ]
             for cid, model_name, created_at, total_ctx, exp_ckpt, exp_wake, exp_esc in cases:
                 f_case = root / f"brain/{cid}/.system_generated/logs/transcript.jsonl"
@@ -713,6 +723,207 @@ class SwarmTelemetryScriptTest(unittest.TestCase):
                     cands = self.mod._candidate_logs("c-win")
                     self.assertEqual(len(cands), 1)
                     self.assertEqual(self.mod.inspect_conversation("c-win", now=now)["ctx"], 222)
+
+
+class RunLoggedScriptTest(unittest.TestCase):
+    """Tests for scripts/run-logged.sh failure tail capping and env handling."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bash = cls._find_bash()
+        if cls.bash is None:
+            raise unittest.SkipTest("MSYS2/Git bash not available")
+        cls.source_script = ROOT / "scripts" / "run-logged.sh"
+
+    @staticmethod
+    def _find_bash() -> str | None:
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            if bash and not (
+                bash.lower().endswith("\\system32\\bash.exe") and not os.environ.get("MSYSTEM")
+            ):
+                return bash
+            candidates = [Path(r"C:\msys64\usr\bin\bash.exe")]
+            git_exe = shutil.which("git")
+            if git_exe:
+                git_root = Path(git_exe).resolve().parent.parent
+                candidates.append(git_root / "usr" / "bin" / "bash.exe")
+                candidates.append(git_root.parent / "usr" / "bin" / "bash.exe")
+            for cand in candidates:
+                if cand.is_file():
+                    return str(cand)
+            return None
+        return bash
+
+    def _stage_script(self, tmp: Path) -> Path:
+        script_copy = tmp / "scripts" / "run-logged.sh"
+        script_copy.parent.mkdir(parents=True, exist_ok=True)
+        script_copy.write_bytes(self.source_script.read_bytes())
+        script_copy.chmod(0o755)
+        return script_copy
+
+    def _run_logged(
+        self,
+        tmp: Path,
+        py_snippet: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        script_copy = self._stage_script(tmp)
+        env = os.environ.copy()
+        env.pop("RUN_LOGGED_MAX_TAIL_BYTES", None)
+        if extra_env:
+            env.update(extra_env)
+        assert self.bash is not None
+        return subprocess.run(
+            [self.bash, script_copy.as_posix(), sys.executable, "-c", py_snippet],
+            cwd=tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    @staticmethod
+    def _single_log_file(tmp: Path) -> Path:
+        logs = list((tmp / ".local" / "logs").glob("*.log"))
+        assert len(logs) == 1, f"expected 1 log file, got {logs}"
+        return logs[0]
+
+    def test_success_prints_single_summary_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            proc = self._run_logged(
+                tmp,
+                "import sys; sys.stdout.buffer.write(b'S' * 20000); sys.stdout.buffer.flush()",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = proc.stdout.splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertRegex(lines[0], r"^run-logged: PASS \(.+\) log=\.local/logs/.+\.log$")
+            log_file = self._single_log_file(tmp)
+            self.assertEqual(log_file.read_bytes(), b"S" * 20000)
+
+    def test_failure_empty_and_small_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            proc = self._run_logged(tmp, "import sys; sys.exit(7)")
+            self.assertEqual(proc.returncode, 7)
+            self.assertIn("run-logged: FAIL (exit=7,", proc.stdout)
+            self.assertNotIn("--- tail", proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            proc = self._run_logged(
+                tmp,
+                "import sys; sys.stdout.buffer.write(b'line1\\nline2\\nline3\\nline4\\nline5\\n'); sys.exit(3)",
+            )
+            self.assertEqual(proc.returncode, 3)
+            self.assertIn("run-logged: FAIL (exit=3,", proc.stdout)
+            self.assertIn("--- tail (max 40 lines) ---\n", proc.stdout)
+            self.assertNotIn("truncated at", proc.stdout)
+            self.assertIn("line1\nline2\nline3\nline4\nline5\n", proc.stdout)
+
+    def test_failure_exact_and_over_default_8192_byte_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            proc = self._run_logged(
+                tmp,
+                "import sys; sys.stdout.buffer.write(b'A' * 8182 + b'EXACT_END\\n'); sys.exit(2)",
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("--- tail (max 40 lines) ---\n", proc.stdout)
+            self.assertNotIn("truncated at", proc.stdout)
+            _, tail_body = proc.stdout.split("--- tail (max 40 lines) ---\n", 1)
+            self.assertEqual(len(tail_body.encode("utf-8")), 8192)
+            self.assertTrue(tail_body.endswith("EXACT_END\n"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            proc = self._run_logged(
+                tmp,
+                "import sys; sys.stdout.buffer.write(b'A' * 19990 + b'TAIL_END!\\n'); sys.exit(4)",
+            )
+            self.assertEqual(proc.returncode, 4)
+            header, tail_body = proc.stdout.split("--- tail ", 1)[1].split(" ---\n", 1)
+            self.assertIn("last 8192 of 20000 bytes from last 40 lines", header)
+            self.assertIn("truncated at RUN_LOGGED_MAX_TAIL_BYTES=8192", header)
+            self.assertIn(".local/logs/", header)
+            self.assertEqual(len(tail_body.encode("utf-8")), 8192)
+            self.assertTrue(tail_body.endswith("TAIL_END!\n"))
+            self.assertEqual(self._single_log_file(tmp).stat().st_size, 20000)
+
+    def test_failure_env_override_and_exact_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            proc = self._run_logged(
+                tmp,
+                "import sys; sys.stdout.buffer.write(b'B' * 256); sys.exit(5)",
+                extra_env={"RUN_LOGGED_MAX_TAIL_BYTES": "256"},
+            )
+            self.assertEqual(proc.returncode, 5)
+            self.assertIn("--- tail (max 40 lines) ---\n", proc.stdout)
+            self.assertNotIn("truncated at", proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # 50 lines * 20 bytes = 1000 bytes; last 40 lines = 800 bytes -> capped at 256 bytes.
+            proc = self._run_logged(
+                tmp,
+                "import sys; sys.stdout.buffer.write(b''.join(f'L{i:02d}_'.encode() + b'X'*15 + b'\\n' for i in range(50))); sys.exit(6)",
+                extra_env={"RUN_LOGGED_MAX_TAIL_BYTES": "256"},
+            )
+            self.assertEqual(proc.returncode, 6)
+            header, tail_body = proc.stdout.split("--- tail ", 1)[1].split(" ---\n", 1)
+            self.assertIn("last 256 of 800 bytes from last 40 lines", header)
+            self.assertIn("RUN_LOGGED_MAX_TAIL_BYTES=256", header)
+            self.assertEqual(len(tail_body.encode("utf-8")), 256)
+            self.assertTrue(tail_body.endswith("L49_" + "X" * 15 + "\n"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # Leading zero must parse as decimal 256 (not octal).
+            proc = self._run_logged(
+                tmp,
+                "import sys; sys.stdout.buffer.write(b'Z' * 300); sys.exit(8)",
+                extra_env={"RUN_LOGGED_MAX_TAIL_BYTES": "00256"},
+            )
+            self.assertEqual(proc.returncode, 8)
+            self.assertEqual(proc.stderr, "")
+            header, tail_body = proc.stdout.split("--- tail ", 1)[1].split(" ---\n", 1)
+            self.assertIn("last 256 of 300 bytes", header)
+            self.assertEqual(len(tail_body.encode("utf-8")), 256)
+
+    def test_failure_zero_suppresses_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            proc = self._run_logged(
+                tmp,
+                "import sys; sys.stdout.buffer.write(b'SECRET_PAYLOAD\\n'); sys.exit(9)",
+                extra_env={"RUN_LOGGED_MAX_TAIL_BYTES": "0"},
+            )
+            self.assertEqual(proc.returncode, 9)
+            self.assertIn("--- tail suppressed (RUN_LOGGED_MAX_TAIL_BYTES=0;", proc.stdout)
+            self.assertIn("15 bytes in last 40 lines", proc.stdout)
+            self.assertNotIn("SECRET_PAYLOAD", proc.stdout)
+            self.assertEqual(self._single_log_file(tmp).read_bytes(), b"SECRET_PAYLOAD\n")
+
+    def test_failure_invalid_env_falls_back_to_8192(self) -> None:
+        for bad_val in ("abc", "-10", "+100", "9999999999999"):
+            with self.subTest(bad_val=bad_val), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                proc = self._run_logged(
+                    tmp,
+                    "import sys; sys.stdout.buffer.write(b'Q' * 10000); sys.exit(11)",
+                    extra_env={"RUN_LOGGED_MAX_TAIL_BYTES": bad_val},
+                )
+                self.assertEqual(proc.returncode, 11)
+                self.assertIn("run-logged: warning:", proc.stderr)
+                self.assertIn("using 8192", proc.stderr)
+                header, tail_body = proc.stdout.split("--- tail ", 1)[1].split(" ---\n", 1)
+                self.assertIn("last 8192 of 10000 bytes", header)
+                self.assertEqual(len(tail_body.encode("utf-8")), 8192)
 
 
 if __name__ == "__main__":

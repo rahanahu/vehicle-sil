@@ -395,6 +395,24 @@ struct EngineStatus
 | One enum type per signal | Each signal with `values` gets its own enum type, even when 2 signals have the same `values`. The types are distinct and do not convert into each other. |
 | An enum type name that clashes | The generator fails when the name equals another signal's name, another enum type, the message's name or a name of the generated type (see [Reserved names](#reserved-names)). Rename the signal. |
 
+For example, a signal `engine_state` in `EngineStatus` generates `EngineStatus::EngineState`:
+
+```yaml
+# Definition inside message EngineStatus
+- name: engine_state
+  start_bit: 16
+  length: 2
+  values: { stopped: 0, running: 1 }
+```
+
+```cpp
+EngineStatus msg;
+msg.engine_state.set(EngineStatus::EngineState::running);
+if (msg.engine_state.value() == EngineStatus::EngineState::running) {
+    // ...
+}
+```
+
 ### Signal API (`vehicle_sil/j1939/codec.hpp`)
 
 | | Meaning |
@@ -608,14 +626,14 @@ Both live Control API commands (`can` and `j1939`, querying a running simulation
 
 The table below walks through the same inspection workflow—searching a 20-byte BAM (`Wide`, PGN `0x1FF20`), inspecting an aborted RTS/CTS transfer (`0xEF00`), re-checking the saved recording offline, and exporting to Vector ASC—in the browser `/can` UI (see [gui.md](gui.md)) and in copy-pasteable CLI commands (see [CAN / J1939 and signal-decode capability matrix (4 data sources)](control-api.md#can--j1939-and-signal-decode-capability-matrix-4-data-sources) for data-source limits):
 
-| Step | Browser GUI (`/can`, see [gui.md](gui.md)) | Copy-pasteable CLI (`python -m vehicle_sil_control`) |
+| Step | Browser GUI (`/can`, see [gui-screens.md](gui-screens.md#the-can-monitor-screen-can)) | Copy-pasteable CLI (`python -m vehicle_sil_control`) |
 |---|---|---|
 | **1. Register codec & inspect live 20-byte BAM (`0x1FF20`)** | Open `/can` on the live run, register `wide20.dbc` (or `codec_test_messages.yaml`) for `CAN1` in the Codec panel, switch to **J1939** mode, filter bus `CAN1` + PGN `0x1FF20`. | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json` |
 | **2. Open 1 message detail (full 20 B payload, constituent frames, >8 B & 64-bit signals)** | Click the `0x1FF20` row to open the J1939 Inspector (`data-inspector-kind="j1939-message"`): view the 20-byte payload, all 4 chronological raw frames (`bam`, `dt#1..3`), and decoded >8 B / 64-bit signals. | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --detail 3 --codec CAN1=wide20.dbc --json` |
 | **3. Inspect aborted RTS/CTS transfer (`0xEF00`, suppressed physical values)** | Filter J1939 status `aborted_by_sender` (or PGN `0xEF00`) and select the row: Inspector shows `status: aborted_by_sender`, `abort_reason`, constituent `rts`/`cts`/`dt`/`abort` frames, and `transfer_incomplete` with zero physical signal values. | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --transport rts_cts --status aborted_by_sender --codec wide20.dbc --json` and `... j1939 --detail 9 --codec CAN1=wide20.dbc --json` |
 | **4. Inspect raw wire frames / latest per ID (live)** | Switch `/can` to **Raw** mode (Trace or Latest table) and filter `PGN 0xEC00` (TP.CM headers) or classic ID `0x100` with `raw.dbc`. | `python -m vehicle_sil_control --server 127.0.0.1:8510 can --network CAN1 --pgn 0xEC00 --json` and `... can --latest --network CAN1 --codec raw.dbc --json` |
 | **5. Replay saved recording offline (`python -S`, zero gRPC)** | Open the saved `.timeline.json` (with sibling `.canlog`) in `/can` replay and run the same J1939 search, detail, and decode steps. | `python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json` and `python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json` |
-| **6. Export bus/time-filtered raw CAN to Vector ASC + count & loss report** | Once the run ends and `.canlog` is finalized, click **Export ASC** in the `/can` toolbar, choose Bus, virtual time bounds (**Use visible window** / **Reset to full**), and `on_unsupported` (`error`/`skip`), then inspect the 3-axis report and download `.asc` (see [Replay and cross-navigation](gui.md#replay-and-cross-navigation)). | `python3 -S -m vehicle_sil_control timeline export run.timeline.json --format asc -o can1.asc --network CAN1 --from-ms 0 --to-ms 100 --json` |
+| **6. Export bus/time-filtered raw CAN to Vector ASC + count & loss report** | Once the run ends and `.canlog` is finalized, click **Export ASC** in the `/can` toolbar, choose Bus, virtual time bounds (**Use visible window** / **Reset to full**), and `on_unsupported` (`error`/`skip`), then inspect the 3-axis report and download `.asc` (see [Replay and cross-navigation](gui-screens.md#replay-and-cross-navigation)). | `python3 -S -m vehicle_sil_control timeline export run.timeline.json --format asc -o can1.asc --network CAN1 --from-ms 0 --to-ms 100 --json` |
 
 ### GUI Server REST API (`/api/can-codecs*`)
 

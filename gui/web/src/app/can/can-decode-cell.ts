@@ -118,6 +118,8 @@ function formatSignalDisplay(sig: CanRowDecodedSignalSummary): {
       display: flex;
       align-items: center;
       gap: 4px;
+      min-inline-size: 0;
+      max-inline-size: 100%;
       overflow: hidden;
       white-space: nowrap;
       text-overflow: ellipsis;
@@ -137,6 +139,7 @@ function formatSignalDisplay(sig: CanRowDecodedSignalSummary): {
     .msg-pill {
       background: var(--mat-sys-surface-container-high);
       font-weight: 600;
+      flex-shrink: 0;
     }
 
     .status-pill,
@@ -144,12 +147,14 @@ function formatSignalDisplay(sig: CanRowDecodedSignalSummary): {
       background: var(--mat-sys-error-container);
       color: var(--mat-sys-on-error-container);
       font-weight: 700;
+      flex-shrink: 0;
     }
 
     .more-badge {
       background: var(--mat-sys-secondary-container);
       color: var(--mat-sys-on-secondary-container);
       font-weight: 600;
+      flex-shrink: 0;
     }
 
     .sig-strip {
@@ -182,6 +187,11 @@ function formatSignalDisplay(sig: CanRowDecodedSignalSummary): {
     }
 
     .sig-name {
+      display: inline-block;
+      max-inline-size: 11ch;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
       color: var(--mat-sys-on-surface-variant);
       font-size: 11px;
     }

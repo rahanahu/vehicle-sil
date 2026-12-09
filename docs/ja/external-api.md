@@ -8,7 +8,7 @@ GUI サーバー API、ランチャー CLI / イベント、Control API、およ
 
 プロトコル v5（`vehicle_sil_gui: 5`）では `POST /api/stop-session`、`POST /api/time`、`POST /api/write` のすべてで `instance` と `run_id` の両方を必須としています。
 
-`/api/*` へのすべての要求は `Authorization: Bearer <token>` を送ります。トークンは、`vehicle-sil-gui` が表示する URL（`--json` の `url`）の `#token=` の後の部分です。WebSocket では最初のメッセージ（`auth`）で送ります。`--no-auth` で起動したサーバーには、どちらも要りません。`POST` と WebSocket は `Origin`（サーバー自身の origin）も送ります。CI で `curl` を使う確認（`GET /api/dashboard`）は、[gui.md](gui.md#ダッシュボードのファイル) の「ダッシュボードのファイル」にあります。
+`/api/*` へのすべての要求は `Authorization: Bearer <token>` を送ります。トークンは、`vehicle-sil-gui` が表示する URL（`--json` の `url`）の `#token=` の後の部分です。WebSocket では最初のメッセージ（`auth`）で送ります。`--no-auth` で起動したサーバーには、どちらも要りません。`POST` と WebSocket は `Origin`（サーバー自身の origin）も送ります。CI で `curl` を使う確認（`GET /api/dashboard`）は、[gui-screens.md](gui-screens.md#ダッシュボードのファイル) の「ダッシュボードのファイル」にあります。
 
 | リソース | パス | 内容 |
 |---|---|---|
@@ -44,7 +44,7 @@ GUI サーバー API の全スキーマ（`openapi.yaml` と `schemas/*.schema.j
 | 分野 | ドキュメント |
 |---|---|
 | 共通 YAML 1.2 Core 入力契約と移行手順 | [yaml-input-contract.md](yaml-input-contract.md) |
-| ブラウザ GUI ガイド・セキュリティ・独自画面 | [gui.md](gui.md)、[ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
+| ブラウザ GUI ガイド・セキュリティ・独自画面 | [gui.md](gui.md)、[gui-screens.md](gui-screens.md)、[gui-custom-screen.md](gui-custom-screen.md)、[ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | シナリオリファレンス・テストガイド | [scenario.md](scenario.md)、[シナリオでテストを書く](howto/scenario-tests.md) |
 | シミュレーション構成と `check` | [simulation-config.md](simulation-config.md)、[simulation-check.md](simulation-check.md) |
 | 実行（`run`、`test`、`serve`） | [simulation-run.md](simulation-run.md) |

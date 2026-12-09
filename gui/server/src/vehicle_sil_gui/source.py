@@ -80,10 +80,12 @@ class SnapshotInfo:
     samples at one moment (GetSnapshot of docs/control-api.md, whose promise this carries). The samples are never
     older than the time. consistent: it stood still at time.now_ns and no sample is of a step after it, so the
     samples are those of that moment (every step that began before it, none after it; the step that begins
-    exactly at it may or may not be in them yet)."""
+    exactly at it may or may not be in them yet). settled: whether every scheduled virtual-time peer has also
+    published its sample at time.now_ns (None when the source does not report settled, treated as consistent)."""
     time: TimeInfo
     samples: dict[str, Sample | None]  # by peer, for every peer asked for (None: it has no sample yet, or is unknown)
     consistent: bool
+    settled: bool | None = None
 
 
 @dataclass(frozen=True)

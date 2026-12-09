@@ -17,15 +17,13 @@ Use the Python SDK (`vehicle_sil_control`) for deterministic, scriptable experim
 
 | Capability | Dependencies | Command |
 |---|---|---|
-| `SimTime` (`ms`/`s`/`ns`), `check_config`, `Launch`, `Serve`, `RunHandle`, `run_scenario`, JSON-only / legacy inline `Timeline` & `diff_timelines`, `decode_j1939_id`, `dbc_to_codec_json`, `can_export` import | Python 3.11+ standard library only (`python3 -S` safe, zero gRPC, zero native library) | `PYTHONPATH=<tools>/python python3 -S script.py` |
-| Binary `.canlog` & offline signal decode/export (`CanLogReader`, `diff_can_logs`, `CanCodecRegistry` with `.dbc`/canonical `.json`, `export_can_log`/`AscWriter`, `Timeline` on timelines declaring `can_log`, `timeline can`/`j1939`/`export`) | Python 3.11+ stdlib (`python3 -S`, zero gRPC) + `vehicle_sil_can_log_c` (bundled under `<tools>/python/vehicle_sil_control/_native/`) | `PYTHONPATH=<tools>/python python3 -S script.py` |
-| Live gRPC control, live CAN/J1939 CLI & YAML codecs/migration (`Control`, `launch.control()`, `run.control()`, live CLI `peers`/`show`/`snapshot`/`set`/`can`/`j1939` with `.dbc`/`.yaml`/`.yml`/canonical `.json` `--codec`, `migrate-check`) | `grpcio` + `protobuf` + `PyYAML` + generated stubs (`<tools>/python/requirements-control.txt`, exported from `vehicle-sil-control[grpc,yaml]`) | `PYTHONPATH=<tools>/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements <tools>/python/requirements-control.txt python -P script.py` |
+| `SimTime` (`ms`/`s`/`ns`), `check_config`, `Launch`, `Serve`, `RunHandle`, `run_scenario`, JSON-only / legacy inline `Timeline` & `diff_timelines`, `decode_j1939_id`, `dbc_to_codec_json`, `can_export` import | Python 3.11+ standard library only (`python3 -S` safe, zero gRPC, zero native library) | `PYTHONPATH=tools/current/python python3 -S script.py` (or `.venv/bin/python script.py`) |
+| Binary `.canlog` & offline signal decode/export (`CanLogReader`, `diff_can_logs`, `CanCodecRegistry` with `.dbc`/canonical `.json`, `export_can_log`/`AscWriter`, `Timeline` on timelines declaring `can_log`, `timeline can`/`j1939`/`export`) | Python 3.11+ stdlib (`python3 -S`, zero gRPC) + `vehicle_sil_can_log_c` (bundled under `tools/current/python/vehicle_sil_control/_native/`) | `tools/current/bin/vehicle-sil-control timeline ...` or `PYTHONPATH=tools/current/python python3 -S script.py` |
+| Live gRPC control, live CAN/J1939 CLI & YAML codecs/migration (`Control`, `launch.control()`, `run.control()`, live CLI `peers`/`show`/`snapshot`/`set`/`can`/`j1939` with `.dbc`/`.yaml`/`.yml`/canonical `.json` `--codec`, `migrate-check`) | `grpcio` + `protobuf` + `PyYAML` + generated stubs (installed into `.venv` by `python3 get_tools.py --setup-venv`) | `tools/current/bin/vehicle-sil-control ...` or `.venv/bin/python script.py` (Windows: `.venv\Scripts\python script.py`) |
 
-On Windows with prebuilt tools, add `--managed-python` after `--no-build`. **Codec PyYAML & format note**: `vehicle-sil-control` keeps `dependencies = []` (`python3 -S` stdlib-only at import time) and declares optional extras `[grpc]` and `[yaml]` (`PyYAML`). `.dbc` and canonical `.json` (`schema_version: 1`, produced by `dbc_to_codec_json()` or `yaml_to_codec_json()`) require zero PyYAML (they work under `python3 -S` offline). By contrast, `.yaml`/`.yml` codecs (`vehicle_sil_codec: 1`, described by `schema/codec.schema.json`—do not save them as `.json`) and `migrate-check` lazily import PyYAML:
-- **With `requirements-control.txt` (live or offline)**: `requirements-control.txt` includes PyYAML (via `--extra yaml`), so live/offline `.yaml`/`.yml` codecs and `migrate-check` work with `requirements-control.txt` alone—no GUI `requirements.txt` needed.
-- **Offline without `requirements-control.txt`**: `-S` disables `site-packages` even when PyYAML is installed—**drop `-S`** and run `python3 -m vehicle_sil_control ...` (with PyYAML installed) or `uv run --no-project --with pyyaml python -m vehicle_sil_control ...`.
+In a packaged-tools project, run `python3 get_tools.py --setup-venv` once to create `.venv` with `tools/current/python/requirements-control.txt` (`grpcio`, `protobuf`, `PyYAML`) and `vehicle_sil_tools.pth`, then use `tools/current/bin/vehicle-sil-control` (which runs offline stdlib/native `timeline` commands with `python3 -S -P` and uses `.venv` for gRPC / `.yaml` / `migrate-check`) and `.venv/bin/python script.py`. **Codec PyYAML & format note**: `vehicle-sil-control` keeps `dependencies = []` (`python3 -S` stdlib-only at import time) and declares optional extras `[grpc]` and `[yaml]` (`PyYAML`). `.dbc` and canonical `.json` (`schema_version: 1`, produced by `dbc_to_codec_json()` or `yaml_to_codec_json()`) require zero PyYAML (`python3 -S` safe), whereas `.yaml`/`.yml` codecs (`vehicle_sil_codec: 1`, `schema/codec.schema.json`—do not save as `.json`) and `migrate-check` lazily import PyYAML.
 
-In a repository checkout without a build yet, build `vehicle_sil_can_log_c` standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`; for live gRPC, run `uv run python script.py` after `uv sync` and `python -m vehicle_sil_control.generate`. Always keep `*.timeline.json` and `*.canlog` paired when copying or sharing (sidecars are verified and opened only when `timeline.json` declares `can_log`).
+**Fallback (manual `uv` or source checkout)**: Without `.venv`, run `PYTHONPATH=tools/current/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements tools/current/python/requirements-control.txt python -P script.py` (add `--managed-python` after `--no-build` on Windows). In a repository source checkout without packaged tools, build `vehicle_sil_can_log_c` standalone (`cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`), run `uv sync && python -m vehicle_sil_control.generate`, and invoke `PYTHONPATH=python python3 [-S] ...` or `uv run python script.py`. Always keep `*.timeline.json` and `*.canlog` paired when copying or sharing (sidecars are verified and opened only when `timeline.json` declares `can_log`).
 
 ## 2. Choose `Launch` vs `Serve`
 
@@ -175,28 +173,28 @@ Key rules for dynamic scenarios:
 
 ## 4. Live Control CLI (`--json`)
 
-Connect to a running `vehicle_sil_launch run --control <addr>` or `serve --control <addr>` session (`--json` works before or after any subcommand):
+Connect to a running `vehicle_sil_launch run --control <addr>` or `serve --control <addr>` session using `tools/current/bin/vehicle-sil-control` (or `vehicle-sil-control` with `tools/current/bin` on `PATH`; `--json` works before or after any subcommand, and `.venv` from `python3 get_tools.py --setup-venv` is detected automatically):
 
 ```sh
 export VEHICLE_SIL_CONTROL_SERVER=127.0.0.1:8510
 # Against `serve`, also export VEHICLE_SIL_CONTROL_RUN=<run_id> (or pass --run <id>)
 # With auth/TLS, set VEHICLE_SIL_CONTROL_TOKEN and VEHICLE_SIL_CONTROL_ROOT_CERT
 
-python -m vehicle_sil_control peers --json
-python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed --json
-python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
-python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --var engine.speed --json
+tools/current/bin/vehicle-sil-control peers --json
+tools/current/bin/vehicle-sil-control show Engine --no-builtin --var engine.throttle --var engine.speed --json
+tools/current/bin/vehicle-sil-control snapshot Engine Dashboard --no-builtin --json
+tools/current/bin/vehicle-sil-control snapshot Engine Dashboard --no-builtin --var engine.speed --json
 
 # Paused flow: queue the write first, advance time, then inspect the operation seq returned by `set --json`
-python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
-python -m vehicle_sil_control run-until 500 --json
-python -m vehicle_sil_control operation <seq> --json
-python -m vehicle_sil_control step 10 --json
+tools/current/bin/vehicle-sil-control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
+tools/current/bin/vehicle-sil-control run-until 500 --json
+tools/current/bin/vehicle-sil-control operation <seq> --json
+tools/current/bin/vehicle-sil-control step 10 --json
 
 # Running flow (simulation is advancing): --wait done waits until applied
-# python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 600 --wait done --json
-python -m vehicle_sil_control pause --wait --json
-python -m vehicle_sil_control stop --json
+# tools/current/bin/vehicle-sil-control set Engine engine.throttle=50 --at-ms 600 --wait done --json
+tools/current/bin/vehicle-sil-control pause --wait --json
+tools/current/bin/vehicle-sil-control stop --json
 ```
 
 `set` exits with code 1 when `--wait` is `queued` or `done` and any target fails (`invalid`, `late`, `rejected`, `cancelled`, `busy`, `unknown`, `disconnected`).
@@ -207,34 +205,34 @@ When the live run was started with `--record-can --control` (`record_can=True`),
 
 ```sh
 # 1. Check live CAN ring retention and per-network drops first
-python -m vehicle_sil_control can --summary --json
+tools/current/bin/vehicle-sil-control can --summary --json
 
 # 2. Raw CAN wire frames (--pgn/--pgn-prefix match raw 29-bit headers like TP.CM 0xEC00 / TP.DT 0xEB00; --id-prefix matches CAN IDs) and per-ID latest
-python -m vehicle_sil_control can --network CAN1 --pgn 0xEC00 --json
-python -m vehicle_sil_control can --network CAN1 --pgn-prefix F00 --json
-python -m vehicle_sil_control can --network CAN1 --id-prefix 0x10 --codec raw.dbc --json
-python -m vehicle_sil_control can --latest --network CAN1 --codec raw.dbc --json
+tools/current/bin/vehicle-sil-control can --network CAN1 --pgn 0xEC00 --json
+tools/current/bin/vehicle-sil-control can --network CAN1 --pgn-prefix F00 --json
+tools/current/bin/vehicle-sil-control can --network CAN1 --id-prefix 0x10 --codec raw.dbc --json
+tools/current/bin/vehicle-sil-control can --latest --network CAN1 --codec raw.dbc --json
 
 # 3. Reconstructed J1939 messages (--pgn matches original payload PGNs; compact list omits frames[] and caps >16 B data)
-python -m vehicle_sil_control j1939 --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
-python -m vehicle_sil_control j1939 --network CAN1 --transport rts_cts --status aborted_by_sender --codec wide20.dbc --json
+tools/current/bin/vehicle-sil-control j1939 --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json
+tools/current/bin/vehicle-sil-control j1939 --network CAN1 --transport rts_cts --status aborted_by_sender --codec wide20.dbc --json
 
 # 4. Drill into ONE reconstructed message by first_seq (full 1-1785 B payload, decoded signals, constituent raw frames[])
-python -m vehicle_sil_control j1939 --detail 3 --codec CAN1=wide20.dbc --json
+tools/current/bin/vehicle-sil-control j1939 --detail 3 --codec CAN1=wide20.dbc --json
 ```
 
 Key live CAN/J1939 rules:
 - **Python SDK equivalents on `Control`**: `c.can_summary()`, `c.query_can_frames(...)`, `c.can_buckets(...)`, `c.can_latest(...)`, `c.query_can_j1939_messages(...)`, and `c.get_can_j1939_message_detail(first_seq)` (live server caps `limit <= 2000`, `scan_limit_chunks <= 256`). Pair with `CanCodecRegistry` (`register_file` / `register_dbc` / `register_yaml` / `register_json`, `decode_frame(item)`, `decode_j1939_message(item)`) for programmatic decoding.
-- **`--codec` and `--dbc-mode`**: Repeat `--codec <NETWORK>=<FILE>` (`.dbc`, `.yaml`, `.yml`, or canonical `.json`; bare `<FILE>` is allowed only when a single `--network` is passed — always pass `<NETWORK>=<FILE>` with `--detail`) and `--dbc-mode {auto,raw,j1939}`. YAML codec files must declare `vehicle_sil_codec: 1` (`schema/codec.schema.json`) and follow the YAML 1.2 Core input contract (`on`/`off`/`yes`/`no` as strings, decimal without leading zeros or lowercase `0x` hex, no `010`/`0b`/`0o`/`1_000`/`<<` merge/anchors, exact rational `scale`/`offset`/`min`/`max` strings such as `"1/8"`, and `proprietary_a: {}` instead of `null` on other optional fields; `python3 -m vehicle_sil_control migrate-check <file>` inspects legacy files — requires PyYAML, included in `requirements-control.txt`: `uv run --no-project --with-requirements <tools>/python/requirements-control.txt python -P -m vehicle_sil_control migrate-check <file>`). Canonical `.json` codecs use a separate `schema_version: 1` format produced by `dbc_to_codec_json()` or `yaml_to_codec_json()`. Decoded output returns exact 64-bit decimal strings (`raw`, `raw_min`, `raw_max`) + `raw_hex`, decodes >8 B TP payloads, and suppresses physical values (`decoded.status == "transfer_incomplete"`, `signals: []`) on incomplete/aborted TP transfers.
+- **`--codec` and `--dbc-mode`**: Repeat `--codec <NETWORK>=<FILE>` (`.dbc`, `.yaml`, `.yml`, or canonical `.json`; bare `<FILE>` is allowed only when a single `--network` is passed — always pass `<NETWORK>=<FILE>` with `--detail`) and `--dbc-mode {auto,raw,j1939}`. YAML codec files must declare `vehicle_sil_codec: 1` (`schema/codec.schema.json`) and follow the YAML 1.2 Core input contract (`on`/`off`/`yes`/`no` as strings, decimal without leading zeros or lowercase `0x` hex, no `010`/`0b`/`0o`/`1_000`/`<<` merge/anchors, exact rational `scale`/`offset`/`min`/`max` strings such as `"1/8"`, and `proprietary_a: {}` instead of `null` on other optional fields; `tools/current/bin/vehicle-sil-control migrate-check <file>` inspects legacy files using `.venv` from `python3 get_tools.py --setup-venv`, or `PYTHONPATH=python uv run python -m vehicle_sil_control migrate-check <file>` in a source checkout). Canonical `.json` codecs use a separate `schema_version: 1` format produced by `dbc_to_codec_json()` or `yaml_to_codec_json()`. Decoded output returns exact 64-bit decimal strings (`raw`, `raw_min`, `raw_max`) + `raw_hex`, decodes >8 B TP payloads, and suppresses physical values (`decoded.status == "transfer_incomplete"`, `signals: []`) on incomplete/aborted TP transfers.
 
 ## 5. Handoff to `vehicle-sil-debug` for post-run analysis
 
 Live `can` / `j1939` is ideal for interactive checks while stepping, whereas post-run root-cause triage, Vector ASC export (`timeline export` is unavailable while the live ring is open), and before/after diffs belong in `vehicle-sil-debug` (offline, zero gRPC):
 
 1. Start the probe with `record_can=True` (`--record-can`) and `timeline="probe.timeline.json"` (plus `record_events=True` and targeted `record=(...)` if needed).
-2. Stop and finalize the run cleanly (`launch.stop(); launch.wait()`, `run.stop(); run.wait()`, or `python -m vehicle_sil_control stop --json`) so the `.canlog` footer closes cleanly (`clean_close: true`) and `probe.timeline.json` records `can_log`.
+2. Stop and finalize the run cleanly (`launch.stop(); launch.wait()`, `run.stop(); run.wait()`, or `tools/current/bin/vehicle-sil-control stop --json`) so the `.canlog` footer closes cleanly (`clean_close: true`) and `probe.timeline.json` records `can_log`.
 3. Keep `probe.timeline.json` and its sibling `probe.timeline.canlog` together as a pair.
-4. Switch to `vehicle-sil-debug` to run zero-gRPC offline commands (`python3 -S -m vehicle_sil_control timeline summary|window|events|can|j1939|export|diff probe.timeline.json --json`; drop `-S` when passing a `.yaml`/`.yml` file to `--codec`).
+4. Switch to `vehicle-sil-debug` to run zero-gRPC offline commands (`tools/current/bin/vehicle-sil-control timeline summary|window|events|can|j1939|export|diff probe.timeline.json --json`).
 
 ## 6. Boundary rules and pitfalls
 

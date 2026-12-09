@@ -2623,3 +2623,28 @@ TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_st
         std::this_thread::sleep_for(20ms);
     }
 }
+
+TEST_CASE(construction_waits_for_writer_and_watch_threads_to_start)
+{
+    // Rapid construct -> immediate shutdown without emitting any events: both threads are already
+    // inside their loops before the constructor returns, and shutdown() joins both cleanly.
+    for (int i = 0; i < 50; ++i)
+    {
+        Sink sink;
+        EventStream& stream = sink.start();
+        CHECK(!stream.closed());
+        CHECK(stream.shutdown());
+    }
+
+    // Immediate broken write right after construction: watch thread is already active and delivers
+    // on_closed once before shutdown() joins both threads cleanly.
+    for (int i = 0; i < 10; ++i)
+    {
+        Sink sink;
+        sink.break_it();
+        EventStream& stream = sink.start();
+        stream.phase(Phase::Checking);
+        CHECK_EQ(sink.wait_closed().size(), std::size_t{1});
+        CHECK(stream.shutdown());
+    }
+}

@@ -23,8 +23,10 @@
 | シナリオ | `vehicle_sil_scenario: 2` | [schema/scenario.schema.json](../../schema/scenario.schema.json) | [scenario.md](scenario.md) |
 | シナリオテンプレート | `vehicle_sil_scenario_template: 2` | [schema/scenario-template.schema.json](../../schema/scenario-template.schema.json) | [scenario.md](scenario.md#手順テンプレートtemplatevehicle_sil_scenario_template) |
 | GUI プロジェクト既定設定（`vehicle-sil.yaml`） | `vehicle_sil_project: 2` | [schema/project.schema.json](../../schema/project.schema.json) | [gui.md](gui.md#プロジェクト設定ファイルvehicle-silyaml) |
-| GUI ダッシュボード（`*.dashboard.yaml`） | `vehicle_sil_dashboard: 2` | [gui/protocol/dashboard.schema.json](../../gui/protocol/dashboard.schema.json) | [gui.md](gui.md#ダッシュボードのファイル) |
+| GUI ダッシュボード（`*.dashboard.yaml`） | `vehicle_sil_dashboard: 2` | [gui/protocol/dashboard.schema.json](../../gui/protocol/dashboard.schema.json) | [gui-screens.md](gui-screens.md#ダッシュボードのファイル) |
 | CAN / J1939 Codec 定義 | `vehicle_sil_codec: 1` | [schema/codec.schema.json](../../schema/codec.schema.json) | [j1939-codec.md](j1939-codec.md) |
+
+リポジトリ内の正本ダッシュボードスキーマは [gui/protocol/dashboard.schema.json](../../gui/protocol/dashboard.schema.json) ですが、配布テンプレート、`get_tools.py` が構成するユーザーワークスペース、および `vehicle_sil_launch init --kind dashboard` では `schema/dashboard.schema.json` に配置・参照されます。
 
 ```yaml
 # Example simulation configuration (vehicle_sil_simulation: 3)

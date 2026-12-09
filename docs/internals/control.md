@@ -78,7 +78,7 @@ flowchart LR
 | Separate GUI | The GUI is a process separate from the simulation. The GUI server (`gui/server`, Python) runs the launcher, acts as a Control API client and relays to the screen. | [gui.md](../gui.md) |
 
 - There is no authentication between the Agent and the Hub (the transport over SIL Kit), nor on the SIL Kit registry and data plane. Use them on a closed network.
-- Without a dashboard file, the GUI's sample screens use the information of the exposed variables to lay out one widget per variable (see "The Variables screen and widgets" in [gui.md](../gui.md#the-variables-screen-and-widgets)).
+- Without a dashboard file, the GUI's sample screens use the information of the exposed variables to lay out one widget per variable (see "The Variables screen and widgets" in [gui-screens.md](../gui-screens.md#the-variables-screen-and-widgets)).
 - The public libraries (`vehicle_sil::*`) do not depend on the GUI.
 
 ## Control Agent (`vehicle_sil::control`)

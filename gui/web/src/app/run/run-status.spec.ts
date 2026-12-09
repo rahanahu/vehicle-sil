@@ -468,7 +468,7 @@ describe('RunStatus', () => {
     expect(host.stops).toBe(1);
     expect(stopButton().textContent).toContain('停止');
     expect(stopButton().textContent).not.toContain('止めています');
-    expect(stopButton().getAttribute('title')).toMatch(/止めるよう頼みました|止めています/);
+    expect(stopButton().getAttribute('title')).toMatch(/停止を要求しました|止めています/);
     expect(stopButton().getAttribute('aria-disabled')).toBe('true');
     expect(query('force-stop')).not.toBeNull();
   });
@@ -588,10 +588,12 @@ describe('RunStatus', () => {
     await show(sessionViewFrom(summary({ stop: 'requested' })));
     expect(stopButton().textContent).toContain('停止');
     expect(stopButton().textContent).not.toContain('止めています');
-    expect(query('outcome')?.textContent).toContain('participant が終わるのを待っています');
+    expect(query('outcome')?.textContent).toContain('参加プロセスの終了を待っています');
     expect(query('outcome')?.textContent).not.toContain('止めています');
     await show(sessionViewFrom(summary({ stop: 'forced' })));
-    expect(query('outcome')?.textContent).toContain('強制終了するのを待っています');
+    expect(query('outcome')?.textContent).toContain(
+      '残っている参加プロセスの強制終了を待っています',
+    );
   });
 
   it('can be asked to stop while the start waits for its answer', async () => {
@@ -605,7 +607,7 @@ describe('RunStatus', () => {
     await settle();
     expect(query('outcome')?.textContent).toContain('開始をやめます');
     expect(stopButton().textContent).toContain('停止');
-    expect(stopButton().getAttribute('title')).toMatch(/止めるよう頼みました|止めています/);
+    expect(stopButton().getAttribute('title')).toMatch(/停止を要求しました|止めています/);
   });
 
   it('can stop a running launcher while the WebSocket is down, and says what it does not see', async () => {

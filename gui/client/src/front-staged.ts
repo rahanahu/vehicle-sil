@@ -538,6 +538,15 @@ export function createStagedParameterController(
       await actions.start(intent, startOptions);
       return null;
     }
+    if (typeof intent.scenario === 'string' && intent.scenario.trim().length > 0) {
+      throw actions.record(
+        new ActionError(
+          'staged-parameters-with-scenario',
+          'staged Step-0 parameters cannot be combined with a scenario run: pass scenario overrides via intent.params instead, or clear staged parameters / run without a scenario (using runUntilMs + measure)',
+          'refused',
+        ),
+      );
+    }
     const targetFile = startOptions?.file ?? initialFile();
     if (targetFile !== null) {
       const checkMap = checkMetadataByFile.get(targetFile);

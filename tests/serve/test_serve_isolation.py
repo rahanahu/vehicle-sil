@@ -32,13 +32,16 @@ from serve_support import (
     descendants,
     env_path,
     fault_delay_built,
-    resources,
+    format_fd_diff,
+    format_resources,
+    is_unobservable_fd,
     run_command,
     runs,
     say,
     scaled,
     settled_resources,
     slope,
+    stable_resources,
 )
 
 
@@ -401,6 +404,30 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
             self.assertEqual(srv2.wait(), EXIT_IDLE_EOF)
             self.assertEqual(stream_problems(srv2.snapshot()), [])
 
+    def _assert_fds_match(
+        self,
+        before: dict,
+        after: dict,
+        *,
+        context: str,
+        before_label: str,
+        after_label: str,
+    ) -> None:
+        if after.get("fds") != before.get("fds"):
+            self.assertEqual(
+                after.get("fds"),
+                before.get("fds"),
+                f"fd leak {context}: {format_resources(after)} vs {format_resources(before)}\n"
+                f"{format_fd_diff(before, after, before_label=before_label, after_label=after_label)}",
+            )
+        if after.get("fd_map") != before.get("fd_map"):
+            self.assertEqual(
+                after.get("fd_map"),
+                before.get("fd_map"),
+                f"fd swap {context}: {format_resources(after)} vs {format_resources(before)}\n"
+                f"{format_fd_diff(before, after, before_label=before_label, after_label=after_label)}",
+            )
+
     def test_09_trace_refused_and_bounded_resources(self) -> None:
         scratch = Scratch("iso_trace_res")
         cfg = fx.bench(scratch, ["T1"])
@@ -432,26 +459,55 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                 # Round-trip a status command so the stdin reader thread has started before taking
                 # the idle snapshot (initial status is emitted before start_reading_serve_commands).
                 srv.status(timeout=scaled(30.0))
-                idle = resources(srv.process.pid)
+                idle = stable_resources(srv.process.pid)
                 self.assertIsNotNone(idle)
-                self.assertEqual(idle["descendants"], 0, f"descendants at idle: {idle}")
-                self.assertEqual(idle["listen"], 0, f"listening sockets at idle: {idle}")
+                self.assertTrue(
+                    idle.get("stable"),
+                    f"resources did not stabilize at idle: {format_resources(idle)}\n"
+                    f"{format_fd_diff(idle.get('unstable_prev'), idle, before_label='idle_prev', after_label='idle_last')}",
+                )
+                self.assertFalse(
+                    any(is_unobservable_fd(target) for target in idle["fd_map"].values()),
+                    f"unobservable FDs at idle: {idle['fd_map']}",
+                )
+                self.assertEqual(idle["descendants"], 0, f"descendants at idle: {format_resources(idle)}")
+                self.assertEqual(idle["listen"], 0, f"listening sockets at idle: {format_resources(idle)}")
                 # Warm up 5 runs before taking baseline (glibc/allocator/SIL Kit one-time caches).
                 for _ in range(5):
                     rec = srv.run_once(req)
                     self.assertEqual(rec.result["result"], "passed")
                 baseline = settled_resources(srv.process.pid, idle)
-                self.assertEqual(baseline["fds"], idle["fds"], f"fd leak during warmup: {baseline} vs {idle}")
-                self.assertEqual(baseline["threads"], idle["threads"], f"thread leak during warmup: {baseline} vs {idle}")
-                self.assertEqual(baseline["descendants"], 0, f"descendants left during warmup: {baseline}")
-                self.assertEqual(baseline["listen"], 0, f"listening sockets left during warmup: {baseline}")
+                self._assert_fds_match(
+                    idle,
+                    baseline,
+                    context="during warmup",
+                    before_label="idle",
+                    after_label="baseline",
+                )
+                self.assertEqual(
+                    baseline["threads"],
+                    idle["threads"],
+                    f"thread leak during warmup: {format_resources(baseline)} vs {format_resources(idle)}",
+                )
+                self.assertEqual(baseline["descendants"], 0, f"descendants left during warmup: {format_resources(baseline)}")
+                self.assertEqual(baseline["listen"], 0, f"listening sockets left during warmup: {format_resources(baseline)}")
                 for i in range(n_res):
                     rec = srv.run_once(req)
                     self.assertEqual(rec.result["result"], "passed")
                     check_listen = (i % 10 == 0 or i == n_res - 1)
                     now = settled_resources(srv.process.pid, baseline, check_listen=check_listen)
-                    self.assertEqual(now["fds"], baseline["fds"], f"fd leak at run {i + 1}: {now} vs {baseline}")
-                    self.assertEqual(now["threads"], baseline["threads"], f"thread leak at run {i + 1}: {now} vs {baseline}")
+                    self._assert_fds_match(
+                        baseline,
+                        now,
+                        context=f"at run {i + 1}",
+                        before_label="baseline",
+                        after_label=f"run_{i + 1}",
+                    )
+                    self.assertEqual(
+                        now["threads"],
+                        baseline["threads"],
+                        f"thread leak at run {i + 1}: {format_resources(now)} vs {format_resources(baseline)}",
+                    )
                     self.assertEqual(now["descendants"], 0, f"descendants left at run {i + 1}")
                     if check_listen:
                         self.assertEqual(now["listen"], 0, f"listening sockets left at run {i + 1}")

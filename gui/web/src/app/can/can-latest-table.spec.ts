@@ -145,5 +145,8 @@ describe('CanLatestTable', () => {
     fixture.detectChanges();
     expect(decodeCell()?.textContent).toContain('EEC1');
     expect(decodeCell()?.textContent).toContain('1200 rpm');
+    const colStyle = getComputedStyle(decodeCell()!);
+    expect(colStyle.maxInlineSize).toBe('460px');
+    expect(colStyle.overflow).toBe('hidden');
   });
 });

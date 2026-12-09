@@ -9,7 +9,7 @@ import { ActionError } from './front-types';
 import type { Snapshot } from './front-compose';
 import type { StopCapture } from './run';
 import { sameRunTarget, type RunTarget } from './session';
-import { isRunActive } from './session-state';
+import { isHolding, isRunActive } from './session-state';
 import { linkOf, linkProblem, runOf, standsAt } from './front-compose';
 import type {
   CheckResult,
@@ -87,6 +87,8 @@ interface Waiting {
   stage: 'sent' | 'moving';
   /** moving: the virtual time that has to be reached (from `at_ms` of the command event). */
   target: number;
+  /** Whether the run was still in pre-start hold when a `run_until` or `step` command was sent. */
+  startedWhileHolding?: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
   resolve: () => void;
   reject: (error: ActionError) => void;
@@ -867,6 +869,8 @@ export class FrontActions {
       return Promise.resolve();
     }
     const id = this.nextId++;
+    const startedWhileHolding =
+      op === 'run_until' || op === 'step' ? isHolding(snapshot.session) : false;
     return new Promise<void>((resolve, reject) => {
       const waiting: Waiting = {
         id,
@@ -874,6 +878,7 @@ export class FrontActions {
         ...target,
         stage: 'sent',
         target: 0,
+        ...(startedWhileHolding ? { startedWhileHolding: true } : {}),
         timer: undefined,
         resolve,
         reject,
@@ -1044,8 +1049,11 @@ export class FrontActions {
         continue;
       }
       const stands = standsAt(session);
-      // Arrived: the latest state says that it stands still, at or after the target
-      if (stands !== null && stands >= w.target) this.settle(w, null);
+      // Arrived: the latest state says that it stands still, at or after the target.
+      // When sent during pre-start hold, require leaving hold (e.g. step 0 on run_until(0)) before resolving.
+      if (stands !== null && stands >= w.target && !(w.startedWhileHolding && isHolding(session))) {
+        this.settle(w, null);
+      }
     }
   }
 

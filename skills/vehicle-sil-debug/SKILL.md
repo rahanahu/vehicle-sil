@@ -5,9 +5,9 @@ description: >-
   progressive inspection. Use when vehicle_sil_launch run or test fails, times out,
   or aborts, to triage failure, can_evidence (expect_can), and end_detail JSON fields,
   rerun only the failing case with --timeline (--record-events, --record-can producing
-  .canlog sidecars), drill down with python -S -m vehicle_sil_control timeline (summary,
-  window, stats, events, can, j1939 --detail, --codec signal decode, Vector ASC export),
-  and verify fixes with timeline diff.
+  .canlog sidecars), drill down with tools/current/bin/vehicle-sil-control timeline
+  (summary, window, stats, events, can, j1939 --detail, --codec signal decode, Vector ASC
+  export), and verify fixes with timeline diff.
 ---
 
 # Vehicle-SIL Failure Debugging
@@ -55,9 +55,8 @@ If `failure`, `can_evidence`, or `end_detail` already identifies the bug (for ex
 When an `expect_can` step fails and you need the underlying payload, TP transfer status, or constituent raw wire frames, rerun **only** the failing case with `--timeline fail.timeline.json --record-can` (saving `> rerun.json`), then branch on `can_evidence.matched_count`:
 
 - **`matched_count > 0` (target arrived, signal/length mismatch)**: Read `can_evidence.first_seq` (`j1939`) or `can_evidence.seq` (`raw`) from `rerun.json` and jump directly to that single row—zero bulk scanning:
-  - J1939 (`.dbc` or canonical `schema_version: 1` `.json` codec): `python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json --detail <first_seq> --codec <NETWORK>=<FILE> --json` (returns full 1–1785 B payload, decoded signals, and only its chronological constituent raw `frames[]`).
-  - J1939 (`.yaml`/`.yml` codec — **drop `-S`** because `-S` disables `site-packages` and blocks PyYAML): `python3 -m vehicle_sil_control timeline j1939 fail.timeline.json --detail <first_seq> --codec <NETWORK>=<FILE.yaml> --json` (or `uv run --no-project --with pyyaml python -m vehicle_sil_control ...`).
-  - Raw CAN: `python3 -S -m vehicle_sil_control timeline can fail.timeline.json --after-seq <seq-1> --limit 1 --codec <NETWORK>=<FILE> --json` (drop `-S` for `.yaml`/`.yml` codecs).
+  - J1939 (`.dbc`, `.yaml`/`.yml`, or canonical `schema_version: 1` `.json` codec): `tools/current/bin/vehicle-sil-control timeline j1939 fail.timeline.json --detail <first_seq> --codec <NETWORK>=<FILE> --json` (returns full 1–1785 B payload, decoded signals, and only its chronological constituent raw `frames[]`; for `.yaml`/`.yml` codecs, run `python3 get_tools.py --setup-venv` once first so `.venv` has PyYAML).
+  - Raw CAN: `tools/current/bin/vehicle-sil-control timeline can fail.timeline.json --after-seq <seq-1> --limit 1 --codec <NETWORK>=<FILE> --json`.
 - **`matched_count == 0` (no complete target message arrived in `[step.start_ms, step.at_ms]`)**: Check `timeline can fail.timeline.json --summary --json` first (retention/drops), then query `timeline j1939 fail.timeline.json --network <net> --pgn <pgn> --from-ms <start_ms> --to-ms <at_ms> --limit 50 --json` **without filtering `--status complete`** to catch `aborted_by_sender` / `aborted_by_receiver` / `timed_out` / `incomplete` TP transfers (then `--detail <first_seq>` on any aborted transfer). If nothing matches that PGN, broaden to `--network <net> --from-ms <start_ms> --to-ms <at_ms> --limit 50` (or rerun with `--record-after-fail-ms` to check if the message was simply late, and check `faults[]` in `timeline summary`).
 
 ## 2. Rerun only the failing case with `--timeline`
@@ -93,57 +92,58 @@ Choose recording flags deliberately:
   - **`.timeline.json` + `.canlog` pair**: `--timeline fail.timeline.json --record-can` writes **both** `fail.timeline.json` (which records the `can_log` sidecar ownership contract — including `bytes` and `sha256` — alongside a capped inline `can_frames[]` preview of up to `10,000` frames/network, `20,000` total) and a sibling binary ring log `fail.timeline.canlog` (default `64 MiB`, adjustable with `--can-max-bytes` from `65536` up to `4294967296`; suffix `.json` is replaced by `.canlog`). **Always keep both files as a pair** when moving, copying, or sharing them—offline tools verify and read the sibling `.canlog` **only** when `timeline.json` declares `can_log` and raise an error if it is missing, incomplete/corrupted, or mismatched (runs without `--record-can` omit `can_log` and ignore any pre-existing sibling `.canlog`).
 - `--record-after-fail-ms <ms>`: continues recording briefly after failure to see whether a signal was merely late.
 
-## 3. Progressive offline timeline drill-down (`python -S`)
+## 3. Progressive offline timeline drill-down (`vehicle-sil-control`)
 
-Set `PYTHONPATH=<tools>/python` (for prebuilt tools) or `PYTHONPATH=python` (inside a repository checkout). All `timeline` subcommands require **zero gRPC packages** (`python -S` safe). Distinguish **no gRPC** from **no native library** and **PyYAML**:
+Use the packaged wrapper `tools/current/bin/vehicle-sil-control` (or `vehicle-sil-control` when `tools/current/bin` is on `PATH`). It automatically runs offline stdlib/native `timeline` commands under `python3 -S -P` (zero gRPC), and automatically picks `.venv` (set up once via `python3 get_tools.py --setup-venv`) when `.yaml`/`.yml` codecs or `migrate-check` need PyYAML. Distinguish **no gRPC** from **no native library** and **PyYAML**:
 - **Stdlib-only**: JSON-only and legacy inline timelines (without `can_log`) run on Python 3.11+ stdlib alone.
-- **Native library (zero gRPC)**: Binary `.canlog` queries (`timeline can`, `timeline j1939`, `timeline export`, `timeline diff` on timelines declaring `can_log`, and `CanCodecRegistry`) lazily load `vehicle_sil_can_log_c` (bundled in `<tools>/python/vehicle_sil_control/_native/`; in a source checkout without a build yet, build it standalone with `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`).
-- **Codec files (`--codec`)**: `.dbc` and canonical `.json` (`schema_version: 1`, produced by `dbc_to_codec_json()` or `yaml_to_codec_json()`) work under `python3 -S` with **zero PyYAML**. `.yaml`/`.yml` codecs (`vehicle_sil_codec: 1`, described by `schema/codec.schema.json`) lazily import PyYAML, and `-S` disables `site-packages` even when PyYAML is installed—**drop `-S`** and run `python3 -m vehicle_sil_control ...` (in an environment with PyYAML) or `uv run --no-project --with-requirements <tools>/python/requirements-control.txt python -P -m vehicle_sil_control ...` (`requirements-control.txt` includes PyYAML; `--with pyyaml` or `requirements.txt` also works).
+- **Native library (zero gRPC)**: Binary `.canlog` queries (`timeline can`, `timeline j1939`, `timeline export`, `timeline diff` on timelines declaring `can_log`, and `CanCodecRegistry`) lazily load `vehicle_sil_can_log_c` (bundled in `tools/current/python/vehicle_sil_control/_native/`).
+- **Codec files (`--codec`)**: `.dbc` and canonical `.json` (`schema_version: 1`, produced by `dbc_to_codec_json()` or `yaml_to_codec_json()`) require zero PyYAML and run under `python3 -S -P` via `vehicle-sil-control`. `.yaml`/`.yml` codecs (`vehicle_sil_codec: 1`, `schema/codec.schema.json`) and `migrate-check` lazily import PyYAML (installed into `.venv` by `python3 get_tools.py --setup-venv`).
+- **Source-checkout / manual Python fallback**: Inside a `vehicle-sil` source checkout without packaged tools, build `vehicle_sil_can_log_c` (`cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`) and run `PYTHONPATH=python python3 -S -m vehicle_sil_control ...` (drop `-S`, or use `uv run --no-project --with pyyaml python -P -m vehicle_sil_control ...`, when passing `.yaml`/`.yml` codecs or `migrate-check`).
 
 Follow this progressive drill-down (**failure reason → virtual time → bus/PGN → target message → constituent raw frames**) without dumping large recordings:
 
 ```sh
 # 1. Compact overview: scenario status, failures (failure.at_ms), per-variable min/max/final, faults, event & CAN counts, limits
-python3 -S -m vehicle_sil_control timeline summary fail.timeline.json --json
+tools/current/bin/vehicle-sil-control timeline summary fail.timeline.json --json
 
 # 2. Slice around the first failure, narrowed by --var and per-signal --limit (`limit_per_series`, NOT global across all signals)
-python3 -S -m vehicle_sil_control timeline window fail.timeline.json \
+tools/current/bin/vehicle-sil-control timeline window fail.timeline.json \
   --var Engine.engine.speed --var Dashboard.dashboard.engine_speed \
   --around-failure --before-ms 200 --after-ms 100 --limit 50 --json
 
 # 3. Check whether signals plateaued early or were still changing at failure (inspect last_change_ms)
-python3 -S -m vehicle_sil_control timeline stats fail.timeline.json --participant Engine --json
+tools/current/bin/vehicle-sil-control timeline stats fail.timeline.json --participant Engine --json
 
 # 4. Filter structured ECU events (only present when recorded with --record-events)
-python3 -S -m vehicle_sil_control timeline events fail.timeline.json --level warning --json
-python3 -S -m vehicle_sil_control timeline events fail.timeline.json --participant Engine --contains fault --json
+tools/current/bin/vehicle-sil-control timeline events fail.timeline.json --level warning --json
+tools/current/bin/vehicle-sil-control timeline events fail.timeline.json --participant Engine --contains fault --json
 
 # 5a. Check CAN retention range and per-network drops FIRST (optionally --buckets N [--exact] to locate bursts)
-python3 -S -m vehicle_sil_control timeline can fail.timeline.json --summary --json
-python3 -S -m vehicle_sil_control timeline can fail.timeline.json --network J1939_CAN --buckets 20 --json
+tools/current/bin/vehicle-sil-control timeline can fail.timeline.json --summary --json
+tools/current/bin/vehicle-sil-control timeline can fail.timeline.json --network J1939_CAN --buckets 20 --json
 
 # 5b. Search reconstructed J1939 messages (1 message = 1 row across single-frame, BAM, and RTS/CTS) around failure time
-python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json \
+tools/current/bin/vehicle-sil-control timeline j1939 fail.timeline.json \
   --network J1939_CAN --pgn 0x1FF20 --from-ms 150 --to-ms 350 --limit 50 --codec wide20.dbc --json
 # Filter aborted/incomplete transfers directly:
-python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json \
+tools/current/bin/vehicle-sil-control timeline j1939 fail.timeline.json \
   --network J1939_CAN --transport rts_cts --status aborted_by_sender --from-ms 150 --to-ms 350 --json
 
 # 5c. Drill into ONE target J1939 message by its canonical first_seq (full 1-1785 B payload, decoded signals, constituent raw frames[])
-python3 -S -m vehicle_sil_control timeline j1939 fail.timeline.json \
+tools/current/bin/vehicle-sil-control timeline j1939 fail.timeline.json \
   --detail 3 --codec J1939_CAN=wide20.dbc --json
 
 # 5d. Query raw CAN wire frames directly (classic CAN IDs, FD/RTR, or raw 29-bit headers like TP.CM 0xEC00 / TP.DT 0xEB00)
 # Supports exact --id / --pgn as well as 3-rule hex prefix filters --id-prefix / --pgn-prefix:
-python3 -S -m vehicle_sil_control timeline can fail.timeline.json \
+tools/current/bin/vehicle-sil-control timeline can fail.timeline.json \
   --network J1939_CAN --pgn 0xEC00 --from-ms 150 --to-ms 350 --limit 50 --json
-python3 -S -m vehicle_sil_control timeline can fail.timeline.json \
+tools/current/bin/vehicle-sil-control timeline can fail.timeline.json \
   --network J1939_CAN --pgn-prefix F00 --from-ms 150 --to-ms 350 --limit 50 --json
-python3 -S -m vehicle_sil_control timeline can fail.timeline.json \
+tools/current/bin/vehicle-sil-control timeline can fail.timeline.json \
   --network CAN1 --id-prefix 0x10 --from-ms 150 --to-ms 350 --limit 50 --codec raw.dbc --json
 
 # 6. Export a narrowed bus/time window to Vector ASC (requires binary .canlog or verified .timeline.json sidecar)
-python3 -S -m vehicle_sil_control timeline export fail.timeline.json \
+tools/current/bin/vehicle-sil-control timeline export fail.timeline.json \
   --format asc -o fail_window.asc --network J1939_CAN --from-ms 150 --to-ms 350 --json
 ```
 
@@ -212,7 +212,7 @@ with Timeline.load("fail.timeline.json") as tl, CanCodecRegistry() as codecs:
 After fixing the ECU, configuration, or scenario, re-run the same case to a second timeline file (keeping each `.timeline.json` together with its sibling `.canlog`) and compare:
 
 ```sh
-python3 -S -m vehicle_sil_control timeline diff fail.timeline.json fixed.timeline.json --json
+tools/current/bin/vehicle-sil-control timeline diff fail.timeline.json fixed.timeline.json --json
 # Narrow comparison or tolerance: --atol 1e-6 --var Engine.engine.speed --participant Dashboard
 ```
 
@@ -239,7 +239,7 @@ Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`,
 
 | Symptom in JSON / summary | Likely cause | Next check |
 |---|---|---|
-| `result == "check_failed"` | Config/ECU/scenario mismatch or YAML input contract violation (`format-version` for `simulation`/`scenario`/`scenario_template`, `yaml-format-version` for `dashboard`/`project`/`codec`, `yaml-number-spelling`, `yaml-type`, `yaml-duplicate-key`, `yaml-syntax`) before start | Read `check.findings[]` (`file`, `line`, `column`, `path`); run `vehicle_sil_launch check ... --json` (`python3 -m vehicle_sil_control migrate-check <file>` also inspects legacy YAML headers/values; requires PyYAML via system Python or `uv run --no-project --with-requirements <tools>/python/requirements-control.txt python -P -m vehicle_sil_control migrate-check <file>`). |
+| `result == "check_failed"` | Config/ECU/scenario mismatch or YAML input contract violation (`format-version` for `simulation`/`scenario`/`scenario_template`, `yaml-format-version` for `dashboard`/`project`/`codec`, `yaml-number-spelling`, `yaml-type`, `yaml-duplicate-key`, `yaml-syntax`) before start | Read `check.findings[]` (`file`, `line`, `column`, `path`); run `vehicle_sil_launch check ... --json` (`tools/current/bin/vehicle-sil-control migrate-check <file>` with `.venv` from `python3 get_tools.py --setup-venv` also inspects legacy YAML headers/values; in a source checkout, use `PYTHONPATH=python uv run python -m vehicle_sil_control migrate-check <file>`). |
 | `end_detail.timed_out == true` | ECU hung inside a step or wall-clock budget too tight | Check `timing.sim_ms` vs `wall_ms`; rerun with `--log-dir` to inspect ECU stderr. |
 | `end_detail.failed_participant != null` | Required ECU crashed or exited non-zero | Inspect `participants[]` (`exit_code`, `signal`) and `--log-dir` logs. |
 | `failure.writes[].applied == false` | Write rejected (range, read-only, late, disconnected) | Read `failure.writes[].reason`; re-check variable schema via `check --json`. |

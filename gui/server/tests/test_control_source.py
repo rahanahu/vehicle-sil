@@ -117,7 +117,7 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
         # Before the first step: the time, and for every name asked for that there is no sample (a peer that
         # has none yet, a name that is no peer's).
         assert await source.read_snapshot(["Engine", "Nobody"], 2) == SnapshotInfo(
-            TimeInfo(0, False, False, False), {"Engine": None, "Nobody": None}, False)
+            TimeInfo(0, False, False, False), {"Engine": None, "Nobody": None}, False, False)
         assert await source.read_operation(99, 2) is None
 
         seq = await source.write([("Engine", "engine.demand", 12.5), ("Engine", "engine.mode", "on"),
@@ -851,6 +851,7 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
                 time=pb.TimeState(now_ns=100 * MS, paused=True, running=True, ended=False),
                 values=[pv],
                 consistent=True,
+                settled=True,
             )
 
     srv = grpc_mod.server(futures.ThreadPoolExecutor(max_workers=2))
@@ -903,4 +904,97 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
         asyncio.run(main_e2e())
     finally:
         srv.stop(grace=0)
+
+
+def test_read_snapshot_settle_fallback_does_not_blacklist_too_large_or_fake_paused(fake) -> None:
+    """RESOURCE_EXHAUSTED (waiting slots) and DEADLINE_EXCEEDED on settle_timeout_ms > 0
+    fall back once to settle_timeout_ms=0 without classifying as 'too-large' or emitting paused=True when unsettled."""
+    import grpc
+
+    from vehicle_sil_gui.variables import Variables, Watch
+
+    server = fake()
+    server.step(0)
+    server.step(100)
+    server.set_time(200, True)
+
+    async def main() -> None:
+        source = control.GrpcSource(library(), server.address, None)
+        v = Variables("run-1", lambda _msgs: None)
+        v.expect()
+        v.connect(source)
+        try:
+            for _ in range(100):
+                if v.state == "ready":
+                    break
+                await asyncio.sleep(0.01)
+            assert v.state == "ready"
+
+            # 1. Bounded settle_timeout_ms (capped at 500 ms) is sent and settled=True is propagated.
+            server.snapshot_requests.clear()
+            snap = await source.read_snapshot(["Engine"], 2.0)
+            assert [r.settle_timeout_ms for r in server.snapshot_requests] == [500]
+            assert snap.consistent is True and snap.settled is True
+
+            # 2. Waiting-slot RESOURCE_EXHAUSTED on settle_timeout_ms > 0 falls back once to settle_timeout_ms=0
+            #    with settled=False -> NOT blacklisted in _too_large and values_message has paused=False.
+            server.snapshot_requests.clear()
+            server.snapshot_settled = False
+
+            def reject_waiting_slots(request, context):
+                if request.settle_timeout_ms > 0:
+                    context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "too many waiting calls")
+
+            server.snapshot_error = reject_waiting_slots
+            v.unsettle()
+            await v.refresh({"Engine"})
+            assert [r.settle_timeout_ms for r in server.snapshot_requests] == [500, 0]
+            assert "Engine" not in v._too_large
+            assert v._read_failures == 0
+            watch = Watch(1, None, 0.02, 0.0, lambda _w: None)
+            msg = v.values_message(watch)
+            assert msg["paused"] is False
+            assert msg["peers"]["Engine"]["values"]["engine.speed"] == 100
+
+            # 3. DEADLINE_EXCEEDED on settle_timeout_ms > 0 falls back once to settle_timeout_ms=0
+            #    with settled=False -> live values kept, _read_failures stays 0, paused=False.
+            server.snapshot_requests.clear()
+
+            def settle_deadline(request, context):
+                if request.settle_timeout_ms > 0:
+                    context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "the snapshot did not settle in time")
+
+            server.snapshot_error = settle_deadline
+            v.unsettle()
+            await v.refresh({"Engine"})
+            assert [r.settle_timeout_ms for r in server.snapshot_requests] == [500, 0]
+            assert "Engine" not in v._too_large
+            assert v._read_failures == 0
+            assert v.values_message(watch)["paused"] is False
+
+            # 4. Short-timeout caller (timeout_s <= 0.5) caps settle_timeout_ms strictly below timeout_s
+            #    so the server settle timeout returns before the client deadline and falls back cleanly.
+            server.snapshot_requests.clear()
+            server.snapshot_settled = False
+            server.snapshot_error = settle_deadline
+            short_snap = await source.read_snapshot(["Engine"], 0.3)
+            assert [r.settle_timeout_ms for r in server.snapshot_requests] == [150, 0]
+            assert short_snap.consistent is True and short_snap.settled is False
+
+            # 5. Genuine reply-too-large RESOURCE_EXHAUSTED on settle_timeout_ms=0 still maps to "too-large".
+            server.snapshot_error = None
+            server.snapshot_settled = None
+            server.snapshot_requests.clear()
+            server.max_snapshot_bytes = 10
+            with pytest.raises(SourceError) as err:
+                await source.read_snapshot(["Engine"], 2.0)
+            assert err.value.kind == "too-large"
+            assert [r.settle_timeout_ms for r in server.snapshot_requests] == [500, 0]
+        finally:
+            server.snapshot_error = None
+            server.snapshot_settled = None
+            server.max_snapshot_bytes = 4 * 1024 * 1024
+            await v.close()
+
+    asyncio.run(main())
 

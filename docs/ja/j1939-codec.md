@@ -395,6 +395,24 @@ struct EngineStatus
 | 信号ごとに 1 つの列挙型 | `values` のある信号は、それぞれ自分の列挙型を持ちます。2 つの信号の `values` が同じでも同じです。型は別々で、互いに変換されません。 |
 | 列挙型の名前の衝突 | ほかの信号の名前、ほかの列挙型、メッセージの名前、生成される型が使う名前と同じだと、生成器が失敗します（[使えない名前](#使えない名前)）。信号の名前を変えてください。 |
 
+たとえば `EngineStatus` 内の信号 `engine_state` は `EngineStatus::EngineState` を生成します。
+
+```yaml
+# Definition inside message EngineStatus
+- name: engine_state
+  start_bit: 16
+  length: 2
+  values: { stopped: 0, running: 1 }
+```
+
+```cpp
+EngineStatus msg;
+msg.engine_state.set(EngineStatus::EngineState::running);
+if (msg.engine_state.value() == EngineStatus::EngineState::running) {
+    // ...
+}
+```
+
 ### 信号の API（`vehicle_sil/j1939/codec.hpp`）
 
 | | 意味 |
@@ -608,14 +626,14 @@ with CanCodecRegistry() as codecs:
 
 同じシナリオ（20 バイト BAM `Wide` PGN `0x1FF20` の検索と詳細デコード、中断された RTS/CTS `0xEF00` の確認、保存済み録画のオフライン再検証、Vector ASC 書き出し）をブラウザ `/can`（[gui.md](gui.md)）とコピー可能な CLI で並列に示します（4 データソース別の対応可否と制約は [CAN / J1939・信号デコードの 4 データソース対応表](control-api.md#can--j1939信号デコードの-4-データソース対応表) を参照）。
 
-| 手順 | ブラウザ GUI（`/can`、[gui.md](gui.md)） | コピー可能な CLI（`python -m vehicle_sil_control`） |
+| 手順 | ブラウザ GUI（`/can`、[gui-screens.md](gui-screens.md#can-モニター画面can)） | コピー可能な CLI（`python -m vehicle_sil_control`） |
 |---|---|---|
 | **1. コーデック登録とライブ 20 B BAM（`0x1FF20`）の検索** | ライブ Run の `/can` を開き、Codec パネルで `CAN1` に `wide20.dbc`（または `codec_test_messages.yaml`）を登録し、**J1939** モードへ切り替えてバス `CAN1`・PGN `0x1FF20` で絞り込む。 | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json` |
 | **2. 1 件の詳細確認（20 B 全ペイロード・構成フレーム・8 B 超／64 ビット信号）** | `0x1FF20` 行をクリックして J1939 インスペクタ（`data-inspector-kind="j1939-message"`）を開き、20 バイト全ペイロード・時系列 4 フレーム（`bam`、`dt#1..3`）・8 B 超／64 ビット信号値を確認する。 | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --detail 3 --codec CAN1=wide20.dbc --json` |
 | **3. 中断 RTS/CTS（`0xEF00`、物理値抑制）の確認** | ステータス `aborted_by_sender`（または PGN `0xEF00`）で絞り込んで行を選択し、`status: aborted_by_sender`・`abort_reason`・構成 `rts`/`cts`/`dt`/`abort` フレームと、`transfer_incomplete`（物理値 0 件）を確認する。 | `python -m vehicle_sil_control --server 127.0.0.1:8510 j1939 --network CAN1 --transport rts_cts --status aborted_by_sender --codec wide20.dbc --json` および `... j1939 --detail 9 --codec CAN1=wide20.dbc --json` |
 | **4. 生ワイヤーフレーム・ID 別最新値（ライブ）** | `/can` を **Raw** モード（Trace または Latest テーブル）へ切り替え、`PGN 0xEC00`（TP.CM ヘッダー）や標準 ID `0x100` を `raw.dbc` でデコード確認する。 | `python -m vehicle_sil_control --server 127.0.0.1:8510 can --network CAN1 --pgn 0xEC00 --json` および `... can --latest --network CAN1 --codec raw.dbc --json` |
 | **5. 保存済み録画のオフライン解析（`python -S`・gRPC なし）** | 併設 `.canlog` を持つ保存済み `.timeline.json` を `/can` リプレイで開き、同じ J1939 検索・詳細・デコードを実行する。 | `python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --network CAN1 --pgn 0x1FF20 --codec wide20.dbc --json` および `python3 -S -m vehicle_sil_control timeline j1939 run.timeline.json --detail 3 --codec CAN1=wide20.dbc --json` |
-| **6. バス・時刻範囲を絞った Vector ASC 書き出し＋件数・欠落レポート** | Run 終了後に `.canlog` が確定したら `/can` ツールバーの **ASC エクスポート** を開き、バス・仮想時刻範囲（**表示範囲を使用** / **全範囲にリセット**）・`on_unsupported`（`error`/`skip`）を選んで実行し、3 軸レポート確認後に `.asc` をダウンロードする（[リプレイと画面間の時刻ジャンプ](gui.md#リプレイと画面間の時刻ジャンプ)）。 | `python3 -S -m vehicle_sil_control timeline export run.timeline.json --format asc -o can1.asc --network CAN1 --from-ms 0 --to-ms 100 --json` |
+| **6. バス・時刻範囲を絞った Vector ASC 書き出し＋件数・欠落レポート** | Run 終了後に `.canlog` が確定したら `/can` ツールバーの **ASC エクスポート** を開き、バス・仮想時刻範囲（**表示範囲を使用** / **全範囲にリセット**）・`on_unsupported`（`error`/`skip`）を選んで実行し、3 軸レポート確認後に `.asc` をダウンロードする（[リプレイと画面間の時刻ジャンプ](gui-screens.md#リプレイと画面間の時刻ジャンプ)）。 | `python3 -S -m vehicle_sil_control timeline export run.timeline.json --format asc -o can1.asc --network CAN1 --from-ms 0 --to-ms 100 --json` |
 
 ### GUI サーバー REST API（`/api/can-codecs*`）
 

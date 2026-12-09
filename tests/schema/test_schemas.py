@@ -91,6 +91,8 @@ TEMPLATE_SCHEMA_SOURCES = {
     "dashboard.schema.json": "gui/protocol/dashboard.schema.json",
     "project.schema.json": "schema/project.schema.json",
     "codec.schema.json": "schema/codec.schema.json",
+    "timeline.schema.json": "schema/timeline.schema.json",
+    "control-metrics.schema.json": "schema/control-metrics.schema.json",
 }
 # Definitions in scenario-template.schema.json that intentionally keep template-specific wording/patterns
 # (templates allow relative '..' segments that do not escape the root scenario directory).

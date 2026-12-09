@@ -323,10 +323,12 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       runFrontSweep(
         {
           front,
+          low,
           status,
           timelineUrl,
           actions,
           staged: stagedController,
+          answerTimeoutMs,
           makeCloseHook,
         },
         cases,

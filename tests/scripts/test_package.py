@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -1303,10 +1304,18 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             staged_proj.read_text(encoding="utf-8"),
             (ROOT / "schema" / "project.schema.json").read_text(encoding="utf-8"),
         )
-        self.assertNotIn(
+        expected_template_schemas = {Path(rel).name for rel in pkg_common.ARCHIVE_SCHEMAS}
+        self.assertEqual(len(expected_template_schemas), 9)
+        self.assertEqual(set(pkg_common.TEMPLATE_SCHEMAS), expected_template_schemas)
+        self.assertIn(
+            "timeline.schema.json",
+            pkg_common.TEMPLATE_SCHEMAS,
+            "timeline.schema.json must be staged into template/schema/",
+        )
+        self.assertIn(
             "control-metrics.schema.json",
             pkg_common.TEMPLATE_SCHEMAS,
-            "control-metrics.schema.json is a launcher output schema and must not be in TEMPLATE_SCHEMAS",
+            "control-metrics.schema.json must be staged into template/schema/",
         )
         self.assertIn(
             "project.schema.json",
@@ -1340,15 +1349,19 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             stage / "client" / "vehicle-sil-timeline.js",
         ):
             self.assertEqual(staged_tl.read_text(encoding="utf-8"), "// fake timeline bundle\n")
-        for starter_readme in ("README.md", "README.ja.md"):
+        version = pkg_version.project_version()
+        blob_prefix = f"https://github.com/rahanahu/vehicle-sil/blob/v{version}/"
+        for starter_readme, custom_doc in (
+            ("README.md", "docs/gui-custom-screen.md"),
+            ("README.ja.md", "docs/ja/gui-custom-screen.md"),
+        ):
             starter_text = (stage / "gui_starter" / starter_readme).read_text(encoding="utf-8")
             self.assertNotIn("](../../", starter_text, f"{starter_readme} still contains broken repo-relative links")
             self.assertIn("https://github.com/rahanahu/vehicle-sil/blob/v", starter_text)
-        version = pkg_version.project_version()
-        blob_prefix = f"https://github.com/rahanahu/vehicle-sil/blob/v{version}/"
-        for client_readme, protocol_doc, gui_doc in (
-            ("README.md", "gui/protocol/README.md", "docs/gui.md"),
-            ("README.ja.md", "gui/protocol/README.ja.md", "docs/ja/gui.md"),
+            self.assertIn(f"]({blob_prefix}{custom_doc}#", starter_text)
+        for client_readme, protocol_doc, gui_doc, custom_doc in (
+            ("README.md", "gui/protocol/README.md", "docs/gui.md", "docs/gui-custom-screen.md"),
+            ("README.ja.md", "gui/protocol/README.ja.md", "docs/ja/gui.md", "docs/ja/gui-custom-screen.md"),
         ):
             staged_readme = stage / "client" / client_readme
             self.assertTrue(staged_readme.is_file(), f"missing staged client/{client_readme}")
@@ -1356,6 +1369,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             self.assertNotIn("](../", client_text, f"client/{client_readme} still contains repo-relative '../' links")
             self.assertIn(f"]({blob_prefix}{protocol_doc})", client_text)
             self.assertIn(f"]({blob_prefix}{gui_doc}", client_text)
+            self.assertIn(f"]({blob_prefix}{custom_doc}", client_text)
             self.assertIn(f"]({blob_prefix}examples/gui_client/)", client_text)
         self.assertIn("client/README.md", readme)
         self.assertIn("README.ja.md", readme)
@@ -1676,6 +1690,27 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn('exec "$py" -S -P -m vehicle_sil_control "$@"', staged_ctl_sh)
         self.assertIn("Run: python3 get_tools.py --setup-venv", staged_ctl_sh)
 
+        # Wrapper subcommand parity: neither POSIX nor CMD keeps nonexistent `can-log`, and both
+        # classify the exact same stdlib, YAML, and gRPC subcommands.
+        self.assertNotIn("can-log", pkg_templates.CONTROL_SH_WRAPPER)
+        self.assertNotIn("can-log", pkg_templates.CONTROL_CMD_WRAPPER)
+        sh_stdlib_m = re.search(r'case "\$subcmd" in\s+([^\n)]+)\)\s+use_stdlib=1', pkg_templates.CONTROL_SH_WRAPPER)
+        self.assertIsNotNone(sh_stdlib_m)
+        sh_stdlib = {tok.strip('"') for tok in sh_stdlib_m.group(1).split("|")}
+        cmd_stdlib = set(re.findall(r'if "%VSIL_SUBCMD%"=="([^"]+)" set "VSIL_STDLIB=1"', pkg_templates.CONTROL_CMD_WRAPPER))
+        if 'not defined VSIL_SUBCMD set "VSIL_STDLIB=1"' in pkg_templates.CONTROL_CMD_WRAPPER:
+            cmd_stdlib.add("")
+        self.assertEqual(sh_stdlib, {"", "timeline", "-h", "--help", "--version"})
+        self.assertEqual(cmd_stdlib, sh_stdlib)
+
+        sh_grpc_m = re.search(r'case "\$subcmd" in\s+([^\n)]+)\)\s+need_grpc=1', pkg_templates.CONTROL_SH_WRAPPER)
+        cmd_grpc_m = re.search(r'for %%S in \(([^)]+)\) do \(\s+if "%VSIL_SUBCMD%"=="%%S" set "VSIL_NEED_GRPC=1"', pkg_templates.CONTROL_CMD_WRAPPER)
+        self.assertIsNotNone(sh_grpc_m)
+        self.assertIsNotNone(cmd_grpc_m)
+        self.assertEqual(set(sh_grpc_m.group(1).split("|")), set(cmd_grpc_m.group(1).split()))
+        self.assertIn('"$subcmd" = "migrate-check"', pkg_templates.CONTROL_SH_WRAPPER)
+        self.assertIn('if "%VSIL_SUBCMD%"=="migrate-check" set "VSIL_NEED_YAML=1"', pkg_templates.CONTROL_CMD_WRAPPER)
+
     def test_control_wrapper_routing_and_missing_deps(self) -> None:
         import os
         import shutil
@@ -1754,7 +1789,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             [],
             ["timeline", "summary", "a.timeline.json"],
             ["--server", "127.0.0.1:8510", "timeline", "--help"],
-            ["can-log", "--help"],
+            ["timeline", "can", "--help"],
             ["migrate-check", "--help"],
             ["can", "--help"],
             ["-h"],
@@ -1769,6 +1804,12 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             fields = dict(part.split("=", 1) for part in line.split("|"))
             self.assertEqual(os.path.normcase(str(Path(fields["PYTHONPATH"]).resolve())), expected_py_dir)
             self.assertIn("|ARGS=-S -P -m vehicle_sil_control", line)
+
+        # Nonexistent `can-log` does not hit the `-S -P` stdlib shortcut.
+        log_file.write_text("", encoding="utf-8")
+        p = subprocess.run([*run_wrapper, "can-log"], cwd=self.dir, env=base_env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("-S -P -m", log_file.read_text(encoding="utf-8"))
 
         # 2. `.yaml`/`.yml` on timeline or non-offline subcommands without .venv and without required pkg exit 2 with hint.
         for args in (

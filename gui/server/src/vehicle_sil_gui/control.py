@@ -144,6 +144,10 @@ class _Snapshot:
 class GrpcSource:
     def __init__(self, library: Library, address: str, token: str | None, *, run_id: str | None = None):
         self._grpc, self._pb = library.grpc, library.pb
+        req_desc = getattr(getattr(self._pb, "GetSnapshotRequest", None), "DESCRIPTOR", None)
+        self._supports_settle_timeout = (
+            req_desc is not None and "settle_timeout_ms" in req_desc.fields_by_name
+        )
         self._address = address
         self._token = token
         metadata: list[tuple[str, str]] = []
@@ -239,11 +243,42 @@ class GrpcSource:
         return [self._peer(p) for p in reply.peers]
 
     async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
-        reply = await self._unary(self._stub.GetSnapshot, self._pb.GetSnapshotRequest(peers=peers), timeout_s,
-                                  exhausted="too-large")
+        deadline = time.monotonic() + timeout_s
+        if self._supports_settle_timeout:
+            # Cap settle_timeout_ms strictly below timeout_s so short-timeout callers retain margin for
+            # the server's settle timeout response and immediate settle_timeout_ms=0 fallback.
+            settle_timeout_ms = min(500, max(1, int(timeout_s * 500)))
+            try:
+                reply = await self._unary(
+                    self._stub.GetSnapshot,
+                    self._pb.GetSnapshotRequest(peers=peers, settle_timeout_ms=settle_timeout_ms),
+                    timeout_s,
+                    exhausted="wait-exhausted",
+                )
+            except SourceError as e:
+                if e.kind not in ("timeout", "wait-exhausted"):
+                    raise
+                remaining = deadline - time.monotonic()
+                if e.kind == "timeout" and remaining <= 0 and "settle" not in str(e).lower():
+                    raise
+                fallback_timeout = max(0.2, remaining) if remaining <= 0 else remaining
+                reply = await self._unary(
+                    self._stub.GetSnapshot,
+                    self._pb.GetSnapshotRequest(peers=peers),
+                    fallback_timeout,
+                    exhausted="too-large",
+                )
+        else:
+            reply = await self._unary(
+                self._stub.GetSnapshot,
+                self._pb.GetSnapshotRequest(peers=peers),
+                timeout_s,
+                exhausted="too-large",
+            )
         samples = {v.peer: _Snapshot(v.incarnation, v.snapshot) if v.HasField("snapshot") else None
                    for v in reply.values}
-        return SnapshotInfo(_time(reply.time), samples, reply.consistent)
+        settled = getattr(reply, "settled", reply.consistent)
+        return SnapshotInfo(_time(reply.time), samples, reply.consistent, settled=settled)
 
     async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:
         reply = await self._unary(self._stub.GetOperation, self._pb.GetOperationRequest(seq=seq), timeout_s,
