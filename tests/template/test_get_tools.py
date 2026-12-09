@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import unittest
 import zipfile
 from pathlib import Path
 
@@ -67,7 +68,7 @@ def get_tools(script: Path, *args: str | Path, env: dict[str, str] | None = None
                           encoding="utf-8", errors="replace", env=env)
 
 
-def test_fetch(tmp: Path) -> None:
+def _check_fetch(tmp: Path) -> None:
     archive = tar_archive(tmp / f"{LINUX}.tar.gz", LINUX)
     tools = tmp / "tools"
     common = ["--platform", "linux-x86_64", "--dir", tools, "--archive", archive]
@@ -118,7 +119,7 @@ def test_fetch(tmp: Path) -> None:
     check(p.returncode == 1 and "VERSION" in p.stderr, f"another version inside: exit code 1 ({p.returncode}: {p.stderr})")
 
 
-def test_path_lines(tmp: Path) -> None:
+def _check_path_lines(tmp: Path) -> None:
     """The PATH and PYTHONPATH lines: on Windows, only the MSYS2 shell's lines when run from one (MSYSTEM is set),
     else the lines of Command Prompt and PowerShell, named; on Linux, the export lines whatever MSYSTEM says. A second
     run (the tools already there) prints the same lines."""
@@ -169,7 +170,7 @@ def test_path_lines(tmp: Path) -> None:
                   f"{what}: prints {want} and none of {unwanted} ({p.stdout})")
 
 
-def test_broken(tmp: Path) -> None:
+def _check_broken(tmp: Path) -> None:
     archive = tmp / f"{LINUX}.tar.gz"
     archive.write_bytes(b"not a gzip file")
     p = get_tools(GET_TOOLS, "--platform", "linux-x86_64", "--dir", tmp / "tools", "--archive", archive,
@@ -178,7 +179,7 @@ def test_broken(tmp: Path) -> None:
           f"an archive that cannot be read: exit code 1, no traceback ({p.returncode}: {p.stderr})")
 
 
-def test_not_published() -> None:
+def _check_not_published() -> None:
     """A download that answers 404 (the version is not on the releases page) names --archive."""
     spec = importlib.util.spec_from_file_location("get_tools", GET_TOOLS)
     module = importlib.util.module_from_spec(spec)
@@ -199,7 +200,7 @@ def test_not_published() -> None:
           and "from its sources" in said, f"a 404: says to pass the file with --archive or to build from source ({said})")
 
 
-def test_unsafe(tmp: Path) -> None:
+def _check_unsafe(tmp: Path) -> None:
     outside = tmp / "evil"
     for what, extra in [
         ("a path out of the directory", [tarfile.TarInfo("../evil")]),
@@ -228,7 +229,7 @@ def test_unsafe(tmp: Path) -> None:
     check(p.returncode == 1 and "unsafe path" in p.stderr, f"a zip with ../: refused ({p.returncode}: {p.stderr})")
 
 
-def test_template_archive(tmp: Path) -> None:
+def _check_template_archive(tmp: Path) -> None:
     """package.py template fills the SHA-256 of both tools archives into get_tools.py; that copy then needs no --sha256."""
     dist = tmp / "dist"
     dist.mkdir()
@@ -295,7 +296,7 @@ def test_template_archive(tmp: Path) -> None:
     check(p.returncode == 2 and LINUX in p.stderr, f"a tools archive missing: exit code 2 ({p.returncode}: {p.stderr})")
 
 
-def test_schemas(tmp: Path) -> None:
+def _check_schemas(tmp: Path) -> None:
     """get_tools.py copies the JSON Schemas of the tools over the project's, and only those."""
     def archive_with(directory: str, schemas: dict[str, bytes]) -> Path:
         (tmp / directory).mkdir()
@@ -397,7 +398,7 @@ def package_modules():
     return pkg_common, pkg_tools, pkg_version
 
 
-def test_timeline_page() -> None:
+def _check_timeline_page() -> None:
     """The tools archive has the files of the timeline page that the packaged GUI server looks for."""
     pkg_common, _, _ = package_modules()
     spec = importlib.util.spec_from_file_location(
@@ -414,7 +415,7 @@ def test_timeline_page() -> None:
     check((ROOT / "gui" / "timeline" / "build.mjs").is_file(), "gui/timeline/build.mjs builds vehicle-sil-timeline.js")
 
 
-def test_version() -> None:
+def _check_version() -> None:
     p = subprocess.run([sys.executable, str(PACKAGE), "version"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     check(p.returncode == 0 and p.stdout.strip() == VERSION,
           f"package.py version: the version agrees everywhere ({p.returncode}: {p.stdout} {p.stderr})")
@@ -422,7 +423,7 @@ def test_version() -> None:
     check(p.returncode == 1 and "tag" in p.stderr, f"package.py version --expect another tag: exit code 1 ({p.stderr})")
 
 
-def test_prerelease(tmp: Path) -> None:
+def _check_prerelease(tmp: Path) -> None:
     """The full version of CMakeLists.txt (project VERSION and VEHICLE_SIL_VERSION_PRERELEASE), and the versions that
     the template's README names: 0.2.0-rc.1 is one version, not also 0.2.0."""
     from unittest import mock
@@ -507,7 +508,7 @@ def test_prerelease(tmp: Path) -> None:
           "the other versions that a README names are found, with and without a pre-release part")
 
 
-def test_prerelease_flag() -> None:
+def _check_prerelease_flag() -> None:
     """release.yml makes a tag with a pre-release part (v0.2.0-rc.1) a pre-release on GitHub, and v0.2.0 not."""
     workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     m = re.search(r"(?m)^ *(prerelease=\(\))\n *(case \"\$version\" in .*esac)$", workflow)
@@ -523,7 +524,7 @@ def test_prerelease_flag() -> None:
               f"({p.returncode}: {p.stdout!r} {p.stderr})")
 
 
-def test_changelog() -> None:
+def _check_changelog() -> None:
     """The CHANGELOG.md heading of a version (Keep a Changelog), and the release notes that release.yml cuts."""
     _, _, pkg_version = package_modules()
     head = "# Changelog\n\nIntro.\n\n"
@@ -576,7 +577,7 @@ def test_changelog() -> None:
               f"release.yml's awk cuts the body of \"## [{version}] - <date>\" ({p.returncode}: {p.stdout!r} {p.stderr})")
 
 
-def test_user_skills(tmp: Path) -> None:
+def _check_user_skills(tmp: Path) -> None:
     """USER_SKILLS have valid frontmatter, no symlinks, and copy_template() copies only USER_SKILLS as real files."""
     pkg_common, pkg_tools, _ = package_modules()
     check(pkg_common.USER_SKILLS == ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu"),
@@ -623,7 +624,7 @@ def test_user_skills(tmp: Path) -> None:
             check(not links, f"copy_template() {skill} contains no symlinks: {links}")
 
 
-def test_windows_current_fallback(tmp: Path) -> None:
+def _check_windows_current_fallback(tmp: Path) -> None:
     """Windows current pointer tries relative symlink -> NTFS junction -> .cmd shim + VERSION fallback."""
     from unittest import mock
 
@@ -712,7 +713,7 @@ def test_windows_current_fallback(tmp: Path) -> None:
           f"_remove_existing_current tries os.rmdir before unlink on broken symlink/junction ({rmdir_calls}, {unlink_calls})")
 
 
-def test_setup_venv(tmp: Path) -> None:
+def _check_setup_venv(tmp: Path) -> None:
     """--setup-venv installs requirements-control.txt with --require-hashes and writes vehicle_sil_tools.pth."""
     from unittest import mock
 
@@ -834,18 +835,26 @@ def test_setup_venv(tmp: Path) -> None:
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
-        for test in (test_fetch, test_path_lines, test_broken, test_unsafe, test_template_archive, test_schemas,
-                     test_user_skills, test_prerelease, test_windows_current_fallback, test_setup_venv):
+        for test in (_check_fetch, _check_path_lines, _check_broken, _check_unsafe, _check_template_archive,
+                     _check_schemas, _check_user_skills, _check_prerelease, _check_windows_current_fallback,
+                     _check_setup_venv):
             d = Path(tmp) / test.__name__
             d.mkdir()
             test(d)
-    test_not_published()
-    test_version()
-    test_timeline_page()
-    test_changelog()
-    test_prerelease_flag()
+    _check_not_published()
+    _check_version()
+    _check_timeline_page()
+    _check_changelog()
+    _check_prerelease_flag()
     print(f"{'FAILED' if failures else 'passed'}: {len(failures)} failures")
     return 1 if failures else 0
+
+
+class GetToolsTests(unittest.TestCase):
+    def test_get_tools(self) -> None:
+        failures.clear()
+        rc = main()
+        self.assertEqual(rc, 0, "\n".join(failures))
 
 
 if __name__ == "__main__":

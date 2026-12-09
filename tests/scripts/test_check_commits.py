@@ -131,5 +131,90 @@ class MessageFile(unittest.TestCase):
                     self.assertIn("message: title-format:", out.getvalue())
 
 
+class RangeAndStagedCli(unittest.TestCase):
+    def run_cli(self, repo: Path, *argv: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with unittest.mock.patch.object(check_commits, "ROOT", repo), \
+                unittest.mock.patch.object(sys, "argv", ["check-commits.py", *argv]), \
+                contextlib.redirect_stdout(out):
+            code = check_commits.main()
+        return code, out.getvalue()
+
+    def init_repo(self, root: Path) -> None:
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        (root / "base.txt").write_text("x")
+        git("add", "-f", ".")
+        git("commit", "-q", "-m", "chore: base")
+
+    def add_commit(self, root: Path, files: list[str], message: str) -> None:
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+        for name in files:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("y")
+        git("add", "-A", "-f", ".")
+        git("commit", "-q", "-m", message)
+
+    def test_positional_range_matches_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self.init_repo(repo)
+            self.add_commit(repo, ["docs/a.md"], "docs: add note")
+            pos_code, pos_out = self.run_cli(repo, "HEAD~1..HEAD")
+            flag_code, flag_out = self.run_cli(repo, "--range", "HEAD~1..HEAD")
+            self.assertEqual(pos_code, 0, pos_out)
+            self.assertEqual((pos_code, pos_out), (flag_code, flag_out))
+
+            self.add_commit(repo, ["docs/b.md"], "Bad commit title")
+            pos_bad_code, pos_bad_out = self.run_cli(repo, "HEAD~1..HEAD")
+            flag_bad_code, flag_bad_out = self.run_cli(repo, "--range", "HEAD~1..HEAD")
+            self.assertEqual(pos_bad_code, 1, pos_bad_out)
+            self.assertIn("title-format:", pos_bad_out)
+            self.assertEqual((pos_bad_code, pos_bad_out), (flag_bad_code, flag_bad_out))
+
+    def test_staged_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self.init_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "a.md").write_text("ok")
+            subprocess.run(["git", "add", "-f", "docs/a.md"], cwd=repo, check=True, capture_output=True)
+            code, out = self.run_cli(repo, "--staged")
+            self.assertEqual(code, 0, out)
+            self.assertIn("ok (staged, 1 file)", out)
+
+            (repo / ".local").mkdir()
+            (repo / ".local" / "secret.md").write_text("nope")
+            subprocess.run(["git", "add", "-f", ".local/secret.md"], cwd=repo, check=True, capture_output=True)
+            bad_code, bad_out = self.run_cli(repo, "--staged")
+            self.assertEqual(bad_code, 1, bad_out)
+            self.assertIn("staged: local-file: .local/secret.md", bad_out)
+
+    def test_conflicting_modes_exit_2(self):
+        cases = [
+            ["--range", "HEAD~1..HEAD", "HEAD~1..HEAD"],
+            ["--message", "msg.txt", "HEAD~1..HEAD"],
+            ["--changed", "HEAD~1..HEAD", "HEAD~1..HEAD"],
+            ["--staged", "HEAD~1..HEAD"],
+            ["--changed", "HEAD~1..HEAD", "--staged"],
+            ["--message", "msg.txt", "--staged"],
+            ["--range", "HEAD~1..HEAD", "--staged"],
+            ["HEAD~2..HEAD~1", "HEAD~1..HEAD"],
+        ]
+        for argv in cases:
+            err = io.StringIO()
+            with unittest.mock.patch.object(sys, "argv", ["check-commits.py", *argv]), \
+                    contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit, msg=repr(argv)) as ctx:
+                    check_commits.main()
+            self.assertEqual(ctx.exception.code, 2, f"{argv}: {err.getvalue()}")
+
+
 if __name__ == "__main__":
     unittest.main()
