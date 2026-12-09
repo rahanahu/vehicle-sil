@@ -260,94 +260,6 @@
     />
   }
 
-  @if (!isReplay() && externalPanelOpen()) {
-    <section
-      class="box filter-bar gap-b"
-      data-testid="can-external-panel"
-      aria-label="外部 SIL Kit レジストリ接続"
-      i18n-aria-label
-    >
-      <div class="row filters-row">
-        <label class="f-ctl f-data">
-          <span class="f-lbl" i18n>レジストリ URI</span>
-          <input
-            #extUriInput
-            type="text"
-            class="f-in pw-mono"
-            data-testid="can-external-uri"
-            [placeholder]="'silkit://127.0.0.1:8500'"
-            [disabled]="isExternalActive() || externalBusy()"
-            [value]="externalUri()"
-            (input)="onExternalUriInput(extUriInput.value)"
-          />
-        </label>
-        <label class="f-ctl">
-          <span class="f-lbl" i18n>ネットワーク</span>
-          <input
-            #extNetInput
-            type="text"
-            class="f-in pw-mono"
-            data-testid="can-external-networks"
-            [placeholder]="'CAN1'"
-            [disabled]="isExternalActive() || externalBusy()"
-            [value]="externalNetworks()"
-            (input)="onExternalNetworksInput(extNetInput.value)"
-          />
-        </label>
-        <label class="f-ctl">
-          <span class="f-lbl" i18n>参加者名</span>
-          <input
-            #extNameInput
-            type="text"
-            class="f-in pw-mono"
-            data-testid="can-external-name"
-            placeholder="任意"
-            i18n-placeholder
-            [disabled]="isExternalActive() || externalBusy()"
-            [value]="externalParticipantName()"
-            (input)="onExternalNameInput(extNameInput.value)"
-          />
-        </label>
-        @if (isExternalActive()) {
-          <button
-            type="button"
-            class="tool-btn"
-            data-testid="can-external-disconnect"
-            [disabled]="externalBusy()"
-            (click)="disconnectExternal()"
-            i18n
-          >
-            切断
-          </button>
-        } @else {
-          <button
-            type="button"
-            class="tool-btn"
-            data-testid="can-external-connect"
-            [disabled]="
-              externalBusy() || (monitor.appLoaded() && !monitor.supportsExternalMonitor())
-            "
-            (click)="connectExternal()"
-            i18n
-          >
-            接続
-          </button>
-        }
-      </div>
-      @if (monitor.appLoaded() && !monitor.supportsExternalMonitor()) {
-        <p class="sub count-bar" data-testid="can-external-unsupported" i18n>
-          このランチャーはスタンドアロン外部 CAN モニター（can-monitor）に対応していません。
-        </p>
-      }
-    </section>
-  }
-
-  @if (!isReplay() && externalErrorMessage(); as extErr) {
-    <p class="pad mb2 banner t-err" role="alert" data-testid="can-external-error">
-      {{ extErr }}
-    </p>
-  }
-
   @if (isReplay()) {
     @if (replayLoading()) {
       <p class="pad mb2 banner t-sec" role="status" data-testid="can-replay-loading" i18n>
@@ -432,6 +344,8 @@
       }
     }
   } @else {
+    <app-can-external-panel [open]="externalPanelOpen()" />
+
     <!-- 接続断・可視性バナー（未接続 / 記録オフ / 待機中 / 終了 を「トラフィックなし」と混同しない） -->
     @if (server.connectionState() === 'closed') {
       <p class="pad mb2 banner t-err" role="status" data-testid="can-banner-disconnected" i18n>
@@ -746,340 +660,47 @@
   }
 
   <!-- フィルターバー -->
-  <section class="box filter-bar gap-b" aria-label="フィルター" i18n-aria-label>
-    <div class="row filters-row">
-      <label class="f-ctl">
-        <span class="f-lbl" i18n>バス</span>
-        <select
-          #busSel
-          class="f-in f-sel"
-          data-testid="filter-bus"
-          [value]="busFilter()"
-          (change)="busFilter.set(busSel.value)"
-        >
-          <option value="" [selected]="busFilter() === ''" i18n>すべて</option>
-          @for (bus of availableBuses(); track bus) {
-            <option [value]="bus" [selected]="busFilter() === bus">{{ bus }}</option>
-          }
-        </select>
-      </label>
-
-      @if (mode() === 'raw') {
-        <label class="f-ctl">
-          <span class="f-lbl" i18n>形式</span>
-          <select
-            #fmtSel
-            class="f-in f-sel"
-            data-testid="filter-format"
-            [value]="formatFilter()"
-            (change)="setFormatFilter(fmtSel.value)"
-          >
-            <option value="all" [selected]="formatFilter() === 'all'" i18n>すべて</option>
-            <option value="std" [selected]="formatFilter() === 'std'" i18n>STD (11-bit)</option>
-            <option value="ext" [selected]="formatFilter() === 'ext'" i18n>EXT (29-bit)</option>
-          </select>
-        </label>
-
-        <label class="f-ctl f-id">
-          <span class="f-lbl" i18n>CAN ID (16進)</span>
-          <input
-            #rawIdInput
-            class="f-in pw-mono"
-            type="search"
-            placeholder="0x123 / 0CF0"
-            autocomplete="off"
-            data-testid="filter-can-id"
-            [value]="canIdFilter()"
-            (input)="canIdFilter.set(rawIdInput.value)"
-          />
-        </label>
-      } @else {
-        <label class="f-ctl f-short">
-          <span class="f-lbl" i18n>Src (16進)</span>
-          <input
-            #srcInput
-            class="f-in pw-mono"
-            type="search"
-            placeholder="0x00"
-            autocomplete="off"
-            data-testid="filter-j1939-src"
-            [value]="j1939SrcFilter()"
-            (input)="j1939SrcFilter.set(srcInput.value)"
-          />
-        </label>
-
-        <label class="f-ctl">
-          <span class="f-lbl" i18n>Dest</span>
-          <select
-            #destModeSel
-            class="f-in f-sel"
-            data-testid="filter-j1939-dest-mode"
-            [value]="j1939DestMode()"
-            (change)="setJ1939DestMode(destModeSel.value)"
-          >
-            <option value="all" [selected]="j1939DestMode() === 'all'" i18n>すべて</option>
-            <option value="specific" [selected]="j1939DestMode() === 'specific'" i18n>
-              個別 (0x00..0xFE)
-            </option>
-            <option value="global" [selected]="j1939DestMode() === 'global'" i18n>
-              0xFF (PDU1 / BAM)
-            </option>
-            <option value="none" [selected]="j1939DestMode() === 'none'" i18n>なし (PDU2)</option>
-          </select>
-        </label>
-
-        @if (j1939DestMode() === 'specific') {
-          <label class="f-ctl f-short">
-            <span class="f-lbl" i18n>Dest アドレス</span>
-            <input
-              #destAddrInput
-              class="f-in pw-mono"
-              type="search"
-              placeholder="0x21"
-              autocomplete="off"
-              data-testid="filter-j1939-dest-addr"
-              [value]="j1939DestAddr()"
-              (input)="j1939DestAddr.set(destAddrInput.value)"
-            />
-          </label>
-        }
-
-        <label class="f-ctl f-id">
-          <span class="f-lbl" i18n>PGN (16進)</span>
-          <input
-            #pgnInput
-            class="f-in pw-mono"
-            type="search"
-            placeholder="0xF004"
-            autocomplete="off"
-            data-testid="filter-j1939-pgn"
-            [value]="j1939PgnFilter()"
-            (input)="j1939PgnFilter.set(pgnInput.value)"
-          />
-        </label>
-      }
-
-      <label class="f-ctl f-data">
-        <span class="f-lbl" i18n>データ / 検索</span>
-        <input
-          #dataInput
-          class="f-in pw-mono"
-          type="search"
-          placeholder="11 22 / AABB"
-          autocomplete="off"
-          data-testid="filter-data"
-          [value]="dataFilter()"
-          (input)="dataFilter.set(dataInput.value)"
-        />
-      </label>
-
-      @if (hasActiveFilters()) {
-        <button
-          class="tool-btn"
-          type="button"
-          data-testid="clear-filters"
-          (click)="clearFilters()"
-          i18n
-        >
-          フィルターを解除
-        </button>
-      }
-    </div>
-
-    <div class="row between sub tabnum count-bar">
-      <span data-testid="can-match-count">
-        @if (viewKind() === 'trace') {
-          @if (useReconstructedJ1939()) {
-            @if (
-              renderedJ1939Messages().length === 0 &&
-              hasUnscannedTraceRange() &&
-              !isTraceQueryLoading()
-            ) {
-              <ng-container i18n>0 件（未走査の範囲あり）</ng-container>
-            } @else {
-              <ng-container i18n="@@canJ1939MatchCount"
-                >{{ renderedJ1939Messages().length }} 件の J1939 メッセージ</ng-container
-              >
-            }
-          } @else if (
-            filteredFrames().length === 0 && hasUnscannedTraceRange() && !isTraceQueryLoading()
-          ) {
-            <ng-container i18n>0 件（未走査の範囲あり）</ng-container>
-          } @else if (filteredFrames().length !== traceCountDenominator()) {
-            <ng-container i18n
-              >{{ traceCountDenominator() }} 件中
-              {{ filteredFrames().length }} 件を表示</ng-container
-            >
-          } @else {
-            <ng-container i18n>{{ filteredFrames().length }} 件のフレーム</ng-container>
-          }
-        } @else {
-          @if (isLatestLoading()) {
-            <ng-container i18n>ID 別最新値を集計しています…</ng-container>
-          } @else if (latestError()) {
-            <ng-container i18n>ID 別最新値の取得に失敗しました</ng-container>
-          } @else if (latestRows().length !== allLatestEntries().length) {
-            <ng-container i18n
-              >{{ allLatestEntries().length }} 件の ID 中 {{ latestRows().length }} 件を表示（{{
-                latestTotalFrames()
-              }}
-              フレームから集計）</ng-container
-            >
-          } @else {
-            <ng-container i18n
-              >{{ latestRows().length }} 件の ID（{{
-                latestTotalFrames()
-              }}
-              フレームから集計）</ng-container
-            >
-          }
-        }
-      </span>
-
-      @if (viewKind() === 'latest' && latestScopeKind(); as scope) {
-        <span
-          class="pill"
-          [class.t-sec]="scope === 'ring-full'"
-          [class.t-ter]="scope !== 'ring-full'"
-          data-testid="can-latest-scope"
-          [attr.data-scope]="scope"
-        >
-          @switch (scope) {
-            @case ('ring-full') {
-              <ng-container i18n="@@canLatestScopeRingFull">対象: 保持リング全体</ng-container>
-            }
-            @case ('ring-evicted') {
-              <ng-container i18n="@@canLatestScopeRingEvicted"
-                >対象: 保持リング範囲（押し出し後）</ng-container
-              >
-            }
-            @case ('ws-tail') {
-              <ng-container i18n="@@canLatestScopeWsTail"
-                >対象: ライブ受信末尾（最大 4,000 件）</ng-container
-              >
-            }
-            @case ('inline-timeline') {
-              <ng-container i18n="@@canLatestScopeInlineTimeline"
-                >対象: タイムライン内フレームのみ</ng-container
-              >
-            }
-          }
-        </span>
-      }
-      @if (viewKind() === 'trace') {
-        @if (useReconstructedJ1939()) {
-          @if (hasServerOlder() || hasServerNewer() || isJ1939Scrollback()) {
-            <span class="row" data-testid="can-window-controls">
-              @if (hasServerOlder()) {
-                <button
-                  matButton
-                  type="button"
-                  data-testid="can-load-earlier"
-                  [disabled]="isTraceQueryLoading()"
-                  (click)="loadEarlier()"
-                  i18n
-                >
-                  さらに表示
-                </button>
-              }
-              @if (hasServerNewer()) {
-                <button
-                  matButton
-                  type="button"
-                  data-testid="can-load-newer"
-                  [disabled]="isTraceQueryLoading()"
-                  (click)="loadNewer()"
-                  i18n="@@canJ1939LoadNewer"
-                >
-                  新しいメッセージを読み込む
-                </button>
-              }
-              @if (isJ1939Scrollback()) {
-                <button
-                  matButton
-                  type="button"
-                  data-testid="can-return-live-tail"
-                  (click)="returnToLiveTail()"
-                  i18n
-                >
-                  最新末尾へ戻る
-                </button>
-              }
-            </span>
-          }
-        } @else if (hiddenEarlierCount() > 0) {
-          <span class="row" data-testid="can-window-controls">
-            <span i18n
-              >最新 {{ renderedFrames().length }} 件を描画中（古い
-              {{ hiddenEarlierCount() }} 件を省略）</span
-            >
-            <button
-              matButton
-              type="button"
-              data-testid="can-load-earlier"
-              (click)="loadEarlier()"
-              i18n
-            >
-              さらに表示
-            </button>
-          </span>
-        } @else if (hasServerOlder() || hasServerNewer() || isScrollback()) {
-          <span class="row" data-testid="can-window-controls">
-            @if (hasServerOlder()) {
-              <button
-                matButton
-                type="button"
-                data-testid="can-load-earlier"
-                [disabled]="
-                  queryState().loading ||
-                  ((isScrollback() || isServerReplay()) && serverSearchPending())
-                "
-                (click)="loadEarlier()"
-                i18n
-              >
-                さらに表示
-              </button>
-            }
-            @if (hasServerNewer()) {
-              <button
-                matButton
-                type="button"
-                data-testid="can-load-newer"
-                [disabled]="isTraceQueryLoading()"
-                (click)="loadNewer()"
-                i18n
-              >
-                新しいフレームを読み込む
-              </button>
-            }
-            @if (isScrollback()) {
-              <button
-                matButton
-                type="button"
-                data-testid="can-return-live-tail"
-                (click)="returnToLiveTail()"
-                i18n
-              >
-                最新末尾へ戻る
-              </button>
-            }
-          </span>
-        } @else if (
-          renderWindow() > defaultRenderWindow && filteredFrames().length > defaultRenderWindow
-        ) {
-          <button
-            matButton
-            type="button"
-            data-testid="can-reset-window"
-            (click)="resetRenderWindow()"
-            i18n
-          >
-            最新 {{ defaultRenderWindow }} 件に戻す
-          </button>
-        }
-      }
-    </div>
-  </section>
+  <app-can-filter-bar
+    [mode]="mode()"
+    [viewKind]="viewKind()"
+    [(busFilter)]="busFilter"
+    [(formatFilter)]="formatFilter"
+    [(canIdFilter)]="canIdFilter"
+    [(j1939SrcFilter)]="j1939SrcFilter"
+    [(j1939DestMode)]="j1939DestMode"
+    [(j1939DestAddr)]="j1939DestAddr"
+    [(j1939PgnFilter)]="j1939PgnFilter"
+    [(dataFilter)]="dataFilter"
+    [availableBuses]="availableBuses()"
+    [hasActiveFilters]="hasActiveFilters()"
+    [useReconstructedJ1939]="useReconstructedJ1939()"
+    [renderedJ1939Count]="renderedJ1939Messages().length"
+    [hasUnscannedTraceRange]="hasUnscannedTraceRange()"
+    [isTraceQueryLoading]="isTraceQueryLoading()"
+    [filteredFramesCount]="filteredFrames().length"
+    [traceCountDenominator]="traceCountDenominator()"
+    [isLatestLoading]="isLatestLoading()"
+    [latestError]="latestError()"
+    [latestRowsCount]="latestRows().length"
+    [allLatestEntriesCount]="allLatestEntries().length"
+    [latestTotalFrames]="latestTotalFrames()"
+    [latestScopeKind]="latestScopeKind()"
+    [hasServerOlder]="hasServerOlder()"
+    [hasServerNewer]="hasServerNewer()"
+    [isJ1939Scrollback]="isJ1939Scrollback()"
+    [hiddenEarlierCount]="hiddenEarlierCount()"
+    [renderedFramesCount]="renderedFrames().length"
+    [isScrollback]="isScrollback()"
+    [queryLoading]="queryState().loading"
+    [isServerReplay]="isServerReplay()"
+    [serverSearchPending]="serverSearchPending()"
+    [renderWindow]="renderWindow()"
+    (clearFilters)="clearFilters()"
+    (loadEarlier)="loadEarlier()"
+    (loadNewer)="loadNewer()"
+    (returnToLiveTail)="returnToLiveTail()"
+    (resetRenderWindow)="resetRenderWindow()"
+  />
 
   <!-- トレース表 / ID 別最新値表 + フレーム／J1939 メッセージインスペクター -->
   <div
