@@ -26,6 +26,8 @@
 | GUI ダッシュボード（`*.dashboard.yaml`） | `vehicle_sil_dashboard: 2` | [gui/protocol/dashboard.schema.json](../../gui/protocol/dashboard.schema.json) | [gui.md](gui.md#ダッシュボードのファイル) |
 | CAN / J1939 Codec 定義 | `vehicle_sil_codec: 1` | [schema/codec.schema.json](../../schema/codec.schema.json) | [j1939-codec.md](j1939-codec.md) |
 
+リポジトリ内の正本ダッシュボードスキーマは [gui/protocol/dashboard.schema.json](../../gui/protocol/dashboard.schema.json) ですが、配布テンプレート、`get_tools.py` が構成するユーザーワークスペース、および `vehicle_sil_launch init --kind dashboard` では `schema/dashboard.schema.json` に配置・参照されます。
+
 ```yaml
 # Example simulation configuration (vehicle_sil_simulation: 3)
 vehicle_sil_simulation: 3
