@@ -14,7 +14,92 @@ const SHARED_FIXTURE_PATH = path.join(
   'timeline_diff_step_evidence.json',
 );
 
-const SHARED_FIXTURE = JSON.parse(fs.readFileSync(SHARED_FIXTURE_PATH, 'utf8'));
+const PATH_TOKEN_RE = /[^.[\]]+|\[\d+\]/g;
+
+function applyFixtureMutations(base, sets, deletes) {
+  const out = cloneDeep(base);
+  if (sets) {
+    for (const [fieldPath, value] of Object.entries(sets)) {
+      const tokens = fieldPath.match(PATH_TOKEN_RE);
+      if (!tokens || tokens.length === 0) {
+        throw new Error(`Empty fixture path: ${fieldPath}`);
+      }
+      let cur = out;
+      for (let i = 0; i < tokens.length - 1; i += 1) {
+        const tok = tokens[i];
+        cur = tok.startsWith('[') ? cur[Number(tok.slice(1, -1))] : cur[tok];
+      }
+      const last = tokens[tokens.length - 1];
+      if (last.startsWith('[')) {
+        cur[Number(last.slice(1, -1))] = cloneDeep(value);
+      } else {
+        cur[last] = cloneDeep(value);
+      }
+    }
+  }
+  if (deletes) {
+    for (const fieldPath of deletes) {
+      const tokens = fieldPath.match(PATH_TOKEN_RE);
+      if (!tokens || tokens.length === 0 || tokens[tokens.length - 1].startsWith('[')) {
+        throw new Error(`Delete path must target an object key: ${fieldPath}`);
+      }
+      let cur = out;
+      for (let i = 0; i < tokens.length - 1; i += 1) {
+        const tok = tokens[i];
+        cur = tok.startsWith('[') ? cur[Number(tok.slice(1, -1))] : cur[tok];
+      }
+      const last = tokens[tokens.length - 1];
+      if (!Object.hasOwn(cur, last)) {
+        throw new Error(`Delete target missing in fixture: ${fieldPath}`);
+      }
+      delete cur[last];
+    }
+  }
+  return out;
+}
+
+function loadSharedFixture() {
+  const raw = JSON.parse(fs.readFileSync(SHARED_FIXTURE_PATH, 'utf8'));
+  const timelines = raw.timelines ?? {};
+  const defaultOptions = raw.default_options ?? {};
+
+  const diff_cases = raw.diff_cases.map((tc) => {
+    const before = Object.hasOwn(tc, 'before')
+      ? cloneDeep(tc.before)
+      : applyFixtureMutations(timelines[tc.base], tc.before_set, tc.before_delete);
+    const after = Object.hasOwn(tc, 'after')
+      ? cloneDeep(tc.after)
+      : applyFixtureMutations(before, tc.after_set, tc.after_delete);
+    return {
+      id: tc.id,
+      description: tc.description,
+      before,
+      after,
+      options: { ...defaultOptions, ...(tc.options ?? {}) },
+      expected: tc.expected,
+    };
+  });
+
+  const invalid_timelines = raw.invalid_timelines.map((tc) => {
+    if (Object.hasOwn(tc, 'raw_json') || Object.hasOwn(tc, 'payload')) {
+      return tc;
+    }
+    return {
+      id: tc.id,
+      description: tc.description,
+      payload: applyFixtureMutations(timelines[tc.base], tc.set, tc.delete),
+    };
+  });
+
+  return {
+    description: raw.description,
+    diff_cases,
+    invalid_timelines,
+    raw_json_int_boundary_cases: raw.raw_json_int_boundary_cases,
+  };
+}
+
+const SHARED_FIXTURE = loadSharedFixture();
 
 /** Keys whose array elements remain raw snake_case timeline document entries. */
 const DOCUMENT_PAYLOAD_KEYS = new Set([
