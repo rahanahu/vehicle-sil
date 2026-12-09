@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1175,7 +1177,7 @@ class TestYamlMigrateCheck(unittest.TestCase):
         self.assertEqual(by_path["sections[1].collapsed"].category, "new_error")
         self.assertIn("Write true", by_path["sections[1].collapsed"].fix)
 
-    def test_missing_pyyaml_error_includes_pythonpath_for_prebuilt_tools(self) -> None:
+    def test_missing_pyyaml_error_includes_unified_tools_and_source_guidance(self) -> None:
         py_root = TOOLS_DIR.parent / "python"
         if str(py_root) not in sys.path:
             sys.path.insert(0, str(py_root))
@@ -1192,9 +1194,33 @@ class TestYamlMigrateCheck(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 mod._get_yaml()
         msg = str(ctx.exception)
-        self.assertIn("PYTHONPATH=<tools>/python", msg)
-        self.assertIn("--with-requirements <tools>/python/requirements.txt", msg)
-        self.assertIn("python -P -m vehicle_sil_control migrate-check", msg)
+        for expected in (
+            "bin/vehicle-sil-control",
+            "tools/current/bin/vehicle-sil-control",
+            "get_tools.py --setup-venv",
+            'pip install "vehicle-sil-control[yaml]"',
+            "uv sync",
+            "-S",
+        ):
+            self.assertIn(expected, msg)
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(py_root)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                "from vehicle_sil_control import yaml_migrate_check as m; m._get_yaml()",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("bin/vehicle-sil-control", proc.stderr)
+        self.assertIn("get_tools.py --setup-venv", proc.stderr)
+        self.assertIn('pip install "vehicle-sil-control[yaml]"', proc.stderr)
 
 
 if __name__ == "__main__":

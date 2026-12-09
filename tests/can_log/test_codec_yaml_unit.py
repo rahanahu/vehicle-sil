@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -533,6 +535,38 @@ messages:
                 else:
                     with self.assertRaises(CanCodecYamlError):
                         yaml_to_codec_json(case["yaml"], filename=case["filename"])
+
+    def test_missing_pyyaml_error_under_python_S(self) -> None:
+        python_dir = pathlib.Path(__file__).resolve().parents[2] / "python"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(python_dir)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                (
+                    "from vehicle_sil_control.codec_yaml import CanCodecYamlError, yaml_to_codec_json\n"
+                    "try:\n"
+                    "    yaml_to_codec_json('vehicle_sil_codec: 1\\nmessages: []\\n')\n"
+                    "except CanCodecYamlError as exc:\n"
+                    "    print(str(exc))\n"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        msg = proc.stdout.strip()
+        self.assertIn("bin/vehicle-sil-control", msg)
+        self.assertIn("tools/current/bin/vehicle-sil-control", msg)
+        self.assertIn("get_tools.py --setup-venv", msg)
+        self.assertIn('pip install "vehicle-sil-control[yaml]"', msg)
+        self.assertIn("uv sync", msg)
+        self.assertIn("-S", msg)
+        self.assertIn(".json", msg)
+        self.assertIn(".dbc", msg)
 
 
 if __name__ == "__main__":

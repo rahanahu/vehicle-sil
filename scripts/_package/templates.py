@@ -139,7 +139,7 @@ if [ "$has_yaml" -eq 0 ]; then
     use_stdlib=1
   else
     case "$subcmd" in
-      ""|timeline|can-log|-h|--help|--version) use_stdlib=1 ;;
+      ""|timeline|-h|--help|--version) use_stdlib=1 ;;
     esac
   fi
 fi
@@ -297,7 +297,6 @@ if "%VSIL_HAS_YAML%"=="0" (
   if "%VSIL_HAS_HELP%"=="1" set "VSIL_STDLIB=1"
   if not defined VSIL_SUBCMD set "VSIL_STDLIB=1"
   if "%VSIL_SUBCMD%"=="timeline" set "VSIL_STDLIB=1"
-  if "%VSIL_SUBCMD%"=="can-log" set "VSIL_STDLIB=1"
   if "%VSIL_SUBCMD%"=="-h" set "VSIL_STDLIB=1"
   if "%VSIL_SUBCMD%"=="--help" set "VSIL_STDLIB=1"
   if "%VSIL_SUBCMD%"=="--version" set "VSIL_STDLIB=1"

@@ -34,6 +34,7 @@ from .yaml_contract import (
     check_format_version,
     parse_exact_rational,
     parse_yaml,
+    pyyaml_missing_message,
 )
 
 FORMAT = 1
@@ -850,8 +851,10 @@ def yaml_to_codec_json(text: str, *, filename: str = "<yaml>") -> dict[str, Any]
     except YamlContractError as exc:
         if exc.code == "yaml-unavailable":
             raise CanCodecYamlError(
-                "YAML codec definitions require PyYAML (`pip install pyyaml` or `uv sync`); "
-                "canonical JSON and DBC definitions work without PyYAML",
+                pyyaml_missing_message(
+                    "YAML codec definitions",
+                    extra_note="canonical .json and .dbc definitions work without PyYAML",
+                ),
                 filename=filename,
             ) from exc
         raise CanCodecYamlError(

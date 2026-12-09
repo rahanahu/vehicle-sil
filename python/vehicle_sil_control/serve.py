@@ -150,6 +150,25 @@ def _participant_pids(events: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
     return pids
 
 
+def _validate_params_require_scenario(
+    params: Any,
+    *,
+    scenario: Any,
+    allow_scenarios: Optional[bool],
+) -> None:
+    if params is None:
+        return
+    if not isinstance(params, Mapping):
+        raise TypeError("params must be a mapping")
+    if params and not scenario and not allow_scenarios:
+        raise ValueError(
+            "params overrides scenario `${name}` template variables and requires `scenario=...` "
+            "(or `allow_scenarios=True` for dynamic scenarios); to set ECU `role: parameter` variables "
+            "at Step 0, pass `start_paused=True` and write via `run.control()` "
+            "(`write_and_apply(..., at=ms(0), ...)`)"
+        )
+
+
 def _build_run_intent(
     *,
     request: Optional[Union[str, os.PathLike]] = None,
@@ -219,7 +238,13 @@ def _build_run_intent(
     if has_intent:
         if not isinstance(intent, Mapping):
             raise TypeError("intent must be a mapping")
-        return dict(intent)
+        intent_dict = dict(intent)
+        _validate_params_require_scenario(
+            intent_dict.get("params"),
+            scenario=intent_dict.get("scenario"),
+            allow_scenarios=bool(intent_dict.get("allow_scenarios")),
+        )
+        return intent_dict
     if not has_kwargs:
         return None
 
@@ -233,8 +258,7 @@ def _build_run_intent(
             raise TypeError("case must be a str")
         intent_dict["case"] = case
     if params is not None:
-        if not isinstance(params, Mapping):
-            raise TypeError("params must be a mapping")
+        _validate_params_require_scenario(params, scenario=scenario, allow_scenarios=allow_scenarios)
         intent_dict["params"] = dict(params)
     if disable_list:
         intent_dict["disable"] = disable_list
@@ -1276,7 +1300,13 @@ class Serve:
         id: Optional[int] = None,
         timeout: float = 60.0,
     ) -> RunHandle:
-        """Start one simulation run (`run` command) and return its `RunHandle`."""
+        """Start one simulation run (`run` command) and return its `RunHandle`.
+
+        `params` overrides scenario `${name}` template variables and requires `scenario=...`
+        (or `allow_scenarios=True` as fallback parameters for dynamic scenarios). To set ECU
+        `role: parameter` variables at Step 0, pass `start_paused=True` and apply values via
+        `run.control()` (for example `c.write_and_apply(..., at=ms(0), ...)`).
+        """
         self._check_not_reader_thread("start()")
         has_request = request is not None
         intent_dict = _build_run_intent(

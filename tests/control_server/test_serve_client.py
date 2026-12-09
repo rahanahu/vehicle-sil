@@ -130,7 +130,7 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(res1["result"], "passed", res1)
                 self.assertFalse(run1.launcher_ends)
 
-            with runner.start(params={"pad": "x" * 70000}, stop_at_ms=200, timeout=scaled(60.0)) as run2:
+            with runner.start(allow_scenarios=True, params={"pad": "x" * 70000}, stop_at_ms=200, timeout=scaled(60.0)) as run2:
                 res2 = run2.wait(timeout=scaled(120.0))
                 self.assertEqual(res2["result"], "passed", res2)
                 self.assertFalse(run2.launcher_ends)

@@ -559,7 +559,7 @@ class ServeUnitTest(unittest.TestCase):
 
                 # Oversized inline intent -> temp file "request" fallback, cleaned immediately after run_start.
                 big = "x" * (MAX_COMMAND_LINE + 4096)
-                r2 = runner.start(params={"pad": big}, stop_at_ms=200)
+                r2 = runner.start(scenario="s.yaml", params={"pad": big}, stop_at_ms=200)
                 self.assertEqual(r2.wait()["result"], "passed")
                 self.assertIn("request", procs[0].stdin.commands[1])
                 self.assertLessEqual(len(procs[0].stdin.raw_lines[1]), MAX_COMMAND_LINE)
@@ -569,13 +569,13 @@ class ServeUnitTest(unittest.TestCase):
 
                 # Oversized intent refused -> temp file still cleaned immediately.
                 with self.assertRaises(ServeError) as refused:
-                    runner.start(intent={"variant": "refuse", "params": {"pad": big}})
+                    runner.start(intent={"variant": "refuse", "scenario": "s.yaml", "params": {"pad": big}})
                 self.assertEqual(refused.exception.reason, "busy")
                 self.assertFalse(pathlib.Path(seen_paths[1]).exists())
 
                 # Oversized intent times out -> temp file kept until Serve.close().
                 with self.assertRaises(ServeError):
-                    runner.start(intent={"variant": "timeout", "params": {"pad": big}}, timeout=0.05)
+                    runner.start(intent={"variant": "timeout", "scenario": "s.yaml", "params": {"pad": big}}, timeout=0.05)
                 self.assertTrue(pathlib.Path(seen_paths[2]).exists())
             self.assertFalse(pathlib.Path(seen_paths[2]).exists())
 
@@ -1167,7 +1167,7 @@ class ServeUnitTest(unittest.TestCase):
                 # Create a timed-out oversized intent so a temp file is tracked in runner._temp_files.
                 big = "x" * (MAX_COMMAND_LINE + 4096)
                 with self.assertRaises(ServeError):
-                    runner.start(params={"pad": big}, timeout=0.05)
+                    runner.start(scenario="s.yaml", params={"pad": big}, timeout=0.05)
                 temp_paths = list(runner._temp_files)
                 self.assertEqual(len(temp_paths), 1)
                 self.assertTrue(pathlib.Path(temp_paths[0]).exists())
@@ -3423,6 +3423,53 @@ class ServeUnitTest(unittest.TestCase):
         self.assertEqual(execution_status({"launcher_state": "ready", "active_run_id": None}), {"launcher_state": "ready", "active_run_id": None})
         with self.assertRaises(TypeError):
             execution_status("not-a-mapping")  # type: ignore[arg-type]
+
+    def test_params_require_scenario_or_allow_scenarios_guidance(self) -> None:
+        from vehicle_sil_control.serve import _build_run_intent
+
+        # Non-empty params without scenario or allow_scenarios fails early with clear guidance.
+        for bad_call in (
+            lambda: _build_run_intent(params={"k": 1}),
+            lambda: _build_run_intent(intent={"params": {"k": 1}}),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                bad_call()
+            msg = str(ctx.exception)
+            self.assertIn("${name}", msg)
+            self.assertIn("scenario=", msg)
+            self.assertIn("allow_scenarios=True", msg)
+            self.assertIn("role: parameter", msg)
+            self.assertIn("start_paused=True", msg)
+            self.assertIn("run.control()", msg)
+
+        # Serve.start and Launch fail before spawning a subprocess when params lack scenario/allow_scenarios.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
+            with self.assertRaises(ValueError) as launch_ctx:
+                Launch("/fake/launch", "sim.yaml", params={"k": 1})
+            self.assertIn("role: parameter", str(launch_ctx.exception))
+            popen_mock.assert_not_called()
+
+        def _ready_handler(proc: _FakeProcess, cmd: dict) -> None:
+            pass
+
+        with mock.patch(
+            "vehicle_sil_control.serve.subprocess.Popen",
+            side_effect=lambda cmd, **kw: _FakeProcess(cmd, _ready_handler),
+        ):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                with self.assertRaises(ValueError) as serve_ctx:
+                    runner.start(params={"k": 1})
+                msg = str(serve_ctx.exception)
+                self.assertIn("${name}", msg)
+                self.assertIn("role: parameter", msg)
+                self.assertIn("start_paused=True", msg)
+                self.assertIn("run.control()", msg)
+
+        # Empty params, params + scenario, params + allow_scenarios, and request= are all allowed.
+        self.assertEqual(_build_run_intent(params={}), {"params": {}})
+        self.assertEqual(_build_run_intent(scenario="s.yaml", params={"k": 1}), {"scenario": "s.yaml", "params": {"k": 1}})
+        self.assertEqual(_build_run_intent(allow_scenarios=True, params={"k": 1}), {"params": {"k": 1}, "allow_scenarios": True})
+        self.assertIsNone(_build_run_intent(request="req.json"))
 
 
 if __name__ == "__main__":

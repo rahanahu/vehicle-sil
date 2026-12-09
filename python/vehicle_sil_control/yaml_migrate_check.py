@@ -117,13 +117,7 @@ def _get_yaml() -> Any:
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError as exc:
-        raise RuntimeError(
-            "migrate-check requires PyYAML "
-            "(prebuilt tools: `PYTHONPATH=<tools>/python uv run --no-project "
-            "--with-requirements <tools>/python/requirements.txt python -P -m vehicle_sil_control migrate-check <file>`; "
-            "source checkout or installed: `uv run --no-project --with pyyaml python -m vehicle_sil_control migrate-check <file>`, "
-            "`pip install pyyaml`, or `uv sync`)"
-        ) from exc
+        raise RuntimeError(yc.pyyaml_missing_message("migrate-check")) from exc
     return yaml
 
 
