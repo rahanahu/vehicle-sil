@@ -39,6 +39,7 @@
   --_e1: var(--vst-e1, light-dark(#e7dff3, #33284a));
   --_e2: var(--vst-e2, light-dark(#dff0ea, #1f3a33));
   --_cursor: var(--vst-cursor, light-dark(#3b3f45, #c9cdd2));
+  --_divergence: var(--vst-divergence, light-dark(#b05b00, #f5a623));
   --_selection: var(
     --vst-selection,
     light-dark(rgba(31, 95, 196, 0.15), rgba(121, 168, 255, 0.18))
@@ -610,6 +611,10 @@ button.restore-chip {
 .key.expect::before {
   border-top: 2px dashed var(--_ok);
 }
+.key.ghost::before {
+  border-top: 1.5px dashed var(--_muted);
+  opacity: 0.85;
+}
 .readout {
   color: var(--_fg);
   font-variant-numeric: tabular-nums;
@@ -700,6 +705,15 @@ button.restore-chip {
   background: var(--_bad-bg);
   padding: 10px 14px;
   margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}
+#compare-error {
+  border: 1px solid var(--_bad);
+  border-left-width: 4px;
+  border-radius: 6px;
+  background: var(--_bad-bg);
+  padding: 6px 12px;
+  margin: 4px 0 8px;
   overflow-wrap: anywhere;
 }
 /* the chart */
@@ -808,6 +822,12 @@ svg text {
   stroke: var(--_bad);
   stroke-width: 1.5;
   stroke-dasharray: 5 3;
+  pointer-events: none;
+}
+.divergence-line {
+  stroke: var(--_divergence);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 3 2 3;
   pointer-events: none;
 }
 .sim-tie {
@@ -978,6 +998,25 @@ svg text {
   stroke: var(--_base);
   stroke-width: 1;
   stroke-dasharray: 4 2;
+}
+.ghost-line {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-dasharray: 4 3;
+  opacity: 0.45;
+  pointer-events: none;
+}
+.ghost-line.ghost-sent {
+  stroke: var(--_sent);
+}
+.ghost-line.ghost-seen {
+  stroke: var(--_seen);
+}
+rect.ghost-state {
+  opacity: 0.45;
+  stroke: none;
+  pointer-events: none;
 }
 .pt.sent {
   fill: var(--_sent);

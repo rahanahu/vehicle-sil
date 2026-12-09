@@ -1,4 +1,4 @@
-import { createContext } from './context.ts';
+import { createContext, effectiveDomain } from './context.ts';
 import type { TimelineContext, TimelineHost } from './context.ts';
 import {
   attachControls,
@@ -17,7 +17,18 @@ import {
 import { fill, h } from './dom.ts';
 import { chooseLanguage, text } from './i18n.ts';
 import { panView } from './layout.ts';
-import { clear, fromSrc, load, showError, stopLoad } from './loader.ts';
+import {
+  clear,
+  clearCompare,
+  fromCompareSrc,
+  fromSrc,
+  load,
+  loadCompare,
+  showCompareError,
+  showError,
+  stopCompareLoad,
+  stopLoad,
+} from './loader.ts';
 import { LANGUAGES } from './messages.ts';
 import { TIMELINE_STYLES } from './styles.ts';
 import { renderHeader } from './summary-tables.ts';
@@ -40,10 +51,13 @@ export const OPTIONS: Record<
 > = {
   src: ['src', 'string', 'source'],
   'file-name': ['fileName', 'string', 'name'],
+  'compare-src': ['compareSrc', 'string', 'compare-source'],
+  'compare-file-name': ['compareFileName', 'string', 'compare-name'],
   cursor: ['cursor', 'number', 'cursor'],
   step: ['step', 'number', 'step'],
   from: ['from', 'number', 'from'],
   to: ['to', 'number', 'to'],
+  'divergence-at': ['divergenceAt', 'number', 'divergence'],
   variables: ['variables', 'list', 'chart'],
   hide: ['hide', 'string', 'none'],
   compact: ['compact', 'boolean', 'chart'],
@@ -70,6 +84,7 @@ export const THEMES = ['light', 'dark', 'auto'] as const;
 /** The options that are properties only (objects, and the token, which has no place in the page's markup). */
 export const PROPERTIES: Record<string, string> = {
   data: 'source',
+  compareData: 'compare-source',
   token: 'source',
   headers: 'source',
   labels: 'chart',
@@ -100,6 +115,12 @@ export function skeleton(): HTMLElement[] {
         { id: 'toolbar', class: 'toolbar small' },
         h('span', { id: 'range', class: 'muted' }),
         h('button', { id: 'show-failure', type: 'button', 'data-text': 'page.showFailure' }),
+        h('button', {
+          id: 'show-divergence',
+          type: 'button',
+          'data-text': 'page.showDivergence',
+          hidden: true,
+        }),
         h('button', { id: 'show-all', type: 'button', 'data-text': 'page.whole' }),
         h('button', { id: 'zoom-out', type: 'button', 'data-text': 'page.zoomOut' }),
         h('button', {
@@ -135,7 +156,9 @@ export function skeleton(): HTMLElement[] {
       ),
       h('p', { id: 'help', class: 'muted small', 'data-text': 'page.help' }),
       h('div', { id: 'hidden-vars', hidden: true }),
+      h('div', { id: 'compare-error', class: 'compare-error small', role: 'alert', hidden: true }),
       h('p', { id: 'chart-note', class: 'note small', role: 'status', hidden: true }),
+      h('p', { id: 'compare-note', class: 'note small', role: 'status', hidden: true }),
       h('div', { id: 'chart', tabindex: '0', 'data-label': 'page.chartLabel' }),
       h('section', {
         id: 'step-details',
@@ -196,7 +219,7 @@ export function warn(c: TimelineContext, key: string, args: Record<string, unkno
 
 /** Checks a value given to an option (an attribute or a property), and warns about one it cannot use. */
 export function check(c: TimelineContext, property: string, value: unknown): void {
-  if (['cursor', 'step', 'from', 'to'].includes(property)) {
+  if (['cursor', 'step', 'from', 'to', 'divergenceAt'].includes(property)) {
     if (value !== null && value !== undefined && value !== '' && parseNumber(value) === null)
       warn(c, 'warn.number', { name: property, value: String(value) });
     const { from, to } = c.options;
@@ -273,6 +296,10 @@ export function createTimelineElementClass(
         stopLoad(c);
         c.changes.add('source');
       }
+      if (c.compareAbort) {
+        stopCompareLoad(c);
+        c.changes.add('compare-source');
+      }
     }
 
     attributeChangedCallback(name: string, before: string | null, after: string | null): void {
@@ -302,7 +329,10 @@ export function createTimelineElementClass(
       }
       check(c, property, after);
       // A number set again applies again: the user may have moved the cursor or the view since.
-      this.#change(what, before !== after || what === 'source' || kind === 'number');
+      this.#change(
+        what,
+        before !== after || what === 'source' || what === 'compare-source' || kind === 'number',
+      );
     }
 
     /** Redraws what a change needs, once for all the changes made at the same time. */
@@ -332,6 +362,7 @@ export function createTimelineElementClass(
       c.language = chooseLanguage([this.getAttribute('lang'), ...navigatorLanguages], known);
       c.quiet = true;
       try {
+        let chartRendered = false;
         if (what.has('language')) translate(c);
         if (what.has('source')) {
           if (o.data !== null && o.data !== undefined) {
@@ -339,6 +370,7 @@ export function createTimelineElementClass(
             c.input = o.data;
             c.inputName = this.fileName || null;
             load(c, o.data, c.inputName);
+            chartRendered = true;
           } else if (this.src) {
             fromSrc(c, this.src);
           } else {
@@ -346,9 +378,35 @@ export function createTimelineElementClass(
           }
         } else if (what.has('language') && c.input !== null) {
           load(c, c.input, c.inputName, true);
+          chartRendered = true;
         } else if (what.has('language') && c.error) {
           showError(c, c.error.say, c.error.status, false, true);
-        } else if (what.has('chart') && c.state.model) {
+        }
+        if (what.has('compare-source')) {
+          if (o.compareData !== null && o.compareData !== undefined) {
+            stopCompareLoad(c);
+            c.compareInput = o.compareData;
+            c.compareInputName = this.compareFileName || null;
+            loadCompare(c, o.compareData, c.compareInputName);
+            chartRendered = true;
+          } else if (this.compareSrc) {
+            fromCompareSrc(c, this.compareSrc);
+          } else {
+            clearCompare(c);
+            if (c.state.model) chartRendered = true;
+          }
+        } else if (what.has('language') && c.compareInput !== null) {
+          loadCompare(c, c.compareInput, c.compareInputName, true);
+          chartRendered = true;
+        } else if (what.has('language') && c.compareError) {
+          showCompareError(c, c.compareError.say, c.compareError.status, false, true);
+        }
+        if (what.has('compare-name') && !what.has('compare-source') && c.state.compareModel) {
+          c.compareInputName =
+            this.compareFileName || (o.compareData === null ? c.compareSrcName : null);
+          c.state.compareFile = c.compareInputName;
+        }
+        if (!chartRendered && (what.has('chart') || what.has('divergence')) && c.state.model) {
           renderChart(c);
         }
         if (what.has('name') && !what.has('source') && c.state.model) {
@@ -379,9 +437,12 @@ export function createTimelineElementClass(
       }
     }
 
-    /** Loads src again (the file may have changed, or the token). */
+    /** Loads src (and compareSrc, if set) again (the file may have changed, or the token). */
     reload(): void {
       this.#change('source');
+      if (!this.#c.options.compareData && this.compareSrc) {
+        this.#change('compare-source');
+      }
     }
 
     /** Runs an imperative navigation method with events enabled regardless of whether called from a data or src load listener. */
@@ -430,7 +491,7 @@ export function createTimelineElementClass(
     /** Resets the horizontal view to the whole run without modifying sticky from/to options. */
     resetView(): void {
       this.#runImperative((c) => {
-        if (c.state.model) setView(c, c.state.model.domain);
+        if (c.state.model) setView(c, effectiveDomain(c));
         return true;
       });
     }
@@ -442,7 +503,7 @@ export function createTimelineElementClass(
       this.#runImperative((c) => {
         if (!c.state.model || !c.state.view) return false;
         const span = c.state.view[1] - c.state.view[0];
-        setView(c, panView(c.state.model.domain, c.state.view, span * f));
+        setView(c, panView(effectiveDomain(c), c.state.view, span * f));
         return true;
       });
     }
@@ -512,6 +573,24 @@ export function createTimelineElementClass(
     }
     set fileName(v: string) {
       this.#setOrRemove('file-name', v === null || v === undefined || v === '' ? null : String(v));
+    }
+    get compareSrc(): string {
+      return this.getAttribute('compare-src') ?? '';
+    }
+    set compareSrc(v: string | null | undefined) {
+      this.#setOrRemove(
+        'compare-src',
+        v === null || v === undefined || v === '' ? null : String(v),
+      );
+    }
+    get compareFileName(): string {
+      return this.getAttribute('compare-file-name') ?? '';
+    }
+    set compareFileName(v: string | null | undefined) {
+      this.#setOrRemove(
+        'compare-file-name',
+        v === null || v === undefined || v === '' ? null : String(v),
+      );
     }
     get hide(): string {
       return this.getAttribute('hide') ?? '';
@@ -583,6 +662,23 @@ export function createTimelineElementClass(
       check(this.#c, 'to', v);
       this.#change('to');
     }
+    get divergenceAt(): number | null {
+      return this.#c.options.divergenceAt;
+    }
+    set divergenceAt(v: number | null) {
+      check(this.#c, 'divergenceAt', v);
+      this.#c.options.divergenceAt = parseNumber(v);
+      this.#change('divergence');
+    }
+
+    // --- read-only parsed timeline documents
+
+    get loadedTimeline(): TimelineDocument | null {
+      return (this.#c.state.model?.tl as TimelineDocument | undefined) ?? null;
+    }
+    get loadedCompareTimeline(): TimelineDocument | null {
+      return (this.#c.state.compareDoc as TimelineDocument | null) ?? null;
+    }
 
     // --- the options that are properties only
 
@@ -593,12 +689,21 @@ export function createTimelineElementClass(
       this.#c.options.data = v === undefined ? null : v;
       this.#change('source');
     }
+    get compareData(): string | TimelineDocument | Record<string, unknown> | null {
+      return this.#c.options.compareData as
+        string | TimelineDocument | Record<string, unknown> | null;
+    }
+    set compareData(v: string | TimelineDocument | Record<string, unknown> | null) {
+      this.#c.options.compareData = v === undefined ? null : v;
+      this.#change('compare-source');
+    }
     get token(): string | null {
       return this.#c.options.token;
     }
     set token(v: string | null) {
       this.#c.options.token = typeof v === 'string' && v !== '' ? v : null;
       this.#change('source', !this.#c.options.data);
+      this.#change('compare-source', !this.#c.options.compareData && Boolean(this.compareSrc));
     }
     get headers(): Record<string, string> | null {
       return this.#c.options.headers;
@@ -606,6 +711,7 @@ export function createTimelineElementClass(
     set headers(v: Record<string, string> | null) {
       this.#c.options.headers = isObject(v) ? (v as Record<string, string>) : null;
       this.#change('source', !this.#c.options.data);
+      this.#change('compare-source', !this.#c.options.compareData && Boolean(this.compareSrc));
     }
     get labels(): Record<string, string> | null {
       return this.#c.options.labels;

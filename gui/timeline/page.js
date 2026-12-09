@@ -64,7 +64,7 @@
 
   function needsApiToken(src) {
     if (typeof src !== 'string' || src === '') return false;
-    if (src.startsWith('/api/')) return true;
+    if (src.startsWith('/api/') || src.startsWith('api/')) return true;
     if (typeof location.href === 'string' && location.href !== '') {
       try {
         const parsed = new URL(src, location.href);
@@ -77,6 +77,7 @@
   }
 
   const API_TIMELINE_PATH_RE = /^\/api\/timeline\/([A-Za-z0-9_.-]+)$/;
+  const REL_API_TIMELINE_PATH_RE = /^api\/timeline\/([A-Za-z0-9_.-]+)$/;
 
   function isSameOriginUrl(parsed, base) {
     try {
@@ -96,12 +97,18 @@
     if (typeof rawSrc !== 'string') return null;
     const trimmed = rawSrc.trim();
     if (trimmed === '' || trimmed.includes('..') || trimmed.includes('\\')) return null;
+    const relMatch = REL_API_TIMELINE_PATH_RE.exec(trimmed);
     if (typeof location.href === 'string' && location.href !== '') {
       let base;
       let parsed;
       try {
         base = new URL(location.href);
         if (base.protocol === 'file:' || base.origin === 'null') return null;
+        if (relMatch) {
+          const runId = relMatch[1];
+          if (runId === '.' || runId === '..' || runId.includes('..')) return null;
+          return `api/timeline/${runId}`;
+        }
         parsed = new URL(trimmed, base);
       } catch {
         return null;
@@ -115,7 +122,7 @@
       return `api/timeline/${runId}`;
     }
     if (location.protocol === 'file:' || location.origin === 'null') return null;
-    const match = API_TIMELINE_PATH_RE.exec(trimmed);
+    const match = relMatch || API_TIMELINE_PATH_RE.exec(trimmed);
     if (!match) return null;
     const runId = match[1];
     if (runId === '.' || runId === '..' || runId.includes('..')) return null;
@@ -222,9 +229,42 @@
     );
   }
 
+  function readCompareFile(file) {
+    file.text().then(
+      (text) => {
+        $('page-error').hidden = true;
+        timeline.compareFileName = file.name;
+        timeline.compareData = text;
+      },
+      (e) => showError(t('pageLoad.cannotRead', { name: file.name, error: e.message })),
+    );
+  }
+
+  function updateDivergence() {
+    const afterDoc = timeline.loadedTimeline;
+    const beforeDoc = timeline.loadedCompareTimeline;
+    if (
+      afterDoc &&
+      beforeDoc &&
+      typeof T.diffTimelines === 'function' &&
+      typeof T.earliestDivergenceMs === 'function'
+    ) {
+      try {
+        timeline.divergenceAt = T.earliestDivergenceMs(T.diffTimelines(beforeDoc, afterDoc));
+      } catch {
+        timeline.divergenceAt = null;
+      }
+    } else {
+      timeline.divergenceAt = null;
+    }
+  }
+
   document.documentElement.lang = lang;
   document.title = t('page.title');
   for (const el of document.querySelectorAll('[data-text]')) fill(el, t(el.dataset.text));
+  for (const el of document.querySelectorAll('[data-label]')) {
+    if (el.dataset && el.dataset.label) el.setAttribute('aria-label', t(el.dataset.label));
+  }
   timeline.lang = lang;
   // The element's words for loading, as this page says them: it has ?src= and takes a file dropped on it.
   const words = {};
@@ -250,6 +290,7 @@
     document.title = t('page.titleOf', {
       name: e.detail.scenario ?? (e.detail.manual ? t('manual.title') : t('page.scenario')),
     });
+    updateDivergence();
     if (initialAtMs !== null) {
       const targetAt = initialAtMs;
       initialAtMs = null;
@@ -259,6 +300,17 @@
   timeline.addEventListener('error', () => {
     $('load').hidden = false;
     document.title = t('page.title');
+    timeline.divergenceAt = null;
+  });
+  timeline.addEventListener('compareload', () => {
+    const clearBtn = $('clear-compare');
+    if (clearBtn) clearBtn.hidden = false;
+    updateDivergence();
+  });
+  timeline.addEventListener('compareerror', () => {
+    const clearBtn = $('clear-compare');
+    if (clearBtn) clearBtn.hidden = false;
+    timeline.divergenceAt = null;
   });
   timeline.addEventListener('opencan', (e) => {
     if (timeline.data !== null && timeline.data !== undefined) return;
@@ -270,7 +322,12 @@
     if (atMs === null) return;
     const apiPath = resolveSafeApiTimelinePath(timeline.src || src);
     if (!apiPath) return;
-    const target = `../can?timeline=${apiPath}&at=${encodeURIComponent(String(atMs))}`;
+    const compareApiPath =
+      timeline.compareData === null || timeline.compareData === undefined
+        ? resolveSafeApiTimelinePath(timeline.compareSrc || compare)
+        : null;
+    const comparePart = compareApiPath ? `&compare=${compareApiPath}` : '';
+    const target = `../can?timeline=${apiPath}${comparePart}&at=${encodeURIComponent(String(atMs))}`;
     if (typeof location.assign === 'function') {
       location.assign(target);
     } else {
@@ -283,6 +340,20 @@
     const file = e.target.files && e.target.files[0];
     if (file) readFile(file);
     e.target.value = '';
+  });
+  $('open-compare')?.addEventListener('click', () => $('compare-file')?.click());
+  $('compare-file')?.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) readCompareFile(file);
+    e.target.value = '';
+  });
+  $('clear-compare')?.addEventListener('click', () => {
+    timeline.compareData = null;
+    timeline.compareSrc = '';
+    timeline.compareFileName = '';
+    timeline.divergenceAt = null;
+    const clearBtn = $('clear-compare');
+    if (clearBtn) clearBtn.hidden = true;
   });
   document.addEventListener('dragover', (e) => {
     e.preventDefault();
@@ -300,25 +371,48 @@
 
   const embedded = $('timeline-data');
   const src = params.get('src');
-  if (embedded && embedded.textContent.trim() !== '') {
-    const token = takeToken();
-    if (token) timeline.token = token;
-    timeline.data = embedded.textContent;
-  } else if (src) {
+  const compare = params.get('compare');
+  const attachHashTokenListener = () => {
     // "#token=" added to the address after a 401 changes only the hash: load the file again with it.
     window.addEventListener('hashchange', () => {
       const again = /(?:^#|&)token=/.test(location.hash) ? takeToken() : null;
       if (again) timeline.token = again;
     });
+  };
+  if (embedded && embedded.textContent.trim() !== '') {
     const token = takeToken();
-    if (token || !needsApiToken(src) || typeof window.BroadcastChannel !== 'function') {
+    if (compare) attachHashTokenListener();
+    if (
+      !compare ||
+      token ||
+      !needsApiToken(compare) ||
+      typeof window.BroadcastChannel !== 'function'
+    ) {
       if (token) timeline.token = token;
-      timeline.src = src;
+      timeline.data = embedded.textContent;
+      if (compare) timeline.compareSrc = compare;
     } else {
+      timeline.data = embedded.textContent;
       requestTokenFromChannel().then((received) => {
         const active = received || takeToken();
         if (active) timeline.token = active;
-        timeline.src = src;
+        timeline.compareSrc = compare;
+      });
+    }
+  } else if (src || compare) {
+    attachHashTokenListener();
+    const token = takeToken();
+    const needToken = needsApiToken(src) || needsApiToken(compare);
+    const applySources = (active) => {
+      if (active) timeline.token = active;
+      if (src) timeline.src = src;
+      if (compare) timeline.compareSrc = compare;
+    };
+    if (token || !needToken || typeof window.BroadcastChannel !== 'function') {
+      applySources(token);
+    } else {
+      requestTokenFromChannel().then((received) => {
+        applySources(received || takeToken());
       });
     }
   } else {

@@ -82,8 +82,23 @@
       <h1 class="visually-hidden" data-text="page.title"></h1>
       <vehicle-sil-timeline>
         <button id="open" slot="actions" type="button" data-text="page.open"></button>
+        <button
+          id="open-compare"
+          slot="actions"
+          type="button"
+          data-text="page.openCompare"
+          data-label="page.openCompareLabel"
+        ></button>
+        <button
+          id="clear-compare"
+          slot="actions"
+          type="button"
+          data-text="page.clearCompare"
+          hidden
+        ></button>
       </vehicle-sil-timeline>
       <input id="file" type="file" accept=".json,application/json" hidden />
+      <input id="compare-file" type="file" accept=".json,application/json" hidden />
       <p id="page-error" role="alert" hidden></p>
       <section id="load">
         <p data-text="page.drop"></p>

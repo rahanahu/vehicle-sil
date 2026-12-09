@@ -262,6 +262,7 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
         buildModel,
         decodeJ1939Id,
         diffTimelines,
+        earliestDivergenceMs,
         filterCanFrames,
         filterEcuEvents,
         isFaultActiveAt,
@@ -282,6 +283,7 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
       assert.equal(globalThis.VehicleSilTimeline?.buildModel, buildModel);
       assert.equal(globalThis.VehicleSilTimeline?.isFaultActiveAt, isFaultActiveAt);
       assert.equal(globalThis.VehicleSilTimeline?.diffTimelines, diffTimelines);
+      assert.equal(globalThis.VehicleSilTimeline?.earliestDivergenceMs, earliestDivergenceMs);
       assert.equal(globalThis.VehicleSilTimeline?.isWallClockVariable, isWallClockVariable);
       assert.equal(globalThis.VehicleSilTimeline?.WALL_CLOCK_VARIABLES, WALL_CLOCK_VARIABLES);
       assert.equal(globalThis.VehicleSilTimelineMessages, TIMELINE_MESSAGES);
@@ -453,6 +455,7 @@ import {
   buildModel,
   decodeJ1939Id,
   diffTimelines,
+  earliestDivergenceMs,
   filterCanFrames,
   filterEcuEvents,
   isFaultActiveAt,
@@ -464,6 +467,7 @@ import {
 } from './vehicle-sil-timeline.js';
 import type {
   CanFrameFilterOptions,
+  EarliestDivergenceOptions,
   EcuEventFilterOptions,
   J1939Decoded,
   ReadTimelineResult,
@@ -486,7 +490,9 @@ import type {
   TimelineValueAtResult,
   TimelineVariable,
   VehicleSilTimelineAttributes,
+  VehicleSilTimelineCompareLoadDetail,
   VehicleSilTimelineElement,
+  VehicleSilTimelineErrorDetail,
   VehicleSilTimelineFault,
   VehicleSilTimelineLoadDetail,
   VehicleSilTimelineMessages,
@@ -529,18 +535,54 @@ if (parsed.timeline) {
   el.data = '{}';
   el.data = { vehicle_sil_timeline: 2 };
   el.data = null;
+  el.compareSrc = '/api/timeline/before';
+  el.compareSrc = null;
+  el.compareSrc = undefined;
+  const cmpSrcStr: string = el.compareSrc;
+  el.compareFileName = 'before.timeline.json';
+  el.compareFileName = null;
+  el.compareFileName = undefined;
+  const cmpFileStr: string = el.compareFileName;
+  el.compareData = doc;
+  el.compareData = null;
+  el.divergenceAt = 42.5;
+  el.divergenceAt = null;
+  const loadedMain: TimelineDocument | null = el.loadedTimeline;
+  const loadedCmp: TimelineDocument | null = el.loadedCompareTimeline;
   el.compact = false;
   el.messages = msgs;
 
-  const attrsOk1: VehicleSilTimelineAttributes = { compact: true, lang: 'ja' };
+  const attrsOk1: VehicleSilTimelineAttributes = {
+    compact: true,
+    lang: 'ja',
+    'compare-src': '/api/timeline/b',
+    'compare-file-name': 'b.json',
+    'divergence-at': 25,
+  };
   const attrsOk2: VehicleSilTimelineAttributes = { compact: '', lang: 'de-DE' };
   // @ts-expect-error compact HTML attribute does not accept boolean false
   const attrsBad: VehicleSilTimelineAttributes = { compact: false };
-  const propsOk: VehicleSilTimelineProperties = { compact: false, lang: 'en', data: doc };
+  const propsOk: VehicleSilTimelineProperties = {
+    compact: false,
+    lang: 'en',
+    data: doc,
+    compareData: doc,
+    compareSrc: null,
+    compareFileName: null,
+    divergenceAt: 25,
+  };
   const faultList: VehicleSilTimelineFault[] = readFaults(doc.faults);
   const faultActive: boolean = faultList.some((f) => isFaultActiveAt(f, 10));
   const metaFaults: VehicleSilTimelineFault[] | undefined = meta.faults;
   const faultPart: VehicleSilTimelinePart = 'faults';
+  el.addEventListener('compareload', (ev) => {
+    const detail: VehicleSilTimelineCompareLoadDetail = ev.detail;
+    void detail.file;
+  });
+  el.addEventListener('compareerror', (ev) => {
+    const detail: VehicleSilTimelineErrorDetail = ev.detail;
+    void [detail.message, detail.status];
+  });
   el.addEventListener('opencan', (ev) => {
     const detail: VehicleSilTimelineOpenCanDetail = ev.detail;
     void [detail.atMs, detail.fault.placement, detail.fault.dropCounts.txCanceled];
@@ -548,6 +590,8 @@ if (parsed.timeline) {
 
   const diffOpts: TimelineDiffOptions = { atol: 1e-9, rtol: 0, excludeWallClock: true };
   const diffRes: TimelineDiffResult = diffTimelines(doc, doc, diffOpts);
+  const divOpts: EarliestDivergenceOptions = { atol: 1e-9, rtol: 0 };
+  const firstDiv: number | null = earliestDivergenceMs(diffRes, divOpts);
   const scFailDiff: TimelineScenarioFailureDiff | null = diffRes.scenarioFailureDiff;
   const firstStepDiff: TimelineStepDiff | undefined = diffRes.stepDiffs[0];
   const condDiff: TimelineStepConditionDiff | undefined = firstStepDiff?.conditionDiffs[0];
@@ -559,7 +603,7 @@ if (parsed.timeline) {
   const wallVars: readonly ['peer.speed', 'peer.app_time_max_us'] = WALL_CLOCK_VARIABLES;
   const isWall: boolean = isWallClockVariable('Engine.peer.speed');
 
-  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, faultActive, metaFaults, faultPart, scFailDiff, condDiff, writeDiff, canSigDiff, canSigDoc, wallVars, isWall];
+  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, faultActive, metaFaults, faultPart, scFailDiff, condDiff, writeDiff, canSigDiff, canSigDoc, wallVars, isWall, cmpSrcStr, cmpFileStr, loadedMain, loadedCmp, firstDiv];
 }
 `,
     );
@@ -616,6 +660,7 @@ const check: {
   WALL_CLOCK_VARIABLES: typeof Dts.WALL_CLOCK_VARIABLES;
   isWallClockVariable: typeof Dts.isWallClockVariable;
   diffTimelines: typeof Dts.diffTimelines;
+  earliestDivergenceMs: typeof Dts.earliestDivergenceMs;
 } = impl;
 void check;
 `,

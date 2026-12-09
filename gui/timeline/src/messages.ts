@@ -83,6 +83,10 @@ const en: MessageDictionary = {
   'readout.notApplied': ({ value, has }) => `${value} (not applied; the ECU has ${has})`,
   'readout.hasUnknown': 'a value that is not known',
   'readout.hasEarlier': 'its earlier value',
+  'readout.compare': ({ word, before, after }) => `${word} ${before} → ${after}`,
+  'readout.compareDelta': ({ word, before, after, delta }) =>
+    `${word} ${before} → ${after} (Δ ${delta})`,
+  'readout.compareMissing': 'dropped',
   'readout.expectOk': ({ expected }) => `expected ${expected} (OK)`,
   'readout.expectNg': ({ expected, delta }) =>
     delta ? `expected ${expected} (NG, ${delta})` : `expected ${expected} (NG)`,
@@ -112,6 +116,9 @@ const en: MessageDictionary = {
   'page.titleOf': ({ name }) => `${name} - timeline`,
   'page.scenario': 'Scenario',
   'page.open': 'Open a file',
+  'page.openCompare': 'Compare baseline…',
+  'page.openCompareLabel': 'Open a baseline timeline file to compare',
+  'page.clearCompare': 'Clear comparison',
   'page.drop': [
     ['strong', 'Drop a timeline file here'],
     ', or choose one with ',
@@ -124,6 +131,7 @@ const en: MessageDictionary = {
     ' writes. Nothing leaves this computer: the page reads the file in the browser.',
   ],
   'page.showFailure': 'Show the failure',
+  'page.showDivergence': 'Show divergence',
   'page.whole': 'Whole run',
   'page.zoomOut': 'Zoom out',
   'page.panLeft': 'Pan left',
@@ -258,6 +266,9 @@ const en: MessageDictionary = {
   'chart.recorded': 'Recorded variables',
   'chart.noMatch': ({ names, have }) =>
     `No variable of this file matches ${names} (the variables option), so it has no lane. The file has ${have}.`,
+  'compare.cannotShow': 'Cannot show baseline timeline: ',
+  'compare.baselineOnlyVars': ({ count, names }) =>
+    `Baseline has ${count} additional variable${count === 1 ? '' : 's'} not in this timeline: ${names}.`,
   'chart.showing': ({ from, to, start, end }) => `Showing ${from} to ${to} of ${start} to ${end}`,
   'chart.virtualTime': 'Virtual time',
   'chart.cursor': ({ at }) => `Cursor ${at}`,
@@ -308,6 +319,7 @@ const en: MessageDictionary = {
   'legend.held': 'kept in the ECU',
   'legend.base': 'base',
   'legend.expect': 'expect',
+  'legend.baseline': 'baseline',
   'fit.toDeclared': ({ min, max }) => `Scale to declared range (${min} to ${max})`,
   'fit.toValues': ({ min, max }) => `Scale to fit values (${min} to ${max})`,
   'fit.declared': 'Y: Declared',
@@ -607,6 +619,10 @@ const ja: MessageDictionary = {
   'readout.notApplied': ({ value, has }) => `${value}（入らなかった。ECU の値は ${has}）`,
   'readout.hasUnknown': 'わからない値',
   'readout.hasEarlier': '前の値',
+  'readout.compare': ({ word, before, after }) => `${word} ${before} → ${after}`,
+  'readout.compareDelta': ({ word, before, after, delta }) =>
+    `${word} ${before} → ${after} (Δ ${delta})`,
+  'readout.compareMissing': '欠落',
   'readout.expectOk': ({ expected }) => `期待 ${expected}（OK）`,
   'readout.expectNg': ({ expected, delta }) =>
     delta ? `期待 ${expected}（NG、${delta}）` : `期待 ${expected}（NG）`,
@@ -636,6 +652,9 @@ const ja: MessageDictionary = {
   'page.titleOf': ({ name }) => `${name} - 時間の軸`,
   'page.scenario': 'シナリオ',
   'page.open': 'ファイルを開く',
+  'page.openCompare': '基準と比較…',
+  'page.openCompareLabel': '比較する基準タイムラインファイルを開く',
+  'page.clearCompare': '比較を解除',
   'page.drop': [
     ['strong', '時間の軸のファイルをここに落とす'],
     'か、',
@@ -648,6 +667,7 @@ const ja: MessageDictionary = {
     ' が書く JSON です。ページはファイルをブラウザの中で読み、このコンピューターの外に何も送りません。',
   ],
   'page.showFailure': '失敗の所',
+  'page.showDivergence': '乖離を見る',
   'page.whole': '実行の全体',
   'page.zoomOut': '縮小',
   'page.panLeft': '左へ移動',
@@ -778,6 +798,9 @@ const ja: MessageDictionary = {
   'chart.recorded': '記録した変数',
   'chart.noMatch': ({ names, have }) =>
     `${names} に当たる変数がこのファイルにないので（variables の設定）、そのレーンはありません。ファイルの変数: ${have}。`,
+  'compare.cannotShow': '基準タイムラインを表示できません: ',
+  'compare.baselineOnlyVars': ({ count, names }) =>
+    `基準タイムラインにのみ存在する変数が ${count} 件あります: ${names}。`,
   'chart.showing': ({ from, to, start, end }) =>
     `${start} から ${end} のうち、${from} から ${to} を表示`,
   'chart.virtualTime': '仮想時刻',
@@ -827,6 +850,7 @@ const ja: MessageDictionary = {
   'legend.held': 'ECU に残った値',
   'legend.base': '基準',
   'legend.expect': '期待値',
+  'legend.baseline': '基準',
   'fit.toDeclared': ({ min, max }) => `宣言の範囲（${min} 〜 ${max}）に切替`,
   'fit.toValues': ({ min, max }) => `値に合わせた範囲（${min} 〜 ${max}）に切替`,
   'fit.declared': 'Y: 範囲',

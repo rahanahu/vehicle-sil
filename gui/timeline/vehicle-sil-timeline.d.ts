@@ -191,6 +191,11 @@ export interface VehicleSilTimelineLoadDetail {
   faults?: VehicleSilTimelineFault[];
 }
 
+export interface VehicleSilTimelineCompareLoadDetail {
+  /** The baseline file's name (compare-file-name, or the name the server gives), or null. */
+  file: string | null;
+}
+
 export interface VehicleSilTimelineErrorDetail {
   /** Why the file cannot be shown, and what to do (in the element's language). */
   message: string;
@@ -201,6 +206,8 @@ export interface VehicleSilTimelineErrorDetail {
 export interface VehicleSilTimelineEventMap {
   load: CustomEvent<VehicleSilTimelineLoadDetail>;
   error: CustomEvent<VehicleSilTimelineErrorDetail>;
+  compareload: CustomEvent<VehicleSilTimelineCompareLoadDetail>;
+  compareerror: CustomEvent<VehicleSilTimelineErrorDetail>;
   cursorchange: CustomEvent<{ cursor: number | null }>;
   stepselect: CustomEvent<{ step: number | null }>;
   viewchange: CustomEvent<{ from: number; to: number }>;
@@ -213,11 +220,19 @@ export interface VehicleSilTimelineElement extends HTMLElement {
   src: string;
   /** The name shown for the file (attribute file-name). */
   fileName: string;
+  /** The address of a baseline timeline file to overlay for comparison (attribute compare-src). */
+  get compareSrc(): string;
+  set compareSrc(value: string | null | undefined);
+  /** The name shown for the baseline comparison file (attribute compare-file-name). */
+  get compareFileName(): string;
+  set compareFileName(value: string | null | undefined);
   /** The file itself: its text or its parsed JSON. Shown instead of src while it is not null. */
   data: string | TimelineDocument | Record<string, unknown> | null;
-  /** The token sent with src (Authorization: Bearer). Default: the one the GUI's screens keep in the tab. */
+  /** The baseline comparison file itself: its text or its parsed JSON. Shown instead of compareSrc while not null. */
+  compareData: string | TimelineDocument | Record<string, unknown> | null;
+  /** The token sent with src and compareSrc (Authorization: Bearer). Default: the one the GUI's screens keep in the tab. */
   token: string | null;
-  /** More headers sent with src. */
+  /** More headers sent with src and compareSrc. */
   headers: Record<string, string> | null;
   /** The cursor, in virtual ms (attribute cursor), or null. */
   cursor: number | null;
@@ -226,6 +241,12 @@ export interface VehicleSilTimelineElement extends HTMLElement {
   /** The part of the run shown, in virtual ms (attributes from and to). */
   from: number | null;
   to: number | null;
+  /** Earliest divergence marker timestamp in virtual ms (attribute divergence-at), or null. */
+  divergenceAt: number | null;
+  /** The parsed primary timeline document currently loaded, or null. */
+  readonly loadedTimeline: TimelineDocument | null;
+  /** The parsed baseline comparison timeline document currently loaded, or null. */
+  readonly loadedCompareTimeline: TimelineDocument | null;
   /** The variables to draw, in this order: names, or prefixes ending in '*' (attribute variables). */
   variables: string[] | null;
   /** A label for a variable, by its name, shown in its lane. */
@@ -286,10 +307,13 @@ export interface VehicleSilTimelineElement extends HTMLElement {
 export interface VehicleSilTimelineAttributes {
   src?: string;
   'file-name'?: string;
+  'compare-src'?: string;
+  'compare-file-name'?: string;
   cursor?: string | number;
   step?: string | number;
   from?: string | number;
   to?: string | number;
+  'divergence-at'?: string | number;
   variables?: string;
   hide?: string;
   compact?: true | '';
@@ -301,13 +325,17 @@ export interface VehicleSilTimelineAttributes {
 export interface VehicleSilTimelineProperties {
   src?: string;
   fileName?: string;
+  compareSrc?: string | null;
+  compareFileName?: string | null;
   data?: string | TimelineDocument | Record<string, unknown> | null;
+  compareData?: string | TimelineDocument | Record<string, unknown> | null;
   token?: string | null;
   headers?: Record<string, string> | null;
   cursor?: number | null;
   step?: number | null;
   from?: number | null;
   to?: number | null;
+  divergenceAt?: number | null;
   variables?: string[] | null;
   labels?: Record<string, string> | null;
   hide?: string;
@@ -1167,12 +1195,31 @@ export declare const WALL_CLOCK_VARIABLES: readonly ['peer.speed', 'peer.app_tim
 /** Returns `true` if `fullName` is a participant-prefixed wall-clock metric (`<Participant>.peer.{speed,app_time_max_us}`). */
 export declare function isWallClockVariable(fullName: string): boolean;
 
+/** Options for `earliestDivergenceMs()`. */
+export interface EarliestDivergenceOptions {
+  /** Absolute numeric tolerance for comparing timestamp pairs (default `1e-9`). */
+  atol?: number;
+  /** Relative numeric tolerance for comparing timestamp pairs (default `0`). */
+  rtol?: number;
+}
+
 /** Compares two timelines (JSON string or parsed document, format 2 or 3) with Python `diff_timelines()` semantics. */
 export declare function diffTimelines(
   before: unknown,
   after: unknown,
   options?: TimelineDiffOptions,
 ): TimelineDiffResult;
+
+/**
+ * Returns the earliest finite non-negative virtual timestamp (`ms`) across all diverged categories
+ * in a `TimelineDiffResult`, or `null` when `diff.identical` is `true` or no timestamped divergence
+ * candidate exists. When `diffTimelines()` was called with `max* = 0`, only retained diff entries
+ * are considered.
+ */
+export declare function earliestDivergenceMs(
+  diff: TimelineDiffResult,
+  options?: EarliestDivergenceOptions,
+): number | null;
 
 /** Built-in English and Japanese message dictionaries used by `<vehicle-sil-timeline>`. */
 export declare const TIMELINE_MESSAGES: VehicleSilTimelineMessages;

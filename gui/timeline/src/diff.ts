@@ -1628,3 +1628,174 @@ export function diffTimelines(
     },
   };
 }
+
+/** Options for `earliestDivergenceMs()`. */
+export interface EarliestDivergenceOptions {
+  /** Absolute numeric tolerance for comparing timestamp pairs (default `1e-9`). */
+  atol?: number;
+  /** Relative numeric tolerance for comparing timestamp pairs (default `0`). */
+  rtol?: number;
+}
+
+function comparedEntryEqual(
+  a: RawFailedCompared | undefined,
+  b: RawFailedCompared | undefined,
+  atol: number,
+  rtol: number,
+): boolean {
+  if (!a || !b) return false;
+  const varA = typeof a.variable === 'string' ? a.variable : null;
+  const varB = typeof b.variable === 'string' ? b.variable : null;
+  if (varA !== varB) return false;
+  if (!valuesClose(a.value, b.value, atol, rtol).isClose) return false;
+  return valuesClose(a.sample_ms, b.sample_ms, atol, rtol).isClose;
+}
+
+/**
+ * Returns the earliest finite non-negative virtual timestamp (`ms`) across all diverged categories
+ * in a `TimelineDiffResult`, or `null` when `diff.identical` is `true` or no timestamped divergence
+ * candidate exists (e.g., end-time-only, added/removed variables only, or CAN ring eviction only).
+ *
+ * Each category list produced by `diffTimelines()` is sorted ascending by timestamp before
+ * truncation; if a caller intentionally excludes a category with `max* = 0`, only retained diff
+ * entries are considered.
+ */
+export function earliestDivergenceMs(
+  diff: TimelineDiffResult,
+  options?: EarliestDivergenceOptions,
+): number | null {
+  const atol = validateNonNegFinite(options?.atol ?? 1e-9, 'atol');
+  const rtol = validateNonNegFinite(options?.rtol ?? 0, 'rtol');
+  if (!diff || diff.identical) return null;
+
+  let best: number | null = null;
+  const consider = (t: number | null | undefined): void => {
+    if (isNum(t) && t >= 0) {
+      const normalized = t === 0 ? 0 : t;
+      if (best === null || normalized < best) best = normalized;
+    }
+  };
+
+  for (const item of diff.variables.items) {
+    consider(item.firstDivergenceMs);
+  }
+
+  for (const sd of diff.stepDiffs) {
+    const stepCandidates: number[] = [];
+    const pushStep = (t: number | null | undefined): void => {
+      if (isNum(t) && t >= 0) stepCandidates.push(t === 0 ? 0 : t);
+    };
+
+    if (
+      sd.change !== 'changed' ||
+      sd.beforeStatus !== sd.afterStatus ||
+      sd.beforeCode !== sd.afterCode ||
+      sd.beforeKind !== sd.kind ||
+      sd.beforeFailureWrite !== sd.afterFailureWrite ||
+      !valuesClose(sd.beforeAtMs, sd.afterAtMs, atol, rtol).isClose
+    ) {
+      pushStep(sd.beforeAtMs);
+      pushStep(sd.afterAtMs);
+    }
+
+    for (const cd of sd.conditionDiffs) {
+      pushStep(cd.beforeSampleMs);
+      pushStep(cd.afterSampleMs);
+      const bc = Array.isArray(cd.beforeCompared) ? cd.beforeCompared : [];
+      const ac = Array.isArray(cd.afterCompared) ? cd.afterCompared : [];
+      if (cd.change !== 'changed') {
+        for (const item of bc) pushStep(item.sample_ms);
+        for (const item of ac) pushStep(item.sample_ms);
+      } else if (bc.length > 0 || ac.length > 0) {
+        const len = Math.max(bc.length, ac.length);
+        for (let i = 0; i < len; i++) {
+          if (!comparedEntryEqual(bc[i], ac[i], atol, rtol)) {
+            pushStep(bc[i]?.sample_ms);
+            pushStep(ac[i]?.sample_ms);
+          }
+        }
+      }
+    }
+
+    for (const wd of sd.writeDiffs) {
+      pushStep(wd.beforeAtMs);
+      pushStep(wd.afterAtMs);
+    }
+
+    const ce = sd.canEvidenceDiff;
+    if (ce !== null) {
+      if (ce.change !== 'changed') {
+        pushStep(ce.beforeStartedAtMs);
+        pushStep(ce.afterStartedAtMs);
+        pushStep(ce.beforeAtMs);
+        pushStep(ce.afterAtMs);
+        pushStep(ce.beforeObservableAtMs);
+        pushStep(ce.afterObservableAtMs);
+        pushStep(ce.beforeAckAtMs);
+        pushStep(ce.afterAckAtMs);
+      } else {
+        const timePairs: readonly [number | null, number | null][] = [
+          [ce.beforeStartedAtMs, ce.afterStartedAtMs],
+          [ce.beforeAtMs, ce.afterAtMs],
+          [ce.beforeObservableAtMs, ce.afterObservableAtMs],
+          [ce.beforeAckAtMs, ce.afterAckAtMs],
+        ];
+        const divergedCeTimes: number[] = [];
+        for (const [bt, at] of timePairs) {
+          if (!valuesClose(bt, at, atol, rtol).isClose) {
+            if (isNum(bt) && bt >= 0) divergedCeTimes.push(bt === 0 ? 0 : bt);
+            if (isNum(at) && at >= 0) divergedCeTimes.push(at === 0 ? 0 : at);
+          }
+        }
+        if (divergedCeTimes.length > 0) {
+          for (const t of divergedCeTimes) stepCandidates.push(t);
+        } else {
+          pushStep(ce.beforeObservableAtMs);
+          pushStep(ce.afterObservableAtMs);
+          pushStep(ce.beforeAtMs);
+          pushStep(ce.afterAtMs);
+        }
+      }
+    }
+
+    if (stepCandidates.length === 0) {
+      pushStep(sd.beforeAtMs);
+      pushStep(sd.afterAtMs);
+    }
+    for (const t of stepCandidates) consider(t);
+  }
+
+  const sfd = diff.scenarioFailureDiff;
+  if (sfd !== null) {
+    if (
+      !valuesClose(sfd.beforeFailedAtMs, sfd.afterFailedAtMs, atol, rtol).isClose ||
+      sfd.beforeCode !== sfd.afterCode
+    ) {
+      consider(sfd.beforeFailedAtMs);
+      consider(sfd.afterFailedAtMs);
+    }
+  }
+
+  for (const fault of diff.faults.onlyBefore) {
+    consider(fault.effectiveStartMs ?? fault.requestedStartMs);
+  }
+  for (const fault of diff.faults.onlyAfter) {
+    consider(fault.effectiveStartMs ?? fault.requestedStartMs);
+  }
+
+  for (const ev of diff.events.onlyBefore) {
+    consider(ev.atMs);
+  }
+  for (const ev of diff.events.onlyAfter) {
+    consider(ev.atMs);
+  }
+
+  for (const fr of diff.can.onlyBefore) {
+    consider(fr.atMs);
+  }
+  for (const fr of diff.can.onlyAfter) {
+    consider(fr.atMs);
+  }
+
+  return best;
+}

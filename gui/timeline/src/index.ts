@@ -1,7 +1,12 @@
 // Entry point of <vehicle-sil-timeline> (IIFE script vehicle-sil-timeline.js and ESM @vehicle-sil/gui-client/timeline).
 // Importing or loading this module publishes globalThis.VehicleSilTimeline, defines the <vehicle-sil-timeline>
 // custom element when a DOM is present, and exports headless timeline analysis APIs for ESM consumers.
-import { WALL_CLOCK_VARIABLES, diffTimelines, isWallClockVariable } from './diff.ts';
+import {
+  WALL_CLOCK_VARIABLES,
+  diffTimelines,
+  earliestDivergenceMs,
+  isWallClockVariable,
+} from './diff.ts';
 import { createTimelineElementClass } from './element.ts';
 import type { TimelineElementConstructor } from './element.ts';
 import {
@@ -56,6 +61,7 @@ import { FORMAT, KNOWN } from './types.ts';
 
 export type {
   CanFrameFilterOptions,
+  EarliestDivergenceOptions,
   EcuEventFilterOptions,
   J1939Decoded,
   ReadTimelineResult,
@@ -124,6 +130,7 @@ export type {
   TimelineWatchBand,
   TimelineWriteMark,
   VehicleSilTimelineAttributes,
+  VehicleSilTimelineCompareLoadDetail,
   VehicleSilTimelineComparison,
   VehicleSilTimelineContract,
   VehicleSilTimelineElement,
@@ -203,6 +210,7 @@ const api: Record<string, unknown> & { Element?: TimelineElementConstructor } = 
   WALL_CLOCK_VARIABLES,
   isWallClockVariable,
   diffTimelines,
+  earliestDivergenceMs,
 };
 
 const globalScope = globalThis as Record<string, unknown>;
@@ -233,5 +241,6 @@ export {
   WALL_CLOCK_VARIABLES,
   isWallClockVariable,
   diffTimelines,
+  earliestDivergenceMs,
   MESSAGES as TIMELINE_MESSAGES,
 };
