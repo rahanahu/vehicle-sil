@@ -13,6 +13,7 @@ import {
   readOperationReport,
   readPrepareResponse,
   readRecording,
+  readRetainedTimelineSummary,
   readRunResponse,
   readRuntimeStatus,
   readSavedConfig,
@@ -21,6 +22,7 @@ import {
   readServerMessage,
   readSessionResponse,
   readSessionRuntime,
+  readSessionTimelines,
   readTimeResponse,
   readVariablesReport,
   readVariablesSummary,
@@ -1182,5 +1184,151 @@ describe('the readers refuse what they cannot read', () => {
         },
       }),
     ).toThrow(ProtocolError);
+  });
+
+  it('reads retained timeline summaries, readSessionTimelines, and WS hello/session timelines softly', () => {
+    const valid = {
+      run_id: 'inst-1',
+      timeline_url: 'api/timeline/inst-1',
+      file: 'simulation.yaml',
+      variant: 'fast',
+      scenario: 'scenarios/a.yaml',
+      scenario_name: 'Demo',
+      case: 'idle',
+      params: { gain: 1.5, strict: true, mode: 'eco' },
+      status: 'passed',
+      started_at: '2026-01-01T00:00:00.000Z',
+      ended_at: '2026-01-01T00:00:01.000Z',
+      ended_sim_ms: 0,
+      has_can_log: true,
+    };
+    expect(readRetainedTimelineSummary(valid, 't')).toEqual(valid);
+
+    // Optional fields default to null and future status strings pass through (Open<RetainedTimelineStatus>).
+    expect(
+      readRetainedTimelineSummary(
+        {
+          run_id: 'inst-2',
+          timeline_url: 'api/timeline/inst-2',
+          file: 'simulation.yaml',
+          status: 'aborted',
+          started_at: '2026-01-01T00:00:00.000Z',
+          ended_at: '2026-01-01T00:00:02.000Z',
+          has_can_log: false,
+        },
+        't',
+      ),
+    ).toEqual({
+      run_id: 'inst-2',
+      timeline_url: 'api/timeline/inst-2',
+      file: 'simulation.yaml',
+      variant: null,
+      scenario: null,
+      scenario_name: null,
+      case: null,
+      params: null,
+      status: 'aborted',
+      started_at: '2026-01-01T00:00:00.000Z',
+      ended_at: '2026-01-01T00:00:02.000Z',
+      ended_sim_ms: null,
+      has_can_log: false,
+    });
+
+    // Strict reader rejects invalid core or boundary values.
+    expect(() => readRetainedTimelineSummary({ ...valid, run_id: '' }, 't')).toThrow(ProtocolError);
+    expect(() => readRetainedTimelineSummary({ ...valid, ended_sim_ms: -1 }, 't')).toThrow(
+      ProtocolError,
+    );
+    expect(() => readRetainedTimelineSummary({ ...valid, has_can_log: 'yes' }, 't')).toThrow(
+      ProtocolError,
+    );
+
+    // readSessionTimelines reads arrays softly without changing readSessionResponse.
+    expect(readSessionTimelines({ session: null })).toEqual([]);
+    expect(readSessionTimelines({ session: null, timelines: 'corrupt' })).toEqual([]);
+    expect(
+      readSessionTimelines({ session: null, timelines: [valid, { run_id: 123 }, null] }),
+    ).toEqual([valid]);
+    expect(readSessionResponse({ session: null, timelines: [valid] })).toBeNull();
+
+    const allowed = {
+      start: { ok: true, reason: null, message: null },
+      stop: { ok: false, reason: 'not-running', message: 'none' },
+      force: { ok: false, reason: 'not-running', message: 'none' },
+      save: { ok: true, reason: null, message: null, caution: null },
+    };
+    const runtime = {
+      mode: 'cold',
+      state: 'idle',
+      config: null,
+      reason: null,
+      message: null,
+    };
+    const baseHello = {
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      stream_seq: 1,
+      instance: 'inst-1',
+      session: null,
+      allowed,
+      replay: null,
+      runtime,
+    };
+
+    // hello without timelines normalizes to [].
+    const helloMissing = readServerMessage(baseHello);
+    expect(helloMissing?.type === 'hello' && helloMissing.timelines).toEqual([]);
+
+    // hello with malformed entry or non-array timelines never throws (prevents reconnect storm).
+    const helloMixed = readServerMessage({
+      ...baseHello,
+      timelines: [{ run_id: '' }, valid, { ...valid, ended_sim_ms: -5 }],
+    });
+    expect(helloMixed?.type === 'hello' && helloMixed.timelines).toEqual([valid]);
+    const helloBad = readServerMessage({ ...baseHello, timelines: 'not-an-array' });
+    expect(helloBad?.type === 'hello' && helloBad.timelines).toEqual([]);
+
+    // session without timelines keeps timelines omitted (undefined); with [] or list keeps array.
+    const sessionSummary = {
+      id: 'inst-1-1',
+      state: 'running',
+      launcher: {
+        running: true,
+        mode: 'cold',
+        process_alive: true,
+        exit_code: null,
+        signal: null,
+        silent_s: null,
+      },
+      stop: 'none',
+      file: 'simulation.yaml',
+      speed: 1,
+      allowed,
+      timeline_url: null,
+      intent: {},
+    };
+    const sessionRunning = readServerMessage({
+      type: 'session',
+      stream_seq: 2,
+      session: sessionSummary,
+    });
+    expect(sessionRunning?.type).toBe('session');
+    expect(sessionRunning && 'timelines' in sessionRunning).toBe(false);
+
+    const sessionEndedEmpty = readServerMessage({
+      type: 'session',
+      stream_seq: 3,
+      session: { ...sessionSummary, state: 'ended' },
+      timelines: [],
+    });
+    expect(sessionEndedEmpty?.type === 'session' && sessionEndedEmpty.timelines).toEqual([]);
+
+    const sessionEndedMixed = readServerMessage({
+      type: 'session',
+      stream_seq: 4,
+      session: { ...sessionSummary, state: 'ended' },
+      timelines: [valid, { bad: true }],
+    });
+    expect(sessionEndedMixed?.type === 'session' && sessionEndedMixed.timelines).toEqual([valid]);
   });
 });

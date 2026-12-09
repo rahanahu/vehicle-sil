@@ -41,12 +41,14 @@ import {
   CanMonitorMeta,
   CanMonitorSummary,
   CanSummary,
+  RetainedTimelineSummary,
   SessionSummary,
   readCanDropCounts,
   readCanMonitorMeta,
   readCanMonitorSummary,
   readCanSummary,
   readSessionSummary,
+  readTimelinesField,
 } from './server-session';
 
 /**
@@ -399,6 +401,8 @@ export type ServerMessage =
       runtime: RuntimeStatus;
       /** Active or most recent standalone external CAN monitor summary when it owns the CAN feed. */
       can_monitor?: CanMonitorSummary | null;
+      /** Retained timelines currently held by the GUI server (oldest first). */
+      timelines?: RetainedTimelineSummary[];
     }
   | { type: 'runtime'; stream_seq: number; runtime: RuntimeStatus }
   /**
@@ -411,7 +415,12 @@ export type ServerMessage =
   /** The resend has finished. */
   | { type: 'synced'; stream_seq: number; run_id: string | null; last_seq: number | null }
   /** The session summary changed (started, stop requested, the launcher exited, the run ended). */
-  | { type: 'session'; stream_seq: number; session: SessionSummary }
+  | {
+      type: 'session';
+      stream_seq: number;
+      session: SessionSummary;
+      timelines?: RetainedTimelineSummary[];
+    }
   /**
    * A server notice (a gap in seq, an invalid line from the launcher, an end without a result, failed authentication
    * and so on).
@@ -472,6 +481,7 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
                 nullable((v, p) => readCanMonitorSummary(v, p)),
               ),
             }),
+        timelines: f['timelines'] === undefined ? [] : readTimelinesField(f, path),
       };
     case 'runtime':
       return {
@@ -502,6 +512,7 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
         type,
         stream_seq: readStreamSeq(),
         session: field(f, path, 'session', readSessionSummary),
+        ...(f['timelines'] === undefined ? {} : { timelines: readTimelinesField(f, path) }),
       };
     case 'error':
       return {

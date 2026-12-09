@@ -3,6 +3,7 @@
  */
 
 import {
+  Fields,
   Open,
   ProtocolError,
   Reader,
@@ -15,6 +16,7 @@ import {
   nullable,
   number,
   object,
+  optional,
   record,
   soft,
   string,
@@ -723,6 +725,55 @@ export const readRunResponse = (value: unknown): RunAck => {
 export const readSessionAllowed = (value: unknown): ServerAllowed =>
   field(object(value, 'response'), 'response', 'allowed', readServerAllowed);
 
+/** Status of one retained timeline entry held by the GUI server. */
+export type RetainedTimelineStatus = 'passed' | 'failed' | 'ended';
+
+/** Metadata for one retained timeline held by the GUI server (`timelines[]` in `GET api/session`, `hello`, and ended `session`). */
+export interface RetainedTimelineSummary {
+  run_id: string;
+  timeline_url: string;
+  file: string;
+  variant: string | null;
+  scenario: string | null;
+  scenario_name: string | null;
+  case: string | null;
+  params: Record<string, ScenarioParamValue> | null;
+  status: Open<RetainedTimelineStatus>;
+  started_at: string;
+  ended_at: string;
+  ended_sim_ms: number | null;
+  has_can_log: boolean;
+}
+
+export const readRetainedTimelineSummary: Reader<RetainedTimelineSummary> = (value, path) => {
+  const f = object(value, path);
+  return {
+    run_id: field(f, path, 'run_id', nonEmptyString),
+    timeline_url: field(f, path, 'timeline_url', nonEmptyString),
+    file: field(f, path, 'file', nonEmptyString),
+    variant: field(f, path, 'variant', optional(nullable(string), null)),
+    scenario: field(f, path, 'scenario', optional(nullable(string), null)),
+    scenario_name: field(f, path, 'scenario_name', optional(nullable(string), null)),
+    case: field(f, path, 'case', optional(nullable(string), null)),
+    params: field(f, path, 'params', optional(nullable(record(readParamScalar)), null)),
+    status: field(f, path, 'status', nonEmptyString),
+    started_at: field(f, path, 'started_at', nonEmptyString),
+    ended_at: field(f, path, 'ended_at', nonEmptyString),
+    ended_sim_ms: field(f, path, 'ended_sim_ms', optional(nullable(nonNegativeInteger), null)),
+    has_can_log: field(f, path, 'has_can_log', boolean),
+  };
+};
+
+/** Softly reads a `timelines` array field, skipping unreadable entries without failing the envelope. */
+export const readTimelinesField = (f: Fields, path: string): RetainedTimelineSummary[] => {
+  const u = new Unreadable(path);
+  return field(f, path, 'timelines', soft(items(readRetainedTimelineSummary, u), [], u));
+};
+
 /** Persistent runtime status carried alongside `api/session`. */
 export const readSessionRuntime = (value: unknown): RuntimeStatus =>
   field(object(value, 'response'), 'response', 'runtime', readRuntimeStatus);
+
+/** Retained timeline summaries carried alongside `GET api/session` (empty array if absent). */
+export const readSessionTimelines = (value: unknown): RetainedTimelineSummary[] =>
+  readTimelinesField(object(value, 'response'), 'response');

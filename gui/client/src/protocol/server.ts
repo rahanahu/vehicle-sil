@@ -194,12 +194,14 @@ export {
   readCanMonitorMeta,
   readCanMonitorSummary,
   readCanSummary,
+  readRetainedTimelineSummary,
   readRunResponse,
   readSessionAllowed,
   readSessionInstance,
   readSessionResponse,
   readSessionRuntime,
   readSessionSummary,
+  readSessionTimelines,
 } from './server-session';
 export type {
   CanDropCounts,
@@ -211,6 +213,8 @@ export type {
   CanSummary,
   LauncherMode,
   LogCounts,
+  RetainedTimelineStatus,
+  RetainedTimelineSummary,
   RunAck,
   SessionIntent,
   SessionSummary,
