@@ -1,7 +1,5 @@
 :host,
-.min0,
-.f-ctl,
-.f-in {
+.min0 {
   min-inline-size: 0;
 }
 
@@ -214,108 +212,6 @@ th,
 .tr:focus-visible {
   outline: 2px solid var(--p);
   outline-offset: -2px;
-}
-
-.filter-bar {
-  padding: 8px 12px;
-}
-
-.filters-row {
-  gap: 6px;
-}
-
-.f-ctl {
-  display: inline-flex;
-  align-items: stretch;
-  block-size: 30px;
-  border: 1px solid var(--pw-border, var(--b));
-  border-radius: 6px;
-  background: var(--pw-surface, var(--mat-sys-surface));
-  overflow: hidden;
-  flex: 0 1 auto;
-}
-
-.f-ctl:focus-within {
-  border-color: var(--p);
-  outline: 1px solid var(--p);
-}
-
-.f-lbl {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 8px;
-  background: var(--pw-surface-subtle, var(--mat-sys-surface-container-low));
-  border-inline-end: 1px solid var(--pw-border-subtle, var(--b));
-  color: var(--m);
-  font-size: 0.72rem;
-  font-weight: 600;
-  white-space: nowrap;
-  user-select: none;
-}
-
-.f-in {
-  block-size: 100%;
-  border: 0;
-  background: transparent;
-  color: var(--mat-sys-on-surface);
-  font: inherit;
-  font-size: 0.8rem;
-  padding: 0 8px;
-  outline: none;
-}
-
-select.f-sel {
-  appearance: none;
-  border: 0;
-  border-radius: 0;
-  height: 28px;
-  padding: 2px 26px 2px 8px;
-  background: transparent var(--pw-select-chevron) no-repeat right 8px center / 12px 8px;
-  box-shadow: none;
-  font-size: 0.78rem;
-  cursor: pointer;
-}
-
-select.f-sel:hover:not(:disabled),
-select.f-sel:focus-visible {
-  border-color: transparent;
-  background-color: transparent;
-  box-shadow: none;
-}
-
-select.f-sel::picker-icon {
-  display: none;
-}
-
-[dir='rtl'] select.f-sel {
-  padding: 2px 8px 2px 26px;
-  background-position: left 8px center;
-}
-
-.f-sel option {
-  background: var(--pw-surface-2, var(--mat-sys-surface));
-  color: var(--pw-text, var(--mat-sys-on-surface));
-}
-
-.f-short .f-in {
-  inline-size: 5rem;
-}
-
-.f-id .f-in {
-  inline-size: 7.5rem;
-}
-
-.f-data {
-  flex: 1 1 11rem;
-  max-inline-size: 19rem;
-}
-
-.f-data .f-in {
-  inline-size: 100%;
-}
-
-.count-bar {
-  margin-block-start: var(--s);
 }
 
 .workspace {
