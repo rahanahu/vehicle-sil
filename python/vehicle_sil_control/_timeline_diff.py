@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bisect
 from collections import Counter
+import dataclasses
 import math
 import os
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence, Union
@@ -224,7 +225,469 @@ def _diff_fault_lists(
     return only_before, only_after
 
 
-def _diff_timeline_pair(
+def _clone_json(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {k: _clone_json(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_json(x) for x in val]
+    return val
+
+
+def _strict_scalar_equal(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if type(a) is bool or type(b) is bool:
+        return type(a) is type(b) and a == b
+    if _is_finite_number(a) and _is_finite_number(b):
+        return bool(a == b)
+    return type(a) is type(b) and bool(a == b)
+
+
+def _expected_equal(
+    exp_a: Sequence[Mapping[str, Any]] | None,
+    exp_b: Sequence[Mapping[str, Any]] | None,
+) -> bool:
+    if exp_a is None or exp_b is None:
+        return exp_a is None and exp_b is None
+    if len(exp_a) != len(exp_b):
+        return False
+    for ca, cb in zip(exp_a, exp_b):
+        if ca.get("op") != cb.get("op"):
+            return False
+        if not _strict_scalar_equal(ca.get("value"), cb.get("value")):
+            return False
+        if ca.get("variable") != cb.get("variable"):
+            return False
+        if not _strict_scalar_equal(ca.get("tolerance"), cb.get("tolerance")):
+            return False
+    return True
+
+
+def _compared_equal(
+    cmp_a: Sequence[Mapping[str, Any]] | None,
+    cmp_b: Sequence[Mapping[str, Any]] | None,
+    *,
+    atol: float,
+    rtol: float,
+) -> bool:
+    if cmp_a is None or cmp_b is None:
+        return cmp_a is None and cmp_b is None
+    if len(cmp_a) != len(cmp_b):
+        return False
+    for xa, xb in zip(cmp_a, cmp_b):
+        if xa.get("variable") != xb.get("variable"):
+            return False
+        val_ok, _, _ = _values_close(xa.get("value"), xb.get("value"), atol=atol, rtol=rtol)
+        if not val_ok:
+            return False
+        ms_ok, _, _ = _values_close(xa.get("sample_ms"), xb.get("sample_ms"), atol=atol, rtol=rtol)
+        if not ms_ok:
+            return False
+    return True
+
+
+@dataclasses.dataclass(frozen=True)
+class _StepDiffReasons:
+    step_fields: frozenset[str] = frozenset()
+    condition_fields: dict[int, frozenset[str]] = dataclasses.field(default_factory=dict)
+    write_fields: dict[int, frozenset[str]] = dataclasses.field(default_factory=dict)
+    can_evidence_fields: frozenset[str] = frozenset()
+    can_signal_fields: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class _DiffReasons:
+    scenario_failure_fields: frozenset[str] = frozenset()
+    steps: dict[int, _StepDiffReasons] = dataclasses.field(default_factory=dict)
+
+
+def _step_failure_write_info(step: Mapping[str, Any] | None) -> tuple[int | None, str | None]:
+    if not isinstance(step, Mapping):
+        return None, None
+    failure = step.get("failure")
+    if not isinstance(failure, Mapping):
+        return None, None
+    w_idx = failure.get("write")
+    if not _is_strict_int(w_idx):
+        return None, None
+    writes = failure.get("writes")
+    if isinstance(writes, list) and 0 <= w_idx < len(writes) and isinstance(writes[w_idx], Mapping):
+        var = writes[w_idx].get("variable")
+        return w_idx, (var if isinstance(var, str) else None)
+    return w_idx, None
+
+
+def _diff_step_conditions(
+    sa: Mapping[str, Any],
+    sb: Mapping[str, Any],
+    *,
+    atol: float,
+    rtol: float,
+) -> tuple[list[dict[str, Any]], dict[int, frozenset[str]]]:
+    fa = sa.get("failure") if isinstance(sa.get("failure"), Mapping) else None
+    fb = sb.get("failure") if isinstance(sb.get("failure"), Mapping) else None
+    raw_a = fa.get("conditions") if fa is not None and isinstance(fa.get("conditions"), list) else []
+    raw_b = fb.get("conditions") if fb is not None and isinstance(fb.get("conditions"), list) else []
+    conds_a: dict[int, Mapping[str, Any]] = {
+        (c["condition"] if _is_strict_int(c.get("condition")) else i): c
+        for i, c in enumerate(raw_a)
+        if isinstance(c, Mapping)
+    }
+    conds_b: dict[int, Mapping[str, Any]] = {
+        (c["condition"] if _is_strict_int(c.get("condition")) else i): c
+        for i, c in enumerate(raw_b)
+        if isinstance(c, Mapping)
+    }
+    diffs: list[dict[str, Any]] = []
+    reasons: dict[int, frozenset[str]] = {}
+    for cid in sorted(set(conds_a) | set(conds_b)):
+        ca = conds_a.get(cid)
+        cb = conds_b.get(cid)
+        if ca is None:
+            assert cb is not None
+            diffs.append({
+                "condition": cid,
+                "change": "added",
+                "before_variable": None,
+                "after_variable": cb.get("variable"),
+                "before_expected": None,
+                "after_expected": _clone_json(cb["expected"]) if cb.get("expected") is not None else None,
+                "before_actual": None,
+                "after_actual": cb.get("actual"),
+                "before_sample_ms": None,
+                "after_sample_ms": cb.get("sample_ms"),
+                "before_compared": None,
+                "after_compared": _clone_json(cb["compared"]) if cb.get("compared") else None,
+            })
+        elif cb is None:
+            diffs.append({
+                "condition": cid,
+                "change": "removed",
+                "before_variable": ca.get("variable"),
+                "after_variable": None,
+                "before_expected": _clone_json(ca["expected"]) if ca.get("expected") is not None else None,
+                "after_expected": None,
+                "before_actual": ca.get("actual"),
+                "after_actual": None,
+                "before_sample_ms": ca.get("sample_ms"),
+                "after_sample_ms": None,
+                "before_compared": _clone_json(ca["compared"]) if ca.get("compared") else None,
+                "after_compared": None,
+            })
+        else:
+            changed_fields: set[str] = set()
+            if ca.get("variable") != cb.get("variable"):
+                changed_fields.add("variable")
+            exp_a = ca.get("expected")
+            exp_b = cb.get("expected")
+            if not _expected_equal(exp_a, exp_b):
+                changed_fields.add("expected")
+            act_ok, _, _ = _values_close(ca.get("actual"), cb.get("actual"), atol=atol, rtol=rtol)
+            if not act_ok:
+                changed_fields.add("actual")
+            ms_ok, _, _ = _values_close(ca.get("sample_ms"), cb.get("sample_ms"), atol=atol, rtol=rtol)
+            if not ms_ok:
+                changed_fields.add("sample_ms")
+            cmp_a = ca.get("compared") or None
+            cmp_b = cb.get("compared") or None
+            if not _compared_equal(cmp_a, cmp_b, atol=atol, rtol=rtol):
+                changed_fields.add("compared")
+            if changed_fields:
+                reasons[cid] = frozenset(changed_fields)
+                diffs.append({
+                    "condition": cid,
+                    "change": "changed",
+                    "before_variable": ca.get("variable"),
+                    "after_variable": cb.get("variable"),
+                    "before_expected": _clone_json(exp_a) if exp_a is not None else None,
+                    "after_expected": _clone_json(exp_b) if exp_b is not None else None,
+                    "before_actual": ca.get("actual"),
+                    "after_actual": cb.get("actual"),
+                    "before_sample_ms": ca.get("sample_ms"),
+                    "after_sample_ms": cb.get("sample_ms"),
+                    "before_compared": _clone_json(cmp_a) if cmp_a is not None else None,
+                    "after_compared": _clone_json(cmp_b) if cmp_b is not None else None,
+                })
+    return diffs, reasons
+
+
+def _diff_step_writes(
+    sa: Mapping[str, Any],
+    sb: Mapping[str, Any],
+    *,
+    atol: float,
+    rtol: float,
+) -> tuple[list[dict[str, Any]], dict[int, frozenset[str]]]:
+    fa = sa.get("failure") if isinstance(sa.get("failure"), Mapping) else None
+    fb = sb.get("failure") if isinstance(sb.get("failure"), Mapping) else None
+    writes_a = fa.get("writes") if fa is not None and isinstance(fa.get("writes"), list) else []
+    writes_b = fb.get("writes") if fb is not None and isinstance(fb.get("writes"), list) else []
+    diffs: list[dict[str, Any]] = []
+    reasons: dict[int, frozenset[str]] = {}
+    for widx in range(max(len(writes_a), len(writes_b))):
+        wa = writes_a[widx] if widx < len(writes_a) else None
+        wb = writes_b[widx] if widx < len(writes_b) else None
+        if wa is None:
+            assert wb is not None
+            diffs.append({
+                "index": widx,
+                "change": "added",
+                "before_variable": None,
+                "after_variable": wb.get("variable"),
+                "before_at_ms": None,
+                "after_at_ms": wb.get("at_ms"),
+                "before_value": None,
+                "after_value": wb.get("value"),
+                "before_applied": None,
+                "after_applied": wb.get("applied"),
+                "before_reason": None,
+                "after_reason": wb.get("reason"),
+            })
+        elif wb is None:
+            diffs.append({
+                "index": widx,
+                "change": "removed",
+                "before_variable": wa.get("variable"),
+                "after_variable": None,
+                "before_at_ms": wa.get("at_ms"),
+                "after_at_ms": None,
+                "before_value": wa.get("value"),
+                "after_value": None,
+                "before_applied": wa.get("applied"),
+                "after_applied": None,
+                "before_reason": wa.get("reason"),
+                "after_reason": None,
+            })
+        else:
+            changed_fields: set[str] = set()
+            if wa.get("variable") != wb.get("variable"):
+                changed_fields.add("variable")
+            at_ok, _, _ = _values_close(wa.get("at_ms"), wb.get("at_ms"), atol=atol, rtol=rtol)
+            if not at_ok:
+                changed_fields.add("at_ms")
+            val_ok, _, _ = _values_close(wa.get("value"), wb.get("value"), atol=atol, rtol=rtol)
+            if not val_ok:
+                changed_fields.add("value")
+            if not _strict_scalar_equal(wa.get("applied"), wb.get("applied")):
+                changed_fields.add("applied")
+            if wa.get("reason") != wb.get("reason"):
+                changed_fields.add("reason")
+            if changed_fields:
+                reasons[widx] = frozenset(changed_fields)
+                diffs.append({
+                    "index": widx,
+                    "change": "changed",
+                    "before_variable": wa.get("variable"),
+                    "after_variable": wb.get("variable"),
+                    "before_at_ms": wa.get("at_ms"),
+                    "after_at_ms": wb.get("at_ms"),
+                    "before_value": wa.get("value"),
+                    "after_value": wb.get("value"),
+                    "before_applied": wa.get("applied"),
+                    "after_applied": wb.get("applied"),
+                    "before_reason": wa.get("reason"),
+                    "after_reason": wb.get("reason"),
+                })
+    return diffs, reasons
+
+
+_CAN_EVIDENCE_STRICT_FIELDS = (
+    "network",
+    "kind",
+    "message",
+    "can_id",
+    "extended",
+    "pgn",
+    "sa",
+    "da",
+    "matched_count",
+)
+_CAN_EVIDENCE_TIME_FIELDS = (
+    "at_ms",
+    "started_at_ms",
+    "observable_at_ms",
+    "ack_at_ms",
+)
+_CAN_SIGNAL_FIELDS = ("expected", "actual", "state", "matched")
+
+
+def _build_can_evidence_diff_entry(
+    change: str,
+    cea: Mapping[str, Any] | None,
+    ceb: Mapping[str, Any] | None,
+    signal_diffs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "change": change,
+        "before_network": cea.get("network") if cea is not None else None,
+        "after_network": ceb.get("network") if ceb is not None else None,
+        "before_kind": cea.get("kind") if cea is not None else None,
+        "after_kind": ceb.get("kind") if ceb is not None else None,
+        "before_message": cea.get("message") if cea is not None else None,
+        "after_message": ceb.get("message") if ceb is not None else None,
+        "before_can_id": cea.get("can_id") if cea is not None else None,
+        "after_can_id": ceb.get("can_id") if ceb is not None else None,
+        "before_extended": cea.get("extended") if cea is not None else None,
+        "after_extended": ceb.get("extended") if ceb is not None else None,
+        "before_pgn": cea.get("pgn") if cea is not None else None,
+        "after_pgn": ceb.get("pgn") if ceb is not None else None,
+        "before_sa": cea.get("sa") if cea is not None else None,
+        "after_sa": ceb.get("sa") if ceb is not None else None,
+        "before_da": cea.get("da") if cea is not None else None,
+        "after_da": ceb.get("da") if ceb is not None else None,
+        "before_at_ms": cea.get("at_ms") if cea is not None else None,
+        "after_at_ms": ceb.get("at_ms") if ceb is not None else None,
+        "before_started_at_ms": cea.get("started_at_ms") if cea is not None else None,
+        "after_started_at_ms": ceb.get("started_at_ms") if ceb is not None else None,
+        "before_observable_at_ms": cea.get("observable_at_ms") if cea is not None else None,
+        "after_observable_at_ms": ceb.get("observable_at_ms") if ceb is not None else None,
+        "before_ack_at_ms": cea.get("ack_at_ms") if cea is not None else None,
+        "after_ack_at_ms": ceb.get("ack_at_ms") if ceb is not None else None,
+        "before_matched_count": cea.get("matched_count") if cea is not None else None,
+        "after_matched_count": ceb.get("matched_count") if ceb is not None else None,
+        "signal_diffs": signal_diffs,
+    }
+
+
+def _diff_step_can_evidence(
+    sa: Mapping[str, Any],
+    sb: Mapping[str, Any],
+    *,
+    atol: float,
+    rtol: float,
+) -> tuple[dict[str, Any] | None, frozenset[str], dict[str, frozenset[str]]]:
+    cea = sa.get("can_evidence") if isinstance(sa.get("can_evidence"), Mapping) else None
+    ceb = sb.get("can_evidence") if isinstance(sb.get("can_evidence"), Mapping) else None
+    if cea is None and ceb is None:
+        return None, frozenset(), {}
+    if cea is None:
+        assert ceb is not None
+        sigs_b = {
+            s["name"]: s
+            for s in (ceb.get("signals") or [])
+            if isinstance(s, Mapping) and isinstance(s.get("name"), str)
+        }
+        sig_diffs = [
+            {
+                "name": name,
+                "change": "added",
+                "before_expected": None,
+                "after_expected": sigs_b[name].get("expected"),
+                "before_actual": None,
+                "after_actual": sigs_b[name].get("actual"),
+                "before_state": None,
+                "after_state": sigs_b[name].get("state"),
+                "before_matched": None,
+                "after_matched": sigs_b[name].get("matched"),
+            }
+            for name in sorted(sigs_b)
+        ]
+        return _build_can_evidence_diff_entry("added", None, ceb, sig_diffs), frozenset(), {}
+    if ceb is None:
+        sigs_a = {
+            s["name"]: s
+            for s in (cea.get("signals") or [])
+            if isinstance(s, Mapping) and isinstance(s.get("name"), str)
+        }
+        sig_diffs = [
+            {
+                "name": name,
+                "change": "removed",
+                "before_expected": sigs_a[name].get("expected"),
+                "after_expected": None,
+                "before_actual": sigs_a[name].get("actual"),
+                "after_actual": None,
+                "before_state": sigs_a[name].get("state"),
+                "after_state": None,
+                "before_matched": sigs_a[name].get("matched"),
+                "after_matched": None,
+            }
+            for name in sorted(sigs_a)
+        ]
+        return _build_can_evidence_diff_entry("removed", cea, None, sig_diffs), frozenset(), {}
+
+    ce_reasons: set[str] = set()
+    for field in _CAN_EVIDENCE_STRICT_FIELDS:
+        if not _strict_scalar_equal(cea.get(field), ceb.get(field)):
+            ce_reasons.add(field)
+    for field in _CAN_EVIDENCE_TIME_FIELDS:
+        ok, _, _ = _values_close(cea.get(field), ceb.get(field), atol=atol, rtol=rtol)
+        if not ok:
+            ce_reasons.add(field)
+
+    sigs_a = {
+        s["name"]: s
+        for s in (cea.get("signals") or [])
+        if isinstance(s, Mapping) and isinstance(s.get("name"), str)
+    }
+    sigs_b = {
+        s["name"]: s
+        for s in (ceb.get("signals") or [])
+        if isinstance(s, Mapping) and isinstance(s.get("name"), str)
+    }
+    sig_diffs: list[dict[str, Any]] = []
+    sig_reasons: dict[str, frozenset[str]] = {}
+    for name in sorted(set(sigs_a) | set(sigs_b)):
+        sga = sigs_a.get(name)
+        sgb = sigs_b.get(name)
+        if sga is None:
+            assert sgb is not None
+            sig_diffs.append({
+                "name": name,
+                "change": "added",
+                "before_expected": None,
+                "after_expected": sgb.get("expected"),
+                "before_actual": None,
+                "after_actual": sgb.get("actual"),
+                "before_state": None,
+                "after_state": sgb.get("state"),
+                "before_matched": None,
+                "after_matched": sgb.get("matched"),
+            })
+        elif sgb is None:
+            sig_diffs.append({
+                "name": name,
+                "change": "removed",
+                "before_expected": sga.get("expected"),
+                "after_expected": None,
+                "before_actual": sga.get("actual"),
+                "after_actual": None,
+                "before_state": sga.get("state"),
+                "after_state": None,
+                "before_matched": sga.get("matched"),
+                "after_matched": None,
+            })
+        else:
+            changed_sf = {
+                sf
+                for sf in _CAN_SIGNAL_FIELDS
+                if not _strict_scalar_equal(sga.get(sf), sgb.get(sf))
+            }
+            if changed_sf:
+                sig_reasons[name] = frozenset(changed_sf)
+                sig_diffs.append({
+                    "name": name,
+                    "change": "changed",
+                    "before_expected": sga.get("expected"),
+                    "after_expected": sgb.get("expected"),
+                    "before_actual": sga.get("actual"),
+                    "after_actual": sgb.get("actual"),
+                    "before_state": sga.get("state"),
+                    "after_state": sgb.get("state"),
+                    "before_matched": sga.get("matched"),
+                    "after_matched": sgb.get("matched"),
+                })
+
+    if not ce_reasons and not sig_diffs:
+        return None, frozenset(), {}
+    return (
+        _build_can_evidence_diff_entry("changed", cea, ceb, sig_diffs),
+        frozenset(ce_reasons),
+        sig_reasons,
+    )
+
+
+def _diff_timeline_pair_with_reasons(
     before: Timeline,
     after: Timeline,
     *,
@@ -240,16 +703,37 @@ def _diff_timeline_pair(
     max_events: int = 20,
     max_can: int = 20,
     max_faults: int = 20,
-) -> dict[str, Any]:
-    """Compare ``before`` and ``after`` ``Timeline`` instances over their common virtual-time range."""
+) -> tuple[dict[str, Any], _DiffReasons]:
+    """Compare ``before`` and ``after`` ``Timeline`` instances and return ``(public_result, diff_reasons)``."""
     end_a = before.end_ms
     end_b = after.end_ms
     common_end_ms = min(end_a, end_b)
     end_time_diff_ms = end_b - end_a
 
-    # Scenario status & step differences.
+    # Scenario status, out-of-step failure, and step differences (unaffected by variable/participant filters).
     before_status = before._scenario.get("status") if before._scenario is not None else None
     after_status = after._scenario.get("status") if after._scenario is not None else None
+
+    before_failed_at = before._scenario.get("failed_at_ms") if before._scenario is not None else None
+    after_failed_at = after._scenario.get("failed_at_ms") if after._scenario is not None else None
+    before_sc_code = before._scenario.get("code") if before._scenario is not None else None
+    after_sc_code = after._scenario.get("code") if after._scenario is not None else None
+    sc_fail_reasons: set[str] = set()
+    sc_at_same, _, _ = _values_close(before_failed_at, after_failed_at, atol=atol, rtol=rtol)
+    if not sc_at_same:
+        sc_fail_reasons.add("failed_at_ms")
+    if before_sc_code != after_sc_code:
+        sc_fail_reasons.add("code")
+    scenario_failure_diff: dict[str, Any] | None = (
+        {
+            "before_failed_at_ms": before_failed_at,
+            "after_failed_at_ms": after_failed_at,
+            "before_code": before_sc_code,
+            "after_code": after_sc_code,
+        }
+        if sc_fail_reasons
+        else None
+    )
 
     steps_a = {
         (s["index"] if _is_strict_int(s.get("index")) else i + 1): s
@@ -260,14 +744,17 @@ def _diff_timeline_pair(
         for i, s in enumerate(after._steps)
     }
     step_diffs: list[dict[str, Any]] = []
+    step_reasons_map: dict[int, _StepDiffReasons] = {}
     for idx in sorted(set(steps_a) | set(steps_b)):
         sa = steps_a.get(idx)
         sb = steps_b.get(idx)
         if sa is None:
+            fw_b, fw_var_b = _step_failure_write_info(sb)
             step_diffs.append({
                 "index": idx,
                 "change": "added",
                 "kind": sb.get("kind") if sb else None,
+                "before_kind": None,
                 "text": sb.get("text") if sb else None,
                 "before_status": None,
                 "after_status": sb.get("status") if sb else None,
@@ -275,12 +762,21 @@ def _diff_timeline_pair(
                 "after_at_ms": sb.get("at_ms") if sb else None,
                 "before_code": None,
                 "after_code": sb.get("code") if sb else None,
+                "before_failure_write": None,
+                "after_failure_write": fw_b,
+                "before_failure_write_variable": None,
+                "after_failure_write_variable": fw_var_b,
+                "condition_diffs": [],
+                "write_diffs": [],
+                "can_evidence_diff": None,
             })
         elif sb is None:
+            fw_a, fw_var_a = _step_failure_write_info(sa)
             step_diffs.append({
                 "index": idx,
                 "change": "removed",
                 "kind": sa.get("kind"),
+                "before_kind": sa.get("kind"),
                 "text": sa.get("text"),
                 "before_status": sa.get("status"),
                 "after_status": None,
@@ -288,21 +784,49 @@ def _diff_timeline_pair(
                 "after_at_ms": None,
                 "before_code": sa.get("code"),
                 "after_code": None,
+                "before_failure_write": fw_a,
+                "after_failure_write": None,
+                "before_failure_write_variable": fw_var_a,
+                "after_failure_write_variable": None,
+                "condition_diffs": [],
+                "write_diffs": [],
+                "can_evidence_diff": None,
             })
         else:
             at_a = sa.get("at_ms")
             at_b = sb.get("at_ms")
             at_same, _, _ = _values_close(at_a, at_b, atol=atol, rtol=rtol)
-            if (
-                sa.get("status") != sb.get("status")
-                or sa.get("code") != sb.get("code")
-                or not at_same
-                or sa.get("kind") != sb.get("kind")
-            ):
+            s_fields: set[str] = set()
+            if sa.get("status") != sb.get("status"):
+                s_fields.add("status")
+            if sa.get("code") != sb.get("code"):
+                s_fields.add("code")
+            if not at_same:
+                s_fields.add("at_ms")
+            if sa.get("kind") != sb.get("kind"):
+                s_fields.add("kind")
+            fw_a, fw_var_a = _step_failure_write_info(sa)
+            fw_b, fw_var_b = _step_failure_write_info(sb)
+            if fw_a != fw_b:
+                s_fields.add("failure_write")
+            cond_diffs, cond_reasons = _diff_step_conditions(sa, sb, atol=atol, rtol=rtol)
+            write_diffs, write_reasons = _diff_step_writes(sa, sb, atol=atol, rtol=rtol)
+            can_ev_diff, can_ev_reasons, can_sig_reasons = _diff_step_can_evidence(
+                sa, sb, atol=atol, rtol=rtol
+            )
+            if s_fields or cond_diffs or write_diffs or can_ev_diff is not None:
+                step_reasons_map[idx] = _StepDiffReasons(
+                    step_fields=frozenset(s_fields),
+                    condition_fields=cond_reasons,
+                    write_fields=write_reasons,
+                    can_evidence_fields=can_ev_reasons,
+                    can_signal_fields=can_sig_reasons,
+                )
                 step_diffs.append({
                     "index": idx,
                     "change": "changed",
                     "kind": sb.get("kind"),
+                    "before_kind": sa.get("kind"),
                     "text": sb.get("text"),
                     "before_status": sa.get("status"),
                     "after_status": sb.get("status"),
@@ -310,6 +834,13 @@ def _diff_timeline_pair(
                     "after_at_ms": at_b,
                     "before_code": sa.get("code"),
                     "after_code": sb.get("code"),
+                    "before_failure_write": fw_a,
+                    "after_failure_write": fw_b,
+                    "before_failure_write_variable": fw_var_a,
+                    "after_failure_write_variable": fw_var_b,
+                    "condition_diffs": cond_diffs,
+                    "write_diffs": write_diffs,
+                    "can_evidence_diff": can_ev_diff,
                 })
 
     # Variable comparison over [0, common_end_ms], per (variable, source).
@@ -621,6 +1152,7 @@ def _diff_timeline_pair(
     identical = (
         end_equal
         and before_status == after_status
+        and scenario_failure_diff is None
         and not step_diffs
         and not added_variables
         and not removed_variables
@@ -633,7 +1165,7 @@ def _diff_timeline_pair(
         and faults_diff_total == 0
     )
 
-    return {
+    result = {
         "identical": identical,
         "before_recorded_to_ms": before._recorded_to_ms,
         "after_recorded_to_ms": after._recorded_to_ms,
@@ -641,6 +1173,7 @@ def _diff_timeline_pair(
         "end_time_diff_ms": end_time_diff_ms,
         "before_status": before_status,
         "after_status": after_status,
+        "scenario_failure_diff": scenario_failure_diff,
         "step_diffs": step_diffs,
         "added_variables": added_variables,
         "removed_variables": removed_variables,
@@ -670,6 +1203,48 @@ def _diff_timeline_pair(
             "truncated": len(faults_only_before) > max_faults or len(faults_only_after) > max_faults,
         },
     }
+    diff_reasons = _DiffReasons(
+        scenario_failure_fields=frozenset(sc_fail_reasons),
+        steps=step_reasons_map,
+    )
+    return result, diff_reasons
+
+
+def _diff_timeline_pair(
+    before: Timeline,
+    after: Timeline,
+    *,
+    error_cls: type[Exception],
+    is_wall_clock: Callable[[str], bool],
+    normalize_filter: Callable[[Union[str, Sequence[str], None], str], set[str] | None],
+    atol: float,
+    rtol: float,
+    variables: Union[str, Sequence[str], None] = None,
+    participants: Union[str, Sequence[str], None] = None,
+    exclude_wall_clock: bool = True,
+    max_variables: int = 50,
+    max_events: int = 20,
+    max_can: int = 20,
+    max_faults: int = 20,
+) -> dict[str, Any]:
+    """Compare ``before`` and ``after`` ``Timeline`` instances over their common virtual-time range."""
+    result, _ = _diff_timeline_pair_with_reasons(
+        before,
+        after,
+        error_cls=error_cls,
+        is_wall_clock=is_wall_clock,
+        normalize_filter=normalize_filter,
+        atol=atol,
+        rtol=rtol,
+        variables=variables,
+        participants=participants,
+        exclude_wall_clock=exclude_wall_clock,
+        max_variables=max_variables,
+        max_events=max_events,
+        max_can=max_can,
+        max_faults=max_faults,
+    )
+    return result
 
 
 def _coerce_timeline(
@@ -685,6 +1260,49 @@ def _coerce_timeline(
     if isinstance(source, (str, os.PathLike)):
         return timeline_cls.load(source)
     raise error_cls(f"expected Timeline, path, or dict, got {type(source).__name__}")
+
+
+def _diff_timelines_with_reasons(
+    before: Union[Timeline, _PathLike, Mapping[str, Any]],
+    after: Union[Timeline, _PathLike, Mapping[str, Any]],
+    *,
+    timeline_cls: type[Timeline],
+    error_cls: type[Exception],
+    atol: float = 1e-9,
+    rtol: float = 0.0,
+    variables: Union[str, Sequence[str], None] = None,
+    participants: Union[str, Sequence[str], None] = None,
+    exclude_wall_clock: bool = True,
+    max_variables: int = 50,
+    max_events: int = 20,
+    max_can: int = 20,
+    max_faults: int = 20,
+) -> tuple[dict[str, Any], _DiffReasons]:
+    tl_before = _coerce_timeline(before, timeline_cls=timeline_cls, error_cls=error_cls)
+    try:
+        tl_after = _coerce_timeline(after, timeline_cls=timeline_cls, error_cls=error_cls)
+    except BaseException:
+        if not isinstance(before, timeline_cls):
+            tl_before.close()
+        raise
+    try:
+        return tl_before._diff_with_reasons(
+            tl_after,
+            atol=atol,
+            rtol=rtol,
+            variables=variables,
+            participants=participants,
+            exclude_wall_clock=exclude_wall_clock,
+            max_variables=max_variables,
+            max_events=max_events,
+            max_can=max_can,
+            max_faults=max_faults,
+        )
+    finally:
+        if not isinstance(before, timeline_cls):
+            tl_before.close()
+        if not isinstance(after, timeline_cls):
+            tl_after.close()
 
 
 def _diff_timelines(
@@ -703,28 +1321,19 @@ def _diff_timelines(
     max_can: int = 20,
     max_faults: int = 20,
 ) -> dict[str, Any]:
-    tl_before = _coerce_timeline(before, timeline_cls=timeline_cls, error_cls=error_cls)
-    try:
-        tl_after = _coerce_timeline(after, timeline_cls=timeline_cls, error_cls=error_cls)
-    except BaseException:
-        if not isinstance(before, timeline_cls):
-            tl_before.close()
-        raise
-    try:
-        return tl_before.diff(
-            tl_after,
-            atol=atol,
-            rtol=rtol,
-            variables=variables,
-            participants=participants,
-            exclude_wall_clock=exclude_wall_clock,
-            max_variables=max_variables,
-            max_events=max_events,
-            max_can=max_can,
-            max_faults=max_faults,
-        )
-    finally:
-        if not isinstance(before, timeline_cls):
-            tl_before.close()
-        if not isinstance(after, timeline_cls):
-            tl_after.close()
+    result, _ = _diff_timelines_with_reasons(
+        before,
+        after,
+        timeline_cls=timeline_cls,
+        error_cls=error_cls,
+        atol=atol,
+        rtol=rtol,
+        variables=variables,
+        participants=participants,
+        exclude_wall_clock=exclude_wall_clock,
+        max_variables=max_variables,
+        max_events=max_events,
+        max_can=max_can,
+        max_faults=max_faults,
+    )
+    return result

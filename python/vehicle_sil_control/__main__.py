@@ -518,21 +518,383 @@ def _print_timeline_export(report: Any, *, stream: Any) -> None:
         print(f"  NOTE: conversion loss: {'; '.join(parts)}", file=stream)
 
 
-def _print_timeline_diff(data: dict[str, Any]) -> None:
+def _diff_field_changed_fallback(a: Any, b: Any) -> bool:
+    if type(a) is bool or type(b) is bool:
+        return not (type(a) is type(b) and a == b)
+    return bool(a != b)
+
+
+def _fmt_diff_comparison(comp: dict[str, Any]) -> str:
+    op = comp.get("op", "?")
+    target = comp["variable"] if comp.get("variable") is not None else _fmt_scalar(comp.get("value"))
+    tol = comp.get("tolerance")
+    if tol is not None:
+        return f"{op} {target} ± {_fmt_scalar(tol)}"
+    return f"{op} {target}"
+
+
+def _fmt_diff_expected(expected: Sequence[dict[str, Any]] | None) -> str:
+    if expected is None:
+        return "-"
+    return ", ".join(_fmt_diff_comparison(c) for c in expected)
+
+
+def _fmt_diff_compared(compared: Sequence[dict[str, Any]] | None) -> str:
+    if not compared:
+        return "none"
+    return ", ".join(
+        f"{c.get('variable')}={_fmt_scalar(c.get('value'))}@{_fmt_num_ms(c.get('sample_ms'))}"
+        for c in compared
+    )
+
+
+def _fmt_diff_failure_write(idx: int | None, variable: str | None) -> str:
+    if idx is None:
+        return "none"
+    return f"[{idx}] {variable}" if variable is not None else f"[{idx}]"
+
+
+def _fmt_diff_reason_str(reason: str | None) -> str:
+    if reason is None:
+        return "none"
+    return json.dumps(reason, ensure_ascii=False)
+
+
+_CLI_CAN_EVIDENCE_FIELDS = (
+    "network",
+    "kind",
+    "message",
+    "can_id",
+    "extended",
+    "pgn",
+    "sa",
+    "da",
+    "at_ms",
+    "started_at_ms",
+    "observable_at_ms",
+    "ack_at_ms",
+    "matched_count",
+)
+_CLI_CAN_TIME_CONTEXT_FIELDS = (
+    ("started_at_ms", "started_at"),
+    ("at_ms", "at"),
+    ("observable_at_ms", "observable_at"),
+    ("ack_at_ms", "ack_at"),
+)
+
+
+def _print_step_condition_diffs(
+    cond_diffs: Sequence[dict[str, Any]],
+    cond_reasons: dict[int, frozenset[str]] | None,
+) -> None:
+    for cd in cond_diffs:
+        change = cd["change"]
+        cid = cd["condition"]
+        if change in ("added", "removed"):
+            side = "after" if change == "added" else "before"
+            var_s = cd.get(f"{side}_variable") or "-"
+            exp = cd.get(f"{side}_expected")
+            exp_s = f" ({_fmt_diff_expected(exp)})" if exp is not None else ""
+            act_s = f" actual={_fmt_scalar(cd.get(f'{side}_actual'))}"
+            sms = cd.get(f"{side}_sample_ms")
+            at_s = f" at {_fmt_num_ms(sms)}" if sms is not None else ""
+            cmps = cd.get(f"{side}_compared")
+            cmp_s = f" compared=[{_fmt_diff_compared(cmps)}]" if cmps else ""
+            print(f"    cond[{cid}] ({change}): {var_s}{exp_s}{act_s}{at_s}{cmp_s}")
+            continue
+        if cond_reasons is not None:
+            cr = cond_reasons.get(cid, frozenset())
+        else:
+            cr = frozenset(
+                f
+                for f in ("variable", "expected", "actual", "sample_ms", "compared")
+                if _diff_field_changed_fallback(cd.get(f"before_{f}"), cd.get(f"after_{f}"))
+            )
+        var_part = (
+            f"{cd.get('before_variable') or '-'} -> {cd.get('after_variable') or '-'}"
+            if "variable" in cr
+            else (cd.get("after_variable") or "-")
+        )
+        exp_ctx = (
+            f" ({_fmt_diff_expected(cd.get('after_expected'))})"
+            if ("expected" not in cr and cd.get("after_expected") is not None)
+            else ""
+        )
+        parts: list[str] = []
+        if "expected" in cr:
+            parts.append(
+                f"expected [{_fmt_diff_expected(cd.get('before_expected'))}] -> "
+                f"[{_fmt_diff_expected(cd.get('after_expected'))}]"
+            )
+        if "actual" in cr:
+            parts.append(
+                f"actual {_fmt_scalar(cd.get('before_actual'))} -> {_fmt_scalar(cd.get('after_actual'))}"
+            )
+        if "sample_ms" in cr:
+            parts.append(
+                f"sample_ms {_fmt_num_ms(cd.get('before_sample_ms'))} -> {_fmt_num_ms(cd.get('after_sample_ms'))}"
+            )
+        if "compared" in cr:
+            parts.append(
+                f"compared [{_fmt_diff_compared(cd.get('before_compared'))}] -> "
+                f"[{_fmt_diff_compared(cd.get('after_compared'))}]"
+            )
+        tail = (
+            f" (at {_fmt_num_ms(cd.get('after_sample_ms'))})"
+            if ("sample_ms" not in cr and cd.get("after_sample_ms") is not None)
+            else ""
+        )
+        if parts:
+            print(f"    cond[{cid}] {var_part}{exp_ctx}: {' | '.join(parts)}{tail}")
+        else:
+            print(f"    cond[{cid}] {var_part}{exp_ctx}{tail}")
+
+
+def _print_step_write_diffs(
+    write_diffs: Sequence[dict[str, Any]],
+    write_reasons: dict[int, frozenset[str]] | None,
+) -> None:
+    for wd in write_diffs:
+        change = wd["change"]
+        widx = wd["index"]
+        if change in ("added", "removed"):
+            side = "after" if change == "added" else "before"
+            var_s = wd.get(f"{side}_variable") or "-"
+            parts = [f"value={_fmt_scalar(wd.get(f'{side}_value'))}"]
+            if wd.get(f"{side}_at_ms") is not None:
+                parts.append(f"at {_fmt_num_ms(wd.get(f'{side}_at_ms'))}")
+            parts.append(f"applied={_fmt_scalar(wd.get(f'{side}_applied'))}")
+            if wd.get(f"{side}_reason") is not None:
+                parts.append(f"reason={_fmt_diff_reason_str(wd.get(f'{side}_reason'))}")
+            print(f"    write[{widx}] ({change}): {var_s} {' '.join(parts)}")
+            continue
+        if write_reasons is not None:
+            wr = write_reasons.get(widx, frozenset())
+        else:
+            wr = frozenset(
+                f
+                for f in ("variable", "at_ms", "value", "applied", "reason")
+                if _diff_field_changed_fallback(wd.get(f"before_{f}"), wd.get(f"after_{f}"))
+            )
+        var_part = (
+            f"{wd.get('before_variable') or '-'} -> {wd.get('after_variable') or '-'}"
+            if "variable" in wr
+            else (wd.get("after_variable") or "-")
+        )
+        parts = []
+        if "at_ms" in wr:
+            parts.append(f"at_ms {_fmt_num_ms(wd.get('before_at_ms'))} -> {_fmt_num_ms(wd.get('after_at_ms'))}")
+        if "value" in wr:
+            parts.append(f"value {_fmt_scalar(wd.get('before_value'))} -> {_fmt_scalar(wd.get('after_value'))}")
+        if "applied" in wr:
+            parts.append(
+                f"applied {_fmt_scalar(wd.get('before_applied'))} -> {_fmt_scalar(wd.get('after_applied'))}"
+            )
+        if "reason" in wr:
+            parts.append(
+                f"reason {_fmt_diff_reason_str(wd.get('before_reason'))} -> "
+                f"{_fmt_diff_reason_str(wd.get('after_reason'))}"
+            )
+        tail = (
+            f" (at {_fmt_num_ms(wd.get('after_at_ms'))})"
+            if ("at_ms" not in wr and wd.get("after_at_ms") is not None)
+            else ""
+        )
+        if parts:
+            print(f"    write[{widx}] {var_part}: {' | '.join(parts)}{tail}")
+        else:
+            print(f"    write[{widx}] {var_part}{tail}")
+
+
+def _print_step_can_evidence_diff(
+    ced: dict[str, Any],
+    ce_reasons: frozenset[str] | None,
+    sig_reasons: dict[str, frozenset[str]] | None,
+) -> None:
+    change = ced["change"]
+    if change in ("added", "removed"):
+        side = "after" if change == "added" else "before"
+        net = ced.get(f"{side}_network") or "-"
+        kind = ced.get(f"{side}_kind") or "-"
+        target_parts: list[str] = []
+        for field in ("message", "pgn", "can_id", "extended", "sa", "da"):
+            val = ced.get(f"{side}_{field}")
+            if val is not None:
+                target_parts.append(f"{field}={_fmt_scalar(val)}")
+        target_s = f" ({', '.join(target_parts)})" if target_parts else ""
+        at_val = ced.get(f"{side}_at_ms")
+        at_s = f" at={_fmt_num_ms(at_val)}" if at_val is not None else ""
+        print(
+            f"    can_evidence ({change}): {net} {kind}{target_s} "
+            f"matched_count={_fmt_scalar(ced.get(f'{side}_matched_count'))}{at_s}"
+        )
+    else:
+        if ce_reasons is not None:
+            cer = ce_reasons
+        else:
+            cer = frozenset(
+                f
+                for f in _CLI_CAN_EVIDENCE_FIELDS
+                if _diff_field_changed_fallback(ced.get(f"before_{f}"), ced.get(f"after_{f}"))
+            )
+        net = ced.get("after_network") or "-"
+        kind = ced.get("after_kind") or "-"
+        ctx_parts: list[str] = []
+        for field in ("message", "pgn", "can_id", "sa", "da"):
+            if field not in cer and ced.get(f"after_{field}") is not None:
+                ctx_parts.append(f"{field}={_fmt_scalar(ced.get(f'after_{field}'))}")
+        ctx_s = f" ({', '.join(ctx_parts)})" if ctx_parts else ""
+        changes: list[str] = []
+        any_time_changed = False
+        for field in _CLI_CAN_EVIDENCE_FIELDS:
+            if field not in cer:
+                continue
+            if field.endswith("_ms"):
+                any_time_changed = True
+                bv = _fmt_num_ms(ced.get(f"before_{field}"))
+                av = _fmt_num_ms(ced.get(f"after_{field}"))
+            else:
+                bv = _fmt_scalar(ced.get(f"before_{field}"))
+                av = _fmt_scalar(ced.get(f"after_{field}"))
+            changes.append(f"{field} {bv} -> {av}")
+        time_tail = ""
+        if any_time_changed:
+            tctx = [
+                f"{label} {_fmt_num_ms(ced.get(f'after_{field}'))}"
+                for field, label in _CLI_CAN_TIME_CONTEXT_FIELDS
+                if field not in cer and ced.get(f"after_{field}") is not None
+            ]
+            if tctx:
+                time_tail = f" ({', '.join(tctx)})"
+        if changes:
+            print(f"    can_evidence {net} {kind}{ctx_s}: {' | '.join(changes)}{time_tail}")
+        else:
+            print(f"    can_evidence {net} {kind}{ctx_s}:")
+
+    for sigd in ced.get("signal_diffs", []):
+        sname = sigd["name"]
+        schange = sigd["change"]
+        if schange in ("added", "removed"):
+            side = "after" if schange == "added" else "before"
+            print(
+                f"      signal {sname} ({schange}): expected={sigd.get(f'{side}_expected')} "
+                f"actual={sigd.get(f'{side}_actual')} state={sigd.get(f'{side}_state')} "
+                f"matched={_fmt_scalar(sigd.get(f'{side}_matched'))}"
+            )
+            continue
+        if sig_reasons is not None:
+            sr = sig_reasons.get(sname, frozenset())
+        else:
+            sr = frozenset(
+                sf
+                for sf in ("expected", "actual", "state", "matched")
+                if _diff_field_changed_fallback(sigd.get(f"before_{sf}"), sigd.get(f"after_{sf}"))
+            )
+        sparts: list[str] = []
+        for sf in ("expected", "actual", "state", "matched"):
+            if sf not in sr:
+                continue
+            if sf == "matched":
+                sparts.append(
+                    f"matched {_fmt_scalar(sigd.get('before_matched'))} -> {_fmt_scalar(sigd.get('after_matched'))}"
+                )
+            else:
+                sparts.append(f"{sf} {sigd.get(f'before_{sf}')} -> {sigd.get(f'after_{sf}')}")
+        print(f"      signal {sname}: {' | '.join(sparts)}")
+
+
+def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
     state = "identical" if data["identical"] else "different"
     print(
         f"diff: {state} | common_end={_fmt_num_ms(data['common_end_ms'])} | "
         f"end_diff={_fmt_num_ms(data['end_time_diff_ms'])} | "
         f"status: {data['before_status']} -> {data['after_status']}"
     )
+    sfd = data.get("scenario_failure_diff")
+    if isinstance(sfd, dict):
+        if reasons is not None:
+            sf_reasons = reasons.scenario_failure_fields
+        else:
+            sf_reasons = frozenset(
+                f
+                for f in ("failed_at_ms", "code")
+                if _diff_field_changed_fallback(sfd.get(f"before_{f}"), sfd.get(f"after_{f}"))
+            )
+        sf_parts: list[str] = []
+        if "failed_at_ms" in sf_reasons:
+            sf_parts.append(
+                f"failed_at_ms {_fmt_num_ms(sfd.get('before_failed_at_ms'))} -> "
+                f"{_fmt_num_ms(sfd.get('after_failed_at_ms'))}"
+            )
+        elif sfd.get("after_failed_at_ms") is not None:
+            sf_parts.append(f"at {_fmt_num_ms(sfd.get('after_failed_at_ms'))}")
+        if "code" in sf_reasons:
+            sf_parts.append(f"code {sfd.get('before_code') or 'none'} -> {sfd.get('after_code') or 'none'}")
+        elif sfd.get("after_code") is not None:
+            sf_parts.append(f"code={sfd.get('after_code')}")
+        print(f"scenario_failure_diff: {' | '.join(sf_parts)}")
     if data.get("step_diffs"):
         print(f"step_diffs ({len(data['step_diffs'])}):")
         for sd in data["step_diffs"]:
-            print(
-                f"  step {sd['index']} ({sd['change']}): "
-                f"{sd['before_status']}@{_fmt_num_ms(sd['before_at_ms'])} -> "
-                f"{sd['after_status']}@{_fmt_num_ms(sd['after_at_ms'])}"
+            idx = sd["index"]
+            change = sd["change"]
+            step_r = reasons.steps.get(idx) if reasons is not None else None
+            if step_r is not None:
+                s_fields = step_r.step_fields
+            elif change == "changed":
+                s_fields = frozenset(
+                    f
+                    for f, bv, av in (
+                        ("status", sd.get("before_status"), sd.get("after_status")),
+                        ("at_ms", sd.get("before_at_ms"), sd.get("after_at_ms")),
+                        ("code", sd.get("before_code"), sd.get("after_code")),
+                        ("kind", sd.get("before_kind"), sd.get("kind")),
+                        ("failure_write", sd.get("before_failure_write"), sd.get("after_failure_write")),
+                    )
+                    if _diff_field_changed_fallback(bv, av)
+                )
+            else:
+                s_fields = frozenset()
+            before_at_disp = sd.get("before_at_ms")
+            after_at_disp = (
+                before_at_disp
+                if (change == "changed" and "at_ms" not in s_fields)
+                else sd.get("after_at_ms")
             )
+            extras: list[str] = []
+            if "code" in s_fields:
+                extras.append(f"code: {sd.get('before_code') or 'none'} -> {sd.get('after_code') or 'none'}")
+            if "kind" in s_fields:
+                extras.append(f"kind: {sd.get('before_kind') or 'none'} -> {sd.get('kind') or 'none'}")
+            extra_s = f" | {' | '.join(extras)}" if extras else ""
+            print(
+                f"  step {idx} ({change}): "
+                f"{sd['before_status']}@{_fmt_num_ms(before_at_disp)} -> "
+                f"{sd['after_status']}@{_fmt_num_ms(after_at_disp)}{extra_s}"
+            )
+            if sd.get("condition_diffs"):
+                _print_step_condition_diffs(
+                    sd["condition_diffs"],
+                    step_r.condition_fields if step_r is not None else None,
+                )
+            if "failure_write" in s_fields:
+                print(
+                    "    failure_write: "
+                    f"{_fmt_diff_failure_write(sd.get('before_failure_write'), sd.get('before_failure_write_variable'))} -> "
+                    f"{_fmt_diff_failure_write(sd.get('after_failure_write'), sd.get('after_failure_write_variable'))}"
+                )
+            if sd.get("write_diffs"):
+                _print_step_write_diffs(
+                    sd["write_diffs"],
+                    step_r.write_fields if step_r is not None else None,
+                )
+            ced = sd.get("can_evidence_diff")
+            if isinstance(ced, dict):
+                _print_step_can_evidence_diff(
+                    ced,
+                    step_r.can_evidence_fields if step_r is not None else None,
+                    step_r.can_signal_fields if step_r is not None else None,
+                )
     if data.get("added_variables"):
         print(f"added_variables ({len(data['added_variables'])}): {', '.join(data['added_variables'])}")
     if data.get("removed_variables"):
@@ -822,7 +1184,7 @@ def _is_can_log_file(path_str: str) -> bool:
 def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
     from .can_codec import CanCodecError
     from .can_log import CanLogError
-    from .timeline import Timeline, TimelineError, diff_timelines
+    from .timeline import Timeline, TimelineError, _diff_timelines_with_reasons
 
     try:
         cmd = args.timeline_command
@@ -942,7 +1304,7 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
                     stream=sys.stderr if args.output == "-" else sys.stdout,
                 )
         elif cmd == "diff":
-            result = diff_timelines(
+            result, diff_reasons = _diff_timelines_with_reasons(
                 args.before,
                 args.after,
                 atol=args.atol,
@@ -956,7 +1318,7 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
             if use_json:
                 _dump_json(result)
             else:
-                _print_timeline_diff(result)
+                _print_timeline_diff(result, diff_reasons)
         else:
             print(f"error: unknown timeline command {cmd!r}", file=sys.stderr)
             return 2
