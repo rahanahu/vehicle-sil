@@ -91,7 +91,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `POST api/stop-session` `{run_id, instance, force}` | 対象の `{instance, run_id}`、または 409 `session-changed` | `stop*.json` |
 | `POST api/time` `{command, ms, at_ms, value, id, run_id, instance}` | `{run_id, command}`（ランチャーに送ったコマンド。`id` があればそれも） | `time.json` |
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation}`（最終結果は WebSocket の `operation`） | `write.json` |
-| `GET api/session` | `{instance, session, allowed, runtime}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」） | `session-*.json` |
+| `GET api/session` | `{instance, session, allowed, runtime, timelines}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」、`timelines` は保持中の `RetainedTimelineSummary` 一覧・古い順） | `session-*.json` |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
 | `GET api/dashboard?file=<configuration file>` | 設定ファイルの隣のダッシュボードのファイル: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -353,7 +353,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 認証の後、サーバーは次の順に送ります。
 
-1. `hello`: `instance`、`stream_seq`、`session`（要約。なければ `null`）、`allowed`（実行があれば `session.allowed` と同じ。なければ、サーバーが受け付けること）、`replay`（`after_stream_seq`: 再送の始まり。`null` は最初から）、`runtime`（`{mode, state, config, reason, message}`）、および任意の `can_monitor`（`CanMonitorSummary | null`: スタンドアロン外部 CAN モニターが有効な CAN ソースのときに入る）。画面は状態をこの要約で作り直す。
+1. `hello`: `instance`、`stream_seq`、`session`（要約。なければ `null`）、`allowed`（実行があれば `session.allowed` と同じ。なければ、サーバーが受け付けること）、`replay`（`after_stream_seq`: 再送の始まり。`null` は最初から）、`runtime`（`{mode, state, config, reason, message}`）、任意の `can_monitor`（`CanMonitorSummary | null`: スタンドアロン外部 CAN モニターが有効な CAN ソースのときに入る）、および `timelines`（保持中の `RetainedTimelineSummary` 一覧・古い順）。画面は状態をこの要約で作り直す。
 2. `dropped`（あれば）: `after_stream_seq` より後の log の行のうち、サーバーが覚えていないので送れない数（source ごと）。
 3. `event`: 覚えている log の行のうち `after_stream_seq` より後のものを、`stream_seq` と `seq` の順に。
 4. `synced`: `{stream_seq, run_id, last_seq}`。再送の終わり。
@@ -370,7 +370,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | `hello` | 上の 1 | `ws-*.json` の最初 |
 | `event` | `{stream_seq, run_id, event}`。ランチャーのイベントそのまま（サーバーが形を確認して通したもの） | `ws-pass.json`、`ws-log-dropped.json`、`ws-time.json`（時間のコマンド）、`ws-late.json`（遅れ） |
 | `synced` | `{stream_seq, run_id, last_seq}` | `ws-pass.json` |
-| `session` | `{stream_seq, session}`（要約） | `ws-pass.json` |
+| `session` | `{stream_seq, session, timelines?}`（要約。`timelines` は `state: "ended"` フレームに含まれ、実行中の中間フレームでは省略される） | `ws-pass.json` |
 | `allowed` | `{stream_seq, run_id, allowed}`。サーバーが受け付けることが変わり、それを運ぶ `session` が続かない（下の「サーバーが受け付けること（`allowed`）」）。`run_id` は今の実行の id、なければ `null` | `ws-allowed.json` |
 | `runtime` | `{stream_seq, runtime}`。常駐ランチャーの状態（`mode`、`state`、`config`、`reason`、`message`）が変わった | — |
 | `error` | `{stream_seq, run_id, code, message, detail}`。サーバーが気づいたこと（下の「`error` の `code`」）。要約の `problems` にも残る | `ws-bad-lines.json` |
@@ -895,6 +895,7 @@ GUI サーバーは、サーバー単位・ネットワーク（バス）単位�
 - 実行が終わったら、ランチャーがファイルを全部書けていれば、サーバーはファイルを残します。ファイルが空でなく、結果に指摘 `timeline-write` がないことです。このとき、要約のトップレベルの `timeline_url` が `api/timeline/<run_id>` になります（それまでや時間の軸のない実行では `null`）。
 - `GET api/timeline/<run_id>` は、ファイルを `application/json` で、`Content-Disposition: inline; filename="<シナリオ名または構成ファイル名>.timeline.json"` を付けて返します。ほかの `api/` と同じく、トークンが要ります。残したファイルのない実行（`record`・`record_events`・`record_can` のいずれもない手動実行、まだ動いている、ファイルを全部書けなかった、サーバーが出していない id、消えたファイル）は 404 `no-timeline` です。
 - サーバーは、ファイルを書いた直近 `--keep-runs` 件（既定 4 件）の実行のファイルを残します。上限を超えると終了直後の run 以外から過去の成功 run を失敗 run より先に削除し、サーバー停止時に全部を消します。
+- 保持中タイムラインのメタデータは、保持順（古い順・末尾が最新）の `timelines[]`（`RetainedTimelineSummary`: `{run_id, timeline_url, file, variant, scenario, scenario_name, case, params, status, started_at, ended_at, ended_sim_ms, has_can_log}`）として `GET api/session`、WebSocket `hello`、および終了時の `state: "ended"` WebSocket `session` フレームで配信されます（実行中の中間 `session` フレームではキー自体を省略）。`status` は失敗保護対象と一致する失敗実行が `"failed"`、成功シナリオ実行が `"passed"`、それ以外が `"ended"` です。`params` はリクエスト明示上書きの浅いコピー（なければ `null`）、`ended_at` は `session.ended_at` と同一値、`ended_sim_ms` は `0` または `null` を許容し、`has_can_log` は所有サイドカー `.canlog` ファイルの実在を表します。
 - ファイルを図にするページは、トークンなしで `timeline/` に配ります（`timeline/`、`timeline/timeline.html`、`timeline/page.js`、`timeline/vehicle-sil-timeline.js`。最後のものは要素 `<vehicle-sil-timeline>` で、サーバーの画面も読めます）。`Host` の確かめとヘッダーは、画面のファイルと同じです。ページは、画面と同じ所からトークンを読み（URL の `#token=`、なければタブの sessionStorage の `takeToken` と同じ鍵、それもなければ開いている同じ origin の GUI タブからの `BroadcastChannel` 引き継ぎ）、`Authorization: Bearer` で送ります。開くときは `timeline/?src=/api/timeline/<run_id>` です。
 
 ## 操作の記録（`api/recording`）

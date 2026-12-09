@@ -671,10 +671,18 @@ def _assert_ws_scenario(example: dict) -> None:
     steps = [e for e in _ws_events(example) if e["event"] == "scenario_step"]
     assert [(st["index"], st["status"]) for st in steps] == [(1, "running"), (1, "passed"), (2, "running"), (2, "failed")]
     assert steps[-1]["code"] == "scenario-failed"
-    s = last_session(example)
+    session_frames = [m for m in example["server"] if m["type"] == "session"]
+    assert all("timelines" not in m for m in session_frames[:-1])
+    end_frame = session_frames[-1]
+    s = end_frame["session"]
     assert s["scenario"]["file"] == "scenarios/fails.yaml" and s["scenario"]["status"] == "failed"
     assert s["scenario"]["step_count"] == 3 and "timeline_url" not in s["scenario"]
     assert s["timeline_url"] == "api/timeline/1"
+    assert len(end_frame["timelines"]) == 1
+    assert end_frame["timelines"][0]["run_id"] == "1"
+    assert end_frame["timelines"][0]["timeline_url"] == "api/timeline/1"
+    assert end_frame["timelines"][0]["status"] == "failed"
+    assert end_frame["timelines"][0]["ended_at"] == s["ended_at"]
 
 
 def _assert_ws_manual(example: dict) -> None:

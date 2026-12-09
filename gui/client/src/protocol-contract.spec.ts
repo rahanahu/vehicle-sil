@@ -26,6 +26,7 @@ import {
   readScenarioSaveResponse,
   readServerMessage,
   readSessionResponse,
+  readSessionTimelines,
   readTimeResponse,
   readWriteResponse,
 } from './protocol';
@@ -1522,5 +1523,105 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ).toEqual([]);
       expect(c.read(c.response)).toEqual(c.response);
     }
+  });
+
+  it('validates RetainedTimelineSummary across OpenAPI SessionResponse and WS hello/session schemas', async () => {
+    const { openapi, wsServer } = await protocolSchemas(protocolDir());
+    const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
+    const sessionRespSchema = (
+      paths['/api/session']['get']['responses'] as Record<
+        string,
+        { content: { 'application/json': { schema: JsonSchema } } }
+      >
+    )['200'].content['application/json'].schema;
+
+    const runningResp = (await httpExamples()).find((e) => e.name === 'session-running')
+      ?.response as {
+      instance: string;
+      session: Record<string, unknown>;
+      allowed: Record<string, unknown>;
+      runtime: Record<string, unknown>;
+    };
+    const sampleTimeline = {
+      run_id: 'inst-1-1',
+      timeline_url: 'api/timeline/inst-1-1',
+      file: 'simulation.yaml',
+      variant: null,
+      scenario: 'scenarios/fails.yaml',
+      scenario_name: 'Fail check',
+      case: null,
+      params: { speed: 10 },
+      status: 'failed',
+      started_at: '2026-01-01T00:00:00.000Z',
+      ended_at: '2026-01-01T00:00:01.000Z',
+      ended_sim_ms: 0,
+      has_can_log: false,
+    };
+
+    const sessionWithTimelines = {
+      instance: runningResp.instance,
+      session: null,
+      allowed: runningResp.allowed,
+      runtime: runningResp.runtime,
+      timelines: [sampleTimeline],
+    };
+    expect(validateAgainstSchema(openapi, sessionRespSchema, sessionWithTimelines)).toEqual([]);
+    expect(readSessionTimelines(sessionWithTimelines)).toEqual([sampleTimeline]);
+
+    // SessionResponse without timelines stays backward-compatible.
+    const sessionWithoutTimelines = {
+      instance: runningResp.instance,
+      session: null,
+      allowed: runningResp.allowed,
+      runtime: runningResp.runtime,
+    };
+    expect(validateAgainstSchema(openapi, sessionRespSchema, sessionWithoutTimelines)).toEqual([]);
+    expect(readSessionTimelines(sessionWithoutTimelines)).toEqual([]);
+
+    // WS hello with timelines validates against ws-server.schema.json and readServerMessage.
+    const helloWithTimelines = {
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: runningResp.instance,
+      stream_seq: 1,
+      session: null,
+      allowed: runningResp.allowed,
+      replay: null,
+      runtime: runningResp.runtime,
+      timelines: [sampleTimeline],
+    };
+    expect(validateAgainstSchema(wsServer, wsServer, helloWithTimelines)).toEqual([]);
+    const parsedHello = readServerMessage(helloWithTimelines);
+    expect(parsedHello?.type === 'hello' && parsedHello.timelines).toEqual([sampleTimeline]);
+
+    // WS session: omitted timelines and populated timelines pass; explicit null is rejected (OmitOnly).
+    const wsSessionObj = { ...runningResp.session };
+    delete wsSessionObj['variables'];
+    const wsSessionOmitted = {
+      type: 'session',
+      stream_seq: 2,
+      session: wsSessionObj,
+    };
+    const wsSessionEnded = {
+      type: 'session',
+      stream_seq: 3,
+      session: wsSessionObj,
+      timelines: [sampleTimeline],
+    };
+    const wsSessionNull = {
+      type: 'session',
+      stream_seq: 4,
+      session: wsSessionObj,
+      timelines: null,
+    };
+    expect(validateAgainstSchema(wsServer, wsServer, wsSessionOmitted)).toEqual([]);
+    expect(validateAgainstSchema(wsServer, wsServer, wsSessionEnded)).toEqual([]);
+    expect(validateAgainstSchema(wsServer, wsServer, wsSessionNull).length).toBeGreaterThan(0);
+
+    const parsedOmitted = readServerMessage(wsSessionOmitted);
+    expect(parsedOmitted && 'timelines' in parsedOmitted).toBe(false);
+    const parsedEnded = readServerMessage(wsSessionEnded);
+    expect(parsedEnded?.type === 'session' && parsedEnded.timelines).toEqual([sampleTimeline]);
   });
 });

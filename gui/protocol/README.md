@@ -91,7 +91,7 @@ Every `api/` request has these conditions:
 | `POST api/stop-session` `{run_id, instance, force}` | `{instance, run_id}` of the targeted run, or 409 `session-changed` | `stop*.json` |
 | `POST api/time` `{command, ms, at_ms, value, id, run_id, instance}` | `{run_id, command}` (the command sent to the launcher, with its `id` if given) | `time.json` |
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | `{run_id, operation}` once every target ECU has queued or settled the operation (final outcome arrives as `operation` over WebSocket) | `write.json` |
-| `GET api/session` | `{instance, session, allowed, runtime}` (`session` is `null` if none; `allowed` as in "What the server accepts (`allowed`)" below) | `session-*.json` |
+| `GET api/session` | `{instance, session, allowed, runtime, timelines}` (`session` is `null` if none; `allowed` as in "What the server accepts (`allowed`)" below; `timelines` is the list of retained `RetainedTimelineSummary` entries, oldest first) | `session-*.json` |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: prepares a persistent launcher when eligible (`runtime` updates arrive over WebSocket) | — |
 | `GET api/dashboard?file=<configuration file>` | The dashboard file next to the configuration file: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | The scenarios in `scenarios` next to the configuration file (or `paths.scenarios` in `vehicle-sil.yaml`): `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -353,7 +353,7 @@ After connecting, first send `{"type": "auth", "token": "...", "instance": "..."
 
 After authentication, the server sends, in this order:
 
-1. `hello`: `instance`, `stream_seq`, `session` (the summary, or `null`), `allowed` (the same as `session.allowed` when there is a run; with no run, what the server accepts), `replay` (`after_stream_seq`: where the replay starts; `null` means from the beginning), `runtime` (`{mode, state, config, reason, message}`), and optional `can_monitor` (`CanMonitorSummary | null`: populated when a standalone external CAN monitor is the active CAN source). The screen rebuilds its state from this summary.
+1. `hello`: `instance`, `stream_seq`, `session` (the summary, or `null`), `allowed` (the same as `session.allowed` when there is a run; with no run, what the server accepts), `replay` (`after_stream_seq`: where the replay starts; `null` means from the beginning), `runtime` (`{mode, state, config, reason, message}`), optional `can_monitor` (`CanMonitorSummary | null`: populated when a standalone external CAN monitor is the active CAN source), and `timelines` (the list of retained `RetainedTimelineSummary` entries, oldest first). The screen rebuilds its state from this summary.
 2. `dropped` (if any): the number of log lines after `after_stream_seq` that the server cannot send because it no longer keeps them (per source).
 3. `event`: the kept log lines after `after_stream_seq`, in `stream_seq` and `seq` order.
 4. `synced`: `{stream_seq, run_id, last_seq}`. The end of the replay.
@@ -370,7 +370,7 @@ After authentication, a screen can send variable `watch` and `unwatch` messages 
 | `hello` | Item 1 above | The first message of `ws-*.json` |
 | `event` | `{stream_seq, run_id, event}`. The launcher event as is (after the server checked its shape) | `ws-pass.json`, `ws-log-dropped.json`, `ws-time.json` (time commands), `ws-late.json` (lateness) |
 | `synced` | `{stream_seq, run_id, last_seq}` | `ws-pass.json` |
-| `session` | `{stream_seq, session}` (the summary) | `ws-pass.json` |
+| `session` | `{stream_seq, session, timelines?}` (the summary; `timelines` is included on `state: "ended"` frames and omitted on intermediate running frames) | `ws-pass.json` |
 | `allowed` | `{stream_seq, run_id, allowed}`. What the server accepts changed, and no `session` follows to carry it ("What the server accepts (`allowed`)" below). `run_id` is the id of the current run, or `null` | `ws-allowed.json` |
 | `runtime` | `{stream_seq, runtime}`. Persistent launcher state (`mode`, `state`, `config`, `reason`, `message`) changed | — |
 | `error` | `{stream_seq, run_id, code, message, detail}`. Something the server noticed ("The `code` of `error` messages" below). Also kept in `problems` of the summary | `ws-bad-lines.json` |
@@ -895,6 +895,7 @@ The server adds `--timeline <file>` to every run with a scenario, and to every m
 - When the run has ended, the server keeps the file if the launcher wrote a whole one: the file is not empty and the result has no `timeline-write` finding. Then the summary's top-level `timeline_url` is `api/timeline/<run_id>` (`null` until then or for runs without a recorded timeline).
 - `GET api/timeline/<run_id>` returns the file as `application/json`, with `Content-Disposition: inline; filename="<scenario or config stem>.timeline.json"`. It needs the token, as every `api/` request does. A run that has no kept file (a manual run without `record`, `record_events`, or `record_can`, a run that is still running or wrote no whole file, an id the server never gave, a file removed) gets 404 `no-timeline`.
 - The server keeps the files of the last `--keep-runs` runs that wrote one (default 4). When exceeding the limit, it evicts older passing runs ahead of failed ones and never evicts the run that just ended. All of them are removed when the server stops.
+- Retained timeline metadata is exposed in retention order (oldest first, newest last) as `timelines[]` (`RetainedTimelineSummary`: `{run_id, timeline_url, file, variant, scenario, scenario_name, case, params, status, started_at, ended_at, ended_sim_ms, has_can_log}`) in `GET api/session`, WebSocket `hello`, and the final `state: "ended"` WebSocket `session` frame (omitted on intermediate `running` `session` frames). `status` is `"failed"` when the run failed (matching failed-run eviction protection), `"passed"` for a passing scenario run, or `"ended"` otherwise; `params` is a shallow copy of explicit request overrides (or `null`); `ended_at` matches `session.ended_at`; `ended_sim_ms` allows `0` or `null`; and `has_can_log` reflects whether an owned sibling `.canlog` file exists on disk.
 - The page that draws the file is served at `timeline/` without a token (`timeline/`, `timeline/timeline.html`, `timeline/page.js`, and `timeline/vehicle-sil-timeline.js`, the element `<vehicle-sil-timeline>` that screens of the server can load too), with the same `Host` check and headers as the screen's files. It reads the token as the screens do (`#token=` in its URL, else the tab's sessionStorage under the key of `takeToken`, else a same-origin `BroadcastChannel` handoff from an open GUI tab) and sends it with `Authorization: Bearer`. Open it as `timeline/?src=/api/timeline/<run_id>`.
 
 ## Recording actions (`api/recording`)

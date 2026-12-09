@@ -22,6 +22,7 @@ import type {
   Open,
   OutsideState,
   Recording,
+  RetainedTimelineSummary,
   RunAck,
   RunEnd,
   RuntimeStatus,
@@ -526,6 +527,8 @@ export interface Front {
   readonly scenario: Readable<FrontScenario | null>;
   /** Where the server serves the timeline of the run (`api/timeline/<run_id>`), or null until the run has ended with one. */
   readonly timelineUrl: Readable<string | null>;
+  /** Retained timelines currently kept by the GUI server (oldest first). */
+  readonly timelines: Readable<readonly RetainedTimelineSummary[]>;
   /** Current persistent runtime state (mode, ready/preparing/resetting/cold reason), or null until received. */
   readonly runtime: Readable<RuntimeStatus | null>;
   /** Step-0 parameters staged for automatic application at `t=0` on the next `run.start()`. */

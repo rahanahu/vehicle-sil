@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import StrictBool, StrictInt, StrictStr, ValidationInfo, field_validator
+from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationInfo, field_validator
 
 from .base import (
+    AtMs,
     CommandId,
     ContractModel,
     FiniteNumber,
@@ -32,6 +33,7 @@ from .base import (
     SpeedValue,
     StepMs,
     UniqueNameList,
+    Utf8ParamScalar,
     Utf8Str,
     CautionInfo,
     _check_unique_names,
@@ -339,8 +341,27 @@ class SessionSummary(SessionWsSummary):
     variables: VariablesSummary
 
 
+class RetainedTimelineSummary(ContractModel):
+    """Metadata for one retained timeline file held by the GUI server."""
+
+    run_id: NonEmptyStr
+    timeline_url: NonEmptyStr
+    file: NonEmptyUtf8Str
+    variant: Utf8Str | None = None
+    scenario: Utf8Str | None = None
+    scenario_name: Utf8Str | None = None
+    case: Utf8Str | None = None
+    params: dict[Utf8Str, Utf8ParamScalar] | None = None
+    status: Literal["passed", "failed", "ended"]
+    started_at: NonEmptyStr
+    ended_at: NonEmptyStr
+    ended_sim_ms: AtMs | None = None
+    has_can_log: StrictBool
+
+
 class SessionResponse(ContractModel):
     instance: NonEmptyStr
     session: SessionSummary | None
     allowed: ServerAllowed
     runtime: RuntimeStatus
+    timelines: list[RetainedTimelineSummary] = Field(default_factory=list)

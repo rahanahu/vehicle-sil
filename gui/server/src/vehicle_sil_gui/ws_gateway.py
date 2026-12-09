@@ -167,6 +167,7 @@ class WsGateway:
             "allowed": self._runs.allowed(s), "replay": None,
             "runtime": self._runs.runtime.status(),
             "can_monitor": can_monitor_summary,
+            "timelines": self._runs.timelines.summaries(),
         }
         if s is None:
             return [hello, {"type": "synced", "stream_seq": sseq, "run_id": None, "last_seq": None}]

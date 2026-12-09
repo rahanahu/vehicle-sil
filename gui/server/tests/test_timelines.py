@@ -1126,4 +1126,113 @@ def test_timelines_sidecar_ownership_unrecorded_and_failure_modes() -> None:
         timelines.remove_all()
 
 
+def test_timelines_summaries_retention_can_log_and_no_disk_io(monkeypatch) -> None:
+    timelines = Timelines(kept=2)
+    try:
+        def make_summary(run_id: str, status: str = "passed", *, params: dict | None = None) -> dict:
+            return {
+                "run_id": run_id,
+                "timeline_url": f"api/timeline/{run_id}",
+                "file": "sim.yaml",
+                "variant": None,
+                "scenario": "scenarios/a.yaml",
+                "scenario_name": "demo",
+                "case": None,
+                "params": params,
+                "status": status,
+                "started_at": "2026-01-01T00:00:00.000Z",
+                "ended_at": "2026-01-01T00:00:01.000Z",
+                "ended_sim_ms": 0,
+                "has_can_log": False,
+            }
+
+        # 1. Valid can_log contract + existing sidecar -> has_can_log True; defensive copy on input & output.
+        p1 = timelines.new_file()
+        c1 = _write_timeline_with_canlog(p1, [(1_000_000, 0, 0x111, 2, b"\x01\x02")])
+        caller_params = {"gain": 2}
+        s1 = make_summary("r1", "failed", params=caller_params)
+        assert timelines.finish("r1", p1, True, "a.yaml", failed=True, summary=s1) is True
+        caller_params["gain"] = 999
+        s1["status"] = "mutated"
+
+        # 2. Declared can_log contract with MISSING sidecar -> has_can_log False.
+        p2 = timelines.new_file()
+        c2 = _write_timeline_with_canlog(p2, [(2_000_000, 0, 0x222, 2, b"\x03\x04")])
+        c2.unlink()
+        assert timelines.finish("r2", p2, True, "b.yaml", failed=False, summary=make_summary("r2", "passed")) is True
+
+        # summaries() must not touch disk (even after sidecar disappears or Path.is_file is poisoned).
+        c1.unlink()
+        monkeypatch.setattr(Path, "is_file", lambda _self: (_ for _ in ()).throw(AssertionError("no disk I/O")))
+        snap = timelines.summaries()
+        assert [item["run_id"] for item in snap] == ["r1", "r2"]
+        assert snap[0]["has_can_log"] is True
+        assert snap[0]["params"] == {"gain": 2}
+        assert snap[0]["status"] == "failed"
+        assert snap[0]["ended_sim_ms"] == 0
+        assert snap[1]["has_can_log"] is False
+        snap[0]["params"]["gain"] = 12345
+        assert timelines.summaries()[0]["params"] == {"gain": 2}
+    finally:
+        monkeypatch.undo()
+        timelines.remove_all()
+
+
+def test_timelines_summaries_eviction_unusable_and_summary_none() -> None:
+    timelines = Timelines(kept=2)
+    try:
+        def write_plain(path: Path) -> None:
+            path.write_text('{"vehicle_sil_timeline": 3}\n', encoding="utf-8")
+
+        def make_summary(run_id: str, status: str) -> dict:
+            return {
+                "run_id": run_id,
+                "timeline_url": f"api/timeline/{run_id}",
+                "file": "sim.yaml",
+                "variant": None,
+                "scenario": None,
+                "scenario_name": None,
+                "case": None,
+                "params": None,
+                "status": status,
+                "started_at": "2026-01-01T00:00:00.000Z",
+                "ended_at": "2026-01-01T00:00:01.000Z",
+                "ended_sim_ms": 100,
+                "has_can_log": False,
+            }
+
+        # Unusable finish is not retained.
+        p0 = timelines.new_file()
+        write_plain(p0)
+        assert timelines.finish("r0", p0, False, "sim.yaml", summary=make_summary("r0", "ended")) is False
+        assert timelines.summaries() == []
+
+        # Keep r1 (failed), r2 (passed); adding r3 (ended) evicts r2 (passing) before r1 (failed).
+        p1 = timelines.new_file()
+        write_plain(p1)
+        assert timelines.finish("r1", p1, True, "sim.yaml", failed=True, summary=make_summary("r1", "failed")) is True
+
+        p2 = timelines.new_file()
+        write_plain(p2)
+        assert timelines.finish("r2", p2, True, "sim.yaml", failed=False, summary=make_summary("r2", "passed")) is True
+
+        p3 = timelines.new_file()
+        write_plain(p3)
+        assert timelines.finish("r3", p3, True, "sim.yaml", failed=False, summary=make_summary("r3", "ended")) is True
+        assert [s["run_id"] for s in timelines.summaries()] == ["r1", "r3"]
+
+        # Backward compatibility: finish(..., summary=None) keeps file in ready without adding a malformed summary.
+        p4 = timelines.new_file()
+        write_plain(p4)
+        assert timelines.finish("r4", p4, True, "sim.yaml") is True
+        assert list(timelines.ready.keys()) == ["r1", "r4"]
+        assert [s["run_id"] for s in timelines.summaries()] == ["r1"]
+
+        timelines.remove_all()
+        assert timelines.summaries() == []
+    finally:
+        timelines.remove_all()
+
+
+
 

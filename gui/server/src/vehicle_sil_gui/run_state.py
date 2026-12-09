@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Literal
 
 from . import __version__, control
 from .allowed import RunFacts
@@ -22,7 +23,7 @@ from .paths import ConfigFile
 from .recording import Recording
 from .refusal import Refused
 from .runtime_protocol import HotDecision
-from .session import Limits, Session
+from .session import Limits, Session, now_iso
 from .variables import AT_MS_MAX, Limits as VariableLimits
 
 # The speed of a run that the GUI protocol starts without one: real time. The launcher's own default (`max`) is for
@@ -63,6 +64,36 @@ def is_failed_run(session: Session) -> bool:
         return True
     scenario = res.get("scenario")
     return isinstance(scenario, dict) and scenario.get("status") == "failed"
+
+
+def retained_timeline_status(session: Session) -> Literal["passed", "failed", "ended"]:
+    if is_failed_run(session):
+        return "failed"
+    if session.scenario is not None and session.scenario_status == "passed":
+        return "passed"
+    return "ended"
+
+
+def build_retained_timeline_summary(session: Session, *, timeline_url: str) -> dict[str, Any]:
+    raw_variant = session.intent.get("variant")
+    variant = raw_variant if isinstance(raw_variant, str) and raw_variant else None
+    raw_params = session.intent.get("params")
+    params = dict(raw_params) if isinstance(raw_params, dict) and raw_params else None
+    return {
+        "run_id": session.id,
+        "timeline_url": timeline_url,
+        "file": session.file,
+        "variant": variant,
+        "scenario": session.scenario,
+        "scenario_name": session.scenario_name,
+        "case": session.scenario_case,
+        "params": params,
+        "status": retained_timeline_status(session),
+        "started_at": session.started_at,
+        "ended_at": session.ended_at if session.ended_at is not None else now_iso(),
+        "ended_sim_ms": session.ended_sim_ms,
+        "has_can_log": False,
+    }
 
 
 def expected_peers(check: object) -> int:
