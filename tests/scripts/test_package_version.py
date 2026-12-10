@@ -16,7 +16,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "scripts" / "package.py"
-PACKAGE_DIR = ROOT / "scripts" / "_package"
 
 if str(PACKAGE.parent) not in sys.path:
     sys.path.insert(0, str(PACKAGE.parent))
@@ -24,12 +23,6 @@ if str(PACKAGE.parent) not in sys.path:
 from _package import common as pkg_common  # noqa: E402
 from _package import templates as pkg_templates  # noqa: E402
 from _package import version as pkg_version  # noqa: E402
-
-
-def read_package_sources() -> str:
-    """Read scripts/package.py and all internal scripts/_package/*.py modules."""
-    paths = [PACKAGE, *sorted(PACKAGE_DIR.glob("*.py"))]
-    return "\n".join(path.read_text(encoding="utf-8") for path in paths)
 
 
 class PackageVersionSyncTest(unittest.TestCase):

@@ -148,12 +148,33 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertLess(srv_steps.index(c_abi_step), srv_steps.index(srv_step))
         self.assertIn("--with-contract", srv_step["run"])
 
-        # python job needs changes and passes --require-can-log; non-filtered runs enable unit test batching.
+        # python job needs changes, checks repo rules unconditionally, fast-paths docs-only PRs, and passes --require-can-log;
+        # non-filtered runs enable unit test batching.
+        self.assertEqual(JOBS["changes"]["outputs"]["ctest_filter"], "${{ steps.look.outputs.ctest_filter }}")
         py_needs = JOBS["python"].get("needs")
         py_needs = [py_needs] if isinstance(py_needs, str) else list(py_needs or [])
         self.assertIn("changes", py_needs)
+        rules_step = next(s for s in JOBS["python"]["steps"] if s.get("name") == "Repository rules")
+        self.assertNotIn("if", rules_step)
+        self.assertIn("python3 scripts/check-repo-rules.py", rules_step["run"])
         py_step = next(s for s in JOBS["python"]["steps"] if s.get("name") == "Python checks")
+        self.assertEqual(
+            py_step["env"]["DOCS_ONLY"],
+            "${{ github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'true' }}",
+        )
+        self.assertIn("--skip-lowest --only schema,template", py_step["run"])
         self.assertIn("--require-can-log", py_step["run"])
+        for job_name in ("linux", "windows"):
+            step = next(s for s in JOBS[job_name]["steps"] if s.get("name") == "Configure, build and test")
+            self.assertEqual(step["env"]["CTEST_FILTER"], "${{ needs.changes.outputs.ctest_filter }}", job_name)
+            self.assertIn('--tests "$CTEST_FILTER"', step["run"], job_name)
+            self.assertIn("-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON", step["run"], job_name)
+            # Batching must only be enabled when CTEST_FILTER is empty (in the else branch).
+            self.assertRegex(
+                step["run"],
+                r'if \[ -n "\$CTEST_FILTER" \]; then\s+extra\+=\(--tests "\$CTEST_FILTER"\)\s+else\s+extra\+=\(--cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON\)\s+fi',
+                job_name,
+            )
 
         # build-deps-grpc stays workflow_dispatch with minimal permissions (packages:write only on publish).
         on_cfg = BUILD_DEPS_GRPC_WORKFLOW.get("on") or BUILD_DEPS_GRPC_WORKFLOW.get(True)

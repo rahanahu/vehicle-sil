@@ -21,7 +21,6 @@ from unittest import mock
 THIS_DIR = Path(__file__).resolve().parent
 ROOT = THIS_DIR.parents[1]
 PACKAGE = ROOT / "scripts" / "package.py"
-PACKAGE_DIR = ROOT / "scripts" / "_package"
 
 for _path in (str(THIS_DIR), str(PACKAGE.parent)):
     if _path not in sys.path:
@@ -34,12 +33,6 @@ from _package import verify as pkg_verify  # noqa: E402
 from _package import version as pkg_version  # noqa: E402
 from test_package_archives import ControlOnlyRequirementsTest  # noqa: E402, F401
 from test_package_version import PackageVersionSyncTest  # noqa: E402, F401
-
-
-def read_package_sources() -> str:
-    """Read scripts/package.py and all internal scripts/_package/*.py modules."""
-    paths = [PACKAGE, *sorted(PACKAGE_DIR.glob("*.py"))]
-    return "\n".join(path.read_text(encoding="utf-8") for path in paths)
 
 
 class PackageWindowsExportTest(unittest.TestCase):
