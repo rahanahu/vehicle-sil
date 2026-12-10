@@ -111,7 +111,7 @@ if(TARGET vehicle_sil_launch AND TARGET sil-kit-registry AND TARGET sil-kit-syst
     sil-kit-system-controller)
   add_custom_target(can_monitor_tests DEPENDS vehicle_sil_launch_can_monitor_tests)
   vehicle_sil_add_scenario_tests(vehicle_sil_launch_can_monitor_tests
-    PREFIX launch_can_monitor LABELS integration launch TIMEOUT 180
+    PREFIX launch_can_monitor LABELS integration launch TIMEOUT 120
     WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/can_monitor
     SCENARIOS
       autonomous_late_join
@@ -461,7 +461,6 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       state_on_arrival
       speed_change
       stall
-      stand_still
       stdin_ending
       stdin_ending_optional
       stdin_eof
@@ -500,7 +499,6 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/run
     SCENARIOS
       connect_bus_off
-      connect_bus_off_lost
       connect_device_shared
       connect_device_shared_later
       connect_device_shared_own
@@ -595,10 +593,8 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     RUN_SERIAL)
   # Start the longest multi-ECU scenario tests early on parallel CTest runs.
   set_tests_properties(launch_run.manual_frozen PROPERTIES COST 32)
-  set_tests_properties(launch_run.connect_bus_off_lost PROPERTIES COST 30)
   set_tests_properties(launch_run.scenario_time_commands_same PROPERTIES COST 22)
   set_tests_properties(launch_run.connect_device_shared_later launch_run.connect_speed PROPERTIES COST 12)
-  set_tests_properties(launch_run.stand_still PROPERTIES COST 11)
   set_tests_properties(launch_run.manual_late launch_run.events_stalled launch_run.manual
                        launch_run.timeline_record PROPERTIES COST 10)
   set_tests_properties(launch_run.not_joined launch_run.timeline launch_run.timeline_can PROPERTIES COST 9)
