@@ -5,13 +5,13 @@ import type { ValueCondition } from './variable-state';
 import {
   Rig,
   alreadyRunning,
-  defaultRuntime,
   pausedState,
   refusal,
   serverAllowed,
   stateEvent,
   summary,
   useFrontHarness,
+  helloMsg,
 } from './testing/front-harness';
 
 describe('the front door: a variable', () => {
@@ -21,11 +21,8 @@ describe('the front door: a variable', () => {
   async function withVariable(state: unknown = stateEvent(1)): Promise<Rig> {
     const rig = await open();
     await rig.deliver(
-      {
-        type: 'hello',
-        vehicle_sil_gui: 5,
+      helloMsg({
         version: '0.7.0',
-        instance: 'x',
         session: {
           ...summary(),
           variables: {
@@ -61,9 +58,7 @@ describe('the front door: a variable', () => {
           },
         },
         allowed: serverAllowed(3, alreadyRunning),
-        replay: null,
-        runtime: defaultRuntime,
-      },
+      }),
       event(state),
       { type: 'synced', run_id: '1', last_seq: null },
     );
@@ -115,11 +110,8 @@ describe('the front door: a variable', () => {
       expect(missing.get().info).toBeNull();
 
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
           session: {
             ...summary(),
             variables: {
@@ -158,9 +150,7 @@ describe('the front door: a variable', () => {
             },
           },
           allowed: serverAllowed(3, alreadyRunning),
-          replay: null,
-          runtime: defaultRuntime,
-        },
+        }),
         event(stateEvent(1)),
         { type: 'synced', run_id: '1', last_seq: null },
       );
@@ -219,16 +209,11 @@ describe('the front door: a variable', () => {
     it("shows a refused write in the view and rejects with the server's code", async () => {
       const rig = await open();
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
           session: summary(),
           allowed: serverAllowed(3, alreadyRunning),
-          replay: null,
-          runtime: defaultRuntime,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: null },
       );
       const variable = rig.front.variable({ peer: 'Engine', name: 'engine.offset' });
@@ -932,9 +917,7 @@ describe('the front door: a variable', () => {
 
       // 3. Server restarts as instance 'y' with the SAME run_id '1'
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
           instance: 'y',
           session: {
@@ -972,9 +955,7 @@ describe('the front door: a variable', () => {
             },
           },
           allowed: serverAllowed(3, alreadyRunning),
-          replay: null,
-          runtime: defaultRuntime,
-        },
+        }),
         event(pausedState(1)),
         { type: 'synced', run_id: '1', last_seq: null },
       );

@@ -3,7 +3,7 @@ import { connect } from '../front';
 import type { Front } from '../front-types';
 import { FakeHttp } from './fake-http';
 import { FakeSocket, FakeWebSockets } from './fake-web-socket';
-import { httpExamples } from './protocol-examples';
+import { buildProtocolExample } from './protocol-fixtures';
 
 // Shared fixtures and fake-server harness for the front-* unit test suites.
 
@@ -127,6 +127,23 @@ export const defaultRuntime = {
   message: null,
 };
 
+/** Builds a WS `hello` frame with sensible defaults for front-* suites. */
+export function helloMsg<T extends Record<string, unknown> = Record<string, never>>(
+  more: T = {} as T,
+) {
+  return {
+    type: 'hello' as const,
+    vehicle_sil_gui: 5,
+    version: '0.1.0',
+    instance: 'x',
+    session: null as unknown,
+    allowed: serverAllowed(1, startOk) as unknown,
+    replay: null as unknown,
+    runtime: defaultRuntime as unknown,
+    ...more,
+  };
+}
+
 export const summary = (more: Record<string, unknown> = {}, id: string | number = '1') => ({
   id: String(id),
   file: 'sim.yaml',
@@ -183,8 +200,8 @@ export function useFrontHarness(): FrontHarness {
   let lastSeq = 0;
   let lastStreamSeq = 0;
 
-  beforeAll(async () => {
-    appAnswerDefault = (await httpExamples()).find((e) => e.name === 'app')?.response;
+  beforeAll(() => {
+    appAnswerDefault = (buildProtocolExample('app') as { response: unknown }).response;
   });
 
   beforeEach(() => {

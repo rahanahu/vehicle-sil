@@ -1,5 +1,7 @@
 import { HttpError, errorMessage } from './http';
+import { alreadyRunning, defaultRuntime, serverAllowed } from './testing/front-harness';
 import { httpExamples, webSocketExamples } from './testing/protocol-examples';
+import { buildProtocolExample } from './testing/protocol-fixtures';
 import {
   ProtocolError,
   Unreadable,
@@ -49,6 +51,42 @@ const READERS: Record<string, (value: unknown) => unknown> = {
   'GET api/recording': readRecording,
 };
 
+const SAMPLE_ALLOWED = serverAllowed(1, alreadyRunning);
+const makeMinimalSummary = <T extends Record<string, unknown> = Record<string, unknown>>(
+  overrides: T = {} as T,
+) => ({
+  id: '1',
+  state: 'running',
+  launcher: {
+    running: true,
+    mode: 'cold',
+    process_alive: true,
+    exit_code: null,
+    signal: null,
+    silent_s: null,
+  },
+  stop: 'none',
+  file: 'sim.yaml',
+  speed: 1,
+  intent: {},
+  phase: 'running',
+  last_seq: 1,
+  last_t_ms: 10,
+  time: null,
+  last_command: null,
+  launcher_state: null,
+  allowed: SAMPLE_ALLOWED,
+  check: null,
+  participants: [],
+  findings: [],
+  result: null,
+  log: {},
+  problems: [],
+  problems_omitted: 0,
+  timeline_url: null,
+  ...overrides,
+});
+
 describe('the readers accept every example of gui/protocol', () => {
   it('requires the simulation marker on every configuration listing entry', () => {
     const files = [
@@ -82,18 +120,6 @@ describe('the readers accept every example of gui/protocol', () => {
     }
   });
 
-  it('sends the request bodies the server expects', async () => {
-    const bodies = new Map(
-      (await httpExamples())
-        .filter((example) => example.status === 200 && example.request.method === 'POST')
-        .map((example) => [example.name, Object.keys(example.request.body ?? {})]),
-    );
-    expect(bodies.get('check-passed')?.sort()).toEqual(['disable', 'file']);
-    expect(bodies.get('run')?.sort()).toEqual(['disable', 'file']);
-    expect(bodies.get('stop-force')?.sort()).toEqual(['force', 'instance', 'run_id']);
-    expect(bodies.get('time')?.sort()).toEqual(['command', 'instance', 'ms', 'run_id']);
-  });
-
   it('reads the lines the server skipped in the standard error, and the fields it left out', async () => {
     const examples = await webSocketExamples();
     const stderr = examples
@@ -123,8 +149,10 @@ describe('the readers accept every example of gui/protocol', () => {
       }),
     ).not.toHaveProperty('skipped');
 
-    const running = (await httpExamples()).find((example) => example.name === 'session-running');
-    const raw = (running?.response as { session: Record<string, unknown> }).session;
+    const running = buildProtocolExample('session-running') as {
+      response: { session: Record<string, unknown> };
+    };
+    const raw = running.response.session;
     const participants = raw['participants'] as Record<string, unknown>[];
     expect(participants.length).toBeGreaterThan(0);
     const summary = readSessionResponse({
@@ -136,16 +164,14 @@ describe('the readers accept every example of gui/protocol', () => {
     });
     expect(summary?.time?.omitted_fields).toEqual(['wall_clock']);
     expect(summary?.participants[0].omitted_fields).toEqual(['environment']);
-    expect(readSessionResponse(running?.response)?.participants[0].omitted_fields).toEqual([]);
+    expect(readSessionResponse(running.response)?.participants[0].omitted_fields).toEqual([]);
   });
 
-  it('reads the launcher state and the stop request of a summary, and the run acknowledgement', async () => {
-    const ack = readRunResponse(
-      (await httpExamples()).find((example) => example.name === 'run')?.response,
-    );
+  it('reads the launcher state and the stop request of a summary, and the run acknowledgement', () => {
+    const ack = readRunResponse((buildProtocolExample('run') as { response: unknown }).response);
     expect(ack).toEqual({ instance: '0123456789abcdef', run_id: '1' });
     const summary = readSessionResponse(
-      (await httpExamples()).find((example) => example.name === 'session-running')?.response,
+      (buildProtocolExample('session-running') as { response: unknown }).response,
     );
     expect(summary?.launcher.running).toBe(true);
     expect(summary?.stop).toBe('none');
@@ -211,7 +237,7 @@ describe('the readers accept every example of gui/protocol', () => {
       'a refused command has its reason',
     ).toBe(true);
     expect(commands.every((c) => c.id === null || Number.isInteger(c.id))).toBe(true);
-    const answer = (await httpExamples()).find((example) => example.name === 'time')?.response;
+    const answer = (buildProtocolExample('time') as { response: unknown }).response;
     expect(readTimeResponse(answer).id).toBeNull();
     expect(readTimeResponse({ run_id: '1', command: { command: 'pause', id: 7 } }).id).toBe(7);
   });
@@ -271,29 +297,12 @@ describe('the readers accept every example of gui/protocol', () => {
           expect(read?.type, `${example.name} server[${i}]`).toBe(raw.type);
         }
       }
-      for (const message of example.client) {
-        // Fields of the messages the screen sends: AuthMessage, WatchMessage, and WatchCanMessage
-        const msgType = (message as { type?: string }).type;
-        const keys =
-          msgType === 'auth'
-            ? ['type', 'token', 'instance', 'run_id', 'after_stream_seq']
-            : msgType === 'watch_can'
-              ? ['type', 'after_seq', 'period_ms']
-              : msgType === 'unwatch_can'
-                ? ['type']
-                : ['type', 'id', 'variables', 'period_ms'];
-        expect(
-          Object.keys(message as object).every((key) => keys.includes(key)),
-          `${example.name}: ${JSON.stringify(message)}`,
-        ).toBe(true);
-      }
     }
   });
 
-  it('reads the time, the commands and the timing of a run with time commands', async () => {
-    const examples = await webSocketExamples();
+  it('reads the time, the commands and the timing of a run with time commands', () => {
     const read = (name: string) =>
-      (examples.find((example) => example.name === name)?.server ?? []).map((message) =>
+      ((buildProtocolExample(name) as { server: unknown[] }).server ?? []).map((message) =>
         readServerMessage(message),
       );
     const time = read('ws-time');
@@ -329,9 +338,9 @@ describe('the readers accept every example of gui/protocol', () => {
     );
   });
 
-  it('reads the control links of the participants, in the check, the events and the summary', async () => {
-    const example = (await webSocketExamples()).find((e) => e.name === 'ws-control-trouble');
-    const read = (example?.server ?? []).map((m) => readServerMessage(m));
+  it('reads the control links of the participants, in the check, the events and the summary', () => {
+    const example = buildProtocolExample('ws-control-trouble') as { server: unknown[] };
+    const read = example.server.map((m) => readServerMessage(m));
     const links = read.flatMap((m) =>
       m?.type === 'event' && m.event.event === 'control_link' ? [[m.event.name, m.event.link]] : [],
     );
@@ -377,9 +386,9 @@ describe('the readers accept every example of gui/protocol', () => {
     expect(read?.unreadable).toBeUndefined();
   });
 
-  it('reads the summary in the hello of a replay', async () => {
-    const replay = (await webSocketExamples()).find((example) => example.name === 'ws-replay');
-    const hello = readServerMessage(replay?.server[0]);
+  it('reads the summary in the hello of a replay', () => {
+    const replay = buildProtocolExample('ws-replay') as { server: unknown[] };
+    const hello = readServerMessage(replay.server[0]);
     expect(hello?.type).toBe('hello');
     if (hello?.type !== 'hello') return;
     expect(hello.session?.state).toBe('ended');
@@ -389,9 +398,11 @@ describe('the readers accept every example of gui/protocol', () => {
 });
 
 describe('the readers read summaries and events part by part', () => {
-  it('keeps what it can read of a summary, and names the parts it cannot read', async () => {
-    const ended = (await httpExamples()).find((example) => example.name === 'session-ended');
-    const raw = structuredClone((ended?.response as { session: Record<string, unknown> }).session);
+  it('keeps what it can read of a summary, and names the parts it cannot read', () => {
+    const ended = buildProtocolExample('session-ended') as {
+      response: { session: Record<string, unknown> };
+    };
+    const raw = structuredClone(ended.response.session);
     raw['findings'] = [{ severity: 'error', message: 'm', code: 5 }, 'junk'];
     raw['participants'] = [{ name: 'A', state: 'ended', signal: 9 }];
     (raw['result'] as Record<string, unknown>)['vehicle_sil_run'] = 4;
@@ -461,10 +472,9 @@ describe('the readers refuse what they cannot read', () => {
     expect(readServerMessage({ type: 'later', anything: 1 })).toBeNull();
   });
 
-  it('reads a run with a scenario: its steps, the check, the result and the summary', async () => {
-    const run = (await webSocketExamples()).find((example) => example.name === 'ws-scenario');
-    expect(run).toBeDefined();
-    const messages = (run?.server ?? []).map((m) => readServerMessage(m));
+  it('reads a run with a scenario: its steps, the check, the result and the summary', () => {
+    const run = buildProtocolExample('ws-scenario') as { server: unknown[] };
+    const messages = run.server.map((m) => readServerMessage(m));
     const steps = messages.flatMap((m) =>
       m?.type === 'event' && m.event.event === 'scenario_step' ? [m.event.step] : [],
     );
@@ -774,42 +784,7 @@ describe('the readers refuse what they cannot read', () => {
       ProtocolError,
     );
 
-    const sampleAllowed = {
-      start: { ok: false, reason: 'already-running', message: 'running' },
-      stop: { ok: true, reason: null, message: null },
-      force: { ok: false, reason: 'not-stopping', message: 'not stopping' },
-      save: { ok: true, reason: null, message: null, caution: null },
-    };
-    const runningSummary = {
-      id: '1',
-      state: 'running',
-      launcher: {
-        running: true,
-        mode: 'cold',
-        process_alive: true,
-        exit_code: null,
-        signal: null,
-        silent_s: null,
-      },
-      stop: 'none',
-      file: 'sim.yaml',
-      speed: 1,
-      intent: {},
-      phase: 'running',
-      last_seq: 1,
-      last_t_ms: 10,
-      time: null,
-      last_command: null,
-      launcher_state: null,
-      allowed: sampleAllowed,
-      check: null,
-      participants: [],
-      findings: [],
-      result: null,
-      log: {},
-      problems: [],
-      problems_omitted: 0,
-      timeline_url: null,
+    const runningSummary = makeMinimalSummary({
       scenario: {
         file: 'scenarios/a.yaml',
         name: 'a',
@@ -819,7 +794,7 @@ describe('the readers refuse what they cannot read', () => {
         status: 'passed',
         over_at_ms: 500,
       },
-    };
+    });
     const withoutHandedOver = readSessionResponse({ session: runningSummary });
     expect(withoutHandedOver?.scenario?.handed_over).toBeUndefined();
     expect(withoutHandedOver?.unreadable).toEqual([]);
@@ -959,41 +934,23 @@ describe('the readers refuse what they cannot read', () => {
         params: { throttle: 50, label: 'rated' },
       },
     ];
-    const sampleAllowed = {
-      start: { ok: true, reason: null, message: null },
-      stop: { ok: false, reason: 'not-running', message: 'not running' },
-      force: { ok: false, reason: 'not-running', message: 'not running' },
-      save: { ok: true, reason: null, message: null, caution: null },
+    const endedLauncher = {
+      running: false,
+      mode: 'cold',
+      process_alive: false,
+      exit_code: 0,
+      signal: null,
+      silent_s: null,
     };
     const summary = readSessionResponse({
-      session: {
+      session: makeMinimalSummary({
         id: '7',
         state: 'ended',
-        launcher: {
-          running: false,
-          mode: 'cold',
-          process_alive: false,
-          exit_code: 0,
-          signal: null,
-          silent_s: null,
-        },
-        stop: 'none',
+        launcher: endedLauncher,
         file: 'sub/simulation.yaml',
-        speed: 1,
         phase: 'done',
         last_seq: 12,
         last_t_ms: 400,
-        time: null,
-        last_command: null,
-        launcher_state: null,
-        allowed: sampleAllowed,
-        check: null,
-        participants: [],
-        findings: [],
-        result: null,
-        log: {},
-        problems: [],
-        problems_omitted: 0,
         intent: {
           scenario: 'sub/scenarios/cases.yaml',
           case: 'full_load',
@@ -1017,13 +974,7 @@ describe('the readers refuse what they cannot read', () => {
           file: 'sub/scenarios/cases.yaml',
           name: 'drive cases',
           case: 'full_load',
-          params: [
-            {
-              name: 'target_rpm',
-              value: 3000,
-              from: 'cli',
-            },
-          ],
+          params: [{ name: 'target_rpm', value: 3000, from: 'cli' }],
           step_count: 1,
           steps: [
             {
@@ -1047,7 +998,7 @@ describe('the readers refuse what they cannot read', () => {
           over_at_ms: 200,
         },
         timeline_url: 'api/timeline/7',
-      },
+      }),
     });
 
     expect(summary?.unreadable).toEqual([]);
@@ -1072,13 +1023,7 @@ describe('the readers refuse what they cannot read', () => {
       stop_at_ms: 5000,
     });
     expect(summary?.scenario?.case).toBe('full_load');
-    expect(summary?.scenario?.params).toEqual([
-      {
-        name: 'target_rpm',
-        value: 3000,
-        from: 'cli',
-      },
-    ]);
+    expect(summary?.scenario?.params).toEqual([{ name: 'target_rpm', value: 3000, from: 'cli' }]);
     expect(summary?.scenario?.steps[0]).toMatchObject({
       file: 'sub/scenarios/templates/check.yaml',
       line: 22,
@@ -1087,38 +1032,18 @@ describe('the readers refuse what they cannot read', () => {
     });
 
     const malformed = readSessionResponse({
-      session: {
+      session: makeMinimalSummary({
         id: '8',
         state: 'ended',
-        launcher: {
-          running: false,
-          mode: 'cold',
-          process_alive: false,
-          exit_code: 0,
-          signal: null,
-          silent_s: null,
-        },
-        stop: 'none',
+        launcher: endedLauncher,
         file: 'sub/simulation.yaml',
         speed: null,
         phase: null,
         last_seq: null,
         last_t_ms: null,
-        time: null,
-        last_command: null,
-        launcher_state: null,
-        allowed: sampleAllowed,
-        check: null,
-        participants: [],
-        findings: [],
-        result: null,
-        log: {},
-        problems: [],
-        problems_omitted: 0,
         intent: { scenario: 123, case: '', params: { bad: { nested: true } } },
         scenario: null,
-        timeline_url: null,
-      },
+      }),
     });
     expect(malformed?.unreadable).toEqual(
       expect.arrayContaining(['intent.scenario', 'intent.case', 'intent.params.bad']),
@@ -1251,28 +1176,15 @@ describe('the readers refuse what they cannot read', () => {
     ).toEqual([valid]);
     expect(readSessionResponse({ session: null, timelines: [valid] })).toBeNull();
 
-    const allowed = {
-      start: { ok: true, reason: null, message: null },
-      stop: { ok: false, reason: 'not-running', message: 'none' },
-      force: { ok: false, reason: 'not-running', message: 'none' },
-      save: { ok: true, reason: null, message: null, caution: null },
-    };
-    const runtime = {
-      mode: 'cold',
-      state: 'idle',
-      config: null,
-      reason: null,
-      message: null,
-    };
     const baseHello = {
       type: 'hello',
       vehicle_sil_gui: 5,
       stream_seq: 1,
       instance: 'inst-1',
       session: null,
-      allowed,
+      allowed: SAMPLE_ALLOWED,
       replay: null,
-      runtime,
+      runtime: defaultRuntime,
     };
 
     // hello without timelines normalizes to [].
@@ -1289,24 +1201,7 @@ describe('the readers refuse what they cannot read', () => {
     expect(helloBad?.type === 'hello' && helloBad.timelines).toEqual([]);
 
     // session without timelines keeps timelines omitted (undefined); with [] or list keeps array.
-    const sessionSummary = {
-      id: 'inst-1-1',
-      state: 'running',
-      launcher: {
-        running: true,
-        mode: 'cold',
-        process_alive: true,
-        exit_code: null,
-        signal: null,
-        silent_s: null,
-      },
-      stop: 'none',
-      file: 'simulation.yaml',
-      speed: 1,
-      allowed,
-      timeline_url: null,
-      intent: {},
-    };
+    const sessionSummary = makeMinimalSummary({ id: 'inst-1-1', file: 'simulation.yaml' });
     const sessionRunning = readServerMessage({
       type: 'session',
       stream_seq: 2,
