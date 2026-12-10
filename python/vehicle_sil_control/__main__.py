@@ -492,11 +492,20 @@ def _print_timeline_window(data: dict[str, Any]) -> None:
                 st_s = av["state"] if av.get("state") is not None else "null"
                 print(f"      {_fmt_num_ms(av['at_ms'])}\t{st_s}")
     ev_block = data.get("events")
-    if ev_block is not None and ev_block.get("total", 0) > 0:
-        trunc = f" (showing {len(ev_block['items'])}/{ev_block['total']})" if ev_block.get("truncated") else ""
-        print(f"  events ({ev_block['total']}){trunc}:")
-        for ev in ev_block["items"]:
-            print(f"    {_fmt_num_ms(ev['at_ms'])}\t{ev['participant']}\t{ev['level']}\t{ev['text']}")
+    if ev_block is not None:
+        if ev_block.get("total", 0) > 0:
+            trunc = f" (showing {len(ev_block['items'])}/{ev_block['total']})" if ev_block.get("truncated") else ""
+            print(f"  events ({ev_block['total']}){trunc}:")
+            for ev in ev_block["items"]:
+                print(f"    {_fmt_num_ms(ev['at_ms'])}\t{ev['participant']}\t{ev['level']}\t{ev['text']}")
+        else:
+            ev_recording = ev_block.get("recording", "unknown")
+            if ev_recording == "disabled":
+                print("  events: recording disabled (0; run with --record-events to capture ECU events)")
+            elif ev_recording == "enabled":
+                print("  events (0, recording enabled):")
+            else:
+                print("  events (0, recording state unknown):")
     can_block = data.get("can_frames")
     if can_block is not None:
         can_items = can_block.get("items", [])

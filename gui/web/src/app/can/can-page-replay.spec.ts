@@ -2194,6 +2194,29 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
     expect(text('can-banner-local-sidecar')).toContain('インラインプレビュー');
     expect(text('can-banner-local-sidecar')).not.toContain('見つかりません');
 
+    // 2c. Standalone local JSON with can_frames: [] and can_log total_frames=50, retained_frames=0, dropped_frames=50
+    // MUST show the local sidecar preview banner (citing 50 frames) and MUST NOT falsely claim 0 frames were recorded.
+    await loadLocalFile(
+      canTimelineDoc({
+        recorded_to_ms: 500,
+        can_log: {
+          format: 1,
+          max_bytes: 1024,
+          total_frames: 50,
+          retained_frames: 0,
+          dropped_frames: 50,
+          untimed_dropped: 0,
+        },
+        can_frames: [],
+      }),
+      'sidecar_evicted_retained_zero.timeline.json',
+    );
+    expect(byId('can-banner-local-sidecar')).not.toBeNull();
+    expect(text('can-banner-local-sidecar')).toContain('50');
+    expect(text('can-banner-local-sidecar')).toContain('.canlog');
+    expect(byId('can-banner-empty-recorded')).toBeNull();
+    expect(byId('can-banner-not-recorded')).toBeNull();
+
     // 3. Control: inline timeline with NO can_log and empty can_frames: [] shows can-banner-empty-recorded, NOT sidecar banner
     await loadLocalFile(canTimelineDoc({ can_frames: [] }), 'empty_inline.timeline.json');
     expect(byId('can-banner-local-sidecar')).toBeNull();

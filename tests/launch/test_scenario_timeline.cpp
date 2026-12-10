@@ -2775,7 +2775,8 @@ TEST_CASE(manual_timeline_record_and_json_format_without_scenario)
     emptyIn.findings.clear();
     const std::string emptyJson = format_timeline_json(emptyIn);
     CHECK(emptyJson.find("  \"scenario\": null,\n  \"recorded_to_ms\": null,\n") != std::string::npos);
-    CHECK(emptyJson.find("\"events\"") == std::string::npos);
+    CHECK(emptyJson.find("\"recording\": {\n    \"events\": false\n  }") != std::string::npos);
+    CHECK(emptyJson.find("\"events\": [") == std::string::npos);
     CHECK(emptyJson.find("\"events_per_participant\"") == std::string::npos);
 }
 
@@ -3235,12 +3236,14 @@ TEST_CASE(timeline_faults_format_and_runner_fault_helpers)
         CHECK_EQ((*parsed)[0].line, std::size_t{12});
         CHECK((*parsed)[0].file == "scen.yaml");
 
-        // Fallback leaves both effective_start_ms and effective_end_ms unset (nullopt) and matched_controllers == 0.
+        // Fallback leaves effective timings and drop counts unset (nullopt) and matched_controllers == 0.
         const auto fb = runner::detail::fallback_fault_runs(entries);
         CHECK_EQ(fb.size(), std::size_t{1});
         CHECK(fb[0].end_reason == runner::FaultEndReason::Aborted);
         CHECK(!fb[0].effective_start_ms.has_value());
         CHECK(!fb[0].effective_end_ms.has_value());
+        CHECK(!fb[0].drop_counts.tx_canceled.has_value());
+        CHECK(!fb[0].drop_counts.rx_suppressed.has_value());
         CHECK_EQ(fb[0].matched_controllers, std::uint64_t{0});
         CHECK(!fb[0].from_report);
 

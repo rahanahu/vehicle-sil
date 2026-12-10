@@ -659,7 +659,11 @@ export class CanPage {
 
   /** リプレイ時の実効 CAN 記録状態（`.canlog` にフレームがあれば `recorded` として扱う）。 */
   protected readonly replayRecordingState = computed(() => {
-    if (this.isServerReplay() && (this.serverRetention()?.retained_frames ?? 0) > 0) {
+    if (
+      this.isServerReplay() &&
+      ((this.serverRetention()?.total_frames ?? 0) > 0 ||
+        (this.serverRetention()?.retained_frames ?? 0) > 0)
+    ) {
       return 'recorded' as const;
     }
     return this.replayModel()?.recordingState ?? 'not-recorded';

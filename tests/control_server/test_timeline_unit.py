@@ -3149,6 +3149,19 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             self.assertIn("0, recording enabled", e_en0.stdout)
             self.assertIn("recording state unknown", e_unk.stdout)
 
+            w_dis = _cli("timeline", "window", str(p_dis), "--from-ms", "0", "--to-ms", "100")
+            w_en0 = _cli("timeline", "window", str(p_en0), "--from-ms", "0", "--to-ms", "100")
+            w_unk = _cli("timeline", "window", str(p_unk), "--from-ms", "0", "--to-ms", "100")
+            w_no_ev = _cli("timeline", "window", str(p_dis), "--from-ms", "0", "--to-ms", "100", "--no-events")
+            self.assertEqual(w_dis.returncode, 0, w_dis.stderr)
+            self.assertEqual(w_en0.returncode, 0, w_en0.stderr)
+            self.assertEqual(w_unk.returncode, 0, w_unk.stderr)
+            self.assertEqual(w_no_ev.returncode, 0, w_no_ev.stderr)
+            self.assertIn("events: recording disabled", w_dis.stdout)
+            self.assertIn("events (0, recording enabled):", w_en0.stdout)
+            self.assertIn("events (0, recording state unknown):", w_unk.stdout)
+            self.assertNotIn("events", w_no_ev.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

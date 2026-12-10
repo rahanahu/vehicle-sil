@@ -443,7 +443,8 @@ std::vector<FaultRun> fallback_fault_runs(const std::vector<config::FaultEntry>&
         r.effective_start_ms = std::nullopt;
         r.effective_end_ms = std::nullopt;
         r.end_reason = FaultEndReason::Aborted;
-        r.drop_counts = {};
+        // Without a valid simulator report, drop counters are unmeasured (distinct from measured 0).
+        r.drop_counts = {std::nullopt, std::nullopt};
         r.matched_controllers = 0;
         r.from_report = false;
         r.line = entry.fault.line;

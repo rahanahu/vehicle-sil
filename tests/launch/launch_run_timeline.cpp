@@ -916,8 +916,13 @@ void timeline_events(const Options& o)
                 exDir);
             expect_code(baseDisc, 0, "engine_disconnect baseline without --record-events");
             const std::string baseDiscText = read_text(exDir / "disc_base.json");
-            require(!contains(baseDiscText, "\"events\"") && !contains(baseDiscText, "\"events_per_participant\""),
-                    "baseline timeline without --record-events omits events keys:\n" + baseDiscText);
+            require(contains(baseDiscText, "\"recording\": {\n    \"events\": false\n  }") &&
+                        !contains(baseDiscText, "  \"events\": [") &&
+                        !contains(baseDiscText, "\"events_per_participant\"") &&
+                        !contains(baseDiscText, "\"events_total\"") &&
+                        !contains(baseDiscText, "\"events_dropped\""),
+                    "baseline timeline without --record-events marks recording.events=false and omits events/limits.events_*:\n" +
+                        baseDiscText);
 
             const Captured evDisc1 = launch(
                 o,
