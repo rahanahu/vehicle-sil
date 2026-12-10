@@ -89,6 +89,10 @@ struct VariableInfo
     /// executable (--describe) fills it (Agent::read_values()); the agent's own schema() leaves it empty.
     /// Empty: not read (the getter threw) or not described. The ECU may set another value in its first step.
     std::optional<Value> initial = std::nullopt;
+    /// Whether the executable's --describe output announced that this variable reports its
+    /// availability. Only --describe readers fill it; Agent::schema() and wire::Hello leave it
+    /// false so wire roundtrips compare equal.
+    bool reports_availability = false;
 
     friend bool operator==(const VariableInfo&, const VariableInfo&) = default;
 };

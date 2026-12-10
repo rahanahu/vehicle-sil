@@ -103,9 +103,12 @@ struct FakePeer
         }
     }
 
+    SimTime last_step_time{};
+
     void step(SimTime now, bool report = true)
     {
         pump();
+        last_step_time = now;
         agent->on_step_begin(now);
         speed += 1.0;
         agent->on_step_end(now);
@@ -116,10 +119,11 @@ struct FakePeer
     }
 
     /// What the transport sends of the agent's availability (after the schema is complete).
-    void report_availability()
+    void report_availability(std::optional<SimTime> time = std::nullopt)
     {
         const auto states = agent->availability();
-        hub.agent_availability(connection, agent->availability_version(), std::vector<Availability>(states.begin(), states.end()));
+        hub.agent_availability(connection, time.value_or(last_step_time), agent->availability_version(),
+                               std::vector<Availability>(states.begin(), states.end()));
     }
 
     void report()
@@ -1310,11 +1314,11 @@ TEST_CASE(control_hub_passes_the_availability_on_and_decides_nothing_by_it)
     // Ignored: an older version, the same states again, a list of another size, another connection.
     const std::uint64_t now = engine.agent->availability_version();
     const States other{Availability::Unknown, Availability::Unknown, Availability::Unknown};
-    hub.agent_availability(engine.connection, now - 1, other);
-    hub.agent_availability(engine.connection, now, got.at(0).states);
-    hub.agent_availability(engine.connection, now + 1, States{Availability::Unknown});
-    hub.agent_availability(engine.connection + 100, now + 1, other);
-    hub.agent_availability(body.connection, 1, other); // nothing of Body reports
+    hub.agent_availability(engine.connection, at(10ms), now - 1, other);
+    hub.agent_availability(engine.connection, at(10ms), now, got.at(0).states);
+    hub.agent_availability(engine.connection, at(10ms), now + 1, States{Availability::Unknown});
+    hub.agent_availability(engine.connection + 100, at(10ms), now + 1, other);
+    hub.agent_availability(body.connection, at(10ms), 1, other); // nothing of Body reports
     CHECK(availability_of(sub->poll(0, 0ms)).empty());
     // A new subscription begins with what the hub has now.
     got = availability_of(hub.subscribe(SubscriptionOptions{.availability = true})->poll(0, 0ms));
@@ -2125,4 +2129,201 @@ TEST_CASE(control_hub_latest_of_include_ended_preserves_final_sample_after_disco
         CHECK_EQ(after_empty_reconnect.size(), std::size_t{1});
         CHECK(!after_empty_reconnect[0].connected && after_empty_reconnect[0].snapshot == nullptr);
     }
+}
+
+TEST_CASE(control_hub_availability_tap_tracks_since_monotonic_time_and_resends)
+{
+    // VariableInfo::reports_availability defaults to false on default and 9-field aggregate init,
+    // and Agent::schema() keeps it false.
+    CHECK(!VariableInfo{}.reports_availability);
+    const VariableInfo aggregate{"x", ValueType::Real, Causality::Input, "", {}, {}, {}, "", {}};
+    CHECK(!aggregate.reports_availability);
+
+    Hub hub;
+    struct TapEvent
+    {
+        std::string participant;
+        std::string incarnation;
+        std::shared_ptr<const AvailabilitySnapshot> snapshot;
+    };
+    std::vector<TapEvent> seen;
+    hub.set_availability_tap([&](const std::string& participant, const std::string& incarnation,
+                                 const std::shared_ptr<const AvailabilitySnapshot>& snapshot) {
+        seen.push_back({participant, incarnation, snapshot});
+    });
+
+    FakePeer engine("Engine", "e1", hub, 256, true);
+    FakePeer body("Body", "b1", hub);
+    auto sub = hub.subscribe(SubscriptionOptions{.availability = true});
+    engine.connect();
+    body.connect();
+    for (const auto& info : engine.agent->schema())
+    {
+        CHECK(!info.reports_availability);
+    }
+
+    // Hello delivers declared availability to subscriptions, but never fires availability_tap_.
+    CHECK(seen.empty());
+    CHECK_EQ(availability_of(sub->poll(0, 0ms)).size(), std::size_t{1});
+
+    // Step 0 live report matching declared states: fires availability_tap_ with since = 0 ms for
+    // reporting variables (level, speed) and nullopt for non-reporting (lamp), without sending a
+    // duplicate AvailabilityUpdate to subscriptions.
+    const States declared{Availability::Unknown, Availability::Active, Availability::Inactive};
+    hub.agent_availability(engine.connection, at(0ms), 0, declared);
+    CHECK_EQ(seen.size(), std::size_t{1});
+    CHECK(seen.back().participant == "Engine");
+    CHECK(seen.back().incarnation == "e1");
+    CHECK(seen.back().snapshot->time == at(0ms));
+    CHECK_EQ(seen.back().snapshot->version, std::uint64_t{0});
+    CHECK(seen.back().snapshot->states == declared);
+    CHECK((seen.back().snapshot->since ==
+           std::vector<std::optional<SimTime>>{at(0ms), std::nullopt, at(0ms)}));
+    CHECK(availability_of(sub->poll(0, 0ms)).empty());
+
+    // Duplicate (time, version) is dropped even if states differ.
+    const States level_active{Availability::Active, Availability::Active, Availability::Inactive};
+    hub.agent_availability(engine.connection, at(0ms), 0, declared);
+    hub.agent_availability(engine.connection, at(0ms), 0, level_active);
+    CHECK_EQ(seen.size(), std::size_t{1});
+    CHECK(availability_of(sub->poll(0, 0ms)).empty());
+
+    // Transition of level at 20 ms preserves speed's since = 0 ms.
+    hub.agent_availability(engine.connection, at(20ms), 1, level_active);
+    CHECK_EQ(seen.size(), std::size_t{2});
+    CHECK(seen.back().snapshot->time == at(20ms));
+    CHECK_EQ(seen.back().snapshot->version, std::uint64_t{1});
+    CHECK(seen.back().snapshot->states == level_active);
+    CHECK((seen.back().snapshot->since ==
+           std::vector<std::optional<SimTime>>{at(20ms), std::nullopt, at(0ms)}));
+    CHECK_EQ(availability_of(sub->poll(0, 0ms)).size(), std::size_t{1});
+
+    // Transition of speed at 500 ms preserves level's since = 20 ms.
+    const States both_active{Availability::Active, Availability::Active, Availability::Active};
+    hub.agent_availability(engine.connection, at(500ms), 2, both_active);
+    CHECK_EQ(seen.size(), std::size_t{3});
+    CHECK(seen.back().snapshot->time == at(500ms));
+    CHECK_EQ(seen.back().snapshot->version, std::uint64_t{2});
+    CHECK((seen.back().snapshot->since ==
+           std::vector<std::optional<SimTime>>{at(20ms), std::nullopt, at(500ms)}));
+    CHECK_EQ(availability_of(sub->poll(0, 0ms)).size(), std::size_t{1});
+
+    // Periodic resend at 1020 ms with unchanged version and states: fires availability_tap_ before
+    // subscription dedup, preserving since = [20 ms, nullopt, 500 ms], and sends no subscription update.
+    hub.agent_availability(engine.connection, at(1020ms), 2, both_active);
+    CHECK_EQ(seen.size(), std::size_t{4});
+    CHECK(seen.back().snapshot->time == at(1020ms));
+    CHECK_EQ(seen.back().snapshot->version, std::uint64_t{2});
+    CHECK(seen.back().snapshot->states == both_active);
+    CHECK((seen.back().snapshot->since ==
+           std::vector<std::optional<SimTime>>{at(20ms), std::nullopt, at(500ms)}));
+    CHECK(availability_of(sub->poll(0, 0ms)).empty());
+
+    // Non-monotonic time guard: earlier time (1000 ms < 1020 ms) is dropped even with higher version,
+    // and must not advance availability_version.
+    const States both_inactive{Availability::Inactive, Availability::Active, Availability::Inactive};
+    hub.agent_availability(engine.connection, at(1000ms), 3, both_inactive);
+    CHECK_EQ(seen.size(), std::size_t{4});
+    CHECK(availability_of(sub->poll(0, 0ms)).empty());
+
+    // Older version at newer time is dropped; current version (2) at newer time (1030 ms) is still accepted.
+    hub.agent_availability(engine.connection, at(1030ms), 1, both_inactive);
+    CHECK_EQ(seen.size(), std::size_t{4});
+    hub.agent_availability(engine.connection, at(1030ms), 2, both_active);
+    CHECK_EQ(seen.size(), std::size_t{5});
+    CHECK(seen.back().snapshot->time == at(1030ms));
+    CHECK((seen.back().snapshot->since ==
+           std::vector<std::optional<SimTime>>{at(20ms), std::nullopt, at(500ms)}));
+
+    // Same time with higher version is accepted and updates since for changed variables only.
+    const States level_inactive{Availability::Inactive, Availability::Active, Availability::Active};
+    hub.agent_availability(engine.connection, at(1030ms), 3, level_inactive);
+    CHECK_EQ(seen.size(), std::size_t{6});
+    CHECK(seen.back().snapshot->time == at(1030ms));
+    CHECK_EQ(seen.back().snapshot->version, std::uint64_t{3});
+    CHECK((seen.back().snapshot->since ==
+           std::vector<std::optional<SimTime>>{at(1030ms), std::nullopt, at(500ms)}));
+    CHECK_EQ(availability_of(sub->poll(0, 0ms)).size(), std::size_t{1});
+
+    // Non-reporting peer is ignored.
+    hub.agent_availability(body.connection, at(1040ms), 0, both_active);
+    CHECK_EQ(seen.size(), std::size_t{6});
+
+    // Clearing the tap stops further notifications.
+    hub.set_availability_tap({});
+    hub.agent_availability(engine.connection, at(1050ms), 4, both_active);
+    CHECK_EQ(seen.size(), std::size_t{6});
+    CHECK_EQ(availability_of(sub->poll(0, 0ms)).size(), std::size_t{1});
+}
+
+TEST_CASE(control_hub_availability_resets_on_disconnect_and_reconnect)
+{
+    Hub hub;
+    std::vector<std::pair<std::string, std::shared_ptr<const AvailabilitySnapshot>>> seen;
+    hub.set_availability_tap([&](const std::string&, const std::string& incarnation,
+                                 const std::shared_ptr<const AvailabilitySnapshot>& snapshot) {
+        seen.emplace_back(incarnation, snapshot);
+    });
+
+    FakePeer engine("Engine", "e1", hub, 256, true);
+    engine.connect();
+    const ConnectionId c1 = engine.connection;
+    const States declared{Availability::Unknown, Availability::Active, Availability::Inactive};
+    const States active{Availability::Active, Availability::Active, Availability::Inactive};
+    hub.agent_availability(c1, at(0ms), 0, declared);
+    hub.agent_availability(c1, at(20ms), 1, active);
+    CHECK_EQ(seen.size(), std::size_t{2});
+    CHECK((seen.back().second->since ==
+           std::vector<std::optional<SimTime>>{at(20ms), std::nullopt, at(0ms)}));
+
+    // Same-incarnation direct link replacement (c2 replaces c1 without prior disconnect):
+    // resets has_live_availability, last_availability_time, and availability_since.
+    engine.connect();
+    const ConnectionId c2 = engine.connection;
+    CHECK(c2 != c1);
+    hub.agent_availability(c1, at(30ms), 2, declared); // replaced connection: ignored
+    CHECK_EQ(seen.size(), std::size_t{2});
+
+    // First report on c2 re-establishes since at c2's first live time (even at earlier time 15 ms).
+    hub.agent_availability(c2, at(15ms), 1, active);
+    CHECK_EQ(seen.size(), std::size_t{3});
+    CHECK(seen.back().first == "e1");
+    CHECK(seen.back().second->time == at(15ms));
+    CHECK((seen.back().second->since ==
+           std::vector<std::optional<SimTime>>{at(15ms), std::nullopt, at(15ms)}));
+
+    // Delayed disconnect of already-replaced c1 must NOT reset c2's live availability state.
+    hub.agent_disconnected(c1);
+    hub.agent_availability(c2, at(1015ms), 1, active);
+    CHECK_EQ(seen.size(), std::size_t{4});
+    CHECK((seen.back().second->since ==
+           std::vector<std::optional<SimTime>>{at(15ms), std::nullopt, at(15ms)}));
+
+    // Disconnect of active connection c2 resets state; subsequent same-incarnation reconnect c3
+    // must re-seed since from c3's first live report.
+    hub.agent_disconnected(c2);
+    hub.agent_availability(c2, at(1020ms), 2, declared); // disconnected: ignored
+    CHECK_EQ(seen.size(), std::size_t{4});
+    engine.connect();
+    const ConnectionId c3 = engine.connection;
+    hub.agent_availability(c3, at(50ms), 1, active);
+    CHECK_EQ(seen.size(), std::size_t{5});
+    CHECK((seen.back().second->since ==
+           std::vector<std::optional<SimTime>>{at(50ms), std::nullopt, at(50ms)}));
+
+    // New incarnation replaces connected e1: resets version, live flag, time, and since.
+    FakePeer engine_v2("Engine", "e2", hub, 256, true);
+    engine_v2.connect();
+    CHECK_EQ(seen.size(), std::size_t{5}); // Hello does not fire availability_tap_
+    hub.agent_availability(c3, at(60ms), 2, declared); // old incarnation: ignored
+    CHECK_EQ(seen.size(), std::size_t{5});
+    hub.agent_availability(engine_v2.connection, at(0ms), 0, declared);
+    CHECK_EQ(seen.size(), std::size_t{6});
+    CHECK(seen.back().first == "e2");
+    CHECK(seen.back().second->time == at(0ms));
+    CHECK_EQ(seen.back().second->version, std::uint64_t{0});
+    CHECK((seen.back().second->since ==
+           std::vector<std::optional<SimTime>>{at(0ms), std::nullopt, at(0ms)}));
+
+    hub.set_availability_tap({});
 }
