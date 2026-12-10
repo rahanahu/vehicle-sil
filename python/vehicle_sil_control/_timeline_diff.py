@@ -356,6 +356,16 @@ def _diff_step_conditions(
                 "after_actual": cb.get("actual"),
                 "before_sample_ms": None,
                 "after_sample_ms": cb.get("sample_ms"),
+                "before_expected_availability": None,
+                "after_expected_availability": cb.get("expected_availability"),
+                "before_actual_availability": None,
+                "after_actual_availability": cb.get("actual_availability"),
+                "before_availability_ms": None,
+                "after_availability_ms": cb.get("availability_ms"),
+                "before_availability_since_ms": None,
+                "after_availability_since_ms": cb.get("availability_since_ms"),
+                "before_availability_reason": None,
+                "after_availability_reason": cb.get("availability_reason"),
                 "before_compared": None,
                 "after_compared": _clone_json(cb["compared"]) if cb.get("compared") else None,
             })
@@ -371,6 +381,16 @@ def _diff_step_conditions(
                 "after_actual": None,
                 "before_sample_ms": ca.get("sample_ms"),
                 "after_sample_ms": None,
+                "before_expected_availability": ca.get("expected_availability"),
+                "after_expected_availability": None,
+                "before_actual_availability": ca.get("actual_availability"),
+                "after_actual_availability": None,
+                "before_availability_ms": ca.get("availability_ms"),
+                "after_availability_ms": None,
+                "before_availability_since_ms": ca.get("availability_since_ms"),
+                "after_availability_since_ms": None,
+                "before_availability_reason": ca.get("availability_reason"),
+                "after_availability_reason": None,
                 "before_compared": _clone_json(ca["compared"]) if ca.get("compared") else None,
                 "after_compared": None,
             })
@@ -388,6 +408,22 @@ def _diff_step_conditions(
             ms_ok, _, _ = _values_close(ca.get("sample_ms"), cb.get("sample_ms"), atol=atol, rtol=rtol)
             if not ms_ok:
                 changed_fields.add("sample_ms")
+            if ca.get("expected_availability") != cb.get("expected_availability"):
+                changed_fields.add("expected_availability")
+            if ca.get("actual_availability") != cb.get("actual_availability"):
+                changed_fields.add("actual_availability")
+            av_ms_ok, _, _ = _values_close(
+                ca.get("availability_ms"), cb.get("availability_ms"), atol=atol, rtol=rtol
+            )
+            if not av_ms_ok:
+                changed_fields.add("availability_ms")
+            av_since_ok, _, _ = _values_close(
+                ca.get("availability_since_ms"), cb.get("availability_since_ms"), atol=atol, rtol=rtol
+            )
+            if not av_since_ok:
+                changed_fields.add("availability_since_ms")
+            if ca.get("availability_reason") != cb.get("availability_reason"):
+                changed_fields.add("availability_reason")
             cmp_a = ca.get("compared") or None
             cmp_b = cb.get("compared") or None
             if not _compared_equal(cmp_a, cmp_b, atol=atol, rtol=rtol):
@@ -405,6 +441,16 @@ def _diff_step_conditions(
                     "after_actual": cb.get("actual"),
                     "before_sample_ms": ca.get("sample_ms"),
                     "after_sample_ms": cb.get("sample_ms"),
+                    "before_expected_availability": ca.get("expected_availability"),
+                    "after_expected_availability": cb.get("expected_availability"),
+                    "before_actual_availability": ca.get("actual_availability"),
+                    "after_actual_availability": cb.get("actual_availability"),
+                    "before_availability_ms": ca.get("availability_ms"),
+                    "after_availability_ms": cb.get("availability_ms"),
+                    "before_availability_since_ms": ca.get("availability_since_ms"),
+                    "after_availability_since_ms": cb.get("availability_since_ms"),
+                    "before_availability_reason": ca.get("availability_reason"),
+                    "after_availability_reason": cb.get("availability_reason"),
                     "before_compared": _clone_json(cmp_a) if cmp_a is not None else None,
                     "after_compared": _clone_json(cmp_b) if cmp_b is not None else None,
                 })
@@ -984,6 +1030,72 @@ def _diff_timeline_pair_with_reasons(
 
     diverged.sort(key=lambda d: (d["first_divergence_ms"], d["variable"], d["source"]))
 
+    # I/O availability history comparison over [0, common_end_ms] (symmetric with variable selection).
+    avail_diverged: list[dict[str, Any]] = []
+    for var_name in common_variables:
+        sa_sampled = before._series_map.get((var_name, "sampled"))
+        sb_sampled = after._series_map.get((var_name, "sampled"))
+        has_a = sa_sampled is not None and sa_sampled.availability_times is not None
+        has_b = sb_sampled is not None and sb_sampled.availability_times is not None
+        if not has_a and not has_b:
+            continue
+
+        av_ts_set: set[float] = {0.0, common_end_ms}
+        if has_a:
+            assert sa_sampled is not None and sa_sampled.availability_times is not None
+            av_hi_a = bisect.bisect_right(sa_sampled.availability_times, common_end_ms)
+            for i in range(av_hi_a):
+                av_ts_set.add(sa_sampled.availability_times[i])
+            transitions_before = av_hi_a
+        else:
+            transitions_before = 0
+        if has_b:
+            assert sb_sampled is not None and sb_sampled.availability_times is not None
+            av_hi_b = bisect.bisect_right(sb_sampled.availability_times, common_end_ms)
+            for i in range(av_hi_b):
+                av_ts_set.add(sb_sampled.availability_times[i])
+            transitions_after = av_hi_b
+        else:
+            transitions_after = 0
+
+        for g in before._avail_gaps_by_var.get(var_name, ()):
+            if 0.0 <= g.from_ms <= common_end_ms:
+                av_ts_set.add(g.from_ms)
+            if g.before_ms is not None and 0.0 <= g.before_ms <= common_end_ms:
+                av_ts_set.add(g.before_ms)
+        for g in after._avail_gaps_by_var.get(var_name, ()):
+            if 0.0 <= g.from_ms <= common_end_ms:
+                av_ts_set.add(g.from_ms)
+            if g.before_ms is not None and 0.0 <= g.before_ms <= common_end_ms:
+                av_ts_set.add(g.before_ms)
+
+        av_first_div: float | None = None
+        av_before_first: str | None = None
+        av_after_first: str | None = None
+        for t_val in sorted(av_ts_set):
+            if t_val < 0.0 or t_val > common_end_ms:
+                continue
+            st_a = before.availability_at(var_name, t_val)
+            st_b = after.availability_at(var_name, t_val)
+            if st_a != st_b:
+                av_first_div = t_val
+                av_before_first = st_a
+                av_after_first = st_b
+                break
+        if av_first_div is not None:
+            avail_diverged.append({
+                "variable": var_name,
+                "first_divergence_ms": av_first_div,
+                "before_at_first": av_before_first,
+                "after_at_first": av_after_first,
+                "final_before": before.availability_at(var_name, common_end_ms),
+                "final_after": after.availability_at(var_name, common_end_ms),
+                "transitions_before": transitions_before,
+                "transitions_after": transitions_after,
+            })
+
+    avail_diverged.sort(key=lambda d: (d["first_divergence_ms"], d["variable"]))
+
     # Event differences within [0, common_end_ms].
     part_filter = normalize_filter(participants, "participants")
     ev_a = [
@@ -1157,6 +1269,7 @@ def _diff_timeline_pair_with_reasons(
         and not added_variables
         and not removed_variables
         and not diverged
+        and not avail_diverged
         and ev_diff_total == 0
         and can_diff_total == 0
         and not can_scan_limited
@@ -1182,6 +1295,12 @@ def _diff_timeline_pair_with_reasons(
             "total": len(diverged),
             "limit": max_variables,
             "truncated": len(diverged) > max_variables,
+        },
+        "availability": {
+            "items": avail_diverged[:max_variables],
+            "total": len(avail_diverged),
+            "limit": max_variables,
+            "truncated": len(avail_diverged) > max_variables,
         },
         "events": {
             "only_before": ev_only_before[:max_events],

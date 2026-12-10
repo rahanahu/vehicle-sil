@@ -5,11 +5,11 @@ import {
   formatCanIdHex,
   groupEventsByTime,
 } from './events-can.ts';
-import { compareText, fmtValue, stepDisplayLine, stepFile } from './format.ts';
+import { conditionText, fmtValue, stepDisplayLine, stepFile } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { sameStartGroups } from './layout.ts';
-import { gapOf, participantOf, readFaults, readSeries } from './reader.ts';
+import { availabilityGapsOf, gapOf, participantOf, readFaults, readSeries } from './reader.ts';
 import {
   KNOWN,
   compareTarget,
@@ -100,6 +100,18 @@ export function failureOf(
         : isObject(wc) && Array.isArray(wc.compare)
           ? wc.compare
           : null;
+      const expectedAvailability = (nonEmptyString(c.expected_availability) ??
+        (isObject(wc)
+          ? nonEmptyString(wc.availability)
+          : null)) as FailureConditionModel['expectedAvailability'];
+      const actualAvailability = nonEmptyString(
+        c.actual_availability,
+      ) as FailureConditionModel['actualAvailability'];
+      const availabilityMs = isNum(c.availability_ms) ? c.availability_ms : null;
+      const availabilitySinceMs = isNum(c.availability_since_ms) ? c.availability_since_ms : null;
+      const availabilityReason = nonEmptyString(
+        c.availability_reason,
+      ) as FailureConditionModel['availabilityReason'];
       const actualVal = ('actual' in c ? c.actual : c.value) as ScalarValue;
       const compared = (Array.isArray(c.compared) ? c.compared : [])
         .filter((rhs) => isObject(rhs))
@@ -114,9 +126,13 @@ export function failureOf(
             sampleMs: isNum(rhs['sample_ms']) ? rhs['sample_ms'] : null,
           };
         });
+      const condCompareText =
+        compareArr || expectedAvailability
+          ? conditionText(compareArr ?? [], expectedAvailability, info && info.info, tr)
+          : null;
       const entry: FailureConditionModel = {
         variable,
-        compare: compareArr ? compareText(compareArr, info && info.info, tr) : null,
+        compare: condCompareText || null,
         value: actualVal,
         valueText:
           actualVal === null || actualVal === undefined
@@ -125,6 +141,19 @@ export function failureOf(
         sampleMs: isNum(c.sample_ms) ? c.sample_ms : null,
         mode: isObject(step.watch) ? step.watch.mode : null,
       };
+      if (
+        expectedAvailability !== null ||
+        actualAvailability !== null ||
+        availabilityMs !== null ||
+        availabilitySinceMs !== null ||
+        availabilityReason !== null
+      ) {
+        entry.expectedAvailability = expectedAvailability;
+        entry.actualAvailability = actualAvailability;
+        entry.availabilityMs = availabilityMs;
+        entry.availabilitySinceMs = availabilitySinceMs;
+        entry.availabilityReason = availabilityReason;
+      }
       if (compared.length) entry.compared = compared;
       return entry;
     });
@@ -220,6 +249,7 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
       lines: [],
       marks: [],
       gaps: {},
+      availabilityGaps: availabilityGapsOf(tl.limits, info.name),
       failing: false,
     };
     vars.push(v);
@@ -278,15 +308,49 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
 
   const failure = failureOf(tl, byName, tr);
   if (failure) {
-    for (const c of failure.conditions) {
+    const stepFail = stepFailureOf(failure.step);
+    const rawFailed =
+      stepFail && Array.isArray(stepFail.conditions)
+        ? stepFail.conditions.filter((fc): fc is RawFailedCondition => isObject(fc))
+        : [];
+    const watchConds =
+      isObject(failure.step?.watch) && Array.isArray(failure.step.watch.conditions)
+        ? failure.step.watch.conditions
+        : [];
+    failure.conditions.forEach((c, idx) => {
       if (typeof c.variable === 'string') {
         const v = varOf(c.variable);
         v.failing = true;
+        const fc = rawFailed[idx];
+        const wc =
+          isObject(fc) && typeof fc.condition === 'number' ? watchConds[fc.condition] : null;
+        const compareItems =
+          isObject(fc) && Array.isArray(fc.expected)
+            ? fc.expected
+            : isObject(wc) && Array.isArray(wc.compare)
+              ? wc.compare
+              : [];
+        let markText = c.valueText;
+        if (typeof c.expectedAvailability === 'string') {
+          const avText = tr('readout.availability', {
+            state: c.actualAvailability ?? tr('readout.availabilityNone'),
+          });
+          if (compareItems.length === 0) {
+            markText = avText;
+          } else {
+            const valPart = c.valueText ?? tr('mark.noValue');
+            const sep = tr('conditions.comparedSep');
+            markText =
+              c.availabilityReason !== null && c.availabilityReason !== undefined
+                ? `${avText}${sep}${valPart}`
+                : `${valPart}${sep}${avText}`;
+          }
+        }
         v.marks.push({
           kind: 'condition',
-          at: c.sampleMs ?? failure.at,
+          at: c.sampleMs ?? c.availabilityMs ?? failure.at,
           value: c.value,
-          text: c.valueText,
+          text: markText,
         });
       }
       if (Array.isArray(c.compared)) {
@@ -314,7 +378,7 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
           }
         }
       }
-    }
+    });
     for (const w of failure.writes) {
       if (typeof w.variable !== 'string') continue;
       const v = varOf(w.variable);
@@ -351,8 +415,12 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
   for (const l of lines)
     for (const tVal of [l.from_ms, l.to_ms]) if (isNum(tVal)) end = Math.max(end, tVal);
   for (const v of vars) {
-    for (const s of [v.written, v.sampled])
+    for (const s of [v.written, v.sampled]) {
       if (s && s.t.length) end = Math.max(end, s.t[s.t.length - 1]);
+      if (s && Array.isArray(s.availability) && s.availability.length) {
+        end = Math.max(end, s.availability[s.availability.length - 1].at_ms);
+      }
+    }
   }
   if (failure && isNum(failure.at)) end = Math.max(end, failure.at);
   const margin = Math.max(timeStep ?? 0, end * 0.04, end > 0 ? 0 : 10);

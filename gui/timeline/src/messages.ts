@@ -43,6 +43,7 @@ const en: MessageDictionary = {
 
   // --- what the page says about parts it does not draw
   'compare.and': ' and ',
+  'compare.availability': ({ state }) => `availability ${state}`,
   'type.real': 'a number',
   'type.integer': 'an integer',
   'type.bool': 'true or false',
@@ -73,6 +74,9 @@ const en: MessageDictionary = {
   // --- the read-out beside a lane, and the states of sent values
   'word.sent': 'sent',
   'word.seen': 'seen',
+  'word.availability': 'availability',
+  'readout.availability': ({ state }) => `availability ${state}`,
+  'readout.availabilityNone': 'unobserved',
   'readout.missing': ({ word }) => `${word}: values dropped at the file's limits`,
   'readout.wrongType': ({ word }) => `${word}: a value that is not of the type (see the note)`,
   'readout.value': ({ word, value }) => `${word} ${value}`,
@@ -223,6 +227,20 @@ const en: MessageDictionary = {
   'conditions.sampleOf': ({ at }) => ` (sample of ${at})`,
   'conditions.noSample': 'no sample came in the interval',
   'conditions.noValue': 'it had no value yet',
+  'conditions.availTimes': ({ since, seen }) => `since ${since}, last seen at ${seen}`,
+  'conditions.availSince': ({ since }) => `since ${since}`,
+  'conditions.availSeenAt': ({ seen }) => `last seen at ${seen}`,
+  'conditions.availWas': ({ state, times }) =>
+    times ? `availability was ${state} (${times})` : `availability was ${state}`,
+  'conditions.availNoValueSince': ({ state, times }) =>
+    times
+      ? `availability was ${state} (${times}), but no value sample arrived after it became ${state}`
+      : `availability was ${state}, but no value sample arrived after it became ${state}`,
+  'conditions.availNotReported': 'availability is not reported by the ECU',
+  'conditions.availNoSampleYet': 'availability was not reported yet',
+  'conditions.availNoSampleInWindow': 'no availability report arrived in the interval',
+  'conditions.availDisconnected': 'participant was disconnected',
+  'conditions.availSep': '; ',
   'conditions.while': '; while ',
   'conditions.comparedSep': ', ',
   'conditions.comparedValue': ({ value }) => ` was ${value}`,
@@ -581,6 +599,7 @@ const ja: MessageDictionary = {
 
   // --- 描かない部分について
   'compare.and': ' かつ ',
+  'compare.availability': ({ state }) => `利用状態 ${state}`,
   'type.real': '数',
   'type.integer': '整数',
   'type.bool': 'true か false',
@@ -609,6 +628,9 @@ const ja: MessageDictionary = {
   // --- 段の横の読み値と、送った値の状態
   'word.sent': '送った値',
   'word.seen': '見た値',
+  'word.availability': '利用状態',
+  'readout.availability': ({ state }) => `利用状態 ${state}`,
+  'readout.availabilityNone': '未観測',
   'readout.missing': ({ word }) => `${word}: ファイルの上限で捨てた値`,
   'readout.wrongType': ({ word }) => `${word}: 型に合わない値（注記を見てください）`,
   'readout.value': ({ word, value }) => `${word} ${value}`,
@@ -755,6 +777,20 @@ const ja: MessageDictionary = {
   'conditions.sampleOf': ({ at }) => `（${at} のサンプル）`,
   'conditions.noSample': '区間の中にサンプルが来なかった',
   'conditions.noValue': 'まだ値がなかった',
+  'conditions.availTimes': ({ since, seen }) => `${since} から、最終確認 ${seen}`,
+  'conditions.availSince': ({ since }) => `${since} から`,
+  'conditions.availSeenAt': ({ seen }) => `最終確認 ${seen}`,
+  'conditions.availWas': ({ state, times }) =>
+    times ? `利用状態は ${state}（${times}）` : `利用状態は ${state}`,
+  'conditions.availNoValueSince': ({ state, times }) =>
+    times
+      ? `利用状態は ${state}（${times}）だが、遷移後の値サンプルがまだない`
+      : `利用状態は ${state} だが、遷移後の値サンプルがまだない`,
+  'conditions.availNotReported': 'ECU が利用状態を報告していない',
+  'conditions.availNoSampleYet': '利用状態がまだ報告されていない',
+  'conditions.availNoSampleInWindow': '区間の中に利用状態の報告が来なかった',
+  'conditions.availDisconnected': 'participant が切断された',
+  'conditions.availSep': '。',
   'conditions.while': '。比較対象の ',
   'conditions.comparedSep': '、',
   'conditions.comparedValue': ({ value }) => ` は ${value}`,

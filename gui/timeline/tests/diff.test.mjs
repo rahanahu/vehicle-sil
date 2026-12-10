@@ -376,4 +376,42 @@ test('diffTimelines matches Python Timeline.end_ms when recorded_to_ms is null (
   const evDiff = diffTimelines(evA, evB);
   assert.equal(evDiff.identical, true);
   assert.equal(evDiff.commonEndMs, 40);
+
+  // 4. Series availability timestamps extend end_ms when recorded_to_ms is null.
+  const avA = minimalTimeline({
+    recorded_to_ms: null,
+    variables: [{ name: 'E.x', type: 'real', recorded: true, written: false, watched: false }],
+    series: [
+      {
+        variable: 'E.x',
+        source: 'sampled',
+        points: [[0, 0]],
+        availability: [
+          { at_ms: 0, state: 'unknown' },
+          { at_ms: 20, state: 'active' },
+        ],
+      },
+    ],
+  });
+  const avB = minimalTimeline({
+    recorded_to_ms: null,
+    variables: [{ name: 'E.x', type: 'real', recorded: true, written: false, watched: false }],
+    series: [
+      {
+        variable: 'E.x',
+        source: 'sampled',
+        points: [[0, 0]],
+        availability: [
+          { at_ms: 0, state: 'unknown' },
+          { at_ms: 40, state: 'active' },
+        ],
+      },
+    ],
+  });
+  const avDiff = diffTimelines(avA, avB);
+  assert.equal(avDiff.identical, false);
+  assert.equal(avDiff.commonEndMs, 20);
+  assert.equal(avDiff.endTimeDiffMs, 20);
+  assert.equal(avDiff.availability.total, 1);
+  assert.equal(avDiff.availability.items[0].firstDivergenceMs, 20);
 });

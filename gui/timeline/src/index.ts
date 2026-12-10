@@ -56,7 +56,7 @@ import {
 } from './layout.ts';
 import { LANGUAGES, MESSAGES } from './messages.ts';
 import { buildModel, modelMetadata, variableChangedNear } from './model.ts';
-import { readFaults, readTimeline } from './reader.ts';
+import { availabilityAt, readFaults, readTimeline } from './reader.ts';
 import { FORMAT, KNOWN } from './types.ts';
 
 export type {
@@ -65,6 +65,10 @@ export type {
   EcuEventFilterOptions,
   J1939Decoded,
   ReadTimelineResult,
+  TimelineAvailabilityDiff,
+  TimelineAvailabilityGap,
+  TimelineAvailabilityReason,
+  TimelineAvailabilityState,
   TimelineBandSlice,
   TimelineCallStackFrame,
   TimelineCanDiffEntry,
@@ -75,6 +79,7 @@ export type {
   TimelineDiffResult,
   TimelineDiscreteBandSlice,
   TimelineDocument,
+  TimelineDocumentAvailabilityEntry,
   TimelineDocumentCanEvidence,
   TimelineDocumentCanEvidenceSignal,
   TimelineDocumentCanFrame,
@@ -91,6 +96,7 @@ export type {
   TimelineDocumentVariable,
   TimelineDocumentWatch,
   TimelineDocumentWatchCondition,
+  TimelineDroppedAvailability,
   TimelineDroppedCan,
   TimelineDroppedEvents,
   TimelineDroppedSeries,
@@ -187,6 +193,7 @@ const api: Record<string, unknown> & { Element?: TimelineElementConstructor } = 
   stateBandLayout,
   decimate,
   valueAt,
+  availabilityAt,
   readoutText,
   writeWords,
   laneRange,
@@ -234,6 +241,7 @@ export {
   buildModel,
   modelMetadata,
   valueAt,
+  availabilityAt,
   isFaultActiveAt,
   decodeJ1939Id,
   filterCanFrames,
