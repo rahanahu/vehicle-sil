@@ -1034,8 +1034,14 @@ def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
                     f"{sd['after_status']}@{_fmt_num_ms(after_at_disp)}{extra_s}"
                 )
                 if text_changed:
-                    print(f"    before ({_fmt_num_ms(before_at_disp)}): {before_text if before_text is not None else '-'}")
-                    print(f"    after  ({_fmt_num_ms(after_at_disp)}): {after_text if after_text is not None else '-'}")
+                    print(
+                        f"    before ({_fmt_num_ms(sd.get('before_at_ms'))}): "
+                        f"{before_text if before_text is not None else '-'}"
+                    )
+                    print(
+                        f"    after  ({_fmt_num_ms(sd.get('after_at_ms'))}): "
+                        f"{after_text if after_text is not None else '-'}"
+                    )
             if sd.get("condition_diffs"):
                 _print_step_condition_diffs(
                     sd["condition_diffs"],

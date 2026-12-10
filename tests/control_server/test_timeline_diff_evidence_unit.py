@@ -837,6 +837,91 @@ class TimelineDiffCliFormattingTest(unittest.TestCase):
         self.assertNotIn("None@-", text)
         self.assertEqual(_capture_print_diff(data), text)
 
+    def test_step_text_change_within_atol_shows_actual_side_timestamps(self) -> None:
+        base = {
+            "vehicle_sil_timeline": 3,
+            "recorded_to_ms": 100.0,
+            "scenario": {"file": "s.yaml", "name": "atol-step", "status": "passed", "over_at_ms": 100.0},
+            "variables": [],
+            "series": [],
+            "events": [],
+            "can_frames": [],
+            "faults": [],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "set",
+                    "status": "passed",
+                    "at_ms": 10.0,
+                    "text": "set Ecu.x = 1",
+                }
+            ],
+        }
+        same_text_shifted = copy.deepcopy(base)
+        same_text_shifted["steps"][0]["at_ms"] = 12.0
+        same_diff = diff_timelines(base, same_text_shifted, atol=2.0)
+        self.assertTrue(same_diff["identical"])
+        self.assertEqual(same_diff["step_diffs"], [])
+
+        after = copy.deepcopy(same_text_shifted)
+        after["steps"][0]["text"] = "set Ecu.y = 2"
+        data, reasons = _diff_timelines_with_reasons(base, after, atol=2.0)
+        self.assertFalse(data["identical"])
+        self.assertEqual(data["step_diffs"][0]["before_at_ms"], 10.0)
+        self.assertEqual(data["step_diffs"][0]["after_at_ms"], 12.0)
+
+        text = _capture_print_diff(data, reasons)
+        self.assertIn("step 1 (changed): passed@10 ms -> passed@10 ms", text)
+        self.assertIn("before (10 ms): set Ecu.x = 1", text)
+        self.assertIn("after  (12 ms): set Ecu.y = 2", text)
+        self.assertNotIn("after  (10 ms):", text)
+
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "before.timeline.json"
+            pa = tmp_path / "after.timeline.json"
+            pb.write_text(json.dumps(base), encoding="utf-8")
+            pa.write_text(json.dumps(after), encoding="utf-8")
+            proc_txt = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa), "--atol", "2"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+            self.assertIn("step 1 (changed): passed@10 ms -> passed@10 ms", proc_txt.stdout)
+            self.assertIn("before (10 ms): set Ecu.x = 1", proc_txt.stdout)
+            self.assertIn("after  (12 ms): set Ecu.y = 2", proc_txt.stdout)
+            self.assertNotIn("after  (10 ms):", proc_txt.stdout)
+
+            proc_json = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "vehicle_sil_control",
+                    "timeline",
+                    "diff",
+                    str(pb),
+                    str(pa),
+                    "--atol",
+                    "2",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            sd = json.loads(proc_json.stdout)["step_diffs"][0]
+            self.assertEqual(sd["before_at_ms"], 10.0)
+            self.assertEqual(sd["after_at_ms"], 12.0)
+            self.assertEqual(sd["before_text"], "set Ecu.x = 1")
+            self.assertEqual(sd["after_text"], "set Ecu.y = 2")
+
 
 if __name__ == "__main__":
     unittest.main()

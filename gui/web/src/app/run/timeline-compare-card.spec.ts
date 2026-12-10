@@ -883,4 +883,62 @@ describe('TimelineCompareCard', () => {
     expect(step4!.textContent).not.toContain('→');
     expect(step4!.querySelector('[data-testid="compare-step-after"]')).toBeNull();
   });
+
+  it('displays actual before/after timestamps beside changed action text even when at_ms difference is within atol', async () => {
+    const before = baseDoc({
+      recorded_to_ms: 100,
+      steps: [
+        {
+          index: 1,
+          kind: 'set',
+          status: 'passed',
+          at_ms: 10,
+          text: 'set Ecu.x = 1',
+        },
+      ],
+      series: [],
+    });
+    const after = baseDoc({
+      recorded_to_ms: 100,
+      steps: [
+        {
+          index: 1,
+          kind: 'set',
+          status: 'passed',
+          at_ms: 12,
+          text: 'set Ecu.y = 2',
+        },
+      ],
+      series: [],
+    });
+
+    const d = diffTimelines(before, after, { atol: 2 });
+    fixture.componentInstance.beforeDoc.set(before);
+    fixture.componentInstance.afterDoc.set(after);
+    fixture.componentInstance.diff.set(d);
+    fixture.componentInstance.divergenceAt.set(earliestDivergenceMs(d, { atol: 2 }));
+    fixture.detectChanges();
+
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    const step1 = root().querySelector(
+      '[data-testid="compare-step-diff-item"][data-step-index="1"]',
+    );
+    expect(step1).not.toBeNull();
+    expect(step1!.querySelector('[data-testid="compare-step-before"]')?.textContent).toContain(
+      'Before (10 ms):',
+    );
+    expect(step1!.querySelector('[data-testid="compare-step-before"]')?.textContent).toContain(
+      'set Ecu.x = 1',
+    );
+    expect(step1!.querySelector('[data-testid="compare-step-after"]')?.textContent).toContain(
+      'After (12 ms):',
+    );
+    expect(step1!.querySelector('[data-testid="compare-step-after"]')?.textContent).toContain(
+      'set Ecu.y = 2',
+    );
+  });
 });
