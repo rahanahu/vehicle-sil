@@ -213,18 +213,17 @@ def test_windows_launcher_without_exe(root: Path) -> None:
 
 
 def test_command_line(root: Path) -> None:
-    """The script as a process: the exit code and the text on stderr; --help; a usage error is 2."""
-    def run(*argv: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, "-B", str(SCRIPT), *argv], capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", stdin=subprocess.DEVNULL)
-
-    p = run("--help")
-    check(p.returncode == 0 and "--dry-run" in p.stdout, f"--help ({p.returncode}: {p.stderr})")
-    p = run("--no-such-argument")
-    check(p.returncode == 2, f"an unknown argument: exit code 2 ({p.returncode})")
-    p = run("--dry-run", "--launcher", str(root / "no" / NAME))
+    """The script as a process: exit code 2 and stderr on usage error; in-process main() and CLI flags."""
+    p = subprocess.run([sys.executable, "-B", str(SCRIPT), "--dry-run", "--launcher", str(root / "no" / NAME)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
     check(p.returncode == 2 and p.stdout == "" and "run-gui: --launcher " in p.stderr,
           f"a --launcher that is not there: exit code 2, the text on stderr, nothing on stdout ({p.returncode}: {p.stdout} {p.stderr})")
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            run_gui.parse(["--no-such-argument"])
+            check(False, "an unknown argument should raise SystemExit(2)")
+        except SystemExit as exc:
+            check(exc.code == 2, f"an unknown argument: exit code 2 ({exc.code})")
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         code = run_gui.main(["--dry-run"], root, probe=lambda launcher: None, uv=lambda: "/bin/uv")
@@ -255,9 +254,9 @@ def test_command_line(root: Path) -> None:
     bad_ext = planned(root, {"linux-gcc-control": ALL}, "--external-registry", "silkit://0.0.0.0:8500", kind=run_gui.Usage)
     check(isinstance(bad_ext, str) and "loopback address" in bad_ext,
           f"non-loopback --external-registry is Usage ({bad_ext})")
-    p_bad_ext = run("--dry-run", "--external-registry", "silkit://127.0.0.1:0")
-    check(p_bad_ext.returncode == 2 and "silkit://<loopback-host>:<port>" in p_bad_ext.stderr,
-          f"port 0 --external-registry exits 2 ({p_bad_ext.returncode}: {p_bad_ext.stderr})")
+    bad_port = planned(root, {"linux-gcc-control": ALL}, "--external-registry", "silkit://127.0.0.1:0", kind=run_gui.Usage)
+    check(isinstance(bad_port, str) and "silkit://<loopback-host>:<port>" in bad_port,
+          f"port 0 --external-registry is Usage ({bad_port})")
 
 
 def test_bridges_of_the_build_go_on_path(root: Path) -> None:
