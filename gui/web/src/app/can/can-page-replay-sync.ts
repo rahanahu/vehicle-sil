@@ -601,6 +601,10 @@ export class CanPageReplaySyncController {
     this.returnToTimeline(atMs);
   }
 
+  isFocusAutoSelected(): boolean {
+    return this.focusAutoSelected;
+  }
+
   retireCurrentFocus(): void {
     this.focusAutoSelected = false;
     const focusAt = untracked(() => this.focusAtMs());
@@ -621,7 +625,7 @@ export class CanPageReplaySyncController {
     const incompatible =
       nextMode === 'j1939'
         ? (sel.kind === 'trace-frame' && (rt.useReconstructedJ1939() || !sel.frame.extended)) ||
-          (sel.kind === 'latest-row' && !sel.frame.extended)
+          (sel.kind === 'latest-row' && (rt.useReconstructedJ1939() || !sel.frame.extended))
         : sel.kind === 'j1939-message';
     if (!incompatible) return;
     this.focusAutoSelected = false;

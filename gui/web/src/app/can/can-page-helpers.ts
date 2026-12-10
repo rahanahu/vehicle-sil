@@ -65,7 +65,8 @@ export interface LiveDisplaySlice {
 export type TraceScrollIntent =
   | { readonly kind: 'none' }
   | { readonly kind: 'focus-time'; retries: number }
-  | { readonly kind: 'raw-seq'; readonly seq: number; retries: number };
+  | { readonly kind: 'raw-seq'; readonly seq: number; retries: number }
+  | { readonly kind: 'j1939-seq'; readonly seq: number; retries: number };
 
 /** 欠落カウントの内訳 1 項目。 */
 export interface DropBreakdownItem {

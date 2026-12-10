@@ -11,6 +11,7 @@ import {
   buildCanServerQueryPlan,
   buildSearchCriteriaKey,
   filterReconstructedJ1939Messages,
+  findJ1939MessageIndexForSwitch,
   findNearestJ1939MessageMatch,
   hasActiveCanFilters,
   matchesDataOrText,
@@ -502,6 +503,92 @@ describe('can-search', () => {
           maxDistanceMs: 250,
         })?.primaryIndex,
       ).toBe(3);
+    });
+
+    it('matches same-bus J1939 message on switch without picking another bus at identical timestamp', () => {
+      const otherBus = makeJ1939Message({
+        seq: 1,
+        first_seq: 1,
+        last_seq: 1,
+        at_ms: 800,
+        network: 'CAN_OTHER',
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x00,
+      });
+      const targetBus = makeJ1939Message({
+        seq: 2,
+        first_seq: 2,
+        last_seq: 2,
+        at_ms: 800,
+        network: 'J1939_CAN',
+        pgn: 0xfeee,
+        pgn_hex: '0xFEEE',
+        sa: 0x00,
+      });
+      const sameBusOtherPgn = makeJ1939Message({
+        seq: 3,
+        first_seq: 3,
+        last_seq: 3,
+        at_ms: 800,
+        network: 'J1939_CAN',
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x10,
+      });
+
+      // Exact seq + network match beats earlier CAN_OTHER at same timestamp
+      expect(
+        findJ1939MessageIndexForSwitch([otherBus, targetBus, sameBusOtherPgn], 800, {
+          network: 'J1939_CAN',
+          seq: 2,
+          pgn: 0xfeee,
+          sa: 0x00,
+        }),
+      ).toBe(1);
+
+      // Even if seq differs (e.g. mocked numbering), network + PGN/SA tie-breaking picks J1939_CAN
+      expect(
+        findJ1939MessageIndexForSwitch([otherBus, sameBusOtherPgn, targetBus], 800, {
+          network: 'J1939_CAN',
+          seq: 99,
+          pgn: 0xfeee,
+          sa: 0x00,
+        }),
+      ).toBe(2);
+
+      // Never falls back to another bus when target bus has no matching J1939 message
+      expect(
+        findJ1939MessageIndexForSwitch(
+          [otherBus],
+          800,
+          { network: 'J1939_CAN', seq: 2, pgn: 0xfeee, sa: 0x00 },
+          { maxDistanceMs: 250 },
+        ),
+      ).toBeNull();
+
+      // Multi-packet TP constituent frame matches reassembled TP message on same bus
+      const tpMsg = makeJ1939Message({
+        seq: 14,
+        first_seq: 10,
+        last_seq: 14,
+        started_at_ms: 800,
+        at_ms: 825,
+        network: 'J1939_CAN',
+        transport: 'bam',
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        sa: 0x10,
+      });
+      expect(
+        findJ1939MessageIndexForSwitch([otherBus, tpMsg], 800, {
+          network: 'J1939_CAN',
+          seq: 11,
+          pgn: 0xeb00,
+          sa: 0x10,
+          isTpFrame: true,
+        }),
+      ).toBe(1);
     });
   });
 });

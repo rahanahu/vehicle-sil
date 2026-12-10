@@ -65,6 +65,16 @@ export interface CanJ1939FocusMatch {
   readonly nearestSeqs: ReadonlySet<number>;
 }
 
+/** Raw フレームから再構成済み J1939 メッセージへ切り替える際の優先一致条件。 */
+export interface CanJ1939SwitchPreference {
+  readonly network: string;
+  readonly seq?: number;
+  readonly pgn?: number | null;
+  readonly sa?: number | null;
+  readonly da?: number | null;
+  readonly isTpFrame?: boolean;
+}
+
 const HEX_DIGITS_RE = /^(?:0[xX])?([0-9a-fA-F]+)$/;
 
 function normalizeHexQuery(input: string): string | null {
@@ -438,4 +448,131 @@ export function findNearestJ1939MessageMatch(
     return null;
   }
   return { primaryIndex, nearestSeqs };
+}
+
+/**
+ * Raw CAN インスペクターから再構成済み J1939 タブへ切り替えた際に、元の 29-bit フレームに
+ * 対応する再構成済み J1939 メッセージのインデックスを求める。
+ *
+ * 1. 同一バス上で `first_seq <= seq <= last_seq` を満たす構成フレーム一致を最優先する
+ *    （単一フレーム・マルチパケット TP の双方を時刻タイや複数バス混在でも一意に特定）。
+ * 2. 一致しない場合（モックや seq 体系差など）は同一バス内の `targetMs` 最寄り行から
+ *    PGN・SA・DA・TP 時間範囲の一致度でタイブレークする。別バスへは誤フォールバックしない。
+ */
+export function findJ1939MessageIndexForSwitch(
+  messages: readonly CanJ1939MessageItem[],
+  targetMs: number | null,
+  preference: CanJ1939SwitchPreference,
+  bounds?: {
+    readonly hasOlder?: boolean;
+    readonly hasNewer?: boolean;
+    readonly maxDistanceMs?: number;
+  },
+): number | null {
+  if (messages.length === 0) return null;
+
+  const scoreMessage = (msg: CanJ1939MessageItem): number => {
+    let score = 0;
+    if (preference.seq !== undefined && msg.seq === preference.seq) score += 8;
+    if (preference.isTpFrame) {
+      if (msg.transport !== 'single') score += 4;
+      if (
+        targetMs !== null &&
+        Number.isFinite(targetMs) &&
+        Number.isFinite(msg.started_at_ms) &&
+        Number.isFinite(msg.at_ms) &&
+        msg.started_at_ms <= targetMs + 1e-9 &&
+        targetMs <= msg.at_ms + 1e-9
+      ) {
+        score += 4;
+      }
+    } else if (preference.pgn != null && msg.pgn === preference.pgn) {
+      score += 4;
+    }
+    if (preference.sa != null && msg.sa === preference.sa) score += 2;
+    if (preference.da != null && msg.da === preference.da) score += 1;
+    return score;
+  };
+
+  if (preference.seq !== undefined && Number.isFinite(preference.seq)) {
+    let bestSeqIdx = -1;
+    let bestSeqScore = -1;
+    let bestSeqDiff = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg.network !== preference.network) continue;
+      if (preference.seq < msg.first_seq || preference.seq > msg.last_seq) continue;
+      const score = scoreMessage(msg);
+      const diff =
+        targetMs !== null && Number.isFinite(targetMs) && Number.isFinite(msg.at_ms)
+          ? Math.abs(msg.at_ms - targetMs)
+          : 0;
+      if (
+        bestSeqIdx < 0 ||
+        score > bestSeqScore ||
+        (score === bestSeqScore && diff < bestSeqDiff - 1e-9)
+      ) {
+        bestSeqIdx = i;
+        bestSeqScore = score;
+        bestSeqDiff = diff;
+      }
+    }
+    if (bestSeqIdx >= 0) return bestSeqIdx;
+  }
+
+  if (targetMs === null || !Number.isFinite(targetMs)) return null;
+  if (bounds?.hasOlder || bounds?.hasNewer) {
+    let firstAtMs: number | null = null;
+    let lastAtMs: number | null = null;
+    for (const msg of messages) {
+      if (Number.isFinite(msg.at_ms)) {
+        firstAtMs = msg.at_ms;
+        break;
+      }
+    }
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (Number.isFinite(messages[i].at_ms)) {
+        lastAtMs = messages[i].at_ms;
+        break;
+      }
+    }
+    if (bounds.hasOlder && firstAtMs !== null && targetMs < firstAtMs - 1e-9) {
+      return null;
+    }
+    if (bounds.hasNewer && lastAtMs !== null && targetMs > lastAtMs + 1e-9) {
+      return null;
+    }
+  }
+
+  let bestIdx = -1;
+  let bestDiff = Number.POSITIVE_INFINITY;
+  let bestScore = -1;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.network !== preference.network) continue;
+    const at = msg.at_ms;
+    if (!Number.isFinite(at)) continue;
+    const diff =
+      preference.isTpFrame &&
+      Number.isFinite(msg.started_at_ms) &&
+      msg.started_at_ms <= targetMs + 1e-9 &&
+      targetMs <= at + 1e-9
+        ? 0
+        : Math.abs(at - targetMs);
+    const score = scoreMessage(msg);
+    if (diff < bestDiff - 1e-9 || (Math.abs(diff - bestDiff) <= 1e-9 && score > bestScore)) {
+      bestDiff = diff;
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) return null;
+  if (
+    bounds?.maxDistanceMs !== undefined &&
+    Number.isFinite(bounds.maxDistanceMs) &&
+    bestDiff > bounds.maxDistanceMs + 1e-9
+  ) {
+    return null;
+  }
+  return bestIdx;
 }
