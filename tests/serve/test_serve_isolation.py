@@ -28,6 +28,7 @@ from serve_support import (
     TRACE_ENV,
     WINDOWS,
     asan_built,
+    tsan_built,
     cold,
     descendants,
     env_path,
@@ -507,12 +508,20 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
             rss_slope = slope(tail)
             if asan_built():
                 # AddressSanitizer retains freed memory in its quarantine (256 MiB by default) for UAF
-                # detection, so VmRSS grows across 60 Runs by design. Keep full-quarantine UAF checking,
+                # detection, so VmRSS grows across Runs by design. Keep full-quarantine UAF checking,
                 # LeakSanitizer at exit (EXIT_IDLE_EOF above), and FD/thread/descendant/listen bounds;
-                # VmRSS slope is enforced on every non-ASan Linux build.
+                # VmRSS slope is enforced on every non-sanitizer Linux build.
                 say(f"[resources] {n_res} Runs after warmup: fds={baseline['fds']} threads={baseline['threads']} "
                     f"rss_start={rss_series[0]}KiB rss_end={rss_series[-1]}KiB tail_slope={rss_slope:.2f}KiB/Run "
                     "(RSS slope guard skipped under ASan; full quarantine UAF + LSan exit check active)")
+            elif tsan_built():
+                # ThreadSanitizer lazily faults shadow memory and sync/trace metadata slabs across the
+                # first ~40-60 Runs (~250 KiB/Run during runs 13-23 vs ~3 KiB/Run on non-sanitizer builds).
+                # Keep TSan race detection and FD/thread/descendant/listen bounds here; VmRSS slope is
+                # enforced on every non-sanitizer Linux build.
+                say(f"[resources] {n_res} Runs after warmup: fds={baseline['fds']} threads={baseline['threads']} "
+                    f"rss_start={rss_series[0]}KiB rss_end={rss_series[-1]}KiB tail_slope={rss_slope:.2f}KiB/Run "
+                    "(RSS slope guard skipped under TSan; race + FD/thread/descendant/listen checks active)")
             else:
                 say(f"[resources] {n_res} Runs after warmup: fds={baseline['fds']} threads={baseline['threads']} "
                     f"rss_start={rss_series[0]}KiB rss_end={rss_series[-1]}KiB tail_slope={rss_slope:.2f}KiB/Run")
