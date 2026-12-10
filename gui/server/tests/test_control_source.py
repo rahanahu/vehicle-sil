@@ -375,7 +375,9 @@ def test_a_call_that_gets_no_answer_ends_in_its_time_and_does_not_hold_the_loop(
         source.start(sink)
         await sink.until("synced")
         with server.changed:  # the server's calls wait for this lock: no answer
-            call_timeout = 0.15
+            # Scale the call timeout alongside the loop-responsiveness bound so CI (scale=3) tolerates a brief
+            # scheduler stall without making `worst < call_timeout * 0.8` vacuous against a blocking RPC.
+            call_timeout = scaled(0.15)
             started = time.monotonic()
             call = asyncio.create_task(source.read_snapshot(["Engine"], call_timeout))
             ticks = 0
@@ -389,7 +391,7 @@ def test_a_call_that_gets_no_answer_ends_in_its_time_and_does_not_hold_the_loop(
             with pytest.raises(SourceError) as e:
                 call.result()
             assert e.value.kind == "timeout"
-            assert 0.1 < elapsed < scaled(3.0), elapsed
+            assert call_timeout * 0.65 < elapsed < scaled(3.0), elapsed
             assert ticks >= 3 and worst < call_timeout * 0.8, (ticks, worst)
         await source.close()
     asyncio.run(main())
