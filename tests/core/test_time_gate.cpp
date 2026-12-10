@@ -528,8 +528,9 @@ TEST_CASE(virtual_time_gate_api_misuse_is_rejected)
 
 TEST_CASE(virtual_time_gate_speed_change_releases_a_step_held_for_pacing)
 {
-    // Speed 0.01 holds each 10 ms step for about 1 s; dropping the speed lets it go at once.
-    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 0.01});
+    // Speed 0.01 / timeout_scale holds each 10 ms step for about 1 s * timeout_scale; dropping the
+    // speed lets it go at once.
+    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 0.01 / vehicle_sil::test::timeout_scale()});
     sim.start();
     std::this_thread::sleep_for(50ms);
     const auto before = sim.controller->time_state().now;

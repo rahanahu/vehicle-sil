@@ -9,6 +9,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_core_tests
     test_communication_ready_gate.cpp
     test_deadline_waiter.cpp
     test_participant_configuration.cpp
+    test_participant_create.cpp
     test_participant_start.cpp
     test_start_window.cpp
     test_time_gate.cpp

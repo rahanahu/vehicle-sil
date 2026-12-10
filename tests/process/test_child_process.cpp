@@ -142,7 +142,7 @@ TEST_CASE(keeps_the_beginning_of_stdout_and_the_end_of_stderr)
 TEST_CASE(stops_a_process_that_writes_without_end)
 {
     const auto start = std::chrono::steady_clock::now();
-    const Captured run = run_captured(kHelper, {"--flood"}, CaptureOptions{100ms, 1000});
+    const Captured run = run_captured(kHelper, {"--flood"}, CaptureOptions{scaled_timeout(200ms), 1000});
     CHECK(!run.exit_code.has_value());
     CHECK(std::chrono::steady_clock::now() - start < scaled_timeout(20s));
     CHECK(run.output_truncated);
