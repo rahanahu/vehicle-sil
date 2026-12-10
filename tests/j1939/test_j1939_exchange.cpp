@@ -52,17 +52,6 @@ constexpr std::uint8_t kBusy = 0x7F;
 
 const Name kServerNameValue{kServerName};
 
-Bytes name_bytes(std::uint64_t name)
-{
-    Bytes out(8);
-    for (int i = 0; i < 8; ++i)
-    {
-        out[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(name >> (8 * i));
-    }
-    return out;
-}
-J1939Frame claim(Address sa, std::uint64_t name) { return frame(6, kPgnAddressClaim, sa, kGlobal, name_bytes(name)); }
-
 Bytes command(std::uint8_t item) { return {kRead, item, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; }
 Bytes reply(std::uint8_t item, std::uint8_t value) { return {kReply, item, value, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; }
 
