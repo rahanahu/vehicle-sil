@@ -11,50 +11,14 @@ import { COMPACT_NUMBER_HEIGHT, LANE_NUMBER_HEIGHT } from '../src/types.ts';
 import {
   REPO_ROOT,
   TIMELINE_DIR,
+  flush,
   makeDynamicTimeline,
   makeSeries,
+  wireObservedAttributes,
   withMockDom,
 } from './support.mjs';
 
 const fromWeb = createRequire(path.join(REPO_ROOT, 'gui', 'web', 'package.json'));
-
-/**
- * Wraps a mock element instance so `setAttribute` and `removeAttribute` invoke
- * `attributeChangedCallback` synchronously for observed attributes, matching browser CE semantics.
- */
-function wireObservedAttributes(el, observed) {
-  const observedSet = new Set(observed);
-  const calls = [];
-  const origSet = el.setAttribute.bind(el);
-  const origRemove = el.removeAttribute.bind(el);
-  const origCallback = el.attributeChangedCallback.bind(el);
-
-  el.attributeChangedCallback = (name, before, after) => {
-    calls.push([name, before, after]);
-    assert.ok(calls.length < 50, `attributeChangedCallback loop detected on ${name}`);
-    return origCallback(name, before, after);
-  };
-
-  el.setAttribute = (name, value) => {
-    const before = el.getAttribute(name);
-    const next = String(value);
-    origSet(name, next);
-    if (observedSet.has(name)) {
-      el.attributeChangedCallback(name, before, next);
-    }
-  };
-
-  el.removeAttribute = (name) => {
-    const had = el.hasAttribute(name);
-    const before = el.getAttribute(name);
-    origRemove(name);
-    if (had && observedSet.has(name)) {
-      el.attributeChangedCallback(name, before, null);
-    }
-  };
-
-  return calls;
-}
 
 function makeSampleTimeline() {
   return makeDynamicTimeline({
@@ -166,7 +130,7 @@ test('TL-1: compact="false" removes attribute, prevents inversion, toggles clean
     const calls = wireObservedAttributes(el, Element.observedAttributes);
     el.data = makeSampleTimeline();
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const firstLaneHeight = () => {
       const svg = el._shadow
@@ -206,7 +170,7 @@ test('TL-1: compact="false" removes attribute, prevents inversion, toggles clean
     el.setAttribute('compact', '');
     assert.equal(el.hasAttribute('compact'), true);
     assert.equal(el.compact, true);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const compactHeight = firstLaneHeight();
     assert.equal(compactHeight, COMPACT_NUMBER_HEIGHT);
 
@@ -219,20 +183,20 @@ test('TL-1: compact="false" removes attribute, prevents inversion, toggles clean
       ['compact', '', 'false'],
       ['compact', 'false', null],
     ]);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(firstLaneHeight(), normalHeight);
 
     // JS property setter/getter stay synchronized with attribute presence.
     el.compact = true;
     assert.equal(el.compact, true);
     assert.equal(el.hasAttribute('compact'), true);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(firstLaneHeight(), compactHeight);
 
     el.compact = false;
     assert.equal(el.compact, false);
     assert.equal(el.hasAttribute('compact'), false);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(firstLaneHeight(), normalHeight);
 
     // Even if raw attribute is still "false"/"FALSE" (e.g., before upgrade callback), getter returns false.

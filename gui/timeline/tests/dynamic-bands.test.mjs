@@ -4,7 +4,14 @@ import { compareText } from '../src/format.ts';
 import { laneRange } from '../src/layout.ts';
 import { buildModel } from '../src/model.ts';
 import { readTimeline } from '../src/reader.ts';
-import { findNodes, makeDynamicTimeline, makeSeries, model, withMockDom } from './support.mjs';
+import {
+  findNodes,
+  flush,
+  makeDynamicTimeline,
+  makeSeries,
+  model,
+  withMockDom,
+} from './support.mjs';
 
 test('dynamic band resolves ZOH slices from rhsVar.sampled only (never written) and skips unobserved intervals', () => {
   const tl = makeDynamicTimeline({
@@ -539,7 +546,7 @@ test('once timeout dashed line resolves dynamic limitValue when compare[0].value
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const limitLines = findNodes(
       el._shadow,
       (n) => n.tagName === 'line' && n.attrs.class === 'threshold limit',
@@ -709,7 +716,7 @@ test('discrete bool and enum lanes resolve and render dynamic watch bands with i
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const dynBoxes = findNodes(
       el._shadow,
       (n) => n.tagName === 'rect' && n.attrs.class === 'expect-box dynamic',
@@ -805,7 +812,7 @@ test('failed variable comparison renders both-side values, sample times, both-la
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const condText = el._shadow.querySelectorAll('[data-testid=failed-conditions]')[0].textContent;
     assert.equal(
       condText,
@@ -829,7 +836,7 @@ test('failed variable comparison renders both-side values, sample times, both-la
     // Japanese rendering
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const condTextJa = el._shadow.querySelectorAll('[data-testid=failed-conditions]')[0]
       .textContent;
     assert.equal(
@@ -850,7 +857,7 @@ test('failed variable comparison renders both-side values, sample times, both-la
     const el2 = new Element();
     el2.data = nullXss;
     el2.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el2._shadow.querySelectorAll('img').length, 0);
     const condNull = el2._shadow.querySelectorAll('[data-testid=failed-conditions]')[0].textContent;
     assert.ok(
@@ -998,7 +1005,7 @@ test('over-2^53 64-bit integer comparison failure: browser Number rounds 9007199
     const el = new Element();
     el.data = rawJson;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     // Failure message string preserves the exact C++ 64-bit integer difference.
     const msg = el._shadow.querySelectorAll('[data-testid=failure-message]')[0].textContent;
     assert.ok(msg.includes('9007199254740993'), msg);
@@ -1101,7 +1108,7 @@ test('ne-only dynamic band draws threshold.ne without allowed rect, and unobserv
     el.to = 110;
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(
       findNodes(el._shadow, (n) => n.tagName === 'rect' && n.attrs.class === 'allowed').length,
       0,
@@ -1182,7 +1189,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
     const el = new Element();
     el.data = onceJump;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const sliceTitles = findNodes(
       el._shadow,
       (n) => n.tagName === 'g' && n.attrs.class === 'band-slice',
@@ -1389,7 +1396,7 @@ test('constant comparison bound above 2^53 triggers conditions-rounded-note whil
     const el = new Element();
     el.data = rawConstOver;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const notes = el._shadow.querySelectorAll('[data-testid=conditions-rounded-note]');
     assert.equal(notes.length, 1);
     assert.match(notes[0].textContent, /beyond ±9007199254740991/);
@@ -1400,7 +1407,7 @@ test('constant comparison bound above 2^53 triggers conditions-rounded-note whil
     const el2 = new Element();
     el2.data = safeFrac;
     el2.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el2._shadow.querySelectorAll('[data-testid=conditions-rounded-note]').length, 0);
   });
 });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { callStackFrames, lineFile, lineTitle, stepFile, stepTitle } from '../src/format.ts';
 import { setLanguage } from '../src/i18n.ts';
-import { findNodes, makeSeries, model, reference, withMockDom } from './support.mjs';
+import { findNodes, flush, makeSeries, model, reference, withMockDom } from './support.mjs';
 
 test('provenance helpers resolve scenario case, step file/name/call_stack, and line file in EN and JA', () => {
   const data = JSON.parse(JSON.stringify(reference('fails_beside')));
@@ -154,7 +154,7 @@ test('DOM rendering handles non-string step.file, line == null, lines[].file, an
 
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const shadow = el._shadow;
     const summaryText = shadow.getElementById('summary').textContent;
@@ -193,7 +193,7 @@ test('element DOM escapes XSS in scenario.case facts, multiline step.name, and m
 
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const shadow = el._shadow;
     // No raw <script> or <img> elements were ever constructed in the shadow DOM (and innerHTML throws).
@@ -313,7 +313,7 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const banner = el._shadow.querySelectorAll('[data-testid=failure]')[0];
     assert.ok(banner, 'failure banner should render');
     const bannerText = banner.textContent;

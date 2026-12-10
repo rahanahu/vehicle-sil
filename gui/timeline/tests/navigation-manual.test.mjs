@@ -15,6 +15,7 @@ import { modelMetadata } from '../src/model.ts';
 import {
   findNodes,
   fixture,
+  flush,
   makeDynamicTimeline,
   makeSeries,
   model,
@@ -27,7 +28,7 @@ test('logic analyzer: event lane sits below variable lanes and is omitted cleanl
     const el = new Element();
     el.data = reference('fails_beside');
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const chart = el._shadow.getElementById('chart');
     const laneClasses = chart.children
@@ -43,7 +44,7 @@ test('logic analyzer: event lane sits below variable lanes and is omitted cleanl
     const el2 = new Element();
     el2.data = eventless;
     el2.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const chart2 = el2._shadow.getElementById('chart');
     const stepLanes2 = chart2.children.filter(
       (c) => typeof c.className === 'string' && c.className.split(' ').includes('steps'),
@@ -156,7 +157,7 @@ test('logic analyzer: simultaneous events render cluster badge and list all sibl
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const clusters = el._shadow.querySelectorAll('.sim-cluster');
     assert.equal(clusters.length, 1);
@@ -173,7 +174,7 @@ test('logic analyzer: simultaneous events render cluster badge and list all sibl
     // Japanese wording explicitly states non-causal order.
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const bannerJa = el._shadow.querySelectorAll('[data-testid=simultaneous-banner]');
     assert.equal(bannerJa.length, 1);
     assert.match(bannerJa[0].textContent, /表示順は因果関係を示しません/);
@@ -347,7 +348,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
     });
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(loaded.failure.at, 640);
 
     // End-edge bool transition at recorded_to_ms (640 ms) draws crisp → true badge.
@@ -359,7 +360,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
 
     el.from = 150;
     el.to = 300;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
     assert.ok(Math.abs(el.to - el.from - 150) < 1e-6);
     assert.equal(el.cursor, 640);
@@ -367,13 +368,13 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
 
     // Filtering signals (including empty array) never resets zoom, cursor, or step.
     el.variables = ['Brake.pressure'];
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.ok(Math.abs(el.to - el.from - 150) < 1e-6);
     assert.equal(el.cursor, 640);
     assert.equal(el.step, 2);
 
     el.variables = [];
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const varNames = el._shadow.querySelectorAll('.var-name');
     assert.equal(varNames.length, 0, 'explicit empty variables array hides all variable lanes');
     assert.equal(el.cursor, 640);
@@ -539,7 +540,7 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
     });
     el.data = shortTl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     assert.ok(emitted.some(([type]) => type === 'cursorchange'));
     assert.ok(emitted.some(([type]) => type === 'stepselect'));
@@ -570,10 +571,10 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
     // Built-in #participants hides automatically when `variables` is host-managed.
     assert.equal(el._shadow.getElementById('participants').hidden, false);
     el.variables = ['Brake.fault_latch'];
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el._shadow.getElementById('participants').hidden, true);
     el.variables = null;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el._shadow.getElementById('participants').hidden, false);
   });
 });
@@ -919,13 +920,13 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const factsEn = el._shadow.getElementById('facts').textContent;
     assert.ok(factsEn.includes('recorded to 500 ms (+300 ms after failure)'), factsEn);
 
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const factsJa = el._shadow.getElementById('facts').textContent;
     assert.ok(factsJa.includes('記録の終わり 500 ms（失敗後 +300 ms）'), factsJa);
 
@@ -947,7 +948,7 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
     const elLegacy = new Element();
     elLegacy.data = legacy;
     elLegacy.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const legacyFacts = elLegacy._shadow.getElementById('facts').textContent;
     assert.ok(legacyFacts.includes('recorded to 200 ms'), legacyFacts);
     assert.ok(!legacyFacts.includes('after failure'), legacyFacts);
@@ -988,7 +989,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     assert.equal(el._shadow.getElementById('title').textContent, 'Manual run (simulation.yaml)');
     const facts = el._shadow.getElementById('facts');
@@ -1020,7 +1021,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     // Japanese locale renders neutral JA header, summary, and chart group label
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el._shadow.getElementById('title').textContent, '手動実行（simulation.yaml）');
     assert.ok(
       el._shadow
@@ -1054,7 +1055,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     const elNotices = new Element();
     elNotices.data = withNotices;
     elNotices.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.ok(
       elNotices._shadow.getElementById('summary').textContent.includes('Points are missing.'),
     );
@@ -1071,7 +1072,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     const elEmpty = new Element();
     elEmpty.data = emptyManual;
     elEmpty.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.ok(
       elEmpty._shadow
         .getElementById('summary')
@@ -1409,7 +1410,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     el.setAttribute('lang', 'en');
     el.data = postSteps;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
     assert.equal(el.cursor, 120);
@@ -1424,7 +1425,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     assert.equal(el._shadow.getElementById('show-failure').hidden, false);
 
     el.data = zeroFail;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
     assert.equal(el.cursor, 0);
     assert.equal(el.step, null);
@@ -1436,7 +1437,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     assert.match(zeroBanner.textContent, /Scenario failed at 0 ms/);
 
     el.data = legacyFail;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), false);
     assert.equal(el.cursor, null);
     assert.equal(el._shadow.getElementById('show-failure').hidden, true);
@@ -1477,7 +1478,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     assert.equal(mF5.failure.step.index, 2);
     assert.equal(mF5.failure.at, null);
     el.data = legacyStartOnly;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), false);
     assert.equal(el.cursor, null);
     assert.equal(el._shadow.getElementById('show-failure').hidden, true);
@@ -1491,7 +1492,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
 
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', 'en', 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const f5BannerJa = findNodes(
       el._shadow.getElementById('summary'),
       (n) => n.getAttribute('data-testid') === 'failure',
@@ -1534,7 +1535,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     const mF6 = model(conflictDoc);
     assert.equal(mF6.failure.at, 40);
     el.data = conflictDoc;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
     assert.equal(el.cursor, 40);
 
@@ -1559,7 +1560,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     const ivF7 = initialView(mF7);
     assert.ok(ivF7[0] <= 200 && ivF7[1] >= 200, `initialView ${ivF7} must contain failure.at=200`);
     el.data = beyondRecorded;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const failLines = findNodes(el._shadow.getElementById('chart'), (n) =>
       (n.getAttribute('class') || '').split(' ').includes('fail-line'),
     );

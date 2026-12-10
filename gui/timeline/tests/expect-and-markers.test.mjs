@@ -5,6 +5,7 @@ import { text as i18nText } from '../src/i18n.ts';
 import { valueAt } from '../src/layout.ts';
 import {
   findNodes,
+  flush,
   makeDynamicTimeline,
   makeSeries,
   model,
@@ -132,7 +133,7 @@ test('waveform lanes render dashed expect bands, legible expect labels, NG diff 
     const el = new Element();
     el.data = reference('fails_beside');
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const shadow = el._shadow;
     // Legend shows expect dashed swatch on lanes that have watch bands.
@@ -151,7 +152,7 @@ test('waveform lanes render dashed expect bands, legible expect labels, NG diff 
 
     // Moving cursor into the band populates hover-expect with OK at 100 ms and NG (+10) at 140 ms.
     el.cursor = 100;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const hoverExpects100 = shadow.querySelectorAll('.hover-expect').filter((n) => !n.hidden);
     assert.ok(
       hoverExpects100.some(
@@ -161,7 +162,7 @@ test('waveform lanes render dashed expect bands, legible expect labels, NG diff 
     );
 
     el.cursor = 140;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const hoverExpects140 = shadow.querySelectorAll('.hover-expect').filter((n) => !n.hidden);
     assert.ok(
       hoverExpects140.some(
@@ -173,7 +174,7 @@ test('waveform lanes render dashed expect bands, legible expect labels, NG diff 
     // Switch to Japanese: expect label, NG diff badge, and hover readout localize cleanly.
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const ngBadgesJa = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
     assert.equal(ngBadgesJa.length, 1);
     assert.equal(ngBadgesJa[0].textContent, 'NG · 期待 le 200 / 実測 210');
@@ -251,7 +252,7 @@ test('dynamic near band renders dashed tolerance boundary lines and resolved NG 
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     el.resetView();
 
     const shadow = el._shadow;
@@ -338,7 +339,7 @@ test('diamond step markers widen hit target, replace native <title>, and show ze
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     el.resetView();
 
     const shadow = el._shadow;
@@ -402,7 +403,7 @@ test('diamond step markers widen hit target, replace native <title>, and show ze
     // Keyboard focusin/focusout also shows/hides tooltip, and Japanese localizes status & line.
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const pointStepsJa = shadow.querySelectorAll('[data-step-point]');
     const tipJa = shadow.getElementById('step-tooltip');
     chart.dispatchEvent({ type: 'focusin', target: pointStepsJa[0] });
@@ -458,7 +459,7 @@ test('B1: showStepTooltip resets --tip-x/--tip-y before measuring, hideStepToolt
     const el = new Element();
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     el.resetView();
 
     const shadow = el._shadow;
@@ -618,7 +619,7 @@ test('B2: NG diff badge caps width to chosen side without crossing failure circl
       if (compact) el.compact = true;
       el.data = tl;
       el.connectedCallback();
-      await new Promise((r) => Promise.resolve().then(r));
+      await flush();
       const shadow = el._shadow;
       const chart = shadow.getElementById('chart');
       chart.clientWidth = compact ? 360 : 380;
@@ -934,7 +935,7 @@ test('B5: hover-readout balances flex shrink across name, value, and expect with
     const el = new Element();
     el.data = reference('fails_beside');
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const shadow = el._shadow;
 
     const hoverReadouts = shadow.querySelectorAll('.hover-readout');
@@ -946,7 +947,7 @@ test('B5: hover-readout balances flex shrink across name, value, and expect with
     }
 
     el.cursor = 140;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.ok(
       shadow.querySelectorAll('.hover-value').some((n) => n.textContent.includes('210')),
       'hover-value populated at cursor',
@@ -956,7 +957,7 @@ test('B5: hover-readout balances flex shrink across name, value, and expect with
     assert.match(room, /^\d+px$/, '--cursor-room is clamped to a non-negative integer pixel value');
 
     el.cursor = null;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.ok(
       shadow.querySelectorAll('.hover-value').every((n) => n.textContent === ''),
       'hover-value cleared when cursor is removed',
@@ -1047,7 +1048,7 @@ test('discrete bool/enum lanes avoid colliding .expect-label and .state-label wi
       const el = new Element();
       el.data = tl;
       el.connectedCallback();
-      await new Promise((r) => Promise.resolve().then(r));
+      await flush();
       const shadow = el._shadow;
       const chart = shadow.getElementById('chart');
       chart.clientWidth = width;

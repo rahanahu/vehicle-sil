@@ -1,113 +1,19 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
 import { diffTimelines, earliestDivergenceMs } from '../src/diff.ts';
-import { pickLanguage, text } from '../src/i18n.ts';
 import { defaultFit, laneRange } from '../src/layout.ts';
-import { LANGUAGES, MESSAGES } from '../src/messages.ts';
 import { BAND_HEIGHT, COMPARE_BAND_EXTRA, STRIP_HEIGHT } from '../src/types.ts';
 import {
-  TIMELINE_DIR,
   findNodes,
-  makeDynamicTimeline,
+  flush,
+  makeBaseDoc,
   makeSeries,
   model,
+  wireObservedAttributes,
   withMockDom,
 } from './support.mjs';
 
-const flush = () => new Promise((r) => Promise.resolve().then(r));
 const tick = () => new Promise((r) => globalThis.setTimeout(r, 0));
-
-function wireObserved(el, observed) {
-  const observedSet = new Set(observed);
-  const origSet = el.setAttribute.bind(el);
-  const origRemove = el.removeAttribute.bind(el);
-  el.setAttribute = (name, value) => {
-    const before = el.getAttribute(name);
-    const next = String(value);
-    origSet(name, next);
-    if (observedSet.has(name)) el.attributeChangedCallback(name, before, next);
-  };
-  el.removeAttribute = (name) => {
-    const had = el.hasAttribute(name);
-    const before = el.getAttribute(name);
-    origRemove(name);
-    if (had && observedSet.has(name)) el.attributeChangedCallback(name, before, null);
-  };
-}
-
-function makeBaseDoc(overrides = {}) {
-  return makeDynamicTimeline({
-    vehicle_sil_timeline: 3,
-    recorded_to_ms: 100,
-    scenario: {
-      file: 'scenarios/check.yaml',
-      name: 'compare check',
-      status: 'passed',
-      over_at_ms: 100,
-      end_ms: 100,
-    },
-    variables: [
-      {
-        name: 'Engine.throttle',
-        participant: 'Engine',
-        type: 'real',
-        causality: 'input',
-        unit: '%',
-        min: 0,
-        max: 100,
-        items: [],
-        ecu_step_ms: 10,
-        written: true,
-        watched: true,
-      },
-      {
-        name: 'Engine.flag',
-        participant: 'Engine',
-        type: 'bool',
-        causality: 'input',
-        min: null,
-        max: null,
-        items: [],
-        ecu_step_ms: 10,
-        written: true,
-        watched: true,
-      },
-    ],
-    series: [
-      makeSeries('Engine.throttle', 'written', [
-        [0, 10],
-        [40, 50],
-        [80, 60],
-      ]),
-      makeSeries(
-        'Engine.throttle',
-        'sampled',
-        [
-          [0, 10],
-          [40, 48],
-          [80, 58],
-        ],
-        { last_ms: 100 },
-      ),
-      makeSeries('Engine.flag', 'written', [
-        [0, false],
-        [50, true],
-      ]),
-      makeSeries(
-        'Engine.flag',
-        'sampled',
-        [
-          [0, false],
-          [50, true],
-        ],
-        { last_ms: 100 },
-      ),
-    ],
-    ...overrides,
-  });
-}
 
 // --- earliestDivergenceMs() unit tests
 
@@ -472,7 +378,7 @@ test('laneRange expands declared range on !fit when baseline exceeds [min, max] 
 test('element compare overlay renders independent written/sampled ghosts, readouts, discrete +6px strip below held, and non-clipping', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
-    wireObserved(el, Element.observedAttributes);
+    wireObservedAttributes(el, Element.observedAttributes);
 
     // Primary has a passed write at 0 ms and a refused write at 50 ms, creating a 'held' strip on Engine.flag written band
     const afterDoc = makeBaseDoc({
@@ -759,7 +665,7 @@ test('element compare overlay renders independent written/sampled ghosts, readou
 test('switching from a longer baseline to a shorter baseline clamps out-of-domain and overlapping zoomed views', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
-    wireObserved(el, Element.observedAttributes);
+    wireObservedAttributes(el, Element.observedAttributes);
 
     const primaryDoc = makeBaseDoc();
     const longBaseline = makeBaseDoc({
@@ -861,7 +767,7 @@ test('switching from a longer baseline to a shorter baseline clamps out-of-domai
 test('type mismatch suppresses ghost shapes while still showing Before -> After readout without delta', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
-    wireObserved(el, Element.observedAttributes);
+    wireObservedAttributes(el, Element.observedAttributes);
     const afterDoc = makeBaseDoc({
       variables: [
         {
@@ -917,7 +823,7 @@ test('type mismatch suppresses ghost shapes while still showing Before -> After 
 test('#compare-error preserves primary timeline across redraws, localizes on lang change, and clears on valid compareData', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
-    wireObserved(el, Element.observedAttributes);
+    wireObservedAttributes(el, Element.observedAttributes);
     const errors = [];
     el.addEventListener('compareerror', (ev) =>
       errors.push({ detail: ev.detail, bubbles: ev.bubbles }),
@@ -995,7 +901,7 @@ test('async compareSrc lifecycle: token/headers re-fetch in data mode, aria-busy
 
     try {
       const el = new Element();
-      wireObserved(el, Element.observedAttributes);
+      wireObservedAttributes(el, Element.observedAttributes);
 
       // Nullable setters remove attributes cleanly
       el.compareSrc = '/api/timeline/before';
@@ -1080,240 +986,4 @@ test('async compareSrc lifecycle: token/headers re-fetch in data mode, aria-busy
       else delete globalThis.document.baseURI;
     }
   });
-});
-
-// --- page.js compare integration: ?compare=, needsApiToken(compare), auto divergenceAt, opencan compare, [data-label]
-
-test('page.js supports ?compare=, BroadcastChannel token for compare, auto divergenceAt, opencan compare propagation, and [data-label]', async () => {
-  const pageCode = fs.readFileSync(path.join(TIMELINE_DIR, 'page.js'), 'utf8');
-
-  function runPage({ search, tokenInStorage = null, channelToken = null, lang = 'en' }) {
-    const navigated = [];
-    const listeners = new Map();
-    const attrs = new Map();
-    const makeEl = (id, dataset = {}) => {
-      const elListeners = new Map();
-      return {
-        id,
-        hidden: id === 'clear-compare',
-        textContent: '',
-        value: '',
-        dataset,
-        classList: { add() {}, remove() {} },
-        addEventListener(type, fn) {
-          if (!elListeners.has(type)) elListeners.set(type, []);
-          elListeners.get(type).push(fn);
-        },
-        replaceChildren() {},
-        click() {
-          for (const fn of elListeners.get('click') ?? []) fn({});
-        },
-        setAttribute(k, v) {
-          attrs.set(`${id}:${k}`, v);
-        },
-      };
-    };
-    const openCompareEl = makeEl('open-compare', {
-      text: 'page.openCompare',
-      label: 'page.openCompareLabel',
-    });
-    const byId = new Map([
-      ['load', makeEl('load')],
-      ['page-error', makeEl('page-error')],
-      ['open', makeEl('open')],
-      ['open-compare', openCompareEl],
-      ['clear-compare', makeEl('clear-compare')],
-      ['file', makeEl('file')],
-      ['compare-file', makeEl('compare-file')],
-      ['timeline-data', makeEl('timeline-data')],
-    ]);
-    const timeline = {
-      lang: '',
-      messages: null,
-      token: null,
-      src: '',
-      compareSrc: '',
-      data: null,
-      compareData: null,
-      fileName: '',
-      compareFileName: '',
-      divergenceAt: null,
-      loadedTimeline: null,
-      loadedCompareTimeline: null,
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      pinCursor() {
-        return true;
-      },
-    };
-    let channelRequested = 0;
-    class MockBroadcastChannel {
-      constructor() {
-        this._handlers = [];
-      }
-      addEventListener(type, fn) {
-        if (type === 'message') this._handlers.push(fn);
-      }
-      postMessage(msg) {
-        channelRequested++;
-        if (channelToken && msg.type === 'need-token') {
-          globalThis.queueMicrotask(() => {
-            for (const fn of this._handlers) {
-              fn({ data: { type: 'token', nonce: msg.nonce, token: channelToken } });
-            }
-          });
-        }
-      }
-      close() {}
-    }
-    const mockWindow = {
-      VehicleSilTimeline: {
-        MESSAGES,
-        LANGUAGES,
-        pickLanguage,
-        text,
-        diffTimelines,
-        earliestDivergenceMs,
-      },
-      BroadcastChannel: MockBroadcastChannel,
-      setTimeout: globalThis.setTimeout,
-      clearTimeout: globalThis.clearTimeout,
-      sessionStorage: { getItem: () => tokenInStorage, setItem() {} },
-      addEventListener() {},
-    };
-    const mockDocument = {
-      documentElement: { lang: '' },
-      title: '',
-      body: { textContent: '', classList: { add() {}, remove() {} } },
-      getElementById: (id) => byId.get(id) ?? null,
-      querySelector: (sel) => (sel === 'vehicle-sil-timeline' ? timeline : null),
-      querySelectorAll: (sel) => {
-        if (sel === '[data-label]') return [openCompareEl];
-        return [];
-      },
-      createElement: () => ({ textContent: '' }),
-      addEventListener() {},
-    };
-    const mockLocation = {
-      href: `http://127.0.0.1:8765/timeline/timeline.html${search}`,
-      origin: 'http://127.0.0.1:8765',
-      protocol: 'http:',
-      search,
-      hash: '',
-      pathname: '/timeline/timeline.html',
-      assign(url) {
-        navigated.push(url);
-      },
-    };
-    new Function(
-      'window',
-      'document',
-      'location',
-      'customElements',
-      'history',
-      'navigator',
-      'URLSearchParams',
-      pageCode,
-    )(
-      mockWindow,
-      mockDocument,
-      mockLocation,
-      { get: () => true },
-      { state: null, replaceState() {} },
-      { languages: [lang], language: lang },
-      globalThis.URLSearchParams,
-    );
-    const fire = (type, detail) => {
-      for (const fn of listeners.get(type) ?? []) fn({ detail });
-    };
-    return {
-      timeline,
-      byId,
-      navigated,
-      attrs,
-      fire,
-      getChannelRequested: () => channelRequested,
-    };
-  }
-
-  // 1. Static src + /api/ compare triggers BroadcastChannel token request, sets both, translates [data-label]
-  const p1 = runPage({
-    search: '?src=static.json&compare=%2Fapi%2Ftimeline%2Fbase1&lang=ja',
-    channelToken: 'tok-from-channel',
-    lang: 'ja',
-  });
-  await tick();
-  assert.equal(p1.getChannelRequested(), 1);
-  assert.equal(p1.timeline.token, 'tok-from-channel');
-  assert.equal(p1.timeline.src, 'static.json');
-  assert.equal(p1.timeline.compareSrc, '/api/timeline/base1');
-  assert.equal(p1.attrs.get('open-compare:aria-label'), MESSAGES.ja['page.openCompareLabel']);
-  // Keep #open-compare accessible name disjoint from #open so button name locators stay unambiguous.
-  for (const l of LANGUAGES) {
-    assert.equal(
-      String(MESSAGES[l]['page.openCompareLabel']).includes(String(MESSAGES[l]['page.open'])),
-      false,
-      `page.openCompareLabel (${l}) must not contain page.open`,
-    );
-  }
-
-  // 2. Auto-computes divergenceAt once both loadedTimeline and loadedCompareTimeline are ready
-  const beforeDoc = makeBaseDoc();
-  const afterDoc = makeBaseDoc({
-    series: [
-      makeSeries('Engine.throttle', 'written', [
-        [0, 10],
-        [40, 95],
-        [80, 60],
-      ]),
-      ...beforeDoc.series.slice(1),
-    ],
-  });
-  p1.timeline.loadedTimeline = afterDoc;
-  p1.fire('load', { scenario: 'compare check', manual: false });
-  assert.equal(p1.timeline.divergenceAt, null);
-  p1.timeline.loadedCompareTimeline = beforeDoc;
-  p1.fire('compareload', { file: 'base1' });
-  assert.equal(p1.timeline.divergenceAt, 40);
-
-  // 3. opencan propagates safe compare path (both /api/timeline/<id> and api/timeline/<id>) and ignores unsafe compare
-  const p2 = runPage({
-    search: '?src=%2Fapi%2Ftimeline%2Fafter1&compare=%2Fapi%2Ftimeline%2Fbefore1',
-    tokenInStorage: 'tok',
-  });
-  p2.fire('opencan', { atMs: 40, fault: { index: 0 } });
-  assert.deepEqual(p2.navigated, [
-    '../can?timeline=api/timeline/after1&compare=api/timeline/before1&at=40',
-  ]);
-
-  // Clicking #clear-compare removes compareSrc so subsequent opencan does not revive initial ?compare=
-  p2.fire('compareload', { file: 'before1' });
-  assert.equal(p2.byId.get('clear-compare').hidden, false);
-  p2.byId.get('clear-compare').click();
-  assert.equal(p2.byId.get('clear-compare').hidden, true);
-  assert.equal(p2.timeline.compareSrc, '');
-  p2.fire('opencan', { atMs: 55, fault: { index: 0 } });
-  assert.deepEqual(p2.navigated, [
-    '../can?timeline=api/timeline/after1&compare=api/timeline/before1&at=40',
-    '../can?timeline=api/timeline/after1&at=55',
-  ]);
-
-  const p3 = runPage({
-    search: '?src=%2Fapi%2Ftimeline%2Fafter1&compare=api%2Ftimeline%2Fbefore2',
-    tokenInStorage: 'tok',
-  });
-  p3.fire('opencan', { atMs: 12.5, fault: { index: 0 } });
-  assert.deepEqual(p3.navigated, [
-    '../can?timeline=api/timeline/after1&compare=api/timeline/before2&at=12.5',
-  ]);
-
-  const p4 = runPage({
-    search:
-      '?src=%2Fapi%2Ftimeline%2Fafter1&compare=https%3A%2F%2Fevil.example%2Fapi%2Ftimeline%2Fb',
-    tokenInStorage: 'tok',
-  });
-  p4.fire('opencan', { atMs: 12.5, fault: { index: 0 } });
-  assert.deepEqual(p4.navigated, ['../can?timeline=api/timeline/after1&at=12.5']);
 });
