@@ -2,7 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
-import { FakeWebSockets, protocolExamples, repoSchemas } from '@vehicle-sil/gui-client/testing';
+import { repoSchemas } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { RunCommands } from '../core/session/run-commands';
 import { TimelineCompareStore } from '../core/timeline-compare-store';
@@ -14,48 +14,35 @@ import {
   STOP_AT_MS_MAX,
   readRunChoices,
 } from './run-page';
-import { createRunPageHarness } from './run-page-test-harness';
+import { useRunPageHarness } from './run-page-test-harness';
 
 describe('RunPage', () => {
-  const harness = createRunPageHarness(() => new FakeWebSockets(), {
-    useFakeTimers: () => vi.useFakeTimers(),
-    useRealTimers: () => vi.useRealTimers(),
-    advanceTimersByTimeAsync: (ms) => vi.advanceTimersByTimeAsync(ms),
-  });
+  const harness = useRunPageHarness();
   const {
     response,
     server,
     text,
     button,
     disabled,
+    element,
+    type,
     advance,
     settle,
     answerScenarios,
     checkRequest,
+    passCheck,
+    flushChecks,
+    startRun,
     toggle,
     openWithFiles,
   } = harness;
 
-  beforeAll(async () => {
-    harness.setExamples(await protocolExamples());
-  });
-
-  beforeEach(async () => {
-    await harness.setup();
-  });
-
-  afterEach(() => {
-    harness.teardown();
-  });
-
   it('does not run a check until the server protocol is accepted', async () => {
-    const fixture = harness.createFixture();
-    TestBed.tick();
-    harness.http.expectOne('api/app').flush({ ...response('app'), vehicle_sil_gui: 2 });
-    harness.http.expectOne('api/configs').flush(response('configs'));
-    harness.fake.last().open();
-    harness.fake.last().send({ ...(server('ws-pass')[0] as object), vehicle_sil_gui: 2 });
-    await advance(CHECK_DELAY_MS + BATCH_MS);
+    const fixture = await openWithFiles({
+      app: { ...response('app'), vehicle_sil_gui: 2 },
+      ws: [{ ...(server('ws-pass')[0] as object), vehicle_sil_gui: 2 }],
+    });
+    await advance(CHECK_DELAY_MS);
     TestBed.tick();
     expect(text(fixture, 'incompatible')).toContain('server speaks version 2');
     harness.http.expectNone('api/check');
@@ -104,20 +91,10 @@ describe('RunPage', () => {
   });
 
   it('shows limits and --root guidance when the config list is truncated', async () => {
-    const fixture = harness.createFixture();
-    TestBed.tick();
-    harness.http.expectOne('api/app').flush(response('app'));
-    harness.http
-      .expectOne('api/configs')
-      .flush({ ...(response('configs') as object), truncated: true });
-    harness.fake.last().open();
-    harness.fake.last().send(server('ws-pass')[0]);
-    harness.fake.last().send(server('ws-pass')[1]);
-    await advance(BATCH_MS);
-    TestBed.tick();
-    const check = await checkRequest();
-    check.flush(response('check-passed'));
-    await settle();
+    const fixture = await openWithFiles({
+      configs: { ...(response('configs') as object), truncated: true },
+    });
+    await passCheck();
 
     const hint = text(fixture, 'configs-truncated');
     expect(hint).toContain('1000');
@@ -156,15 +133,25 @@ describe('RunPage', () => {
     expect(text(fixture, 'check-participant-Dashboard')).toContain('外した');
 
     // 自分で起動する
-    (fixture.nativeElement as HTMLElement)
-      .querySelector<HTMLButtonElement>('[data-testid="manual-Engine"] button[role="switch"]')
-      ?.click();
+    element(fixture, 'manual-Engine', 'button[role="switch"]').click();
     TestBed.tick();
     const manual = await checkRequest();
     expect(manual.request.body).toEqual({
       file: 'bad-lines.yaml',
       disable: ['Dashboard'],
       manual: ['Engine'],
+      speed: 1,
+    });
+    manual.flush(response('check-passed'));
+    await settle();
+
+    // 外すと「自分で起動する」も外れる（check-panel）。ランチャーは両方に入った名前を照合で断る
+    toggle(fixture, 'Engine');
+    const left = await checkRequest();
+    expect(left.request.body).toEqual({
+      file: 'bad-lines.yaml',
+      disable: ['Dashboard', 'Engine'],
+      manual: [],
       speed: 1,
     });
   });
@@ -180,13 +167,9 @@ describe('RunPage', () => {
 
   it('starts with the chosen settings', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     expect(button(fixture, 'start').textContent).toContain('開始');
-    await advance(1);
-    await settle();
-    button(fixture, 'start').click();
-    const run = harness.http.expectOne('api/run');
+    const run = await startRun(fixture);
     expect(run.request.method).toBe('POST');
     expect(run.request.body).toEqual({
       file: 'bad-lines.yaml',
@@ -203,11 +186,8 @@ describe('RunPage', () => {
 
   it('checks and starts with the same optional stop time, and rejects invalid input', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
-    const input = (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>(
-      '[data-testid="stop-at-ms"]',
-    )!;
+    await passCheck();
+    const input = element<HTMLInputElement>(fixture, 'stop-at-ms');
     const described = () =>
       (input.getAttribute('aria-describedby') ?? '')
         .split(/\s+/)
@@ -216,19 +196,14 @@ describe('RunPage', () => {
           (id) =>
             (fixture.nativeElement as HTMLElement).querySelector(`[id="${id}"]`)?.textContent ?? '',
         );
-    expect(described().some((text) => text.includes('空欄なら自動停止しません'))).toBe(true);
-    input.value = '0';
-    input.dispatchEvent(new Event('input'));
-    input.dispatchEvent(new Event('blur'));
-    TestBed.tick();
+    expect(described().some((t) => t.includes('空欄なら自動停止しません'))).toBe(true);
+    type(input, '0', true);
     expect(disabled(button(fixture, 'start'))).toBe(true);
     expect(input.getAttribute('aria-invalid')).toBe('true');
-    expect(described().some((text) => text.includes('空欄なら自動停止しません'))).toBe(true);
-    expect(described().some((text) => text.includes('停止時刻は 1 から'))).toBe(true);
+    expect(described().some((t) => t.includes('空欄なら自動停止しません'))).toBe(true);
+    expect(described().some((t) => t.includes('停止時刻は 1 から'))).toBe(true);
     expect(text(fixture, 'blocked')).toContain('停止時刻');
-    input.value = '1003';
-    input.dispatchEvent(new Event('input'));
-    TestBed.tick();
+    type(input, '1003');
     expect(input.getAttribute('aria-invalid')).toBe('false');
     expect(described().some((text) => text.includes('空欄なら自動停止しません'))).toBe(true);
     expect(described().some((text) => text.includes('停止時刻は 1 から'))).toBe(false);
@@ -237,9 +212,7 @@ describe('RunPage', () => {
     expect(pageIntent.get().stop_at_ms).toBe(1003);
     checked.flush(response('check-passed'));
     await settle();
-    await advance(1);
-    button(fixture, 'start').click();
-    expect(harness.http.expectOne('api/run').request.body).toMatchObject({
+    expect((await startRun(fixture)).request.body).toMatchObject({
       speed: 1,
       stop_at_ms: 1003,
     });
@@ -247,18 +220,12 @@ describe('RunPage', () => {
 
   it('shows under the status bar why the server refused the start (the problem of the front door)', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
-    await advance(1);
-    await settle();
+    await passCheck();
     expect(text(fixture, 'action-error')).toBe('');
-    button(fixture, 'start').click();
-    harness.http
-      .expectOne('api/run')
-      .flush(
-        { error: { code: 'shutting-down', message: 'the server is shutting down', detail: null } },
-        { status: 503, statusText: 'Service Unavailable' },
-      );
+    (await startRun(fixture)).flush(
+      { error: { code: 'shutting-down', message: 'the server is shutting down', detail: null } },
+      { status: 503, statusText: 'Service Unavailable' },
+    );
     await advance(0);
     await settle();
     expect(text(fixture, 'action-error')).toContain('操作を受け付けられませんでした');
@@ -270,8 +237,7 @@ describe('RunPage', () => {
 
   it('starts paused when asked to, and shows the pause and resume buttons', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     // 実行がない間は、一時停止と再開は押せない状態（aria-disabled="true"）で並ぶ
     const element = fixture.nativeElement as HTMLElement;
     expect(element.querySelector('[data-testid="pause"]')?.getAttribute('aria-disabled')).toBe(
@@ -289,10 +255,7 @@ describe('RunPage', () => {
     expect(paused.request.body).toMatchObject({ start_paused: true });
     paused.flush(response('check-passed'));
     await settle();
-    await advance(1);
-    await settle();
-    button(fixture, 'start').click();
-    expect(harness.http.expectOne('api/run').request.body).toMatchObject({ start_paused: true });
+    expect((await startRun(fixture)).request.body).toMatchObject({ start_paused: true });
     // 開始を頼んだら、停止の後に一時停止と再開（動き出すまでは押せない）
     await settle();
     const actions = [
@@ -307,8 +270,7 @@ describe('RunPage', () => {
 
   it('does not start between a change of the settings and the answer of the check that follows, and says why', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     expect(disabled(button(fixture, 'start'))).toBe(false);
     // The check of the new settings is not sent yet (it waits CHECK_DELAY_MS), and the answer of
     // the old settings must not start the run.
@@ -389,10 +351,7 @@ describe('RunPage', () => {
     await advance(BATCH_MS);
     TestBed.tick();
     // 終わったので、選んだファイル（セッションのもの）を照合し直す
-    await advance(CHECK_DELAY_MS);
-    for (const request of harness.http.match('api/check')) request.flush(response('check-passed'));
-    answerScenarios();
-    await settle();
+    await flushChecks();
 
     expect(text(fixture, 'result')).toContain('失敗');
     expect(text(fixture, 'result-card')).toContain('participant-failed');
@@ -404,8 +363,7 @@ describe('RunPage', () => {
 
   it('checks and starts with the networks the parts chose to connect outside, and says so by the start button', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     // 照合の can のネットワークに選択がある。最初は「つながない」
     const part = (fixture.nativeElement as HTMLElement).querySelector(
       '[data-testid="connect-J1939_CAN"] vsil-connect',
@@ -427,10 +385,7 @@ describe('RunPage', () => {
       again.flush(response('check-passed'));
       await settle();
       expect(text(fixture, 'connect-summary')).toContain('ETH_EXT → fake0');
-      await advance(1);
-      await settle();
-      button(fixture, 'start').click();
-      expect(harness.http.expectOne('api/run').request.body).toEqual({
+      expect((await startRun(fixture)).request.body).toEqual({
         file: 'bad-lines.yaml',
         disable: [],
         manual: [],
@@ -444,8 +399,7 @@ describe('RunPage', () => {
 
   it('writes its choices into the page intent, so that a part checks the same intent in one check', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     expect(pageIntent.get()).toEqual({ disable: [], manual: [], speed: 1 });
     // 部品のネットワークに先を選んだ: 部品（約 200 ms 後）と画面（CHECK_DELAY_MS 後）が同じ意図を照合する
     pageIntent.update({ connect: { J1939_CAN: 'can0' } });
@@ -487,8 +441,7 @@ describe('RunPage', () => {
 
   it('writes the choices of another file when the file changes, and writes nothing while a run goes on', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     toggle(fixture, 'Dashboard');
     expect(pageIntent.get()).toMatchObject({ disable: ['Dashboard'] });
     const page = harness.runPage<{
@@ -524,8 +477,7 @@ describe('RunPage', () => {
 
   it('checks the speed and the paused start with the rest, and does not start on what the check refuses', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     const element = fixture.nativeElement as HTMLElement;
     pageIntent.update({ connect: { ETH_EXT: 'fake0' } });
     try {
@@ -560,45 +512,12 @@ describe('RunPage', () => {
   });
 
   it('takes the initial speed from limits.speed_default of api/app rather than hardcoding 1', async () => {
-    const fixture = harness.createFixture();
-    TestBed.tick();
     const customApp = structuredClone(response('app')) as { limits: { speed_default: number } };
     customApp.limits.speed_default = 2;
-    harness.http.expectOne('api/app').flush(customApp);
-    harness.http.expectOne('api/configs').flush(response('configs'));
-    harness.fake.last().open();
-    harness.fake.last().send(server('ws-pass')[0]);
-    harness.fake.last().send(server('ws-pass')[1]);
-    await advance(BATCH_MS);
-    TestBed.tick();
-
+    const fixture = await openWithFiles({ app: customApp });
     const first = await checkRequest();
     expect(first.request.body).toMatchObject({ file: 'bad-lines.yaml', speed: 2 });
     expect(button(fixture, 'header-speed-2').getAttribute('aria-pressed')).toBe('true');
-    first.flush(response('check-passed'));
-    await settle();
-    expect(fixture.nativeElement).toBeTruthy();
-  });
-
-  it('does not send a participant both left out and started by hand', async () => {
-    const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
-    (fixture.nativeElement as HTMLElement)
-      .querySelector<HTMLButtonElement>('[data-testid="manual-Engine"] button[role="switch"]')
-      ?.click();
-    TestBed.tick();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
-    // 外すと「自分で起動する」も外れる（check-panel）。ランチャーは両方に入った名前を照合で断る
-    toggle(fixture, 'Engine');
-    const again = await checkRequest();
-    expect(again.request.body).toEqual({
-      file: 'bad-lines.yaml',
-      disable: ['Engine'],
-      manual: [],
-      speed: 1,
-    });
   });
 
   it('shows in the result why a run connected outside failed, in the launcher words', async () => {
@@ -625,10 +544,7 @@ describe('RunPage', () => {
     for (const message of messages) harness.fake.last().send(message);
     await advance(BATCH_MS);
     TestBed.tick();
-    await advance(CHECK_DELAY_MS);
-    for (const request of harness.http.match('api/check')) request.flush(response('check-passed'));
-    answerScenarios();
-    await settle();
+    await flushChecks();
     expect(text(fixture, 'result-card')).toContain('connect-lost');
     expect(text(fixture, 'result-card')).toContain(lost.message);
   });
@@ -675,8 +591,7 @@ describe('RunPage', () => {
       truncated: false,
     });
     await settle();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     expect(
       (fixture.nativeElement as HTMLElement).querySelector('[data-testid="no-simulation-configs"]'),
     ).toBeNull();
@@ -695,8 +610,7 @@ describe('RunPage', () => {
     page.selectScenario(firstScenario);
     page.recordAfterFailMs.set('500');
     TestBed.tick();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
 
     button(fixture, 'refresh-lists').click();
     TestBed.tick();
@@ -730,8 +644,7 @@ describe('RunPage', () => {
         { status: 500, statusText: 'Server Error' },
       );
     harness.http.expectOne((r) => r.url.startsWith('api/scenarios')).flush(response('scenarios'));
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     expect(page.selected()).toBe('simulation.yaml');
     expect(page.scenarioChoice()).toBe(firstScenario);
     expect(page.recordAfterFailMs()).toBe('500');
@@ -862,8 +775,7 @@ describe('RunPage', () => {
     expect(page.initialTimelineCursor()).toBe(50);
 
     // Ready for start check
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     await advance(1);
     await settle();
 
@@ -917,17 +829,10 @@ describe('RunPage', () => {
     harness.fake.last().send({ type: 'synced', stream_seq: 12, run_id: 'sweep-77', last_seq: 1 });
     await advance(BATCH_MS);
     await settle();
-    await advance(CHECK_DELAY_MS);
-    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
-    answerScenarios();
-    await settle();
-    await advance(1);
-    await settle();
+    await flushChecks();
 
     // 3. Self-tab start succeeding clears local slots and strips ?timeline, ?compare, ?at
-    button(fixture, 'start').click();
-    TestBed.tick();
-    harness.http.expectOne('api/run').flush(response('run'));
+    (await startRun(fixture)).flush(response('run'));
     await settle();
     expect(store.localBefore()).toBeNull();
     expect(page.initialTimelineCursor()).toBeNull();
@@ -982,23 +887,26 @@ describe('readRunChoices', () => {
   });
 
   it('carries nothing when the shape is wrong', () => {
-    expect(readRunChoices(undefined)).toBeNull();
-    expect(readRunChoices({ ...choices, disable: [1] })).toBeNull();
-    expect(readRunChoices({ ...choices, speed: 'fast' })).toBeNull();
-    expect(readRunChoices({ ...choices, logSource: undefined })).toBeNull();
-    expect(readRunChoices({ ...choices, startPaused: 'yes' })).toBeNull();
-    expect(readRunChoices({ ...choices, afterScenario: 'resume' })).toBeNull();
-    expect(readRunChoices({ ...choices, scenario: 123 })).toBeNull();
-    expect(readRunChoices({ ...choices, variant: 123 })).toBeNull();
-    expect(readRunChoices({ ...choices, case: 123 })).toBeNull();
-    expect(readRunChoices({ ...choices, params: { a: null } })).toBeNull();
-    expect(readRunChoices({ ...choices, manual: ['A', 1] })).toBeNull();
-    expect(readRunChoices({ ...choices, record: ['A', 1] })).toBeNull();
-    expect(readRunChoices({ ...choices, recordAfterFailMs: 300 })).toBeNull();
-    expect(readRunChoices({ ...choices, recordEvents: 'yes' })).toBeNull();
-    expect(readRunChoices({ ...choices, recordCan: 'yes' })).toBeNull();
-    expect(readRunChoices({ ...choices, stopAtEdited: true })).toBeNull();
-    expect(readRunChoices({ ...choices, stopAtEdited: 'yes' })).toBeNull();
+    const invalid: unknown[] = [
+      undefined,
+      { ...choices, disable: [1] },
+      { ...choices, speed: 'fast' },
+      { ...choices, logSource: undefined },
+      { ...choices, startPaused: 'yes' },
+      { ...choices, afterScenario: 'resume' },
+      { ...choices, scenario: 123 },
+      { ...choices, variant: 123 },
+      { ...choices, case: 123 },
+      { ...choices, params: { a: null } },
+      { ...choices, manual: ['A', 1] },
+      { ...choices, record: ['A', 1] },
+      { ...choices, recordAfterFailMs: 300 },
+      { ...choices, recordEvents: 'yes' },
+      { ...choices, recordCan: 'yes' },
+      { ...choices, stopAtEdited: true },
+      { ...choices, stopAtEdited: 'yes' },
+    ];
+    for (const shape of invalid) expect(readRunChoices(shape)).toBeNull();
   });
 
   it('keeps shared numeric bounds and manual-stays line in sync with repository schemas', async () => {

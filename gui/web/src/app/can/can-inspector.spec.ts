@@ -76,6 +76,40 @@ describe('CanInspector', () => {
   const byId = (id: string) =>
     (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>(`[data-testid="${id}"]`);
 
+  const makeJ1939Message = (overrides: Partial<CanJ1939MessageItem> = {}): CanJ1939MessageItem => ({
+    seq: 12,
+    first_seq: 12,
+    last_seq: 12,
+    at_ns: 12_000_000,
+    at_ms: 12,
+    started_at_ns: 12_000_000,
+    started_at_ms: 12,
+    ack_at_ns: null,
+    ack_at_ms: null,
+    network: 'CAN1',
+    transport: 'single',
+    status: 'complete',
+    abort_reason: 0,
+    priority: 3,
+    pgn: 0xf004,
+    pgn_hex: '0xF004',
+    pdu1: false,
+    sa: 0,
+    sa_hex: '0x00',
+    da: null,
+    da_hex: null,
+    da_kind: 'none',
+    length: 8,
+    expected_length: 8,
+    packets_expected: 0,
+    packets_received: 0,
+    frame_count: 1,
+    retransmit_count: 0,
+    conflicting_packets: 0,
+    data: '000000E02E000000',
+    ...overrides,
+  });
+
   it('renders nothing when neither frame nor j1939Message is selected', () => {
     expect(byId('can-inspector')).toBeNull();
   });
@@ -128,7 +162,7 @@ describe('CanInspector', () => {
   });
 
   it('renders reconstructed J1939 detail and emits jumpToRawFrame when clicking a constituent frame', () => {
-    const msg: CanJ1939MessageItem = {
+    const msg = makeJ1939Message({
       seq: 9,
       first_seq: 20,
       last_seq: 22,
@@ -138,14 +172,10 @@ describe('CanInspector', () => {
       started_at_ms: 20,
       ack_at_ns: 30_000_000,
       ack_at_ms: 30,
-      network: 'CAN1',
       transport: 'rts_cts',
-      status: 'complete',
-      abort_reason: 0,
       priority: 6,
       pgn: 0xfece,
       pgn_hex: '0xFECE',
-      pdu1: false,
       sa: 0x10,
       sa_hex: '0x10',
       da: 0x21,
@@ -156,10 +186,8 @@ describe('CanInspector', () => {
       packets_expected: 1,
       packets_received: 1,
       frame_count: 2,
-      retransmit_count: 0,
-      conflicting_packets: 0,
       data: '01020304',
-    };
+    });
     const constituent: CanJ1939ConstituentFrame = {
       frame: {
         seq: 21,
@@ -436,7 +464,7 @@ describe('CanInspector', () => {
   });
 
   it('guards Q3 J1939 incomplete/in_progress/aborted TP transfers and never renders physical signals', () => {
-    const baseMsg: CanJ1939MessageItem = {
+    const baseMsg = makeJ1939Message({
       seq: 5,
       first_seq: 10,
       last_seq: 11,
@@ -444,18 +472,11 @@ describe('CanInspector', () => {
       at_ms: 11,
       started_at_ns: 10_000_000,
       started_at_ms: 10,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
       transport: 'bam',
       status: 'in_progress',
-      abort_reason: 0,
       priority: 6,
       pgn: 0xfeca,
       pgn_hex: '0xFECA',
-      pdu1: false,
-      sa: 0x00,
-      sa_hex: '0x00',
       da: 0xff,
       da_hex: '0xFF',
       da_kind: 'global',
@@ -464,10 +485,8 @@ describe('CanInspector', () => {
       packets_expected: 2,
       packets_received: 1,
       frame_count: 2,
-      retransmit_count: 0,
-      conflicting_packets: 0,
       data: '',
-    };
+    });
 
     // Even if a stale/decoded response were passed, incomplete J1939 status MUST suppress signal table
     host.j1939Message.set(baseMsg);
@@ -584,38 +603,7 @@ describe('CanInspector', () => {
     expect(byId('inspector-signals-table')).not.toBeNull();
 
     // Reconstructed complete J1939 message also collapses payload disclosure when signals exist
-    const completeMsg: CanJ1939MessageItem = {
-      seq: 12,
-      first_seq: 12,
-      last_seq: 12,
-      at_ns: 12_000_000,
-      at_ms: 12,
-      started_at_ns: 12_000_000,
-      started_at_ms: 12,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
-      transport: 'single',
-      status: 'complete',
-      abort_reason: 0,
-      priority: 3,
-      pgn: 0xf004,
-      pgn_hex: '0xF004',
-      pdu1: false,
-      sa: 0,
-      sa_hex: '0x00',
-      da: null,
-      da_hex: null,
-      da_kind: 'none',
-      length: 8,
-      expected_length: 8,
-      packets_expected: 0,
-      packets_received: 0,
-      frame_count: 1,
-      retransmit_count: 0,
-      conflicting_packets: 0,
-      data: '000000E02E000000',
-    };
+    const completeMsg = makeJ1939Message();
     host.frame.set(null);
     host.j1939Message.set(completeMsg);
     fixture.detectChanges();
@@ -716,7 +704,7 @@ describe('CanInspector', () => {
     orderInBody(['inspector-signals', 'inspector-meta', 'inspector-payload-disclosure']);
 
     // Complete J1939 message: signals -> meta -> payload disclosure -> constituent frames
-    const completeMsg: CanJ1939MessageItem = {
+    const completeMsg = makeJ1939Message({
       seq: 14,
       first_seq: 14,
       last_seq: 14,
@@ -724,30 +712,7 @@ describe('CanInspector', () => {
       at_ms: 14,
       started_at_ns: 14_000_000,
       started_at_ms: 14,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
-      transport: 'single',
-      status: 'complete',
-      abort_reason: 0,
-      priority: 3,
-      pgn: 0xf004,
-      pgn_hex: '0xF004',
-      pdu1: false,
-      sa: 0,
-      sa_hex: '0x00',
-      da: null,
-      da_hex: null,
-      da_kind: 'none',
-      length: 8,
-      expected_length: 8,
-      packets_expected: 0,
-      packets_received: 0,
-      frame_count: 1,
-      retransmit_count: 0,
-      conflicting_packets: 0,
-      data: '000000E02E000000',
-    };
+    });
     host.frame.set(null);
     host.j1939Message.set(completeMsg);
     fixture.detectChanges();

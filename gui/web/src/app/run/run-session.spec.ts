@@ -28,6 +28,7 @@ describe('RunSession', () => {
   });
 
   beforeEach(() => {
+    vi.useFakeTimers();
     sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
     fake = new FakeWebSockets();
     TestBed.configureTestingModule({
@@ -42,7 +43,19 @@ describe('RunSession', () => {
     run = TestBed.inject(RunSession);
   });
 
-  afterEach(() => sessionStorage.clear());
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
+    sessionStorage.clear();
+  });
+
+  const runResponse = (extra: Record<string, unknown> = {}) => ({
+    ...(examples.get('run')?.response as { instance: string; run_id: string }),
+    ...extra,
+  });
+
+  const flushRun = (extra: Record<string, unknown> = {}) =>
+    http.expectOne('api/run').flush(runResponse(extra));
 
   function runningSummary(id = '1'): Record<string, unknown> {
     const msg = (wsExamples.get('ws-pass') ?? [])[3] as {
@@ -62,7 +75,7 @@ describe('RunSession', () => {
       stream_seq: streamSeq,
       session: runningSummary(id),
     });
-    await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 5));
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
   }
 
   it('starts, and shows the new session from the answer at once', async () => {
@@ -75,7 +88,7 @@ describe('RunSession', () => {
       disable: ['B'],
       speed: 'max',
     });
-    request.flush(examples.get('run')?.response as object);
+    request.flush(runResponse());
     expect(run.starting()).toBe(false);
     // 正面の口の status: ランチャーはまだ段階を言っていない
     expect(run.status().run).toBe('starting');
@@ -85,9 +98,8 @@ describe('RunSession', () => {
   });
 
   it('does not show a pending stop of the previous run on the next run', async () => {
-    const response = examples.get('run')?.response as { instance: string; run_id: string };
     run.start({}, 'a.yaml');
-    http.expectOne('api/run').flush({ ...response, instance: '0123456789abcdef' });
+    flushRun({ instance: '0123456789abcdef' });
     await Promise.resolve();
     await Promise.resolve();
     run.stop();
@@ -96,14 +108,12 @@ describe('RunSession', () => {
     await deliverSession('2', 2);
     expect(run.stopping()).toBeNull();
     oldStop.flush({ instance: '0123456789abcdef', run_id: '1' });
-    await new Promise((resolve) => setTimeout(resolve));
+    await vi.advanceTimersByTimeAsync(0);
   });
 
   it('shows why the server refused', async () => {
     run.start({}, 'a.yaml');
-    http
-      .expectOne('api/run')
-      .flush({ ...(examples.get('run')?.response as object), instance: '0123456789abcdef' });
+    flushRun({ instance: '0123456789abcdef' });
     run.forceStop();
     expect(run.stopping()).toBe('force');
     http
@@ -113,7 +123,7 @@ describe('RunSession', () => {
         { status: 503, statusText: 'Service Unavailable' },
       );
     expect(run.stopping()).toBeNull();
-    await new Promise((resolve) => setTimeout(resolve));
+    await vi.advanceTimersByTimeAsync(0);
     expect(run.failure()).toEqual({
       op: 'force_stop',
       problem: { code: 'shutting-down', message: 'the server is shutting down' },
@@ -122,9 +132,7 @@ describe('RunSession', () => {
 
   it('leaves the failure of a time command to the time card', async () => {
     run.start({}, 'a.yaml');
-    http
-      .expectOne('api/run')
-      .flush({ ...(examples.get('run')?.response as object), instance: '0123456789abcdef' });
+    flushRun({ instance: '0123456789abcdef' });
     await deliverSession('1', 1);
     run.stop();
     http
@@ -133,7 +141,7 @@ describe('RunSession', () => {
         { error: { code: 'shutting-down', message: 'the server is shutting down', detail: null } },
         { status: 503, statusText: 'Service Unavailable' },
       );
-    await new Promise((resolve) => setTimeout(resolve));
+    await vi.advanceTimersByTimeAsync(0);
     expect(run.failure()?.op).toBe('stop');
     // 時刻の命令が最後の操作になる: 停止の失敗は消え（正面の口が次の操作で消す）、時刻の命令の失敗は帯の下に出ない
     const time = TestBed.inject(SimulationTime);
@@ -172,7 +180,7 @@ describe('RunSession', () => {
       variant: 'small',
     });
     expect(run.freeRunOverride()).toBe(true);
-    freeReq.flush(examples.get('run')?.response as object);
+    freeReq.flush(runResponse());
   });
 
   it('leaves scenario fields untouched when preserveScenario is set even with freeRunOverride on', () => {
@@ -192,7 +200,7 @@ describe('RunSession', () => {
       scenario: 'scenarios/a.yaml',
       case: 'c1',
     });
-    preserveReq.flush(examples.get('run')?.response as object);
+    preserveReq.flush(runResponse());
   });
 
   it('overrides an existing intent.speed with draftSpeed on start and clears draftSpeed', () => {
@@ -206,7 +214,7 @@ describe('RunSession', () => {
       speed: 'max',
     });
     expect(run.draftSpeed()).toBeUndefined();
-    req.flush(examples.get('run')?.response as object);
+    req.flush(runResponse());
   });
 
   it('preserves intent.speed and leaves draftSpeed intact when preserveIntentSpeed is set', () => {
@@ -228,6 +236,6 @@ describe('RunSession', () => {
       speed: 1,
     });
     expect(run.draftSpeed()).toBe(5);
-    req.flush(examples.get('run')?.response as object);
+    req.flush(runResponse());
   });
 });

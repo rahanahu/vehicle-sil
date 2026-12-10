@@ -2,10 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { WALL_CLOCK_VARIABLES, diffTimelines, isWallClockVariable } from '../src/diff.ts';
 
-function cloneJson(value) {
-  return JSON.parse(JSON.stringify(value));
-}
-
 function minimalTimeline(overrides = {}) {
   return {
     vehicle_sil_timeline: 3,
@@ -184,7 +180,7 @@ test('diffTimelines compares v2-vs-v3 identically, excludes wall-clock vars by d
     ],
   });
 
-  const v3 = cloneJson(v2);
+  const v3 = globalThis.structuredClone(v2);
   v3.vehicle_sil_timeline = 3;
   v3.steps[0].failure = {
     at_ms: 100,
@@ -229,7 +225,7 @@ test('diffTimelines compares v2-vs-v3 identically, excludes wall-clock vars by d
   ]);
 
   // Deterministic builtin change (can.CAN0.frames_sent) IS detected
-  const v3CanDiff = cloneJson(v3);
+  const v3CanDiff = globalThis.structuredClone(v3);
   v3CanDiff.series[5].points = [
     [0, 0],
     [100, 6],
@@ -240,7 +236,7 @@ test('diffTimelines compares v2-vs-v3 identically, excludes wall-clock vars by d
   assert.equal(canDiff.variables.items[0].firstDivergenceMs, 100);
 
   // v3 vs v3 network_kind mismatch IS detected (NOT skipped when both sides are known)
-  const v3Eth = cloneJson(v3);
+  const v3Eth = globalThis.structuredClone(v3);
   v3Eth.faults[1].network_kind = 'ethernet';
   const kindDiff = diffTimelines(v3, v3Eth);
   assert.equal(kindDiff.identical, false);
@@ -268,7 +264,7 @@ test('diffTimelines supports atol/rtol, sampled last_ms horizon, dropped gaps, e
     can_frames: [{ at_ms: 20, network: 'CAN0', id: 0x123, extended: false, dlc: 2, data: '0102' }],
   });
 
-  const drift = cloneJson(base);
+  const drift = globalThis.structuredClone(base);
   drift.series[0].points = [
     [0, 100.0],
     [100, 201.0],
@@ -277,7 +273,7 @@ test('diffTimelines supports atol/rtol, sampled last_ms horizon, dropped gaps, e
   assert.equal(diffTimelines(base, drift, { atol: 0, rtol: 0.01 }).identical, true);
 
   // Early sampled last_ms horizon diverges strictly after 100 ms
-  const early = cloneJson(base);
+  const early = globalThis.structuredClone(base);
   early.series[0].last_ms = 100;
   const horizonDiff = diffTimelines(base, early);
   assert.equal(horizonDiff.identical, false);
@@ -286,7 +282,7 @@ test('diffTimelines supports atol/rtol, sampled last_ms horizon, dropped gaps, e
   assert.equal(horizonDiff.variables.items[0].afterAtFirst, null);
 
   // Dropped gap creates divergence at dropped_from_ms
-  const gapped = cloneJson(base);
+  const gapped = globalThis.structuredClone(base);
   gapped.limits.dropped = [
     { variable: 'E.x', source: 'sampled', dropped: 5, dropped_from_ms: 50, dropped_before_ms: 90 },
   ];
@@ -295,7 +291,7 @@ test('diffTimelines supports atol/rtol, sampled last_ms horizon, dropped gaps, e
   assert.equal(gapDiff.variables.items[0].firstDivergenceMs, 50);
 
   // Events and CAN frames diffs
-  const changedIo = cloneJson(base);
+  const changedIo = globalThis.structuredClone(base);
   changedIo.events.push({ at_ms: 30, participant: 'E', level: 'warn', text: 'late' });
   changedIo.can_frames.push({
     at_ms: 40,
@@ -318,7 +314,7 @@ test('diffTimelines matches Python Timeline.end_ms when recorded_to_ms is null (
     variables: [{ name: 'E.x', type: 'real', recorded: true, written: false, watched: false }],
     series: [{ variable: 'E.x', source: 'sampled', last_ms: 100, points: [[0, 100]] }],
   });
-  const nullRecB = cloneJson(nullRecA);
+  const nullRecB = globalThis.structuredClone(nullRecA);
   nullRecB.series[0].last_ms = 200;
   const lastMsDiff = diffTimelines(nullRecA, nullRecB);
   assert.equal(lastMsDiff.identical, true);
@@ -341,7 +337,7 @@ test('diffTimelines matches Python Timeline.end_ms when recorded_to_ms is null (
       },
     ],
   });
-  const unappliedB = cloneJson(unappliedA);
+  const unappliedB = globalThis.structuredClone(unappliedA);
   unappliedB.series[0].points = [
     [0, 1],
     [80, 2],

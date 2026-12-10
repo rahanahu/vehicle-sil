@@ -221,6 +221,26 @@ describe('can-search', () => {
       expect(buildCanServerQueryPlan(baseCriteria({ canId: '123456789' })).unsatisfiable).toBe(
         true,
       );
+      expect(buildCanServerQueryPlan(baseCriteria({ canId: 'XYZ' })).unsatisfiable).toBe(true);
+
+      // Leading-zero & Format=All/EXT push down can_id_prefix, never excluding can_ids
+      for (const [format, canId, params] of [
+        ['all', '123', { can_id_prefix: '123' }],
+        ['all', '00123', { can_id_prefix: '00123' }],
+        ['all', '0x0123', { can_id_prefix: '0x0123' }],
+        ['ext', '0123', { extended: true, can_id_prefix: '0123' }],
+        ['ext', '00123', { extended: true, can_id_prefix: '00123' }],
+        ['ext', '0x0123', { extended: true, can_id_prefix: '0x0123' }],
+        ['std', '0123', { extended: false, can_ids: [0x123] }],
+        ['std', '00123', { extended: false, can_ids: [0x123] }],
+        ['all', '00000123', { can_ids: [0x123] }],
+      ] as const) {
+        expect(buildCanServerQueryPlan(baseCriteria({ format, canId }))).toEqual({
+          params,
+          hasClientOnlyFilter: false,
+          unsatisfiable: false,
+        });
+      }
     });
 
     it('emits non-excluding server params in J1939 mode for SA, DA, and PGN', () => {
@@ -240,12 +260,36 @@ describe('can-search', () => {
         unsatisfiable: false,
       });
 
-      // Ambiguous 4-digit PGN starting with 1..3 stays client-side
-      expect(buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: '1F00' }))).toEqual({
-        params: { extended: true },
-        hasClientOnlyFilter: true,
-        unsatisfiable: false,
-      });
+      // Ambiguous 4-digit PGN starting with 1..3 (or 3-digit prefix) stays client-side
+      for (const j1939Pgn of ['1F00', '2ABC', '3FFF', 'F00']) {
+        expect(buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn }))).toEqual({
+          params: { extended: true },
+          hasClientOnlyFilter: true,
+          unsatisfiable: false,
+        });
+      }
+
+      // Exact queries push down `pgns`; prove over every 18-bit PGN that no other PGN matches.
+      const allPgns = Array.from({ length: 0x40000 }, (_, pgn) => ({
+        pgn,
+        hex: `0x${pgn.toString(16).toUpperCase().padStart(4, '0')}`,
+      }));
+      for (const [j1939Pgn, pgn] of [
+        ['00EE', 0x00ee],
+        ['01F0', 0x01f0],
+        ['F004', 0xf004],
+        ['01F00', 0x1f00],
+        ['1F004', 0x1f004],
+      ] as const) {
+        expect(buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn }))).toEqual({
+          params: { extended: true, pgns: [pgn] },
+          hasClientOnlyFilter: false,
+          unsatisfiable: false,
+        });
+        expect(
+          allPgns.filter((c) => matchesJ1939Pgn(c.pgn, c.hex, j1939Pgn)).map((c) => c.pgn),
+        ).toEqual([pgn]);
+      }
 
       // Invalid SA / DA / out-of-range PGN mark unsatisfiable
       expect(
@@ -264,6 +308,21 @@ describe('can-search', () => {
 
   describe('buildCanJ1939QueryPlan', () => {
     it('forwards pgn_prefix directly and flags data as client-only', () => {
+      expect(
+        buildCanJ1939QueryPlan(
+          baseCriteria({
+            mode: 'j1939',
+            bus: 'CAN1',
+            j1939Src: '0x21',
+            j1939DestMode: 'global',
+            j1939Pgn: 'FEC',
+          }),
+        ),
+      ).toEqual({
+        params: { networks: ['CAN1'], sas: [0x21], da_kind: 'global', pgn_prefix: 'FEC' },
+        hasClientOnlyFilter: false,
+        unsatisfiable: false,
+      });
       expect(
         buildCanJ1939QueryPlan(
           baseCriteria({
