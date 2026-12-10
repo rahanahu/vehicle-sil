@@ -168,7 +168,7 @@ For every label:
 - The `<label>.registration` test of each test executable detects test cases that are not registered (it compares the executable's `--list` with the registered names). Where one prefix is shared by executables of several directories, the test is `launch.registration` for `tests/launch` and `launch.registration.<target>` for the others.
 - In a cross build, if you set `CMAKE_CROSSCOMPILING_EMULATOR` (for example `wine`), `ctest` runs the test executables with it (the `registration` tests included). Make the Windows DLLs (the MinGW runtime libraries) findable, for example by placing them next to the executables.
 - The test presets run 8 tests in parallel. On a computer with fewer CPUs, `scripts/verify.py` runs as many as there are CPUs.
-- Tests that measure wall-clock duration (`virtual_time.*`, `core.virtual_time_*`, the LIN speed tests) run alone.
+- Tests that measure wall-clock duration (`virtual_time.speeds`, `core.virtual_time_*`, the LIN speed tests) run alone.
 
 ### `unit`
 
@@ -190,7 +190,6 @@ It is not set on the scenario tests that start processes (`integration`), the ex
 |---|---|
 | `address-claim-and-pgn` | Address Claim, and that the CAN ID and payload of the PGN match |
 | `receiver-timeout` | Timeout handling |
-| `receiver-detects-wrong-name`, `receiver-detects-wrong-payload` | The receiver reports a wrong NAME and a corrupted payload as failures |
 
 The label is also set on the other scenario tests that start processes.
 
