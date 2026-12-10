@@ -545,6 +545,16 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
                    -DPYTHON=${VEHICLE_SIL_J1939_CODEGEN_PYTHON}
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_files.cmake)
   set_tests_properties(launch_run.trace_files PROPERTIES LABELS "integration;launch" TIMEOUT ${_launch_script_timeout})
+  if(TARGET vehicle_sil_recovery_sender_ecu AND TARGET vehicle_sil_recovery_receiver_ecu AND VEHICLE_SIL_J1939_CODEGEN_PYTHON)
+    add_test(NAME launch_run.first_cycle_recovery
+             COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -S ${CMAKE_CURRENT_SOURCE_DIR}/test_first_cycle_recovery.py
+                     --launch $<TARGET_FILE:vehicle_sil_launch>
+                     --example $<TARGET_FILE_DIR:vehicle_sil_recovery_sender_ecu>/..
+                     --script ${PROJECT_SOURCE_DIR}/examples/first_cycle_recovery/check_first_active_sample.py)
+    set_tests_properties(launch_run.first_cycle_recovery PROPERTIES LABELS "integration;launch;examples"
+                         TIMEOUT ${_launch_script_timeout} COST 6)
+    _vehicle_sil_tell_ctest_timeout_factor(launch_run.first_cycle_recovery)
+  endif()
   if(WIN32 AND MINGW AND NOT VEHICLE_SIL_STATIC)
     # Proves that DLLs copied beside a built ECU by vehicle_sil_copy_runtime_dlls() suffice to
     # start the ECU outside an MSYS2 UCRT64 shell (with MSYS2/compiler bin removed from PATH).

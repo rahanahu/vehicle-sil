@@ -289,6 +289,7 @@ A condition is a comparison, nothing more. A bare value means "equal". A mapping
   - **Four distinct states**: scenarios strictly distinguish (1) explicit `unknown` reported by the ECU (`{ availability: unknown }` passes), (2) non-reporting variables (`VariableOptions::availability` unset, built-in variables such as `ecu.connected` / `ecu.bus.<net>.*`, or Wire v2 revision 0; rejected at check time with `scenario-availability-unsupported` when `--describe` includes `describe-availability`, or failed immediately at runtime with `not_reported`), (3) reporting variables before their first step report (only the `Hello` declared initial state has arrived: never passes, fails with `no_sample_yet`), and (4) a disconnected Control Peer (`disconnected`; if only a right-hand comparison variable disconnects, the left-hand availability remains intact).
   - **Writes and enums**: writing to an `inactive` variable with `set`, `ramp`, `wave`, `dither`, or `inputs` works identically to an `active` variable, so availability and input-response behavior can be verified independently. On an `enum` variable that happens to have an item named `active` (or `inactive`/`unknown`), a bare value or value-operator operand resolves against the enum items while the `availability` key always checks ECU-reported I/O availability.
   - **`expect` beside `ramp`/`wave`**: once the first step inside the motion window `[from_ms, to_ms]` is observed (via a value sample or an availability report), `availability` is checked immediately (failing immediately on `no_sample_yet` or `mismatch`); if neither arrives during the window, the step fails at window close with `no_sample_in_window`.
+  - **Checking the very first `active` sample after recovery**: neither `wait_until` followed by `expect` nor `expect` with `within_ms` guarantees that the value was already updated on the first `active` cycle itself (see [Wait steps and checking the first active sample after recovery](#wait-steps-and-checking-the-first-active-sample-after-recovery) and [examples/first_cycle_recovery](../examples/first_cycle_recovery)).
 
 ### Schema
 
@@ -352,6 +353,39 @@ steps:
 ```
 
 The controller's time step is `time_step_ms` in the configuration file when specified. Otherwise, the launcher resolves it from the active ECU periods and any requested stop time. The result reports it as `timing.time_step_ms`; speed and scenario selection do not change it. See "Time steps and ECU steps" in [simulation-run.md](simulation-run.md#time-steps-and-ecu-steps) for the calculation and its limits.
+
+### Wait steps and checking the first active sample after recovery
+
+For a wait step (`wait_until`, `expect` with `within_ms`, or `expect_can`), **condition-met time (`at_ms`)** and **next-step start time (`end_ms`)** are intentionally distinct:
+
+- `at_ms` is the virtual timestamp `t` of the deciding sample (or `observable_at` CAN message) when the condition first held.
+- `end_ms` is `P + time_step_ms`, where `P` is the first controller step strictly after `t`. Because the next step starts at `end_ms`, any immediate `expect` after a wait step evaluates at `P + time_step_ms`, **not** at `t`.
+- Do **not** assume a fixed offset (such as `+20 ms`) between `t` and `end_ms`: `P + time_step_ms - t` depends on `time_step_ms` and how `t` aligns with the controller step grid (for example, `+20 ms` when `time_step_ms` is `10 ms` and `t` is on-grid, versus `+10 ms` in `throttle_step.yaml` above where `time_step_ms` is `5 ms`).
+
+This distinction matters when an ECU recovers from communication loss (`inactive -> active`) and must already publish the fresh value on that **very first** `active` cycle `t`:
+
+- **`wait_until` + immediate `expect` misses a stale first cycle**: `wait_until: { Receiver.receiver.oil_temp: { availability: active } }` becomes true at `t` (for example `810 ms`), but the next `expect` runs at `P + time_step_ms` (for example `830 ms`) and passes even if the ECU output a stale value at `810 ms` and only updated one cycle later (`820 ms`).
+- **`within_ms` with a compound condition also misses it**: `expect: { Receiver.receiver.oil_temp: { availability: active, eq: 40 } }` with `within_ms` checks whether *any* sample in the window satisfies both together—it skips `810 ms` (`active` / stale `90`) and passes on `820 ms` (`active` / `40`).
+
+Choose one of two patterns in [examples/first_cycle_recovery](../examples/first_cycle_recovery):
+
+1. **Known recovery time (fixed virtual time)**: when the recovery frame and ECU step schedule are known, skip `wait_until` and assert both `availability` and the value at the exact `at_ms` without `within_ms`:
+
+```yaml
+steps:
+  - at_ms: 800
+    set: { Sender.ecu.connected: true }
+  - at_ms: 810
+    expect: { Receiver.receiver.oil_temp: { availability: active, eq: 40 } }
+```
+
+2. **Variable recovery time (saved `--timeline`)**: run `wait_until: { Receiver.receiver.oil_temp: { availability: active } }` with `--timeline <file>`, then inspect `series[].availability` in the saved timeline to locate the `inactive -> active` transition timestamp `t_active` and verify `Timeline.value_at()` at `t_active` (failing if no `inactive -> active` transition occurred or if the value at `t_active` cannot be proven):
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario scenarios/variable_recovery_wait.yaml --timeline run.timeline.json
+PYTHONPATH=python python3 -S examples/first_cycle_recovery/check_first_active_sample.py \
+  run.timeline.json --var Receiver.receiver.oil_temp --expected 40
+```
 
 ### End time (`end_ms`)
 

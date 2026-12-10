@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=../../schema/simulation.schema.json
+vehicle_sil_simulation: 3
+networks:
+  - name: CAN0
+    kind: can
+participants:
+  - name: Sender
+    command: [sender/vehicle_sil_recovery_sender_ecu]
+    step_ms: 10
+  - name: Receiver
+    command: [receiver/vehicle_sil_recovery_receiver_ecu]
+    step_ms: 10

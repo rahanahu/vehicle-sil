@@ -141,6 +141,7 @@ add_subdirectory(tools/sim_controller ${_vehicle_sil_exclude})
 
 if(VEHICLE_SIL_BUILD_EXAMPLES)
   add_subdirectory(examples/ecu_main)
+  add_subdirectory(examples/first_cycle_recovery)
   add_subdirectory(examples/integrate_ecus)
   add_subdirectory(examples/ethernet)
   add_subdirectory(examples/fault_injection)

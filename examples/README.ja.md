@@ -22,6 +22,7 @@
 | 別々に作った ECU の不整合を見つけて直す | [integrate_ecus](integrate_ecus) | `vehicle_sil_dashboard_v1_ecu` |
 | ECU のプロジェクトのテンプレートに ECU を 1 つ追加する | [first_ecu](first_ecu) | `cooler_ecu`、`read_cooler.py` |
 | シナリオのテストを書く | [scenario_tests](scenario_tests) | `my_tests/*.yaml`、`simulation.variants.yaml` |
+| CAN 復旧直後の最初の `active` サンプルを検証する（固定 `at_ms` と `--timeline` 検査） | [first_cycle_recovery](first_cycle_recovery) | `vehicle_sil_recovery_sender_ecu`、`vehicle_sil_recovery_receiver_ecu`、`check_first_active_sample.py` |
 | 生のイーサネットのフレームを送受信する | [ethernet](ethernet) | `vehicle_sil_ethernet_example`、`vehicle_sil_eth_sensor_ecu`、`vehicle_sil_eth_display_ecu` |
 | ランチャーの Control Server に Python から接続する | [launch_control](launch_control) | `write_before_start.py` |
 | Python から値を書き込み、時間を進めて、読む（最短） | [launch_control](launch_control) | `write_and_read.py` |
@@ -106,6 +107,10 @@ ECU ごとに実行ファイルを作り、それらを SIL Kit の 1 つのシ�
 ガイド [シナリオでテストを書く](../docs/ja/howto/scenario-tests.md) で書くファイルの完成形を見るときに読みます。[ecu_main](ecu_main) の 2 つの ECU に対する 4 つのシナリオ（値の設定と確認、応答の時間、`ramp` と `wave` の間の確認、パラメーターと `only`）と、機種を 2 つ追加した設定ファイルです。
 
 ビルドするものはありません。`build/<preset>/examples/ecu_main/` にコピーして、`vehicle_sil_launch test simulation.variants.yaml my_tests/` で実行できます（シナリオの先頭のコメントの分、出力の行番号はガイドとずれます）。CTest の `launch_run.scenario_guide` が、ファイル、出力、終了コードをガイドと照合します。
+
+### first_cycle_recovery
+
+通信復旧後の**最初の** `active` サイクルから新しい値が出力されているか（1 サイクルだけ古いキャッシュ値が残らないか）を検証するときに読みます。10 ms 周期の最小 CAN ECU 2 つ（`vehicle_sil_recovery_sender_ecu`、`vehicle_sil_recovery_receiver_ecu`）を使い、`wait_until` / `within_ms` のアンチパターン、固定 `at_ms` による検証（復旧時刻が既知の場合）、および標準ライブラリのみの `--timeline` `inactive -> active` 遷移検査（`check_first_active_sample.py`、`python3 -S` 対応、復旧時刻が可変の場合）を示します。[docs/ja/scenario.md](../docs/ja/scenario.md#待つ手順と復旧直後最初の-active-サンプルの検査) の「待つ手順と復旧直後（最初の active サンプル）の検査」も参照してください。
 
 ### ethernet
 
