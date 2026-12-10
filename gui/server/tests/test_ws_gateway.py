@@ -166,57 +166,67 @@ def test_wake_watches_during_inflight_refresh_triggers_immediate_followup() -> N
     asyncio.run(main())
 
 
-def test_wake_watches_bypasses_read_again_backoff_and_caps_due() -> None:
+def test_wake_watches_bypasses_read_again_backoff_and_caps_due(monkeypatch: pytest.MonkeyPatch) -> None:
     """Urgent wake bypasses read_again; non-urgent skip caps watch.due at read_again instead of period_s/2."""
+    from vehicle_sil_gui import ws_gateway as ws_gateway_mod
+
     async def main() -> None:
         ws, v, src = _make_gateway_and_run()
         src.time = TimeInfo(10 * MS, False, True, False)
         src.consistent = False
         src.samples["Engine"] = ListSample("1", 10 * MS, 1, [100])
 
-        # Slow first read (120 ms) so read_again is pushed out by min(elapsed, MAX_READ_BACKOFF_S).
+        # Controllable monotonic clock: first read advances virtual time by 120 ms with zero wall-clock sleep,
+        # pushing read_again out by min(elapsed, MAX_READ_BACKOFF_S).
+        clock = [1000.0]
+        monkeypatch.setattr(ws_gateway_mod.time, "monotonic", lambda: clock[0])
+
         orig_read = src.read_snapshot
         delay_first = [True]
+        second_read_done = asyncio.Event()
 
-        async def slow_once(peers: list[str], timeout_s: float) -> SnapshotInfo:
+        async def virtual_slow_once(peers: list[str], timeout_s: float) -> SnapshotInfo:
             if delay_first[0]:
                 delay_first[0] = False
-                await asyncio.sleep(0.12)
-            return await orig_read(peers, timeout_s)
+                clock[0] += 0.12
+            res = await orig_read(peers, timeout_s)
+            if len(src.read_calls) >= 2:
+                second_read_done.set()
+            return res
 
-        src.read_snapshot = slow_once  # type: ignore[method-assign]
+        src.read_snapshot = virtual_slow_once  # type: ignore[method-assign]
 
         watch, _client, _ = _register_watch(ws, period_s=10.0)
+        watch.due = clock[0]
         ticker = asyncio.create_task(ws._tick())
         try:
-            for _ in range(100):
-                if len(src.read_calls) >= 1 and not ws._runs.current.variables._reading.locked():
-                    break
-                await asyncio.sleep(0.01)
+            await asyncio.wait_for(src.read_started.wait(), timeout=2.0)
+            while ws._runs.current.variables._reading.locked():
+                await asyncio.sleep(0)
             assert len(src.read_calls) == 1
 
             # Trigger non-urgent due watch immediately while now < read_again (within 50 ms backoff):
             # watch.due must be capped at <= now + MAX_READ_BACKOFF_S (not pushed out by 5.0 s).
-            before = time.monotonic()
+            before = clock[0]
             watch.due = before
             ws._tick_now.set()
-            await asyncio.sleep(0.005)
-            assert watch.due - before <= MAX_READ_BACKOFF_S + 0.05
+            # Yield twice so _tick() processes the non-urgent wake and updates watch.due without wall-clock sleep.
+            for _ in range(5):
+                if watch.due > before:
+                    break
+                await asyncio.sleep(0)
+            assert before < watch.due <= before + MAX_READ_BACKOFF_S + 1e-6
 
-            # Now simulate an urgent pause wake right after a read: bypasses read_again immediately!
+            # Now simulate an urgent pause wake while still inside read_again backoff: bypasses read_again immediately!
             src.time = TimeInfo(50 * MS, True, True, False)
             src.consistent = True
             src.settled = True
             src.samples["Engine"] = ListSample("1", 50 * MS, 2, [999])
-            t0 = time.monotonic()
             v.on_time(src.time)
-            for _ in range(50):
-                if v.peers["Engine"].sample is not None and v.peers["Engine"].sample.sequence == 2:
-                    break
-                await asyncio.sleep(0.005)
-            elapsed = time.monotonic() - t0
+            await asyncio.wait_for(second_read_done.wait(), timeout=1.0)
+            while ws._runs.current.variables._reading.locked():
+                await asyncio.sleep(0)
             assert v.peers["Engine"].sample is not None and v.peers["Engine"].sample.sequence == 2
-            assert elapsed < 0.5
         finally:
             ticker.cancel()
             with pytest.raises(asyncio.CancelledError):

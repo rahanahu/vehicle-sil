@@ -21,7 +21,7 @@ from typing import AsyncIterator
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
-from conftest import CONFIGS, REPLAY, Client, Gui, gui_server, is_ended, is_synced, run_async
+from conftest import CONFIGS, REPLAY, Client, Gui, is_ended, is_synced, run_stub_gui
 from fake_runtime import FakeLauncher, FakeRun, FakeRuntime, default_check_result
 from vehicle_sil_gui.config_service import ConfigService, file_sha256
 from vehicle_sil_gui.contracts import RunRequest
@@ -239,9 +239,8 @@ def test_text_check_re_describes_after_same_stamp_content_edit(tmp_path: Path) -
         after = check_entries()[before:]
         assert ["--write-descriptions" in e["argv"] for e in after] == [True, False]
 
-    with gui_server(tmp_path, root=root, launcher=TEXT_LAUNCHER,
-                    env={"TEXT_LAUNCHER_LOG": str(log_path)}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, root=root, launcher=TEXT_LAUNCHER,
+                 env={"TEXT_LAUNCHER_LOG": str(log_path)})
 
 
 def test_in_flight_check_edit_does_not_populate_stale_caches(tmp_path: Path) -> None:
