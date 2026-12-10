@@ -486,6 +486,9 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
                     "the peer restarted");
         entry.latest.reset();
         entry.has_live_sample = false;
+        entry.has_live_availability = false;
+        entry.last_availability_time.reset();
+        entry.availability_since.clear();
         for_subscribers(hello.participant, [&](Subscription& s) { s.drop_values(hello.participant); });
         if (was_connected && disconnect_tap_)
         {
@@ -495,6 +498,9 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     else if (!inserted)
     {
         entry.has_live_sample = false;
+        entry.has_live_availability = false;
+        entry.last_availability_time.reset();
+        entry.availability_since.clear();
         for_subscribers(hello.participant, [&](Subscription& s) { s.drop_values(hello.participant); });
         if (hello.open_seqs)
         {
@@ -563,6 +569,9 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     entry.info.sample_period = hello.sample_period;
     entry.connection = id;
     entry.max_pending = hello.max_pending;
+    entry.has_live_availability = false;
+    entry.last_availability_time.reset();
+    entry.availability_since.assign(entry.info.schema.size(), std::nullopt);
     announce_peer(entry);
     if (new_incarnation || entry.availability.size() != entry.info.schema.size())
     {
@@ -636,6 +645,9 @@ void Hub::agent_disconnected(ConnectionId id)
         const bool was_connected = entry.info.connected;
         entry.info.connected = false;
         entry.connection = 0;
+        entry.has_live_availability = false;
+        entry.last_availability_time.reset();
+        entry.availability_since.assign(entry.info.schema.size(), std::nullopt);
         old_link = std::move(entry.link);
         drop_outbox(entry, "the link was lost before the command was sent");
         settle_open(conn.participant, conn.incarnation, TargetStatus::Queued, TargetStatus::Disconnected,
@@ -824,7 +836,7 @@ void Hub::agent_values(ConnectionId id, Snapshot snapshot)
     });
 }
 
-void Hub::agent_availability(ConnectionId id, std::uint64_t version, std::vector<Availability> states)
+void Hub::agent_availability(ConnectionId id, SimTime time, std::uint64_t version, std::vector<Availability> states)
 {
     const std::lock_guard lock(mutex_);
     const auto* c = connection(id);
@@ -842,12 +854,53 @@ void Hub::agent_availability(ConnectionId id, std::uint64_t version, std::vector
     {
         return; // not for this schema, or older than what is known
     }
-    entry.availability_version = version;
-    if (states == entry.availability)
+    if (entry.last_availability_time &&
+        (time < *entry.last_availability_time ||
+         (time == *entry.last_availability_time && version == entry.availability_version)))
     {
-        return; // said again (the agent repeats it for a hub that came late): nothing new
+        return; // non-monotonic step time, or duplicate (time, version)
     }
-    entry.availability = std::move(states);
+    if (entry.availability_since.size() != entry.info.schema.size())
+    {
+        entry.availability_since.assign(entry.info.schema.size(), std::nullopt);
+    }
+    const bool was_live = entry.has_live_availability;
+    for (std::size_t i = 0; i < entry.info.schema.size(); ++i)
+    {
+        if (entry.info.schema[i].availability.has_value())
+        {
+            if (!was_live || states[i] != entry.availability[i])
+            {
+                entry.availability_since[i] = time;
+            }
+        }
+        else
+        {
+            entry.availability_since[i].reset();
+        }
+    }
+    entry.availability_version = version;
+    entry.has_live_availability = true;
+    entry.last_availability_time = time;
+    const bool changed = states != entry.availability;
+    if (availability_tap_)
+    {
+        if (changed)
+        {
+            entry.availability = states;
+        }
+        auto snapshot = std::make_shared<const AvailabilitySnapshot>(
+            AvailabilitySnapshot{time, version, std::move(states), entry.availability_since});
+        availability_tap_(entry.info.participant, entry.info.incarnation, snapshot);
+    }
+    else if (changed)
+    {
+        entry.availability = std::move(states);
+    }
+    if (!changed)
+    {
+        return; // said again (the agent repeats it for a hub that came late): nothing new for subscriptions
+    }
     announce_availability(entry);
 }
 
@@ -855,6 +908,12 @@ void Hub::set_values_tap(ValuesTap tap)
 {
     const std::lock_guard lock(mutex_);
     values_tap_ = std::move(tap);
+}
+
+void Hub::set_availability_tap(AvailabilityTap tap)
+{
+    const std::lock_guard lock(mutex_);
+    availability_tap_ = std::move(tap);
 }
 
 void Hub::set_events_tap(EventsTap tap)

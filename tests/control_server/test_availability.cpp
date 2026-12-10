@@ -54,7 +54,9 @@ struct ReportingPeer
     {
         agent.set_availability(variable, state);
         const auto states = agent.availability();
-        hub.agent_availability(connection, agent.availability_version(), std::vector<Availability>(states.begin(), states.end()));
+        const auto version = agent.availability_version();
+        hub.agent_availability(connection, SimTime(std::chrono::milliseconds(version * 10)), version,
+                               std::vector<Availability>(states.begin(), states.end()));
     }
 };
 

@@ -78,6 +78,7 @@ struct HubTransport::State
         bool assembling = false;
         // The same for the availability of its variables, which arrives in parts too.
         std::vector<control::Availability> partial_states;
+        SimTime partial_states_time{};
         std::uint64_t partial_states_version = 0;
         bool assembling_states = false;
         std::uint32_t unanswered = 0; ///< step messages since the hello without an answer to the probe
@@ -193,6 +194,18 @@ struct HubTransport::State
         return it == sessions.end() ? nullptr : it->second;
     }
 
+    /// Discards an unfinished multi-part availability list on `link` and counts it as unknown.
+    /// Caller holds `handler_mutex` (or is `~HubTransport()` after `closed = true`).
+    void discard_partial_availability(Link& link)
+    {
+        if (link.assembling_states)
+        {
+            ++n_unknown;
+            link.assembling_states = false;
+            link.partial_states.clear();
+        }
+    }
+
     /// Ends the link: no more sends, out of the directory, and the hub settles what is open.
     /// Not with `mutex` held.
     void end(const std::shared_ptr<Link>& link, const std::string& reason)
@@ -212,6 +225,7 @@ struct HubTransport::State
                 names[link->info.participant].late_messages = link->info.late_messages;
             }
         }
+        discard_partial_availability(*link);
         changed.notify_all();
         hub->agent_ended(link->connection, reason);
     }
@@ -347,6 +361,7 @@ struct HubTransport::State
         }
         if (replaced)
         {
+            discard_partial_availability(*replaced);
             // The same name again (the process was started anew): the hub has settled the old
             // incarnation's commands; its connection is only taken off the hub's books.
             hub->agent_disconnected(replaced->connection);
@@ -402,13 +417,17 @@ struct HubTransport::State
             ++link->info.late_messages;
             names[link->info.participant].late_messages = link->info.late_messages;
         }
+        if (link->assembling_states && step.time != link->partial_states_time)
+        {
+            discard_partial_availability(*link);
+        }
         if (step.has_values)
         {
             take_values(*link, step.values);
         }
         if (step.has_availability)
         {
-            take_availability(*link, step.availability);
+            take_availability(*link, step.time, step.availability);
         }
         for (const auto& result : step.results)
         {
@@ -466,34 +485,43 @@ struct HubTransport::State
     }
 
     /// A part of the availability of the agent's variables: the parts of one list come one after
-    /// the other, the first first, and share a version (as the parts of a sample their sequence).
-    /// The hub ignores a list older than the one it has.
-    void take_availability(Link& link, wire::AvailabilityPart& part)
+    /// the other, the first first, and share a step time and version (as the parts of a sample
+    /// share their sequence). The hub ignores a list older than the one it has.
+    void take_availability(Link& link, SimTime step_time, wire::AvailabilityPart& part)
     {
         if (part.total != link.info.variables)
         {
             ++n_unknown;
             link.assembling_states = false;
+            link.partial_states.clear();
             return;
         }
         if (part.first == 0)
         {
+            if (link.assembling_states)
+            {
+                ++n_unknown;
+            }
+            link.partial_states_time = step_time;
             link.partial_states_version = part.version;
             link.partial_states.clear();
             link.partial_states.reserve(part.total);
             link.assembling_states = true;
         }
-        else if (!link.assembling_states || part.version != link.partial_states_version || part.first != link.partial_states.size())
+        else if (!link.assembling_states || step_time != link.partial_states_time ||
+                 part.version != link.partial_states_version || part.first != link.partial_states.size())
         {
             ++n_unknown;
             link.assembling_states = false;
+            link.partial_states.clear();
             return;
         }
         link.partial_states.insert(link.partial_states.end(), part.states.begin(), part.states.end());
         if (link.partial_states.size() == part.total)
         {
             link.assembling_states = false;
-            hub->agent_availability(link.connection, link.partial_states_version, std::move(link.partial_states));
+            hub->agent_availability(link.connection, link.partial_states_time, link.partial_states_version,
+                                    std::move(link.partial_states));
             link.partial_states = {};
         }
     }

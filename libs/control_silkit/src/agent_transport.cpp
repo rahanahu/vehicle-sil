@@ -83,7 +83,7 @@ struct AgentTransport::State
     // `availability_asked`.
     bool reports_availability = false;            ///< a variable of the schema reports (fixed)
     std::uint64_t availability_sent = 0;          ///< the version last sent (0: what the hello says)
-    std::optional<SimTime> availability_sent_at;  ///< the step it was last sent in (before that: the first step)
+    std::optional<SimTime> availability_sent_at;  ///< the step it was last sent in (empty: not yet sent)
     /// Set by the receive handler when it answers a probe: the hub that asked may have connected
     /// after the last change, so the next step sends the states again.
     std::atomic<bool> availability_asked{false};
@@ -124,22 +124,19 @@ struct AgentTransport::State
             return;
         }
         last_step = now;
-        // The availability goes out when it changed, in the first step after a probe was
-        // answered, and one second of step time after it last went out. The last is for a hub
-        // whose subscription to the steps came up after its probe was answered (the two topics
+        // The availability goes out on the first step, when it changed, in the first step after a
+        // probe was answered, and one second of step time after it last went out. The last is for a
+        // hub whose subscription to the steps came up after its probe was answered (the two topics
         // connect one by one), and for a message that got lost; it counts the step's time, which
         // every agent has (virtual time or real time), not the wall clock.
         const control::wire::AvailabilityView* availability = nullptr;
         control::wire::AvailabilityView view;
         if (reports_availability)
         {
-            if (!availability_sent_at)
-            {
-                availability_sent_at = now;
-            }
             view.version = agent->availability_version();
             const bool asked = availability_asked.exchange(false, std::memory_order_acq_rel);
-            if (asked || view.version != availability_sent || now - *availability_sent_at >= kAvailabilityResend)
+            if (!availability_sent_at || asked || view.version != availability_sent ||
+                now - *availability_sent_at >= kAvailabilityResend)
             {
                 view.states = agent->availability();
                 availability = &view;

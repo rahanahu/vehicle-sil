@@ -209,6 +209,18 @@ struct AvailabilityUpdate
     std::string incarnation; ///< the schema the states follow
     std::vector<Availability> states;
 };
+/// One accepted availability report of a peer at the end of a step, together with the simulation
+/// time at which each reporting variable transitioned to its current state.
+struct AvailabilitySnapshot
+{
+    SimTime time{};
+    std::uint64_t version = 0;
+    std::vector<Availability> states;
+    /// One entry per variable in schema order: the simulation time at which this variable first
+    /// took its current state since the current connection's first live availability report, or
+    /// empty for a variable that does not report availability.
+    std::vector<std::optional<SimTime>> since;
+};
 using Update = std::variant<PeerUpdate, ValuesUpdate, EventUpdate, OperationUpdate, AvailabilityUpdate>;
 
 /// The latest sample of a peer, as Hub::latest_of() reads it.
@@ -378,12 +390,14 @@ public:
     /// The agent's latest sample (only from the current connection; an older sample and one that
     /// does not match the schema are ignored).
     void agent_values(ConnectionId connection, Snapshot snapshot);
-    /// The availability of all variables of the agent, in the order of its schema, and
-    /// Agent::availability_version() of them (only from the current connection; states of an
-    /// older version than the hub has, a list that does not match the schema and one from an
-    /// agent none of whose variables report are ignored). A variable map does not touch it: the
-    /// seen schema has the same variables in the same order.
-    void agent_availability(ConnectionId connection, std::uint64_t version, std::vector<Availability> states);
+    /// The availability of all variables of the agent at step `time`, in the order of its schema,
+    /// and Agent::availability_version() of them (only from the current connection; states of an
+    /// older version or earlier step time than the hub has, a duplicate `(time, version)`, a list
+    /// that does not match the schema, and one from an agent none of whose variables report are
+    /// ignored). A variable map does not touch it: the seen schema has the same variables in the
+    /// same order.
+    void agent_availability(ConnectionId connection, SimTime time, std::uint64_t version,
+                            std::vector<Availability> states);
     void agent_events(ConnectionId connection, const std::vector<Event>& events, std::uint64_t agent_dropped = 0);
 
     // ---- client side ----------------------------------------------------------------------
@@ -439,6 +453,18 @@ public:
     /// set before is not running and is not called again.
     void set_values_tap(ValuesTap tap);
 
+    /// Every accepted availability report the hub takes, as it takes it: `participant`, the
+    /// incarnation whose schema it follows, and the snapshot (shared, not copied).
+    using AvailabilityTap = std::function<void(const std::string& participant, const std::string& incarnation,
+                                               const std::shared_ptr<const AvailabilitySnapshot>& snapshot)>;
+    /// Sets the one availability tap of the hub (empty: none): it is called for every report that
+    /// agent_availability() accepts, in the order taken (including periodic resends whose states
+    /// have not changed, before subscription deduplication), on the thread of the transport that
+    /// brings it and under the hub's lock. It must be short, must not wait and must not call the
+    /// hub: with control_silkit::HubTransport the whole simulation waits for it. Once this
+    /// returns, the tap set before is not running and is not called again.
+    void set_availability_tap(AvailabilityTap tap);
+
     /// Every batch of structured events the hub takes from an agent, as it takes it: `participant`,
     /// the incarnation, the events in step order, and `agent_dropped` (events dropped by the agent
     /// before reaching the hub, if reported; 0 otherwise).
@@ -483,6 +509,15 @@ private:
         std::vector<Availability> availability;
         std::uint64_t availability_version = 0; ///< of `availability`, as the agent counts
         bool reports_availability = false;      ///< a variable of the schema reports
+        /// True once a live availability report arrived on the current ConnectionId (not set on
+        /// Hello; reset on disconnect and on every reconnect).
+        bool has_live_availability = false;
+        /// Step time of the last accepted live availability report on the current connection.
+        std::optional<SimTime> last_availability_time;
+        /// One per variable in schema order: step time at which each reporting variable entered
+        /// its current state on the current connection (empty until the first live report, or for
+        /// variables that do not report).
+        std::vector<std::optional<SimTime>> availability_since;
         std::deque<std::uint64_t> outbox; ///< seqs to send, in order
         bool sending = false;            ///< a thread is in AgentLink::send() for this peer
         std::uint64_t generation = 0;    ///< unique per entry: tells an entry made again after forget_peer() apart
@@ -547,6 +582,7 @@ private:
     std::set<std::uint64_t> open_;
     std::vector<std::weak_ptr<Subscription>> subscriptions_;
     ValuesTap values_tap_;
+    AvailabilityTap availability_tap_;
     EventsTap events_tap_;
     DisconnectTap disconnect_tap_;
     std::map<std::string, VariableMap, std::less<>> variable_maps_;
