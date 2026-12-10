@@ -17,7 +17,7 @@ const SHARED_FIXTURE_PATH = path.join(
 const PATH_TOKEN_RE = /[^.[\]]+|\[\d+\]/g;
 
 function applyFixtureMutations(base, sets, deletes) {
-  const out = cloneDeep(base);
+  const out = globalThis.structuredClone(base);
   if (sets) {
     for (const [fieldPath, value] of Object.entries(sets)) {
       const tokens = fieldPath.match(PATH_TOKEN_RE);
@@ -31,9 +31,9 @@ function applyFixtureMutations(base, sets, deletes) {
       }
       const last = tokens[tokens.length - 1];
       if (last.startsWith('[')) {
-        cur[Number(last.slice(1, -1))] = cloneDeep(value);
+        cur[Number(last.slice(1, -1))] = globalThis.structuredClone(value);
       } else {
-        cur[last] = cloneDeep(value);
+        cur[last] = globalThis.structuredClone(value);
       }
     }
   }
@@ -65,10 +65,10 @@ function loadSharedFixture() {
 
   const diff_cases = raw.diff_cases.map((tc) => {
     const before = Object.hasOwn(tc, 'before')
-      ? cloneDeep(tc.before)
+      ? globalThis.structuredClone(tc.before)
       : applyFixtureMutations(timelines[tc.base], tc.before_set, tc.before_delete);
     const after = Object.hasOwn(tc, 'after')
-      ? cloneDeep(tc.after)
+      ? globalThis.structuredClone(tc.after)
       : applyFixtureMutations(before, tc.after_set, tc.after_delete);
     return {
       id: tc.id,
@@ -137,22 +137,12 @@ function convertDiffPayloadToCamel(value, preserveKeys = false) {
   return value;
 }
 
-function cloneDeep(value) {
-  if (Array.isArray(value)) return value.map((item) => cloneDeep(item));
-  if (value !== null && typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) out[k] = cloneDeep(v);
-    return out;
-  }
-  return value;
-}
-
 test('shared fixture diff_cases: exact Python<->TS parity on identical, scenarioFailureDiff, and stepDiffs', () => {
   assert.ok(SHARED_FIXTURE.diff_cases.length > 0);
   for (const tc of SHARED_FIXTURE.diff_cases) {
     const opts = tc.options;
-    const beforeSnap = cloneDeep(tc.before);
-    const afterSnap = cloneDeep(tc.after);
+    const beforeSnap = globalThis.structuredClone(tc.before);
+    const afterSnap = globalThis.structuredClone(tc.after);
     const diffOpts = {
       atol: opts.atol,
       rtol: opts.rtol,
@@ -384,7 +374,7 @@ test('readTimeline rejects in-memory NaN / Infinity / -Infinity across failure, 
   ];
   for (const [label, mutate] of mutators) {
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-      const cand = cloneDeep(base);
+      const cand = globalThis.structuredClone(base);
       mutate(cand, bad);
       const res = readTimeline(cand);
       assert.equal(res.timeline, undefined, `${label}=${String(bad)} should fail`);
@@ -419,7 +409,7 @@ test('writes[].at_ms omitted is allowed while explicit null is rejected, and omi
   assert.equal(readTimeline(writeBase).error, undefined);
   assert.equal(diffTimelines(writeBase, writeBase).identical, true);
 
-  const writeWithNullAtMs = cloneDeep(writeBase);
+  const writeWithNullAtMs = globalThis.structuredClone(writeBase);
   writeWithNullAtMs.steps[0].failure.writes[0].at_ms = null;
   assert.notEqual(readTimeline(writeWithNullAtMs).error, undefined);
 
@@ -465,7 +455,7 @@ test('writes[].at_ms omitted is allowed while explicit null is rejected, and omi
     [0, 1],
   );
 
-  const colliding = cloneDeep(condBase);
+  const colliding = globalThis.structuredClone(condBase);
   colliding.steps[0].failure.conditions[1].condition = 0;
   assert.notEqual(readTimeline(colliding).error, undefined);
 });

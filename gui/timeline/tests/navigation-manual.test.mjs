@@ -38,7 +38,7 @@ test('logic analyzer: event lane sits below variable lanes and is omitted cleanl
     assert.ok(laneClasses.at(-1).includes('steps'), 'steps lane is at the bottom below waveforms');
 
     // Eventless timeline omits the event lane completely and uses clean summary text.
-    const eventless = JSON.parse(JSON.stringify(reference('motions')));
+    const eventless = reference('motions');
     eventless.steps = [];
     eventless.lines = [];
     const el2 = await mount(Element, eventless);
@@ -118,7 +118,7 @@ test('logic analyzer: pixel-width row packing prevents label overlap and labels 
 
 test('logic analyzer: simultaneous events render cluster badge and list all siblings with unordered wording', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(reference('fails_beside')));
+    const tl = reference('fails_beside');
     tl.steps = [
       makeStep({
         index: 1,
@@ -770,7 +770,7 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
     assert.ok(factsJa.includes('記録の終わり 500 ms（失敗後 +300 ms）'), factsJa);
 
     // 4. Plain failed timeline (recorded_to_ms === failed.at_ms, no `recorded` key) shows plain recordedTo without post-failure suffix.
-    const legacy = JSON.parse(JSON.stringify(tl));
+    const legacy = globalThis.structuredClone(tl);
     legacy.recorded_to_ms = 200;
     legacy.variables = [legacy.variables[0]];
     legacy.series = [
@@ -866,7 +866,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     assert.ok(!jaChartText.includes('シナリオ'), jaChartText);
 
     // Manual run with findings + dropped + late values keeps findings table and notices
-    const withNotices = JSON.parse(JSON.stringify(tl));
+    const withNotices = globalThis.structuredClone(tl);
     withNotices.findings = [
       {
         severity: 'warning',
@@ -896,7 +896,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     assert.equal(elNotices._shadow.querySelectorAll('[data-testid=steps-table]').length, 0);
 
     // Manual run with recorded_to_ms: null (zero samples recorded)
-    const emptyManual = JSON.parse(JSON.stringify(tl));
+    const emptyManual = globalThis.structuredClone(tl);
     emptyManual.recorded_to_ms = null;
     emptyManual.series = [];
     const elEmpty = await mount(Element, emptyManual);
@@ -1080,7 +1080,7 @@ test('download JSON button and download() method save displayed timeline JSON wi
       assert.equal(downloads.length, 3);
 
       // Object URLs are scheduled for revocation
-      await new Promise((r) => globalThis.setTimeout(r, 10));
+      await new Promise((r) => globalThis.setTimeout(r, 0));
       assert.equal(revoked.length, 3);
     } finally {
       URL.createObjectURL = origCreate;

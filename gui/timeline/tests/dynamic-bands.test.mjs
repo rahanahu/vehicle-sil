@@ -99,7 +99,7 @@ test('dynamic band resolves ZOH slices from rhsVar.sampled only (never written) 
   assert.equal(compareText(band.compare, dash.info), 'near Engine.speed ± 10');
 
   // If rhsVar has ONLY a written series (no sampled series), NO dynamic slices are produced.
-  const writtenOnly = JSON.parse(JSON.stringify(tl));
+  const writtenOnly = globalThis.structuredClone(tl);
   writtenOnly.series = writtenOnly.series.filter(
     (s) => !(s.variable === 'Engine.speed' && s.source === 'sampled'),
   );
@@ -324,7 +324,7 @@ test('multi-comparison intersection combines constants and multiple variables pe
   );
 
   // Integer strict emptiness: gt 5 and lt 6 has no integer solution -> omitted.
-  const strictTl = JSON.parse(JSON.stringify(tl));
+  const strictTl = globalThis.structuredClone(tl);
   strictTl.steps[0].watch.conditions[0].compare = [
     { op: 'gt', value: 5, tolerance: null },
     { op: 'lt', value: 6, tolerance: null },
@@ -696,7 +696,7 @@ test('failed variable comparison renders both-side values, sample times, both-la
     );
 
     // Null compared (during unseen RHS) + XSS variable name
-    const nullXss = JSON.parse(JSON.stringify(tl));
+    const nullXss = globalThis.structuredClone(tl);
     const xssVar = 'Rhs.<img src=x onerror="xss()">';
     nullXss.variables[0].name = xssVar;
     nullXss.series[0].variable = xssVar;
@@ -1040,7 +1040,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
     assert.equal(limitLine.attrs.y1, thLines[1].attrs.y1);
 
     // 2. Passed once [0, 200] where rhs first arrives at exact at_ms = 50: terminal slice [50, 50], limitValue = 80, laneRange includes 80.
-    const onceFirst = JSON.parse(JSON.stringify(onceJump));
+    const onceFirst = globalThis.structuredClone(onceJump);
     onceFirst.steps[0].at_ms = 50;
     onceFirst.steps[0].end_ms = 50;
     onceFirst.recorded_to_ms = 50;
@@ -1058,7 +1058,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
     assert.ok(hiFirst >= 85, `expected laneRange hi >= 85, got ${hiFirst}`);
 
     // 3. Passed once with intersection (ge rhs and le 100) empty on [0, 50) and non-empty at endpoint 50.
-    const onceIntersect = JSON.parse(JSON.stringify(onceFirst));
+    const onceIntersect = globalThis.structuredClone(onceFirst);
     onceIntersect.steps[0].watch.conditions[0].compare = [
       { op: 'ge', value: null, variable: 'Engine.speed', tolerance: null },
       { op: 'le', value: 100, tolerance: null },
@@ -1149,7 +1149,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
     );
 
     // 5. Failed always [0, 100] where rhs jumps at exact failed.at_ms = 40.
-    const alwaysEnd = JSON.parse(JSON.stringify(duringEnd));
+    const alwaysEnd = globalThis.structuredClone(duringEnd);
     alwaysEnd.steps[0].kind = 'expect';
     alwaysEnd.steps[0].watch.mode = 'always';
     alwaysEnd.steps[0].watch.from_ms = 0;
@@ -1287,7 +1287,7 @@ test('multi-ne integer intersection omits slices when every integer in [intLo, i
   assert.deepEqual(model(tl).byName.get('ECU.count').bands[0].slices, []);
 
   // When one integer (11) remains allowed, the slice is preserved.
-  const nonEmpty = JSON.parse(JSON.stringify(tl));
+  const nonEmpty = globalThis.structuredClone(tl);
   nonEmpty.steps[0].watch.conditions[0].compare.pop();
   assert.deepEqual(
     model(nonEmpty)

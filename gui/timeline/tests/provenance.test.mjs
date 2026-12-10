@@ -14,7 +14,7 @@ import {
 } from './support.mjs';
 
 test('provenance helpers resolve scenario case, step file/name/call_stack, and line file in EN and JA', () => {
-  const data = JSON.parse(JSON.stringify(reference('fails_beside')));
+  const data = reference('fails_beside');
   data.scenario.case = '上限直前';
   data.steps[1].file = 'templates/init.yaml';
   data.steps[1].name = '通信確立';
@@ -65,7 +65,7 @@ test('provenance helpers resolve scenario case, step file/name/call_stack, and l
 });
 
 test('provenance helpers guard empty or absent case, file, name, and call_stack', () => {
-  const data = JSON.parse(JSON.stringify(reference('fails_beside')));
+  const data = reference('fails_beside');
   data.scenario.case = '';
   data.steps[0].file = '';
   data.steps[0].name = '';
@@ -141,7 +141,7 @@ test('stepTitle, lineTitle, and callStackFrames handle line == null without "lin
 test('DOM rendering handles non-string step.file, line == null, lines[].file, and escapes XSS payloads', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
-    const tl = JSON.parse(JSON.stringify(reference('fails_beside')));
+    const tl = reference('fails_beside');
     tl.scenario.case = '<script>window.__xss=1</script>';
     tl.steps[0].file = 123;
     tl.steps[0].line = null;
@@ -188,7 +188,7 @@ test('DOM rendering handles non-string step.file, line == null, lines[].file, an
 test('element DOM escapes XSS in scenario.case facts, multiline step.name, and multi-frame call_stack with empty params', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
-    const tl = JSON.parse(JSON.stringify(reference('fails_beside')));
+    const tl = reference('fails_beside');
     tl.scenario.case = '<b>case&xss</b><script>alert(1)</script>';
     tl.steps[0].name = 'Line1\n<img src=x onerror="alert(2)">';
     tl.steps[0].file = 'templates/inner.yaml';

@@ -138,7 +138,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     el.resetView();
 
     // Empty manual --record-events timeline (0 signals, 0 events, recorded_to_ms != null) shows neutral EN & JA summary
-    const emptyEventsManual = JSON.parse(JSON.stringify(fixture('manual_run')));
+    const emptyEventsManual = fixture('manual_run');
     emptyEventsManual.variables = [];
     emptyEventsManual.series = [];
     emptyEventsManual.events = [];
@@ -178,7 +178,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     assert.equal(zoomedRows[0].attrs['data-event-at'], '300');
 
     // events_dropped honesty banner renders for both dropped and agent_dropped entries (EN & JA)
-    const droppedTl = JSON.parse(JSON.stringify(tl));
+    const droppedTl = globalThis.structuredClone(tl);
     droppedTl.limits.events_dropped = [
       {
         participant: 'Engine',
@@ -419,7 +419,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     );
 
     // 5. Mutual exclusion between ECU event selection and CAN frame selection
-    const bothTl = JSON.parse(JSON.stringify(tl));
+    const bothTl = globalThis.structuredClone(tl);
     bothTl.events = [{ at_ms: 20, participant: 'Engine', level: 'info', text: 'claimed' }];
     const elBoth = await mount(Element, bothTl);
     const evRow = elBoth._shadow.querySelectorAll('[data-testid=ecu-event-row]')[0];
@@ -434,7 +434,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.ok(!evRow.className.includes('selected'));
 
     // 6. can_dropped + untimed_dropped honesty banner (EN & JA), including empty can_frames with untimed_dropped > 0
-    const dropOnlyTl = JSON.parse(JSON.stringify(tl));
+    const dropOnlyTl = globalThis.structuredClone(tl);
     dropOnlyTl.can_frames = [];
     dropOnlyTl.limits.can_dropped = [
       {
@@ -469,7 +469,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.ok(bannerJa.textContent.includes('仮想時刻なしの 7 件を除外'), bannerJa.textContent);
 
     // 7. Manual CAN-only and multi-stream summaries (EN & JA)
-    const manualCanTl = JSON.parse(JSON.stringify(fixture('manual_run')));
+    const manualCanTl = fixture('manual_run');
     manualCanTl.variables = [];
     manualCanTl.series = [];
     manualCanTl.can_frames = tl.can_frames.slice(0, 3);
@@ -491,7 +491,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     );
 
     // 8. 20,000 frames pagination caps initial DOM render at 500 rows with Show all button
-    const bigTl = JSON.parse(JSON.stringify(tl));
+    const bigTl = globalThis.structuredClone(tl);
     bigTl.can_frames = Array.from({ length: 20_000 }, (_, i) => ({
       at_ms: i * 0.1,
       network: 'J1939_CAN',
@@ -513,7 +513,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     );
 
     // 9. XSS safety: HTML tags in network / data stay plain text (zero injected elements)
-    const xssTl = JSON.parse(JSON.stringify(tl));
+    const xssTl = globalThis.structuredClone(tl);
     xssTl.can_frames = [
       {
         at_ms: 10,
@@ -533,7 +533,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
 
 test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusStep(), ArrowRight, and el.cursor = null with zero dual aria-selected', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(fixture('can_frames')));
+    const tl = fixture('can_frames');
     // Convert step 2 into a failed step at 300 ms so jumpToFailure() targets 300 ms while step 1 is at 0 ms
     tl.scenario.status = 'failed';
     tl.scenario.over_at_ms = 300;
@@ -638,7 +638,7 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
 
 test('CAN drawer explicit Raw CAN | J1939 toggle: columns, STD exclusion notice, and Specific (0x21/0x33) vs Global (0xFF) vs PDU2 (—) filters without DBC', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(fixture('can_frames')));
+    const tl = fixture('can_frames');
     tl.can_frames = [
       // Same PDU1 PGN 0xEF00 (Proprietary A), SA 0x10, Specific DA 0x21
       {
@@ -943,7 +943,7 @@ test('filterCanFrames Raw mode enforces 3-rule CAN ID prefix matching while pres
 
   // Drawer DOM integration: #can-frames-search applies 3-rule Raw CAN ID prefix search
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(fixture('can_frames')));
+    const tl = fixture('can_frames');
     tl.can_frames = [
       { at_ms: 10, network: 'CAN1', id: 0x123, extended: false, dlc: 4, data: 'DEADBEEF' },
       { at_ms: 20, network: 'CAN1', id: 0x5123, extended: true, dlc: 4, data: 'AABBCCDD' },
@@ -981,7 +981,7 @@ test('filterCanFrames Raw mode enforces 3-rule CAN ID prefix matching while pres
 
 test('J1939 frames mode: EN/JA button label, 1-frame=1-row invariance, and TP (0xEC00 / 0xEB00) raw-frame notice banner', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(fixture('manual_run')));
+    const tl = fixture('manual_run');
     tl.vehicle_sil_timeline = 2;
     tl.can_frames = [
       // BAM TP.CM (PGN 0xEC00, DA 0xFF, SA 0x00) + 2 TP.DT frames (PGN 0xEB00, DA 0xFF, SA 0x00)
