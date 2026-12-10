@@ -1,10 +1,16 @@
-// Worker-scoped GUI server fixture for Playwright static mode (workers > 1).
-// Reuses a clean worker server across read-only tests, and retires a dirty server asynchronously
-// (plus refreshes the worker's isolated config root if modified) while pre-warming the next standby
-// server on dirty workers so state never leaks without serializing shutdown/startup on the hot path.
+// Worker-scoped GUI server fixture for Playwright static and dev modes.
+// Reuses a clean worker server across read-only tests, and retires a dirty server (asynchronously
+// with a pre-warmed standby in static mode on ephemeral ports, or synchronously on the fixed proxy
+// port GUI_PORT in dev mode) while refreshing the worker's isolated config root if modified.
 import { rmSync } from 'node:fs';
 import { test as base, expect } from '@playwright/test';
-import { GuiServer, REPLAY_LAUNCHER, copyConfigsRoot, launchGuiServer } from './gui-server';
+import {
+  GUI_PORT,
+  GuiServer,
+  REPLAY_LAUNCHER,
+  copyConfigsRoot,
+  launchGuiServer,
+} from './gui-server';
 import {
   ServerBaseline,
   captureServerBaseline,
@@ -33,10 +39,14 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
   workerServer: [
     // eslint-disable-next-line no-empty-pattern
     async ({}, use, workerInfo) => {
-      if (workerInfo.project.name !== 'static') {
+      const isDev = workerInfo.project.name === 'dev';
+      if (workerInfo.project.name !== 'static' && !isDev) {
         await use(null);
         return;
       }
+      const devOrigin = isDev
+        ? (workerInfo.config.metadata['devOrigin'] as string | undefined)
+        : undefined;
       let current: GuiServer | null = null;
       let workerRoot: string | null = null;
       let workerRootDigest: string | null = null;
@@ -66,8 +76,9 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
         const server = await launchGuiServer({
           launcher: REPLAY_LAUNCHER,
           root,
-          env: { REPLAY_TICK_MS: '10' },
-          port: 0,
+          devOrigin,
+          env: { REPLAY_TICK_MS: isDev ? '20' : '10' },
+          port: isDev ? GUI_PORT : 0,
         });
         try {
           const baseUrl = new URL('/', server.url).href;
@@ -80,7 +91,7 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
       };
 
       const startStandby = () => {
-        if (standby) return;
+        if (isDev || standby) return;
         const { root, rootDigest } = ensureRoot();
         standby = launchCleanServer(root, rootDigest).then(
           (launched): StandbyResult => ({ ok: true, ...launched }),
@@ -153,6 +164,26 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
           current = null;
           baseline = null;
           delete process.env['VEHICLE_SIL_GUI_E2E_TOKEN'];
+
+          if (isDev) {
+            let staleRoot: string | null = null;
+            if (rootChanged && workerRoot) {
+              staleRoot = workerRoot;
+              workerRoot = null;
+              workerRootDigest = null;
+            }
+            try {
+              await stale.stop();
+            } finally {
+              if (staleRoot) {
+                rmSync(staleRoot, { recursive: true, force: true });
+              }
+            }
+            if (rootChanged) {
+              allocateRoot();
+            }
+            return;
+          }
 
           const retireJobs: Promise<void>[] = [stale.stop()];
           let staleRoot: string | null = null;
@@ -231,7 +262,7 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
     }
     const url = await workerServer.ensureStarted();
     try {
-      await use(url);
+      await use(baseURL ?? url);
     } finally {
       await workerServer.resetIfDirty();
     }

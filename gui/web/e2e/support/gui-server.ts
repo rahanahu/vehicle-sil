@@ -7,7 +7,6 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { FullConfig } from '@playwright/test';
 import { scaled } from './timeouts';
 
 /**
@@ -161,18 +160,9 @@ export function prepareControlStubs(): () => void {
   };
 }
 
-export default async function startFakeGuiServer(config: FullConfig): Promise<() => Promise<void>> {
-  const devOrigin = config.metadata['devOrigin'] as string | undefined;
-  if (!devOrigin) {
-    const cleanupStubs = prepareControlStubs();
-    return async () => cleanupStubs();
-  }
-  return startGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    devOrigin,
-    env: { REPLAY_TICK_MS: '20' },
-  });
+export default async function startFakeGuiServer(): Promise<() => Promise<void>> {
+  const cleanupStubs = prepareControlStubs();
+  return async () => cleanupStubs();
 }
 
 /** verify-gui.py が事前に uv sync 済み（または --no-sync 指定）のときだけ uv run の再同期を省く。 */
