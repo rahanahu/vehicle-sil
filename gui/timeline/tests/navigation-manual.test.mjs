@@ -18,6 +18,7 @@ import {
   flush,
   makeDynamicTimeline,
   makeSeries,
+  makeVariable,
   model,
   reference,
   withMockDom,
@@ -185,32 +186,8 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
   await withMockDom(async ({ Element: MockElement }) => {
     const tl = makeDynamicTimeline({
       variables: [
-        {
-          name: 'Brake.pressure',
-          participant: 'Brake',
-          type: 'real',
-          causality: 'output',
-          unit: 'bar',
-          min: 0,
-          max: 200,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Brake.fault_latch',
-          participant: 'Brake',
-          type: 'bool',
-          causality: 'output',
-          unit: '',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
+        makeVariable('Brake.pressure', { unit: 'bar', min: 0, max: 200 }),
+        makeVariable('Brake.fault_latch', { type: 'bool', unit: '', min: null, max: null }),
         {
           name: 'ADAS.aeb_state',
           participant: 'ADAS',
@@ -395,45 +372,16 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
   await withMockDom(async ({ Element: MockElement }) => {
     const shortTl = makeDynamicTimeline({
       variables: [
-        {
-          name: 'Brake.pressure',
-          participant: 'Brake',
-          type: 'real',
-          causality: 'output',
-          unit: 'bar',
-          min: 0,
-          max: 180,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Brake.fault_latch',
-          participant: 'Brake',
-          type: 'bool',
-          causality: 'output',
-          unit: '',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'ADAS.override',
-          participant: 'ADAS',
+        makeVariable('Brake.pressure', { unit: 'bar', min: 0, max: 180 }),
+        makeVariable('Brake.fault_latch', { type: 'bool', unit: '', min: null, max: null }),
+        makeVariable('ADAS.override', {
           type: 'bool',
           causality: 'input',
           unit: '',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
           written: true,
-          watched: true,
-        },
+        }),
       ],
       steps: [
         {
@@ -581,21 +529,7 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
 
 test('stepFocusView preserves whole-run view when selecting steps at domain edges d0 and d1', () => {
   const tl = makeDynamicTimeline({
-    variables: [
-      {
-        name: 'Brake.pressure',
-        participant: 'Brake',
-        type: 'real',
-        causality: 'output',
-        unit: 'bar',
-        min: 0,
-        max: 180,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-    ],
+    variables: [makeVariable('Brake.pressure', { unit: 'bar', min: 0, max: 180 })],
     steps: [
       {
         index: 1,
@@ -680,46 +614,23 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
 test('modelMetadata keeps watched strictly from info.watched and exposes recorded for extra recorded signals', () => {
   const tl = makeDynamicTimeline({
     variables: [
-      {
-        name: 'Engine.engine.throttle',
-        participant: 'Engine',
-        type: 'real',
+      makeVariable('Engine.engine.throttle', {
         causality: 'input',
         unit: '%',
         min: 0,
         max: 100,
-        items: [],
-        ecu_step_ms: 10,
         written: true,
         watched: false,
-      },
-      {
-        name: 'Engine.engine.speed',
-        participant: 'Engine',
+      }),
+      makeVariable('Engine.engine.speed', { type: 'integer', unit: 'rpm', min: null, max: null }),
+      makeVariable('Dashboard.dashboard.engine_speed', {
         type: 'integer',
-        causality: 'output',
         unit: 'rpm',
         min: null,
         max: null,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-      {
-        name: 'Dashboard.dashboard.engine_speed',
-        participant: 'Dashboard',
-        type: 'integer',
-        causality: 'output',
-        unit: 'rpm',
-        min: null,
-        max: null,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
         watched: false,
         recorded: true,
-      },
+      }),
     ],
     steps: [
       {
@@ -794,47 +705,23 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
       },
       recorded_to_ms: 500,
       variables: [
-        {
-          name: 'Engine.engine.speed',
-          participant: 'Engine',
+        makeVariable('Engine.engine.speed', { type: 'integer', unit: 'rpm', min: null, max: null }),
+        makeVariable('Dashboard.dashboard.engine_speed', {
           type: 'integer',
-          causality: 'output',
           unit: 'rpm',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Dashboard.dashboard.engine_speed',
-          participant: 'Dashboard',
-          type: 'integer',
-          causality: 'output',
-          unit: 'rpm',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
           watched: false,
           recorded: true,
-        },
-        {
-          name: 'Static.flag',
-          participant: 'Static',
+        }),
+        makeVariable('Static.flag', {
           type: 'bool',
-          causality: 'output',
           unit: '',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
           watched: false,
           recorded: true,
-        },
+        }),
       ],
       steps: [
         {
@@ -1274,19 +1161,14 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     scenario,
     recorded_to_ms: recordedTo,
     variables: [
-      {
-        name: 'Body.level',
-        participant: 'Body',
+      makeVariable('Body.level', {
         type: 'integer',
         causality: 'input',
         unit: '',
         min: 0,
         max: 100,
-        items: [],
-        ecu_step_ms: 10,
         written: true,
-        watched: true,
-      },
+      }),
     ],
     steps,
     series: [

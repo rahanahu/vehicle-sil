@@ -14,6 +14,7 @@ import {
   flush,
   makeDynamicTimeline,
   makeSeries,
+  makeVariable,
   wireObservedAttributes,
   withMockDom,
 } from './support.mjs';
@@ -22,21 +23,7 @@ const fromWeb = createRequire(path.join(REPO_ROOT, 'gui', 'web', 'package.json')
 
 function makeSampleTimeline() {
   return makeDynamicTimeline({
-    variables: [
-      {
-        name: 'Engine.speed',
-        participant: 'Engine',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-    ],
+    variables: [makeVariable('Engine.speed', { unit: 'rpm', min: 0, max: 6000 })],
     steps: [
       {
         index: 1,

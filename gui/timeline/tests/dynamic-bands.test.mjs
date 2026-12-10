@@ -9,6 +9,7 @@ import {
   flush,
   makeDynamicTimeline,
   makeSeries,
+  makeVariable,
   model,
   withMockDom,
 } from './support.mjs';
@@ -16,32 +17,14 @@ import {
 test('dynamic band resolves ZOH slices from rhsVar.sampled only (never written) and skips unobserved intervals', () => {
   const tl = makeDynamicTimeline({
     variables: [
-      {
-        name: 'Engine.speed',
-        participant: 'Engine',
-        type: 'real',
+      makeVariable('Engine.speed', {
         causality: 'input',
         unit: 'rpm',
         min: 0,
         max: 6000,
-        items: [],
-        ecu_step_ms: 10,
         written: true,
-        watched: true,
-      },
-      {
-        name: 'Dashboard.speed',
-        participant: 'Dashboard',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
+      }),
+      makeVariable('Dashboard.speed', { unit: 'rpm', min: 0, max: 6000 }),
     ],
     steps: [
       {
@@ -280,45 +263,9 @@ test('during mode uses only rhs samples with sample_ms >= from_ms, while always 
 test('multi-comparison intersection combines constants and multiple variables per slice and omits empty intervals', () => {
   const tl = makeDynamicTimeline({
     variables: [
-      {
-        name: 'A.val',
-        participant: 'A',
-        type: 'integer',
-        causality: 'output',
-        unit: '',
-        min: 0,
-        max: 500,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-      {
-        name: 'B.val',
-        participant: 'B',
-        type: 'integer',
-        causality: 'output',
-        unit: '',
-        min: 0,
-        max: 500,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-      {
-        name: 'Target.val',
-        participant: 'Target',
-        type: 'integer',
-        causality: 'output',
-        unit: '',
-        min: 0,
-        max: 500,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
+      makeVariable('A.val', { type: 'integer', unit: '', min: 0, max: 500 }),
+      makeVariable('B.val', { type: 'integer', unit: '', min: 0, max: 500 }),
+      makeVariable('Target.val', { type: 'integer', unit: '', min: 0, max: 500 }),
     ],
     steps: [
       {
@@ -403,32 +350,8 @@ test('laneRange keeps 2-argument compatibility, ignores null ± tolerance coerci
   assert.equal(laneRange.length, 2);
   const tl = makeDynamicTimeline({
     variables: [
-      {
-        name: 'Engine.speed',
-        participant: 'Engine',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-      {
-        name: 'Dashboard.speed',
-        participant: 'Dashboard',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
+      makeVariable('Engine.speed', { unit: 'rpm', min: 0, max: 6000 }),
+      makeVariable('Dashboard.speed', { unit: 'rpm', min: 0, max: 6000 }),
     ],
     steps: [
       {
@@ -566,58 +489,22 @@ test('discrete bool and enum lanes resolve and render dynamic watch bands with i
     ];
     const tl = makeDynamicTimeline({
       variables: [
-        {
-          name: 'Trans.gear',
-          participant: 'Trans',
+        makeVariable('Trans.gear', {
           type: 'enum',
-          causality: 'output',
           unit: '',
           min: null,
           max: null,
           items: gearItems,
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Dash.gear',
-          participant: 'Dash',
+        }),
+        makeVariable('Dash.gear', {
           type: 'enum',
-          causality: 'output',
           unit: '',
           min: null,
           max: null,
           items: gearItems,
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Body.lamp',
-          participant: 'Body',
-          type: 'bool',
-          causality: 'output',
-          unit: '',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Dash.lamp',
-          participant: 'Dash',
-          type: 'bool',
-          causality: 'output',
-          unit: '',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
+        }),
+        makeVariable('Body.lamp', { type: 'bool', unit: '', min: null, max: null }),
+        makeVariable('Dash.lamp', { type: 'bool', unit: '', min: null, max: null }),
       ],
       steps: [
         {
@@ -1414,21 +1301,7 @@ test('constant comparison bound above 2^53 triggers conditions-rounded-note whil
 
 test('multi-ne integer intersection omits slices when every integer in [intLo, intHi] is excluded', () => {
   const tl = makeDynamicTimeline({
-    variables: [
-      {
-        name: 'ECU.count',
-        participant: 'ECU',
-        type: 'integer',
-        causality: 'output',
-        unit: '',
-        min: 0,
-        max: 100,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-    ],
+    variables: [makeVariable('ECU.count', { type: 'integer', unit: '', min: 0, max: 100 })],
     steps: [
       {
         index: 1,

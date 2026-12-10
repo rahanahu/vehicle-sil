@@ -8,6 +8,7 @@ import {
   flush,
   makeBaseDoc,
   makeSeries,
+  makeVariable,
   model,
   wireObservedAttributes,
   withMockDom,
@@ -67,19 +68,7 @@ test('earliestDivergenceMs returns null for identical, end-time-only, added/remo
   const withExtraVar = makeBaseDoc({
     variables: [
       ...base.variables,
-      {
-        name: 'Brake.pressure',
-        participant: 'Brake',
-        type: 'real',
-        causality: 'output',
-        unit: 'bar',
-        min: 0,
-        max: 100,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: false,
-      },
+      makeVariable('Brake.pressure', { unit: 'bar', min: 0, max: 100, watched: false }),
     ],
   });
   const addedOnly = diffTimelines(base, withExtraVar);
@@ -473,19 +462,7 @@ test('element compare overlay renders independent written/sampled ghosts, readou
       scenario: { file: 's.yaml', name: 's', status: 'passed', over_at_ms: 250, end_ms: 250 },
       variables: [
         ...afterDoc.variables,
-        {
-          name: 'Aux.onlyBaseline',
-          participant: 'Aux',
-          type: 'real',
-          causality: 'output',
-          unit: 'V',
-          min: 0,
-          max: 12,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: false,
-        },
+        makeVariable('Aux.onlyBaseline', { unit: 'V', min: 0, max: 12, watched: false }),
       ],
       series: [
         makeSeries('Engine.throttle', 'written', [
@@ -769,35 +746,11 @@ test('type mismatch suppresses ghost shapes while still showing Before -> After 
     const el = new Element();
     wireObservedAttributes(el, Element.observedAttributes);
     const afterDoc = makeBaseDoc({
-      variables: [
-        {
-          name: 'Engine.mode',
-          participant: 'Engine',
-          type: 'integer',
-          causality: 'output',
-          min: 0,
-          max: 5,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-      ],
+      variables: [makeVariable('Engine.mode', { type: 'integer', min: 0, max: 5 })],
       series: [makeSeries('Engine.mode', 'sampled', [[0, 2]], { last_ms: 100 })],
     });
     const beforeDoc = makeBaseDoc({
-      variables: [
-        {
-          name: 'Engine.mode',
-          participant: 'Engine',
-          type: 'bool',
-          causality: 'output',
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-      ],
+      variables: [makeVariable('Engine.mode', { type: 'bool' })],
       series: [makeSeries('Engine.mode', 'sampled', [[0, true]], { last_ms: 100 })],
     });
     el.data = afterDoc;

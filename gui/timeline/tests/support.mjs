@@ -43,6 +43,19 @@ export function findNodes(root, pred, out = []) {
   return out;
 }
 
+/** A watched real output variable `<Participant>.<name>`; `extra` overrides or adds fields. */
+export const makeVariable = (name, extra) => ({
+  name,
+  participant: name.split('.')[0],
+  type: 'real',
+  causality: 'output',
+  items: [],
+  ecu_step_ms: 10,
+  written: false,
+  watched: true,
+  ...extra,
+});
+
 /** Builds a minimal valid format-2 timeline object for dynamic-band and DOM tests. */
 export function makeDynamicTimeline(overrides) {
   return {
@@ -61,32 +74,8 @@ export function makeDynamicTimeline(overrides) {
     },
     recorded_to_ms: 100,
     variables: [
-      {
-        name: 'Engine.speed',
-        participant: 'Engine',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-      {
-        name: 'Dashboard.speed',
-        participant: 'Dashboard',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
+      makeVariable('Engine.speed', { unit: 'rpm', min: 0, max: 6000 }),
+      makeVariable('Dashboard.speed', { unit: 'rpm', min: 0, max: 6000 }),
     ],
     steps: [],
     series: [],
@@ -157,31 +146,20 @@ export function makeBaseDoc(overrides = {}) {
       end_ms: 100,
     },
     variables: [
-      {
-        name: 'Engine.throttle',
-        participant: 'Engine',
-        type: 'real',
+      makeVariable('Engine.throttle', {
         causality: 'input',
         unit: '%',
         min: 0,
         max: 100,
-        items: [],
-        ecu_step_ms: 10,
         written: true,
-        watched: true,
-      },
-      {
-        name: 'Engine.flag',
-        participant: 'Engine',
+      }),
+      makeVariable('Engine.flag', {
         type: 'bool',
         causality: 'input',
         min: null,
         max: null,
-        items: [],
-        ecu_step_ms: 10,
         written: true,
-        watched: true,
-      },
+      }),
     ],
     series: [
       makeSeries('Engine.throttle', 'written', [
