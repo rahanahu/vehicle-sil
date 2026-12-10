@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import CONFIGS, REPLAY, Client, gui_server, is_ended, is_synced, run_async
+from conftest import CONFIGS, REPLAY, Client, is_ended, is_synced, run_stub_gui
 
 POSIX = sys.platform != "win32"
 FILE = "connect.yaml"
@@ -53,8 +53,7 @@ def test_the_list_of_one_network_and_a_run_connected_to_a_target_of_it(tmp_path:
         assert got[-1]["session"]["result"]["result"] == "passed"
         outside = [m["event"] for m in got if m["type"] == "event" and m["event"]["event"] == "outside"]
         assert outside and outside[0]["network"] == "ETH_EXT"  # the launcher's event, passed on as it is
-    with gui_server(tmp_path) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 @pytest.mark.skipif(not POSIX, reason="the stand-in launcher is a script")
@@ -78,8 +77,7 @@ def test_connect_and_time_policy_go_to_the_launcher_in_the_request_file(tmp_path
         assert not {"--connect", "--time-policy"} & set(last["argv"])  # the intent is not among the arguments
         assert json.loads(last["text"]) == {"vehicle_sil_run_request": 1, "connect": {"ETH_EXT": "fake0"},
                                             "time_policy": "free"}
-    with gui_server(tmp_path, launcher=launcher) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, launcher=launcher)
 
 
 def stand_in(tmp_path: Path, broken: Path | None = None) -> Path:
@@ -143,8 +141,7 @@ def test_a_target_that_the_last_list_did_not_give_as_usable_is_refused(tmp_path:
         assert status == 200, reply
         status, body = await c.get("api/session")
         assert body["session"] is None  # nothing was started by any of the refused ones
-    with gui_server(tmp_path, root=root, launcher=stand_in(tmp_path)) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, root=root, launcher=stand_in(tmp_path))
 
 
 def touch(path: Path) -> None:
@@ -238,8 +235,7 @@ def test_a_network_that_the_file_lacks_is_left_to_the_launcher(tmp_path: Path) -
         assert status == 200, reply
         got = await sock.until(is_ended)
         assert got[-1]["session"]["result"]["result"] == "passed"
-    with gui_server(tmp_path) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_a_run_whose_file_changes_during_its_check_connects_nothing(tmp_path: Path) -> None:
@@ -313,8 +309,7 @@ def test_the_list_is_of_a_network_of_the_file(tmp_path: Path) -> None:
         # A file with variants: listed without a check first (its networks are the same in every variant)
         reply = await listed(c, {"file": "variants.yaml", "network": "J1939_CAN"})
         assert reply["exit_code"] == 0 and reply["connections"]["networks"][0]["name"] == "J1939_CAN"
-    with gui_server(tmp_path) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_non_list_networks_yaml_fails_closed_on_connect(tmp_path: Path) -> None:
@@ -354,12 +349,11 @@ def test_non_list_networks_yaml_fails_closed_on_connect(tmp_path: Path) -> None:
     root.mkdir()
     (root / "weird.yaml").write_text("vehicle_sil_simulation: 3\nnetworks: not-a-list\nparticipants: []\n",
                                       encoding="utf-8")
-    with gui_server(tmp_path, root=root) as gui:
-        async def refuse(c: Client) -> None:
-            error = refused(*await c.post("api/run", {"file": "weird.yaml", "connect": {"CAN1": "fake0"}}),
-                            "target-not-listed")
-            assert error["detail"] == {"network": "CAN1", "target": "fake0"}
-        run_async(refuse, gui)
+    async def refuse(c: Client) -> None:
+        error = refused(*await c.post("api/run", {"file": "weird.yaml", "connect": {"CAN1": "fake0"}}),
+                        "target-not-listed")
+        assert error["detail"] == {"network": "CAN1", "target": "fake0"}
+    run_stub_gui(refuse, tmp_path, root=root)
 
 
 def test_file_only_metadata_fail_closed_and_sha256_toctou(tmp_path: Path) -> None:
@@ -477,8 +471,7 @@ def test_lists_wait_in_the_queue_of_the_checks(tmp_path: Path) -> None:
         replies = await asyncio.gather(*(c.post("api/connections", LIST) for _ in range(8)))
         codes = sorted(r[1]["error"]["code"] if r[0] != 200 else "ok" for r in replies)
         assert "ok" in codes and "check-busy" in codes and set(codes) == {"ok", "check-busy"}, codes
-    with gui_server(tmp_path, env={"REPLAY_CHECK_DELAY_MS": "300"}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_CHECK_DELAY_MS": "100"})
 
 
 def test_a_list_that_is_not_one_is_said_so_and_names_no_target(tmp_path: Path) -> None:
@@ -490,5 +483,4 @@ def test_a_list_that_is_not_one_is_said_so_and_names_no_target(tmp_path: Path) -
         status, reply = await c.post("api/connections", LIST)
         assert (status, reply["error"]["code"]) == (502, "launcher-output"), reply
         refused(*await c.post("api/check", {"file": FILE, "connect": {"ETH_EXT": "fake0"}}), "target-not-listed")
-    with gui_server(tmp_path, launcher=stand_in(tmp_path, broken)) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, launcher=stand_in(tmp_path, broken))

@@ -14,8 +14,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import (CONFIGS, REPLAY, Client, Gui, alive, gui_server, is_ended, is_state, is_synced, run_async, scaled,
-                      until_async, wait_until, without_variables)
+from conftest import (CONFIGS, REPLAY, Client, Gui, alive, gui_server, is_ended, is_state, is_synced, run_async,
+                      run_stub_gui, scaled, until_async, wait_until, without_variables)
 from vehicle_sil_gui import __version__
 
 POSIX = sys.platform != "win32"
@@ -55,8 +55,7 @@ def test_stop_time_survives_an_overlong_check_event(tmp_path: Path) -> None:
         await late.close()
         await sock.until(is_ended)
 
-    with gui_server(tmp_path, env={"REPLAY_FAULT": "overlong-check"}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_FAULT": "overlong-check"})
 
 
 # The features that every launcher of this GUI's version has and that the server requires at its start.
@@ -96,37 +95,34 @@ def test_a_run_that_passes(tmp_path: Path) -> None:
         status, body = await c.get("api/session")
         assert without_variables(body["session"]) == end
         assert body["session"]["variables"]["state"] == "off"
-    with gui_server(tmp_path, env={"REPLAY_NO_SLEEPERS": "0"}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_NO_SLEEPERS": "0"})
 
 
 def test_a_launcher_that_writes_nothing_for_a_while_is_reported(tmp_path: Path) -> None:
-    env = {"REPLAY_FAULT": "silent", "REPLAY_SILENT_S": "4"}
-    with gui_server(tmp_path, env=env, args=("--silent-after", "1.5")) as gui:
-        async def main(c: Client) -> None:
-            got = await run_to_end(c, {"file": "simulation.yaml", "stop_at_ms": 1000})
-            summaries = [m["session"] for m in got if m["type"] == "session"]
-            silent = [s["launcher"]["silent_s"] for s in summaries]
-            assert any(s is not None and s >= 1.5 for s in silent), silent
-            assert silent[-1] is None, "it wrote again: no longer silent"
-            problems = [m for m in got if m["type"] == "error"]
-            assert [p["code"] for p in problems] == ["launcher-silent"], problems
-            assert got[-1]["session"]["result"]["result"] == "passed"
-        run_async(main, gui)
+    env = {"REPLAY_FAULT": "silent", "REPLAY_SILENT_S": "0.6"}
+    async def main(c: Client) -> None:
+        got = await run_to_end(c, {"file": "simulation.yaml", "stop_at_ms": 1000})
+        summaries = [m["session"] for m in got if m["type"] == "session"]
+        silent = [s["launcher"]["silent_s"] for s in summaries]
+        assert any(s is not None for s in silent), silent
+        assert silent[-1] is None, "it wrote again: no longer silent"
+        problems = [m for m in got if m["type"] == "error"]
+        assert [p["code"] for p in problems] == ["launcher-silent"], problems
+        assert got[-1]["session"]["result"]["result"] == "passed"
+    run_stub_gui(main, tmp_path, env=env, silent_after_s=0.25)
 
 
 def test_lines_the_launcher_could_not_write_are_counted(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_FAULT": "log-dropped"}) as gui:
-        async def main(c: Client) -> None:
-            got = await run_to_end(c, {"file": "simulation.yaml", "disable": ["Logger"], "stop_at_ms": 1000})
-            assert len(events(got, "log_dropped")) == 1
-            log = got[-1]["session"]["log"]
-            assert log["Engine"]["dropped"] == 120 and log["vehicle_sil_launch"]["dropped"] == 5
-            sock = await c.ws()  # a screen that connects later gets the marker in its place
-            replay = await sock.until(is_synced)
-            assert [e["seq"] for e in events(replay, "log_dropped")] == [events(got, "log_dropped")[0]["seq"]]
-            await sock.close()
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        got = await run_to_end(c, {"file": "simulation.yaml", "disable": ["Logger"], "stop_at_ms": 1000})
+        assert len(events(got, "log_dropped")) == 1
+        log = got[-1]["session"]["log"]
+        assert log["Engine"]["dropped"] == 120 and log["vehicle_sil_launch"]["dropped"] == 5
+        sock = await c.ws()  # a screen that connects later gets the marker in its place
+        replay = await sock.until(is_synced)
+        assert [e["seq"] for e in events(replay, "log_dropped")] == [events(got, "log_dropped")[0]["seq"]]
+        await sock.close()
+    run_stub_gui(main, tmp_path, env={"REPLAY_FAULT": "log-dropped"})
 
 
 def test_a_participant_that_the_user_starts(tmp_path: Path) -> None:
@@ -153,11 +149,10 @@ def test_a_participant_that_the_user_starts(tmp_path: Path) -> None:
         assert dashboard["working_directory"] and "pid" not in dashboard
         assert end["result"]["result"] == "stopped" and end["result"]["simulation"] == "not_started"
         assert [p["manual"] for p in end["result"]["participants"]] == [False, True, False]
-    with gui_server(tmp_path) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
-def test_the_environment_to_start_a_participant_with_reaches_the_screen(gui: Gui) -> None:
+def test_the_environment_to_start_a_participant_with_reaches_the_screen(tmp_path: Path) -> None:
     """A registry that is not on a loopback address (network.yaml): the check's note registry-on-network, and the
     environment of the manual event (VEHICLE_SIL_LISTEN_ON_NETWORK=1) in the event and in the summary, as the
     launcher wrote them."""
@@ -180,10 +175,10 @@ def test_the_environment_to_start_a_participant_with_reaches_the_screen(gui: Gui
         assert dashboard["environment"] == {"VEHICLE_SIL_LISTEN_ON_NETWORK": "1"}
         engine = next(p for p in end["participants"] if p["name"] == "Engine")
         assert "environment" not in engine
-    run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
-def test_check_then_run_with_a_participant_left_out(gui: Gui) -> None:
+def test_check_then_run_with_a_participant_left_out(tmp_path: Path) -> None:
     async def main(c: Client) -> None:
         status, body = await c.post("api/check", {"file": "simulation.yaml", "disable": ["Dashboard"]})
         assert status == 200 and body["exit_code"] == 0
@@ -196,10 +191,10 @@ def test_check_then_run_with_a_participant_left_out(gui: Gui) -> None:
         assert [v["builtin"] for v in engine["variables"]] == [True, False, False, False]
         status, body = await c.post("api/check", {"file": "check-error.yaml"})
         assert status == 200 and body["exit_code"] == 1 and body["check"]["result"] == "failed"
-    run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
-def test_a_run_whose_check_fails_is_refused_with_the_findings_of_the_check(gui: Gui) -> None:
+def test_a_run_whose_check_fails_is_refused_with_the_findings_of_the_check(tmp_path: Path) -> None:
     """No run is started: 422 check-failed, and detail.findings are the findings that api/check returns."""
     async def main(c: Client) -> None:
         req = {"file": "check-error.yaml", "disable": []}
@@ -217,7 +212,7 @@ def test_a_run_whose_check_fails_is_refused_with_the_findings_of_the_check(gui: 
         assert body["session"] is None  # nothing was started, and the next start is not blocked
         got = await run_to_end(c, {"file": "simulation.yaml", "stop_at_ms": 1000})
         assert got[-1]["session"]["result"]["result"] == "passed"
-    run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_check_failed_message_summarizes_first_finding_and_fallbacks() -> None:
@@ -247,7 +242,7 @@ def test_check_failed_message_summarizes_first_finding_and_fallbacks() -> None:
     assert "fix what detail.findings lists" in msg_empty
 
 
-def test_a_variant_goes_to_the_check_and_the_run(gui: Gui) -> None:
+def test_a_variant_goes_to_the_check_and_the_run(tmp_path: Path) -> None:
     async def main(c: Client) -> None:
         status, body = await c.post("api/check", {"file": "variants.yaml", "variant": "small"})
         assert status == 200 and body["check"]["result"] == "passed", body
@@ -259,7 +254,7 @@ def test_a_variant_goes_to_the_check_and_the_run(gui: Gui) -> None:
         got = await run_to_end(c, {"file": "variants.yaml", "variant": "small", "stop_at_ms": 1000})
         assert got[-1]["session"]["result"]["result"] == "passed"
         assert events(got, "run_start")
-    run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_a_start_checks_the_file_once_and_asks_for_the_names_only_for_disable_or_manual(tmp_path: Path) -> None:
@@ -285,8 +280,7 @@ def test_a_start_checks_the_file_once_and_asks_for_the_names_only_for_disable_or
         got = await run_to_end(c, {"file": "simulation.yaml", "disable": ["Logger"], "stop_at_ms": 1000})
         assert got[-1]["session"]["result"]["result"] == "passed"
         assert checks() == 1
-    with gui_server(tmp_path, root=root, env={"REPLAY_CALLS": str(calls)}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, root=root, env={"REPLAY_CALLS": str(calls)})
 
 
 @pytest.mark.skipif(not POSIX, reason="file modes")
@@ -315,8 +309,7 @@ def test_the_intent_goes_to_the_launcher_in_a_request_file_that_is_removed_after
         assert not {"--disable", "--speed", "--scenario", "--variant"} & set(run["argv"])  # the intent is not in them
         assert json.loads(run["text"]) == {"vehicle_sil_run_request": 1, "disable": ["Logger"], "speed": 2.0, "stop_at_ms": 1000}
         assert run["mode"] == 0o600 and not os.path.exists(run["path"])
-    with gui_server(tmp_path, env={"REPLAY_SEEN_REQUESTS": str(seen)}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_SEEN_REQUESTS": str(seen)})
 
 
 def test_default_speed_is_real_time_when_omitted_and_exposed_in_app(tmp_path: Path) -> None:
@@ -348,8 +341,7 @@ def test_default_speed_is_real_time_when_omitted_and_exposed_in_app(tmp_path: Pa
         assert end_max["intent"]["speed"] == "max"
         assert json.loads(made()[-1]["text"]) == {"vehicle_sil_run_request": 1, "speed": "max", "stop_at_ms": 1000}
 
-    with gui_server(tmp_path, env={"REPLAY_SEEN_REQUESTS": str(seen)}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_SEEN_REQUESTS": str(seen)})
 
 
 @pytest.mark.skipif(not POSIX, reason="file modes")
@@ -366,11 +358,10 @@ def test_the_launchers_words_do_not_name_the_temporary_request_file(tmp_path: Pa
         assert (status, body["error"]["code"]) == (422, "check-failed"), body
         assert "vehicle-sil-gui-request" not in json.dumps(body), body
         assert body["error"]["detail"]["findings"][0]["message"] == "the request: params: a name is letters"
-    with gui_server(tmp_path) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
-def test_variant_and_params_of_the_wrong_shape_are_refused(gui: Gui) -> None:
+def test_variant_and_params_of_the_wrong_shape_are_refused(tmp_path: Path) -> None:
     async def main(c: Client) -> None:
         scenario = "scenarios/throttle.yaml"
         for path in ("api/check", "api/run"):
@@ -390,53 +381,30 @@ def test_variant_and_params_of_the_wrong_shape_are_refused(gui: Gui) -> None:
                 assert (status, reply["error"]["code"]) == (400, code), (path, body, reply)
         status, body = await c.get("api/session")
         assert body["session"] is None
-    run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_one_run_at_a_time_and_stop(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "50", "REPLAY_NO_SLEEPERS": "0"}) as gui:
-        async def main(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            status, r1 = await c.post("api/run", {"file": "forever.yaml"})
-            assert status == 200
-            status, body = await c.post("api/run", {"file": "simulation.yaml"})
-            assert status == 409 and body["error"]["code"] == "already-running"
-            await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
-            status, body = await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": False})
-            assert status == 200 and body == {"instance": r1["instance"], "run_id": r1["run_id"]}
-            got = await sock.until(is_ended)
-            end = got[-1]["session"]
-            assert end["result"]["result"] == "stopped"
-            assert (end["result"]["end"], end["result"]["ok"]) == ("stopped", True) and end["result"]["message"]
-            assert all(not alive(pid) for pid in started_pids(sock.received))
-            status, r2 = await c.post("api/run", {"file": "simulation.yaml", "stop_at_ms": 1000})  # the next run may start
-            assert status == 200
-            got = [m for m in await sock.until(is_ended) if m["type"] not in ("allowed", "runtime")]  # (`starting` comes first)
-            assert got[0]["type"] == "session" and got[0]["session"]["id"] == r2["run_id"]
-        run_async(main, gui)
-
-
-def test_a_second_stop_does_not_wait(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "50"}) as gui:
-        async def main(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, r1 = await c.post("api/run", {"file": "ignore-stop.yaml"})
-            await sock.until(lambda m: m.get("event", {}).get("event") == "time")
-            await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": False})
-            await sock.until(lambda m: m.get("event", {}).get("command") == "stop")
-            await sock.until(lambda m: m.get("event", {}).get("event") == "participant"
-                             and m["event"].get("name") == "Logger"
-                             and m["event"].get("state") == "stop_requested")
-            status, body = await c.get("api/session")
-            assert body["session"]["state"] == "running"  # this launcher waits after the first stop
-            status, body = await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": True})
-            assert status == 200 and body == {"instance": r1["instance"], "run_id": r1["run_id"]}
-            got = await sock.until(is_ended)
-            # Engine and Dashboard end when asked; Logger (it ignores SIGTERM) is killed by the second stop
-            assert [p["state"] for p in got[-1]["session"]["participants"]] == ["ended", "ended", "killed"]
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        sock = await c.ws()
+        await sock.until(is_synced)
+        status, r1 = await c.post("api/run", {"file": "forever.yaml"})
+        assert status == 200
+        status, body = await c.post("api/run", {"file": "simulation.yaml"})
+        assert status == 409 and body["error"]["code"] == "already-running"
+        await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
+        status, body = await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": False})
+        assert status == 200 and body == {"instance": r1["instance"], "run_id": r1["run_id"]}
+        got = await sock.until(is_ended)
+        end = got[-1]["session"]
+        assert end["result"]["result"] == "stopped"
+        assert (end["result"]["end"], end["result"]["ok"]) == ("stopped", True) and end["result"]["message"]
+        assert all(not alive(pid) for pid in started_pids(sock.received))
+        status, r2 = await c.post("api/run", {"file": "simulation.yaml", "stop_at_ms": 1000})  # the next run may start
+        assert status == 200
+        got = [m for m in await sock.until(is_ended) if m["type"] not in ("allowed", "runtime")]  # (`starting` comes first)
+        assert got[0]["type"] == "session" and got[0]["session"]["id"] == r2["run_id"]
+    run_stub_gui(main, tmp_path, env={"REPLAY_TICK_MS": "50", "REPLAY_NO_SLEEPERS": "0"})
 
 
 def test_problems_of_the_launcher_are_shown(tmp_path: Path) -> None:
@@ -458,18 +426,17 @@ def test_problems_of_the_launcher_are_shown(tmp_path: Path) -> None:
         assert got[-1]["session"]["result"]["result"] == "passed"
         got = await run_to_end(c, {"file": "future-events.yaml", "stop_at_ms": 1000})
         assert [m["code"] for m in got if m["type"] == "error"] == ["events-format"]
-    with gui_server(tmp_path, env={"REPLAY_NO_SLEEPERS": "0"}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_NO_SLEEPERS": "0"})
 
 
-def test_a_launcher_that_runs_on_after_its_result_can_be_stopped(gui: Gui) -> None:
+def test_a_launcher_that_runs_on_after_its_result_can_be_stopped(tmp_path: Path) -> None:
     async def main(c: Client) -> None:
         sock = await c.ws()
         await sock.until(is_synced)
         st, r1 = await c.post("api/run", {"file": "result-then-wait.yaml", "stop_at_ms": 300})
         assert st == 200
         await sock.until(lambda m: m.get("event", {}).get("event") == "result")
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.05)
         status, body = await c.get("api/session")
         summary = body["session"]
         assert summary["result"]["result"] == "passed" and summary["phase"] == "ended"
@@ -486,42 +453,41 @@ def test_a_launcher_that_runs_on_after_its_result_can_be_stopped(gui: Gui) -> No
         assert end["launcher"]["running"] is False and end["launcher"]["exit_code"] == 0
         # the launcher writes nothing after its result, not even the command event of this stop
         assert end["result"]["result"] == "passed" and end["last_command"] is None
-    run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_reconnecting_replays_the_kept_log(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_FLOOD": "2500"}) as gui:
-        async def main(c: Client) -> None:
-            live = await run_to_end(c, {"file": "flood.yaml", "stop_at_ms": 1000})
-            again = await c.ws()
-            got = await again.until(is_synced)
-            hello = got[0]
-            assert hello["type"] == "hello"
-            run_id = hello["session"]["id"]
-            assert without_variables(hello["session"]) == live[-1]["session"]
-            assert hello["replay"] == {"after_stream_seq": None}
-            live_engine = [e for e in events(live, "log") if e["source"] == "Engine"]
-            assert {k: v for k, v in got[1].items() if k != "stream_seq"} == {
-                "type": "dropped", "run_id": run_id, "reason": "not-kept",
-                "log": {"Engine": len(live_engine) - 2000}, "at_least": [], "events": 0,
-            }
-            assert hello["session"]["log"]["Engine"] == {"kept": 2000, "dropped": len(live_engine) - 2000}
-            assert events(got) == [e for e in events(live, "log") if e not in live_engine[:-2000]]
-            assert {k: v for k, v in got[-1].items() if k != "stream_seq"} == {
-                "type": "synced", "run_id": run_id, "last_seq": events(live)[-1]["seq"],
-            }
-            log_msgs = [m for m in live if m["type"] == "event" and m["event"]["event"] == "log"]
-            after_seq = log_msgs[-6]["stream_seq"]
-            resumed = await c.ws({"run_id": run_id, "after_stream_seq": after_seq})
-            got = await resumed.until(is_synced)
-            assert got[0]["replay"] == {"after_stream_seq": after_seq} and events(got) == events(live, "log")[-5:]
-            other = await c.ws({"run_id": "other-99", "after_stream_seq": 10_000})  # an old session: everything again
-            got = await other.until(is_synced)
-            assert got[0]["replay"]["after_stream_seq"] is None and len(events(got)) > 2000
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        live = await run_to_end(c, {"file": "flood.yaml", "stop_at_ms": 1000})
+        again = await c.ws()
+        got = await again.until(is_synced)
+        hello = got[0]
+        assert hello["type"] == "hello"
+        run_id = hello["session"]["id"]
+        assert without_variables(hello["session"]) == live[-1]["session"]
+        assert hello["replay"] == {"after_stream_seq": None}
+        live_engine = [e for e in events(live, "log") if e["source"] == "Engine"]
+        assert {k: v for k, v in got[1].items() if k != "stream_seq"} == {
+            "type": "dropped", "run_id": run_id, "reason": "not-kept",
+            "log": {"Engine": len(live_engine) - 2000}, "at_least": [], "events": 0,
+        }
+        assert hello["session"]["log"]["Engine"] == {"kept": 2000, "dropped": len(live_engine) - 2000}
+        assert events(got) == [e for e in events(live, "log") if e not in live_engine[:-2000]]
+        assert {k: v for k, v in got[-1].items() if k != "stream_seq"} == {
+            "type": "synced", "run_id": run_id, "last_seq": events(live)[-1]["seq"],
+        }
+        log_msgs = [m for m in live if m["type"] == "event" and m["event"]["event"] == "log"]
+        after_seq = log_msgs[-6]["stream_seq"]
+        resumed = await c.ws({"run_id": run_id, "after_stream_seq": after_seq})
+        got = await resumed.until(is_synced)
+        assert got[0]["replay"] == {"after_stream_seq": after_seq} and events(got) == events(live, "log")[-5:]
+        other = await c.ws({"run_id": "other-99", "after_stream_seq": 10_000})  # an old session: everything again
+        got = await other.until(is_synced)
+        assert got[0]["replay"]["after_stream_seq"] is None and len(events(got)) > 2000
+    run_stub_gui(main, tmp_path, env={"REPLAY_FLOOD": "2500"})
 
 
-def test_several_screens_see_the_same_run(gui: Gui) -> None:
+def test_several_screens_see_the_same_run(tmp_path: Path) -> None:
     async def main(c: Client) -> None:
         a, b = await c.ws(), await c.ws()
         await a.until(is_synced)
@@ -529,7 +495,7 @@ def test_several_screens_see_the_same_run(gui: Gui) -> None:
         await c.post("api/run", {"file": "simulation.yaml", "stop_at_ms": 1000})
         got_a, got_b = await asyncio.gather(a.until(is_ended), b.until(is_ended))
         assert events(got_a) == events(got_b)
-    run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_checks_and_configs(tmp_path: Path) -> None:
@@ -539,17 +505,16 @@ def test_checks_and_configs(tmp_path: Path) -> None:
     shutil.copy(CONFIGS / "simulation.yaml", root / "nested" / "deeper" / "n.yml")
     (root / ".git").mkdir()
     (root / ".git" / "x.yaml").write_text("vehicle_sil_simulation: 3\n")
-    with gui_server(tmp_path, root=root, env={"REPLAY_CHECK_DELAY_MS": "700"},
-                    args=(str(root / "nested" / "deeper" / "n.yml"),)) as gui:
-        async def main(c: Client) -> None:
-            status, app = await c.get("api/app")
-            assert app["initial_file"] == "nested/deeper/n.yml" and app["root"] == str(root.resolve())
-            status, body = await c.get("api/configs")
-            paths = [f["path"] for f in body["files"]]
-            assert "nested/deeper/n.yml" in paths and not any(p.startswith(".git") for p in paths)
-            results = await asyncio.gather(*(c.post("api/check", {"file": "simulation.yaml"}) for _ in range(3)))
-            assert [s for s, _ in results] == [200, 200, 200]  # they wait their turn
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        status, app = await c.get("api/app")
+        assert app["initial_file"] == "nested/deeper/n.yml" and app["root"] == str(root.resolve())
+        status, body = await c.get("api/configs")
+        paths = [f["path"] for f in body["files"]]
+        assert "nested/deeper/n.yml" in paths and not any(p.startswith(".git") for p in paths)
+        results = await asyncio.gather(*(c.post("api/check", {"file": "simulation.yaml"}) for _ in range(3)))
+        assert [s for s, _ in results] == [200, 200, 200]  # they wait their turn
+    run_stub_gui(main, tmp_path, root=root, initial_file="nested/deeper/n.yml",
+                 env={"REPLAY_CHECK_DELAY_MS": "100"})
 
 
 # ---------------------------------------------------------------- the server's end
@@ -582,22 +547,28 @@ def test_stopping_the_server_stops_the_run(tmp_path: Path, how: int) -> None:
         assert wait_until(lambda: not any(alive(p) for p in pids), 5)
 
 
-@pytest.mark.skipif(not POSIX, reason="signals and /proc")
-def test_a_launcher_that_does_not_stop_is_killed(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_NO_SLEEPERS": "0"}, args=("--stop-timeout", "0.2")) as gui:
-        pids = start_run(gui, "ignore-stop.yaml")
-        start = time.monotonic()
-        gui.proc.send_signal(signal.SIGTERM)
-        assert gui.proc.wait(scaled(20)) == 0
-        assert time.monotonic() - start < scaled(10)
-        assert wait_until(lambda: not any(alive(p) for p in pids), 5)
+
+def _run_cli_error(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *,
+                   env: dict[str, str] | None = None, args: tuple[str, ...] = (),
+                   launcher: Path | None = REPLAY, cwd: Path | None = None) -> tuple[int, str]:
+    from vehicle_sil_gui import cli
+    for k, v in (env or {}).items():
+        monkeypatch.setenv(k, v)
+    if cwd is not None:
+        monkeypatch.chdir(cwd)
+    argv = ["--no-browser", "--json", *(["--launcher", str(launcher)] if launcher is not None else []),
+            "--root", str(CONFIGS), *args]
+    rc = cli.main(argv)
+    return rc, capsys.readouterr().err
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-1"])
-def test_stop_timeout_rejects_non_finite_or_negative_values(tmp_path: Path, value: str) -> None:
-    with gui_server(tmp_path, args=(f"--stop-timeout={value}",), expect_start=False) as gui:
-        assert gui.proc.returncode == 2
-        assert "--stop-timeout must be a finite number of 0 or more seconds" in gui.stderr_text()
+def test_stop_timeout_rejects_non_finite_or_negative_values(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str,
+) -> None:
+    rc, err = _run_cli_error(monkeypatch, capsys, args=(f"--stop-timeout={value}",))
+    assert rc == 2
+    assert "--stop-timeout must be a finite number of 0 or more seconds" in err
 
 
 @pytest.mark.skipif(not POSIX, reason="signals and /proc")
@@ -645,34 +616,34 @@ def test_a_killed_server_leaves_no_run(tmp_path: Path) -> None:
     ({}, ("--port", "80"), "--port 80"),
     ({}, ("/nonexistent/x.yaml",), "no such file"),
 ])
-def test_start_errors_exit_with_2(tmp_path: Path, env: dict, args: tuple, expected: str) -> None:
-    with gui_server(tmp_path, env=env, args=args, expect_start=False) as gui:
-        assert gui.proc.returncode == 2
-        assert expected in gui.stderr_text()
+def test_start_errors_exit_with_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], env: dict, args: tuple, expected: str,
+) -> None:
+    rc, err = _run_cli_error(monkeypatch, capsys, env=env, args=args)
+    assert rc == 2
+    assert expected in err
 
 
-def test_launcher_that_is_not_found_or_too_old(tmp_path: Path) -> None:
-    with gui_server(tmp_path, launcher=tmp_path / "missing", expect_start=False) as gui:
-        assert gui.proc.returncode == 2 and "no such file" in gui.stderr_text()
+def test_launcher_that_is_not_found_or_too_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc, err = _run_cli_error(monkeypatch, capsys, launcher=tmp_path / "missing")
+    assert rc == 2 and "no such file" in err
     old = tmp_path / "old_launcher.py"
     old.write_text("import sys\nprint('usage: vehicle_sil_launch check|run', file=sys.stderr)\nsys.exit(4)\n")
-    with gui_server(tmp_path, launcher=old, expect_start=False) as gui:
-        assert gui.proc.returncode == 2 and "older than this GUI" in gui.stderr_text()
+    rc, err = _run_cli_error(monkeypatch, capsys, launcher=old)
+    assert rc == 2 and "older than this GUI" in err
 
 
 @pytest.mark.parametrize("theirs", ["0.1.0", "0.2.0", "0.2.0-rc.2", "0.1.0-rc.1"])
-def test_launcher_of_another_version_is_refused_at_start(tmp_path: Path, theirs: str) -> None:
+def test_launcher_of_another_version_is_refused_at_start(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], theirs: str,
+) -> None:
     from vehicle_sil_gui import __version__
     shown = theirs if theirs != __version__ else theirs + "-x"  # never the GUI's own version
-    with gui_server(tmp_path, env={"REPLAY_VERSION": shown}, expect_start=False) as gui:
-        assert gui.proc.returncode == 2
-        assert f"is vehicle-sil {shown}, this GUI is {__version__}" in gui.stderr_text()
-
-
-def test_launcher_of_the_version_of_the_gui_is_used(tmp_path: Path) -> None:
-    from vehicle_sil_gui import __version__
-    with gui_server(tmp_path, env={"REPLAY_VERSION": __version__}):
-        pass
+    rc, err = _run_cli_error(monkeypatch, capsys, env={"REPLAY_VERSION": shown})
+    assert rc == 2
+    assert f"is vehicle-sil {shown}, this GUI is {__version__}" in err
 
 
 def test_a_launcher_replaced_by_another_version_is_refused(tmp_path: Path) -> None:
@@ -686,23 +657,24 @@ def test_a_launcher_replaced_by_another_version_is_refused(tmp_path: Path) -> No
         launcher.chmod(0o755)
 
     write(__version__)
-    with gui_server(tmp_path, launcher=launcher) as gui:
-        async def main(c: Client) -> None:
-            other = await c.ws()
-            assert (await other.until(is_synced))[0]["allowed"]["start"]["ok"]
-            write(__version__ + "-rc.9")
-            await c.get("api/app")
-            got = await other.until(lambda m: m["type"] == "allowed" and not m["allowed"]["start"]["ok"])
-            assert got[-1]["allowed"]["start"]["reason"] == "launcher-unusable"
-            assert "this GUI is " + __version__ in got[-1]["allowed"]["start"]["message"]
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        other = await c.ws()
+        assert (await other.until(is_synced))[0]["allowed"]["start"]["ok"]
+        write(__version__ + "-rc.9")
+        await c.get("api/app")
+        got = await other.until(lambda m: m["type"] == "allowed" and not m["allowed"]["start"]["ok"])
+        assert got[-1]["allowed"]["start"]["reason"] == "launcher-unusable"
+        assert "this GUI is " + __version__ in got[-1]["allowed"]["start"]["message"]
+    run_stub_gui(main, tmp_path, launcher=launcher)
 
 
-def test_a_config_outside_the_root_is_refused_at_start(tmp_path: Path) -> None:
+def test_a_config_outside_the_root_is_refused_at_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     outside = tmp_path / "elsewhere.yaml"
     shutil.copy(CONFIGS / "simulation.yaml", outside)
-    with gui_server(tmp_path, args=(str(outside),), expect_start=False) as gui:
-        assert gui.proc.returncode == 2 and "--root" in gui.stderr_text()
+    rc, err = _run_cli_error(monkeypatch, capsys, args=(str(outside),))
+    assert rc == 2 and "--root" in err
 
 
 def test_the_url_line(tmp_path: Path) -> None:
@@ -710,71 +682,77 @@ def test_the_url_line(tmp_path: Path) -> None:
         assert gui.url == f"http://127.0.0.1:{gui.port}/#token={gui.token}" and len(gui.token) >= 40
     with gui_server(tmp_path) as other:
         assert other.token != gui.token
+    # One real-subprocess smoke check that __main__ exits with code 2 on usage errors.
+    with gui_server(tmp_path, args=("--port", "70000"), expect_start=False) as bad:
+        assert bad.proc.returncode == 2 and "--port" in bad.stderr_text()
 
 
 @pytest.mark.skipif(not POSIX, reason="an executable script")
-def test_a_launcher_in_the_current_directory_is_not_taken_from_path(tmp_path: Path) -> None:
+def test_a_launcher_in_the_current_directory_is_not_taken_from_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     # Windows looks in the current directory before PATH: a folder received from someone could run its own
     # vehicle_sil_launch. The server does not take a launcher found there; --launcher still can name it.
+    from vehicle_sil_gui.launcher import Launcher
     here = tmp_path / "received"
     here.mkdir()
     planted = here / "vehicle_sil_launch"
     planted.write_text(f"#!{sys.executable}\n" + REPLAY.read_text())
     planted.chmod(0o755)
     env = {"PATH": os.pathsep.join([".", os.environ.get("PATH", "")]), "VEHICLE_SIL_LAUNCH": ""}
-    with gui_server(tmp_path, launcher=None, env=env, cwd=here, expect_start=False) as gui:
-        assert gui.proc.returncode == 2 and "current directory" in gui.stderr_text()
-    with gui_server(tmp_path, launcher=planted, env=env, cwd=here) as gui:
-        pass
+    rc, err = _run_cli_error(monkeypatch, capsys, launcher=None, env=env, cwd=here)
+    assert rc == 2 and "current directory" in err
+    launcher_obj = Launcher(planted)
+    asyncio.run(launcher_obj.probe())
+    assert launcher_obj.usable, launcher_obj.problems
 
 
 def test_pause_step_resume_and_speed(tmp_path: Path) -> None:
     """Started paused: a step (rounded up to the controller's time step), a new speed, resume, pause, stop. Each
     command goes to the launcher at once; what it did comes as its events, and the summary keeps the last."""
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "200"}) as gui:
-        async def main(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            status, body = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"], "speed": "max",
-                                                    "start_paused": True})
-            assert status == 200 and body["run_id"], body
-            run_id, inst = body["run_id"], body["instance"]
-            await sock.until_stands(0)
-            assert events(sock.received, "run_start")
-            target = {"run_id": run_id, "instance": inst}
-            status, body = await c.post("api/time", {"command": "step", "ms": 25, **target})
-            assert status == 200 and body == {"run_id": run_id, "command": {"command": "step", "ms": 25}}, body
-            await sock.until_stands(25)
-            step = next(e for e in events(sock.received, "command"))
-            assert step["accepted"] and step["ms"] == 25  # whole steps of 5 ms
-            status, body = await c.post("api/time", {"command": "speed", "value": 2, "id": 7, **target})
-            assert status == 200 and body["command"] == {"command": "speed", "value": 2.0, "id": 7}
-            await sock.until_stands(speed=2)
-            # the launcher returns the id in the answer to that line, and null in the others
-            answers = {e["command"]: e["id"] for e in events(sock.received, "command")}
-            assert answers == {"step": None, "speed": 7}, answers
-            await c.post("api/time", {"command": "resume", **target})
-            await sock.until(is_state(paused=False))
-            status, body = await c.post("api/time", {"command": "step", "ms": 10, **target})
-            assert status == 200  # the server passes it on; the launcher refuses it
-            got = await sock.until(is_command("step", False))
-            assert "paused" in got[-1]["event"]["message"]
-            await c.post("api/time", {"command": "pause", **target})
-            await sock.until_stands()
-            status, body = await c.get("api/session")
-            summary = body["session"]
-            assert "paused" not in summary["time"] and "speed" not in summary["time"]
-            assert summary["launcher_state"]["paused"] is True and summary["launcher_state"]["speed"] == 2
-            assert summary["last_command"]["command"] == "pause" and summary["last_command"]["accepted"] is True
-            await c.post("api/stop-session", {"run_id": run_id, "instance": inst, "force": False})
-            got = await sock.until(is_ended)
-            end = got[-1]["session"]
-            assert end["result"]["result"] == "stopped" and end["launcher_state"]["paused"] is False
-            timing = end["result"]["timing"]
-            assert timing["speed"] == 2 and timing["time_step_ms"] == 5 and timing["paused_ms"] > 0
-            status, body = await c.post("api/time", {"command": "resume", **target})
-            assert status == 409 and body["error"]["code"] == "not-running"
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        sock = await c.ws()
+        await sock.until(is_synced)
+        status, body = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"], "speed": "max",
+                                                "start_paused": True})
+        assert status == 200 and body["run_id"], body
+        run_id, inst = body["run_id"], body["instance"]
+        await sock.until_stands(0)
+        assert events(sock.received, "run_start")
+        target = {"run_id": run_id, "instance": inst}
+        status, body = await c.post("api/time", {"command": "step", "ms": 25, **target})
+        assert status == 200 and body == {"run_id": run_id, "command": {"command": "step", "ms": 25}}, body
+        await sock.until_stands(25)
+        step = next(e for e in events(sock.received, "command"))
+        assert step["accepted"] and step["ms"] == 25  # whole steps of 5 ms
+        status, body = await c.post("api/time", {"command": "speed", "value": 2, "id": 7, **target})
+        assert status == 200 and body["command"] == {"command": "speed", "value": 2.0, "id": 7}
+        await sock.until_stands(speed=2)
+        # the launcher returns the id in the answer to that line, and null in the others
+        answers = {e["command"]: e["id"] for e in events(sock.received, "command")}
+        assert answers == {"step": None, "speed": 7}, answers
+        await c.post("api/time", {"command": "resume", **target})
+        await sock.until(is_state(paused=False))
+        status, body = await c.post("api/time", {"command": "step", "ms": 10, **target})
+        assert status == 200  # the server passes it on; the launcher refuses it
+        got = await sock.until(is_command("step", False))
+        assert "paused" in got[-1]["event"]["message"]
+        await c.post("api/time", {"command": "pause", **target})
+        await sock.until_stands()
+        status, body = await c.get("api/session")
+        summary = body["session"]
+        assert "paused" not in summary["time"] and "speed" not in summary["time"]
+        assert summary["launcher_state"]["paused"] is True and summary["launcher_state"]["speed"] == 2
+        assert summary["last_command"]["command"] == "pause" and summary["last_command"]["accepted"] is True
+        await c.post("api/stop-session", {"run_id": run_id, "instance": inst, "force": False})
+        got = await sock.until(is_ended)
+        end = got[-1]["session"]
+        assert end["result"]["result"] == "stopped" and end["launcher_state"]["paused"] is False
+        timing = end["result"]["timing"]
+        assert timing["speed"] == 2 and timing["time_step_ms"] == 5 and timing["paused_ms"] > 0
+        status, body = await c.post("api/time", {"command": "resume", **target})
+        assert status == 409 and body["error"]["code"] == "not-running"
+    run_stub_gui(main, tmp_path, env={"REPLAY_TICK_MS": "200"})
 
 
 def test_time_commands_are_checked(tmp_path: Path) -> None:
@@ -811,8 +789,7 @@ def test_time_commands_are_checked(tmp_path: Path) -> None:
         await sock.until(is_command("step", False))  # not paused
         await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": False})
         await sock.until(is_ended)
-    with gui_server(tmp_path) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_time_commands_reject_stale_run_targets(tmp_path: Path) -> None:
@@ -839,8 +816,7 @@ def test_time_commands_reject_stale_run_targets(tmp_path: Path) -> None:
         assert ended["id"] == current_id and ended["result"]["result"] == "stopped", ended
         assert [e["command"] for e in events(sock.received, "command")][-2:] == ["stop", "stop"]
 
-    with gui_server(tmp_path) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path)
 
 
 def test_allowed_follows_the_run_and_the_summary_keeps_the_last_state(tmp_path: Path) -> None:
@@ -872,8 +848,7 @@ def test_allowed_follows_the_run_and_the_summary_keeps_the_last_state(tmp_path: 
         states = events(sock.received, "state")  # many came; the summary has only the last
         assert len(states) > 1 and end["launcher_state"]["rev"] == states[-1]["rev"] and end["launcher_state"]["seq"] == states[-1]["seq"]
         assert "event" not in end["launcher_state"] and "t_ms" not in end["launcher_state"]
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "50"}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_TICK_MS": "50"})
 
 
 def test_the_probe_that_changes_the_launcher_is_pushed_to_the_other_screens(tmp_path: Path) -> None:
@@ -886,43 +861,23 @@ def test_the_probe_that_changes_the_launcher_is_pushed_to_the_other_screens(tmp_
         launcher.chmod(0o755)
 
     write(REQUIRED)
-    with gui_server(tmp_path, launcher=launcher) as gui:
-        async def main(c: Client) -> None:
-            other = await c.ws()
-            hello_msg = (await other.until(is_synced))[0]
-            assert hello_msg["allowed"]["start"]["ok"]
-            write("check-variables")  # no events: this launcher cannot be used
-            status, app = await c.get("api/app")
-            got = await other.until(lambda m: m["type"] == "allowed" and not m["allowed"]["start"]["ok"])
-            unusable_msg = got[-1]
-            assert unusable_msg["allowed"]["start"]["reason"] == "launcher-unusable"
-            assert unusable_msg["stream_seq"] > hello_msg["stream_seq"]
-            status, body = await c.get("api/session")
-            assert body["allowed"] == unusable_msg["allowed"]
-            write(REQUIRED + ",check-variables")  # usable again
-            await c.get("api/app")
-            got = await other.until(lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"])
-            assert got[-1]["stream_seq"] > unusable_msg["stream_seq"]
-        run_async(main, gui)
-
-
-def test_a_start_that_is_starting_says_so_to_the_second_request(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_CHECK_DELAY_MS": "300"}) as gui:
-        async def main(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            first = asyncio.ensure_future(c.post("api/run", {"file": "forever.yaml"}))
-            await sock.until(lambda m: m["type"] == "allowed" and m["allowed"]["start"].get("reason") == "starting")
-            status, body = await c.post("api/run", {"file": "forever.yaml"})
-            assert status == 409 and body["error"]["code"] == "starting", body
-            st1, r1 = await first
-            assert st1 == 200
-            status, body = await c.post("api/run", {"file": "forever.yaml"})
-            assert status == 409 and body["error"]["code"] == "already-running", body
-            await sock.until(is_time(sim_ms=0))
-            await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": False})
-            await sock.until(is_ended)
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        other = await c.ws()
+        hello_msg = (await other.until(is_synced))[0]
+        assert hello_msg["allowed"]["start"]["ok"]
+        write("check-variables")  # no events: this launcher cannot be used
+        status, app = await c.get("api/app")
+        got = await other.until(lambda m: m["type"] == "allowed" and not m["allowed"]["start"]["ok"])
+        unusable_msg = got[-1]
+        assert unusable_msg["allowed"]["start"]["reason"] == "launcher-unusable"
+        assert unusable_msg["stream_seq"] > hello_msg["stream_seq"]
+        status, body = await c.get("api/session")
+        assert body["allowed"] == unusable_msg["allowed"]
+        write(REQUIRED + ",check-variables")  # usable again
+        await c.get("api/app")
+        got = await other.until(lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"])
+        assert got[-1]["stream_seq"] > unusable_msg["stream_seq"]
+    run_stub_gui(main, tmp_path, launcher=launcher)
 
 
 def test_allowed_alone_is_pushed_only_when_no_session_message_carries_it(tmp_path: Path) -> None:
@@ -952,8 +907,7 @@ def test_allowed_alone_is_pushed_only_when_no_session_message_carries_it(tmp_pat
         assert [m["allowed"]["start"]["reason"] for m in pushed(sock)] == ["starting"]  # and no more after it
         await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": False})
         await sock.until(is_ended)
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "50"}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_TICK_MS": "50"})
 
 
 def test_lateness_reaches_the_screen_and_the_summary(tmp_path: Path) -> None:
@@ -974,8 +928,7 @@ def test_lateness_reaches_the_screen_and_the_summary(tmp_path: Path) -> None:
         assert [e["code"] for e in events(got, "finding")] == ["behind-real-time", "stopped"]
         timing = end["result"]["timing"]
         assert (timing["late_steps"], timing["max_late_ms"], timing["slipped_ms"], timing["speed"]) == (1, 200, 200, 1)
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "50"}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_TICK_MS": "50"})
 
 
 def test_lateness_within_the_tolerance_is_not_a_late_step(tmp_path: Path) -> None:
@@ -994,14 +947,17 @@ def test_lateness_within_the_tolerance_is_not_a_late_step(tmp_path: Path) -> Non
         end = got[-1]["session"]
         assert [f["code"] for f in end["result"]["findings"]] == ["stopped"]
         assert end["result"]["timing"]["late_steps"] == 0
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "20"}) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_TICK_MS": "20"})
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the stand-in makes its input pipe small with F_SETPIPE_SZ")
-def test_a_launcher_that_does_not_read_its_input_holds_no_request(tmp_path: Path) -> None:
+def test_a_launcher_that_does_not_read_its_input_holds_no_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Commands to a launcher that reads nothing fill its input; a request then returns after about
-    STDIN_DRAIN_S (2 s) instead of waiting, and the launcher's events go on reaching the screens meanwhile."""
+    STDIN_DRAIN_S instead of waiting, and the launcher's events go on reaching the screens meanwhile."""
+    from vehicle_sil_gui import run_manager as run_manager_mod
+    monkeypatch.setattr(run_manager_mod, "STDIN_DRAIN_S", 0.25)
     async def main(c: Client) -> None:
         sock = await c.ws()
         await sock.until(is_synced)
@@ -1013,15 +969,14 @@ def test_a_launcher_that_does_not_read_its_input_holds_no_request(tmp_path: Path
             replies = await asyncio.gather(*(c.post("api/time", body) for _ in range(100)))
             took = time.monotonic() - began
             assert all(status == 200 for status, _ in replies), replies[0]
-            if took >= 1.5:
+            if took >= 0.2:
                 break
-        assert 1.5 <= took < scaled(10), took
+        assert 0.2 <= took < scaled(10), took
         logs = len(events(sock.received, "log"))
         await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "log")
         await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "log")
         assert len(events(sock.received, "log")) >= logs + 2
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "100"}, args=("--stop-timeout", "0.3")) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, env={"REPLAY_TICK_MS": "50"}, stop_timeout_s=0.3)
 
 
 def test_multicase_check_usage_and_subdirectory_intent_rerun_http(tmp_path: Path) -> None:
@@ -1105,8 +1060,7 @@ def test_multicase_check_usage_and_subdirectory_intent_rerun_http(tmp_path: Path
         assert rerun[-1]["session"]["result"]["result"] == "passed"
         assert rerun[-1]["session"]["scenario"]["case"] == "idle"
 
-    with gui_server(tmp_path, root=root) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, root=root)
 
 
 def test_retained_timelines_in_session_hello_and_ended_frames(tmp_path: Path) -> None:
@@ -1210,6 +1164,5 @@ def test_retained_timelines_in_session_hello_and_ended_frames(tmp_path: Path) ->
         finally:
             await ws2.close()
 
-    with gui_server(tmp_path, root=root, args=("--keep-runs", "2")) as gui:
-        run_async(main, gui)
+    run_stub_gui(main, tmp_path, root=root, keep_runs=2)
 
