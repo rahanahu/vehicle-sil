@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MIT
+//
+// Fast-clock wiring tests for RunWatch and RunOutput: verifies that RunWatch::watch()
+// routes RunOutput::outside_lost(), StandStill::look()/stopping() -> RunOutput::say(),
+// and that RunOutput::outside_shared() clears its foreign-bridge timer when sharing
+// ends within the grace period.
+#include "run_support.hpp"
+#include "launch_test_util.hpp"
+#include "silkit_test_util.hpp"
+
+#include "run_can_recorder.hpp"
+#include "run_control.hpp"
+#include "run_faults.hpp"
+#include "run_notes.hpp"
+#include "run_output.hpp"
+#include "run_participants.hpp"
+#include "run_recorder.hpp"
+#include "run_scenario.hpp"
+#include "run_start.hpp"
+#include "run_watch.hpp"
+#include "vehicle_sil/core/participant_runtime.hpp"
+#include "vehicle_sil/core/simulation_controller.hpp"
+#include "vehicle_sil/runner/detail/run_detail.hpp"
+#include "vehicle_sil/runner/detail/run_samples.hpp"
+#include "vehicle_sil/runner/run_plan.hpp"
+#include "vehicle_sil/runner/stop_requests.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace std::chrono_literals;
+using namespace vehicle_sil;
+using namespace vehicle_sil::config;
+using namespace vehicle_sil::runner;
+using namespace vehicle_sil::runner::detail;
+
+CheckReport single_member_check(bool with_bridge)
+{
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    ParticipantConfig member;
+    member.name = "Member";
+    member.manual = true;
+    member.describe = false;
+    check.config->participants.push_back(member);
+    check.participants.emplace_back();
+    if (with_bridge)
+    {
+        NetworkConfig net;
+        net.name = "CAN";
+        net.kind = NetworkKind::Can;
+        check.config->networks.push_back(net);
+        check.outside = {NetworkOutside{
+            "CAN", "vehicle_sil_vector_xl_bridge", "/t/xl", "virtual:1", "bridge.CAN", std::nullopt}};
+    }
+    return check;
+}
+
+} // namespace
+
+TEST_CASE(run_watch_aborts_when_bridge_bus_off_reaches_outside_lost_after)
+{
+    const CheckReport check = single_member_check(/*with_bridge=*/true);
+    RunChoices choices;
+    RunLimits limits;
+    limits.poll = 5ms;
+    limits.outside_lost_after = 20ms;
+    const RunPlan plan = plan_run(check, nullptr, ".", choices, limits);
+    CHECK_EQ(plan.config().participants.size(), std::size_t{2});
+    CHECK(plan.members[1].outside.has_value());
+
+    RunObservers observers;
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+    controls.set_time_lock({});
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    RunSamples samples({}, {});
+    RunCanRecorder can_recorder;
+    RunParticipants participants(ctx, output, outcome, plan.base);
+    RunFaultSimulator fault_sim(ctx, output);
+    RunNotes notes(ctx, participants);
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    RunRecorder recorder(ctx, control, samples, can_recorder);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+
+    // Feed a bridge bus_off link line right before watch() begins. RunOutput::on_line stamps
+    // steady_clock::now(), so advancing RunWatch's clock by +1s past steady_clock::now() makes
+    // out_.outside_lost(now) trip immediately on the first poll without any wall-clock wait.
+    output.on_line(1, "[bridge] link bus=bus-off");
+    auto fast_now = [] { return std::chrono::steady_clock::now() + 1s; };
+    RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
+                   outcome, fast_now);
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = TimeControlOptions{.step = 10ms, .start_paused = false};
+    SimulationController controller(options);
+    auto peer = std::make_unique<ParticipantRuntime>(
+        vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+    peer->set_step_handler([](SimTime, SimDuration) {});
+    vehicle_sil::unit::start_together(controller, {peer.get()}, 30s);
+
+    // Safety guard: if RunWatch fails to abort via out_.outside_lost(), stop the run so the test
+    // fails cleanly instead of hanging.
+    std::atomic<bool> done{false};
+    std::mutex guard_mu;
+    std::condition_variable guard_cv;
+    std::thread safety([&] {
+        std::unique_lock lock(guard_mu);
+        if (!guard_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return done.load(); }))
+        {
+            stops.request(stop_source::kEndOfInput);
+            controls.publish();
+        }
+    });
+
+    const RunWatch::Watched watched = watch.watch(controller);
+    {
+        const std::lock_guard lock(guard_mu);
+        done.store(true);
+    }
+    guard_cv.notify_all();
+    safety.join();
+    peer->stop("test done");
+
+    CHECK(watched.result.end == WatchEnd::Failed);
+    CHECK(!watched.for_scenario);
+    CHECK(outcome.end.failed_participant == "bridge.CAN");
+    CHECK_EQ(outcome.outside.size(), std::size_t{1});
+    CHECK(outcome.outside[0].link.lost.rfind("bus off for ", 0) == 0);
+}
+
+TEST_CASE(run_watch_emits_stand_still_and_recovery_lines_via_run_output)
+{
+    const CheckReport check = single_member_check(/*with_bridge=*/false);
+    RunChoices choices;
+    RunLimits limits;
+    limits.poll = 5ms;
+    const RunPlan plan = plan_run(check, nullptr, ".", choices, limits);
+
+    std::mutex line_mu;
+    std::condition_variable line_cv;
+    std::vector<std::string> lines;
+    bool saw_stand_still = false;
+    bool saw_recovery = false;
+
+    RunObservers observers;
+    observers.write_line = [&](std::string_view line) {
+        {
+            const std::lock_guard lock(line_mu);
+            lines.emplace_back(line);
+            if (line.find("virtual time has not advanced for 10 s") != std::string_view::npos)
+            {
+                saw_stand_still = true;
+            }
+            if (line.find("virtual time advances again") != std::string_view::npos)
+            {
+                saw_recovery = true;
+            }
+        }
+        line_cv.notify_all();
+    };
+
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+    controls.set_time_lock({});
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    RunSamples samples({}, {});
+    RunCanRecorder can_recorder;
+    RunParticipants participants(ctx, output, outcome, plan.base);
+    RunFaultSimulator fault_sim(ctx, output);
+    RunNotes notes(ctx, participants);
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    RunRecorder recorder(ctx, control, samples, can_recorder);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+
+    const auto base = std::chrono::steady_clock::now();
+    std::atomic<int> poll_count{0};
+    std::atomic<std::int64_t> offset_sec{0};
+    auto clean_now = [&]() {
+        // After the initial look records last_ms_ at base, jump +10s so StandStill::look() emits
+        // its 10 s notice through RunOutput::say() without waiting 10 real seconds.
+        if (poll_count.fetch_add(1) >= 1)
+        {
+            std::int64_t expected = 0;
+            offset_sec.compare_exchange_strong(expected, 10);
+        }
+        return base + std::chrono::seconds(offset_sec.load());
+    };
+
+    RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
+                   outcome, clean_now);
+
+    // Block Member inside its very first step handler so virtual time stays at t=0 ms (not paused)
+    // until StandStill's line is observed, then release the step handler so virtual time advances
+    // and StandStill emits the "virtual time advances again" line.
+    std::mutex step_mu;
+    std::condition_variable step_cv;
+    bool in_step = false;
+    std::atomic<bool> release_step{false};
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = TimeControlOptions{.step = 10ms, .start_paused = false};
+    options.stop_at = 30ms;
+    SimulationController controller(options);
+    auto peer = std::make_unique<ParticipantRuntime>(
+        vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+    peer->set_step_handler([&](SimTime, SimDuration) {
+        if (release_step.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        std::unique_lock lock(step_mu);
+        if (!release_step.load(std::memory_order_relaxed))
+        {
+            in_step = true;
+            step_cv.notify_all();
+            step_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s),
+                             [&] { return release_step.load(std::memory_order_relaxed); });
+        }
+    });
+    vehicle_sil::unit::start_together(controller, {peer.get()}, 30s);
+
+    {
+        std::unique_lock lock(step_mu);
+        CHECK(step_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return in_step; }));
+    }
+
+    RunWatch::Watched watched;
+    std::thread watcher([&] { watched = watch.watch(controller); });
+
+    bool got_stand_still = false;
+    {
+        std::unique_lock lock(line_mu);
+        got_stand_still = line_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(3s), [&] { return saw_stand_still; });
+    }
+    {
+        const std::lock_guard lock(step_mu);
+        release_step.store(true, std::memory_order_release);
+    }
+    step_cv.notify_all();
+
+    bool got_recovery = false;
+    if (got_stand_still)
+    {
+        std::unique_lock lock(line_mu);
+        got_recovery = line_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(3s), [&] { return saw_recovery; });
+    }
+    else
+    {
+        stops.request(stop_source::kEndOfInput);
+        controls.publish();
+    }
+
+    watcher.join();
+    peer->stop("test done");
+
+    CHECK(got_stand_still);
+    CHECK(got_recovery);
+    CHECK(watched.result.end == WatchEnd::Ended);
+}
+
+TEST_CASE(run_output_outside_shared_clears_foreign_timer_when_sharing_ends_within_grace)
+{
+    const CheckReport check = single_member_check(/*with_bridge=*/true);
+    RunChoices choices;
+    choices.strict = true;
+    const RunPlan plan = plan_run(check, nullptr, ".", choices);
+
+    std::vector<std::string> lines;
+    RunObservers observers;
+    observers.write_line = [&](std::string_view line) { lines.emplace_back(line); };
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+    controls.set_time_lock({});
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+    RunOutput output(ctx);
+
+    const std::vector<OutsideOwn> own = {
+        OutsideOwn{false, 0},
+        OutsideOwn{true, 1001},
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // 1. Foreign bridge (PID 9999) shares virtual:1 at t0: warning emitted, not stopped yet (< 3s).
+    output.on_line(1, "[bridge] link device=virtual:1 marked=1 shared=1 peers=9999");
+    CHECK(!output.outside_shared(t0, own, 3000ms).has_value());
+    CHECK(!output.outside_shared(t0 + 2000ms, own, 3000ms).has_value());
+    bool saw_warning = false;
+    for (const std::string& line : lines)
+    {
+        if (line.find("also used by") != std::string::npos)
+        {
+            saw_warning = true;
+        }
+    }
+    CHECK(saw_warning);
+
+    // 2. Foreign bridge leaves within the 3 s grace window: outside_shared() MUST clear the timer,
+    //    so subsequent polls long after t0 + 3 s do NOT stop the run.
+    output.on_line(1, "[bridge] link device=virtual:1 marked=1 shared=0");
+    CHECK(!output.outside_shared(t0 + 2500ms, own, 3000ms).has_value());
+    CHECK(!output.outside_shared(t0 + 10000ms, own, 3000ms).has_value());
+    CHECK(output.take_link(1, t0 + 10000ms).shared_stop == OutsideLink::SharedStop::None);
+
+    // 3. Re-sharing starts a fresh 3 s timer: 2 s later still allowed, 3 s later stops with AfterDelay.
+    output.on_line(1, "[bridge] link device=virtual:1 marked=1 shared=1 peers=9999");
+    CHECK(!output.outside_shared(t0 + 11000ms, own, 3000ms).has_value());
+    CHECK(!output.outside_shared(t0 + 13000ms, own, 3000ms).has_value());
+    CHECK(output.outside_shared(t0 + 14000ms, own, 3000ms) == std::optional<std::size_t>{1});
+    CHECK(output.take_link(1, t0 + 14000ms).shared_stop == OutsideLink::SharedStop::AfterDelay);
+}
