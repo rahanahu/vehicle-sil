@@ -46,7 +46,6 @@ constexpr Address kUs = 0x20;
 constexpr Address kTool = 0x90;
 constexpr Address kOtherTool = 0x91;
 
-J1939Frame req(Address from, Address to, std::uint32_t pgn) { return frame(6, kPgnRequest, from, to, request(pgn)); }
 J1939Frame ack_frame(std::uint8_t control, Address requester, std::uint32_t pgn)
 {
     return frame(6, kPgnAck, kUs, kGlobal, acknowledgement(control, requester, pgn));

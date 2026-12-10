@@ -27,7 +27,6 @@ constexpr Address kUs = 0x80;
 constexpr Address kTool = 0x90;
 constexpr std::uint32_t kUnsupported = 0xFEF1; ///< PDU2, no responder
 
-J1939Frame req(Address from, Address to, std::uint32_t pgn) { return frame(6, kPgnRequest, from, to, request(pgn)); }
 J1939Frame ack(std::uint8_t control, Address requester, std::uint32_t pgn, Address from = kUs)
 {
     return frame(6, kPgnAck, from, kGlobal, acknowledgement(control, requester, pgn));

@@ -2,7 +2,9 @@
 """Unit tests for .canlog-backed Timeline and CLI operations against vehicle_sil_can_log_c."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -58,7 +60,20 @@ def _minimal_timeline(**overrides: Any) -> dict[str, Any]:
 class TimelineCanLogSidecarTest(unittest.TestCase):
     """Tests for Timeline & CLI paths backed by real binary .canlog sidecars."""
 
-    def _run_cli_s(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _run_cli_s(self, *args: str, real: bool = False) -> subprocess.CompletedProcess[str]:
+        """The CLI in-process (a real `python -S` process only when `real`)."""
+        if not real:
+            from vehicle_sil_control.__main__ import main
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                try:
+                    rc = main(list(args))
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 1
+            return subprocess.CompletedProcess(
+                args=["python", "-m", "vehicle_sil_control", *args], returncode=rc, stdout=out_buf.getvalue(), stderr=err_buf.getvalue()
+            )
         env = dict(os.environ, PYTHONPATH=str(_PYTHON_DIR))
         return subprocess.run(
             [sys.executable, "-S", "-m", "vehicle_sil_control", *args],
@@ -311,7 +326,7 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
             with CanLogReader(canlog_path) as direct_r:
                 self.assertEqual(direct_r.summary()["retention"]["retained_frames"], 2)
                 self.assertEqual([f["id"] for f in direct_r.query()["items"]], [0x18EEFF00, 0x18FF1000])
-            proc_direct = self._run_cli_s("timeline", "can", str(canlog_path), "--json")
+            proc_direct = self._run_cli_s("timeline", "can", str(canlog_path), "--json", real=True)
             self.assertEqual(proc_direct.returncode, 0, proc_direct.stderr)
             self.assertEqual(len(json.loads(proc_direct.stdout)["items"]), 2)
 

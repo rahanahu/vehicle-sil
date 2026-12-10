@@ -77,13 +77,6 @@ void check_text(const std::string& actual, const std::string& expected, const ch
 }
 #define CHECK_TEXT(actual, expected) check_text((actual), (expected), __FILE__, __LINE__)
 
-NetworkOptions quiet()
-{
-    NetworkOptions options;
-    options.warning = [](std::string_view) {};
-    return options;
-}
-
 struct Ended
 {
     SniffResult end;
