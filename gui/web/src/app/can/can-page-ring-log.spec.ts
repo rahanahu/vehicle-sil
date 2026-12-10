@@ -6,7 +6,16 @@ import { BATCH_MS, CanSummary } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { CanPage } from './can-page';
-import { createCanPageHarness } from './can-page-test-harness';
+import {
+  canBucketsPage,
+  canFramesPage,
+  canJ1939Message,
+  canNetSummary,
+  canRetention,
+  canSummaryResponse,
+  canTimelineDoc,
+  createCanPageHarness,
+} from './can-page-test-harness';
 
 describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), and watchManual lifecycle', () => {
   const harness = createCanPageHarness();
@@ -37,64 +46,22 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     ringLogBacked: boolean,
     canExtra: Partial<CanSummary> = {},
   ) {
-    const ok = { ok: true, reason: null, message: null, caution: null };
-    fake.last().send({
-      type: 'hello',
-      vehicle_sil_gui: 5,
-      version: '0.1.0',
-      instance: 'inst-1',
-      stream_seq: 1,
-      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
-      session: {
-        id: runId,
-        run_t0_ms: 0,
-        file: 'simulation.yaml',
-        speed: 'max',
-        state: 'running',
-        phase: 'running',
-        stop: 'none',
-        last_seq: 1,
-        last_t_ms: 0,
-        time: null,
-        last_command: null,
-        launcher_state: null,
-        allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-        timeline_url: null,
-        intent: { record_can: true },
-        check: null,
-        participants: [],
-        findings: [],
-        result: null,
-        launcher: {
-          mode: 'cold',
-          pid: 1,
-          running: true,
-          process_alive: true,
-          exit_code: null,
-          signal: null,
-          silent_s: null,
-        },
-        log: {},
-        problems: [],
-        problems_omitted: 0,
-        scenario: null,
+    const base = harness.makeCanSession(runId, ringLogBacked);
+    harness.sendHelloSession(
+      {
+        ...base,
         can: {
-          state: 'recording',
-          reason: null,
+          ...base.can,
           networks: ['CAN0'],
           total_frames: 0,
           kept_frames: 0,
           oldest_seq: null,
           latest_seq: 0,
-          ring_log_backed: ringLogBacked,
-          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
           ...canExtra,
         },
       },
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      replay: null,
-    });
-    fake.last().send({ type: 'synced', stream_seq: 2, run_id: runId, last_seq: 1 });
+      runId,
+    );
   }
 
   it('suppresses false buffer-drop banner when ring_log_backed=true (including disconnect/reconnect) and warns on legacy fallback', async () => {
@@ -120,43 +87,20 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     expect(text('can-total-frames')).toContain('4500');
 
     // Flushing provisional /can/summary AND /can/buckets with dropped_frames=0 keeps both banners clean (B2)
-    const provisionalRetention = {
-      available: true,
+    const provisionalRetention = canRetention({
       recording: true,
-      closed: false,
-      clean_close: true,
-      max_bytes: 67_108_864,
       retained_bytes: 200_000,
       chunk_count: 4,
       total_frames: 4_500,
-      retained_frames: 4_500,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 4_500,
-      oldest_at_ns: 0,
-      latest_at_ns: 450_000_000,
       oldest_ms: 0,
       latest_ms: 450,
-    };
-    httpMock.expectOne('api/runs/run-ring/can/summary').flush({
-      format: 1,
-      retention: provisionalRetention,
-      networks: [],
     });
     httpMock
+      .expectOne('api/runs/run-ring/can/summary')
+      .flush(canSummaryResponse(provisionalRetention));
+    httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-ring/can/buckets'))
-      .flush({
-        retention: provisionalRetention,
-        from_ns: 0,
-        to_ns: 450_000_000,
-        from_ms: 0,
-        to_ms: 450,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(provisionalRetention, 0, 450));
     await settle();
     expect(byId('can-dropped-banner')).toBeNull();
     expect(byId('can-retention-evicted')).toBeNull();
@@ -191,14 +135,9 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
   });
 
   it('routes >20k server .canlog replay without inline drop flicker, shows accurate post-20k Latest entries, and falls back without double-fetching', async () => {
-    const bigDoc = {
-      vehicle_sil_timeline: 2,
-      file: 'simulation.yaml',
+    const bigDoc = canTimelineDoc({
       recorded_to_ms: 2500,
       scenario: { file: 'scenarios/long.yaml', name: 'long canlog run', status: 'passed' },
-      variables: [],
-      steps: [],
-      series: [],
       limits: {
         dropped: [],
         can_dropped: [{ network: 'CAN0', dropped: 5_000, untimed_dropped: 0 }],
@@ -215,9 +154,8 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         oldest_ms: 0.1,
         latest_ms: 2500.0,
       },
-      // Truncated inline preview stops at frame 20,000 with stale payload 00 and no 0x777 ID
       can_frames: [{ at_ms: 1.0, network: 'CAN0', id: 0x100, extended: false, dlc: 1, data: '00' }],
-    };
+    });
 
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-25k' }));
     TestBed.tick();
@@ -228,111 +166,77 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     expect(byId('can-replay-loading')).not.toBeNull();
     expect(byId('can-dropped-banner')).toBeNull();
 
-    const retention25k = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 67_108_864,
+    const retention25k = canRetention({
       retained_bytes: 1_000_000,
       chunk_count: 10,
       total_frames: 25_000,
-      retained_frames: 25_000,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 25_000,
-      oldest_at_ns: 100_000,
-      latest_at_ns: 2_500_000_000,
       oldest_ms: 0.1,
       latest_ms: 2500.0,
-    };
-    httpMock.expectOne('api/runs/run-25k/can/summary').flush({
-      format: 1,
-      retention: retention25k,
-      networks: [
-        {
-          name: 'CAN0',
-          total_frames: 25_000,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
     });
+    httpMock
+      .expectOne('api/runs/run-25k/can/summary')
+      .flush(canSummaryResponse(retention25k, [canNetSummary('CAN0', 25_000)]));
     await settle();
 
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-25k/can/buckets'))
-      .flush({
-        retention: retention25k,
-        from_ns: 100_000,
-        to_ns: 2_500_000_000,
-        from_ms: 0.1,
-        to_ms: 2500.0,
-        buckets: [
-          {
-            from_ns: 100_000,
-            to_ns: 2_500_000_000,
-            from_ms: 0.1,
-            to_ms: 2500.0,
-            count: 25_000,
-            first_seq: 1,
-            last_seq: 25_000,
-          },
-        ],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(
+        canBucketsPage(retention25k, 0.1, 2500.0, {
+          buckets: [
+            {
+              from_ns: 100_000,
+              to_ns: 2_500_000_000,
+              from_ms: 0.1,
+              to_ms: 2500.0,
+              count: 25_000,
+              first_seq: 1,
+              last_seq: 25_000,
+            },
+          ],
+        }),
+      );
     // Trace-only initial load MUST NOT fetch /can/latest eagerly.
     httpMock.expectNone('api/runs/run-25k/can/latest');
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-25k/can/frames'))
-      .flush({
-        retention: retention25k,
-        networks: ['CAN0'],
-        items: [
-          {
-            seq: 24_999,
-            at_ns: 2_499_900_000,
-            at_ms: 2499.9,
-            network: 'CAN0',
-            id: 0x100,
-            id_hex: '0x100',
-            extended: false,
-            dlc: 1,
-            data: 'FF',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-          {
-            seq: 25_000,
-            at_ns: 2_500_000_000,
-            at_ms: 2500.0,
-            network: 'CAN0',
-            id: 0x777,
-            id_hex: '0x777',
-            extended: false,
-            dlc: 2,
-            data: 'BEEF',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-        ],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 24_999,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 10,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention25k, {
+          networks: ['CAN0'],
+          items: [
+            {
+              seq: 24_999,
+              at_ns: 2_499_900_000,
+              at_ms: 2499.9,
+              network: 'CAN0',
+              id: 0x100,
+              id_hex: '0x100',
+              extended: false,
+              dlc: 1,
+              data: 'FF',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+            {
+              seq: 25_000,
+              at_ns: 2_500_000_000,
+              at_ms: 2500.0,
+              network: 'CAN0',
+              id: 0x777,
+              id_hex: '0x777',
+              extended: false,
+              dlc: 2,
+              data: 'BEEF',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+          ],
+          has_more: true,
+          cursor_seq: 24_999,
+          total_chunks_in_range: 10,
+        }),
+      );
     await settle();
     httpMock.expectNone('api/runs/run-25k/can/latest');
 
@@ -447,33 +351,30 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           r.url.includes('from_ms=25') &&
           r.url.includes('limit=250'),
       )
-      .flush({
-        retention: retention25k,
-        networks: ['CAN0'],
-        items: [
-          {
-            seq: 250,
-            at_ns: 25_000_000,
-            at_ms: 25.0,
-            network: 'CAN0',
-            id: 0x180,
-            id_hex: '0x180',
-            extended: false,
-            dlc: 2,
-            data: '1800',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-        ],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 250,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 10,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention25k, {
+          networks: ['CAN0'],
+          items: [
+            {
+              seq: 250,
+              at_ns: 25_000_000,
+              at_ms: 25.0,
+              network: 'CAN0',
+              id: 0x180,
+              id_hex: '0x180',
+              extended: false,
+              dlc: 2,
+              data: '1800',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+          ],
+          has_more: true,
+          cursor_seq: 250,
+          total_chunks_in_range: 10,
+        }),
+      );
     await settle();
     httpMock
       .expectOne(
@@ -483,33 +384,30 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           r.url.includes('before_seq=250') &&
           r.url.includes('limit=250'),
       )
-      .flush({
-        retention: retention25k,
-        networks: ['CAN0'],
-        items: [
-          {
-            seq: 249,
-            at_ns: 24_900_000,
-            at_ms: 24.9,
-            network: 'CAN0',
-            id: 0x180,
-            id_hex: '0x180',
-            extended: false,
-            dlc: 2,
-            data: '1700',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-        ],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 249,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 10,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention25k, {
+          networks: ['CAN0'],
+          items: [
+            {
+              seq: 249,
+              at_ns: 24_900_000,
+              at_ms: 24.9,
+              network: 'CAN0',
+              id: 0x180,
+              id_hex: '0x180',
+              extended: false,
+              dlc: 2,
+              data: '1700',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+          ],
+          has_more: true,
+          cursor_seq: 249,
+          total_chunks_in_range: 10,
+        }),
+      );
     await settle();
     expect(latestRows()).toHaveLength(3);
     expect(latestRows()[1].getAttribute('data-status')).toBe('changed');
@@ -525,33 +423,30 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         (r) =>
           r.url.startsWith('api/runs/run-25k/can/frames') && r.url.includes('direction=backward'),
       )
-      .flush({
-        retention: retention25k,
-        networks: ['CAN0'],
-        items: [
-          {
-            seq: 25_000,
-            at_ns: 2_500_000_000,
-            at_ms: 2500.0,
-            network: 'CAN0',
-            id: 0x777,
-            id_hex: '0x777',
-            extended: false,
-            dlc: 2,
-            data: 'BEEF',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-        ],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 25_000,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 10,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention25k, {
+          networks: ['CAN0'],
+          items: [
+            {
+              seq: 25_000,
+              at_ns: 2_500_000_000,
+              at_ms: 2500.0,
+              network: 'CAN0',
+              id: 0x777,
+              id_hex: '0x777',
+              extended: false,
+              dlc: 2,
+              data: 'BEEF',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+          ],
+          has_more: true,
+          cursor_seq: 25_000,
+          total_chunks_in_range: 10,
+        }),
+      );
     await settle();
 
     // B4: Missing .canlog sidecar (/can/summary falls back to inline JSON with format=1, chunk_count=0):
@@ -560,29 +455,19 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     TestBed.tick();
     httpMock.expectOne('api/timeline/run-missing-sidecar').flush(JSON.stringify(bigDoc));
     await settle();
-    httpMock.expectOne('api/runs/run-missing-sidecar/can/summary').flush({
-      format: 1,
-      retention: {
-        available: true,
-        recording: false,
-        closed: true,
-        clean_close: true,
-        max_bytes: 67_108_864,
-        retained_bytes: 0,
-        chunk_count: 0,
-        total_frames: 5_001,
-        retained_frames: 1,
-        dropped_frames: 5_000,
-        untimed_dropped: 0,
-        oldest_seq: 1,
-        latest_seq: 1,
-        oldest_at_ns: 1_000_000,
-        latest_at_ns: 1_000_000,
-        oldest_ms: 1.0,
-        latest_ms: 1.0,
-      },
-      networks: [],
-    });
+    httpMock.expectOne('api/runs/run-missing-sidecar/can/summary').flush(
+      canSummaryResponse(
+        canRetention({
+          retained_bytes: 0,
+          chunk_count: 0,
+          total_frames: 5_001,
+          dropped_frames: 5_000,
+          oldest_seq: 1,
+          latest_seq: 1,
+          latest_ms: 1.0,
+        }),
+      ),
+    );
     await settle();
     httpMock.expectNone('api/timeline/run-missing-sidecar');
     expect(byId('can-dropped-banner')).not.toBeNull();
@@ -607,15 +492,7 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
   });
 
   it('loads pre-focus and post-focus frames when opening server replay directly with ?at=50', async () => {
-    const doc = {
-      vehicle_sil_timeline: 2,
-      file: 'simulation.yaml',
-      recorded_to_ms: 100,
-      scenario: null,
-      variables: [],
-      steps: [],
-      series: [],
-      limits: { dropped: [] },
+    const doc = canTimelineDoc({
       can_log: {
         format: 1,
         max_bytes: 67_108_864,
@@ -629,63 +506,22 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         latest_ms: 100.0,
       },
       can_frames: [],
-    };
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 67_108_864,
-      retained_bytes: 1_024,
-      chunk_count: 1,
-      total_frames: 10,
-      retained_frames: 10,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 10,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 100_000_000,
-      oldest_ms: 10.0,
-      latest_ms: 100.0,
-    };
+    });
+    const retention = canRetention({ retained_bytes: 1_024, oldest_ms: 10.0 });
 
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-focus', at: '50' }));
     TestBed.tick();
     httpMock.expectOne('api/timeline/run-focus').flush(JSON.stringify(doc));
     await settle();
 
-    httpMock.expectOne('api/runs/run-focus/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [
-        {
-          name: 'J1939_CAN',
-          total_frames: 10,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
-    });
+    httpMock
+      .expectOne('api/runs/run-focus/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('J1939_CAN', 10)]));
     await settle();
 
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-focus/can/buckets'))
-      .flush({
-        retention,
-        from_ns: 10_000_000,
-        to_ns: 100_000_000,
-        from_ms: 10.0,
-        to_ms: 100.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 10.0, 100.0));
     // ?at=50 in Trace view MUST NOT fetch /can/latest eagerly.
     httpMock.expectNone('api/runs/run-focus/can/latest');
     httpMock
@@ -696,47 +532,41 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           r.url.includes('from_ms=50') &&
           r.url.includes('limit=250'),
       )
-      .flush({
-        retention,
-        networks: ['J1939_CAN'],
-        items: [
-          {
-            seq: 5,
-            at_ns: 50_000_000,
-            at_ms: 50.0,
-            network: 'J1939_CAN',
-            id: 0x18ff1000,
-            id_hex: '0x18FF1000',
-            extended: true,
-            dlc: 8,
-            data: '0102030405060708',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-          {
-            seq: 6,
-            at_ns: 60_000_000,
-            at_ms: 60.0,
-            network: 'J1939_CAN',
-            id: 0x18ff1000,
-            id_hex: '0x18FF1000',
-            extended: true,
-            dlc: 8,
-            data: '1112131415161718',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-        ],
-        has_more: false,
-        scan_limited: false,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention, {
+          networks: ['J1939_CAN'],
+          items: [
+            {
+              seq: 5,
+              at_ns: 50_000_000,
+              at_ms: 50.0,
+              network: 'J1939_CAN',
+              id: 0x18ff1000,
+              id_hex: '0x18FF1000',
+              extended: true,
+              dlc: 8,
+              data: '0102030405060708',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+            {
+              seq: 6,
+              at_ns: 60_000_000,
+              at_ms: 60.0,
+              network: 'J1939_CAN',
+              id: 0x18ff1000,
+              id_hex: '0x18FF1000',
+              extended: true,
+              dlc: 8,
+              data: '1112131415161718',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+          ],
+        }),
+      );
     await settle();
 
     httpMock
@@ -747,47 +577,41 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           r.url.includes('before_seq=5') &&
           r.url.includes('limit=250'),
       )
-      .flush({
-        retention,
-        networks: ['J1939_CAN'],
-        items: [
-          {
-            seq: 3,
-            at_ns: 30_000_000,
-            at_ms: 30.0,
-            network: 'J1939_CAN',
-            id: 0x18ff1000,
-            id_hex: '0x18FF1000',
-            extended: true,
-            dlc: 8,
-            data: 'AA00000000000000',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-          {
-            seq: 4,
-            at_ns: 40_000_000,
-            at_ms: 40.0,
-            network: 'J1939_CAN',
-            id: 0x18ff1000,
-            id_hex: '0x18FF1000',
-            extended: true,
-            dlc: 8,
-            data: 'BB00000000000000',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-        ],
-        has_more: false,
-        scan_limited: false,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention, {
+          networks: ['J1939_CAN'],
+          items: [
+            {
+              seq: 3,
+              at_ns: 30_000_000,
+              at_ms: 30.0,
+              network: 'J1939_CAN',
+              id: 0x18ff1000,
+              id_hex: '0x18FF1000',
+              extended: true,
+              dlc: 8,
+              data: 'AA00000000000000',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+            {
+              seq: 4,
+              at_ns: 40_000_000,
+              at_ms: 40.0,
+              network: 'J1939_CAN',
+              id: 0x18ff1000,
+              id_hex: '0x18FF1000',
+              extended: true,
+              dlc: 8,
+              data: 'BB00000000000000',
+              rtr: false,
+              fd: false,
+              j1939: null,
+            },
+          ],
+        }),
+      );
     await settle();
 
     expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['3', '4', '5', '6']);
@@ -799,99 +623,45 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
   });
 
   it('fetches /can/latest immediately on direct ?view=latest with loading/error/retry UI and discards stale run responses', async () => {
-    const makeDoc = () => ({
-      vehicle_sil_timeline: 2,
-      file: 'simulation.yaml',
-      recorded_to_ms: 100,
-      scenario: null,
-      variables: [],
-      steps: [],
-      series: [],
-      limits: { dropped: [] },
-      can_log: {
-        format: 1,
-        max_bytes: 67_108_864,
-        total_frames: 5,
-        retained_frames: 5,
-        dropped_frames: 0,
-        untimed_dropped: 0,
-        oldest_seq: 1,
-        latest_seq: 5,
-        oldest_ms: 10.0,
-        latest_ms: 50.0,
-      },
-      can_frames: [],
-    });
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 67_108_864,
+    const makeDoc = () =>
+      canTimelineDoc({
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: 5,
+          retained_frames: 5,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 5,
+          oldest_ms: 10.0,
+          latest_ms: 50.0,
+        },
+        can_frames: [],
+      });
+    const retention = canRetention({
       retained_bytes: 512,
-      chunk_count: 1,
       total_frames: 5,
-      retained_frames: 5,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 5,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 50_000_000,
       oldest_ms: 10.0,
       latest_ms: 50.0,
-    };
+    });
 
     // 1. Direct open with ?view=latest triggers /can/latest immediately and shows loading state.
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-a', view: 'latest' }));
     TestBed.tick();
     httpMock.expectOne('api/timeline/run-a').flush(JSON.stringify(makeDoc()));
     await settle();
-    httpMock.expectOne('api/runs/run-a/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [
-        {
-          name: 'CAN0',
-          total_frames: 5,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
-    });
+    httpMock
+      .expectOne('api/runs/run-a/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('CAN0', 5)]));
     await settle();
 
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-a/can/buckets'))
-      .flush({
-        retention,
-        from_ns: 10_000_000,
-        to_ns: 50_000_000,
-        from_ms: 10.0,
-        to_ms: 50.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 10.0, 50.0));
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-a/can/frames'))
-      .flush({
-        retention,
-        networks: ['CAN0'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-      });
+      .flush(canFramesPage(retention, { networks: ['CAN0'] }));
 
     const latestReqA1 = httpMock.expectOne('api/runs/run-a/can/latest');
     fixture.detectChanges();
@@ -936,50 +706,16 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     expect(latestReqA2.cancelled).toBe(true);
     httpMock.expectOne('api/timeline/run-b').flush(JSON.stringify(makeDoc()));
     await settle();
-    httpMock.expectOne('api/runs/run-b/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [
-        {
-          name: 'CAN0',
-          total_frames: 5,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
-    });
+    httpMock
+      .expectOne('api/runs/run-b/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('CAN0', 5)]));
     await settle();
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-b/can/buckets'))
-      .flush({
-        retention,
-        from_ns: 10_000_000,
-        to_ns: 50_000_000,
-        from_ms: 10.0,
-        to_ms: 50.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 10.0, 50.0));
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-b/can/frames'))
-      .flush({
-        retention,
-        networks: ['CAN0'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-      });
+      .flush(canFramesPage(retention, { networks: ['CAN0'] }));
     httpMock.expectOne('api/runs/run-b/can/latest').flush({
       retention,
       entries: [
@@ -1033,18 +769,9 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     for (let i = 1; i <= 5; i++) {
       queryParams$.next(convertToParamMap({ timeline: `api/timeline/r-${i}` }));
       TestBed.tick();
-      httpMock.expectOne(`api/timeline/r-${i}`).flush(
-        JSON.stringify({
-          vehicle_sil_timeline: 2,
-          file: 'simulation.yaml',
-          recorded_to_ms: 10,
-          scenario: null,
-          variables: [],
-          steps: [],
-          series: [],
-          limits: { dropped: [] },
-        }),
-      );
+      httpMock
+        .expectOne(`api/timeline/r-${i}`)
+        .flush(JSON.stringify(canTimelineDoc({ recorded_to_ms: 10 })));
       await settle();
       expect(sentTypes().at(-1)).toBe('unwatch_can');
 
@@ -1110,92 +837,66 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-scroll', at: '900' }));
     TestBed.tick();
     httpMock.expectOne('api/timeline/run-scroll').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'simulation.yaml',
-        recorded_to_ms: 1190,
-        scenario: {
-          name: 'scroll check',
-          status: 'failed',
-          failed_at_ms: 1190,
-        },
-        variables: [],
-        steps: [
-          {
-            index: 1,
-            kind: 'expect',
+      JSON.stringify(
+        canTimelineDoc({
+          recorded_to_ms: 1190,
+          scenario: {
+            name: 'scroll check',
             status: 'failed',
-            start_ms: 1190,
-            at_ms: 1190,
-            failed: { at_ms: 1190 },
+            failed_at_ms: 1190,
           },
-        ],
-        series: [],
-        faults: [
-          {
-            index: 0,
-            placement: 'can_bus_simulator',
-            network: 'PowertrainCAN',
-            participant: 'Engine',
-            direction: 'tx',
-            requested_start_ms: 600,
-            requested_end_ms: 800,
-            effective_start_ms: 600,
-            effective_end_ms: 800,
-            end_reason: 'scheduled_end',
-            applied: true,
-            matched_controllers: 1,
-            drop_counts: { tx_canceled: 10, rx_suppressed: 0 },
+          steps: [
+            {
+              index: 1,
+              kind: 'expect',
+              status: 'failed',
+              start_ms: 1190,
+              at_ms: 1190,
+              failed: { at_ms: 1190 },
+            },
+          ],
+          faults: [
+            {
+              index: 0,
+              placement: 'can_bus_simulator',
+              network: 'PowertrainCAN',
+              participant: 'Engine',
+              direction: 'tx',
+              requested_start_ms: 600,
+              requested_end_ms: 800,
+              effective_start_ms: 600,
+              effective_end_ms: 800,
+              end_reason: 'scheduled_end',
+              applied: true,
+              matched_controllers: 1,
+              drop_counts: { tx_canceled: 10, rx_suppressed: 0 },
+            },
+          ],
+          can_log: {
+            format: 1,
+            max_bytes: 67_108_864,
+            total_frames: total,
+            retained_frames: total,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            oldest_seq: 1,
+            latest_seq: total,
+            oldest_ms: 0,
+            latest_ms: (total - 1) * 10,
           },
-        ],
-        can_log: {
-          format: 1,
-          max_bytes: 67_108_864,
-          total_frames: total,
-          retained_frames: total,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          oldest_seq: 1,
-          latest_seq: total,
-          oldest_ms: 0,
-          latest_ms: (total - 1) * 10,
-        },
-        can_frames: [],
-        limits: { dropped: [] },
-      }),
+          can_frames: [],
+        }),
+      ),
     );
     await settle();
 
-    httpMock.expectOne('api/runs/run-scroll/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [
-        {
-          name: 'PowertrainCAN',
-          total_frames: total,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
-    });
+    httpMock
+      .expectOne('api/runs/run-scroll/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('PowertrainCAN', total)]));
     await settle();
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-scroll/can/buckets'))
-      .flush({
-        retention,
-        from_ns: 0,
-        to_ns: 1_190_000_000,
-        from_ms: 0,
-        to_ms: 1190,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 0, 1190));
 
     const flushJumpRequests = async () => {
       const forwardReq = httpMock.expectOne((r) => {
@@ -1208,18 +909,12 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         forwardParams.get('from_ms') ?? forwardReq.request.params.get('from_ms') ?? '0',
       );
       const startSeq = Math.min(total, Math.max(1, Math.floor(fromMs / 10) + 1));
-      forwardReq.flush({
-        retention,
-        networks: ['PowertrainCAN'],
-        items: makeItems(startSeq, total),
-        has_more: false,
-        scan_limited: false,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-      });
+      forwardReq.flush(
+        canFramesPage(retention, {
+          networks: ['PowertrainCAN'],
+          items: makeItems(startSeq, total),
+        }),
+      );
       await settle();
       if (startSeq > 1) {
         const beforeReq = httpMock.expectOne((r) => {
@@ -1227,18 +922,12 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           const params = new URL(r.url, 'http://localhost').searchParams;
           return (params.get('direction') ?? r.params.get('direction')) === 'backward';
         });
-        beforeReq.flush({
-          retention,
-          networks: ['PowertrainCAN'],
-          items: makeItems(1, startSeq - 1),
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        });
+        beforeReq.flush(
+          canFramesPage(retention, {
+            networks: ['PowertrainCAN'],
+            items: makeItems(1, startSeq - 1),
+          }),
+        );
       }
       await settle();
       for (let i = 0; i < 4; i++) {
@@ -1305,19 +994,9 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       }));
       queryParams$.next(convertToParamMap({ timeline: 'api/timeline/hidden-vp', at: '900' }));
       TestBed.tick();
-      httpMock.expectOne('api/timeline/hidden-vp').flush(
-        JSON.stringify({
-          vehicle_sil_timeline: 2,
-          file: 'simulation.yaml',
-          recorded_to_ms: 1190,
-          scenario: null,
-          variables: [],
-          steps: [],
-          series: [],
-          can_frames: frames,
-          limits: { dropped: [] },
-        }),
-      );
+      httpMock
+        .expectOne('api/timeline/hidden-vp')
+        .flush(JSON.stringify(canTimelineDoc({ recorded_to_ms: 1190, can_frames: frames })));
       await settle();
 
       // Exhaust all 12 * 16ms retries while hidden (vpSize === 0).
@@ -1357,54 +1036,21 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
 
-    const fullRetention = {
-      available: true,
+    const fullRetention = canRetention({
       recording: true,
-      closed: false,
-      clean_close: true,
       max_bytes: 16_777_216,
       retained_bytes: 120_000,
       chunk_count: 3,
       total_frames: 5_000,
-      retained_frames: 5_000,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 5_000,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 10_000_000,
       oldest_ms: 10.0,
       latest_ms: 10.0,
-    };
-    httpMock.expectOne('api/runs/run-live-5k/can/summary').flush({
-      format: 1,
-      retention: fullRetention,
-      networks: [
-        {
-          name: 'CAN1',
-          total_frames: 5_000,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
     });
     httpMock
+      .expectOne('api/runs/run-live-5k/can/summary')
+      .flush(canSummaryResponse(fullRetention, [canNetSummary('CAN1', 5_000)]));
+    httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-live-5k/can/buckets'))
-      .flush({
-        retention: fullRetention,
-        from_ns: 10_000_000,
-        to_ns: 10_000_000,
-        from_ms: 10.0,
-        to_ms: 10.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(fullRetention, 10.0, 10.0));
     await settle();
 
     // Trace view: NO recording ring eviction (`can-retention-evicted` null), while `can-client-evicted`
@@ -1513,43 +1159,20 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     expect(text('can-client-evicted')).not.toContain('保持されています');
 
     // Initial summary has dropped_frames=0 -> switches to retained confirmation
-    const initialRet = {
-      available: true,
+    const initialRet = canRetention({
       recording: true,
-      closed: false,
-      clean_close: true,
       max_bytes: 65_536,
       retained_bytes: 60_000,
       chunk_count: 2,
       total_frames: 4_500,
-      retained_frames: 4_500,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 4_500,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 45_000_000,
-      oldest_ms: 1.0,
       latest_ms: 45.0,
-    };
-    httpMock.expectOne('api/runs/run-evict-trace/can/summary').flush({
-      format: 1,
-      retention: initialRet,
-      networks: [],
     });
     httpMock
+      .expectOne('api/runs/run-evict-trace/can/summary')
+      .flush(canSummaryResponse(initialRet));
+    httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-evict-trace/can/buckets'))
-      .flush({
-        retention: initialRet,
-        from_ns: 1_000_000,
-        to_ns: 45_000_000,
-        from_ms: 1.0,
-        to_ms: 45.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(initialRet, 1.0, 45.0));
     await settle();
     expect(byId('can-retention-evicted')).toBeNull();
     expect(text('can-client-evicted')).toContain('保持されています');
@@ -1584,11 +1207,9 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       oldest_ms: 45.01,
       latest_ms: 60.0,
     };
-    httpMock.expectOne('api/runs/run-evict-trace/can/summary').flush({
-      format: 1,
-      retention: evictedRet,
-      networks: [],
-    });
+    httpMock
+      .expectOne('api/runs/run-evict-trace/can/summary')
+      .flush(canSummaryResponse(evictedRet));
     await settle();
 
     // Trace view now displays recording-ring eviction AND neutral display-window wording!
@@ -1673,19 +1294,14 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-inline', view: 'latest' }));
     TestBed.tick();
     httpMock.expectOne('api/timeline/run-inline').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'simulation.yaml',
-        recorded_to_ms: 20,
-        scenario: null,
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_frames: [
-          { at_ms: 10, network: 'CAN0', id: 0x100, extended: false, dlc: 1, data: '11' },
-        ],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          recorded_to_ms: 20,
+          can_frames: [
+            { at_ms: 10, network: 'CAN0', id: 0x100, extended: false, dlc: 1, data: '11' },
+          ],
+        }),
+      ),
     );
     await settle();
     expect(byId('can-latest-scope')?.getAttribute('data-scope')).toBe('inline-timeline');
@@ -1704,25 +1320,12 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
   });
 
   it('maintains local/server search parity across multi-page replay, leading zeros, scan_limited, unscanned empty state, and stale responses', async () => {
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 67_108_864,
+    const retention = canRetention({
       retained_bytes: 65_536,
       chunk_count: 10,
       total_frames: 5_000,
-      retained_frames: 5_000,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 5_000,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 5_000_000_000,
-      oldest_ms: 1.0,
       latest_ms: 5000.0,
-    };
+    });
     const mkItem = (seq: number, id: number, extended: boolean, data = '1122') => ({
       seq,
       at_ns: seq * 1_000_000,
@@ -1745,77 +1348,47 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-search-parity' }));
     TestBed.tick();
     httpMock.expectOne('api/timeline/run-search-parity').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'simulation.yaml',
-        recorded_to_ms: 5000,
-        scenario: { file: 'scenarios/s.yaml', name: 'Search Parity', status: 'passed' },
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_log: {
-          format: 1,
-          max_bytes: 67_108_864,
-          total_frames: 5_000,
-          retained_frames: 5_000,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          oldest_seq: 1,
-          latest_seq: 5_000,
-          oldest_ms: 1.0,
-          latest_ms: 5000.0,
-        },
-        can_frames: [],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          recorded_to_ms: 5000,
+          scenario: { file: 'scenarios/s.yaml', name: 'Search Parity', status: 'passed' },
+          can_log: {
+            format: 1,
+            max_bytes: 67_108_864,
+            total_frames: 5_000,
+            retained_frames: 5_000,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            oldest_seq: 1,
+            latest_seq: 5_000,
+            oldest_ms: 1.0,
+            latest_ms: 5000.0,
+          },
+          can_frames: [],
+        }),
+      ),
     );
     await settle();
 
-    httpMock.expectOne('api/runs/run-search-parity/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [
-        {
-          name: 'CAN0',
-          total_frames: 5_000,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
-    });
+    httpMock
+      .expectOne('api/runs/run-search-parity/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('CAN0', 5_000)]));
     await settle();
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-search-parity/can/buckets'))
-      .flush({
-        retention,
-        from_ns: 1_000_000,
-        to_ns: 5_000_000_000,
-        from_ms: 1.0,
-        to_ms: 5000.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 1.0, 5000.0));
     // Initial page 1 (newest) has NO matching 0x123 / 0x01234567 / 0x1F004 frames.
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-search-parity/can/frames'))
-      .flush({
-        retention,
-        networks: ['CAN0'],
-        items: [mkItem(4_999, 0x200, false), mkItem(5_000, 0x18fef100, true)],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 4_501,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 10,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention, {
+          networks: ['CAN0'],
+          items: [mkItem(4_999, 0x200, false), mkItem(5_000, 0x18fef100, true)],
+          has_more: true,
+          cursor_seq: 4_501,
+          total_chunks_in_range: 10,
+        }),
+      );
     await settle();
 
     // 1. Raw mode, Format=All, search "123": pushes down can_id_prefix=123 (never can_id=291),
@@ -1834,38 +1407,23 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     const p1 = httpMock.expectOne((r) => r.url.startsWith('api/runs/run-search-parity/can/frames'));
     expect(p1.request.url).not.toContain('can_id=');
     expect(p1.request.url).toContain('can_id_prefix=123');
-    p1.flush({
-      retention,
-      networks: ['CAN0'],
-      items: [
-        mkItem(100, 0x123, false),
-        mkItem(101, 0x01234567, true),
-        mkItem(102, 0x00123456, true),
-      ],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 2,
-      requested_evicted: false,
-    });
+    p1.flush(
+      canFramesPage(retention, {
+        networks: ['CAN0'],
+        items: [
+          mkItem(100, 0x123, false),
+          mkItem(101, 0x01234567, true),
+          mkItem(102, 0x00123456, true),
+        ],
+        total_chunks_in_range: 2,
+      }),
+    );
     for (const bReq of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-search-parity/can/buckets'),
     )) {
       if (!bReq.cancelled) {
         expect(bReq.request.url).toContain('can_id_prefix=123');
-        bReq.flush({
-          retention,
-          from_ns: 1_000_000,
-          to_ns: 5_000_000_000,
-          from_ms: 1.0,
-          to_ms: 5000.0,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        bReq.flush(canBucketsPage(retention, 1.0, 5000.0));
       }
     }
     await settle();
@@ -1885,37 +1443,21 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     );
     expect(lzReq.request.url).not.toContain('can_id=');
     expect(lzReq.request.url).toContain('can_id_prefix=0123');
-    lzReq.flush({
-      retention,
-      networks: ['CAN0'],
-      items: [
-        mkItem(100, 0x123, false),
-        mkItem(101, 0x01234567, true),
-        mkItem(102, 0x00123456, true),
-      ],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-    });
+    lzReq.flush(
+      canFramesPage(retention, {
+        networks: ['CAN0'],
+        items: [
+          mkItem(100, 0x123, false),
+          mkItem(101, 0x01234567, true),
+          mkItem(102, 0x00123456, true),
+        ],
+      }),
+    );
     for (const bReq of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-search-parity/can/buckets'),
     )) {
       if (!bReq.cancelled) {
-        bReq.flush({
-          retention,
-          from_ns: 1_000_000,
-          to_ns: 5_000_000_000,
-          from_ms: 1.0,
-          to_ms: 5000.0,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        bReq.flush(canBucketsPage(retention, 1.0, 5000.0));
       }
     }
     await settle();
@@ -1944,33 +1486,14 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     const freshReq = httpMock.expectOne((r) =>
       r.url.startsWith('api/runs/run-search-parity/can/frames'),
     );
-    freshReq.flush({
-      retention,
-      networks: ['CAN0'],
-      items: [mkItem(103, 0x456, false)],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-    });
+    freshReq.flush(
+      canFramesPage(retention, { networks: ['CAN0'], items: [mkItem(103, 0x456, false)] }),
+    );
     for (const bReq of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-search-parity/can/buckets'),
     )) {
       if (!bReq.cancelled) {
-        bReq.flush({
-          retention,
-          from_ns: 1_000_000,
-          to_ns: 5_000_000_000,
-          from_ms: 1.0,
-          to_ms: 5000.0,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        bReq.flush(canBucketsPage(retention, 1.0, 5000.0));
       }
     }
     await settle();
@@ -2000,17 +1523,7 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           r.url.includes('extended=true') &&
           !r.url.includes('pgn='),
       )
-      .flush({
-        retention,
-        from_ns: 1_000_000,
-        to_ns: 5_000_000_000,
-        from_ms: 1.0,
-        to_ms: 5000.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 1.0, 5000.0));
 
     const j1939Hop1 = httpMock.expectOne(
       (r) =>
@@ -2018,20 +1531,17 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         r.url.includes('pgn_prefix=1F00') &&
         !r.url.includes('before_seq='),
     );
-    j1939Hop1.flush({
-      retention,
-      networks: ['CAN0'],
-      items: [],
-      has_more: true,
-      scan_limited: true,
-      cursor_at_ns: 500_000_000,
-      cursor_seq: 500,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 10,
-      requested_evicted: false,
-      skipped_non_j1939_frames: 0,
-    });
+    j1939Hop1.flush(
+      canFramesPage(retention, {
+        networks: ['CAN0'],
+        has_more: true,
+        scan_limited: true,
+        cursor_at_ns: 500_000_000,
+        cursor_seq: 500,
+        total_chunks_in_range: 10,
+        skipped_non_j1939_frames: 0,
+      }),
+    );
     await settle();
 
     const j1939Hop2 = httpMock.expectOne(
@@ -2041,53 +1551,29 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         r.url.includes('before_at_ns=500000000') &&
         r.url.includes('before_seq=500'),
     );
-    j1939Hop2.flush({
-      retention,
-      networks: ['CAN0'],
-      items: [
-        {
-          seq: 200,
-          first_seq: 200,
-          last_seq: 200,
-          at_ns: 200_000_000,
-          at_ms: 200,
-          started_at_ns: 200_000_000,
-          started_at_ms: 200,
-          ack_at_ns: null,
-          ack_at_ms: null,
-          network: 'CAN0',
-          transport: 'single',
-          status: 'complete',
-          abort_reason: 0,
-          priority: 3,
-          pgn: 0x1f004,
-          pgn_hex: '0x1F004',
-          pdu1: false,
-          sa: 0,
-          sa_hex: '0x00',
-          da: null,
-          da_hex: null,
-          da_kind: 'none',
-          length: 8,
-          expected_length: 8,
-          packets_expected: 1,
-          packets_received: 1,
-          frame_count: 1,
-          retransmit_count: 0,
-          conflicting_packets: 0,
-          data: '0102030405060708',
-        },
-      ],
-      has_more: false,
-      scan_limited: false,
-      cursor_at_ns: null,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 10,
-      requested_evicted: false,
-      skipped_non_j1939_frames: 0,
-    });
+    j1939Hop2.flush(
+      canFramesPage(retention, {
+        networks: ['CAN0'],
+        items: [
+          canJ1939Message({
+            seq: 200,
+            first_seq: 200,
+            last_seq: 200,
+            at_ns: 200_000_000,
+            at_ms: 200,
+            started_at_ns: 200_000_000,
+            started_at_ms: 200,
+            network: 'CAN0',
+            pgn: 0x1f004,
+            pgn_hex: '0x1F004',
+            data: '0102030405060708',
+          }),
+        ],
+        cursor_at_ns: null,
+        total_chunks_in_range: 10,
+        skipped_non_j1939_frames: 0,
+      }),
+    );
     await settle();
 
     expect(byId('can-unscanned-empty')).toBeNull();
@@ -2097,25 +1583,12 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
   });
 
   it('hides stale paging controls, avoids unfiltered bucket reloads, disables paging during debounce, and shows full recording total on unsatisfiable server replay queries', async () => {
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 67_108_864,
+    const retention = canRetention({
       retained_bytes: 65_536,
       chunk_count: 10,
       total_frames: 1_200,
-      retained_frames: 1_200,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 1_200,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 1_200_000_000,
-      oldest_ms: 1.0,
       latest_ms: 1200.0,
-    };
+    });
     const mkItem = (seq: number, id: number, extended: boolean) => ({
       seq,
       at_ns: seq * 1_000_000,
@@ -2138,96 +1611,63 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-unsat', at: '600' }));
     TestBed.tick();
     httpMock.expectOne('api/timeline/run-unsat').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'simulation.yaml',
-        recorded_to_ms: 1200,
-        scenario: { file: 'scenarios/s.yaml', name: 'Unsat Test', status: 'passed' },
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_log: {
-          format: 1,
-          max_bytes: 67_108_864,
-          total_frames: 1_200,
-          retained_frames: 1_200,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          oldest_seq: 1,
-          latest_seq: 1_200,
-          oldest_ms: 1.0,
-          latest_ms: 1200.0,
-        },
-        can_frames: [],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          recorded_to_ms: 1200,
+          scenario: { file: 'scenarios/s.yaml', name: 'Unsat Test', status: 'passed' },
+          can_log: {
+            format: 1,
+            max_bytes: 67_108_864,
+            total_frames: 1_200,
+            retained_frames: 1_200,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            oldest_seq: 1,
+            latest_seq: 1_200,
+            oldest_ms: 1.0,
+            latest_ms: 1200.0,
+          },
+          can_frames: [],
+        }),
+      ),
     );
     await settle();
-    httpMock.expectOne('api/runs/run-unsat/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [
-        {
-          name: 'CAN0',
-          total_frames: 1_200,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
-    });
+    httpMock
+      .expectOne('api/runs/run-unsat/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('CAN0', 1_200)]));
     await settle();
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-unsat/can/buckets'))
-      .flush({
-        retention,
-        from_ns: 1_000_000,
-        to_ns: 1_200_000_000,
-        from_ms: 1.0,
-        to_ms: 1200.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 1.0, 1200.0));
     httpMock
       .expectOne(
         (r) =>
           r.url.startsWith('api/runs/run-unsat/can/frames') && r.url.includes('direction=forward'),
       )
-      .flush({
-        retention,
-        networks: ['CAN0'],
-        items: [mkItem(600, 0x01234567, true), mkItem(601, 0x200, false)],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 601,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 3,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention, {
+          networks: ['CAN0'],
+          items: [mkItem(600, 0x01234567, true), mkItem(601, 0x200, false)],
+          has_more: true,
+          cursor_seq: 601,
+          total_chunks_in_range: 3,
+        }),
+      );
     await settle();
     httpMock
       .expectOne(
         (r) =>
           r.url.startsWith('api/runs/run-unsat/can/frames') && r.url.includes('direction=backward'),
       )
-      .flush({
-        retention,
-        networks: ['CAN0'],
-        items: [mkItem(599, 0x123, false)],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 599,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 3,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention, {
+          networks: ['CAN0'],
+          items: [mkItem(599, 0x123, false)],
+          has_more: true,
+          cursor_seq: 599,
+          total_chunks_in_range: 3,
+        }),
+      );
     await settle();
     expect(byId('can-load-earlier')).not.toBeNull();
     expect(byId('can-load-newer')).not.toBeNull();
@@ -2250,34 +1690,21 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           r.url.includes('can_id=19088743') &&
           r.url.includes('from_ms=600'),
       )
-      .flush({
-        retention,
-        networks: ['CAN0'],
-        items: [mkItem(600, 0x01234567, true)],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 600,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 3,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention, {
+          networks: ['CAN0'],
+          items: [mkItem(600, 0x01234567, true)],
+          has_more: true,
+          cursor_seq: 600,
+          total_chunks_in_range: 3,
+        }),
+      );
     httpMock
       .expectOne(
         (r) =>
           r.url.startsWith('api/runs/run-unsat/can/buckets') && r.url.includes('can_id=19088743'),
       )
-      .flush({
-        retention,
-        from_ns: 1_000_000,
-        to_ns: 1_200_000_000,
-        from_ms: 1.0,
-        to_ms: 1200.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 1.0, 1200.0));
     await settle();
     // F-3: jumpToTime(600) also fetches contextBefore frames before seq=600
     httpMock
@@ -2287,18 +1714,15 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
           r.url.includes('can_id=19088743') &&
           r.url.includes('direction=backward'),
       )
-      .flush({
-        retention,
-        networks: ['CAN0'],
-        items: [mkItem(599, 0x01234567, true)],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 599,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 3,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention, {
+          networks: ['CAN0'],
+          items: [mkItem(599, 0x01234567, true)],
+          has_more: true,
+          cursor_seq: 599,
+          total_chunks_in_range: 3,
+        }),
+      );
     await settle();
 
     // 2. Extend to 9-digit unsatisfiable "012345678":
@@ -2325,33 +1749,20 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       .expectOne(
         (r) => r.url.startsWith('api/runs/run-unsat/can/frames') && !r.url.includes('can_id='),
       )
-      .flush({
-        retention,
-        networks: ['CAN0'],
-        items: [mkItem(1_200, 0x200, false)],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 1_200,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 3,
-        requested_evicted: false,
-      });
+      .flush(
+        canFramesPage(retention, {
+          networks: ['CAN0'],
+          items: [mkItem(1_200, 0x200, false)],
+          has_more: true,
+          cursor_seq: 1_200,
+          total_chunks_in_range: 3,
+        }),
+      );
     httpMock
       .expectOne(
         (r) => r.url.startsWith('api/runs/run-unsat/can/buckets') && !r.url.includes('can_id='),
       )
-      .flush({
-        retention,
-        from_ns: 1_000_000,
-        to_ns: 1_200_000_000,
-        from_ms: 1.0,
-        to_ms: 1200.0,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 1.0, 1200.0));
     await settle();
   });
 });

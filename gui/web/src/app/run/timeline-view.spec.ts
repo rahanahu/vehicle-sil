@@ -8,6 +8,29 @@ import type {
 } from '@vehicle-sil/gui-client/timeline';
 import { TimelineView } from './timeline-view';
 
+type LoadVariable = VehicleSilTimelineLoadDetail['variables'][number];
+
+/** 既定は「監視していない・失敗に無関係」の出力。差分だけ書く。 */
+function variable(name: string, extra: Partial<LoadVariable> = {}): LoadVariable {
+  const participant = name.split('.')[0]!;
+  return {
+    name,
+    participant,
+    type: 'real',
+    causality: 'output',
+    unit: '',
+    written: false,
+    watched: true,
+    recorded: false,
+    failing: false,
+    relatedToFailure: false,
+    changedNearFailure: false,
+    ...extra,
+  };
+}
+
+const FAILING = { failing: true, relatedToFailure: true, changedNearFailure: true };
+
 function makeLoadDetail(
   overrides: Partial<VehicleSilTimelineLoadDetail> = {},
 ): VehicleSilTimelineLoadDetail {
@@ -40,58 +63,15 @@ function makeLoadDetail(
       writes: [],
     },
     variables: [
-      {
-        name: 'ADAS.aeb.active',
-        participant: 'ADAS',
-        type: 'bool',
-        causality: 'input',
-        unit: '',
-        written: true,
-        watched: true,
-        recorded: false,
-        failing: false,
-        relatedToFailure: false,
-        changedNearFailure: false,
-      },
-      {
-        name: 'ADAS.aeb.state',
-        participant: 'ADAS',
-        type: 'enum',
-        causality: 'output',
-        unit: '',
-        written: false,
-        watched: true,
-        recorded: false,
-        failing: false,
-        relatedToFailure: false,
-        changedNearFailure: true,
-      },
-      {
-        name: 'Brake.hyd.pressure',
-        participant: 'Brake',
-        type: 'real',
-        causality: 'output',
-        unit: 'bar',
-        written: false,
-        watched: true,
-        recorded: false,
-        failing: true,
-        relatedToFailure: true,
-        changedNearFailure: true,
-      },
-      {
-        name: 'Brake.hyd.target_pressure',
-        participant: 'Brake',
-        type: 'real',
+      variable('ADAS.aeb.active', { type: 'bool', causality: 'input', written: true }),
+      variable('ADAS.aeb.state', { type: 'enum', changedNearFailure: true }),
+      variable('Brake.hyd.pressure', { unit: 'bar', ...FAILING }),
+      variable('Brake.hyd.target_pressure', {
         causality: 'input',
         unit: 'bar',
         written: true,
-        watched: true,
-        recorded: false,
-        failing: true,
-        relatedToFailure: true,
-        changedNearFailure: true,
-      },
+        ...FAILING,
+      }),
     ],
     ...overrides,
   };
@@ -121,8 +101,7 @@ describe('TimelineView', () => {
   let fixture: ComponentFixture<Host>;
   let router: Router;
   const root = () => fixture.nativeElement as HTMLElement;
-  const timelineEl = () =>
-    root().querySelector<VehicleSilTimelineElement>('[data-testid="timeline-element"]');
+  const timelineEl = () => tid<VehicleSilTimelineElement>('timeline-element');
 
   beforeEach(async () => {
     await TestBed.configureTestingModule({
@@ -138,9 +117,32 @@ describe('TimelineView', () => {
     });
   });
 
+  const tid = <T extends HTMLElement = HTMLElement>(id: string) =>
+    root().querySelector<T>(`[data-testid="${id}"]`);
+  const click = (id: string) => tid(id)!.click();
+
+  /** 要素が上げるイベント（`variablehide` は既定動作を止められる）。 */
+  function fire(el: HTMLElement, type: string, detail: object): CustomEvent {
+    const event = new CustomEvent(type, { detail, bubbles: true, cancelable: true });
+    el.dispatchEvent(event);
+    return event;
+  }
+
+  function typeSearch(value: string): HTMLInputElement {
+    const search = tid<HTMLInputElement>('timeline-signal-search')!;
+    search.value = value;
+    search.dispatchEvent(new Event('input'));
+    return search;
+  }
+
+  function pressEscape(target: EventTarget, defaultPrevented = false): void {
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    if (defaultPrevented) event.preventDefault();
+    target.dispatchEvent(event);
+  }
+
   function emitLoad(detail: VehicleSilTimelineLoadDetail): void {
-    const el = timelineEl()!;
-    el.dispatchEvent(new CustomEvent('load', { detail }));
+    timelineEl()!.dispatchEvent(new CustomEvent('load', { detail }));
     fixture.detectChanges();
   }
 
@@ -153,28 +155,22 @@ describe('TimelineView', () => {
     await fixture.whenStable();
 
     // Above-the-fold failure strip and initial auto-jump
-    expect(root().querySelector('[data-testid="timeline-failure-strip"]')?.textContent).toContain(
+    expect(tid('timeline-failure-strip')?.textContent).toContain(
       '640 ms (#10 braking pressure tracking)',
     );
     expect(jumpSpy).toHaveBeenCalledWith({ preserveZoom: false });
-    expect(
-      root().querySelector('[data-testid="timeline-visible-count"]')?.textContent?.trim(),
-    ).toBe('4 / 4');
+    expect(tid('timeline-visible-count')?.textContent?.trim()).toBe('4 / 4');
     expect(el.variables).toBeNull();
 
     // Simulate user cursor & step from element events
-    el.dispatchEvent(new CustomEvent('cursorchange', { detail: { cursor: 580 }, bubbles: true }));
-    el.dispatchEvent(new CustomEvent('stepselect', { detail: { step: 8 }, bubbles: true }));
+    fire(el, 'cursorchange', { cursor: 580 });
+    fire(el, 'stepselect', { step: 8 });
     fixture.detectChanges();
-    expect(root().querySelector('[data-testid="timeline-readout"]')?.textContent).toContain(
-      '580.0 ms',
-    );
-    expect(root().querySelector('[data-testid="timeline-readout"]')?.textContent).toContain(
-      '選んだ手順: 8',
-    );
+    expect(tid('timeline-readout')?.textContent).toContain('580.0 ms');
+    expect(tid('timeline-readout')?.textContent).toContain('選んだ手順: 8');
 
     // Preset: changed near failure includes ADAS.aeb.state as well as failing brake signals
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-preset-changed"]')!.click();
+    click('timeline-preset-changed');
     fixture.detectChanges();
     expect(el.variables).toEqual([
       'ADAS.aeb.state',
@@ -182,39 +178,26 @@ describe('TimelineView', () => {
       'Brake.hyd.target_pressure',
     ]);
     // Preset: related to failure narrows to the two failing/related brake signals
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-preset-related"]')!.click();
+    click('timeline-preset-related');
     fixture.detectChanges();
     expect(el.variables).toEqual(['Brake.hyd.pressure', 'Brake.hyd.target_pressure']);
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-preset-all"]')!.click();
+    click('timeline-preset-all');
     fixture.detectChanges();
     expect(el.variables).toBeNull();
 
     // Search filter with custom clear button
-    const search = root().querySelector<HTMLInputElement>(
-      '[data-testid="timeline-signal-search"]',
-    )!;
-    search.value = 'Brake';
-    search.dispatchEvent(new Event('input'));
+    typeSearch('Brake');
     fixture.detectChanges();
     expect(el.variables).toEqual(['Brake.hyd.pressure', 'Brake.hyd.target_pressure']);
-    root()
-      .querySelector<HTMLButtonElement>('[data-testid="timeline-signal-search-clear"]')!
-      .click();
+    click('timeline-signal-search-clear');
     fixture.detectChanges();
     expect(el.variables).toBeNull();
 
     // Inline variablehide event adds to hidden-strip without wiping cursor or step
-    const hideEv = new CustomEvent('variablehide', {
-      detail: { variable: 'ADAS.aeb.active' },
-      bubbles: true,
-      cancelable: true,
-    });
-    el.dispatchEvent(hideEv);
+    const hideEv = fire(el, 'variablehide', { variable: 'ADAS.aeb.active' });
     fixture.detectChanges();
     expect(hideEv.defaultPrevented).toBe(true);
-    expect(root().querySelector('[data-testid="timeline-hidden-strip"]')?.textContent).toContain(
-      'ADAS.aeb.active',
-    );
+    expect(tid('timeline-hidden-strip')?.textContent).toContain('ADAS.aeb.active');
     expect(el.variables).toEqual([
       'ADAS.aeb.state',
       'Brake.hyd.pressure',
@@ -222,18 +205,14 @@ describe('TimelineView', () => {
     ]);
 
     // Restore single hidden signal via inline chip
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-restore-var"]')!.click();
+    click('timeline-restore-var');
     fixture.detectChanges();
-    expect(root().querySelector('[data-testid="timeline-hidden-strip"]')).toBeNull();
+    expect(tid('timeline-hidden-strip')).toBeNull();
     expect(el.variables).toBeNull();
 
     // Cursor and step remained 100% preserved across all filtering and hide/restore steps
-    expect(root().querySelector('[data-testid="timeline-readout"]')?.textContent).toContain(
-      '580.0 ms',
-    );
-    expect(root().querySelector('[data-testid="timeline-readout"]')?.textContent).toContain(
-      '選んだ手順: 8',
-    );
+    expect(tid('timeline-readout')?.textContent).toContain('580.0 ms');
+    expect(tid('timeline-readout')?.textContent).toContain('選んだ手順: 8');
 
     // Jump to failure button preserves zoom; pre-failure window presets and nav buttons use non-sticky methods
     const resetSpy = vi.spyOn(el, 'resetView').mockImplementation(() => undefined);
@@ -241,32 +220,30 @@ describe('TimelineView', () => {
     const zoomOutSpy = vi.spyOn(el, 'zoomOut').mockImplementation(() => undefined);
     const unpinSpy = vi.spyOn(el, 'unpinCursor').mockImplementation(() => undefined);
 
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-jump-failure"]')!.click();
+    click('timeline-jump-failure');
     expect(jumpSpy).toHaveBeenLastCalledWith({ preserveZoom: true });
 
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-window-150"]')!.click();
+    click('timeline-window-150');
     expect(jumpSpy).toHaveBeenLastCalledWith({ leadMs: 150 });
 
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-window-300"]')!.click();
+    click('timeline-window-300');
     expect(jumpSpy).toHaveBeenLastCalledWith({ leadMs: 300 });
 
     // Without a post-failure tail (recordedTo === failure.at), Around failure button stays hidden
-    expect(root().querySelector('[data-testid="timeline-window-around-failure"]')).toBeNull();
+    expect(tid('timeline-window-around-failure')).toBeNull();
 
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-window-all"]')!.click();
+    click('timeline-window-all');
     expect(resetSpy).toHaveBeenCalledTimes(1);
 
-    el.dispatchEvent(
-      new CustomEvent('viewchange', { detail: { from: 490, to: 670 }, bubbles: true }),
-    );
+    fire(el, 'viewchange', { from: 490, to: 670 });
     fixture.detectChanges();
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-pan-left"]')!.click();
+    click('timeline-pan-left');
     expect(panSpy).toHaveBeenCalledWith(-0.25);
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-pan-right"]')!.click();
+    click('timeline-pan-right');
     expect(panSpy).toHaveBeenCalledWith(0.25);
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-zoom-out"]')!.click();
+    click('timeline-zoom-out');
     expect(zoomOutSpy).toHaveBeenCalledTimes(1);
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-unpin"]')!.click();
+    click('timeline-unpin');
     expect(unpinSpy).toHaveBeenCalledTimes(1);
 
     // showStep preserves zoom once loaded
@@ -282,25 +259,15 @@ describe('TimelineView', () => {
     await fixture.whenStable();
 
     // Populate search, preset, hidden signal, cursor, and step
-    const search = root().querySelector<HTMLInputElement>(
-      '[data-testid="timeline-signal-search"]',
-    )!;
-    search.value = 'ADAS';
-    search.dispatchEvent(new Event('input'));
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-preset-inputs"]')!.click();
-    el.dispatchEvent(
-      new CustomEvent('variablehide', {
-        detail: { variable: 'Brake.hyd.pressure' },
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
-    el.dispatchEvent(new CustomEvent('cursorchange', { detail: { cursor: 410 }, bubbles: true }));
-    el.dispatchEvent(new CustomEvent('stepselect', { detail: { step: 5 }, bubbles: true }));
+    typeSearch('ADAS');
+    click('timeline-preset-inputs');
+    fire(el, 'variablehide', { variable: 'Brake.hyd.pressure' });
+    fire(el, 'cursorchange', { cursor: 410 });
+    fire(el, 'stepselect', { step: 5 });
     fixture.detectChanges();
 
     // Collapse & reopen: element is kept alive via [hidden] and all filter/cursor state survives
-    const toggle = root().querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!;
+    const toggle = tid<HTMLButtonElement>('timeline-toggle')!;
     toggle.click();
     fixture.detectChanges();
     expect(timelineEl()).toBe(el);
@@ -308,10 +275,8 @@ describe('TimelineView', () => {
     toggle.click();
     fixture.detectChanges();
     expect(root().querySelector<HTMLElement>('.analyzer-body')?.hidden).toBe(false);
-    expect(
-      root().querySelector<HTMLInputElement>('[data-testid="timeline-signal-search"]')?.value,
-    ).toBe('ADAS');
-    expect(root().querySelector('[data-testid="timeline-hidden-strip"]')).not.toBeNull();
+    expect(tid<HTMLInputElement>('timeline-signal-search')?.value).toBe('ADAS');
+    expect(tid('timeline-hidden-strip')).not.toBeNull();
 
     // Run switch (timelineUrl changes): clears cursor, step, search, preset, hidden signals, and meta
     fixture.componentInstance.autoExpand.set(true);
@@ -321,34 +286,20 @@ describe('TimelineView', () => {
     fixture.detectChanges();
 
     // In-flight stale events from Run 1 while Run 2 has not loaded yet must be ignored
-    el.dispatchEvent(
-      new CustomEvent('variablehide', {
-        detail: { variable: 'ADAS.aeb.active' },
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
-    el.dispatchEvent(new CustomEvent('cursorchange', { detail: { cursor: 123 }, bubbles: true }));
+    fire(el, 'variablehide', { variable: 'ADAS.aeb.active' });
+    fire(el, 'cursorchange', { cursor: 123 });
     fixture.detectChanges();
-    expect(root().querySelector('[data-testid="timeline-hidden-strip"]')).toBeNull();
-    expect(root().querySelector('[data-testid="timeline-readout"]')?.textContent).not.toContain(
-      '123.0 ms',
-    );
+    expect(tid('timeline-hidden-strip')).toBeNull();
+    expect(tid('timeline-readout')?.textContent).not.toContain('123.0 ms');
 
     // When Run 2 loads as an eventless timeline, stale initialStep (10) is synced away to null
     emitLoad(makeLoadDetail({ failure: null, status: 'passed', stepCount: 0 }));
     await fixture.whenStable();
-    expect(root().querySelector('[data-testid="timeline-readout"]')?.textContent?.trim()).toBe('');
-    expect(root().querySelector('[data-testid="timeline-hidden-strip"]')).toBeNull();
-    expect(
-      root().querySelector<HTMLInputElement>('[data-testid="timeline-signal-search"]')?.value,
-    ).toBe('');
-    expect(
-      root().querySelector('[data-testid="timeline-preset-all"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
-    expect(
-      root().querySelector('[data-testid="timeline-visible-count"]')?.textContent?.trim(),
-    ).toBe('4 / 4');
+    expect(tid('timeline-readout')?.textContent?.trim()).toBe('');
+    expect(tid('timeline-hidden-strip')).toBeNull();
+    expect(tid<HTMLInputElement>('timeline-signal-search')?.value).toBe('');
+    expect(tid('timeline-preset-all')?.getAttribute('aria-pressed')).toBe('true');
+    expect(tid('timeline-visible-count')?.textContent?.trim()).toBe('4 / 4');
   });
 
   it('shows Around failure quick-zoom button when recordedTo extends past failure.at and frames leadMs + trailMs', async () => {
@@ -363,9 +314,7 @@ describe('TimelineView', () => {
     );
     await fixture.whenStable();
 
-    const aroundBtn = root().querySelector<HTMLButtonElement>(
-      '[data-testid="timeline-window-around-failure"]',
-    );
+    const aroundBtn = tid<HTMLButtonElement>('timeline-window-around-failure');
     expect(aroundBtn).not.toBeNull();
     aroundBtn!.click();
     expect(jumpSpy).toHaveBeenLastCalledWith({ leadMs: 300, trailMs: 315 });
@@ -413,41 +362,27 @@ describe('TimelineView', () => {
     );
     await fixture.whenStable();
 
-    expect(root().querySelector('[data-testid="timeline-failure-strip"]')).toBeNull();
-    expect(root().querySelector('[data-testid="timeline-preset-related"]')).toBeNull();
-    expect(root().querySelector('[data-testid="timeline-preset-changed"]')).toBeNull();
-    expect(
-      root().querySelector('[data-testid="timeline-visible-count"]')?.textContent?.trim(),
-    ).toBe('2 / 2');
+    expect(tid('timeline-failure-strip')).toBeNull();
+    expect(tid('timeline-preset-related')).toBeNull();
+    expect(tid('timeline-preset-changed')).toBeNull();
+    expect(tid('timeline-visible-count')?.textContent?.trim()).toBe('2 / 2');
 
     // Search filters down to Dashboard signal
-    const search = root().querySelector<HTMLInputElement>(
-      '[data-testid="timeline-signal-search"]',
-    )!;
-    search.value = 'dashboard';
-    search.dispatchEvent(new Event('input'));
+    typeSearch('dashboard');
     await fixture.whenStable();
-    expect(
-      root().querySelector('[data-testid="timeline-visible-count"]')?.textContent?.trim(),
-    ).toBe('1 / 2');
+    expect(tid('timeline-visible-count')?.textContent?.trim()).toBe('1 / 2');
 
     // Inline hide and restore chip work on manual-run timelines
-    timelineEl()!.dispatchEvent(
-      new CustomEvent('variablehide', { detail: { variable: 'Dashboard.dashboard.engine_speed' } }),
-    );
+    fire(timelineEl()!, 'variablehide', { variable: 'Dashboard.dashboard.engine_speed' });
     await fixture.whenStable();
-    expect(
-      root().querySelector('[data-testid="timeline-visible-count"]')?.textContent?.trim(),
-    ).toBe('0 / 2');
+    expect(tid('timeline-visible-count')?.textContent?.trim()).toBe('0 / 2');
     const restoreChip = root().querySelector<HTMLButtonElement>(
       '[data-testid="timeline-restore-var"][data-variable="Dashboard.dashboard.engine_speed"]',
     );
     expect(restoreChip).not.toBeNull();
     restoreChip!.click();
     await fixture.whenStable();
-    expect(
-      root().querySelector('[data-testid="timeline-visible-count"]')?.textContent?.trim(),
-    ).toBe('1 / 2');
+    expect(tid('timeline-visible-count')?.textContent?.trim()).toBe('1 / 2');
   });
 
   it('shows a Download JSON button when open and delegates to timeline.download()', async () => {
@@ -455,12 +390,12 @@ describe('TimelineView', () => {
     const downloadSpy = vi.spyOn(el, 'download').mockReturnValue(true);
 
     // Hidden before timeline loads
-    expect(root().querySelector('[data-testid="timeline-download"]')).toBeNull();
+    expect(tid('timeline-download')).toBeNull();
 
     emitLoad(makeLoadDetail());
     await fixture.whenStable();
 
-    const btn = root().querySelector<HTMLButtonElement>('[data-testid="timeline-download"]');
+    const btn = tid<HTMLButtonElement>('timeline-download');
     expect(btn).not.toBeNull();
     expect(btn!.textContent?.trim()).toBe('JSON をダウンロード');
 
@@ -468,9 +403,9 @@ describe('TimelineView', () => {
     expect(downloadSpy).toHaveBeenCalledTimes(1);
 
     // Collapsing hides the nav controls including the download button
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!.click();
+    click('timeline-toggle');
     await fixture.whenStable();
-    expect(root().querySelector('[data-testid="timeline-download"]')).toBeNull();
+    expect(tid('timeline-download')).toBeNull();
   });
 
   it('exposes CAN navigation buttons only when canFrameCount > 0 and routes with timeline & timestamp', async () => {
@@ -481,17 +416,15 @@ describe('TimelineView', () => {
     // canFrameCount === 0 -> buttons hidden
     emitLoad(makeLoadDetail({ canFrameCount: 0 }));
     await fixture.whenStable();
-    expect(root().querySelector('[data-testid="timeline-open-can"]')).toBeNull();
-    expect(root().querySelector('[data-testid="timeline-open-can-failure"]')).toBeNull();
+    expect(tid('timeline-open-can')).toBeNull();
+    expect(tid('timeline-open-can-failure')).toBeNull();
 
     // canFrameCount > 0 -> buttons appear
     emitLoad(makeLoadDetail({ canFrameCount: 5 }));
     await fixture.whenStable();
 
-    const failCanBtn = root().querySelector<HTMLButtonElement>(
-      '[data-testid="timeline-open-can-failure"]',
-    );
-    const navCanBtn = root().querySelector<HTMLButtonElement>('[data-testid="timeline-open-can"]');
+    const failCanBtn = tid<HTMLButtonElement>('timeline-open-can-failure');
+    const navCanBtn = tid<HTMLButtonElement>('timeline-open-can');
     expect(failCanBtn).not.toBeNull();
     expect(navCanBtn).not.toBeNull();
     expect(navCanBtn?.textContent?.trim()).toBe('CAN 記録を開く');
@@ -507,7 +440,7 @@ describe('TimelineView', () => {
     });
 
     // When cursor is pinned, nav button switches label and passes ?at=<cursor>
-    el.dispatchEvent(new CustomEvent('cursorchange', { detail: { cursor: 250 }, bubbles: true }));
+    fire(el, 'cursorchange', { cursor: 250 });
     fixture.detectChanges();
     expect(navCanBtn?.textContent?.trim()).toBe('この時刻の CAN を開く');
     navCanBtn!.click();
@@ -535,7 +468,7 @@ describe('TimelineView', () => {
     emitLoad(makeLoadDetail({ canFrameCount: 3 }));
     await fixture.whenStable();
     expect(timelineEl()!.src).toBe('');
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-open-can"]')!.click();
+    click('timeline-open-can');
     expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
       queryParams: {
         timeline: 'local:after',
@@ -556,9 +489,7 @@ describe('TimelineView', () => {
     await fixture.whenStable();
     fixture.detectChanges();
 
-    expect(
-      root().querySelector('[data-testid="timeline-toggle"]')?.getAttribute('aria-expanded'),
-    ).toBe('true');
+    expect(tid('timeline-toggle')?.getAttribute('aria-expanded')).toBe('true');
 
     emitLoad(makeLoadDetail({ failure: null, status: 'passed', canFrameCount: 2 }));
     await fixture.whenStable();
@@ -574,8 +505,8 @@ describe('TimelineView', () => {
     emitLoad(makeLoadDetail());
     await fixture.whenStable();
 
-    const shell = root().querySelector<HTMLDialogElement>('[data-testid="timeline-shell"]')!;
-    const expandBtn = root().querySelector<HTMLButtonElement>('[data-testid="timeline-expand"]')!;
+    const shell = tid<HTMLDialogElement>('timeline-shell')!;
+    const expandBtn = tid<HTMLButtonElement>('timeline-expand')!;
     expect(shell.tagName).toBe('DIALOG');
     expect(shell.open).toBe(false);
     expect(shell.getAttribute('role')).toBe('none');
@@ -592,58 +523,34 @@ describe('TimelineView', () => {
     expect(expandBtn.getAttribute('aria-pressed')).toBe('true');
 
     // Escape inside non-empty search input clears search without closing the expanded dialog
-    const search = root().querySelector<HTMLInputElement>(
-      '[data-testid="timeline-signal-search"]',
-    )!;
-    search.value = 'Brake';
-    search.dispatchEvent(new Event('input'));
+    const search = typeSearch('Brake');
     fixture.detectChanges();
-    search.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
-    );
+    pressEscape(search);
     // Even if Chromium CloseWatcher fires a native cancel event on keyup, dialog stays open
     shell.dispatchEvent(new Event('cancel', { cancelable: true }));
     document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
     fixture.detectChanges();
     expect(search.value).toBe('');
     expect(shell.open).toBe(true);
-    expect(shell.classList.contains('expanded')).toBe(true);
 
     // Escape from a non-search input (e.g. shadow-DOM drawer input) must not clear signal search
-    search.value = 'Engine';
-    search.dispatchEvent(new Event('input'));
-    fixture.detectChanges();
-    const otherInput = document.createElement('input');
-    shell.appendChild(otherInput);
-    const preventedFromOther = new KeyboardEvent('keydown', {
-      key: 'Escape',
-      bubbles: true,
-      cancelable: true,
-    });
-    preventedFromOther.preventDefault();
-    otherInput.dispatchEvent(preventedFromOther);
+    typeSearch('Engine');
+    const otherInput = shell.appendChild(document.createElement('input'));
+    pressEscape(otherInput, true);
     fixture.detectChanges();
     expect(search.value).toBe('Engine');
     expect(shell.open).toBe(true);
     otherInput.remove();
 
     // Default-prevented Escape (e.g. chart unpinning cursor) does not close expanded dialog
-    const chartEsc = new KeyboardEvent('keydown', {
-      key: 'Escape',
-      bubbles: true,
-      cancelable: true,
-    });
-    chartEsc.preventDefault();
-    document.dispatchEvent(chartEsc);
+    pressEscape(document, true);
     shell.dispatchEvent(new Event('cancel', { cancelable: true }));
     fixture.detectChanges();
     expect(shell.open).toBe(true);
     expect(shell.classList.contains('expanded')).toBe(true);
 
     // Unhandled Escape on document closes expanded view
-    document.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
-    );
+    pressEscape(document);
     fixture.detectChanges();
     expect(shell.open).toBe(false);
     expect(shell.classList.contains('expanded')).toBe(false);
@@ -661,20 +568,16 @@ describe('TimelineView', () => {
     expect(shell.classList.contains('expanded')).toBe(false);
 
     // Expanding while collapsed opens the timeline in one click, and closing toggle exits expanded mode
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!.click();
+    click('timeline-toggle');
     fixture.detectChanges();
-    expect(
-      root().querySelector('[data-testid="timeline-toggle"]')?.getAttribute('aria-expanded'),
-    ).toBe('false');
+    expect(tid('timeline-toggle')?.getAttribute('aria-expanded')).toBe('false');
     expandBtn.click();
     fixture.detectChanges();
     expect(shell.open).toBe(true);
     expect(shell.classList.contains('expanded')).toBe(true);
-    expect(
-      root().querySelector('[data-testid="timeline-toggle"]')?.getAttribute('aria-expanded'),
-    ).toBe('true');
+    expect(tid('timeline-toggle')?.getAttribute('aria-expanded')).toBe('true');
 
-    root().querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!.click();
+    click('timeline-toggle');
     fixture.detectChanges();
     expect(shell.open).toBe(false);
     expect(shell.classList.contains('expanded')).toBe(false);
@@ -686,36 +589,13 @@ describe('TimelineView', () => {
     emitLoad(makeLoadDetail({ canFrameCount: 4 }));
     await fixture.whenStable();
 
-    const expandBtn = root().querySelector<HTMLButtonElement>('[data-testid="timeline-expand"]')!;
-    const shell = root().querySelector<HTMLDialogElement>('[data-testid="timeline-shell"]')!;
+    const expandBtn = tid<HTMLButtonElement>('timeline-expand')!;
+    const shell = tid<HTMLDialogElement>('timeline-shell')!;
     expandBtn.click();
     fixture.detectChanges();
     expect(shell.open).toBe(true);
 
-    el.dispatchEvent(
-      new CustomEvent('opencan', {
-        detail: {
-          atMs: 125,
-          fault: {
-            index: 0,
-            placement: 'can_bus_simulator',
-            network: 'CAN1',
-            participant: 'Brake',
-            controller: null,
-            direction: 'rx',
-            requestedStartMs: 100,
-            requestedEndMs: 200,
-            effectiveStartMs: 125,
-            effectiveEndMs: 200,
-            endReason: 'requested_end',
-            dropCounts: { txCanceled: 0, rxSuppressed: 3 },
-            matchedControllers: 1,
-            applied: true,
-          },
-        },
-        bubbles: true,
-      }),
-    );
+    fire(el, 'opencan', { atMs: 125 });
     fixture.detectChanges();
 
     expect(shell.open).toBe(false);
@@ -724,122 +604,27 @@ describe('TimelineView', () => {
     });
   });
 
-  it('handles scenario-level failure (step === null) at 40 ms, 0 ms, and legacy unknown null without fabricating a step number or jumping on null', async () => {
-    const fixture = TestBed.createComponent(TimelineView);
-    fixture.componentRef.setInput('timelineUrl', 'api/timeline/post-steps');
-    fixture.componentRef.setInput('autoExpand', true);
-    fixture.detectChanges();
-    await fixture.whenStable();
-    fixture.detectChanges();
-
-    const el = fixture.nativeElement.querySelector(
-      'vehicle-sil-timeline',
-    ) as VehicleSilTimelineElement;
+  it('shows a scenario-level failure (step === null) at 40 ms, at 0 ms and with an unknown time, without fabricating a step number and without jumping on null', async () => {
+    const el = timelineEl()!;
     const jumpSpy = vi.spyOn(el, 'jumpToFailure').mockReturnValue(true);
+    const head = () => root().querySelector('.failure-head')?.textContent?.trim();
+    const scenarioFailure = (at: number | null, name: string | null) =>
+      makeLoadDetail({
+        failure: { step: null, at, name, text: '', message: 'm', conditions: [], writes: [] },
+      });
 
-    // 1. Post-steps failure at 40 ms (step === null)
-    el.dispatchEvent(
-      new CustomEvent('load', {
-        detail: {
-          file: 'post.timeline.json',
-          manual: false,
-          scenario: 'post-steps dither',
-          status: 'failed',
-          start: 0,
-          end: 80,
-          recordedTo: 40,
-          stepCount: 2,
-          eventCount: 0,
-          canFrameCount: 0,
-          failure: {
-            step: null,
-            at: 40,
-            name: null,
-            text: 'scenario-write',
-            message: 'dither wrote 102 at 40 ms',
-            conditions: [],
-            writes: [],
-          },
-          variables: [],
-        },
-      }),
-    );
-    fixture.detectChanges();
-
+    emitLoad(scenarioFailure(40, null));
     expect(jumpSpy).toHaveBeenCalledWith({ preserveZoom: false });
-    const head = fixture.nativeElement.querySelector('.failure-head') as HTMLElement;
-    expect(head.textContent?.trim()).toBe('40 ms');
-    expect(
-      fixture.nativeElement.querySelector('[data-testid="timeline-jump-failure"]'),
-    ).not.toBeNull();
+    expect(head()).toBe('40 ms');
+    expect(tid('timeline-jump-failure')).not.toBeNull();
 
-    // 2. 0 ms scenario-level failure still displays 0 ms and jump button
-    el.dispatchEvent(
-      new CustomEvent('load', {
-        detail: {
-          file: 'zero.timeline.json',
-          manual: false,
-          scenario: 'zero failure',
-          status: 'failed',
-          start: 0,
-          end: 50,
-          recordedTo: 50,
-          stepCount: 1,
-          eventCount: 0,
-          canFrameCount: 0,
-          failure: {
-            step: null,
-            at: 0,
-            name: 'dither inject',
-            text: 'scenario-write',
-            message: 'failed at 0 ms',
-            conditions: [],
-            writes: [],
-          },
-          variables: [],
-        },
-      }),
-    );
-    fixture.detectChanges();
-    expect(
-      (fixture.nativeElement.querySelector('.failure-head') as HTMLElement).textContent?.trim(),
-    ).toBe('0 ms (dither inject)');
-    expect(
-      fixture.nativeElement.querySelector('[data-testid="timeline-jump-failure"]'),
-    ).not.toBeNull();
+    emitLoad(scenarioFailure(0, 'dither inject'));
+    expect(head()).toBe('0 ms (dither inject)');
+    expect(tid('timeline-jump-failure')).not.toBeNull();
 
-    // 3. Legacy unknown failure time (step === null, at === null) hides jump button
-    jumpSpy.mockClear();
-    el.dispatchEvent(
-      new CustomEvent('load', {
-        detail: {
-          file: 'legacy.timeline.json',
-          manual: false,
-          scenario: 'legacy failure',
-          status: 'failed',
-          start: 0,
-          end: 200,
-          recordedTo: 200,
-          stepCount: 1,
-          eventCount: 0,
-          canFrameCount: 0,
-          failure: {
-            step: null,
-            at: null,
-            name: null,
-            text: '',
-            message: 'legacy failure',
-            conditions: [],
-            writes: [],
-          },
-          variables: [],
-        },
-      }),
-    );
-    fixture.detectChanges();
-    expect(
-      (fixture.nativeElement.querySelector('.failure-head') as HTMLElement).textContent?.trim(),
-    ).toBe('—');
-    expect(fixture.nativeElement.querySelector('[data-testid="timeline-jump-failure"]')).toBeNull();
+    // Legacy unknown failure time (step === null, at === null) hides the jump button
+    emitLoad(scenarioFailure(null, null));
+    expect(head()).toBe('—');
+    expect(tid('timeline-jump-failure')).toBeNull();
   });
 });

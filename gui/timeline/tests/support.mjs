@@ -43,6 +43,19 @@ export function findNodes(root, pred, out = []) {
   return out;
 }
 
+/** A watched real output variable `<Participant>.<name>`; `extra` overrides or adds fields. */
+export const makeVariable = (name, extra) => ({
+  name,
+  participant: name.split('.')[0],
+  type: 'real',
+  causality: 'output',
+  items: [],
+  ecu_step_ms: 10,
+  written: false,
+  watched: true,
+  ...extra,
+});
+
 /** Builds a minimal valid format-2 timeline object for dynamic-band and DOM tests. */
 export function makeDynamicTimeline(overrides) {
   return {
@@ -61,32 +74,8 @@ export function makeDynamicTimeline(overrides) {
     },
     recorded_to_ms: 100,
     variables: [
-      {
-        name: 'Engine.speed',
-        participant: 'Engine',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-      {
-        name: 'Dashboard.speed',
-        participant: 'Dashboard',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
+      makeVariable('Engine.speed', { unit: 'rpm', min: 0, max: 6000 }),
+      makeVariable('Dashboard.speed', { unit: 'rpm', min: 0, max: 6000 }),
     ],
     steps: [],
     series: [],
@@ -96,6 +85,16 @@ export function makeDynamicTimeline(overrides) {
     ...overrides,
   };
 }
+
+/** A scenario step; `extra` sets the fields a test cares about (status, watch, failed, ...). */
+export const makeStep = (extra) => ({
+  code: null,
+  message: null,
+  lines: [],
+  watch: null,
+  failed: null,
+  ...extra,
+});
 
 export function makeSeries(variable, source, points, extra) {
   return {
@@ -112,18 +111,114 @@ export function makeSeries(variable, source, points, extra) {
   };
 }
 
+/** Resolves after pending microtasks (promise continuations) have run. */
+export const flush = () => new Promise((r) => Promise.resolve().then(r));
+
+/** Creates a mock timeline element, gives it `data`, connects it and lets the first render settle. */
+export async function mount(Element, data) {
+  const el = new Element();
+  el.data = data;
+  el.connectedCallback();
+  await flush();
+  return el;
+}
+
+/**
+ * Makes `setAttribute`/`removeAttribute` on a mock element call `attributeChangedCallback` synchronously for
+ * observed attributes, as custom elements do. Returns the recorded callback calls.
+ */
+export function wireObservedAttributes(el, observed) {
+  const observedSet = new Set(observed);
+  const calls = [];
+  const origSet = el.setAttribute.bind(el);
+  const origRemove = el.removeAttribute.bind(el);
+  const origCallback = el.attributeChangedCallback.bind(el);
+  el.attributeChangedCallback = (name, before, after) => {
+    calls.push([name, before, after]);
+    assert.ok(calls.length < 50, `attributeChangedCallback loop detected on ${name}`);
+    return origCallback(name, before, after);
+  };
+  el.setAttribute = (name, value) => {
+    const before = el.getAttribute(name);
+    const next = String(value);
+    origSet(name, next);
+    if (observedSet.has(name)) el.attributeChangedCallback(name, before, next);
+  };
+  el.removeAttribute = (name) => {
+    const had = el.hasAttribute(name);
+    const before = el.getAttribute(name);
+    origRemove(name);
+    if (had && observedSet.has(name)) el.attributeChangedCallback(name, before, null);
+  };
+  return calls;
+}
+
+export function makeBaseDoc(overrides = {}) {
+  return makeDynamicTimeline({
+    vehicle_sil_timeline: 3,
+    recorded_to_ms: 100,
+    scenario: {
+      file: 'scenarios/check.yaml',
+      name: 'compare check',
+      status: 'passed',
+      over_at_ms: 100,
+      end_ms: 100,
+    },
+    variables: [
+      makeVariable('Engine.throttle', {
+        causality: 'input',
+        unit: '%',
+        min: 0,
+        max: 100,
+        written: true,
+      }),
+      makeVariable('Engine.flag', {
+        type: 'bool',
+        causality: 'input',
+        min: null,
+        max: null,
+        written: true,
+      }),
+    ],
+    series: [
+      makeSeries('Engine.throttle', 'written', [
+        [0, 10],
+        [40, 50],
+        [80, 60],
+      ]),
+      makeSeries(
+        'Engine.throttle',
+        'sampled',
+        [
+          [0, 10],
+          [40, 48],
+          [80, 58],
+        ],
+        { last_ms: 100 },
+      ),
+      makeSeries('Engine.flag', 'written', [
+        [0, false],
+        [50, true],
+      ]),
+      makeSeries(
+        'Engine.flag',
+        'sampled',
+        [
+          [0, false],
+          [50, true],
+        ],
+        { last_ms: 100 },
+      ),
+    ],
+    ...overrides,
+  });
+}
+
 /**
  * Installs a lightweight in-process mock DOM on globalThis, defines `VehicleSilTimelineElement` directly
  * from `../src/element.ts`, runs `fn({ Element })`, and restores all globals in `finally`.
  */
 export async function withMockDom(fn) {
-  const byTag = (root, pred, out = []) => {
-    for (const ch of root.children || []) {
-      if (pred(ch)) out.push(ch);
-      byTag(ch, pred, out);
-    }
-    return out;
-  };
   class MockNode {
     constructor(tag, ns = null) {
       this.tagName = tag;
@@ -246,7 +341,7 @@ export async function withMockDom(fn) {
       this.parentElement = null;
     }
     getElementById(id) {
-      return byTag(this, (n) => n.attrs.id === id)[0] || null;
+      return findNodes(this, (n) => n.attrs.id === id)[0] || null;
     }
     matches(sel) {
       const tagAttr = /^([a-z0-9-]+)(\[.+\])$/i.exec(sel);
@@ -292,7 +387,7 @@ export async function withMockDom(fn) {
       };
     }
     querySelectorAll(sel) {
-      return byTag(this, (n) => n.matches(sel));
+      return findNodes(this, (n) => n.matches(sel));
     }
   }
   class MockHTMLElement extends MockNode {
@@ -303,11 +398,6 @@ export async function withMockDom(fn) {
     }
     attachShadow() {
       return this._shadow;
-    }
-    dispatchEvent(ev) {
-      const list = this._listeners?.get(ev.type) ?? [];
-      for (const fnListener of list) fnListener.call(this, ev);
-      return true;
     }
   }
   const registry = new Map();

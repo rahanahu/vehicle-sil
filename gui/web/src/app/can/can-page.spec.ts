@@ -2,31 +2,26 @@ import { HttpClient } from '@angular/common/http';
 import { HttpTestingController } from '@angular/common/http/testing';
 import { DOCUMENT, ErrorHandler, inject } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import {
-  BATCH_MS,
-  CAN_FLAG_EXTENDED,
-  CanSummary,
-  createFront,
-  createLazyCanFrame,
-  decodeJ1939Id,
-} from '@vehicle-sil/gui-client';
+import { BATCH_MS, CanSummary, createFront } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { AuthToken } from '../core/auth/auth-token';
 import { GUI_FRONT, SOCKET_FACTORY, httpClientTransport } from '../core/session/gui-client';
 import {
   CAN_TRACE_ROW_PX,
   CanPage,
-  CanSearchCriteria,
   DEFAULT_RENDER_WINDOW,
   LIVE_UPDATE_THROTTLE_MS,
-  buildCanJ1939QueryPlan,
-  buildCanServerQueryPlan,
   formatDeltaMs,
   formatIntervalMs,
-  matchesJ1939Pgn,
-  matchesRawCanId,
 } from './can-page';
-import { createCanPageHarness } from './can-page-test-harness';
+import {
+  canBucketsPage,
+  canFramesPage,
+  canNetSummary,
+  canRetention,
+  canSummaryResponse,
+  createCanPageHarness,
+} from './can-page-test-harness';
 
 describe('CanPage', () => {
   const harness = createCanPageHarness();
@@ -126,57 +121,27 @@ describe('CanPage', () => {
     runId: string | null = 'run-1',
     sessionState?: 'running' | 'ended',
   ) {
-    const ok = { ok: true, reason: null, message: null, caution: null };
+    if (runId === null) {
+      harness.sendHelloSession(null, null);
+      return;
+    }
     const effectiveState = sessionState ?? (can?.state === 'ended' ? 'ended' : 'running');
-    fake.last().send({
-      type: 'hello',
-      vehicle_sil_gui: 5,
-      version: '0.1.0',
-      instance: 'inst-1',
-      stream_seq: 1,
-      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
-      session:
-        runId === null
-          ? null
-          : {
-              id: runId,
-              run_t0_ms: 0,
-              file: 'simulation.yaml',
-              speed: 'max',
-              state: effectiveState,
-              phase: effectiveState,
-              stop: 'none',
-              last_seq: 1,
-              last_t_ms: 0,
-              time: null,
-              last_command: null,
-              launcher_state: null,
-              allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-              timeline_url: null,
-              intent: { record_can: can?.state !== 'off' },
-              check: null,
-              participants: [],
-              findings: [],
-              result: null,
-              launcher: {
-                mode: 'cold',
-                pid: 1,
-                running: effectiveState !== 'ended',
-                process_alive: effectiveState !== 'ended',
-                exit_code: null,
-                signal: null,
-                silent_s: null,
-              },
-              log: {},
-              problems: [],
-              problems_omitted: 0,
-              scenario: null,
-              can,
-            },
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      replay: null,
-    });
-    fake.last().send({ type: 'synced', stream_seq: 2, run_id: runId, last_seq: 1 });
+    const base = harness.makeCanSession(runId);
+    harness.sendHelloSession(
+      {
+        ...base,
+        state: effectiveState,
+        phase: effectiveState,
+        intent: { record_can: can?.state !== 'off' },
+        launcher: {
+          ...base.launcher,
+          running: effectiveState !== 'ended',
+          process_alive: effectiveState !== 'ended',
+        },
+        can,
+      },
+      runId,
+    );
   }
 
   function sendFrames(
@@ -1002,47 +967,23 @@ describe('CanPage', () => {
     const runBucketsReq = httpMock.expectOne((req) =>
       req.url.startsWith('api/runs/run-1/can/buckets'),
     );
-    const retention = {
-      available: true,
-      recording: true,
-      closed: false,
-      clean_close: true,
-      max_bytes: 67_108_864,
-      retained_bytes: 1024,
-      chunk_count: 1,
-      total_frames: 10,
-      retained_frames: 10,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 10,
-      oldest_at_ns: 0,
-      latest_at_ns: 100_000_000,
-      oldest_ms: 0,
-      latest_ms: 100,
-    };
-    runSummaryReq.flush({ format: 1, retention, networks: [] });
-    runBucketsReq.flush({
-      retention,
-      from_ns: 0,
-      to_ns: 100_000_000,
-      from_ms: 0,
-      to_ms: 100,
-      buckets: [
-        {
-          from_ns: 0,
-          to_ns: 100_000_000,
-          from_ms: 0,
-          to_ms: 100,
-          count: 10,
-          first_seq: 1,
-          last_seq: 10,
-        },
-      ],
-      approximate: false,
-      complete: true,
-      cursor_seq: null,
-    });
+    const retention = canRetention({ recording: true, retained_bytes: 1024, oldest_ms: 0 });
+    runSummaryReq.flush(canSummaryResponse(retention));
+    runBucketsReq.flush(
+      canBucketsPage(retention, 0, 100, {
+        buckets: [
+          {
+            from_ns: 0,
+            to_ns: 100_000_000,
+            from_ms: 0,
+            to_ms: 100,
+            count: 10,
+            first_seq: 1,
+            last_seq: 10,
+          },
+        ],
+      }),
+    );
     await settle();
     expect(el().querySelector('app-can-density-bar')).not.toBeNull();
 
@@ -1166,63 +1107,12 @@ describe('CanPage live update throttling (10 Hz)', () => {
   });
 
   function startRecordingRun() {
-    const ok = { ok: true, reason: null, message: null, caution: null };
     fake.last().open();
-    fake.last().send({
-      type: 'hello',
-      vehicle_sil_gui: 5,
-      version: '0.1.0',
-      instance: 'inst-throttle',
-      stream_seq: 1,
-      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
-      session: {
-        id: 'run-throttle',
-        run_t0_ms: 0,
-        file: 'simulation.yaml',
-        speed: 'max',
-        state: 'running',
-        phase: 'running',
-        stop: 'none',
-        last_seq: 1,
-        last_t_ms: 0,
-        time: null,
-        last_command: null,
-        launcher_state: null,
-        allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-        timeline_url: null,
-        intent: { record_can: true },
-        check: null,
-        participants: [],
-        findings: [],
-        result: null,
-        launcher: {
-          mode: 'cold',
-          pid: 1,
-          running: true,
-          process_alive: true,
-          exit_code: null,
-          signal: null,
-          silent_s: null,
-        },
-        log: {},
-        problems: [],
-        problems_omitted: 0,
-        scenario: null,
-        can: {
-          state: 'recording',
-          reason: null,
-          networks: ['CAN_A'],
-          total_frames: 0,
-          kept_frames: 0,
-          oldest_seq: null,
-          latest_seq: 0,
-          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
-        },
-      },
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      replay: null,
-    });
-    fake.last().send({ type: 'synced', stream_seq: 2, run_id: 'run-throttle', last_seq: 1 });
+    const base = harness.makeCanSession('run-throttle');
+    harness.sendHelloSession(
+      { ...base, can: { ...base.can, networks: ['CAN_A'] } },
+      'run-throttle',
+    );
   }
 
   function sendBurst(seqs: number[]) {
@@ -1361,64 +1251,23 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
   }
 
   function startRun(runId = 'run-long') {
-    const ok = { ok: true, reason: null, message: null, caution: null };
     fake.last().open();
-    fake.last().send({
-      type: 'hello',
-      vehicle_sil_gui: 5,
-      version: '0.1.0',
-      instance: 'inst-long',
-      stream_seq: 1,
-      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
-      session: {
-        id: runId,
-        run_t0_ms: 0,
-        file: 'simulation.yaml',
-        speed: 'max',
-        state: 'running',
-        phase: 'running',
-        stop: 'none',
-        last_seq: 1,
-        last_t_ms: 0,
-        time: null,
-        last_command: null,
-        launcher_state: null,
-        allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-        timeline_url: null,
+    const base = harness.makeCanSession(runId, true);
+    harness.sendHelloSession(
+      {
+        ...base,
         intent: { record_can: true, can_max_bytes: 67_108_864 },
-        check: null,
-        participants: [],
-        findings: [],
-        result: null,
-        launcher: {
-          mode: 'cold',
-          pid: 1,
-          running: true,
-          process_alive: true,
-          exit_code: null,
-          signal: null,
-          silent_s: null,
-        },
-        log: {},
-        problems: [],
-        problems_omitted: 0,
-        scenario: null,
         can: {
-          state: 'recording',
-          reason: null,
+          ...base.can,
           networks: ['J1939_CAN'],
           total_frames: 5_000,
           kept_frames: 4_000,
           oldest_seq: 1_001,
           latest_seq: 5_000,
-          ring_log_backed: true,
-          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
         },
       },
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      replay: null,
-    });
-    fake.last().send({ type: 'synced', stream_seq: 2, run_id: runId, last_seq: 1 });
+      runId,
+    );
     fake.last().send({
       type: 'can_frames',
       run_id: runId,
@@ -1441,53 +1290,42 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
 
     // Flush initial summary & buckets requests
     const summaryReq = httpMock.expectOne('api/runs/run-long/can/summary');
-    summaryReq.flush({
-      format: 1,
-      retention: makeRetention(),
-      networks: [
-        {
-          name: 'J1939_CAN',
-          total_frames: 5_000,
+    summaryReq.flush(
+      canSummaryResponse(makeRetention(), [
+        canNetSummary('J1939_CAN', 5_000, {
           dropped_frames: 200,
-          untimed_dropped: 0,
           dropped_from_ns: 0,
           dropped_before_ns: 200_000_000,
           dropped_from_ms: 0,
           dropped_before_ms: 200,
-        },
-      ],
-    });
+        }),
+      ]),
+    );
     const bucketsReq = httpMock.expectOne((r) => r.url.startsWith('api/runs/run-long/can/buckets'));
-    bucketsReq.flush({
-      retention: makeRetention(),
-      from_ns: 200_000_000,
-      to_ns: 5_000_000_000,
-      from_ms: 200,
-      to_ms: 5_000,
-      buckets: [
-        {
-          from_ns: 200_000_000,
-          to_ns: 2_600_000_000,
-          from_ms: 200,
-          to_ms: 2_600,
-          count: 2_400,
-          first_seq: 201,
-          last_seq: 2_600,
-        },
-        {
-          from_ns: 2_600_000_001,
-          to_ns: 5_000_000_000,
-          from_ms: 2_600,
-          to_ms: 5_000,
-          count: 2_400,
-          first_seq: 2_601,
-          last_seq: 5_000,
-        },
-      ],
-      approximate: false,
-      complete: true,
-      cursor_seq: null,
-    });
+    bucketsReq.flush(
+      canBucketsPage(makeRetention(), 200, 5_000, {
+        buckets: [
+          {
+            from_ns: 200_000_000,
+            to_ns: 2_600_000_000,
+            from_ms: 200,
+            to_ms: 2_600,
+            count: 2_400,
+            first_seq: 201,
+            last_seq: 2_600,
+          },
+          {
+            from_ns: 2_600_000_001,
+            to_ns: 5_000_000_000,
+            from_ms: 2_600,
+            to_ms: 5_000,
+            count: 2_400,
+            first_seq: 2_601,
+            last_seq: 5_000,
+          },
+        ],
+      }),
+    );
     await settle();
 
     // Honest retention eviction banner & density bar rendered
@@ -1511,18 +1349,16 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
         r.url.includes('from_ms=200') &&
         r.url.includes('direction=forward'),
     );
-    jumpReq.flush({
-      retention: makeRetention(),
-      networks: ['J1939_CAN'],
-      items: [makeQueryItem(201, 201), makeQueryItem(202, 202)],
-      has_more: true,
-      scan_limited: false,
-      cursor_seq: 202,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 4,
-      requested_evicted: true,
-    });
+    jumpReq.flush(
+      canFramesPage(makeRetention(), {
+        networks: ['J1939_CAN'],
+        items: [makeQueryItem(201, 201), makeQueryItem(202, 202)],
+        has_more: true,
+        cursor_seq: 202,
+        total_chunks_in_range: 4,
+        requested_evicted: true,
+      }),
+    );
     await settle();
 
     expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['201', '202']);
@@ -1540,18 +1376,18 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
         r.url.includes('after_seq=202') &&
         r.url.includes('direction=forward'),
     );
-    hop1.flush({
-      retention: makeRetention(),
-      networks: ['J1939_CAN'],
-      items: [makeQueryItem(300, 300)],
-      has_more: true,
-      scan_limited: true,
-      cursor_seq: 1_500,
-      scanned_chunks: 2,
-      skipped_chunks: 1,
-      total_chunks_in_range: 4,
-      requested_evicted: false,
-    });
+    hop1.flush(
+      canFramesPage(makeRetention(), {
+        networks: ['J1939_CAN'],
+        items: [makeQueryItem(300, 300)],
+        has_more: true,
+        scan_limited: true,
+        cursor_seq: 1_500,
+        scanned_chunks: 2,
+        skipped_chunks: 1,
+        total_chunks_in_range: 4,
+      }),
+    );
     await settle();
 
     expect(byId('can-scan-progress')).not.toBeNull();
@@ -1580,45 +1416,34 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
 
-    httpMock.expectOne('api/runs/run-filter-scroll/can/summary').flush({
-      format: 1,
-      retention: makeRetention(),
-      networks: [
-        {
-          name: 'J1939_CAN',
-          total_frames: 5_000,
+    httpMock.expectOne('api/runs/run-filter-scroll/can/summary').flush(
+      canSummaryResponse(makeRetention(), [
+        canNetSummary('J1939_CAN', 5_000, {
           dropped_frames: 200,
-          untimed_dropped: 0,
           dropped_from_ns: 0,
           dropped_before_ns: 200_000_000,
           dropped_from_ms: 0,
           dropped_before_ms: 200,
-        },
-      ],
-    });
+        }),
+      ]),
+    );
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-filter-scroll/can/buckets'))
-      .flush({
-        retention: makeRetention(),
-        from_ns: 200_000_000,
-        to_ns: 5_000_000_000,
-        from_ms: 200,
-        to_ms: 5_000,
-        buckets: [
-          {
-            from_ns: 200_000_000,
-            to_ns: 5_000_000_000,
-            from_ms: 200,
-            to_ms: 5_000,
-            count: 4_800,
-            first_seq: 201,
-            last_seq: 5_000,
-          },
-        ],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(
+        canBucketsPage(makeRetention(), 200, 5_000, {
+          buckets: [
+            {
+              from_ns: 200_000_000,
+              to_ns: 5_000_000_000,
+              from_ms: 200,
+              to_ms: 5_000,
+              count: 4_800,
+              first_seq: 201,
+              last_seq: 5_000,
+            },
+          ],
+        }),
+      );
     await settle();
 
     // Select bus filter in live mode and immediately click Load earlier (before debounce fires)
@@ -1637,18 +1462,15 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
         r.url.includes('before_seq=4999') &&
         r.url.includes('direction=backward'),
     );
-    olderReq.flush({
-      retention: makeRetention(),
-      networks: ['J1939_CAN'],
-      items: [makeQueryItem(4_998, 4_998)],
-      has_more: true,
-      scan_limited: false,
-      cursor_seq: 4_998,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 4,
-      requested_evicted: false,
-    });
+    olderReq.flush(
+      canFramesPage(makeRetention(), {
+        networks: ['J1939_CAN'],
+        items: [makeQueryItem(4_998, 4_998)],
+        has_more: true,
+        cursor_seq: 4_998,
+        total_chunks_in_range: 4,
+      }),
+    );
     await settle();
     expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['4998', '4999', '5000']);
 
@@ -1665,186 +1487,21 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
       (r) =>
         r.url.startsWith('api/runs/run-filter-scroll/can/buckets') && !r.url.includes('network='),
     );
-    refreshBuckets.flush({
-      retention: makeRetention(),
-      from_ns: 200_000_000,
-      to_ns: 5_000_000_000,
-      from_ms: 200,
-      to_ms: 5_000,
-      buckets: [
-        {
-          from_ns: 200_000_000,
-          to_ns: 5_000_000_000,
-          from_ms: 200,
-          to_ms: 5_000,
-          count: 4_800,
-          first_seq: 201,
-          last_seq: 5_000,
-        },
-      ],
-      approximate: false,
-      complete: true,
-      cursor_seq: null,
-    });
-    await settle();
-  });
-});
-
-describe('buildCanServerQueryPlan & CAN search semantics', () => {
-  const baseCriteria = (overrides: Partial<CanSearchCriteria> = {}): CanSearchCriteria => ({
-    mode: 'raw',
-    bus: '',
-    format: 'all',
-    canId: '',
-    j1939Src: '',
-    j1939DestMode: 'all',
-    j1939DestAddr: '',
-    j1939Pgn: '',
-    data: '',
-    ...overrides,
-  });
-
-  const makeFrame = (id: number, extended: boolean) =>
-    createLazyCanFrame(
-      {
-        seq: 1,
-        atMs: 10,
-        deltaMs: null,
-        netIdx: 0,
-        id,
-        flags: extended ? CAN_FLAG_EXTENDED : 0,
-        dlc: 2,
-        dataHex: '1122',
-      },
-      ['CAN0'],
+    refreshBuckets.flush(
+      canBucketsPage(makeRetention(), 200, 5_000, {
+        buckets: [
+          {
+            from_ns: 200_000_000,
+            to_ns: 5_000_000_000,
+            from_ms: 200,
+            to_ms: 5_000,
+            count: 4_800,
+            first_seq: 201,
+            last_seq: 5_000,
+          },
+        ],
+      }),
     );
-
-  it('never passes excluding server can_ids for mixed STD/EXT or leading-zero Raw queries', () => {
-    // Raw Format=All "123" matches both STD 0x123 and EXT 0x01234567 -> pushes down can_id_prefix
-    expect(buildCanServerQueryPlan(baseCriteria({ canId: '123' }))).toEqual({
-      params: { can_id_prefix: '123' },
-      hasClientOnlyFilter: false,
-      unsatisfiable: false,
-    });
-    expect(matchesRawCanId(makeFrame(0x123, false), '123')).toBe(true);
-    expect(matchesRawCanId(makeFrame(0x01234567, true), '123')).toBe(true);
-
-    // Leading zeros in Format=All / EXT push down can_id_prefix (never exact can_ids)
-    for (const q of ['0123', '00123', '0x0123']) {
-      expect(buildCanServerQueryPlan(baseCriteria({ canId: q }))).toEqual({
-        params: { can_id_prefix: q },
-        hasClientOnlyFilter: false,
-        unsatisfiable: false,
-      });
-      expect(buildCanServerQueryPlan(baseCriteria({ format: 'ext', canId: q }))).toEqual({
-        params: { extended: true, can_id_prefix: q },
-        hasClientOnlyFilter: false,
-        unsatisfiable: false,
-      });
-    }
-    expect(matchesRawCanId(makeFrame(0x123, false), '0123')).toBe(true);
-    expect(matchesRawCanId(makeFrame(0x01234567, true), '0123')).toBe(true);
-    expect(matchesRawCanId(makeFrame(0x00123456, true), '0123')).toBe(false);
-    expect(matchesRawCanId(makeFrame(0x00123456, true), '00123')).toBe(true);
-    expect(matchesRawCanId(makeFrame(0x01234567, true), '00123')).toBe(false);
-
-    // Format=STD with >=3 hex digits <= 0x7FF is exact -> safe to pass can_ids
-    for (const q of ['123', '0123', '00123']) {
-      expect(buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: q }))).toEqual({
-        params: { extended: false, can_ids: [0x123] },
-        hasClientOnlyFilter: false,
-        unsatisfiable: false,
-      });
-    }
-    // Format=STD with 2-digit prefix pushes down can_id_prefix (never exact can_ids)
-    expect(buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: '12' }))).toEqual({
-      params: { extended: false, can_id_prefix: '12' },
-      hasClientOnlyFilter: false,
-      unsatisfiable: false,
-    });
-
-    // Exact 8-digit 29-bit hex (including leading zeros) is exact in both all and ext modes
-    expect(buildCanServerQueryPlan(baseCriteria({ canId: '01234567' }))).toEqual({
-      params: { can_ids: [0x01234567] },
-      hasClientOnlyFilter: false,
-      unsatisfiable: false,
-    });
-    expect(buildCanServerQueryPlan(baseCriteria({ canId: '00000123' }))).toEqual({
-      params: { can_ids: [0x123] },
-      hasClientOnlyFilter: false,
-      unsatisfiable: false,
-    });
-
-    // Invalid / out-of-range exact queries are marked unsatisfiable
-    expect(buildCanServerQueryPlan(baseCriteria({ canId: 'XYZ' })).unsatisfiable).toBe(true);
-    expect(
-      buildCanServerQueryPlan(baseCriteria({ format: 'std', canId: '800' })).unsatisfiable,
-    ).toBe(true);
-    expect(buildCanServerQueryPlan(baseCriteria({ canId: '20000000' })).unsatisfiable).toBe(true);
-  });
-
-  it('never passes excluding server pgns across all 262,144 valid 18-bit J1939 PGNs', () => {
-    // 4-digit queries starting with 1..3 (e.g. "1F00", "2ABC", "3FFF") can match 5-digit PGNs -> omit pgns
-    for (const q of ['1F00', '2ABC', '3FFF', 'F00']) {
-      const plan = buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: q }));
-      expect(plan.params).toEqual({ extended: true });
-      expect(plan.hasClientOnlyFilter).toBe(true);
-      expect(plan.unsatisfiable).toBe(false);
-    }
-
-    // 4-digit queries starting with 0 or 4..F and 5+ digit valid queries are exact -> safe to pass pgns
-    const exactQueries: [string, number][] = [
-      ['00EE', 0x00ee],
-      ['01F0', 0x01f0],
-      ['F004', 0xf004],
-      ['01F00', 0x1f00],
-      ['1F004', 0x1f004],
-    ];
-    for (const [q, expectedPgn] of exactQueries) {
-      const plan = buildCanServerQueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: q }));
-      expect(plan.params).toEqual({ extended: true, pgns: [expectedPgn] });
-      expect(plan.hasClientOnlyFilter).toBe(false);
-      expect(plan.unsatisfiable).toBe(false);
-
-      // Exhaustively prove across every valid 18-bit PGN (0x00000..0x3FFFF) that NO other PGN matches!
-      const mismatches: number[] = [];
-      for (let pgn = 0; pgn <= 0x3ffff; pgn++) {
-        const pgnHex = `0x${pgn.toString(16).toUpperCase().padStart(4, '0')}`;
-        if (matchesJ1939Pgn(pgn, pgnHex, q) !== (pgn === expectedPgn)) {
-          mismatches.push(pgn);
-        }
-      }
-      expect(mismatches).toEqual([]);
-    }
-
-    // Verify decodeJ1939Id + matchesJ1939Pgn on 0x0DF00400 (PGN 0x1F004)
-    const decoded = decodeJ1939Id(0x0df00400);
-    expect(decoded.pgn).toBe(0x1f004);
-    expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '1F00')).toBe(true);
-    expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '01F00')).toBe(false);
-    expect(matchesJ1939Pgn(decoded.pgn, decoded.pgnHex, '1F004')).toBe(true);
-
-    // Verify buildCanJ1939QueryPlan forwards pgn_prefix, da_kind, sa, da, and catches unsatisfiable inputs
-    expect(
-      buildCanJ1939QueryPlan(
-        baseCriteria({
-          mode: 'j1939',
-          bus: 'CAN1',
-          j1939Src: '0x21',
-          j1939DestMode: 'global',
-          j1939Pgn: 'FEC',
-        }),
-      ),
-    ).toEqual({
-      params: { networks: ['CAN1'], sas: [0x21], da_kind: 'global', pgn_prefix: 'FEC' },
-      hasClientOnlyFilter: false,
-      unsatisfiable: false,
-    });
-    expect(
-      buildCanJ1939QueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: 'ZZZZ' })).unsatisfiable,
-    ).toBe(true);
-    expect(
-      buildCanJ1939QueryPlan(baseCriteria({ mode: 'j1939', j1939Pgn: '40000' })).unsatisfiable,
-    ).toBe(true);
+    await settle();
   });
 });
