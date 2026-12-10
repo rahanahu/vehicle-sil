@@ -48,9 +48,9 @@ jobs:
   #   scoped to `^schema\.` plus the real-launcher GUI tests, skipping linux-gcc-debug.
   # - Only non-GUI scripts (the `non_gui_scripts` allowlist) changed: python plus Windows scoped to
   #   `^(scripts\.|template\.get_tools$)` (configure-only, no C++ build), skipping linux-gcc-debug, gui, gui-server,
-  #   linux-tsan and linux-gcc-control. When scripts/trace-report.py or scripts/benchmark-vtime.py /
-  #   scripts/_benchmark_vtime/*.py changes, linux-gcc-debug and a full Windows build are added with
-  #   `^launch_run\.trace_files$` and/or `^benchmark\.smoke_determinism$`.
+  #   linux-tsan and linux-gcc-control. When scripts/verify.py, scripts/trace-report.py, or
+  #   scripts/benchmark-vtime.py / scripts/_benchmark_vtime/*.py changes, linux-gcc-debug and a full Windows build
+  #   are added (with `^launch_run\.trace_files$` and/or `^benchmark\.smoke_determinism$` for the latter two).
   # - Otherwise: linux-gcc-debug, linux-gcc-control, linux-tsan (the thread sanitizer), Windows and python. The presets
   #   linux-gcc-release and linux-gcc-static and the oldest CMake are added when the pull request changes how
   #   things are built (the `build` list below). Every check that only one preset makes is in linux-gcc-debug
@@ -168,6 +168,9 @@ jobs:
           elif [ "$EVENT" = pull_request ] && [ -n "${files:-}" ] && ! grep -qvE "$non_gui_scripts" <<<"$files"; then
             presets='[]'
             ctest_filter='^(scripts\.|template\.get_tools$)'
+            if grep -qE '^scripts/verify\.py$' <<<"$files"; then
+              presets='["linux-gcc-debug"]'
+            fi
             if grep -qE '^scripts/trace-report\.py$' <<<"$files"; then
               presets='["linux-gcc-debug"]'
               ctest_filter="${ctest_filter}|^launch_run\\.trace_files$"
@@ -920,6 +923,7 @@ jobs:
       - name: Configure, build and test
         env:
           CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
+          PRESETS: ${{ needs.changes.outputs.presets }}
         run: |
           extra=()
           if [ -n "$CTEST_FILTER" ]; then
@@ -927,8 +931,8 @@ jobs:
           else
             extra+=(--cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON)
           fi
-          # Pure Python script/template-fetch checks need no C++ build on Windows; configure only.
-          if [ "$CTEST_FILTER" = '^(scripts\.|template\.get_tools$)' ]; then
+          # Pure Python script/template-fetch checks (not touching scripts/verify.py) need no C++ build on Windows; configure only.
+          if [ "$CTEST_FILTER" = '^(scripts\.|template\.get_tools$)' ] && [ "$PRESETS" = '[]' ]; then
             cmake --preset windows-mingw-release
             extra+=(--no-build)
           fi

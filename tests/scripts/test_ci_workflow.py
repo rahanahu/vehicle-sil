@@ -990,10 +990,18 @@ class ChangesTruthTable(unittest.TestCase):
             (
                 "pure non-GUI scripts and script tests run python plus configure-only Windows scripts/template.get_tools",
                 "pull_request",
-                ["scripts/package.py", "scripts/hotspots.py", "scripts/verify.py", "tests/scripts/test_package.py"],
+                ["scripts/package.py", "scripts/hotspots.py", "tests/scripts/test_package.py"],
                 {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "true",
                  "presets": "[]", "ctest_filter": scripts_filter},
+            ),
+            (
+                "scripts/verify.py escalates to linux-gcc-debug and full Windows build to exercise live configure/build",
+                "pull_request",
+                ["scripts/verify.py", "tests/scripts/test_verify.py"],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "true",
+                 "presets": debug, "ctest_filter": scripts_filter},
             ),
             (
                 "pure scripts/_package/*.py internal modules use the non-GUI scripts fast path",
@@ -1406,6 +1414,7 @@ class ChangesTruthTable(unittest.TestCase):
             "tests/can_log/corpus_prefix_match.json",
             "scripts/trace-report.py",
             "scripts/benchmark-vtime.py",
+            "scripts/verify.py",
             "scripts/verify-gui.py",
             "tools/knowledge/shared_edit.py",
         ]
@@ -1470,8 +1479,10 @@ class ChangesTruthTable(unittest.TestCase):
             "--exclude '^(scripts\\.|template\\.get_tools$|schema\\.files_and_launcher$|can_log\\..*python_unit$)'",
             oldest_run,
         )
-        win_run = next(s for s in JOBS["windows"]["steps"] if s.get("name") == "Configure, build and test")["run"]
-        self.assertIn("CTEST_FILTER\" = '^(scripts\\.|template\\.get_tools$)'", win_run)
+        win_step = next(s for s in JOBS["windows"]["steps"] if s.get("name") == "Configure, build and test")
+        self.assertEqual(win_step["env"]["PRESETS"], "${{ needs.changes.outputs.presets }}")
+        win_run = win_step["run"]
+        self.assertIn("CTEST_FILTER\" = '^(scripts\\.|template\\.get_tools$)' ] && [ \"$PRESETS\" = '[]' ]", win_run)
         self.assertIn("cmake --preset windows-mingw-release", win_run)
         self.assertIn("extra+=(--no-build)", win_run)
 
