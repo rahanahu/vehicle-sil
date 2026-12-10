@@ -2327,3 +2327,52 @@ TEST_CASE(control_hub_availability_resets_on_disconnect_and_reconnect)
 
     hub.set_availability_tap({});
 }
+
+TEST_CASE(control_hub_reconnect_tap_same_incarnation_replacement)
+{
+    Hub hub;
+    std::vector<std::string> disconnects;
+    std::vector<std::string> reconnects;
+    hub.set_disconnect_tap([&](const std::string& participant, const std::string& incarnation) {
+        disconnects.push_back(participant + "/" + incarnation);
+    });
+    hub.set_reconnect_tap([&](const std::string& participant, const std::string& incarnation) {
+        reconnects.push_back(participant + "/" + incarnation);
+    });
+
+    // Initial connection: neither disconnect nor reconnect tap fires.
+    FakePeer engine("Engine", "e1", hub, 256, true);
+    engine.connect();
+    const ConnectionId c1 = engine.connection;
+    CHECK(disconnects.empty());
+    CHECK(reconnects.empty());
+
+    // Direct same-incarnation link replacement (c2 replaces active c1): reconnect_tap fires once,
+    // disconnect_tap does NOT fire (and subsequent agent_disconnected(c1) is ignored).
+    engine.connect();
+    const ConnectionId c2 = engine.connection;
+    CHECK(c2 != c1);
+    CHECK(disconnects.empty());
+    CHECK((reconnects == std::vector<std::string>{"Engine/e1"}));
+    hub.agent_disconnected(c1);
+    CHECK(disconnects.empty());
+    CHECK((reconnects == std::vector<std::string>{"Engine/e1"}));
+
+    // Explicit disconnect followed by same-incarnation reconnect fires disconnect_tap then reconnect_tap.
+    hub.agent_disconnected(c2);
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1"}));
+    engine.connect();
+    CHECK((reconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
+
+    // New incarnation replacing connected e1 fires disconnect_tap for e1, not reconnect_tap.
+    FakePeer engine_v2("Engine", "e2", hub, 256, true);
+    engine_v2.connect();
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
+    CHECK((reconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
+
+    // Clearing the tap stops notifications.
+    hub.set_reconnect_tap({});
+    hub.set_disconnect_tap({});
+    engine_v2.connect();
+    CHECK((reconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
+}

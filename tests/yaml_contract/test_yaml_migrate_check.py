@@ -1177,6 +1177,72 @@ class TestYamlMigrateCheck(unittest.TestCase):
         self.assertEqual(by_path["sections[1].collapsed"].category, "new_error")
         self.assertIn("Write true", by_path["sections[1].collapsed"].fix)
 
+    def test_scenario_and_template_availability_boolean_words(self) -> None:
+        # Scenario: YAML 1.1 boolean words and non-strings in availability must guide active/inactive/unknown,
+        # never "Write true" / "Write false".
+        scen_text = (
+            "vehicle_sil_scenario: 2\n"
+            "params: { expected_avail: active }\n"
+            "steps:\n"
+            "  - expect:\n"
+            "      Aux.lever_pos: { availability: active }\n"
+            "      Aux.valve_cmd: { availability: \"${expected_avail}\" }\n"
+            "  - expect:\n"
+            "      Aux.a: { availability: on }\n"
+            "      Aux.b: { availability: OFF }\n"
+            "      Aux.c: { availability: yes }\n"
+            "      Aux.d: { availability: no }\n"
+            "      Aux.e: { availability: true }\n"
+            "      Aux.f: { availability: 1 }\n"
+            "  - wait_until:\n"
+            "      Aux.g: { availability: No }\n"
+            "    timeout_ms: 100\n"
+        )
+        kind, findings, _ = ymc.inspect_yaml_text(scen_text, file_display="avail.yaml")
+        self.assertEqual(kind, "scenario")
+        by_path = {f.path: f for f in findings}
+        expected_paths = {
+            'steps[1].expect["Aux.a"].availability',
+            'steps[1].expect["Aux.b"].availability',
+            'steps[1].expect["Aux.c"].availability',
+            'steps[1].expect["Aux.d"].availability',
+            'steps[1].expect["Aux.e"].availability',
+            'steps[1].expect["Aux.f"].availability',
+            'steps[2].wait_until["Aux.g"].availability',
+        }
+        self.assertEqual(set(by_path), expected_paths, findings)
+        for path in expected_paths:
+            f = by_path[path]
+            self.assertEqual(f.category, "new_error", f)
+            self.assertIn("scenario-value", f.proposed)
+            self.assertIn('Write "active", "inactive", or "unknown"', f.fix)
+            self.assertNotIn("Write true", f.fix)
+            self.assertNotIn("Write false", f.fix)
+
+        # Template: same availability guidance applies.
+        tpl_text = (
+            "vehicle_sil_scenario_template: 2\n"
+            "steps:\n"
+            "  - expect:\n"
+            "      Aux.a: { availability: on }\n"
+            "  - wait_until:\n"
+            "      Aux.b: { availability: false }\n"
+            "    timeout_ms: 50\n"
+        )
+        tkind, tfindings, _ = ymc.inspect_yaml_text(tpl_text, file_display="avail_tpl.yaml")
+        self.assertEqual(tkind, "template")
+        tby_path = {f.path: f for f in tfindings}
+        self.assertEqual(
+            set(tby_path),
+            {'steps[0].expect["Aux.a"].availability', 'steps[1].wait_until["Aux.b"].availability'},
+            tfindings,
+        )
+        for f in tby_path.values():
+            self.assertEqual(f.category, "new_error", f)
+            self.assertIn('Write "active", "inactive", or "unknown"', f.fix)
+            self.assertNotIn("Write true", f.fix)
+            self.assertNotIn("Write false", f.fix)
+
     def test_missing_pyyaml_error_includes_unified_tools_and_source_guidance(self) -> None:
         py_root = TOOLS_DIR.parent / "python"
         if str(py_root) not in sys.path:

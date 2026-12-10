@@ -502,6 +502,10 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
         entry.last_availability_time.reset();
         entry.availability_since.clear();
         for_subscribers(hello.participant, [&](Subscription& s) { s.drop_values(hello.participant); });
+        if (reconnect_tap_)
+        {
+            reconnect_tap_(hello.participant, hello.incarnation);
+        }
         if (hello.open_seqs)
         {
             // The same process again: what it no longer holds will not report a result.
@@ -926,6 +930,12 @@ void Hub::set_disconnect_tap(DisconnectTap tap)
 {
     const std::lock_guard lock(mutex_);
     disconnect_tap_ = std::move(tap);
+}
+
+void Hub::set_reconnect_tap(ReconnectTap tap)
+{
+    const std::lock_guard lock(mutex_);
+    reconnect_tap_ = std::move(tap);
 }
 
 void Hub::agent_events(ConnectionId id, const std::vector<Event>& events, std::uint64_t agent_dropped)
