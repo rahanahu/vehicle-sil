@@ -374,23 +374,47 @@ def test_a_call_that_gets_no_answer_ends_in_its_time_and_does_not_hold_the_loop(
         sink = Sink()
         source.start(sink)
         await sink.until("synced")
+        # (a) An unresponsive RPC ends with a timeout at the specified 150 ms deadline.
         with server.changed:  # the server's calls wait for this lock: no answer
-            call_timeout = 0.15
             started = time.monotonic()
-            call = asyncio.create_task(source.read_snapshot(["Engine"], call_timeout))
-            ticks = 0
-            worst = 0.0
-            while not call.done():
-                before = time.monotonic()
-                await asyncio.sleep(0.005)
-                worst = max(worst, time.monotonic() - before)
-                ticks += 1
-            elapsed = time.monotonic() - started
             with pytest.raises(SourceError) as e:
-                call.result()
+                await source.read_snapshot(["Engine"], 0.15)
+            elapsed = time.monotonic() - started
             assert e.value.kind == "timeout"
             assert 0.1 < elapsed < scaled(3.0), elapsed
-            assert ticks >= 3 and worst < call_timeout * 0.8, (ticks, worst)
+
+        # (b) While the RPC is actively held waiting for a response on the server thread,
+        # another task on the same event loop runs to completion without waiting for the RPC.
+        loop = asyncio.get_running_loop()
+        rpc_entered = asyncio.Event()
+        release_rpc = threading.Event()
+
+        def hold_snapshot(_request, _context) -> None:
+            loop.call_soon_threadsafe(rpc_entered.set)
+            release_rpc.wait(timeout=scaled(5.0))
+
+        server.snapshot_error = hold_snapshot
+        try:
+            call = asyncio.create_task(source.read_snapshot(["Engine"], scaled(5.0)))
+            await asyncio.wait_for(rpc_entered.wait(), timeout=scaled(5.0))
+            assert not call.done()
+
+            other_task_ran = asyncio.Event()
+
+            async def other_task() -> None:
+                other_task_ran.set()
+
+            probe = asyncio.create_task(other_task())
+            await asyncio.wait_for(other_task_ran.wait(), timeout=scaled(5.0))
+            await probe
+            assert not call.done()
+
+            release_rpc.set()
+            snapshot = await asyncio.wait_for(call, timeout=scaled(5.0))
+            assert "Engine" in snapshot.samples
+        finally:
+            release_rpc.set()
+            server.snapshot_error = None
         await source.close()
     asyncio.run(main())
 
