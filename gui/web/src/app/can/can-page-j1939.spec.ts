@@ -1892,4 +1892,275 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
       detailSpy.mockRestore();
     });
   });
+
+  describe('single-frame Raw -> J1939 switch seq matching', () => {
+    const sfRetention = canRetention({
+      total_frames: 301,
+      oldest_seq: 1,
+      latest_seq: 301,
+      oldest_ms: 100,
+      latest_ms: 100,
+    });
+    const raw301 = {
+      seq: 301,
+      at_ns: 100_000_000,
+      at_ms: 100,
+      network: 'CAN1',
+      id: 0x18feca21,
+      id_hex: '0x18FECA21',
+      extended: true,
+      dlc: 8,
+      data: '00FF000000000000',
+      rtr: false,
+      fd: false,
+      j1939: {
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        pdu1: false,
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: null,
+        da_hex: null,
+        da_kind: 'none' as const,
+        priority: 6,
+      },
+    };
+    const makeSingleJ1939 = (seq: number, pgn: number, pgnHex: string, sa: number, saHex: string) =>
+      canJ1939Message({
+        seq,
+        first_seq: seq,
+        last_seq: seq,
+        at_ns: 100_000_000,
+        at_ms: 100,
+        started_at_ns: 100_000_000,
+        started_at_ms: 100,
+        network: 'CAN1',
+        transport: 'single',
+        pgn,
+        pgn_hex: pgnHex,
+        sa,
+        sa_hex: saHex,
+        da: null,
+        da_hex: null,
+        da_kind: 'none',
+        data: '00FF000000000000',
+      });
+    const page1Items = Array.from({ length: 250 }, (_, idx) =>
+      makeSingleJ1939(idx + 1, 0xfeee, '0xFEEE', 0x10, '0x10'),
+    );
+    const msg301 = makeSingleJ1939(301, 0xfeca, '0xFECA', 0x21, '0x21');
+
+    const setupSingleFrameReplay = async (runId: string) => {
+      queryParams$.next(convertToParamMap({ timeline: `api/timeline/${runId}`, mode: 'raw' }));
+      await settle();
+
+      for (const req of httpMock.match('api/can-codecs')) {
+        req.flush(
+          harness.codecListPayload([
+            {
+              id: 'j1939-can1-sf',
+              network: 'CAN1',
+              filename: 'j1939.yaml',
+              format: 'yaml',
+              source_kind: 'file',
+              file: 'j1939.yaml',
+              message_count: 2,
+              raw_count: 0,
+              j1939_count: 2,
+            },
+          ]),
+        );
+      }
+      httpMock.expectOne(`api/timeline/${runId}`).flush({
+        vehicle_sil_timeline: 2,
+        run_id: runId,
+        scenario: { name: 'Single-frame 301', status: 'passed' },
+        recorded_to_ms: 100,
+        can_networks: ['CAN1'],
+        can_frames: [],
+        can_log: { format: 1, ...sfRetention },
+      });
+      await settle();
+
+      httpMock
+        .expectOne(`api/runs/${runId}/can/summary`)
+        .flush(canSummaryResponse(sfRetention, [canNetSummary('CAN1', 301)]));
+      await settle();
+
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/buckets`))) {
+        req.flush(canBucketsPage(sfRetention, 100, 100));
+      }
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/frames`))) {
+        req.flush(canFramesPage(sfRetention, { items: [raw301] }));
+      }
+      for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+        req.flush({ results: [] });
+      }
+      await settle();
+    };
+
+    const switchFromRaw301 = async (
+      runId: string,
+      j1939Items: readonly CanJ1939MessageItem[],
+      hasMore: boolean,
+    ) => {
+      const row301 = harness
+        .el()
+        .querySelector<HTMLElement>('[data-testid="can-row"][data-seq="301"]');
+      expect(row301).not.toBeNull();
+      row301!.click();
+      await settle();
+      for (const req of httpMock.match('api/can-codecs/decode')) {
+        if (!req.cancelled) {
+          req.flush({
+            kind: 'raw',
+            network: 'CAN1',
+            matched: false,
+            status: 'unmatched',
+            transfer_status: null,
+            source_id: null,
+            filename: null,
+            definition: null,
+            payload_length: 8,
+            expected_length: null,
+            reason: null,
+            signals: [],
+          });
+        }
+      }
+      await settle();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+
+      for (let round = 0; round < 3; round++) {
+        for (const req of httpMock.match((r) =>
+          r.url.startsWith(`api/runs/${runId}/can/buckets`),
+        )) {
+          req.flush(canBucketsPage(sfRetention, 100, 100));
+        }
+        for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+          if (!req.cancelled) {
+            req.flush({
+              results: req.request.body.items.map(() => ({
+                status: 'unmatched',
+                transfer_status: null,
+                source_id: null,
+                message_name: null,
+                total_signals: 0,
+                error_count: 0,
+                signals: [],
+              })),
+            });
+          }
+        }
+        const listReqs = httpMock.match((r) =>
+          r.url.startsWith(`api/runs/${runId}/can/j1939/messages?`),
+        );
+        if (listReqs.length === 0) break;
+        for (const req of listReqs) {
+          const isBackward = req.request.url.includes('before_ms=');
+          req.flush(
+            canFramesPage(sfRetention, {
+              items: isBackward ? [] : j1939Items,
+              has_more: isBackward ? false : hasMore,
+              cursor_seq:
+                isBackward || !hasMore ? null : (j1939Items[j1939Items.length - 1]?.seq ?? null),
+              cursor_at_ns: isBackward || !hasMore ? null : 100_000_000,
+              skipped_non_j1939_frames: 0,
+            }),
+          );
+        }
+        await settle();
+      }
+      for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+        if (!req.cancelled) {
+          req.flush({
+            results: req.request.body.items.map(() => ({
+              status: 'unmatched',
+              transfer_status: null,
+              source_id: null,
+              message_name: null,
+              total_signals: 0,
+              error_count: 0,
+              signals: [],
+            })),
+          });
+        }
+      }
+      await settle();
+    };
+
+    it('leaves Inspector unselected when switching from #301 and loaded J1939 page 1 only has #1..#250 (hasNewer=true)', async () => {
+      const runId = 'run-sf-301-miss';
+      await setupSingleFrameReplay(runId);
+
+      await switchFromRaw301(runId, page1Items, true);
+
+      expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('true');
+      expect(byId('can-inspector')).toBeNull();
+    });
+
+    it('selects #301 when #301 is present in the loaded J1939 page', async () => {
+      const runId = 'run-sf-301-hit';
+      await setupSingleFrameReplay(runId);
+
+      await switchFromRaw301(runId, [...page1Items.slice(240), msg301], false);
+
+      httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/301`).flush({
+        retention: sfRetention,
+        networks: ['CAN1'],
+        found: true,
+        evicted: false,
+        partial_frames_evicted: false,
+        message: msg301,
+        frames: [
+          {
+            frame: raw301,
+            role: 'single',
+            tp_seq: null,
+            retransmit: false,
+            conflicting: false,
+            bad_packet: false,
+            from_responder: false,
+            direction: 'initiator',
+          },
+        ],
+      });
+      for (const req of httpMock.match('api/can-codecs/decode')) {
+        if (!req.cancelled) {
+          req.flush({
+            kind: 'j1939',
+            network: 'CAN1',
+            matched: false,
+            status: 'unmatched',
+            transfer_status: null,
+            source_id: null,
+            filename: null,
+            definition: null,
+            payload_length: 8,
+            expected_length: null,
+            reason: null,
+            signals: [],
+          });
+        }
+      }
+      await settle();
+
+      expect(byId('can-inspector')?.getAttribute('data-inspector-kind')).toBe('j1939-message');
+      expect(byId('inspector-pgn')?.textContent).toContain('0xFECA');
+      expect(byId('inspector-sa')?.textContent).toContain('0x21');
+    });
+
+    it('leaves Inspector unselected when loaded page has another row with same timestamp, PGN, and SA but different seq', async () => {
+      const runId = 'run-sf-301-same-fields-diff-seq';
+      await setupSingleFrameReplay(runId);
+
+      const otherSeqSameFields = makeSingleJ1939(302, 0xfeca, '0xFECA', 0x21, '0x21');
+      await switchFromRaw301(runId, [otherSeqSameFields], false);
+
+      expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('true');
+      expect(byId('can-inspector')).toBeNull();
+    });
+  });
 });

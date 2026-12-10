@@ -68,7 +68,7 @@ export interface CanJ1939FocusMatch {
 /** Raw フレームから再構成済み J1939 メッセージへ切り替える際の優先一致条件。 */
 export interface CanJ1939SwitchPreference {
   readonly network: string;
-  readonly seq?: number;
+  readonly seq?: number | null;
   readonly pgn?: number | null;
   readonly sa?: number | null;
   readonly da?: number | null;
@@ -460,16 +460,17 @@ export function findNearestJ1939MessageMatch(
  * Raw CAN インスペクターから再構成済み J1939 タブへ切り替えた際に、元の 29-bit フレームに
  * 対応する再構成済み J1939 メッセージ候補を解決する。
  *
- * 1. 同一バス上で `first_seq <= seq <= last_seq` を満たす候補を集める。
+ * 1. `preference.seq` が指定されている場合は、`seq` ベースの一致のみを許可する:
+ *    - 同一バス上で `first_seq <= seq <= last_seq` を満たす候補を集める（非 TP フレームは単一フレーム行のみ）。
  *    - `first_seq === seq` または `last_seq === seq` が 1 件に一意一致すれば即確定する
  *      （単一フレーム・RTS/BAM 開始・EOMA/最終 DT など）。
  *    - 複数転送が重複する区間やマルチパケットの中間 `seq` は `ambiguous` を返し、
  *      呼び出し元が詳細 API の構成フレーム `seq` で所属転送を確定できるようにする
  *      （CTS/EndOfMsgACK は SA/DA が反転するため、Raw SA/DA スコアで推測しない）。
- * 2. TP フレームで `seq` がどの候補の `[first_seq, last_seq]` にも入らない場合は
- *    別転送への誤選択を防ぐため `none` を返す。
- * 3. 非 TP フレームで `seq` 一致がない場合（モックや seq 体系差など）は同一バス内の
- *    `targetMs` 最寄り行から PGN・SA・DA の一致度でタイブレークする。別バスへは誤フォールバックしない。
+ *    - 一致候補が 0 件の場合（未読込ページや別観測）は、同時刻・同一 PGN/SA の別行へ
+ *      誤選択しないよう `none` を返す。
+ * 2. `preference.seq` が未指定（`undefined` / `null`）の場合のみ、同一バス内の `targetMs` 最寄り行から
+ *    PGN・SA・DA の一致度でタイブレークする。別バスへは誤フォールバックしない。
  */
 export function resolveJ1939MessageForSwitch(
   messages: readonly CanJ1939MessageItem[],
@@ -483,19 +484,14 @@ export function resolveJ1939MessageForSwitch(
 ): CanJ1939SwitchResolution {
   if (messages.length === 0) return { kind: 'none' };
 
-  if (preference.seq !== undefined && Number.isFinite(preference.seq)) {
+  if (typeof preference.seq === 'number' && Number.isFinite(preference.seq)) {
     const rawSeq = preference.seq;
     const seqCandidates: number[] = [];
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
       if (msg.network !== preference.network) continue;
       if (rawSeq < msg.first_seq || rawSeq > msg.last_seq) continue;
-      if (
-        preference.isTpFrame === false &&
-        msg.transport !== 'single' &&
-        msg.first_seq < rawSeq &&
-        rawSeq < msg.last_seq
-      ) {
+      if (preference.isTpFrame === false && msg.transport !== 'single') {
         continue;
       }
       seqCandidates.push(i);
@@ -512,9 +508,7 @@ export function resolveJ1939MessageForSwitch(
       }
       return { kind: 'ambiguous', candidateIndices: seqCandidates };
     }
-    if (preference.isTpFrame === true) {
-      return { kind: 'none' };
-    }
+    return { kind: 'none' };
   }
 
   if (targetMs === null || !Number.isFinite(targetMs)) return { kind: 'none' };
@@ -543,7 +537,6 @@ export function resolveJ1939MessageForSwitch(
 
   const scoreMessage = (msg: CanJ1939MessageItem): number => {
     let score = 0;
-    if (preference.seq !== undefined && msg.seq === preference.seq) score += 8;
     if (preference.isTpFrame) {
       if (msg.transport !== 'single') score += 4;
       if (
@@ -620,7 +613,7 @@ export function findJ1939MessageIndexForSwitch(
 
   const rawSeq = preference.seq;
   if (constituentSeqsByMessageSeq !== undefined) {
-    if (rawSeq === undefined || !Number.isFinite(rawSeq)) return null;
+    if (typeof rawSeq !== 'number' || !Number.isFinite(rawSeq)) return null;
     const owners = resolution.candidateIndices.filter(
       (idx) => constituentSeqsByMessageSeq.get(messages[idx].seq)?.has(rawSeq) === true,
     );
