@@ -1,6 +1,7 @@
 import {
   hasRange,
   isWriteError,
+  missingVariables,
   normalizeNumberText,
   parseVariableNumber,
   sameCondition,
@@ -8,7 +9,7 @@ import {
   valueCondition,
   writeBlock,
 } from './variable-state';
-import { VariableInfo } from './variables';
+import { VariableInfo, VariablesState } from './variables';
 
 const info = (fields: Partial<VariableInfo>): VariableInfo => ({
   name: 'x',
@@ -231,5 +232,45 @@ describe('the condition of a value and whether it can be written', () => {
     ).toEqual({
       problem: 'invalid-range',
     });
+  });
+
+  it('reports missingVariables only once the run catalog is authoritative and never flags availability=unknown', () => {
+    const pumpVar = info({ name: 'pump.actual_output', role: 'output', writable: false });
+    const baseState: VariablesState = {
+      session: 'run-1',
+      status: 'ready',
+      reason: null,
+      peers: [{ name: 'Pump', connected: true, variables: [pumpVar] }],
+      peersOmitted: 0,
+      variablesOmitted: 0,
+      availability: new Map([['Pump', new Map([['pump.actual_output', 'unknown']])]]),
+    };
+
+    const typoRefs = [
+      { peer: 'Pump', name: 'pump.actual_outpu' },
+      { peer: 'Pump', name: 'pump.actual_output' },
+      { peer: 'Pump', name: 'pump.actual_outpu' },
+    ];
+
+    // Not authoritative yet -> never warn during startup, connection wait, off, or failed
+    for (const status of ['unknown', 'connecting', 'off', 'failed'] as const) {
+      expect(missingVariables(typoRefs, { ...baseState, status })).toEqual([]);
+    }
+
+    // Authoritative ready catalog: flags deduplicated typo, never flags known variable with availability='unknown'
+    expect(missingVariables(typoRefs, baseState)).toEqual(['Pump.pump.actual_outpu']);
+    expect(missingVariables([{ peer: 'Pump', name: 'pump.actual_output' }], baseState)).toEqual([]);
+
+    // Authoritative ended catalog also flags typos, including misspelled peer names
+    expect(
+      missingVariables([{ peer: 'Pum', name: 'pump.actual_output' }], {
+        ...baseState,
+        status: 'ended',
+      }),
+    ).toEqual(['Pum.pump.actual_output']);
+
+    // Truncated server catalog -> do not emit false positives
+    expect(missingVariables(typoRefs, { ...baseState, peersOmitted: 1 })).toEqual([]);
+    expect(missingVariables(typoRefs, { ...baseState, variablesOmitted: 1 })).toEqual([]);
   });
 });

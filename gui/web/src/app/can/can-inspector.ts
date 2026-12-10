@@ -796,6 +796,24 @@ export interface SelectedLatestMeta {
               }
             }
           </p>
+          @if (showJ1939TabGuidance()) {
+            <div class="j1939-guidance" role="note" data-testid="inspector-j1939-decode-guidance">
+              <p class="j1939-guidance-text" i18n="@@canInspectorJ1939DecodeGuidance">
+                このバス（{{ selectedBusName() }}）には J1939 定義（{{ j1939CodecCountForBus() }}
+                件）が登録されています。Raw CAN タブは Raw CAN 定義のみを照合するため、PGN
+                照合・多重化・TP 再構成を含むデコードは J1939 タブで確認してください。
+              </p>
+              <button
+                type="button"
+                class="tool-btn"
+                data-testid="inspector-switch-j1939"
+                (click)="switchMode.emit('j1939')"
+                i18n="@@canInspectorSwitchToJ1939Btn"
+              >
+                J1939 タブへ切替
+              </button>
+            </div>
+          }
         }
       </div>
     </ng-template>
@@ -1200,6 +1218,24 @@ export interface SelectedLatestMeta {
     .sig-raw-hex {
       display: block;
     }
+
+    .j1939-guidance {
+      display: grid;
+      justify-items: start;
+      gap: 6px;
+      margin-block-start: 6px;
+      padding: 6px 8px;
+      border: 1px solid var(--b);
+      border-radius: var(--r);
+      background: var(--mat-sys-surface-container-low);
+    }
+
+    .j1939-guidance-text {
+      margin: 0;
+      font: var(--mat-sys-body-small);
+      color: var(--mat-sys-on-surface);
+      overflow-wrap: anywhere;
+    }
   `,
 })
 export class CanInspector {
@@ -1214,6 +1250,7 @@ export class CanInspector {
   readonly decodeLoading = input(false);
   readonly decodeError = input<string | null>(null);
   readonly codecCountForBus = input(0);
+  readonly j1939CodecCountForBus = input(0);
   readonly timelineUrl = input<string | null>(null);
   readonly canOpenInRunTimeline = input(false);
   readonly standaloneTimelineHref = input<string | null>(null);
@@ -1221,6 +1258,7 @@ export class CanInspector {
   readonly closeInspector = output<void>();
   readonly openTimelineAt = output<number | null>();
   readonly jumpToRawFrame = output<CanJ1939ConstituentFrame>();
+  readonly switchMode = output<CanTraceMode>();
 
   protected readonly formatTime = formatTimeMs;
   protected readonly formatDelta = formatDeltaMs;
@@ -1288,6 +1326,15 @@ export class CanInspector {
   protected readonly hasDecodedSignals = computed(() => {
     const res = this.decodedResult();
     return res !== null && res.signals.length > 0;
+  });
+
+  /** Raw CAN モードで 29-bit 拡張フレームが未一致かつ同一バスに J1939 定義がある場合のみ J1939 タブ誘導を出す。 */
+  protected readonly showJ1939TabGuidance = computed(() => {
+    if (this.mode() !== 'raw') return false;
+    if (this.decodeResult()?.status !== 'unmatched') return false;
+    if (this.j1939CodecCountForBus() <= 0) return false;
+    const f = this.frame();
+    return f !== null && f.extended && !f.rtr && !f.fd;
   });
 
   protected j1939ReferenceHint(): string {

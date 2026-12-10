@@ -93,6 +93,7 @@ import {
   CanCompareRole,
   CanReplayFault,
   CanReplayLoader,
+  FOCUS_NEAREST_MAX_DISTANCE_MS,
   activeFaultsAt,
   buildStandaloneTimelineUrl,
   findNearestFrameMatch,
@@ -523,31 +524,83 @@ export class CanPage {
     Math.max(0, this.filteredFrames().length - this.renderedFrames().length),
   );
 
-  /** フォーカス時刻（`?at=<ms>`）に最も近い一致フレーム集合。 */
+  /** フォーカス時刻（`?at=<ms>`）に最も近い一致フレーム集合（遠距離フレームへの誤ジャンプを抑止）。 */
   protected readonly focusMatch = computed(() =>
     this.isReplay()
-      ? findNearestFrameMatch(
-          this.filteredFrames(),
-          this.focusAtMs(),
-          this.isServerReplay()
+      ? findNearestFrameMatch(this.filteredFrames(), this.focusAtMs(), {
+          ...(this.isServerReplay()
             ? { hasOlder: this.hasServerOlder(), hasNewer: this.hasServerNewer() }
-            : undefined,
-        )
+            : {}),
+          maxDistanceMs: FOCUS_NEAREST_MAX_DISTANCE_MS,
+        })
       : null,
   );
 
-  /** 再構成済み J1939 トレースでフォーカス時刻（`?at=<ms>`）に最も近いメッセージ集合。 */
+  /** 再構成済み J1939 トレースでフォーカス時刻（`?at=<ms>`）に最も近いメッセージ集合（遠距離メッセージへの誤ジャンプを抑止）。 */
   protected readonly focusJ1939Match = computed(() =>
     this.isReplay() && this.useReconstructedJ1939()
-      ? findNearestJ1939MessageMatch(
-          this.renderedJ1939Messages(),
-          this.focusAtMs(),
-          this.isServerReplay()
+      ? findNearestJ1939MessageMatch(this.renderedJ1939Messages(), this.focusAtMs(), {
+          ...(this.isServerReplay()
             ? { hasOlder: this.hasServerOlder(), hasNewer: this.hasServerNewer() }
-            : undefined,
-        )
+            : {}),
+          maxDistanceMs: FOCUS_NEAREST_MAX_DISTANCE_MS,
+        })
       : null,
   );
+
+  /** リプレイのフォーカス時刻付近に一致するフレーム／J1939 メッセージが存在しないか（未読込ページ外は除外）。 */
+  protected readonly focusNoMatch = computed<boolean>(() => {
+    if (!this.isReplay() || this.viewKind() !== 'trace') return false;
+    const targetMs = this.focusAtMs();
+    if (targetMs === null) return false;
+    if (
+      this.replayLoading() ||
+      this.replayError() !== null ||
+      this.replayModel() === null ||
+      this.isTraceQueryLoading() ||
+      this.replayRecordingState() === 'not-recorded' ||
+      this.replayRecordingState() === 'empty' ||
+      this.localSidecarUnread() !== null
+    ) {
+      return false;
+    }
+    const hasOlder = this.isServerReplay() && this.hasServerOlder();
+    const hasNewer = this.isServerReplay() && this.hasServerNewer();
+    if (this.useReconstructedJ1939()) {
+      if (this.j1939Error() !== null || this.focusJ1939Match() !== null) return false;
+      const msgs = this.renderedJ1939Messages();
+      if (msgs.length === 0) return false;
+      if (hasOlder && Number.isFinite(msgs[0].at_ms) && targetMs < msgs[0].at_ms - 1e-9) {
+        return false;
+      }
+      const last = msgs[msgs.length - 1];
+      if (hasNewer && Number.isFinite(last.at_ms) && targetMs > last.at_ms + 1e-9) {
+        return false;
+      }
+      return true;
+    }
+    if (this.rawQueryError() !== null || this.focusMatch() !== null) return false;
+    const frames = this.filteredFrames();
+    if (frames.length === 0) return false;
+    let firstAt: number | null = null;
+    let lastAt: number | null = null;
+    for (const f of frames) {
+      if (f.atMs !== null && Number.isFinite(f.atMs)) {
+        firstAt = f.atMs;
+        break;
+      }
+    }
+    for (let i = frames.length - 1; i >= 0; i--) {
+      const at = frames[i].atMs;
+      if (at !== null && Number.isFinite(at)) {
+        lastAt = at;
+        break;
+      }
+    }
+    if (hasOlder && firstAt !== null && targetMs < firstAt - 1e-9) return false;
+    if (hasNewer && lastAt !== null && targetMs > lastAt + 1e-9) return false;
+    return true;
+  });
 
   /** リプレイタイムラインに含まれる通信障害一覧。 */
   protected readonly replayFaults = computed<readonly CanReplayFault[]>(() =>
@@ -983,6 +1036,7 @@ export class CanPage {
   protected readonly exportRecordingTitle = this.codecExport.exportRecordingTitle;
   protected readonly activeConfigFile = this.codecExport.activeConfigFile;
   protected readonly selectedBusCodecCount = this.codecExport.selectedBusCodecCount;
+  protected readonly selectedBusJ1939CodecCount = this.codecExport.selectedBusJ1939CodecCount;
 
   protected readonly formatTime = formatTimeMs;
   protected readonly formatDelta = formatDeltaMs;
@@ -1077,6 +1131,28 @@ export class CanPage {
     }
     this.mode.set(next);
     this.replaySync.clearIncompatibleSelectionForMode(next);
+  }
+
+  protected switchModeFromInspector(next: CanTraceMode): void {
+    const selected = this.selectedFrame();
+    const atMs = selected?.atMs ?? null;
+    const isTpFrame =
+      selected?.j1939 !== null &&
+      selected?.j1939 !== undefined &&
+      (selected.j1939.pgn === 0xec00 || selected.j1939.pgn === 0xeb00);
+    if (next === 'j1939' && this.viewKind() === 'latest' && isTpFrame) {
+      this.viewKind.set('trace');
+    }
+    this.setMode(next);
+    if (
+      next === 'j1939' &&
+      this.viewKind() === 'trace' &&
+      this.isReplay() &&
+      atMs !== null &&
+      Number.isFinite(atMs)
+    ) {
+      this.replaySync.focusAtTime(atMs);
+    }
   }
 
   protected openFilePicker(): void {

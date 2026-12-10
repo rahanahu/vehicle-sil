@@ -1,4 +1,10 @@
-import type { VariableInfo, VariableReading, VariablesStatus } from './variables';
+import type {
+  VariableInfo,
+  VariableReading,
+  VariableRef,
+  VariablesState,
+  VariablesStatus,
+} from './variables';
 
 // Pure functions that decide the current state of one variable, and their shapes. A screen widget (slider, lamp and
 // so on) reads these shapes to know how to show the value, whether it can write, and what became of a write.
@@ -247,6 +253,44 @@ export function parseVariableNumber(
   const trimmed = normalizeNumberText(text);
   const value = trimmed === '' ? Number.NaN : Number(trimmed);
   return validateVariableNumber(info, value);
+}
+
+/**
+ * Returns deduplicated `"Peer.name"` identifiers for any `refs` absent from an authoritative,
+ * non-truncated run variable catalog (`status` is `'ready'` or `'ended'`).
+ *
+ * Returns `[]` while connecting, idle/off, failed, switching runs, or when the server omitted
+ * peers/variables, and never treats a known variable with `availability === 'unknown'` as missing.
+ */
+export function missingVariables(
+  refs: readonly VariableRef[],
+  state: Pick<VariablesState, 'status' | 'peers' | 'peersOmitted' | 'variablesOmitted'>,
+): string[] {
+  if (refs.length === 0) return [];
+  if (state.status !== 'ready' && state.status !== 'ended') return [];
+  if (state.peersOmitted > 0 || state.variablesOmitted > 0) return [];
+  const byPeer = new Map<string, Set<string>>();
+  for (const peer of state.peers) {
+    let names = byPeer.get(peer.name);
+    if (!names) {
+      names = new Set<string>();
+      byPeer.set(peer.name, names);
+    }
+    for (const variable of peer.variables) {
+      names.add(variable.name);
+    }
+  }
+  const missing: string[] = [];
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    if (byPeer.get(ref.peer)?.has(ref.name)) continue;
+    const full = `${ref.peer}.${ref.name}`;
+    if (!seen.has(full)) {
+      seen.add(full);
+      missing.push(full);
+    }
+  }
+  return missing;
 }
 
 /**

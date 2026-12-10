@@ -2669,4 +2669,366 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
     expect(byId('can-inspector')).toBeNull();
     expect(byId('can-fault-banner')?.getAttribute('data-tap-asymmetry')).toBe('true');
   });
+
+  it('preserves J1939 tab and inspected 800 ms virtual time across Before/After switches without jumping to ~100 ms when target has no matching frame', async () => {
+    const navSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    const afterRetention = canRetention({
+      max_bytes: 1_048_576,
+      retained_bytes: 8_192,
+      chunk_count: 1,
+      total_frames: 20,
+      oldest_ms: 0,
+      latest_ms: 900,
+    });
+    const beforeShortRetention = canRetention({
+      max_bytes: 1_048_576,
+      retained_bytes: 2_048,
+      chunk_count: 1,
+      total_frames: 4,
+      oldest_ms: 0,
+      latest_ms: 100,
+    });
+    const afterDoc = canTimelineDoc({
+      recorded_to_ms: 900,
+      can_log: { format: 1, ...afterRetention },
+      can_frames: [],
+      scenario: {
+        name: 'recovery',
+        file: 'scenarios/recovery.yaml',
+        status: 'failed',
+        over_at_ms: 810,
+      },
+    });
+    const beforeShortDoc = canTimelineDoc({
+      recorded_to_ms: 100,
+      can_log: { format: 1, ...beforeShortRetention },
+      can_frames: [],
+      scenario: {
+        name: 'recovery',
+        file: 'scenarios/recovery.yaml',
+        status: 'passed',
+        over_at_ms: 100,
+      },
+    });
+    const mkMsg = (seq: number, atMs: number, data: string) =>
+      canJ1939Message({
+        seq,
+        first_seq: seq,
+        last_seq: seq,
+        at_ns: atMs * 1_000_000,
+        at_ms: atMs,
+        started_at_ns: atMs * 1_000_000,
+        started_at_ms: atMs,
+        network: 'J1939_CAN',
+        transport: 'single' as const,
+        status: 'complete' as const,
+        priority: 6,
+        pgn: 0xfeee,
+        pgn_hex: '0xFEEE',
+        da_kind: 'none' as const,
+        length: 8,
+        expected_length: 8,
+        data,
+      });
+
+    // 1. Open After at failure time 810 ms (Raw CAN tab)
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-after-810',
+        compare: 'api/timeline/run-before-short',
+        compareRole: 'after',
+        at: '810',
+      }),
+    );
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-after-810').flush(JSON.stringify(afterDoc));
+    await settle();
+    httpMock
+      .expectOne('api/runs/run-after-810/can/summary')
+      .flush(canSummaryResponse(afterRetention, [canNetSummary('J1939_CAN', 20)]));
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-after-810/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush(canBucketsPage(afterRetention, 0, 900));
+      } else {
+        req.flush(
+          canFramesPage(afterRetention, {
+            networks: ['J1939_CAN'],
+            items: [
+              {
+                seq: 18,
+                at_ns: 800_000_000,
+                at_ms: 800,
+                network: 'J1939_CAN',
+                id: 0x18feee00,
+                id_hex: '0x18FEEE00',
+                extended: true,
+                dlc: 8,
+                data: '5000000000000000',
+                rtr: false,
+                fd: false,
+                j1939: null,
+              },
+              {
+                seq: 19,
+                at_ns: 810_000_000,
+                at_ms: 810,
+                network: 'J1939_CAN',
+                id: 0x18feee00,
+                id_hex: '0x18FEEE00',
+                extended: true,
+                dlc: 8,
+                data: '5A00000000000000',
+                rtr: false,
+                fd: false,
+                j1939: null,
+              },
+            ],
+          }),
+        );
+      }
+    }
+    await settle();
+
+    // 2. Switch to J1939 tab and inspect the 800 ms recovery frame
+    byId('mode-j1939')!.click();
+    await settle();
+    const afterMsgs = [
+      mkMsg(2, 100, '3C00000000000000'),
+      mkMsg(18, 800, '5000000000000000'),
+      mkMsg(19, 810, '5A00000000000000'),
+    ];
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-after-810/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush(canBucketsPage(afterRetention, 0, 900));
+      } else if (req.request.url.includes('/j1939/messages')) {
+        req.flush(
+          canFramesPage(afterRetention, {
+            networks: ['J1939_CAN'],
+            items: [afterMsgs[2]],
+            cursor_at_ns: null,
+            skipped_non_j1939_frames: 0,
+          }),
+        );
+      }
+    }
+    await settle();
+    // Flush backward contextBefore scan for jumpJ1939ToTime(810)
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-after-810/can/j1939/messages'),
+    )) {
+      req.flush(
+        canFramesPage(afterRetention, {
+          networks: ['J1939_CAN'],
+          items: [afterMsgs[0], afterMsgs[1]],
+          cursor_at_ns: null,
+          skipped_non_j1939_frames: 0,
+        }),
+      );
+    }
+    await settle();
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-after-810/can/j1939/messages/'),
+    )) {
+      req.flush({
+        retention: afterRetention,
+        message: afterMsgs[2],
+        frames: [],
+        evicted: false,
+        partial_frames_evicted: false,
+      });
+    }
+    await settle();
+
+    // User clicks the 800 ms recovery frame
+    const row800 = rows().find((r) => r.getAttribute('data-seq') === '18');
+    expect(row800).toBeTruthy();
+    row800!.click();
+    await settle();
+    httpMock.expectOne('api/runs/run-after-810/can/j1939/messages/18').flush({
+      retention: afterRetention,
+      message: afterMsgs[1],
+      frames: [],
+      evicted: false,
+      partial_frames_evicted: false,
+    });
+    await settle();
+    expect(byId('inspector-j1939-time')?.textContent?.trim()).toBe('800.000');
+
+    // 3. Switch to Before -> carries at=800, mode=j1939, view=trace
+    byId('can-compare-before')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'api/timeline/run-before-short',
+        compare: 'api/timeline/run-after-810',
+        compareRole: 'before',
+        mode: 'j1939',
+        view: 'trace',
+        at: 800,
+      },
+    });
+
+    // Router applies Before params; Before only has frames up to 100 ms (no frame near 800 ms)
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-before-short',
+        compare: 'api/timeline/run-after-810',
+        compareRole: 'before',
+        mode: 'j1939',
+        view: 'trace',
+        at: '800',
+      }),
+    );
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-before-short').flush(JSON.stringify(beforeShortDoc));
+    await settle();
+    httpMock
+      .expectOne('api/runs/run-before-short/can/summary')
+      .flush(canSummaryResponse(beforeShortRetention, [canNetSummary('J1939_CAN', 4)]));
+    await settle();
+    const beforeMsgs = [mkMsg(1, 50, '3800000000000000'), mkMsg(2, 100, '3C00000000000000')];
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-before-short/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush(canBucketsPage(beforeShortRetention, 0, 100));
+      } else if (req.request.url.includes('/j1939/messages')) {
+        if (req.request.url.includes('direction=forward')) {
+          req.flush(
+            canFramesPage(beforeShortRetention, {
+              networks: ['J1939_CAN'],
+              items: [],
+              cursor_at_ns: null,
+              skipped_non_j1939_frames: 0,
+            }),
+          );
+        } else {
+          req.flush(
+            canFramesPage(beforeShortRetention, {
+              networks: ['J1939_CAN'],
+              items: beforeMsgs,
+              cursor_at_ns: null,
+              skipped_non_j1939_frames: 0,
+            }),
+          );
+        }
+      }
+    }
+    await settle();
+    // Flush backward fallback if dispatched on next tick
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-before-short/can/j1939/messages'),
+    )) {
+      req.flush(
+        canFramesPage(beforeShortRetention, {
+          networks: ['J1939_CAN'],
+          items: beforeMsgs,
+          cursor_at_ns: null,
+          skipped_non_j1939_frames: 0,
+        }),
+      );
+    }
+    await settle();
+
+    // MUST stay on J1939 tab with focus at 800 ms, MUST NOT highlight or auto-select the 100 ms row!
+    expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('can-focus-badge')?.textContent).toContain('800.000');
+    expect(byId('can-focus-no-match')).not.toBeNull();
+    expect(rows().some((r) => r.getAttribute('data-focus-nearest') === 'true')).toBe(false);
+    expect(byId('can-inspector')).toBeNull();
+    httpMock.expectNone('api/runs/run-before-short/can/j1939/messages/2');
+
+    // 4. Toggling back to After MUST STILL preserve at=800 and mode=j1939 (NOT drift to 100 ms!)
+    byId('can-compare-after')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'api/timeline/run-after-810',
+        compare: 'api/timeline/run-before-short',
+        compareRole: 'after',
+        mode: 'j1939',
+        view: 'trace',
+        at: 800,
+      },
+    });
+  });
+
+  it('does not drift focusAtMs when toggling Before ⇄ After across slightly offset auto-selected frames', async () => {
+    const navSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    const store = TestBed.inject(TimelineCompareStore);
+    store.setLocalText(
+      'local:after',
+      canTimelineDoc({
+        recorded_to_ms: 900,
+        can_frames: [
+          {
+            at_ms: 100,
+            network: 'J1939_CAN',
+            id: 0x18feee00,
+            extended: true,
+            dlc: 8,
+            data: '3C00000000000000',
+          },
+          {
+            at_ms: 800,
+            network: 'J1939_CAN',
+            id: 0x18feee00,
+            extended: true,
+            dlc: 8,
+            data: '5000000000000000',
+          },
+        ],
+      }),
+      'after.timeline.json',
+    );
+    store.setLocalText(
+      'local:before',
+      canTimelineDoc({
+        recorded_to_ms: 900,
+        can_frames: [
+          {
+            at_ms: 100,
+            network: 'J1939_CAN',
+            id: 0x18feee00,
+            extended: true,
+            dlc: 8,
+            data: '3C00000000000000',
+          },
+          {
+            at_ms: 790,
+            network: 'J1939_CAN',
+            id: 0x18feee00,
+            extended: true,
+            dlc: 8,
+            data: '4E00000000000000',
+          },
+        ],
+      }),
+      'before.timeline.json',
+    );
+
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:before',
+        compare: 'local:after',
+        compareRole: 'before',
+        mode: 'j1939',
+        view: 'trace',
+        at: '800',
+      }),
+    );
+    await settle();
+
+    // Auto-selects Before's nearby 790 ms frame (within proximity), but toggling back to After preserves at=800
+    expect(byId('inspector-time')?.textContent?.trim()).toBe('790.000');
+    expect(byId('can-focus-no-match')).toBeNull();
+    byId('can-compare-after')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        mode: 'j1939',
+        view: 'trace',
+        at: 800,
+      },
+    });
+  });
 });

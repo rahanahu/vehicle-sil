@@ -682,6 +682,21 @@ describe('can-replay', () => {
       expect(
         findNearestFrameMatch(frames, 190, { hasOlder: true, hasNewer: true })?.primaryIndex,
       ).toBe(1);
+      // Proximity guard: distant focus time beyond maxDistanceMs returns null instead of matching a frame from another time
+      expect(
+        findNearestFrameMatch(frames, 800, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        }),
+      ).toBeNull();
+      expect(
+        findNearestFrameMatch(frames, 500, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        })?.primaryIndex,
+      ).toBe(2);
     });
 
     it('preserves networkKind on CanReplayFault and restricts tapAsymmetry to CAN or legacy null faults', () => {

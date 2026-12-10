@@ -382,7 +382,11 @@ export function filterReconstructedJ1939Messages(
 export function findNearestJ1939MessageMatch(
   messages: readonly CanJ1939MessageItem[],
   targetMs: number | null,
-  bounds?: { readonly hasOlder?: boolean; readonly hasNewer?: boolean },
+  bounds?: {
+    readonly hasOlder?: boolean;
+    readonly hasNewer?: boolean;
+    readonly maxDistanceMs?: number;
+  },
 ): CanJ1939FocusMatch | null {
   if (targetMs === null || !Number.isFinite(targetMs) || messages.length === 0) return null;
   if (bounds?.hasOlder || bounds?.hasNewer) {
@@ -425,5 +429,13 @@ export function findNearestJ1939MessageMatch(
       nearestSeqs.add(messages[i].seq);
     }
   }
-  return primaryIndex >= 0 ? { primaryIndex, nearestSeqs } : null;
+  if (primaryIndex < 0) return null;
+  if (
+    bounds?.maxDistanceMs !== undefined &&
+    Number.isFinite(bounds.maxDistanceMs) &&
+    bestDiff > bounds.maxDistanceMs + 1e-9
+  ) {
+    return null;
+  }
+  return { primaryIndex, nearestSeqs };
 }

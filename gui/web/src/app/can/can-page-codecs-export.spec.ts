@@ -1387,4 +1387,152 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     expect(latestDecode?.textContent).toContain('200 rpm');
     httpMock.expectNone('api/can-codecs/decode-batch');
   });
+
+  it('guides unmatched Raw CAN 29-bit frames to the J1939 tab when J1939 codecs exist on the bus and decodes after switching', async () => {
+    const j1939Codec = {
+      id: 'codec-j1939',
+      network: 'CAN1',
+      filename: 'et1.yaml',
+      format: 'yaml' as const,
+      source_kind: 'file' as const,
+      origin: 'config' as const,
+      file: 'et1.yaml',
+      message_count: 1,
+      raw_count: 0,
+      j1939_count: 1,
+    };
+
+    const initList = httpMock.expectOne('api/can-codecs');
+    initList.flush(codecListPayload([j1939Codec]));
+    fake.last().open();
+    sendHello('run-1');
+    // 29-bit extended J1939 ET1 frame (0x18FEEE00, flags=1 -> extended, data 0x50 -> 40°C)
+    sendFrames([[1, 800, 0, 0x18feee00, 1, 8, '5000000000000000']]);
+    await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
+    await settle();
+
+    for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+      req.flush({
+        results: [
+          {
+            status: 'unmatched',
+            transfer_status: null,
+            source_id: null,
+            message_name: null,
+            total_signals: 0,
+            error_count: 0,
+            signals: [],
+          },
+        ],
+      });
+    }
+    await settle();
+
+    // Select the 800 ms Raw frame -> Raw decode returns unmatched
+    rows()[0].click();
+    await settle();
+    const rawDecode = httpMock.expectOne('api/can-codecs/decode');
+    expect(rawDecode.request.body).toMatchObject({ kind: 'raw', network: 'CAN1' });
+    rawDecode.flush({
+      kind: 'raw',
+      network: 'CAN1',
+      matched: false,
+      status: 'unmatched',
+      transfer_status: null,
+      source_id: null,
+      filename: null,
+      definition: null,
+      payload_length: 8,
+      expected_length: null,
+      reason: null,
+      signals: [],
+    });
+    await settle();
+
+    // Guidance appears directing user to J1939 tab without claiming a match
+    const guidance = byId('inspector-j1939-decode-guidance');
+    expect(guidance).not.toBeNull();
+    expect(guidance!.textContent).toContain('CAN1');
+    expect(guidance!.textContent).toContain('J1939');
+
+    // Clicking "Switch to J1939 tab" switches mode to j1939 and decodes the record via kind='j1939'
+    byId('inspector-switch-j1939')!.click();
+    await settle();
+    expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('true');
+    for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+      req.flush({
+        results: [
+          {
+            status: 'decoded',
+            transfer_status: null,
+            source_id: 'codec-j1939',
+            message_name: 'ET1',
+            total_signals: 1,
+            error_count: 0,
+            signals: [
+              { name: 'coolant_temp', state: 'valid', physical: 40, unit: '°C', label: null },
+            ],
+          },
+        ],
+      });
+    }
+    const j1939Decode = httpMock.expectOne('api/can-codecs/decode');
+    expect(j1939Decode.request.body).toMatchObject({
+      kind: 'j1939',
+      network: 'CAN1',
+      pgn: 0xfeee,
+    });
+    j1939Decode.flush({
+      kind: 'j1939',
+      network: 'CAN1',
+      matched: true,
+      status: 'decoded',
+      transfer_status: null,
+      source_id: 'codec-j1939',
+      filename: 'et1.yaml',
+      definition: {
+        name: 'ET1',
+        comment: '',
+        match_kind: 'j1939',
+        pgn: 0xfeee,
+        pgn_hex: '0xFEEE',
+        can_id: null,
+        can_id_hex: null,
+        extended: true,
+        sa: null,
+        da: null,
+        length: 8,
+      },
+      payload_length: 8,
+      expected_length: 8,
+      reason: null,
+      signals: [
+        {
+          name: 'coolant_temp',
+          state: 'valid',
+          raw: '80',
+          raw_hex: '0x50',
+          physical: 40,
+          unit: '°C',
+          enum_name: null,
+          special_name: null,
+          spn: 110,
+          start_bit: 0,
+          length: 8,
+          byte_order: 'little',
+          signed: false,
+          scale: 1,
+          offset: -40,
+          raw_min: '0',
+          raw_max: '250',
+          comment: '',
+        },
+      ],
+    });
+    await settle();
+
+    expect(byId('inspector-j1939-decode-guidance')).toBeNull();
+    expect(byId('inspector-signals-table')?.textContent).toContain('40');
+    expect(byId('inspector-signals-table')?.textContent).toContain('°C');
+  });
 });

@@ -122,6 +122,11 @@ export class CanPageCodecExportController {
 
   readonly selectedBusCodecCount: Signal<number>;
 
+  private readonly j1939CodecCountsByNetwork: Signal<Map<string, number>>;
+
+  /** 選択中行のバスに登録されている J1939 メッセージ定義の総件数。 */
+  readonly selectedBusJ1939CodecCount: Signal<number>;
+
   /**
    * 選択中行（Raw フレームまたは完了済み J1939 メッセージ）に対するシグナルデコード要求の単一導出。
    * 値同値性により、内容不変な `j1939Messages` サイレント更新で再 POST しない。
@@ -193,6 +198,23 @@ export class CanPageCodecExportController {
         this.deps.selectedFrame()?.network ?? this.deps.activeJ1939Message()?.network ?? null;
       if (!net) return 0;
       return this.codecCountsByNetwork().get(net) ?? 0;
+    });
+
+    this.j1939CodecCountsByNetwork = computed(() => {
+      const counts = new Map<string, number>();
+      for (const item of this.codecs()) {
+        if (item.j1939_count > 0) {
+          counts.set(item.network, (counts.get(item.network) ?? 0) + item.j1939_count);
+        }
+      }
+      return counts;
+    });
+
+    this.selectedBusJ1939CodecCount = computed(() => {
+      const net =
+        this.deps.selectedFrame()?.network ?? this.deps.activeJ1939Message()?.network ?? null;
+      if (!net) return 0;
+      return this.j1939CodecCountsByNetwork().get(net) ?? 0;
     });
 
     this.activeDecodeTarget = computed<ActiveDecodeTarget>(

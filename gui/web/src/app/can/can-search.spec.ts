@@ -487,6 +487,21 @@ describe('can-search', () => {
         findNearestJ1939MessageMatch(messages, 11.5, { hasOlder: true, hasNewer: true })
           ?.primaryIndex,
       ).toBe(1);
+      // Proximity guard: distant target beyond maxDistanceMs returns null instead of jumping to start/end
+      expect(
+        findNearestJ1939MessageMatch(messages, 800, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        }),
+      ).toBeNull();
+      expect(
+        findNearestJ1939MessageMatch(messages, 200, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        })?.primaryIndex,
+      ).toBe(3);
     });
   });
 });

@@ -340,3 +340,205 @@ test('compares two local .timeline.json files across / and /can Before ⇄ After
 
   expect(localRequests).toEqual([]);
 });
+
+test('preserves J1939 tab and 800 ms focus across Before/After switches without jumping to ~100 ms when target has no matching frame', async ({
+  page,
+}) => {
+  const afterDoc = Buffer.from(
+    JSON.stringify({
+      vehicle_sil_timeline: 3,
+      recorded_to_ms: 900,
+      file: 'simulation.yaml',
+      scenario: {
+        name: 'recovery-after',
+        file: 'scenarios/recovery.yaml',
+        status: 'failed',
+        over_at_ms: 810,
+      },
+      variables: [
+        {
+          name: 'Pump.pump.actual_output',
+          participant: 'Pump',
+          type: 'real',
+          causality: 'output',
+          unit: '%',
+          written: false,
+          watched: true,
+          recorded: true,
+        },
+      ],
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'failed',
+          at_ms: 810,
+          text: 'expect Pump.pump.actual_output ge 50',
+        },
+      ],
+      series: [
+        {
+          variable: 'Pump.pump.actual_output',
+          source: 'sampled',
+          points: [
+            [0, 0],
+            [100, 10],
+            [800, 40],
+            [810, 40],
+          ],
+        },
+      ],
+      events: [],
+      can_frames: [
+        {
+          at_ms: 100,
+          network: 'J1939_CAN',
+          id: 0x18feee00,
+          extended: true,
+          dlc: 8,
+          data: '3C00000000000000',
+        },
+        {
+          at_ms: 800,
+          network: 'J1939_CAN',
+          id: 0x18feee00,
+          extended: true,
+          dlc: 8,
+          data: '5000000000000000',
+        },
+        {
+          at_ms: 810,
+          network: 'J1939_CAN',
+          id: 0x18feee00,
+          extended: true,
+          dlc: 8,
+          data: '5A00000000000000',
+        },
+      ],
+      faults: [],
+    }),
+    'utf-8',
+  );
+  const beforeShortDoc = Buffer.from(
+    JSON.stringify({
+      vehicle_sil_timeline: 3,
+      recorded_to_ms: 100,
+      file: 'simulation.yaml',
+      scenario: {
+        name: 'recovery-before',
+        file: 'scenarios/recovery.yaml',
+        status: 'passed',
+        over_at_ms: 100,
+      },
+      variables: [
+        {
+          name: 'Pump.pump.actual_output',
+          participant: 'Pump',
+          type: 'real',
+          causality: 'output',
+          unit: '%',
+          written: false,
+          watched: true,
+          recorded: true,
+        },
+      ],
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'passed',
+          at_ms: 100,
+          text: 'expect Pump.pump.actual_output ge 50',
+        },
+      ],
+      series: [
+        {
+          variable: 'Pump.pump.actual_output',
+          source: 'sampled',
+          points: [
+            [0, 0],
+            [100, 60],
+          ],
+        },
+      ],
+      events: [],
+      can_frames: [
+        {
+          at_ms: 100,
+          network: 'J1939_CAN',
+          id: 0x18feee00,
+          extended: true,
+          dlc: 8,
+          data: '3C00000000000000',
+        },
+      ],
+      faults: [],
+    }),
+    'utf-8',
+  );
+
+  // Seed one retained run so compare controls are available, then load both local timelines
+  await runScenarioAndWaitEnded(page, {
+    scenario: 'scenarios/throttle.yaml',
+    record_can: true,
+  });
+  await openRun(page);
+  await inSync(page);
+
+  const scenarioCard = page.getByTestId('scenario-card');
+  await expect(scenarioCard.getByTestId('scenario-compare-btn')).toBeVisible({
+    timeout: RUN_TIMEOUT,
+  });
+  await scenarioCard.getByTestId('scenario-compare-file-input').setInputFiles({
+    name: 'before-100.timeline.json',
+    mimeType: 'application/json',
+    buffer: beforeShortDoc,
+  });
+
+  const compareCard = page.getByTestId('timeline-compare-card');
+  await expect(compareCard).toBeVisible({ timeout: RUN_TIMEOUT });
+  await compareCard.getByTestId('compare-after-file-input').setInputFiles({
+    name: 'after-810.timeline.json',
+    mimeType: 'application/json',
+    buffer: afterDoc,
+  });
+
+  // Open CAN for After via SPA compare button, then jump to failure time (810 ms)
+  await expect(compareCard.getByTestId('compare-open-can-after')).toBeEnabled();
+  await compareCard.getByTestId('compare-open-can-after').click();
+  await expect(page.getByTestId('can-replay-banner')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await page.getByTestId('can-replay-failure-btn').click();
+  await expect(page.getByTestId('can-focus-badge')).toContainText('810.000');
+
+  // Switch to J1939 tab and inspect the 800 ms recovery frame
+  await page.getByTestId('mode-j1939').click();
+  await expect(page.getByTestId('mode-j1939')).toHaveAttribute('aria-pressed', 'true');
+  const row800 = page.getByTestId('can-row').filter({ hasText: '800.000' }).first();
+  await expect(row800).toBeVisible();
+  await row800.click();
+  await expect(page.getByTestId('inspector-time')).toHaveText('800.000');
+
+  // Switch to Before (which only has frames up to 100 ms): MUST keep J1939 tab & 800 ms focus without jumping to 100 ms
+  await page.getByTestId('can-compare-before').click();
+  await expect(page).toHaveURL(
+    /\/can\?timeline=local(?::|%3A)before&compare=local(?::|%3A)after&compareRole=before&mode=j1939&view=trace&at=800/,
+  );
+  await expect(page.getByTestId('mode-j1939')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('can-focus-badge')).toContainText('800.000');
+  await expect(page.getByTestId('can-focus-no-match')).toBeVisible();
+  await expect(page.locator('[data-testid="can-row"][data-focus-nearest="true"]')).toHaveCount(0);
+  await expect(page.getByTestId('can-inspector')).toHaveCount(0);
+
+  const shotPath = process.env['VEHICLE_SIL_CAN_COMPARE_NOMATCH_SHOT'];
+  if (shotPath) {
+    await page.screenshot({ path: shotPath, fullPage: false });
+  }
+
+  // Switch back to After: MUST still carry at=800 (NOT 100) and select the 800 ms recovery frame
+  await page.getByTestId('can-compare-after').click();
+  await expect(page).toHaveURL(
+    /\/can\?timeline=local(?::|%3A)after&compare=local(?::|%3A)before&compareRole=after&mode=j1939&view=trace&at=800/,
+  );
+  await expect(page.getByTestId('mode-j1939')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('inspector-time')).toHaveText('800.000');
+});

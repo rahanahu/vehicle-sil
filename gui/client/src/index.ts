@@ -112,6 +112,7 @@ export type { BindOptions, BoundVariable, VariableBinding } from './variable-bin
 export {
   hasRange,
   isWriteError,
+  missingVariables,
   normalizeNumberText,
   parseVariableNumber,
   sameEditableSchema,

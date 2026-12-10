@@ -395,4 +395,214 @@ test.describe('English locale (en-US)', () => {
     await expect(page.getByTestId('inspector-signals-table')).toBeVisible();
     expect(await page.locator('app-can-page').innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
   });
+
+  test('guides unmatched Raw CAN 29-bit frame to J1939 tab without overclaiming and decodes as 40°C after switching', async ({
+    page,
+  }) => {
+    const j1939Codec: MockCodecInfo = {
+      id: 'cfg-et1',
+      network: 'J1939_CAN',
+      filename: 'codecs/et1.yaml',
+      format: 'yaml',
+      source_kind: 'file',
+      origin: 'config',
+      file: 'codecs/et1.yaml',
+      message_count: 1,
+      raw_count: 0,
+      j1939_count: 1,
+    };
+    await page.route('**/api/can-codecs**', async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname.endsWith('/api/can-codecs') && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            instance: 'e2e-j1939-guidance',
+            available: true,
+            reason: null,
+            codec_revision: 1,
+            items: [j1939Codec],
+            networks: { J1939_CAN: [j1939Codec] },
+            sync_warnings: [],
+          }),
+        });
+        return;
+      }
+      if (url.pathname.endsWith('/api/can-codecs/decode') && req.method() === 'POST') {
+        const body = req.postDataJSON() as { kind: string; network: string };
+        if (body.kind === 'j1939') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              kind: 'j1939',
+              network: body.network,
+              matched: true,
+              status: 'decoded',
+              transfer_status: null,
+              source_id: 'cfg-et1',
+              filename: 'codecs/et1.yaml',
+              definition: {
+                name: 'ET1',
+                comment: '',
+                match_kind: 'j1939',
+                pgn: 0xfeee,
+                pgn_hex: '0xFEEE',
+                can_id: null,
+                can_id_hex: null,
+                extended: true,
+                sa: null,
+                da: null,
+                length: 8,
+              },
+              payload_length: 8,
+              expected_length: 8,
+              reason: null,
+              signals: [
+                {
+                  name: 'coolant_temp',
+                  state: 'valid',
+                  raw: '80',
+                  raw_hex: '0x50',
+                  physical: 40,
+                  unit: '°C',
+                  enum_name: null,
+                  special_name: null,
+                  spn: 110,
+                  start_bit: 0,
+                  length: 8,
+                  byte_order: 'little',
+                  signed: false,
+                  scale: 1,
+                  offset: -40,
+                  raw_min: '0',
+                  raw_max: '250',
+                  comment: '',
+                },
+              ],
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            kind: 'raw',
+            network: body.network,
+            matched: false,
+            status: 'unmatched',
+            transfer_status: null,
+            source_id: null,
+            filename: null,
+            definition: null,
+            payload_length: 8,
+            expected_length: null,
+            reason: null,
+            signals: [],
+          }),
+        });
+        return;
+      }
+      if (url.pathname.endsWith('/api/can-codecs/decode-batch') && req.method() === 'POST') {
+        const body = req.postDataJSON() as { items: { kind: string }[] };
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            codec_revision: 1,
+            items: body.items.map((item) =>
+              item.kind === 'j1939'
+                ? {
+                    status: 'decoded',
+                    transfer_status: null,
+                    source_id: 'cfg-et1',
+                    message_name: 'ET1',
+                    total_signals: 1,
+                    error_count: 0,
+                    signals: [
+                      {
+                        name: 'coolant_temp',
+                        state: 'valid',
+                        physical: 40,
+                        unit: '°C',
+                        label: null,
+                      },
+                    ],
+                  }
+                : {
+                    status: 'unmatched',
+                    transfer_status: null,
+                    source_id: null,
+                    message_name: null,
+                    total_signals: 0,
+                    error_count: 0,
+                    signals: [],
+                  },
+            ),
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/can#token=${guiToken()}`);
+    await page.getByTestId('can-file-input').setInputFiles({
+      name: 'j1939-fail.timeline.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          vehicle_sil_timeline: 3,
+          recorded_to_ms: 810,
+          file: 'simulation.yaml',
+          can_frames: [
+            {
+              at_ms: 800,
+              network: 'J1939_CAN',
+              id: 0x18feee00,
+              extended: true,
+              dlc: 8,
+              data: '5000000000000000',
+            },
+          ],
+        }),
+        'utf-8',
+      ),
+    });
+
+    // Click the 800 ms frame in Raw CAN tab -> shows unmatched + J1939 tab guidance without claiming a match
+    const row = page.getByTestId('can-row').first();
+    await expect(row).toBeVisible();
+    await row.click();
+    await expect(page.getByTestId('inspector-signals-empty')).toContainText(
+      'No registered definition matched this message.',
+    );
+    const guidance = page.getByTestId('inspector-j1939-decode-guidance');
+    await expect(guidance).toBeVisible();
+    await expect(guidance).toContainText('J1939_CAN');
+    await expect(guidance).toContainText('J1939 tab');
+    await expect(guidance).toContainText('PGN matching');
+    await expect(guidance).toContainText('TP reassembly');
+    expect(await page.locator('app-can-page').innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
+
+    const guideShot = process.env['VEHICLE_SIL_J1939_GUIDANCE_SHOT'];
+    if (guideShot) {
+      await page.screenshot({ path: guideShot, fullPage: false });
+    }
+
+    // Click Switch to J1939 tab -> decodes the record as 40 °C
+    await page.getByTestId('inspector-switch-j1939').click();
+    await expect(page.getByTestId('mode-j1939')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('inspector-j1939-decode-guidance')).toHaveCount(0);
+    await expect(page.getByTestId('inspector-signals-table')).toContainText('40');
+    await expect(page.getByTestId('inspector-signals-table')).toContainText('°C');
+
+    const decodedShot = process.env['VEHICLE_SIL_J1939_DECODED_SHOT'];
+    if (decodedShot) {
+      await page.screenshot({ path: decodedShot, fullPage: false });
+    }
+  });
 });

@@ -195,15 +195,20 @@ export function buildStandaloneTimelineUrl(
   return `timeline/?src=${encodeURIComponent(`/${normalized}`)}${comparePart}${atPart}&lang=${encodeURIComponent(language)}`;
 }
 
-/** サーバーウィンドウの前後ページ有無（ウィンドウ外フォーカス時刻への誤ハイライト抑止用）。 */
+/** リプレイのフォーカス時刻（`?at=<ms>`）近傍とみなす最大時間差（ms）。これより遠い別時刻のフレームへ飛ばさない。 */
+export const FOCUS_NEAREST_MAX_DISTANCE_MS = 250;
+
+/** サーバーウィンドウの前後ページ有無および近傍許容幅（ウィンドウ外・遠距離フォーカスへの誤ハイライト抑止用）。 */
 export interface CanFocusWindowBounds {
   readonly hasOlder?: boolean;
   readonly hasNewer?: boolean;
+  readonly maxDistanceMs?: number;
 }
 
 /**
  * 表示中フレーム列から `targetMs` に最も近いフレーム（同距離の同時刻フレームをすべて含む）を求める。
- * `bounds` に前後ページあり（`hasOlder` / `hasNewer`）が指定され、`targetMs` が現在ウィンドウ外にあるときは `null` を返す。
+ * `bounds` に前後ページあり（`hasOlder` / `hasNewer`）が指定され、`targetMs` が現在ウィンドウ外にあるとき、
+ * または `maxDistanceMs` を超えて離れているときは `null` を返す。
  */
 export function findNearestFrameMatch(
   frames: readonly CanFrame[],
@@ -247,6 +252,13 @@ export function findNearestFrameMatch(
     }
   }
   if (primaryIndex < 0) return null;
+  if (
+    bounds?.maxDistanceMs !== undefined &&
+    Number.isFinite(bounds.maxDistanceMs) &&
+    bestDist > bounds.maxDistanceMs + 1e-9
+  ) {
+    return null;
+  }
   const nearestSeqs = new Set<number>();
   for (const frame of frames) {
     if (frame.atMs === null || !Number.isFinite(frame.atMs)) continue;
