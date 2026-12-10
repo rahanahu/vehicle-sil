@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import is_ended, is_synced, scaled, until_async
+from conftest import is_ended, is_synced, scaled
 from fake_runtime import DEFAULT_FEATURES, in_process_gui
 from vehicle_sil_gui.can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits, CanTraceStore, check_can_watch
 from vehicle_sil_gui.session import Session
@@ -360,12 +360,22 @@ def test_ws_opt_in_can_streaming_limits_and_isolation() -> None:
             assert frame_msg["has_more"] is False
 
             # Unwatch stops further CAN frames
-            await watcher.send({"type": "unwatch_can"})
+            unwatched = asyncio.Event()
+            orig_unwatch = g.server.ws._unwatch_can
 
-            async def _unwatched() -> bool:
-                return not g.server.ws._can_watching
+            def tracked_unwatch(watch: object) -> None:
+                try:
+                    orig_unwatch(watch)  # type: ignore[arg-type]
+                finally:
+                    unwatched.set()
 
-            assert await until_async(_unwatched)
+            g.server.ws._unwatch_can = tracked_unwatch  # type: ignore[method-assign]
+            try:
+                await watcher.send({"type": "unwatch_can"})
+                await asyncio.wait_for(unwatched.wait(), timeout=5.0)
+            finally:
+                g.server.ws._unwatch_can = orig_unwatch  # type: ignore[method-assign]
+            assert not g.server.ws._can_watching
             run.emit("can_batch", run=started["run_id"], networks=["CAN_A"], frames=[[3.0, 0, 0x102, 0, 1, "FF"]])
             run.emit("can_status", run=started["run_id"], state="ended", networks=["CAN_A"])
             run.emit("result", run=started["run_id"], result={"result": "passed", "ok": True})
