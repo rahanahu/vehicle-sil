@@ -1070,6 +1070,28 @@ void write_step_failure_json(vehicle_sil::json::JsonWriter& w, const scenario::S
             }
             w.end_array();
         }
+        if (cond.expected_availability)
+        {
+            w.string("expected_availability", scenario::availability_name(*cond.expected_availability));
+            if (cond.actual_availability)
+            {
+                w.string("actual_availability", scenario::availability_name(*cond.actual_availability));
+            }
+            else
+            {
+                w.null("actual_availability");
+            }
+            time("availability_ms", cond.availability_ms);
+            time("availability_since_ms", cond.availability_since_ms);
+            if (cond.availability_reason)
+            {
+                w.string("availability_reason", scenario::availability_reason_name(*cond.availability_reason));
+            }
+            else
+            {
+                w.null("availability_reason");
+            }
+        }
         w.end_object();
     }
     w.end_array();

@@ -14,14 +14,19 @@
 #include "vehicle_sil/runner/detail/run_traffic.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/scenario/scenario.hpp"
+#include "vehicle_sil/scenario/scenario_run.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -960,5 +965,407 @@ TEST_CASE(traffic_sums_j1939_and_raw_can_on_same_network)
                    "BUS (can) counted 1 senders 1 receivers 1 delivered ?\n"
                    "  A mapped at - sent - received -\n"
                    "  B counted at 90 sent 5 received 11\n");
+    }
+}
+
+TEST_CASE(run_samples_dynamic_availability_resend_other_var_reconnect_and_ahead_bound)
+{
+    using control::Availability;
+    using control::AvailabilitySnapshot;
+    using control::Causality;
+    using control::ValueType;
+    using control::VariableInfo;
+    using namespace vehicle_sil::scenario;
+
+    struct DummyPort final : ScenarioPort
+    {
+        std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override { return 1; }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+        std::optional<control::OperationResult> wait_done(std::uint64_t) override { return std::nullopt; }
+    };
+
+    const auto make_schema = [](Availability initial) {
+        std::vector<VariableInfo> schema;
+        VariableInfo lever;
+        lever.name = "aux.lever_pos";
+        lever.type = ValueType::Real;
+        lever.causality = Causality::Input;
+        lever.availability = initial;
+        lever.reports_availability = true;
+        schema.push_back(std::move(lever));
+        VariableInfo other;
+        other.name = "aux.other_io";
+        other.type = ValueType::Real;
+        other.causality = Causality::Output;
+        other.availability = initial;
+        other.reports_availability = true;
+        schema.push_back(std::move(other));
+        return schema;
+    };
+
+    ScenarioCatalog cat;
+    CatalogParticipant aux;
+    aux.name = "AuxEcu";
+    aux.step = 10ms;
+    aux.wire_revision = 1;
+    aux.describe_availability = true;
+    aux.variables = make_schema(Availability::Unknown);
+    cat.push_back(aux);
+
+    const ScenarioRead read_inactive = read_scenario(
+        "vehicle_sil_scenario: 2\n"
+        "steps:\n"
+        "  - expect: { AuxEcu.aux.lever_pos: { availability: inactive } }\n",
+        cat);
+    CHECK(read_inactive.scenario.has_value());
+    const ScenarioRead read_active = read_scenario(
+        "vehicle_sil_scenario: 2\n"
+        "steps:\n"
+        "  - expect: { AuxEcu.aux.lever_pos: { availability: active } }\n",
+        cat);
+    CHECK(read_active.scenario.has_value());
+
+    control::Hub hub;
+    TrafficPlan plan;
+    RunSamples samples({"AuxEcu"}, plan, /*keep_history=*/true);
+    SimTime now = at(0ms);
+    samples.tap(hub, 10ms, [&now] { return now; });
+
+    // Resend and unrelated variable transitions keep original availability_since_ms: -> 20 ms lever Active -> 500 ms other Inactive -> 1020 ms resend
+    //      -> dynamic scenario at p = 1090 ms (origin = 1100 ms) fails with availability_ms = 1020, since = 20.
+    {
+        control::PeerHello hello;
+        hello.participant = "AuxEcu";
+        hello.incarnation = "inc1";
+        hello.virtual_time = true;
+        hello.step = 10ms;
+        hello.sample_period = 10ms;
+        hello.schema = make_schema(Availability::Unknown);
+        const std::uint64_t conn = hub.agent_connected(hello, std::make_shared<FakeAgent::Link>());
+
+        now = at(0ms);
+        hub.agent_availability(conn, at(0ms), 0, {Availability::Unknown, Availability::Unknown});
+        now = at(20ms);
+        hub.agent_availability(conn, at(20ms), 1, {Availability::Active, Availability::Unknown});
+        now = at(500ms);
+        hub.agent_availability(conn, at(500ms), 2, {Availability::Active, Availability::Inactive});
+        now = at(1020ms);
+        hub.agent_availability(conn, at(1020ms), 2, {Availability::Active, Availability::Inactive});
+
+        now = at(1090ms);
+        std::vector<std::shared_ptr<const AvailabilitySnapshot>> avail_seeds;
+        auto val_seeds = samples.dynamic_scenario_begins({"inc1"}, at(1090ms), &avail_seeds);
+        CHECK_EQ(avail_seeds.size(), std::size_t{1});
+        CHECK(avail_seeds[0] != nullptr);
+        CHECK(avail_seeds[0]->time == at(1020ms));
+        CHECK(avail_seeds[0]->since.at(0) == std::optional(at(20ms)));
+        CHECK(avail_seeds[0]->since.at(1) == std::optional(at(500ms)));
+
+        DummyPort port;
+        EnginePeer peer{true, hello.schema};
+        ScenarioEngine engine(*read_inactive.scenario, 10ms, port, {}, nullptr, std::nullopt, std::nullopt,
+                              /*origin=*/at(1100ms));
+        engine.begin_at(at(1090ms), {peer}, val_seeds, avail_seeds);
+        CHECK(!engine.tick(at(1100ms)));
+        CHECK(engine.tick(at(1110ms)));
+
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].code == "scenario-failed");
+        CHECK(run.steps[0].at == std::optional(at(1100ms)));
+        check_text(run.steps[0].message,
+                   "not true at 1100 ms: AuxEcu.aux.lever_pos availability inactive, "
+                   "but its availability was active (since 20 ms, last seen at 1020 ms)");
+        CHECK(run.steps[0].failure.has_value());
+        const auto& fc = run.steps[0].failure->conditions[0];
+        CHECK(fc.expected_availability == std::optional(Availability::Inactive));
+        CHECK(fc.actual_availability == std::optional(Availability::Active));
+        CHECK(fc.availability_ms == std::optional(at(1020ms)));
+        CHECK(fc.availability_since_ms == std::optional(at(20ms)));
+        CHECK(fc.availability_reason == std::optional(AvailabilityReason::Mismatch));
+        samples.scenario_ends();
+
+        // Disconnect old incarnation, reconnect new incarnation with Hello(initial = Active) only
+        // (no step report yet) -> neither Active nor Inactive passes.
+        now = at(1200ms);
+        hub.agent_disconnected(conn);
+
+        control::PeerHello hello2 = hello;
+        hello2.incarnation = "inc2";
+        hello2.schema = make_schema(Availability::Active);
+        now = at(1300ms);
+        const std::uint64_t conn2 = hub.agent_connected(hello2, std::make_shared<FakeAgent::Link>());
+
+        for (const Scenario* sc : {&*read_active.scenario, &*read_inactive.scenario})
+        {
+            std::vector<std::shared_ptr<const AvailabilitySnapshot>> a_seeds;
+            auto v_seeds = samples.dynamic_scenario_begins({"inc2"}, at(1390ms), &a_seeds);
+            CHECK_EQ(a_seeds.size(), std::size_t{1});
+            CHECK(a_seeds[0] == nullptr);
+
+            EnginePeer peer2{true, hello2.schema};
+            ScenarioEngine eng(*sc, 10ms, port, {}, nullptr, std::nullopt, std::nullopt, /*origin=*/at(1400ms));
+            eng.begin_at(at(1390ms), {peer2}, v_seeds, a_seeds);
+            CHECK(!eng.tick(at(1400ms)));
+            CHECK(eng.tick(at(1410ms)));
+            const ScenarioRun& r = eng.run();
+            CHECK(r.status == ScenarioStatus::Failed);
+            const auto& c = r.steps[0].failure->conditions[0];
+            CHECK(!c.actual_availability.has_value());
+            CHECK(!c.availability_ms.has_value());
+            CHECK(!c.availability_since_ms.has_value());
+            CHECK(c.availability_reason == std::optional(AvailabilityReason::NoSampleYet));
+            samples.scenario_ends();
+        }
+
+        // Bounded ahead avail_history (TrafficLatest::kMaxAhead == 64) while preserving < controller seed.
+        now = at(1500ms);
+        hub.agent_availability(conn2, at(1490ms), 0, {Availability::Active, Availability::Active});
+        for (std::uint64_t k = 0; k < 100; ++k)
+        {
+            const auto t = std::chrono::milliseconds(1500 + static_cast<long long>(k) * 10);
+            hub.agent_availability(conn2, at(t), k + 1, {Availability::Active, Availability::Active});
+        }
+        std::vector<std::shared_ptr<const AvailabilitySnapshot>> bounded_seeds;
+        static_cast<void>(samples.dynamic_scenario_begins({"inc2"}, at(1500ms), &bounded_seeds));
+        CHECK(bounded_seeds[0] != nullptr);
+        CHECK(bounded_seeds[0]->time == at(1490ms)); // < controller seed preserved
+        const auto queued = samples.take_availability();
+        CHECK_EQ(queued.size(), TrafficLatest::kMaxAhead);
+        CHECK(queued.back().second->time == at(2490ms));
+        samples.scenario_ends();
+    }
+
+    samples.untap();
+}
+
+TEST_CASE(run_samples_same_incarnation_link_replacement_clears_dynamic_seeds)
+{
+    using control::Availability;
+    using control::AvailabilitySnapshot;
+    using control::Causality;
+    using control::ValueType;
+    using control::VariableInfo;
+
+    const auto make_schema = []() {
+        VariableInfo lever;
+        lever.name = "aux.lever_pos";
+        lever.type = ValueType::Real;
+        lever.causality = Causality::Input;
+        lever.availability = Availability::Unknown;
+        lever.reports_availability = true;
+        return std::vector<VariableInfo>{lever};
+    };
+
+    TrafficPlan plan;
+    plan.participants = {{"AuxEcu", true, false, {}}};
+
+    control::Hub hub;
+    RunSamples samples({"AuxEcu"}, plan, /*keep_history=*/true);
+    SimTime now = at(0ms);
+    samples.tap(hub, 10ms, [&]() { return now; });
+
+    control::PeerHello hello;
+    hello.participant = "AuxEcu";
+    hello.incarnation = "same-inc";
+    hello.schema = make_schema();
+    hello.step = 10ms;
+
+    // Connection c1 publishes live sample and availability at 20 ms.
+    const std::uint64_t c1 = hub.agent_connected(hello, std::make_shared<FakeAgent::Link>());
+    now = at(20ms);
+    hub.agent_values(c1, control::Snapshot{at(20ms), 1, {0.5}});
+    hub.agent_availability(c1, at(20ms), 1, {Availability::Active});
+
+    // Begin a scenario on "same-inc" to confirm direct link replacement does NOT emit a fake disconnect.
+    samples.scenario_begins({"same-inc"}, /*capture_availability=*/true);
+
+    // Direct link replacement: c2 connects with the SAME incarnation while c1 is still connected.
+    now = at(30ms);
+    const std::uint64_t c2 = hub.agent_connected(hello, std::make_shared<FakeAgent::Link>());
+    CHECK(c2 != c1);
+    hub.agent_disconnected(c1);
+    const auto active_events = samples.take_scenario_events();
+    CHECK(active_events.disconnects.empty());
+    samples.scenario_ends();
+
+    // Dynamic scenario starting before c2's first step must NOT seed stale c1 value or availability.
+    std::vector<std::shared_ptr<const AvailabilitySnapshot>> a_seeds;
+    const auto v_seeds = samples.dynamic_scenario_begins({"same-inc"}, at(40ms), &a_seeds);
+    CHECK_EQ(v_seeds.size(), std::size_t{1});
+    CHECK(v_seeds[0] == nullptr);
+    CHECK_EQ(a_seeds.size(), std::size_t{1});
+    CHECK(a_seeds[0] == nullptr);
+    const auto queued = samples.take_scenario_events();
+    CHECK(queued.samples.empty());
+    CHECK(queued.availability.empty());
+    CHECK(queued.disconnects.empty());
+    samples.scenario_ends();
+
+    // Once c2 publishes its own step, dynamic seeding sees c2's fresh state.
+    now = at(50ms);
+    hub.agent_values(c2, control::Snapshot{at(50ms), 2, {0.75}});
+    hub.agent_availability(c2, at(50ms), 2, {Availability::Inactive});
+    std::vector<std::shared_ptr<const AvailabilitySnapshot>> fresh_a_seeds;
+    const auto fresh_v_seeds = samples.dynamic_scenario_begins({"same-inc"}, at(60ms), &fresh_a_seeds);
+    CHECK(fresh_v_seeds[0] != nullptr);
+    CHECK(fresh_v_seeds[0]->time == at(50ms));
+    CHECK(fresh_a_seeds[0] != nullptr);
+    CHECK(fresh_a_seeds[0]->time == at(50ms));
+    CHECK(fresh_a_seeds[0]->states[0] == Availability::Inactive);
+    samples.scenario_ends();
+    samples.untap();
+}
+
+TEST_CASE(run_samples_take_scenario_events_atomic_ordering)
+{
+    using control::Availability;
+    using control::Causality;
+    using control::ValueType;
+    using control::VariableInfo;
+    using scenario::CatalogParticipant;
+    using scenario::EnginePeer;
+    using scenario::ScenarioCatalog;
+    using scenario::ScenarioEngine;
+    using scenario::ScenarioPort;
+    using scenario::ScenarioRead;
+    using scenario::TimelineRecord;
+
+    struct NullPort final : ScenarioPort
+    {
+        std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override { return 1; }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+        std::optional<control::OperationResult> wait_done(std::uint64_t) override { return std::nullopt; }
+    };
+
+    VariableInfo lever;
+    lever.name = "aux.lever_pos";
+    lever.type = ValueType::Real;
+    lever.causality = Causality::Input;
+    lever.availability = Availability::Unknown;
+    lever.reports_availability = true;
+
+    ScenarioCatalog cat;
+    CatalogParticipant p;
+    p.name = "AuxEcu";
+    p.step = 10ms;
+    p.wire_revision = 1;
+    p.describe_availability = true;
+    p.variables = {lever};
+    cat.push_back(p);
+
+    const ScenarioRead read = scenario::read_scenario(
+        "vehicle_sil_scenario: 2\n"
+        "samples: as_sent\n"
+        "steps:\n"
+        "  - at_ms: 1000\n"
+        "    expect: { AuxEcu.aux.lever_pos: { availability: active } }\n",
+        cat);
+    CHECK(read.scenario.has_value());
+
+    TrafficPlan plan;
+    plan.participants = {{"AuxEcu", true, false, {}}};
+
+    // Repeatedly race Hub producer (values + availability + disconnect) against RunSamples::take_scenario_events()
+    // feeding ScenarioEngine + TimelineRecord; series[].availability must remain strictly monotonic and end in null.
+    for (int iter = 0; iter < 40; ++iter)
+    {
+        control::Hub hub;
+        RunSamples samples({"AuxEcu"}, plan, /*keep_history=*/false);
+        std::atomic<std::int64_t> now_ns{0};
+        samples.tap(hub, 10ms, [&]() { return SimTime{SimDuration{now_ns.load(std::memory_order_acquire)}}; });
+
+        control::PeerHello hello;
+        hello.participant = "AuxEcu";
+        hello.incarnation = "inc-" + std::to_string(iter);
+        hello.schema = {lever};
+        hello.step = 10ms;
+        const std::uint64_t conn = hub.agent_connected(hello, std::make_shared<FakeAgent::Link>());
+        samples.scenario_begins({hello.incarnation}, /*capture_availability=*/true);
+
+        NullPort port;
+        TimelineRecord record(*read.scenario);
+        ScenarioEngine engine(*read.scenario, 10ms, port, {}, &record);
+        engine.begin({EnginePeer{true, hello.schema}});
+
+        std::atomic<bool> producer_done{false};
+        std::thread producer([&]() {
+            for (int step = 0; step < 5; ++step)
+            {
+                const auto t = std::chrono::milliseconds(step * 10);
+                now_ns.store(to_ns(at(t)), std::memory_order_release);
+                hub.agent_values(conn, control::Snapshot{at(t), static_cast<std::uint64_t>(step + 1), {0.1 * step}});
+                hub.agent_availability(conn, at(t), static_cast<std::uint64_t>(step + 1),
+                                       {step % 2 == 0 ? Availability::Unknown : Availability::Active});
+            }
+            now_ns.store(to_ns(at(50ms)), std::memory_order_release);
+            hub.agent_disconnected(conn);
+            producer_done.store(true, std::memory_order_release);
+        });
+
+        SimTime tick_t = at(0ms);
+        while (!producer_done.load(std::memory_order_acquire))
+        {
+            auto ev = samples.take_scenario_events();
+            for (auto& [idx, s] : ev.samples)
+            {
+                engine.sample(idx, std::move(s));
+            }
+            for (auto& [idx, a] : ev.availability)
+            {
+                engine.availability(idx, std::move(a));
+            }
+            for (const auto& d : ev.disconnects)
+            {
+                engine.peer_disconnected(d.participant, d.at);
+            }
+            if (!engine.over() && tick_t < at(100ms))
+            {
+                tick_t += 10ms;
+                engine.tick(tick_t);
+            }
+            else
+            {
+                std::this_thread::yield();
+            }
+        }
+        producer.join();
+
+        auto tail_ev = samples.take_scenario_events();
+        for (auto& [idx, s] : tail_ev.samples)
+        {
+            engine.sample(idx, std::move(s));
+        }
+        for (auto& [idx, a] : tail_ev.availability)
+        {
+            engine.availability(idx, std::move(a));
+        }
+        for (const auto& d : tail_ev.disconnects)
+        {
+            engine.peer_disconnected(d.participant, d.at);
+        }
+        CHECK(!engine.over());
+        engine.stopped_at(std::max(tick_t + 10ms, at(100ms)));
+        samples.scenario_ends();
+        samples.untap();
+
+        bool checked = false;
+        for (const auto& ser : record.series())
+        {
+            if (ser.sampled && ser.availability_watched)
+            {
+                CHECK(!ser.availability.empty());
+                for (std::size_t k = 1; k < ser.availability.size(); ++k)
+                {
+                    CHECK(ser.availability[k - 1].at < ser.availability[k].at);
+                }
+                CHECK(!ser.availability.back().state.has_value());
+                CHECK(ser.availability.back().at == at(50ms));
+                checked = true;
+            }
+        }
+        CHECK(checked);
     }
 }

@@ -274,6 +274,21 @@ steps:
 ```
 
 - 変数間比較の型ルール: `integer` と `real` は互いに全 7 演算子で比較できます（64 ビット整数同士および整数と倍精度実数の比較で `2^53` 超の精度落ちを起こしません）。`bool` 同士は `eq`・`ne`、`enum` 同士は `(name, value)` の集合が順序を除いて厳密一致するときに `eq`・`ne` で比較できます（基底の整数値が一致している場合は `simulation.yaml` の `variables.<名前>.map` で項目名や共通の部分集合を揃えられます）。同じ変数同士の自己比較はエラー（`scenario-value`）で、`variable:` の中では `${name}` のパラメーター展開は使えません（`scenario-param`。`tolerance` には `"${name}"` を使えます）。四則演算やインラインの `scale`・`offset`、`or`・`not`、過去時刻の参照はありません。
+- **I/O 利用状態（`availability`）**: 条件マップに `availability: active | inactive | unknown`（またはこの 3 文字列のいずれかに展開される `"${param}"`。`on`・`off`・`yes`・`no`・`true`・`false` などの YAML 1.1 真偽語は `scenario-value` で拒否）を書くと、左辺変数について ECU が `VariableOptions::availability` / `set_availability()` で報告する I/O 利用状態を判定できます。
+
+```yaml
+  - wait_until:
+      AuxEcu.aux.lever_pos: { availability: "${expected_avail}" }
+    timeout_ms: 500
+  - expect:
+      AuxEcu.aux.lever_pos: { availability: active, near: 0.8, tolerance: 0.05 }
+    within_ms: 100
+```
+
+  - **状態単独条件と複合条件の同時観測規則**: 値比較を持たない状態単独条件（`{ availability: active }`）は、`samples: as_sent` でも完全な状態報告がその状態で届いたステップで即座に合格します。同じ変数で値比較と組み合わせた複合条件（`{ availability: active, ge: 0.5 }` や `{ availability: active, eq: { variable: Other.y } }`）は、状態が期待値と一致し、**かつ**その状態へ遷移した時刻以降に採取された値サンプル（`value_time >= availability_since_time`）ですべての値比較が成り立つときに合格します。既定の `samples: every_step` では同一ステップで値と状態が同時に変わればそのステップで合格し、`samples: as_sent` では次の周期値サンプルが到着するまで確認を保留します（それより前に期限や評価時刻に達した場合は古い値で偽合格せず `no_value_since_availability` で失敗します）。短縮形の `{ variable: Other.y, availability: active }` は混在不可で、`{ eq: { variable: Other.y }, availability: active }` と書きます。
+  - **4 状態の厳密な区別**: シナリオは (1) ECU が明示報告した `unknown`（`{ availability: unknown }` が合格）、(2) 報告機能なし（`VariableOptions::availability` 未設定、`ecu.connected` や `ecu.bus.<net>.*` などの組み込み変数、Wire v2 revision 0。`--describe` に `describe-availability` があれば照合時に `scenario-availability-unsupported` で拒否、なければ実行時に `not_reported` で即時失敗）、(3) 報告対応だが初回ステップ報告前（`Hello` の宣言初期値のみ到着。合格せず `no_sample_yet` で失敗）、(4) Control Peer 切断（`disconnected`。右辺の比較先変数だけが切断した場合は左辺の観測済み利用状態は保持）を厳密に区別します。
+  - **書き込みと enum との非干渉**: `inactive` の変数にも `set`・`ramp`・`wave`・`dither`・`inputs` で通常どおり書き込めるため、利用状態の報告と入力への実挙動を独立した手順で検証できます。`active`（や `inactive`・`unknown`）という項目名を持つ `enum` 変数では、スカラー値や値演算子の右辺は enum 項目として解決され、`availability` キーだけが ECU の I/O 利用状態を判定します。
+  - **`ramp`・`wave` の横の `expect`**: 窓 `[from_ms, to_ms]` 内で最初のステップ（値サンプルまたは状態報告）を観測した瞬間から直ちに `availability` を検査し、`no_sample_yet` や `mismatch` があれば即座に失敗させます。窓内にどちらも届かなかった場合は窓終端で `no_sample_in_window` により失敗します。
 
 ### スキーマ
 
@@ -386,14 +401,14 @@ ECU がサンプルを送信する頻度は、Agent の `sample_period` です�
 
 | `samples` | 実行がすること |
 |---|---|
-| `every_step`（既定） | ランチャーが、シナリオが値を読む ECU を `--sample-every-step` を付けて起動します。その ECU は、コードの指定にかかわらず、ECU のステップごとにサンプルを送信します（[ecu-executable.md](ecu-executable.md#変数を公開する--registry-uri) の「変数を公開する（`--registry-uri`）」）。それでもステップより粗い頻度で送信する ECU があれば、シナリオを始めずに、実行は `scenario-not-observed` で失敗します。 |
+| `every_step`（既定） | ランチャーが、シナリオが変数（値または利用状態）を読む ECU を `--sample-every-step` を付けて起動します。その ECU は、コードの指定にかかわらず、ECU のステップごとにサンプルを送信します（[ecu-executable.md](ecu-executable.md#変数を公開する--registry-uri) の「変数を公開する（`--registry-uri`）」）。それでもステップより粗い頻度で送信する ECU があれば、シナリオを始めずに、実行は `scenario-not-observed` で失敗します。 |
 | `as_sent` | 何も頼まず、何も断りません。シナリオは、それぞれの ECU が送信するままのサンプルで判定します。照合に注記 `scenario-samples-as-sent` が出ます。 |
 
-- シナリオが ECU の値を読むのは、条件（`expect`、`wait_until`、`ramp` と `wave` の横の `expect`）にその ECU の変数があるときと、`from` のない `ramp` か `around` のない `wave` が、その ECU の変数のうち、先の手順がまだ書いていないものの値から始まるときです。スキップする手順は数えません。
+- シナリオが ECU の変数（値または利用状態）を読むのは、条件（`expect`、`wait_until`、`ramp` と `wave` の横の `expect`、状態単独の `availability` 条件を含む）にその ECU の変数があるときと、`from` のない `ramp` か `around` のない `wave` が、その ECU の変数のうち、先の手順がまだ書いていないものの値から始まるときです。スキップする手順は数えません。
 - シナリオが書くだけの ECU と、シナリオのない実行の ECU は、`sample_period` のままです。ほかの ECU から画面や Control API のクライアントが受信するものは変わりません。
 - 頼めるのは、`--describe` の `features` に `sample-every-step` がある実行ファイルだけです（この vehicle-sil の `ecu_main` の実行ファイルには、すべてあります）。ない実行ファイルには、照合が警告 `scenario-samples-unsupported` を出し、ランチャーはこの引数を付けずに起動します。その ECU が、自分で ECU のステップごとに 1 回以上サンプルを送信していれば（ステップが 10 ms 以上で `sample_period` が既定の ECU、コードで `sample_period` を 0 にした ECU）、実行はそのまま始まります。
 - `as_sent` は、ステップごとのサンプルを送信できない participant（`ecu_main` で作っていない実行ファイル、作り直せない以前の vehicle-sil の実行ファイル）のときと、サンプルの負荷が大きすぎるときに使います。`as_sent` のシナリオから見えないもの: その時点の `expect` は、最大で `sample_period` だけ古い値を読みます。サンプルとサンプルの間に変わって戻った値は、条件に現れません。サンプルを 1 つも含まない `hold_for_ms` は、始まりの値だけで成功します。
-- 負荷: ECU のステップが `sample_period` より短いと、ステップごとのサンプルの分だけランチャーの仕事が増えます（ステップが 1 ms なら、既定の 10 倍のサンプル）。増えるのは、シナリオが値を読む ECU の分だけです。条件が全部の ECU の変数を読むシナリオでは、全部の ECU がステップごとに送信するのと同じ負荷になります。
+- 負荷: ECU のステップが `sample_period` より短いと、ステップごとのサンプルの分だけランチャーの仕事が増えます（ステップが 1 ms なら、既定の 10 倍のサンプル）。増えるのは、シナリオが変数（値または利用状態）を読む ECU の分だけです。条件が全部の ECU の変数を読むシナリオでは、全部の ECU がステップごとに送信するのと同じ負荷になります。
 - タイムラインのファイル（`--timeline`）には、サンプルごとに 1 点が入ります。長いシナリオ（ステップ 1 ms で仮想時間の数分）では、系列がファイルの上限に達し、古い側の点が捨てられます（注記 `timeline-limit`）。判定は変わりません。
 
 ### `set` と同じ時刻の `expect`
@@ -1351,8 +1366,10 @@ failed: 5 errors, 0 warnings, 0 notes
 | `scenario-dither-unused` | 警告 | `inputs` に `dither` を宣言した入力に、実行する手順が 1 つも値を置かない（`set`、`ramp`、`wave` がない。スキップする手順は数えない）。揺れは 1 度も書かれない。 |
 | `scenario-input-skipped` | 注記 | `inputs` に宣言した入力が、`absent: true` の変数か、機種が外した participant の変数なので、その宣言を使わない。 |
 | `scenario-points-file` | エラー | `points` の CSV ファイル（[点を CSV ファイルから読む](#点を-csv-ファイルから読む)）のパスが、シナリオのディレクトリの下を指していない。ファイルがない、読めない、空、UTF-8 でない、行のセルの数が列の数と違う、行が多すぎる。`value` や `time` の列がない、名前が 2 つある。 |
-| `scenario-samples-unsupported` | 警告 | シナリオが値を読む participant の実行ファイルが、`--sample-every-step` を受け取ると言っていない（`--describe` の `features` に `sample-every-step` がない）。実行は、ステップごとのサンプルを頼めない。説明（`--describe` の結果）のない participant には出さない。[ECU が値を送る頻度](#ecu-が値を送る頻度samples)にあります。 |
-| `scenario-samples-as-sent` | 注記 | シナリオに `samples: as_sent` があり、値を読む。それぞれの ECU が送信するままのサンプルで判定する。 |
+| `scenario-availability-unsupported` | エラー | 組み込み変数（`ecu.connected`、`ecu.bus.<net>.*`）、Wire v2 revision 0 の participant、または `--describe`（`describe-availability` 対応）に `reports_availability: true` がない変数に対して `availability` 条件を書いている。 |
+| `scenario-availability-unverified` | 注記 | `--describe` に `describe-availability` を含まない旧 ECU 実行ファイル（Wire v2 revision 1 以上）の非組み込み変数に対して `availability` 条件を書いている。対応有無は実行時の `Hello` で判定する（非対応なら `not_reported` で即時失敗）。`--strict` では失敗しない。 |
+| `scenario-samples-unsupported` | 警告 | シナリオが変数（値または利用状態）を読む participant の実行ファイルが、`--sample-every-step` を受け取ると言っていない（`--describe` の `features` に `sample-every-step` がない）。実行は、ステップごとのサンプルを頼めない。説明（`--describe` の結果）のない participant には出さない。[ECU が値を送る頻度](#ecu-が値を送る頻度samples)にあります。 |
+| `scenario-samples-as-sent` | 注記 | シナリオに `samples: as_sent` があり、変数（値または利用状態）を読む。それぞれの ECU が送信するままのサンプルで判定する。 |
 | `scenario-nothing-checked` | 警告 | 確認する手順（`expect`、`expect_can`、`wait_until`、`ramp` と `wave` の横の `expect`）を全部スキップするので、シナリオが何も確認しない。 |
 | `scenario-same-time-order` | 警告 | 同じ仮想時刻・同じ変数に対し、値を変える書き込み（`set`・`ramp`・`wave`・`dither`）よりファイル上で前に `expect` や `wait_until` が書かれている。書き込みが先に反映されるので、条件は書き込み前の値ではなく、書き込んだ値を見る（[`set` と同じ時刻の `expect`](#set-と同じ時刻の-expect)）。 |
 | `scenario-step-skipped` | 注記 | 手順が `absent: true` の変数か、機種が無効にした participant の変数を使うので、実行でスキップする。`ramp` と `wave` の横の `expect` だけが使うときは、その `expect` だけをスキップする。 |
@@ -1486,7 +1503,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `expect_skipped` | 横の `expect` をスキップして動かした `ramp` と `wave` にだけあり、スキップした理由です。 |
 | `can_evidence` | 結果が決まった `expect_can` 手順（`passed` または `failed`）にだけあり、CAN・J1939 の観測情報と信号ごとのデコード証拠を持ちます（[timeline.md](timeline.md#canj1939-アサーションの証拠stepscan_evidence) の `steps[].can_evidence` と同じ構造）。 |
 | `call_stack` | テンプレートから展開された手順にだけあり、呼び出し元から直近の呼び出しまでのフレーム（`file`、`line`、`name`、`params`）の配列です。 |
-| `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ちます。失敗した `expect_can` 手順では `conditions` と `writes` が空配列になり、CAN・J1939 の詳細は `can_evidence` と `message` に入ります。 |
+| `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`、状態単独条件では空配列 `[]`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）、および条件が `availability` を指定しているときの 5 つの追加フィールド（`expected_availability`、`actual_availability`、`availability_ms`、`availability_since_ms`、`availability_reason`。`availability` 指定のない条件では省略）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ちます。失敗した `expect_can` 手順では `conditions` と `writes` が空配列になり、CAN・J1939 の詳細は `can_evidence` と `message` に入ります。 |
 
 | 手順の `status` | 意味 |
 |---|---|
@@ -1652,6 +1669,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `scenario-cases` | 名前付きケース（`cases:`）、`--case`・要求ファイルの `"case"`、`cases`（`[{ name, only }]`）、`serve` インライン `intent.cli_params` | `cases` と要求ファイルの `"case"` は知らないキーのエラーです。 |
 | `scenario-templates` | 再利用可能なシナリオテンプレート（`- template:`）、`call_stack` 出典情報、`param_meta`・`missing_params` | `template` は知らないキーのエラーです。 |
 | `scenario-variable-compare` | `expect` と `wait_until` での実行時の変数間比較（`{ variable: <participant>.<変数> }`） | 条件の中の `variable` は知らないキーまたは型のエラーです。 |
+| `scenario-availability` | `expect` と `wait_until` での I/O 利用状態判定（`{ availability: active \| inactive \| unknown }`）、照合の指摘（`scenario-availability-*`）、失敗証拠フィールド、およびタイムラインの `series[].availability`・`limits.availability_*` | 条件の中の `availability` は知らないキーのエラーです。 |
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` による `--timeline` への失敗後受動テール記録 | `--record-after-fail-ms` は引数のエラー、`"record_after_fail_ms"` は知らないキーのエラーです。 |
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`、自由実行中の標準入力 `run_scenario`、`scenario_start` / `scenario_result` イベント、および `result.scenarios[]` | `--allow-scenarios` は引数のエラー、`"allow_scenarios"` は知らないキーのエラー、`run_scenario` は知らないコマンドになります。 |
 | `faults` | `simulation.yaml`・シナリオ・要求ファイルの最上位 `faults`、`vehicle_sil_can_bus_simulator` の Run 単位自動管理、`timeline.json` の `faults[]`、および Events v4 の `"fault"` イベント | `faults` は知らないキーのエラーです。 |

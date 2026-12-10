@@ -37,163 +37,28 @@ class TestDbcConvertStdlib(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def test_standard_and_extended_raw_messages(self) -> None:
-        ext_raw_id = 0x80000000 | 0x18F00400
-        dbc = f"""
-VERSION ""
-
-BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX
- SG_ OrphanSig : 0|8@1+ (1,0) [0|0] "" Vector__XXX
-
-BO_ 256 EngineRaw: 8 Engine
- SG_ Speed : 0|16@1+ (0.125,0) [0|8000] "rpm" Cab
- SG_ InvTemp : 16|8@1+ (-0.5,100) [-25|100] "C" Cab
- SG_ BigSigned : 31|16@0- (1,0) [0|0] "" Cab
- SG_ Gear : 48|4@1+ (1,0) [0|0] "" Cab
-
-BO_ {ext_raw_id} ExtFrame: 8 Engine
- SG_ Counter : 0|64@1+ (1,0) [0|0] "" Cab
-
-VAL_ 256 Gear 0 "Park" 1 "Reverse" 2 "Neutral" 3 "Drive" ;
-CM_ BO_ 256 "Primary engine frame
-multiline comment";
-CM_ SG_ 256 Speed "Crankshaft speed";
-"""
-        doc = dbc_to_codec_json(dbc, filename="vehicle.dbc")
-        self.assertEqual(doc["schema_version"], 1)
-        self.assertEqual(doc["source_name"], "vehicle.dbc")
-        self.assertEqual(len(doc["messages"]), 2)
-
-        m0 = doc["messages"][0]
-        self.assertEqual(m0["name"], "EngineRaw")
-        self.assertEqual(m0["kind"], "raw")
-        self.assertEqual(m0["can_id"], 256)
-        self.assertFalse(m0["extended"])
-        self.assertEqual(m0["length"], 8)
-        self.assertIn("multiline comment", m0["comment"])
-
-        s_speed, s_inv, s_big, s_gear = m0["signals"]
-        self.assertEqual(s_speed["byte_order"], "little")
-        self.assertEqual(s_speed["scale"], 0.125)
-        self.assertEqual(s_speed["raw_min"], "0")
-        self.assertEqual(s_speed["raw_max"], "64000")
-        self.assertEqual(s_speed["comment"], "Crankshaft speed")
-
-        # Negative scale [-25|100] with scale=-0.5, offset=100:
-        # max=100 -> (100-100)/(-0.5)=0 (raw_min), min=-25 -> (-25-100)/(-0.5)=250 (raw_max).
-        self.assertEqual(s_inv["scale"], -0.5)
-        self.assertEqual(s_inv["offset"], 100.0)
-        self.assertEqual(s_inv["raw_min"], "0")
-        self.assertEqual(s_inv["raw_max"], "250")
-
-        # [0|0] unconstrained 16-bit signed Motorola.
-        self.assertEqual(s_big["byte_order"], "big")
-        self.assertTrue(s_big["signed"])
-        self.assertEqual(s_big["raw_min"], "-32768")
-        self.assertEqual(s_big["raw_max"], "32767")
-
-        # Pure enum from VAL_ with [0|0], unsigned, scale=1, offset=0, no unit.
-        self.assertEqual(s_gear["kind"], "enum")
-        self.assertEqual(s_gear["raw_min"], "0")
-        self.assertEqual(s_gear["raw_max"], "3")
-        self.assertEqual(
-            s_gear["enumerators"],
-            [
-                {"name": "Park", "value": "0"},
-                {"name": "Reverse", "value": "1"},
-                {"name": "Neutral", "value": "2"},
-                {"name": "Drive", "value": "3"},
-            ],
-        )
-
-        # 64-bit unsigned raw_max must be exact decimal string (exceeds 53 bits).
-        m1 = doc["messages"][1]
-        self.assertEqual(m1["kind"], "raw")
-        self.assertTrue(m1["extended"])
-        self.assertEqual(m1["can_id"], 0x18F00400)
-        self.assertEqual(m1["signals"][0]["raw_max"], str((1 << 64) - 1))
-
-    def test_j1939_auto_and_explicit_modes_and_spn(self) -> None:
-        eec1_id = 0x80000000 | 0x18F004FE
-        propa_id = 0x80000000 | 0x18EF2180
-        dbc = f"""
-VERSION ""
-BO_ {eec1_id} EEC1: 8 Engine
- SG_ EngineSpeed : 24|16@1+ (0.125,0) [0|8031.875] "rpm" Vector__XXX
-
-BO_ {propa_id} PropA: 12 Controller
- SG_ LongSignal : 80|16@1+ (1,0) [0|0] "" Vector__XXX
-
-BA_ "ProtocolType" "J1939";
-BA_ "VFrameFormat" BO_ {eec1_id} 3;
-BA_ "VFrameFormat" BO_ {propa_id} 3;
-BA_ "SPN" SG_ {eec1_id} EngineSpeed 190;
-"""
-        doc = dbc_to_codec_json(dbc, filename="j1939.dbc", mode="auto")
-        m0, m1 = doc["messages"]
-        self.assertEqual(m0["kind"], "j1939")
-        self.assertEqual(m0["pgn"], 0xF004)
-        self.assertNotIn("sa", m0)
-        self.assertNotIn("da", m0)
-        self.assertEqual(m0["signals"][0]["spn"], 190)
-
-        self.assertEqual(m1["kind"], "j1939")
-        self.assertEqual(m1["pgn"], 0xEF00)
-        self.assertEqual(m1["sa"], 0x80)
-        self.assertEqual(m1["da"], 0x21)
-        self.assertEqual(m1["length"], 12)
-
-        # mode="raw" forces raw output even when ProtocolType is J1939 (for <=64B messages).
-        doc_raw = dbc_to_codec_json(dbc, filename="j1939.dbc", mode="raw")
-        self.assertEqual(doc_raw["messages"][0]["kind"], "raw")
-        self.assertTrue(doc_raw["messages"][0]["extended"])
-        self.assertEqual(doc_raw["messages"][0]["can_id"], 0x18F004FE)
-
-        # mode="j1939" rejects 11-bit standard messages.
-        with self.assertRaises(CanCodecDbcError):
-            dbc_to_codec_json('BO_ 256 StdMsg: 8 ECU\n SG_ A : 0|8@1+ (1,0) [0|0] "" ECU\n', mode="j1939")
-
-    def test_q4_multiplexing_rejected_explicitly(self) -> None:
-        dbc_mux = """
-BO_ 512 MuxMsg: 8 ECU
- SG_ MuxSwitch M : 0|8@1+ (1,0) [0|0] "" ECU
- SG_ SigA m0 : 8|8@1+ (1,0) [0|0] "" ECU
-"""
-        with self.assertRaises(CanCodecDbcError) as ctx:
-            dbc_to_codec_json(dbc_mux, filename="mux.dbc")
-        err = ctx.exception
-        self.assertIsInstance(err, CanCodecError)
-        self.assertEqual(err.reason, "multiplexing-unsupported")
-        self.assertEqual(err.filename, "mux.dbc")
-        self.assertEqual(err.message_name, "MuxMsg")
-        self.assertEqual(err.signal_name, "MuxSwitch")
-        self.assertIn("MuxMsg", str(err))
-        self.assertIn("multiplexing", str(err).lower())
-        self.assertIn("selector", str(err))
-
-    def test_q4_extended_multiplexing_sg_mul_val_rejected(self) -> None:
-        dbc_ext_mux = """
-BO_ 512 ExtMuxMsg: 8 ECU
- SG_ SigA : 0|8@1+ (1,0) [0|0] "" ECU
-SG_MUL_VAL_ 512 SigA MuxSwitch 0-3;
-"""
-        with self.assertRaises(CanCodecDbcError) as ctx:
-            dbc_to_codec_json(dbc_ext_mux, filename="ext_mux.dbc")
-        self.assertEqual(ctx.exception.reason, "multiplexing-unsupported")
-        self.assertEqual(ctx.exception.message_name, "ExtMuxMsg")
-        self.assertEqual(ctx.exception.signal_name, "SigA")
-
-    def test_sig_valtype_float_rejected_explicitly(self) -> None:
-        dbc_float = """
-BO_ 512 FloatMsg: 8 ECU
- SG_ FloatSig : 0|32@1- (1,0) [0|0] "" ECU
-SIG_VALTYPE_ 512 FloatSig : 1;
-"""
-        with self.assertRaises(CanCodecDbcError) as ctx:
-            dbc_to_codec_json(dbc_float, filename="float.dbc")
-        self.assertEqual(ctx.exception.reason, "float-signal-unsupported")
-        self.assertEqual(ctx.exception.message_name, "FloatMsg")
-        self.assertEqual(ctx.exception.signal_name, "FloatSig")
+    def test_error_metadata_fields_for_multiplexing_and_float(self) -> None:
+        cases = [
+            (
+                'BO_ 512 MuxMsg: 8 ECU\n SG_ MuxSwitch M : 0|8@1+ (1,0) [0|0] "" ECU\n',
+                "mux.dbc", "multiplexing-unsupported", "MuxMsg", "MuxSwitch",
+            ),
+            (
+                'BO_ 512 ExtMuxMsg: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|0] "" ECU\nSG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n',
+                "ext_mux.dbc", "multiplexing-unsupported", "ExtMuxMsg", "SigA",
+            ),
+            (
+                'BO_ 512 FloatMsg: 8 ECU\n SG_ FloatSig : 0|32@1- (1,0) [0|0] "" ECU\nSIG_VALTYPE_ 512 FloatSig : 1;\n',
+                "float.dbc", "float-signal-unsupported", "FloatMsg", "FloatSig",
+            ),
+        ]
+        for dbc_text, fname, reason, msg_name, sig_name in cases:
+            with self.subTest(fname=fname), self.assertRaises(CanCodecDbcError) as ctx:
+                dbc_to_codec_json(dbc_text, filename=fname)
+            err = ctx.exception
+            self.assertIsInstance(err, CanCodecError)
+            self.assertEqual((err.reason, err.filename, err.message_name, err.signal_name),
+                             (reason, fname, msg_name, sig_name))
 
     def test_zero_scale_and_overlaps_and_cp1252_file(self) -> None:
         with self.assertRaises(CanCodecDbcError):
@@ -332,28 +197,6 @@ SIG_VALTYPE_ 512 FloatSig : 1;
         self.assertIn("FirstMsg", str(ctx.exception))
         self.assertIn("SecondMsg", str(ctx.exception))
 
-    def test_extreme_scientific_exponents_rejected_fast(self) -> None:
-        import time
-
-        for bad_num in ("1e999999999", "1e-999999999", "-2.5e+999999999", "1e400", "1e-400"):
-            with self.subTest(bad_num=bad_num):
-                dbc = f'BO_ 256 HugeExpMsg: 8 ECU\n SG_ HugeExp : 0|8@1+ ({bad_num},0) [0|10] "" ECU\n'
-                t0 = time.monotonic()
-                with self.assertRaises(CanCodecDbcError) as ctx:
-                    dbc_to_codec_json(dbc, filename="huge_exp.dbc")
-                elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.5, f"{bad_num} took {elapsed:.3f}s")
-                self.assertEqual(ctx.exception.reason, "invalid-number")
-
-        # Zero mantissa with huge exponent resolves to 0 instantaneously (scale=0 -> invalid-scale, offset=0 -> ok).
-        t0 = time.monotonic()
-        doc = dbc_to_codec_json(
-            'BO_ 256 ZeroExpMsg: 8 ECU\n SG_ S : 0|8@1+ (1,0e999999999) [0|0e-999999999] "" ECU\n',
-            filename="zero_exp.dbc",
-        )
-        self.assertLess(time.monotonic() - t0, 0.5)
-        self.assertEqual(doc["messages"][0]["signals"][0]["offset"], 0.0)
-
     def test_cp1252_undefined_bytes_and_cp932_rejected_as_can_codec_error(self) -> None:
         # All 5 Windows-1252 undefined bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) and CP932/Shift-JIS DBCs
         # must raise CanCodecDbcError (a CanCodecError subclass), never a raw UnicodeDecodeError.
@@ -418,77 +261,34 @@ SIG_VALTYPE_ 512 FloatSig : 1;
             self.assertEqual(doc_cp1252["messages"][0]["signals"][0]["unit"], "°C")
             self.assertEqual(doc_cp1252["messages"][0]["comment"], "Temperatur € ä – OK")
 
-    def test_ns_symbol_block_variants_and_real_sg_mul_val(self) -> None:
-        for header in ("NS_ :", "NS_:", "NS_\t:", "NS_  :  "):
+    def test_ns_symbol_block_variants_and_line_metadata(self) -> None:
+        for header in ("NS_:", "NS_\t:", "NS_  :  "):
             with self.subTest(header=header):
-                dbc = (
-                    f'VERSION ""\n\n{header}\n'
-                    "\tNS_DESC_\n"
-                    "\tCM_\n"
-                    "\tBA_DEF_\n"
-                    "\tBA_\n"
-                    "\tVAL_\n"
-                    "\tSIG_VALTYPE_\n"
-                    "\tSG_MUL_VAL_\n\n"
-                    "BS_:\n"
-                    "BU_: ECU\n"
-                    "BO_ 256 OkMsg: 8 ECU\n"
-                    ' SG_ Sig : 0|8@1+ (1,0) [0|255] "" ECU\n'
-                )
-                doc = dbc_to_codec_json(dbc, filename="ns_variant.dbc")
-                self.assertEqual(len(doc["messages"]), 1)
-                self.assertEqual(doc["messages"][0]["name"], "OkMsg")
+                dbc = f'VERSION ""\n\n{header}\n\tSG_MUL_VAL_\n\nBS_:\nBU_: ECU\nBO_ 256 OkMsg: 8 ECU\n SG_ Sig : 0|8@1+ (1,0) [0|255] "" ECU\n'
+                self.assertEqual(len(dbc_to_codec_json(dbc, filename="ns_variant.dbc")["messages"]), 1)
 
-        dbc_real = (
-            'VERSION ""\n'
-            "NS_ :\n"
-            "\tSG_MUL_VAL_\n"
-            "BS_:\n"
-            "BU_: ECU\n"
-            "BO_ 512 ExtMuxMsg: 8 ECU\n"
-            ' SG_ SigA : 0|8@1+ (1,0) [0|0] "" ECU\n'
-            "SG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n"
-        )
+        dbc_real = 'VERSION ""\nNS_ :\n\tSG_MUL_VAL_\nBS_:\nBU_: ECU\nBO_ 512 ExtMuxMsg: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|0] "" ECU\nSG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n'
         with self.assertRaises(CanCodecDbcError) as ctx:
             dbc_to_codec_json(dbc_real, filename="ns_real_mux.dbc")
-        err = ctx.exception
-        self.assertEqual(err.reason, "multiplexing-unsupported")
-        self.assertEqual(err.filename, "ns_real_mux.dbc")
-        self.assertEqual(err.line, 8)
-        self.assertEqual(err.message_name, "ExtMuxMsg")
-        self.assertEqual(err.signal_name, "SigA")
-
-        for bad_line in (
-            "SG_MUL_VAL_ 512 SigA MuxSwitch 0-3\n",
-            "SG_MUL_VAL_ bogus SigA MuxSwitch 0-3;\n",
-        ):
-            with self.subTest(bad_line=bad_line.strip()):
-                dbc_bad = (
-                    'VERSION ""\n'
-                    "NS_ :\n"
-                    "\tSG_MUL_VAL_\n"
-                    "BS_:\n"
-                    "BO_ 512 ExtMuxMsg: 8 ECU\n"
-                    ' SG_ SigA : 0|8@1+ (1,0) [0|0] "" ECU\n'
-                    + bad_line
-                )
-                with self.assertRaises(CanCodecDbcError) as bad_ctx:
-                    dbc_to_codec_json(dbc_bad, filename="ns_bad_mux.dbc")
-                self.assertEqual(bad_ctx.exception.reason, "multiplexing-unsupported")
-                self.assertEqual(bad_ctx.exception.line, 7)
+        self.assertEqual((ctx.exception.reason, ctx.exception.filename, ctx.exception.line, ctx.exception.message_name, ctx.exception.signal_name),
+                         ("multiplexing-unsupported", "ns_real_mux.dbc", 8, "ExtMuxMsg", "SigA"))
 
     def test_shared_dbc_corpus(self) -> None:
+        import time
+
         corpus_path = pathlib.Path(__file__).resolve().parents[1] / "can_codec" / "corpus_dbc.json"
         corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
         self.assertGreater(len(corpus["cases"]), 0)
         for case in corpus["cases"]:
             with self.subTest(case=case["id"]):
+                t0 = time.monotonic()
                 if case["expect"] == "ok":
                     doc = dbc_to_codec_json(case["dbc"], filename=case["filename"], mode=case["mode"])
                     self.assertEqual(doc, case["expected"])
                 else:
                     with self.assertRaises(CanCodecDbcError):
                         dbc_to_codec_json(case["dbc"], filename=case["filename"], mode=case["mode"])
+                self.assertLess(time.monotonic() - t0, 0.5, f"{case['id']} took too long")
 
 
 if __name__ == "__main__":

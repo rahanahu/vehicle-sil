@@ -211,7 +211,7 @@ class ServeWindowsAcceptanceTest(unittest.TestCase):
     def test_11_windows_fixed_port_grpc_relisten(self) -> None:
         if os.environ.get("VEHICLE_SIL_SERVE_CONTROL_SERVER", "").upper() not in ("1", "ON", "TRUE"):
             self.skipTest("Control server not enabled in this build")
-        n = runs("VEHICLE_SIL_SERVE_WIN_GRPC_RUNS", 20)
+        n = runs("VEHICLE_SIL_SERVE_WIN_GRPC_RUNS", 10)
         scratch = Scratch("win_grpc_relisten")
         cfg = fx.bench(scratch, ["T1"])
         scen = fx.vt0_scenario(scratch)

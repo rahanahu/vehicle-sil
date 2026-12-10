@@ -1847,13 +1847,14 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "can-ring-log",
     "can-monitor",
     "can-log-cli",
-    "check-scenario-only"
+    "check-scenario-only",
+    "scenario-availability"
   ]
 }
 )");
     // A build with the control server adds its features last.
     const std::string with = format_version_json({kControlServerFeature, kScenarioControlFeature, kScenarioTimeFeature});
-    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"can-ring-log\",\n    \"can-monitor\",\n    \"can-log-cli\",\n    \"check-scenario-only\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
+    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"can-ring-log\",\n    \"can-monitor\",\n    \"can-log-cli\",\n    \"check-scenario-only\",\n    \"scenario-availability\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
 }
 
 TEST_CASE(event_stream_formats_prepare_and_status_replies)

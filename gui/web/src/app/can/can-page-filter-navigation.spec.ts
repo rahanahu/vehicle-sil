@@ -4,7 +4,16 @@ import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { LIVE_UPDATE_THROTTLE_MS } from './can-page';
-import { createCanPageHarness } from './can-page-test-harness';
+import {
+  canBucketsPage,
+  canFramesPage,
+  canJ1939Message,
+  canNetSummary,
+  canRetention,
+  canSummaryResponse,
+  canTimelineDoc,
+  createCanPageHarness,
+} from './can-page-test-harness';
 
 describe('CanPage deep history, filter timers, run switching & J1939/Raw navigation', () => {
   const harness = createCanPageHarness();
@@ -39,56 +48,21 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    const deepRetention = {
-      available: true,
+    const deepRetention = canRetention({
       recording: true,
-      closed: false,
       clean_close: false,
       max_bytes: 1_048_576,
       retained_bytes: 40_000,
       chunk_count: 10,
       total_frames: 5000,
-      retained_frames: 5000,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 5000,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 500_000_000,
-      oldest_ms: 1,
       latest_ms: 500,
-    };
-    const netSummary = (total: number) => [
-      {
-        name: 'CAN1',
-        total_frames: total,
-        dropped_frames: 0,
-        untimed_dropped: 0,
-        dropped_from_ns: null,
-        dropped_before_ns: null,
-        dropped_from_ms: null,
-        dropped_before_ms: null,
-      },
-    ];
+    });
+    const netSummary = (total: number) => [canNetSummary('CAN1', total)];
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-a/can/'))) {
       if (req.request.url.includes('/can/summary')) {
-        req.flush({
-          format: 1,
-          retention: deepRetention,
-          networks: netSummary(5000),
-        });
+        req.flush(canSummaryResponse(deepRetention, netSummary(5000)));
       } else if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention: deepRetention,
-          from_ns: 1_000_000,
-          to_ns: 500_000_000,
-          from_ms: 1,
-          to_ms: 500,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(canBucketsPage(deepRetention, 1, 500));
       }
     }
     await settle();
@@ -101,13 +75,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
 
     // Before 150 ms expires (20 ms + BATCH_MS=100 ms = 120 ms < 150 ms), switch directly to live run-b and flush Angular effects
     await vi.advanceTimersByTimeAsync(20);
-    const ok = { ok: true, reason: null, message: null, caution: null };
-    fake.last().send({
-      type: 'session',
-      stream_seq: 3,
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      session: makeSession('run-b', true),
-    });
+    harness.sendSession(makeSession('run-b', true), 3);
     sendFrames([[1, 10, 0, 0x123, 0, 2, '3344']], 'run-b');
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
@@ -118,23 +86,20 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     // Flush run-b overview requests; neither run-a nor run-b may receive a leaked /can/frames query
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-b/can/'))) {
       if (req.request.url.includes('/can/summary')) {
-        req.flush({
-          format: 1,
-          retention: { ...deepRetention, total_frames: 1, retained_frames: 1, latest_seq: 1 },
-          networks: netSummary(1),
-        });
+        req.flush(
+          canSummaryResponse(
+            { ...deepRetention, total_frames: 1, retained_frames: 1, latest_seq: 1 },
+            netSummary(1),
+          ),
+        );
       } else if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention: { ...deepRetention, total_frames: 1, retained_frames: 1, latest_seq: 1 },
-          from_ns: 10_000_000,
-          to_ns: 10_000_000,
-          from_ms: 10,
-          to_ms: 10,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(
+          canBucketsPage(
+            { ...deepRetention, total_frames: 1, retained_frames: 1, latest_seq: 1 },
+            10,
+            10,
+          ),
+        );
       }
     }
     await settle();
@@ -151,55 +116,20 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    const deepRetention = {
-      available: true,
+    const deepRetention = canRetention({
       recording: true,
-      closed: false,
       clean_close: false,
       max_bytes: 1_048_576,
       retained_bytes: 40_000,
       chunk_count: 10,
       total_frames: 5000,
-      retained_frames: 5000,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 5000,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 500_000_000,
-      oldest_ms: 1,
       latest_ms: 500,
-    };
+    });
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-j1939-tab/can/'))) {
       if (req.request.url.includes('/can/summary')) {
-        req.flush({
-          format: 1,
-          retention: deepRetention,
-          networks: [
-            {
-              name: 'CAN1',
-              total_frames: 5000,
-              dropped_frames: 0,
-              untimed_dropped: 0,
-              dropped_from_ns: null,
-              dropped_before_ns: null,
-              dropped_from_ms: null,
-              dropped_before_ms: null,
-            },
-          ],
-        });
+        req.flush(canSummaryResponse(deepRetention, [canNetSummary('CAN1', 5000)]));
       } else if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention: deepRetention,
-          from_ns: 1_000_000,
-          to_ns: 500_000_000,
-          from_ms: 1,
-          to_ms: 500,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(canBucketsPage(deepRetention, 1, 500));
       }
     }
     await settle();
@@ -209,65 +139,15 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await settle();
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-j1939-tab/can/'))) {
       if (req.request.url.includes('/can/j1939/messages')) {
-        req.flush({
-          retention: deepRetention,
-          networks: ['CAN1'],
-          items: [
-            {
-              seq: 1,
-              at_ns: 10_000_000,
-              at_ms: 10,
-              started_at_ns: 10_000_000,
-              started_at_ms: 10,
-              ack_at_ns: null,
-              ack_at_ms: null,
-              network: 'CAN1',
-              pgn: 0xf004,
-              pgn_hex: '0xF004',
-              sa: 0x00,
-              sa_hex: '0x00',
-              da: null,
-              da_hex: null,
-              da_kind: 'none',
-              priority: 3,
-              pdu1: false,
-              transport: 'single',
-              status: 'complete',
-              abort_reason: 0,
-              length: 8,
-              expected_length: 8,
-              data: '1122334455667788',
-              first_seq: 1,
-              last_seq: 1,
-              frame_count: 1,
-              packets_expected: 0,
-              packets_received: 0,
-              retransmit_count: 0,
-              conflicting_packets: 0,
-            },
-          ],
-          has_more: false,
-          scan_limited: false,
-          cursor_at_ns: null,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 0,
-        });
+        req.flush(
+          canFramesPage(deepRetention, {
+            items: [canJ1939Message({ sa: 0x00, packets_expected: 0, packets_received: 0 })],
+            cursor_at_ns: null,
+            skipped_non_j1939_frames: 0,
+          }),
+        );
       } else if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention: deepRetention,
-          from_ns: 1_000_000,
-          to_ns: 500_000_000,
-          from_ms: 1,
-          to_ms: 500,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(canBucketsPage(deepRetention, 1, 500));
       }
     }
     await settle();
@@ -287,20 +167,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
           r.url.startsWith('api/runs/run-j1939-tab/can/j1939/messages') &&
           r.url.includes('pgn_prefix=F004'),
       )
-      .flush({
-        retention: deepRetention,
-        networks: ['CAN1'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 0,
-      });
+      .flush(canFramesPage(deepRetention, { cursor_at_ns: null, skipped_non_j1939_frames: 0 }));
     await settle();
 
     // Switch Trace -> Latest in J1939 mode with active PGN filter
@@ -343,87 +210,28 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    const baseRetention = {
-      available: true,
+    const baseRetention = canRetention({
       recording: true,
-      closed: false,
       clean_close: false,
       max_bytes: 1_048_576,
       retained_bytes: 256,
-      chunk_count: 1,
       total_frames: 2,
-      retained_frames: 2,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 2,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 20_000_000,
       oldest_ms: 10,
       latest_ms: 20,
-    };
-    const msg1 = {
-      seq: 1,
-      at_ns: 10_000_000,
-      at_ms: 10,
-      started_at_ns: 10_000_000,
-      started_at_ms: 10,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
-      pgn: 0xf004,
-      pgn_hex: '0xF004',
+    });
+    const msg1 = canJ1939Message({
       sa: 0x00,
-      sa_hex: '0x00',
-      da: null,
-      da_hex: null,
       da_kind: 'none' as const,
-      priority: 3,
-      pdu1: false,
       transport: 'single' as const,
       status: 'complete' as const,
-      abort_reason: 0,
-      length: 8,
-      expected_length: 8,
-      data: '1122334455667788',
-      first_seq: 1,
-      last_seq: 1,
-      frame_count: 1,
       packets_expected: 0,
       packets_received: 0,
-      retransmit_count: 0,
-      conflicting_packets: 0,
-    };
+    });
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-j1939-live/can/'))) {
       if (req.request.url.includes('/can/summary')) {
-        req.flush({
-          format: 1,
-          retention: baseRetention,
-          networks: [
-            {
-              name: 'CAN1',
-              total_frames: 2,
-              dropped_frames: 0,
-              untimed_dropped: 0,
-              dropped_from_ns: null,
-              dropped_before_ns: null,
-              dropped_from_ms: null,
-              dropped_before_ms: null,
-            },
-          ],
-        });
+        req.flush(canSummaryResponse(baseRetention, [canNetSummary('CAN1', 2)]));
       } else if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention: baseRetention,
-          from_ns: 10_000_000,
-          to_ns: 20_000_000,
-          from_ms: 10,
-          to_ms: 20,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(canBucketsPage(baseRetention, 10, 20));
       }
     }
     await settle();
@@ -432,32 +240,18 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await settle();
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-j1939-live/can/'))) {
       if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention: baseRetention,
-          from_ns: 10_000_000,
-          to_ns: 20_000_000,
-          from_ms: 10,
-          to_ms: 20,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(canBucketsPage(baseRetention, 10, 20));
       } else if (req.request.url.includes('/can/j1939/messages')) {
-        req.flush({
-          retention: baseRetention,
-          networks: ['CAN1'],
-          items: [msg1],
-          has_more: true,
-          scan_limited: false,
-          cursor_at_ns: 10_000_000,
-          cursor_seq: 1,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 2,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 0,
-        });
+        req.flush(
+          canFramesPage(baseRetention, {
+            items: [msg1],
+            has_more: true,
+            cursor_at_ns: 10_000_000,
+            cursor_seq: 1,
+            total_chunks_in_range: 2,
+            skipped_non_j1939_frames: 0,
+          }),
+        );
       }
     }
     await settle();
@@ -496,11 +290,14 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     for (const r of httpMock.match((req) =>
       req.url.startsWith('api/runs/run-j1939-live/can/summary'),
     )) {
-      r.flush({
-        format: 1,
-        retention: { ...baseRetention, total_frames: 3, retained_frames: 3, latest_seq: 3 },
-        networks: [],
-      });
+      r.flush(
+        canSummaryResponse({
+          ...baseRetention,
+          total_frames: 3,
+          retained_frames: 3,
+          latest_seq: 3,
+        }),
+      );
     }
     const slowSilentReq = httpMock.expectOne((r) =>
       r.url.startsWith('api/runs/run-j1939-live/can/j1939/messages?'),
@@ -514,11 +311,14 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     for (const r of httpMock.match((req) =>
       req.url.startsWith('api/runs/run-j1939-live/can/summary'),
     )) {
-      r.flush({
-        format: 1,
-        retention: { ...baseRetention, total_frames: 4, retained_frames: 4, latest_seq: 4 },
-        networks: [],
-      });
+      r.flush(
+        canSummaryResponse({
+          ...baseRetention,
+          total_frames: 4,
+          retained_frames: 4,
+          latest_seq: 4,
+        }),
+      );
     }
 
     // j1939Refreshing guard must keep slowSilentReq alive (not aborted!) and not start a duplicate
@@ -526,20 +326,19 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     httpMock.expectNone((r) => r.url.startsWith('api/runs/run-j1939-live/can/j1939/messages?'));
 
     // Resolve slowSilentReq with a fresh object copy of unchanged msg1
-    slowSilentReq.flush({
-      retention: { ...baseRetention, total_frames: 3, retained_frames: 3, latest_seq: 3 },
-      networks: ['CAN1'],
-      items: [{ ...msg1 }],
-      has_more: true,
-      scan_limited: false,
-      cursor_at_ns: 10_000_000,
-      cursor_seq: 1,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 2,
-      requested_evicted: false,
-      skipped_non_j1939_frames: 0,
-    });
+    slowSilentReq.flush(
+      canFramesPage(
+        { ...baseRetention, total_frames: 3, retained_frames: 3, latest_seq: 3 },
+        {
+          items: [{ ...msg1 }],
+          has_more: true,
+          cursor_at_ns: 10_000_000,
+          cursor_seq: 1,
+          total_chunks_in_range: 2,
+          skipped_non_j1939_frames: 0,
+        },
+      ),
+    );
     await settle();
 
     // activeDecodeTarget value equality must prevent re-POSTing decode for unchanged msg1!
@@ -549,20 +348,19 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     const followUpReq = httpMock.expectOne((r) =>
       r.url.startsWith('api/runs/run-j1939-live/can/j1939/messages?'),
     );
-    followUpReq.flush({
-      retention: { ...baseRetention, total_frames: 4, retained_frames: 4, latest_seq: 4 },
-      networks: ['CAN1'],
-      items: [{ ...msg1 }],
-      has_more: true,
-      scan_limited: false,
-      cursor_at_ns: 10_000_000,
-      cursor_seq: 1,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 2,
-      requested_evicted: false,
-      skipped_non_j1939_frames: 0,
-    });
+    followUpReq.flush(
+      canFramesPage(
+        { ...baseRetention, total_frames: 4, retained_frames: 4, latest_seq: 4 },
+        {
+          items: [{ ...msg1 }],
+          has_more: true,
+          cursor_at_ns: 10_000_000,
+          cursor_seq: 1,
+          total_chunks_in_range: 2,
+          skipped_non_j1939_frames: 0,
+        },
+      ),
+    );
     await settle();
 
     // j1939Mode scrollback SSOT: loadEarlier enters scrollback -> shows return-to-live-tail; clicking returns to live
@@ -572,20 +370,12 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     expect(byId('can-return-live-tail')).not.toBeNull();
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-j1939-live/can/j1939/messages?'))
-      .flush({
-        retention: { ...baseRetention, total_frames: 3, retained_frames: 3, latest_seq: 3 },
-        networks: ['CAN1'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 2,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 0,
-      });
+      .flush(
+        canFramesPage(
+          { ...baseRetention, total_frames: 3, retained_frames: 3, latest_seq: 3 },
+          { cursor_at_ns: null, total_chunks_in_range: 2, skipped_non_j1939_frames: 0 },
+        ),
+      );
     await settle();
     expect(byId('can-return-live-tail')).not.toBeNull();
 
@@ -594,20 +384,17 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     expect(byId('can-return-live-tail')).toBeNull();
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-j1939-live/can/j1939/messages?'))
-      .flush({
-        retention: { ...baseRetention, total_frames: 3, retained_frames: 3, latest_seq: 3 },
-        networks: ['CAN1'],
-        items: [{ ...msg1 }],
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 2,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 0,
-      });
+      .flush(
+        canFramesPage(
+          { ...baseRetention, total_frames: 3, retained_frames: 3, latest_seq: 3 },
+          {
+            items: [{ ...msg1 }],
+            cursor_at_ns: null,
+            total_chunks_in_range: 2,
+            skipped_non_j1939_frames: 0,
+          },
+        ),
+      );
     await settle();
   });
 
@@ -625,58 +412,23 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    const shallowRetention = {
-      available: true,
+    const shallowRetention = canRetention({
       recording: true,
-      closed: false,
       clean_close: false,
       max_bytes: 1_048_576,
       retained_bytes: 256,
-      chunk_count: 1,
       total_frames: 2,
-      retained_frames: 2,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 2,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 20_000_000,
       oldest_ms: 10,
       latest_ms: 20,
-    };
-    const netSummary = (total: number) => [
-      {
-        name: 'CAN1',
-        total_frames: total,
-        dropped_frames: 0,
-        untimed_dropped: 0,
-        dropped_from_ns: null,
-        dropped_before_ns: null,
-        dropped_from_ms: null,
-        dropped_before_ms: null,
-      },
-    ];
+    });
+    const netSummary = (total: number) => [canNetSummary('CAN1', total)];
     for (const req of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-shallow-to-deep/can/'),
     )) {
       if (req.request.url.includes('/can/summary')) {
-        req.flush({
-          format: 1,
-          retention: shallowRetention,
-          networks: netSummary(2),
-        });
+        req.flush(canSummaryResponse(shallowRetention, netSummary(2)));
       } else if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention: shallowRetention,
-          from_ns: 10_000_000,
-          to_ns: 20_000_000,
-          from_ms: 10,
-          to_ms: 20,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(canBucketsPage(shallowRetention, 10, 20));
       }
     }
     await settle();
@@ -693,17 +445,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
       r.url.startsWith('api/runs/run-shallow-to-deep/can/buckets'),
     );
     expect(shallowBucketReq.request.url).toContain('can_id_prefix=123');
-    shallowBucketReq.flush({
-      retention: shallowRetention,
-      from_ns: 10_000_000,
-      to_ns: 20_000_000,
-      from_ms: 10,
-      to_ms: 20,
-      buckets: [],
-      approximate: false,
-      complete: true,
-      cursor_seq: null,
-    });
+    shallowBucketReq.flush(canBucketsPage(shallowRetention, 10, 20));
     await settle();
     httpMock.expectNone((r) => r.url.startsWith('api/runs/run-shallow-to-deep/can/frames'));
 
@@ -734,11 +476,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     for (const req of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-shallow-to-deep/can/summary'),
     )) {
-      req.flush({
-        format: 1,
-        retention: deepRetention,
-        networks: netSummary(4_500),
-      });
+      req.flush(canSummaryResponse(deepRetention, netSummary(4_500)));
     }
     await vi.advanceTimersByTimeAsync(200);
     await settle();
@@ -750,33 +488,28 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     expect(framesReq.request.url).toContain('can_id_prefix=123');
     httpMock.expectNone((r) => r.url.startsWith('api/runs/run-shallow-to-deep/can/buckets'));
 
-    framesReq.flush({
-      retention: deepRetention,
-      networks: ['CAN1'],
-      items: [
-        {
-          seq: 1,
-          at_ns: 10_000_000,
-          at_ms: 10,
-          network: 'CAN1',
-          id: 0x123,
-          id_hex: '0x123',
-          extended: false,
-          rtr: false,
-          fd: false,
-          dlc: 2,
-          data: 'AABB',
-          j1939: null,
-        },
-      ],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 10,
-      skipped_chunks: 0,
-      total_chunks_in_range: 10,
-      requested_evicted: false,
-    });
+    framesReq.flush(
+      canFramesPage(deepRetention, {
+        items: [
+          {
+            seq: 1,
+            at_ns: 10_000_000,
+            at_ms: 10,
+            network: 'CAN1',
+            id: 0x123,
+            id_hex: '0x123',
+            extended: false,
+            rtr: false,
+            fd: false,
+            dlc: 2,
+            data: 'AABB',
+            j1939: null,
+          },
+        ],
+        scanned_chunks: 10,
+        total_chunks_in_range: 10,
+      }),
+    );
     await settle();
     await vi.advanceTimersByTimeAsync(250);
     await settle();
@@ -800,31 +533,16 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    const retention = {
-      available: true,
+    const retention = canRetention({
       recording: true,
-      closed: false,
       clean_close: false,
       max_bytes: 1_048_576,
       retained_bytes: 256,
-      chunk_count: 1,
       total_frames: 2,
-      retained_frames: 2,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 2,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 80_000_000,
       oldest_ms: 10,
       latest_ms: 80,
-    };
-    const bucketsPayload = {
-      retention,
-      from_ns: 0,
-      to_ns: 100_000_000,
-      from_ms: 0,
-      to_ms: 100,
+    });
+    const bucketsPayload = canBucketsPage(retention, 0, 100, {
       buckets: [
         {
           from_ns: 0,
@@ -845,13 +563,10 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
           last_seq: 2,
         },
       ],
-      approximate: false,
-      complete: true,
-      cursor_seq: null,
-    };
+    });
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-shallow-bucket/can/'))) {
       if (req.request.url.includes('/can/summary')) {
-        req.flush({ format: 1, retention, networks: [] });
+        req.flush(canSummaryResponse(retention));
       } else if (req.request.url.includes('/can/buckets')) {
         req.flush(bucketsPayload);
       }
@@ -887,18 +602,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     // enteredDeep must NOT treat scrollback entry from jumpToBucketMs as shallow->deep filter trigger
     expect(jumpReq.cancelled).toBe(false);
     httpMock.expectNone((r) => r.url.startsWith('api/runs/run-shallow-bucket/can/frames'));
-    jumpReq.flush({
-      retention,
-      networks: ['CAN1'],
-      items: [],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-    });
+    jumpReq.flush(canFramesPage(retention));
     await settle();
   });
 
@@ -910,51 +614,20 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    const deepRetention = {
-      available: true,
+    const deepRetention = canRetention({
       recording: true,
-      closed: false,
       clean_close: false,
       max_bytes: 1_048_576,
       retained_bytes: 40_000,
       chunk_count: 10,
       total_frames: 5_000,
-      retained_frames: 5_000,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 5_000,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 500_000_000,
-      oldest_ms: 1,
       latest_ms: 500,
-    };
-    const netSummary = [
-      {
-        name: 'CAN1',
-        total_frames: 5_000,
-        dropped_frames: 0,
-        untimed_dropped: 0,
-        dropped_from_ns: null,
-        dropped_before_ns: null,
-        dropped_from_ms: null,
-        dropped_before_ms: null,
-      },
-    ];
-    const bucketsResp = {
-      retention: deepRetention,
-      from_ns: 1_000_000,
-      to_ns: 500_000_000,
-      from_ms: 1,
-      to_ms: 500,
-      buckets: [],
-      approximate: false,
-      complete: true,
-      cursor_seq: null,
-    };
+    });
+    const netSummary = [canNetSummary('CAN1', 5_000)];
+    const bucketsResp = canBucketsPage(deepRetention, 1, 500);
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-deep-a/can/'))) {
       if (req.request.url.includes('/can/summary')) {
-        req.flush({ format: 1, retention: deepRetention, networks: netSummary });
+        req.flush(canSummaryResponse(deepRetention, netSummary));
       } else if (req.request.url.includes('/can/buckets')) {
         req.flush(bucketsResp);
       }
@@ -969,13 +642,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
 
     // Before 150 ms expires, switch directly to deep live run-deep-b
     await vi.advanceTimersByTimeAsync(20);
-    const ok = { ok: true, reason: null, message: null, caution: null };
-    fake.last().send({
-      type: 'session',
-      stream_seq: 3,
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      session: makeSession('run-deep-b', true),
-    });
+    harness.sendSession(makeSession('run-deep-b', true), 3);
     fake.last().send({
       type: 'can_frames',
       run_id: 'run-deep-b',
@@ -994,7 +661,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     // Flush run-deep-b overview summary & single filtered buckets request
     httpMock
       .expectOne('api/runs/run-deep-b/can/summary')
-      .flush({ format: 1, retention: deepRetention, networks: netSummary });
+      .flush(canSummaryResponse(deepRetention, netSummary));
     const runBBuckets = httpMock.expectOne((r) =>
       r.url.startsWith('api/runs/run-deep-b/can/buckets'),
     );
@@ -1011,18 +678,9 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
       r.url.startsWith('api/runs/run-deep-b/can/frames'),
     );
     expect(runBFrames.request.url).toContain('can_id_prefix=123');
-    runBFrames.flush({
-      retention: deepRetention,
-      networks: ['CAN1'],
-      items: [],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 10,
-      skipped_chunks: 0,
-      total_chunks_in_range: 10,
-      requested_evicted: false,
-    });
+    runBFrames.flush(
+      canFramesPage(deepRetention, { scanned_chunks: 10, total_chunks_in_range: 10 }),
+    );
     await settle();
   });
 
@@ -1048,57 +706,27 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
       latest_ms: 100,
     });
     const mkTimeline = (retention: ReturnType<typeof mkRetention>) =>
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'rep.yaml',
-        recorded_to_ms: 100,
-        scenario: null,
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_log: { format: 1, ...retention },
-        can_frames: [],
-        faults: [],
-      });
+      JSON.stringify(
+        canTimelineDoc({
+          file: 'rep.yaml',
+          can_log: { format: 1, ...retention },
+          can_frames: [],
+          faults: [],
+        }),
+      );
     const flushServerReplayInit = async (runId: string, expectedPrefix?: string) => {
       const retention = mkRetention(10);
       httpMock.expectOne(`api/timeline/${runId}`).flush(mkTimeline(retention));
       await settle();
-      httpMock.expectOne(`api/runs/${runId}/can/summary`).flush({
-        format: 1,
-        retention,
-        networks: [],
-      });
+      httpMock.expectOne(`api/runs/${runId}/can/summary`).flush(canSummaryResponse(retention));
       await settle();
       for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/`))) {
         if (req.request.url.includes('/can/buckets')) {
           if (expectedPrefix) expect(req.request.url).toContain(`can_id_prefix=${expectedPrefix}`);
-          req.flush({
-            retention,
-            from_ns: 10_000_000,
-            to_ns: 100_000_000,
-            from_ms: 10,
-            to_ms: 100,
-            buckets: [],
-            approximate: false,
-            complete: true,
-            cursor_seq: null,
-          });
+          req.flush(canBucketsPage(retention, 10, 100));
         } else if (req.request.url.includes('/can/frames')) {
           if (expectedPrefix) expect(req.request.url).toContain(`can_id_prefix=${expectedPrefix}`);
-          req.flush({
-            retention,
-            networks: ['CAN1'],
-            items: [],
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
-            requested_evicted: false,
-          });
+          req.flush(canFramesPage(retention));
         }
       }
       await settle();
@@ -1132,36 +760,13 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
 
   it('avoids double-firing queries on simultaneous ?mode=&at= navigation in server replay (Raw <-> J1939)', async () => {
     httpMock.expectOne('api/can-codecs').flush(codecListPayload([]));
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
+    const retention = canRetention({
       max_bytes: 1_048_576,
-      retained_bytes: 4_096,
-      chunk_count: 1,
       total_frames: 4,
-      retained_frames: 4,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 4,
-      oldest_at_ns: 100_000_000,
-      latest_at_ns: 600_000_000,
       oldest_ms: 100,
       latest_ms: 600,
-    };
-    const bucketsPayload = {
-      retention,
-      from_ns: 100_000_000,
-      to_ns: 600_000_000,
-      from_ms: 100,
-      to_ms: 600,
-      buckets: [],
-      approximate: false,
-      complete: true,
-      cursor_seq: null,
-    };
+    });
+    const bucketsPayload = canBucketsPage(retention, 100, 600);
     const rawFrame = {
       seq: 1,
       at_ns: 100_000_000,
@@ -1176,96 +781,49 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
       data: 'AABB',
       j1939: null,
     };
-    const j1939Msg = {
+    const j1939Msg = canJ1939Message({
       seq: 2,
       at_ns: 500_000_000,
       at_ms: 500,
       started_at_ns: 500_000_000,
       started_at_ms: 500,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
-      pgn: 0xf004,
-      pgn_hex: '0xF004',
       sa: 0x00,
-      sa_hex: '0x00',
-      da: null,
-      da_hex: null,
       da_kind: 'none' as const,
-      priority: 3,
-      pdu1: false,
       transport: 'single' as const,
       status: 'complete' as const,
-      abort_reason: 0,
-      length: 8,
-      expected_length: 8,
-      data: '1122334455667788',
       first_seq: 2,
       last_seq: 2,
-      frame_count: 1,
       packets_expected: 0,
       packets_received: 0,
-      retransmit_count: 0,
-      conflicting_packets: 0,
-    };
+    });
 
     // Initial load: Raw mode at ?at=100
     queryParams$.next(convertToParamMap({ timeline: '/api/timeline/run-url-mode', at: '100' }));
     await settle();
     httpMock.expectOne('api/timeline/run-url-mode').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'url-mode.yaml',
-        recorded_to_ms: 600,
-        scenario: null,
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_log: { format: 1, ...retention },
-        can_frames: [],
-        faults: [],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          file: 'url-mode.yaml',
+          recorded_to_ms: 600,
+          can_log: { format: 1, ...retention },
+          can_frames: [],
+          faults: [],
+        }),
+      ),
     );
     await settle();
-    httpMock.expectOne('api/runs/run-url-mode/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [],
-    });
+    httpMock.expectOne('api/runs/run-url-mode/can/summary').flush(canSummaryResponse(retention));
     await settle();
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-url-mode/can/'))) {
       if (req.request.url.includes('/can/buckets')) {
         req.flush(bucketsPayload);
       } else if (req.request.url.includes('/can/frames')) {
-        req.flush({
-          retention,
-          networks: ['CAN1'],
-          items: [rawFrame],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        });
+        req.flush(canFramesPage(retention, { items: [rawFrame] }));
       }
     }
     await settle();
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-url-mode/can/frames'))) {
-      req.flush({
-        retention,
-        networks: ['CAN1'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-      });
+      req.flush(canFramesPage(retention));
     }
     await settle();
 
@@ -1289,38 +847,18 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     httpMock.expectNone((r) => r.url.startsWith('api/runs/run-url-mode/can/frames'));
 
     j1939BucketsReq.flush(bucketsPayload);
-    j1939Req.flush({
-      retention,
-      networks: ['CAN1'],
-      items: [j1939Msg],
-      has_more: false,
-      scan_limited: false,
-      cursor_at_ns: null,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-      skipped_non_j1939_frames: 1,
-    });
+    j1939Req.flush(
+      canFramesPage(retention, {
+        items: [j1939Msg],
+        cursor_at_ns: null,
+        skipped_non_j1939_frames: 1,
+      }),
+    );
     await settle();
     // Flush backward contextBefore hop, then flush auto-selected J1939 message detail
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-url-mode/can/j1939/messages?'))
-      .flush({
-        retention,
-        networks: ['CAN1'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 0,
-      });
+      .flush(canFramesPage(retention, { cursor_at_ns: null, skipped_non_j1939_frames: 0 }));
     await settle();
     httpMock.expectOne('api/runs/run-url-mode/can/j1939/messages/2').flush({
       retention,
@@ -1351,32 +889,10 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     httpMock.expectNone((r) => r.url.startsWith('api/runs/run-url-mode/can/j1939/messages'));
 
     rawBucketsReq.flush(bucketsPayload);
-    rawJumpReq.flush({
-      retention,
-      networks: ['CAN1'],
-      items: [rawFrame],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-    });
+    rawJumpReq.flush(canFramesPage(retention, { items: [rawFrame] }));
     await settle();
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-url-mode/can/frames'))) {
-      req.flush({
-        retention,
-        networks: ['CAN1'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-      });
+      req.flush(canFramesPage(retention));
     }
     await settle();
   });
@@ -1387,34 +903,30 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     queryParams$.next(convertToParamMap({ timeline: '/api/timeline/run-inline-mode', at: '5000' }));
     await settle();
     httpMock.expectOne('api/timeline/run-inline-mode').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'inline-mode.yaml',
-        recorded_to_ms: 6000,
-        scenario: null,
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_frames: [
-          {
-            at_ms: 5000,
-            network: 'CAN1',
-            id: 0x123,
-            extended: false,
-            dlc: 2,
-            data: 'AABB',
-          },
-          {
-            at_ms: 5010,
-            network: 'CAN1',
-            id: 0x0cf00400,
-            extended: true,
-            dlc: 8,
-            data: '1122334455667788',
-          },
-        ],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          file: 'inline-mode.yaml',
+          recorded_to_ms: 6000,
+          can_frames: [
+            {
+              at_ms: 5000,
+              network: 'CAN1',
+              id: 0x123,
+              extended: false,
+              dlc: 2,
+              data: 'AABB',
+            },
+            {
+              at_ms: 5010,
+              network: 'CAN1',
+              id: 0x0cf00400,
+              extended: true,
+              dlc: 8,
+              data: '1122334455667788',
+            },
+          ],
+        }),
+      ),
     );
     await settle();
 
@@ -1448,26 +960,22 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     );
     await settle();
     httpMock.expectOne('api/timeline/run-inline-std-only').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'inline-std-only.yaml',
-        recorded_to_ms: 6000,
-        scenario: null,
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_frames: [
-          {
-            at_ms: 5000,
-            network: 'CAN1',
-            id: 0x123,
-            extended: false,
-            dlc: 2,
-            data: 'AABB',
-          },
-        ],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          file: 'inline-std-only.yaml',
+          recorded_to_ms: 6000,
+          can_frames: [
+            {
+              at_ms: 5000,
+              network: 'CAN1',
+              id: 0x123,
+              extended: false,
+              dlc: 2,
+              data: 'AABB',
+            },
+          ],
+        }),
+      ),
     );
     await settle();
 
@@ -1487,61 +995,33 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     expect(byId('can-inspector')?.textContent).toContain('0x123');
 
     // Part 2: server replay where /can/j1939/messages returns items: []
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
+    const retention = canRetention({
       max_bytes: 1_048_576,
       retained_bytes: 1_024,
-      chunk_count: 1,
       total_frames: 1,
-      retained_frames: 1,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 1,
-      oldest_at_ns: 5_000_000_000,
-      latest_at_ns: 5_000_000_000,
       oldest_ms: 5000,
       latest_ms: 5000,
-    };
-    const bucketsPayload = {
-      retention,
-      from_ns: 5_000_000_000,
-      to_ns: 5_000_000_000,
-      from_ms: 5000,
-      to_ms: 5000,
-      buckets: [],
-      approximate: false,
-      complete: true,
-      cursor_seq: null,
-    };
+    });
+    const bucketsPayload = canBucketsPage(retention, 5000, 5000);
     queryParams$.next(
       convertToParamMap({ timeline: '/api/timeline/run-server-std-only', at: '5000' }),
     );
     await settle();
     httpMock.expectOne('api/timeline/run-server-std-only').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'server-std-only.yaml',
-        recorded_to_ms: 6000,
-        scenario: null,
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_log: { format: 1, ...retention },
-        can_frames: [],
-        faults: [],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          file: 'server-std-only.yaml',
+          recorded_to_ms: 6000,
+          can_log: { format: 1, ...retention },
+          can_frames: [],
+          faults: [],
+        }),
+      ),
     );
     await settle();
-    httpMock.expectOne('api/runs/run-server-std-only/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [],
-    });
+    httpMock
+      .expectOne('api/runs/run-server-std-only/can/summary')
+      .flush(canSummaryResponse(retention));
     await settle();
     for (const req of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-server-std-only/can/'),
@@ -1549,51 +1029,33 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
       if (req.request.url.includes('/can/buckets')) {
         req.flush(bucketsPayload);
       } else if (req.request.url.includes('/can/frames')) {
-        req.flush({
-          retention,
-          networks: ['CAN1'],
-          items: [
-            {
-              seq: 1,
-              at_ns: 5_000_000_000,
-              at_ms: 5000,
-              network: 'CAN1',
-              id: 0x123,
-              id_hex: '0x123',
-              extended: false,
-              rtr: false,
-              fd: false,
-              dlc: 2,
-              data: 'AABB',
-              j1939: null,
-            },
-          ],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        });
+        req.flush(
+          canFramesPage(retention, {
+            items: [
+              {
+                seq: 1,
+                at_ns: 5_000_000_000,
+                at_ms: 5000,
+                network: 'CAN1',
+                id: 0x123,
+                id_hex: '0x123',
+                extended: false,
+                rtr: false,
+                fd: false,
+                dlc: 2,
+                data: 'AABB',
+                j1939: null,
+              },
+            ],
+          }),
+        );
       }
     }
     await settle();
     for (const req of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-server-std-only/can/frames'),
     )) {
-      req.flush({
-        retention,
-        networks: ['CAN1'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-      });
+      req.flush(canFramesPage(retention));
     }
     await settle();
     expect(byId('can-inspector')).not.toBeNull();
@@ -1607,40 +1069,14 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
       if (req.request.url.includes('/can/buckets')) {
         req.flush(bucketsPayload);
       } else if (req.request.url.includes('/can/j1939/messages')) {
-        req.flush({
-          retention,
-          networks: ['CAN1'],
-          items: [],
-          has_more: false,
-          scan_limited: false,
-          cursor_at_ns: null,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 1,
-        });
+        req.flush(canFramesPage(retention, { cursor_at_ns: null, skipped_non_j1939_frames: 1 }));
       }
     }
     await settle();
     for (const req of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-server-std-only/can/j1939/messages'),
     )) {
-      req.flush({
-        retention,
-        networks: ['CAN1'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 1,
-      });
+      req.flush(canFramesPage(retention, { cursor_at_ns: null, skipped_non_j1939_frames: 1 }));
     }
     await settle();
     expect(byId('can-inspector')).toBeNull();
@@ -1654,42 +1090,38 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     );
     await settle();
     httpMock.expectOne('api/timeline/run-inline-retire').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'inline-retire.yaml',
-        recorded_to_ms: 6000,
-        scenario: null,
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_frames: [
-          {
-            at_ms: 5000,
-            network: 'CAN1',
-            id: 0x123,
-            extended: false,
-            dlc: 2,
-            data: 'AABB',
-          },
-          {
-            at_ms: 5010,
-            network: 'CAN1',
-            id: 0x0cf00400,
-            extended: true,
-            dlc: 8,
-            data: '1122334455667788',
-          },
-          {
-            at_ms: 5500,
-            network: 'CAN1',
-            id: 0x18fef100,
-            extended: true,
-            dlc: 8,
-            data: '8877665544332211',
-          },
-        ],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          file: 'inline-retire.yaml',
+          recorded_to_ms: 6000,
+          can_frames: [
+            {
+              at_ms: 5000,
+              network: 'CAN1',
+              id: 0x123,
+              extended: false,
+              dlc: 2,
+              data: 'AABB',
+            },
+            {
+              at_ms: 5010,
+              network: 'CAN1',
+              id: 0x0cf00400,
+              extended: true,
+              dlc: 8,
+              data: '1122334455667788',
+            },
+            {
+              at_ms: 5500,
+              network: 'CAN1',
+              id: 0x18fef100,
+              extended: true,
+              dlc: 8,
+              data: '8877665544332211',
+            },
+          ],
+        }),
+      ),
     );
     await settle();
 
@@ -1754,25 +1186,15 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    const shallowRetention = {
-      available: true,
+    const shallowRetention = canRetention({
       recording: true,
-      closed: false,
       clean_close: false,
       max_bytes: 1_048_576,
       retained_bytes: 256,
-      chunk_count: 1,
       total_frames: 2,
-      retained_frames: 2,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 2,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 20_000_000,
       oldest_ms: 10,
       latest_ms: 20,
-    };
+    });
     const deepRetention = {
       ...shallowRetention,
       chunk_count: 10,
@@ -1784,19 +1206,9 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     };
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-latest-deep/can/'))) {
       if (req.request.url.includes('/can/summary')) {
-        req.flush({ format: 1, retention: shallowRetention, networks: [] });
+        req.flush(canSummaryResponse(shallowRetention));
       } else if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention: shallowRetention,
-          from_ns: 10_000_000,
-          to_ns: 20_000_000,
-          from_ms: 10,
-          to_ms: 20,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(canBucketsPage(shallowRetention, 10, 20));
       }
     }
     await settle();
@@ -1810,17 +1222,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     await settle();
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-latest-deep/can/buckets'))
-      .flush({
-        retention: shallowRetention,
-        from_ns: 10_000_000,
-        to_ns: 20_000_000,
-        from_ms: 10,
-        to_ms: 20,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(shallowRetention, 10, 20));
     await settle();
 
     // Switch to Latest tab before crossing 4,000 frames
@@ -1870,39 +1272,34 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     for (const req of httpMock.match((r) =>
       r.url.startsWith('api/runs/run-latest-deep/can/summary'),
     )) {
-      req.flush({ format: 1, retention: deepRetention, networks: [] });
+      req.flush(canSummaryResponse(deepRetention));
     }
     const traceFramesReq = httpMock.expectOne((r) =>
       r.url.startsWith('api/runs/run-latest-deep/can/frames'),
     );
     expect(traceFramesReq.request.url).toContain('can_id_prefix=123');
-    traceFramesReq.flush({
-      retention: deepRetention,
-      networks: ['CAN1'],
-      items: [
-        {
-          seq: 1,
-          at_ns: 10_000_000,
-          at_ms: 10,
-          network: 'CAN1',
-          id: 0x123,
-          id_hex: '0x123',
-          extended: false,
-          rtr: false,
-          fd: false,
-          dlc: 2,
-          data: 'AABB',
-          j1939: null,
-        },
-      ],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 10,
-      skipped_chunks: 0,
-      total_chunks_in_range: 10,
-      requested_evicted: false,
-    });
+    traceFramesReq.flush(
+      canFramesPage(deepRetention, {
+        items: [
+          {
+            seq: 1,
+            at_ns: 10_000_000,
+            at_ms: 10,
+            network: 'CAN1',
+            id: 0x123,
+            id_hex: '0x123',
+            extended: false,
+            rtr: false,
+            fd: false,
+            dlc: 2,
+            data: 'AABB',
+            j1939: null,
+          },
+        ],
+        scanned_chunks: 10,
+        total_chunks_in_range: 10,
+      }),
+    );
     await settle();
     expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['1']);
     expect(byId('can-paused-banner')).not.toBeNull();
@@ -1910,80 +1307,30 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
 
   it('switches Trace -> Latest in J1939 server replay with active PGN filter without firing Raw queryLatest or buckets', async () => {
     httpMock.expectOne('api/can-codecs').flush(codecListPayload([]));
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 1_048_576,
-      retained_bytes: 4_096,
-      chunk_count: 1,
-      total_frames: 10,
-      retained_frames: 10,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 10,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 100_000_000,
-      oldest_ms: 10,
-      latest_ms: 100,
-    };
+    const retention = canRetention({ max_bytes: 1_048_576, oldest_ms: 10 });
 
     queryParams$.next(
       convertToParamMap({ timeline: '/api/timeline/rep-j1939-tab', mode: 'j1939' }),
     );
     await settle();
     httpMock.expectOne('api/timeline/rep-j1939-tab').flush(
-      JSON.stringify({
-        vehicle_sil_timeline: 2,
-        file: 'rep-j1939-tab.yaml',
-        recorded_to_ms: 100,
-        scenario: null,
-        variables: [],
-        steps: [],
-        series: [],
-        limits: { dropped: [] },
-        can_log: { format: 1, ...retention },
-        can_frames: [],
-        faults: [],
-      }),
+      JSON.stringify(
+        canTimelineDoc({
+          file: 'rep-j1939-tab.yaml',
+          can_log: { format: 1, ...retention },
+          can_frames: [],
+          faults: [],
+        }),
+      ),
     );
     await settle();
-    httpMock.expectOne('api/runs/rep-j1939-tab/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [],
-    });
+    httpMock.expectOne('api/runs/rep-j1939-tab/can/summary').flush(canSummaryResponse(retention));
     await settle();
     for (const req of httpMock.match((r) => r.url.startsWith('api/runs/rep-j1939-tab/can/'))) {
       if (req.request.url.includes('/can/buckets')) {
-        req.flush({
-          retention,
-          from_ns: 10_000_000,
-          to_ns: 100_000_000,
-          from_ms: 10,
-          to_ms: 100,
-          buckets: [],
-          approximate: false,
-          complete: true,
-          cursor_seq: null,
-        });
+        req.flush(canBucketsPage(retention, 10, 100));
       } else if (req.request.url.includes('/can/j1939/messages')) {
-        req.flush({
-          retention,
-          networks: ['CAN1'],
-          items: [],
-          has_more: false,
-          scan_limited: false,
-          cursor_at_ns: null,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 0,
-        });
+        req.flush(canFramesPage(retention, { cursor_at_ns: null, skipped_non_j1939_frames: 0 }));
       }
     }
     await settle();
@@ -2001,20 +1348,7 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
           r.url.startsWith('api/runs/rep-j1939-tab/can/j1939/messages') &&
           r.url.includes('pgn_prefix=F004'),
       )
-      .flush({
-        retention,
-        networks: ['CAN1'],
-        items: [],
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 0,
-      });
+      .flush(canFramesPage(retention, { cursor_at_ns: null, skipped_non_j1939_frames: 0 }));
     await settle();
 
     // Switch Trace -> Latest in server replay: must fetch /can/latest only (no Raw /can/frames or /can/buckets!)

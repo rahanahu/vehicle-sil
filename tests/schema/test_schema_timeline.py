@@ -77,15 +77,25 @@ class TimelineSchema(unittest.TestCase):
             ("steps.can_evidence.", "first_seq"),
             ("steps.can_evidence.", "last_seq"),
             ("steps.", "call_stack"),
+            ("steps.watch.conditions.", "availability"),
             ("steps.watch.conditions.compare.", "variable"),
             ("steps.failure.conditions.", "compared"),
+            ("steps.failure.conditions.", "expected_availability"),
+            ("steps.failure.conditions.", "actual_availability"),
+            ("steps.failure.conditions.", "availability_ms"),
+            ("steps.failure.conditions.", "availability_since_ms"),
+            ("steps.failure.conditions.", "availability_reason"),
             ("steps.failure.conditions.expected.", "variable"),
+            ("series.", "availability"),
             ("lines.", "file"),
             ("findings.", "call_stack"),
             ("can_frames.", "rtr"),
             ("can_frames.", "fd"),
             ("faults.", "controller"),
             ("faults.", "requested_end_ms"),
+            ("limits.", "availability_per_series"),
+            ("limits.", "availability_total"),
+            ("limits.", "availability_dropped"),
             ("limits.", "events_per_participant"),
             ("limits.", "events_total"),
             ("limits.", "events_dropped"),
@@ -451,26 +461,6 @@ class TimelineOfARun(unittest.TestCase):
                           ("Dashboard.dashboard.engine_speed", "sampled")})
         self.assertTrue(all(s["points"] for s in data["series"]))
 
-    def test_the_timeline_with_record_can_sidecar_is_valid(self):
-        import hashlib
-
-        example = Path(EXAMPLE_DIR)
-        with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-can-") as directory:
-            out = Path(directory) / "throttle_step.timeline.json"
-            canlog = Path(directory) / "throttle_step.timeline.canlog"
-            proc = subprocess.run([LAUNCH, "run", "simulation.yaml", "--scenario", "scenarios/throttle_step.yaml",
-                                   "--record-can", "--timeline", str(out)], cwd=example, capture_output=True, text=True,
-                                  encoding="utf-8", stdin=subprocess.DEVNULL, timeout=120)
-            self.assertEqual(proc.returncode, 0, f"the example's scenario did not pass:\n{proc.stdout[-2000:]}\n"
-                                                 f"{proc.stderr[-2000:]}")
-            data = json.loads(out.read_text(encoding="utf-8"))
-            raw_canlog = canlog.read_bytes()
-        self.assertEqual(problems(TIMELINE, data), [],
-                         "the timeline file of a --record-can run is not valid for schema/timeline.schema.json")
-        self.assertIn("can_log", data)
-        self.assertEqual(data["can_log"]["bytes"], len(raw_canlog))
-        self.assertEqual(data["can_log"]["sha256"], hashlib.sha256(raw_canlog).hexdigest())
-
     def test_the_timeline_of_the_example_with_a_dither_is_valid(self):
         example = Path(EXAMPLE_DIR)
         with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-") as directory:
@@ -622,46 +612,64 @@ class TimelineOfARun(unittest.TestCase):
         self.assertTrue(all(not v["written"] and not v["watched"] and v.get("recorded") is True for v in data["variables"]))
         self.assertTrue(all(s["source"] == "sampled" and s["points"] for s in data["series"]))
 
-    def test_the_timeline_with_record_events_is_valid(self):
+    def test_the_timeline_with_record_events_and_can_is_valid(self):
+        import hashlib
+
         example = Path(EXAMPLE_DIR)
-        with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-events-") as directory:
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-events-can-") as directory:
             scen_out = Path(directory) / "disconnect.timeline.json"
+            scen_canlog = Path(directory) / "disconnect.timeline.canlog"
             proc = subprocess.run(
                 [LAUNCH, "run", "simulation.yaml", "--scenario", "scenarios/engine_disconnect.yaml",
-                 "--record-events", "--timeline", str(scen_out)],
+                 "--record-events", "--record-can", "--timeline", str(scen_out)],
                 cwd=example, capture_output=True, text=True, encoding="utf-8",
                 stdin=subprocess.DEVNULL, timeout=120,
             )
-            self.assertEqual(proc.returncode, 0, f"engine_disconnect --record-events failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}")
+            self.assertEqual(proc.returncode, 0, f"engine_disconnect --record-events --record-can failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}")
             scen_data = json.loads(scen_out.read_text(encoding="utf-8"))
+            scen_raw_canlog = scen_canlog.read_bytes()
 
-            man_out = Path(directory) / "manual_events.timeline.json"
+            man_out = Path(directory) / "manual_events_can.timeline.json"
+            man_canlog = Path(directory) / "manual_events_can.timeline.canlog"
             proc2 = subprocess.run(
-                [LAUNCH, "run", "simulation.yaml", "--stop-at-ms", "300",
-                 "--record-events", "--timeline", str(man_out)],
+                [LAUNCH, "run", "simulation.yaml", "--stop-at-ms", "350",
+                 "--record-events", "--record-can", "--timeline", str(man_out)],
                 cwd=example, capture_output=True, text=True, encoding="utf-8",
                 stdin=subprocess.DEVNULL, timeout=120,
             )
-            self.assertEqual(proc2.returncode, 0, f"manual --record-events failed:\n{proc2.stdout[-2000:]}\n{proc2.stderr[-2000:]}")
+            self.assertEqual(proc2.returncode, 0, f"manual --record-events --record-can failed:\n{proc2.stdout[-2000:]}\n{proc2.stderr[-2000:]}")
             man_data = json.loads(man_out.read_text(encoding="utf-8"))
+            man_raw_canlog = man_canlog.read_bytes()
 
         self.assertEqual(problems(TIMELINE, scen_data), [],
-                         "scenario --record-events timeline is not valid for schema/timeline.schema.json")
+                         "scenario --record-events --record-can timeline is not valid for schema/timeline.schema.json")
         self.assertIsInstance(scen_data.get("events"), list)
         self.assertGreater(len(scen_data["events"]), 0)
         self.assertEqual(scen_data["limits"]["events_per_participant"], 2000)
         self.assertEqual(scen_data["limits"]["events_total"], 5000)
         self.assertEqual(scen_data["limits"]["events_dropped"], [])
+        self.assertIsInstance(scen_data.get("can_frames"), list)
+        self.assertGreater(len(scen_data["can_frames"]), 0)
+        self.assertEqual(scen_data["limits"]["can_frames_per_network"], 10000)
+        self.assertEqual(scen_data["limits"]["can_frames_total"], 20000)
+        self.assertEqual(scen_data["limits"]["can_dropped"], [])
+        self.assertIn("can_log", scen_data)
+        self.assertEqual(scen_data["can_log"]["bytes"], len(scen_raw_canlog))
+        self.assertEqual(scen_data["can_log"]["sha256"], hashlib.sha256(scen_raw_canlog).hexdigest())
 
         self.assertEqual(problems(TIMELINE, man_data), [],
-                         "manual --record-events timeline is not valid for schema/timeline.schema.json")
+                         "manual --record-events --record-can timeline is not valid for schema/timeline.schema.json")
         self.assertIsNone(man_data["scenario"])
-        self.assertEqual(man_data["recorded_to_ms"], 300)
+        self.assertEqual(man_data["recorded_to_ms"], 350)
         self.assertEqual(man_data["variables"], [])
         self.assertEqual(man_data["series"], [])
         self.assertGreater(len(man_data["events"]), 0)
+        self.assertGreater(len(man_data["can_frames"]), 0)
+        self.assertIn("can_log", man_data)
+        self.assertEqual(man_data["can_log"]["bytes"], len(man_raw_canlog))
+        self.assertEqual(man_data["can_log"]["sha256"], hashlib.sha256(man_raw_canlog).hexdigest())
 
-        # Synthetic dropped-events entry passes schema, malformed event entry fails schema.
+        # Synthetic events_dropped, can_dropped + optional rtr/fd flags pass schema; malformed entries fail schema.
         with_drop = copy.deepcopy(man_data)
         with_drop["limits"]["events_dropped"] = [{
             "participant": "Engine",
@@ -670,52 +678,6 @@ class TimelineOfARun(unittest.TestCase):
             "dropped_before_ms": 250,
             "agent_dropped": 1,
         }]
-        self.assertEqual(problems(TIMELINE, with_drop), [])
-        bad_event = copy.deepcopy(man_data)
-        bad_event["events"] = [{"at_ms": "not-a-number", "participant": "Engine", "level": "info", "text": "x"}]
-        self.assertTrue(problems(TIMELINE, bad_event))
-
-    def test_the_timeline_with_record_can_is_valid(self):
-        example = Path(EXAMPLE_DIR)
-        with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-can-") as directory:
-            scen_out = Path(directory) / "disconnect_can.timeline.json"
-            proc = subprocess.run(
-                [LAUNCH, "run", "simulation.yaml", "--scenario", "scenarios/engine_disconnect.yaml",
-                 "--record-can", "--timeline", str(scen_out)],
-                cwd=example, capture_output=True, text=True, encoding="utf-8",
-                stdin=subprocess.DEVNULL, timeout=120,
-            )
-            self.assertEqual(proc.returncode, 0, f"engine_disconnect --record-can failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}")
-            scen_data = json.loads(scen_out.read_text(encoding="utf-8"))
-
-            man_out = Path(directory) / "manual_can.timeline.json"
-            proc2 = subprocess.run(
-                [LAUNCH, "run", "simulation.yaml", "--stop-at-ms", "350",
-                 "--record-can", "--timeline", str(man_out)],
-                cwd=example, capture_output=True, text=True, encoding="utf-8",
-                stdin=subprocess.DEVNULL, timeout=120,
-            )
-            self.assertEqual(proc2.returncode, 0, f"manual --record-can failed:\n{proc2.stdout[-2000:]}\n{proc2.stderr[-2000:]}")
-            man_data = json.loads(man_out.read_text(encoding="utf-8"))
-
-        self.assertEqual(problems(TIMELINE, scen_data), [],
-                         "scenario --record-can timeline is not valid for schema/timeline.schema.json")
-        self.assertIsInstance(scen_data.get("can_frames"), list)
-        self.assertGreater(len(scen_data["can_frames"]), 0)
-        self.assertEqual(scen_data["limits"]["can_frames_per_network"], 10000)
-        self.assertEqual(scen_data["limits"]["can_frames_total"], 20000)
-        self.assertEqual(scen_data["limits"]["can_dropped"], [])
-
-        self.assertEqual(problems(TIMELINE, man_data), [],
-                         "manual --record-can timeline is not valid for schema/timeline.schema.json")
-        self.assertIsNone(man_data["scenario"])
-        self.assertEqual(man_data["recorded_to_ms"], 350)
-        self.assertEqual(man_data["variables"], [])
-        self.assertEqual(man_data["series"], [])
-        self.assertGreater(len(man_data["can_frames"]), 0)
-
-        # Synthetic can_dropped + optional rtr/fd flags pass schema; malformed can_frames fail schema.
-        with_drop = copy.deepcopy(man_data)
         with_drop["can_frames"].append({
             "at_ms": 100,
             "network": "J1939_CAN",
@@ -742,6 +704,9 @@ class TimelineOfARun(unittest.TestCase):
             "untimed_dropped": 2,
         }]
         self.assertEqual(problems(TIMELINE, with_drop), [])
+        bad_event = copy.deepcopy(man_data)
+        bad_event["events"] = [{"at_ms": "not-a-number", "participant": "Engine", "level": "info", "text": "x"}]
+        self.assertTrue(problems(TIMELINE, bad_event))
         bad_can = copy.deepcopy(man_data)
         bad_can["can_frames"] = [{
             "at_ms": 0,

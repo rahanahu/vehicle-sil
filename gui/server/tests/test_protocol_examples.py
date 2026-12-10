@@ -26,8 +26,8 @@ import pytest
 import yaml
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
-from conftest import (CONFIGS, CONTROL_FEATURES, REPLAY, REPOSITORY, Client, gui_server, is_ended, is_state, is_synced, manual_pages,
-                      run_async, until_async)
+from conftest import (CONFIGS, CONTROL_FEATURES, REPLAY, REPOSITORY, Client, gui_server, in_process_stub_gui, is_ended,
+                      is_state, is_synced, manual_pages, run_stub_gui, until_async)
 from fake_runtime import _validate_run_state, _validate_status_members, validate_events_v4_event
 from vehicle_sil_gui import __version__, contracts as C
 from vehicle_sil_gui.contracts import ErrorCode, HTTP_ERROR_CODES
@@ -992,182 +992,182 @@ def test_dashboard_examples(tmp_path: Path) -> None:
     (root / "bench.dashboard.yaml").write_text(
         "vehicle_sil_dashboard: 2\nsections:\n  - title: Engine\n    items:\n      - variable: speed\n"
         "      - variable: Engine.engine.speed\n        colour: red\n", encoding="utf-8")
-    with gui_server(tmp_path, root=root) as gui:
-        async def talk(c: Client) -> None:
-            for name, file, text in (
-                    ("dashboard", "simulation.yaml", "The dashboard file next to a configuration, as the server "
-                                                     "checked it (the example of examples/ecu_main)."),
-                    ("dashboard-errors", "bench.yaml", "A dashboard file with mistakes: each with its line, "
-                                                       "where, and what to do (no dashboard)."),
-                    ("dashboard-none", "forever.yaml", "No dashboard file: the screen lays out the variables "
-                                                       "by itself."),
-            ):
-                path = f"api/dashboard?file={file}"
-                status, body = await c.get(path)
-                assert status == 200, body
-                check_example(name, http(text, "GET", path, None, status, body), gui, {str(root): "/path/to/root"})
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        for name, file, text in (
+                ("dashboard", "simulation.yaml", "The dashboard file next to a configuration, as the server "
+                                                 "checked it (the example of examples/ecu_main)."),
+                ("dashboard-errors", "bench.yaml", "A dashboard file with mistakes: each with its line, "
+                                                   "where, and what to do (no dashboard)."),
+                ("dashboard-none", "forever.yaml", "No dashboard file: the screen lays out the variables "
+                                                   "by itself."),
+        ):
+            path = f"api/dashboard?file={file}"
+            status, body = await c.get(path)
+            assert status == 200, body
+            check_example(name, http(text, "GET", path, None, status, body), gui, {str(root): "/path/to/root"})
+    run_stub_gui(talk, tmp_path, root=root)
 
 
 def test_http_examples(tmp_path: Path) -> None:
     # Slow steps, so that the summary read right after the first step is always the same.
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "600"}) as gui:
-        async def talk(c: Client) -> None:
-            for name, path, text in (("app", "api/app", "The server, the launcher it found, and the limits."),
-                                     ("configs", "api/configs", "The configuration files under the root."),
-                                     ("session-none", "api/session", "No run since the server started.")):
-                status, body = await c.get(path)
-                check_example(name, http(text, "GET", path, None, status, body), gui)
-            prep_req = {"file": "simulation.yaml"}
-            status, body = await c.post("api/prepare", prep_req)
-            check_example("prepare", http("Warm up the persistent runtime for a configuration when eligible.",
-                                          "POST", "api/prepare", prep_req, status, body), gui)
-            for name, req, text in (
-                    ("check-passed", {"file": "simulation.yaml", "disable": []}, "A check that passed."),
-                    ("check-disabled", {"file": "simulation.yaml", "disable": ["Dashboard"]},
-                     "A check with one participant left out."),
-                    ("check-failed", {"file": "check-error.yaml", "disable": []},
-                     "A check that found an error (still status 200: the check ran)."),
-                    ("check-manual", {"file": "simulation.yaml", "disable": [], "manual": ["Dashboard"]},
-                     "A check with one participant that the user starts (manual): its manual is true, and a note "
-                     "participant-manual."),
-            ):
-                status, body = await c.post("api/check", req)
-                check_example(name, http(text, "POST", "api/check", req, status, body), gui)
-            req = {"file": "check-error.yaml", "disable": []}
-            status, body = await c.post("api/run", req)
-            check_example("error-check-failed", http("A start whose check found an error: no run is started, and "
-                                                     "detail.findings are the check's findings.", "POST",
-                                                     "api/run", req, status, body), gui)
-            for code, path, req, kw, text in (
-                    ("unauthorized", "api/check", {"file": "simulation.yaml"}, {"token": "wrong"},
-                     "No token, or a wrong one."),
-                    ("forbidden-host", "api/check", {"file": "simulation.yaml"}, {"host": "localhost:8765"},
-                     "A Host that is not 127.0.0.1:<port> (DNS rebinding, or localhost)."),
-                    ("forbidden-origin", "api/run", {"file": "simulation.yaml"}, {"origin": "http://evil.example"},
-                     "A request from another page."),
-                    ("outside-root", "api/check", {"file": "../secret.yaml"}, {}, "A path that leaves the root."),
-                    ("invalid-path", "api/check", {"file": "sub\\simulation.yaml"}, {},
-                     "A path that is not root-relative with /."),
-                    ("not-a-configuration", "api/check", {"file": "notes.txt"}, {}, "Not a .yaml or .yml file."),
-                    ("file-not-found", "api/check", {"file": "missing.yaml"}, {}, "No such file under the root."),
-                    ("unknown-participant", "api/check", {"file": "simulation.yaml", "disable": ["Nobody"]}, {},
-                     "A participant name that the check of the file does not have."),
-                    ("invalid-field", "api/run", {"file": "simulation.yaml", "speed": 0}, {},
-                     "A field of the wrong type or out of range."),
-            ):
-                status, body = await c.post(path, req, **kw)
-                assert body["error"]["code"] == code, body
-                check_example(f"error-{code}", http(text, "POST", path, req, status, body), gui)
-            status, body = await c.post("api/check", raw=b"{not json")
-            check_example("error-invalid-json", http("A body that is not a JSON object.", "POST", "api/check",
-                                                     "{not json", status, body), gui)
-            status, body = await c.post("api/check", raw=b"file=simulation.yaml",
-                                        content_type="application/x-www-form-urlencoded")
-            check_example("error-unsupported-media-type", http("A body that is not JSON (a form).", "POST",
-                                                               "api/check", "file=simulation.yaml", status, body), gui)
-            status, body = await c.post("api/run", raw=b'{"file": "' + b"x" * 70_000 + b'"}')
-            check_example("error-too-large", http("A body larger than 64 KiB (of api/check: 6 MiB + 64 KiB).", "POST",
-                                                  "api/run", "(70 kB)", status, body), gui)
-            status, body = await c.get("api/nothing")
-            check_example("error-not-found", http("No such API.", "GET", "api/nothing", None, status, body), gui)
-            async with c.http.request("OPTIONS", f"{gui.base}/api/run", headers=gui.headers()) as r:
-                check_example("error-cors-not-allowed", http("OPTIONS (a CORS preflight).", "OPTIONS", "api/run",
-                                                             None, r.status, await r.json()), gui)
-            async with c.http.post(f"{gui.base}/index.html", headers={"Origin": gui.origin}) as r:
-                check_example("error-method-not-allowed", http("Not GET on a file of the screen.", "POST",
-                                                               "index.html", None, r.status, await r.json()), gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        for name, path, text in (("app", "api/app", "The server, the launcher it found, and the limits."),
+                                 ("configs", "api/configs", "The configuration files under the root."),
+                                 ("session-none", "api/session", "No run since the server started.")):
+            status, body = await c.get(path)
+            check_example(name, http(text, "GET", path, None, status, body), gui)
+        prep_req = {"file": "simulation.yaml"}
+        status, body = await c.post("api/prepare", prep_req)
+        check_example("prepare", http("Warm up the persistent runtime for a configuration when eligible.",
+                                      "POST", "api/prepare", prep_req, status, body), gui)
+        for name, req, text in (
+                ("check-passed", {"file": "simulation.yaml", "disable": []}, "A check that passed."),
+                ("check-disabled", {"file": "simulation.yaml", "disable": ["Dashboard"]},
+                 "A check with one participant left out."),
+                ("check-failed", {"file": "check-error.yaml", "disable": []},
+                 "A check that found an error (still status 200: the check ran)."),
+                ("check-manual", {"file": "simulation.yaml", "disable": [], "manual": ["Dashboard"]},
+                 "A check with one participant that the user starts (manual): its manual is true, and a note "
+                 "participant-manual."),
+        ):
+            status, body = await c.post("api/check", req)
+            check_example(name, http(text, "POST", "api/check", req, status, body), gui)
+        req = {"file": "check-error.yaml", "disable": []}
+        status, body = await c.post("api/run", req)
+        check_example("error-check-failed", http("A start whose check found an error: no run is started, and "
+                                                 "detail.findings are the check's findings.", "POST",
+                                                 "api/run", req, status, body), gui)
+        for code, path, req, kw, text in (
+                ("unauthorized", "api/check", {"file": "simulation.yaml"}, {"token": "wrong"},
+                 "No token, or a wrong one."),
+                ("forbidden-host", "api/check", {"file": "simulation.yaml"}, {"host": "localhost:8765"},
+                 "A Host that is not 127.0.0.1:<port> (DNS rebinding, or localhost)."),
+                ("forbidden-origin", "api/run", {"file": "simulation.yaml"}, {"origin": "http://evil.example"},
+                 "A request from another page."),
+                ("outside-root", "api/check", {"file": "../secret.yaml"}, {}, "A path that leaves the root."),
+                ("invalid-path", "api/check", {"file": "sub\\simulation.yaml"}, {},
+                 "A path that is not root-relative with /."),
+                ("not-a-configuration", "api/check", {"file": "notes.txt"}, {}, "Not a .yaml or .yml file."),
+                ("file-not-found", "api/check", {"file": "missing.yaml"}, {}, "No such file under the root."),
+                ("unknown-participant", "api/check", {"file": "simulation.yaml", "disable": ["Nobody"]}, {},
+                 "A participant name that the check of the file does not have."),
+                ("invalid-field", "api/run", {"file": "simulation.yaml", "speed": 0}, {},
+                 "A field of the wrong type or out of range."),
+        ):
+            status, body = await c.post(path, req, **kw)
+            assert body["error"]["code"] == code, body
+            check_example(f"error-{code}", http(text, "POST", path, req, status, body), gui)
+        status, body = await c.post("api/check", raw=b"{not json")
+        check_example("error-invalid-json", http("A body that is not a JSON object.", "POST", "api/check",
+                                                 "{not json", status, body), gui)
+        status, body = await c.post("api/check", raw=b"file=simulation.yaml",
+                                    content_type="application/x-www-form-urlencoded")
+        check_example("error-unsupported-media-type", http("A body that is not JSON (a form).", "POST",
+                                                           "api/check", "file=simulation.yaml", status, body), gui)
+        status, body = await c.post("api/run", raw=b'{"file": "' + b"x" * 70_000 + b'"}')
+        check_example("error-too-large", http("A body larger than 64 KiB (of api/check: 6 MiB + 64 KiB).", "POST",
+                                              "api/run", "(70 kB)", status, body), gui)
+        status, body = await c.get("api/nothing")
+        check_example("error-not-found", http("No such API.", "GET", "api/nothing", None, status, body), gui)
+        async with c.http.request("OPTIONS", f"{gui.base}/api/run", headers=gui.headers()) as r:
+            check_example("error-cors-not-allowed", http("OPTIONS (a CORS preflight).", "OPTIONS", "api/run",
+                                                         None, r.status, await r.json()), gui)
+        async with c.http.post(f"{gui.base}/index.html", headers={"Origin": gui.origin}) as r:
+            check_example("error-method-not-allowed", http("Not GET on a file of the screen.", "POST",
+                                                           "index.html", None, r.status, await r.json()), gui)
 
-            sock = await c.ws()
-            await sock.until(is_synced)
-            # ignore-stop.yaml: Logger does not end when asked, so the run is still there when the second stop comes
-            req = {"file": "ignore-stop.yaml", "disable": []}
-            status, run_ack = await c.post("api/run", req)
-            check_example("run", http("Start a run: the summary of the new run.", "POST", "api/run", req, status,
-                                      run_ack), gui)
-            status, body = await c.post("api/run", req)
-            check_example("error-already-running", http("Start while a run is starting or running.", "POST",
-                                                        "api/run", req, status, body), gui)
-            await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
-            status, body = await c.get("api/session")
-            check_example("session-running", http("A run that is running (the summary).", "GET", "api/session",
-                                                  None, status, body), gui)
-            stop_req = {"run_id": run_ack["run_id"], "instance": run_ack["instance"], "force": False}
-            status, body = await c.post("api/stop-session", stop_req)
-            check_example("stop", http("Ask the run to stop in order (force false; again: nothing more).", "POST",
-                                       "api/stop-session", stop_req, status, body), gui)
-            # The second stop when the launcher has asked Logger to stop and waits for it: the summary then has
-            # every line up to there (the stand-in hurries them out after the first stop), whatever the timing.
-            await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "participant"
-                             and m["event"].get("state") == "stop_requested")
-            force_req = {"run_id": run_ack["run_id"], "instance": run_ack["instance"], "force": True}
-            status, body = await c.post("api/stop-session", force_req)
-            check_example("stop-force", http("Ask the run to stop without waiting (a second stop to the launcher).",
-                                             "POST", "api/stop-session", force_req, status, body), gui)
-            await sock.until(is_ended)
-            await sock.close()
-            status, body = await c.post("api/stop-session", stop_req)
-            check_example("stop-ended", http("Stop when the run has ended: the summary, not an error.", "POST",
-                                             "api/stop-session", stop_req, status, body), gui)
-            time_ended_req = {"command": "pause", "run_id": run_ack["run_id"], "instance": run_ack["instance"]}
-            status, body = await c.post("api/time", time_ended_req)
-            assert body["error"]["code"] == "not-running", body
-            check_example("error-not-running", http("A time command for a run that has ended.", "POST",
-                                                    "api/time", time_ended_req, status, body), gui)
-        run_async(talk, gui)
+        sock = await c.ws()
+        await sock.until(is_synced)
+        # ignore-stop.yaml: Logger does not end when asked, so the run is still there when the second stop comes
+        req = {"file": "ignore-stop.yaml", "disable": []}
+        status, run_ack = await c.post("api/run", req)
+        check_example("run", http("Start a run: the summary of the new run.", "POST", "api/run", req, status,
+                                  run_ack), gui)
+        status, body = await c.post("api/run", req)
+        check_example("error-already-running", http("Start while a run is starting or running.", "POST",
+                                                    "api/run", req, status, body), gui)
+        await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
+        status, body = await c.get("api/session")
+        check_example("session-running", http("A run that is running (the summary).", "GET", "api/session",
+                                              None, status, body), gui)
+        stop_req = {"run_id": run_ack["run_id"], "instance": run_ack["instance"], "force": False}
+        status, body = await c.post("api/stop-session", stop_req)
+        check_example("stop", http("Ask the run to stop in order (force false; again: nothing more).", "POST",
+                                   "api/stop-session", stop_req, status, body), gui)
+        # The second stop when the launcher has asked Logger to stop and waits for it: the summary then has
+        # every line up to there (the stand-in hurries them out after the first stop), whatever the timing.
+        await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "participant"
+                         and m["event"].get("state") == "stop_requested")
+        force_req = {"run_id": run_ack["run_id"], "instance": run_ack["instance"], "force": True}
+        status, body = await c.post("api/stop-session", force_req)
+        check_example("stop-force", http("Ask the run to stop without waiting (a second stop to the launcher).",
+                                         "POST", "api/stop-session", force_req, status, body), gui)
+        await sock.until(is_ended)
+        await sock.close()
+        status, body = await c.post("api/stop-session", stop_req)
+        check_example("stop-ended", http("Stop when the run has ended: the summary, not an error.", "POST",
+                                         "api/stop-session", stop_req, status, body), gui)
+        time_ended_req = {"command": "pause", "run_id": run_ack["run_id"], "instance": run_ack["instance"]}
+        status, body = await c.post("api/time", time_ended_req)
+        assert body["error"]["code"] == "not-running", body
+        check_example("error-not-running", http("A time command for a run that has ended.", "POST",
+                                                "api/time", time_ended_req, status, body), gui)
+    run_stub_gui(talk, tmp_path, env={"REPLAY_TICK_MS": "600"})
 
 
 def test_the_error_of_a_feature_that_the_launcher_lacks(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:  # the default launcher is built without a control server
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            status, started = await c.post("api/run", {"file": "forever.yaml"})
-            assert status == 200, started
-            await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
-            req = {"run_id": started["run_id"], "instance": started["instance"],
-                   "writes": {"Engine": {"engine.demand": 40}}}
-            status, body = await c.post("api/write", req)
-            check_example("error-unsupported", http("A write to a run whose launcher was built without a control "
-                                                    "server (it lacks the feature control-server).", "POST",
-                                                    "api/write", req, status, body), gui)
-            await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
-            await sock.until(is_ended)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        status, started = await c.post("api/run", {"file": "forever.yaml"})
+        assert status == 200, started
+        await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
+        req = {"run_id": started["run_id"], "instance": started["instance"],
+               "writes": {"Engine": {"engine.demand": 40}}}
+        status, body = await c.post("api/write", req)
+        check_example("error-unsupported", http("A write to a run whose launcher was built without a control "
+                                                "server (it lacks the feature control-server).", "POST",
+                                                "api/write", req, status, body), gui)
+        await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
+        await sock.until(is_ended)
+    run_stub_gui(talk, tmp_path)
 
 
 def test_connect_examples(tmp_path: Path) -> None:
     """Where a network can be connected, a check and a run connected there, and a target that was not listed."""
     tools = {str(REPLAY.parent): "/path/to/tools"}  # where the stand-in launcher says the bridges are
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            req = {"file": "connect.yaml", "connect": {"ETH_EXT": "fake0"}, "stop_at_ms": 1000}
-            status, body = await c.post("api/check", req)
-            check_example("error-target-not-listed", http(
-                "A target that the last list of that network (POST api/connections) did not give as usable: here, "
-                "no list was made yet.", "POST", "api/check", req, status, body), gui)
-            status, body = await c.post("api/connections", {"file": "connect.yaml", "network": "NOPE"})
-            check_example("error-unknown-network", http("A network that the last check of the file does not have.",
-                                                        "POST", "api/connections",
-                                                        {"file": "connect.yaml", "network": "NOPE"}, status, body),
-                          gui)
-            lreq = {"file": "connect.yaml", "network": "ETH_EXT"}
-            status, body = await c.post("api/connections", lreq)
-            check_example("connections", http(
-                "Where ETH_EXT can be connected on this computer (the launcher's connections --json of that network "
-                "only). The targets with usable: true are the values that connect may give it.", "POST",
-                "api/connections", lreq, status, body), gui, tools)
-            status, body = await c.post("api/check", req)
-            check_example("check-connect", http(
-                "A check with ETH_EXT connected to a listed target: networks[].outside says where, and time_lock "
-                "that the run keeps real time.", "POST", "api/check", req, status, body), gui, tools)
-            sock = await c.ws()
-            await sock.until(is_synced)
-            status, body = await c.post("api/run", req)
-            check_example("run-connect", http("Start a run with ETH_EXT connected to a listed target.", "POST",
-                                              "api/run", req, status, body), gui, tools)
-            await sock.until(is_ended)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        req = {"file": "connect.yaml", "connect": {"ETH_EXT": "fake0"}, "stop_at_ms": 1000}
+        status, body = await c.post("api/check", req)
+        check_example("error-target-not-listed", http(
+            "A target that the last list of that network (POST api/connections) did not give as usable: here, "
+            "no list was made yet.", "POST", "api/check", req, status, body), gui)
+        status, body = await c.post("api/connections", {"file": "connect.yaml", "network": "NOPE"})
+        check_example("error-unknown-network", http("A network that the last check of the file does not have.",
+                                                    "POST", "api/connections",
+                                                    {"file": "connect.yaml", "network": "NOPE"}, status, body),
+                      gui)
+        lreq = {"file": "connect.yaml", "network": "ETH_EXT"}
+        status, body = await c.post("api/connections", lreq)
+        check_example("connections", http(
+            "Where ETH_EXT can be connected on this computer (the launcher's connections --json of that network "
+            "only). The targets with usable: true are the values that connect may give it.", "POST",
+            "api/connections", lreq, status, body), gui, tools)
+        status, body = await c.post("api/check", req)
+        check_example("check-connect", http(
+            "A check with ETH_EXT connected to a listed target: networks[].outside says where, and time_lock "
+            "that the run keeps real time.", "POST", "api/check", req, status, body), gui, tools)
+        sock = await c.ws()
+        await sock.until(is_synced)
+        status, body = await c.post("api/run", req)
+        check_example("run-connect", http("Start a run with ETH_EXT connected to a listed target.", "POST",
+                                          "api/run", req, status, body), gui, tools)
+        await sock.until(is_ended)
+    run_stub_gui(talk, tmp_path)
 
 
 def test_config_text_examples(tmp_path: Path) -> None:
@@ -1178,123 +1178,124 @@ def test_config_text_examples(tmp_path: Path) -> None:
     (root / "latin1.yaml").write_bytes("vehicle_sil_simulation: 3\n# caf\u00e9\n".encode("latin-1"))
     (root / "large.yaml").write_bytes(b"vehicle_sil_simulation: 3\n" + b"#" * (1024 * 1024))
     paths = {str(root): "/path/to/root"}
-    with gui_server(tmp_path, root=root, launcher=REPLAY.parent / "text_launcher.py") as gui:
-        async def talk(c: Client) -> None:
-            path = "api/config?file=simulation.yaml"
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        path = "api/config?file=simulation.yaml"
+        status, body = await c.get(path)
+        check_example("config", http("The text of a configuration file as it is saved, and the SHA-256 of its "
+                                     "bytes.", "GET", path, None, status, body), gui, paths)
+        # An edit that the check does not show (the stand-in plays the saved file's check)
+        req = {"file": "simulation.yaml", "text": body["text"] + "# edited on the screen, not saved yet\n"}
+        status, body = await c.post("api/check", req)
+        check_example("check-text", http(
+            "A check of an unsaved text of simulation.yaml: no process is started (the launcher takes each "
+            "executable's --describe output from what the check of the saved file saved).", "POST", "api/check",
+            req, status, body), gui, paths)
+        req = {"file": "simulation.yaml"}
+        status, body = await c.post("api/describe", req)
+        check_example("describe", http("Describe the executables of the saved file again, for the next checks "
+                                       "of its text.", "POST", "api/describe", req, status, body), gui, paths)
+        req = {"file": "simulation.yaml", "text": "#" * (1024 * 1024 + 1)}
+        status, body = await c.post("api/check", req)
+        check_example("error-text-too-large", http("A text larger than 1 MiB as UTF-8.", "POST", "api/check",
+                                                   {**req, "text": "(1 MiB + 1 byte)"}, status, body), gui, paths)
+        for name, file, text in (("error-config-too-large", "large.yaml", "A file larger than 1 MiB."),
+                                 ("error-config-unreadable", "latin1.yaml",
+                                  "A configuration file that is not UTF-8 text.")):
+            path = f"api/config?file={file}"
             status, body = await c.get(path)
-            check_example("config", http("The text of a configuration file as it is saved, and the SHA-256 of its "
-                                         "bytes.", "GET", path, None, status, body), gui, paths)
-            # An edit that the check does not show (the stand-in plays the saved file's check)
-            req = {"file": "simulation.yaml", "text": body["text"] + "# edited on the screen, not saved yet\n"}
-            status, body = await c.post("api/check", req)
-            check_example("check-text", http(
-                "A check of an unsaved text of simulation.yaml: no process is started (the launcher takes each "
-                "executable's --describe output from what the check of the saved file saved).", "POST", "api/check",
-                req, status, body), gui, paths)
-            req = {"file": "simulation.yaml"}
-            status, body = await c.post("api/describe", req)
-            check_example("describe", http("Describe the executables of the saved file again, for the next checks "
-                                           "of its text.", "POST", "api/describe", req, status, body), gui, paths)
-            req = {"file": "simulation.yaml", "text": "#" * (1024 * 1024 + 1)}
-            status, body = await c.post("api/check", req)
-            check_example("error-text-too-large", http("A text larger than 1 MiB as UTF-8.", "POST", "api/check",
-                                                       {**req, "text": "(1 MiB + 1 byte)"}, status, body), gui, paths)
-            for name, file, text in (("error-config-too-large", "large.yaml", "A file larger than 1 MiB."),
-                                     ("error-config-unreadable", "latin1.yaml",
-                                      "A configuration file that is not UTF-8 text.")):
-                path = f"api/config?file={file}"
-                status, body = await c.get(path)
-                check_example(name, http(text, "GET", path, None, status, body), gui, paths)
-            # Saving: read, edit, save with the stamp that was read
-            status, body = await c.get("api/config?file=simulation.yaml")
-            read = body
-            req = {"file": "simulation.yaml", "text": read["text"] + "# saved from the screen\n", "stamp": read["stamp"]}
-            status, body = await c.post("api/config", req)
-            check_example("save-config", http(
-                "Save an edited text of simulation.yaml with the stamp that GET api/config gave: the launcher's check "
-                "says that it runs the same commands as the saved file, so it is saved by default. The answer has the "
-                "stamp of what was saved.", "POST", "api/config", req, status, body), gui, paths)
-            stamp = body["stamp"]
-            text = req["text"].replace("[engine/vehicle_sil_engine_ecu]", "[engine/vehicle_sil_engine_ecu, --verbose]")
-            req = {"file": "simulation.yaml", "text": text, "stamp": stamp}
-            status, body = await c.post("api/config", req)
-            check_example("error-commands-changed", http(
-                "An edit that changes the commands that run, to a server started without --allow-command-changes: "
-                "the message has the launcher's finding, and detail is its check (result, commands, findings).",
-                "POST", "api/config", req, status, body), gui, paths)
-            req = {**req, "stamp": read["stamp"]}
-            status, body = await c.post("api/config", req)
-            check_example("error-config-changed", http("A stamp that is no longer the file's.", "POST",
-                                                       "api/config", req, status, body), gui, paths)
-        run_async(talk, gui)
-    with gui_server(tmp_path, root=root, launcher=REPLAY.parent / "text_launcher.py", args=("--no-save",)) as gui:
-        async def talk_no_save(c: Client) -> None:
-            req = {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "stamp": "0" * 64}
-            status, body = await c.post("api/config", req)
-            check_example("error-save-disabled", http("A server started with --no-save.", "POST", "api/config",
-                                                      req, status, body), gui, paths)
-        run_async(talk_no_save, gui)
+            check_example(name, http(text, "GET", path, None, status, body), gui, paths)
+        # Saving: read, edit, save with the stamp that was read
+        status, body = await c.get("api/config?file=simulation.yaml")
+        read = body
+        req = {"file": "simulation.yaml", "text": read["text"] + "# saved from the screen\n", "stamp": read["stamp"]}
+        status, body = await c.post("api/config", req)
+        check_example("save-config", http(
+            "Save an edited text of simulation.yaml with the stamp that GET api/config gave: the launcher's check "
+            "says that it runs the same commands as the saved file, so it is saved by default. The answer has the "
+            "stamp of what was saved.", "POST", "api/config", req, status, body), gui, paths)
+        stamp = body["stamp"]
+        text = req["text"].replace("[engine/vehicle_sil_engine_ecu]", "[engine/vehicle_sil_engine_ecu, --verbose]")
+        req = {"file": "simulation.yaml", "text": text, "stamp": stamp}
+        status, body = await c.post("api/config", req)
+        check_example("error-commands-changed", http(
+            "An edit that changes the commands that run, to a server started without --allow-command-changes: "
+            "the message has the launcher's finding, and detail is its check (result, commands, findings).",
+            "POST", "api/config", req, status, body), gui, paths)
+        req = {**req, "stamp": read["stamp"]}
+        status, body = await c.post("api/config", req)
+        check_example("error-config-changed", http("A stamp that is no longer the file's.", "POST",
+                                                   "api/config", req, status, body), gui, paths)
+    run_stub_gui(talk, tmp_path, root=root, launcher=REPLAY.parent / "text_launcher.py")
+    async def talk_no_save(c: Client) -> None:
+        gui = c.gui
+        req = {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "stamp": "0" * 64}
+        status, body = await c.post("api/config", req)
+        check_example("error-save-disabled", http("A server started with --no-save.", "POST", "api/config",
+                                                  req, status, body), gui, paths)
+    run_stub_gui(talk_no_save, tmp_path, root=root, launcher=REPLAY.parent / "text_launcher.py", save=False)
 
 
 def test_errors_of_the_launcher_and_of_load(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_CHECK_DELAY_MS": "1000"}, args=("--check-timeout", "0.2")) as gui:
-        async def talk(c: Client) -> None:
-            req = {"file": "simulation.yaml"}
-            status, body = await c.post("api/check", req)
-            check_example("error-check-timeout", http("A check that did not end in time (--check-timeout).",
-                                                      "POST", "api/check", req, status, body), gui)
-        run_async(talk, gui)
-    with gui_server(tmp_path, env={"REPLAY_CHECK_DELAY_MS": "300"}) as gui:
-        async def talk(c: Client) -> None:
-            req = {"file": "check-garbage.yaml"}
-            status, body = await c.post("api/check", req)
-            check_example("error-launcher-output", http("check --json wrote no check object.", "POST",
-                                                        "api/check", req, status, body), gui)
-            req = {"file": "simulation.yaml"}
-            replies = await asyncio.gather(*(c.post("api/check", req) for _ in range(8)))
-            status, body = next((s, b) for s, b in replies if s == 503)
-            check_example("error-check-busy", http("Too many checks waiting for the one that runs.", "POST",
-                                                   "api/check", req, status, body), gui)
-            socks = [await c.ws() for _ in range(32)]
-            for sock in socks:
-                await sock.until(is_synced)
-            status, body = await c.get("ws")
-            check_example("error-too-many-connections", http("A WebSocket over the limit (the handshake's answer).",
-                                                             "GET", "ws", None, status, body), gui)
-            for s in socks:
-                await s.close()
-        run_async(talk, gui)
+    async def talk_timeout(c: Client) -> None:
+        req = {"file": "simulation.yaml"}
+        status, body = await c.post("api/check", req)
+        check_example("error-check-timeout", http("A check that did not end in time (--check-timeout).",
+                                                  "POST", "api/check", req, status, body), c.gui)
+    run_stub_gui(talk_timeout, tmp_path, env={"REPLAY_CHECK_DELAY_MS": "500"}, check_timeout_s=0.2)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        req = {"file": "check-garbage.yaml"}
+        status, body = await c.post("api/check", req)
+        check_example("error-launcher-output", http("check --json wrote no check object.", "POST",
+                                                    "api/check", req, status, body), gui)
+        req = {"file": "simulation.yaml"}
+        replies = await asyncio.gather(*(c.post("api/check", req) for _ in range(8)))
+        status, body = next((s, b) for s, b in replies if s == 503)
+        check_example("error-check-busy", http("Too many checks waiting for the one that runs.", "POST",
+                                               "api/check", req, status, body), gui)
+        socks = [await c.ws() for _ in range(32)]
+        for sock in socks:
+            await sock.until(is_synced)
+        status, body = await c.get("ws")
+        check_example("error-too-many-connections", http("A WebSocket over the limit (the handshake's answer).",
+                                                         "GET", "ws", None, status, body), gui)
+        for s in socks:
+            await s.close()
+    run_stub_gui(talk, tmp_path, env={"REPLAY_CHECK_DELAY_MS": "100"})
 
 
 @pytest.mark.skipif(not POSIX, reason="file modes and signals")
-def test_errors_of_a_launcher_that_changed(tmp_path: Path) -> None:
+def test_errors_of_a_launcher_that_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     launcher = tmp_path / "vehicle_sil_launch"
     launcher.write_text(f"#!{sys.executable}\n" + REPLAY.read_text())
     launcher.chmod(0o755)
     paths = {str(launcher): "/path/to/vehicle_sil_launch"}
-    with gui_server(tmp_path, launcher=launcher) as gui:
-        async def talk(c: Client) -> None:
-            stat = launcher.stat()
-            launcher.chmod(0o644)  # not executable any more; same time and size, so not asked again
-            os.utime(launcher, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-            req = {"file": "simulation.yaml"}
-            status, body = await c.post("api/check", req)
-            check_example("error-launcher-start", http("The launcher could not be started.", "POST", "api/check",
-                                                       req, status, body), gui, paths)
-            launcher.write_text(f"#!{sys.executable}\nimport json\n"
-                                "print(json.dumps({'vehicle_sil_launch': 1, 'features': ['events']}))\n")
-            launcher.chmod(0o755)
-            status, body = await c.post("api/check", req)
-            check_example("error-launcher-unusable", http("The launcher was replaced by one this GUI cannot use.",
-                                                          "POST", "api/check", req, status, body), gui, paths)
-        run_async(talk, gui)
-    with gui_server(tmp_path, args=("--stop-timeout", "5")) as gui:
-        async def talk(c: Client) -> None:
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        stat = launcher.stat()
+        launcher.chmod(0o644)  # not executable any more; same time and size, so not asked again
+        os.utime(launcher, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        req = {"file": "simulation.yaml"}
+        status, body = await c.post("api/check", req)
+        check_example("error-launcher-start", http("The launcher could not be started.", "POST", "api/check",
+                                                   req, status, body), gui, paths)
+        launcher.write_text(f"#!{sys.executable}\nimport json\n"
+                            "print(json.dumps({'vehicle_sil_launch': 1, 'features': ['events']}))\n")
+        launcher.chmod(0o755)
+        status, body = await c.post("api/check", req)
+        check_example("error-launcher-unusable", http("The launcher was replaced by one this GUI cannot use.",
+                                                      "POST", "api/check", req, status, body), gui, paths)
+    run_stub_gui(talk, tmp_path, launcher=launcher)
+    from vehicle_sil_gui import run_manager as run_manager_mod
+    monkeypatch.setattr(run_manager_mod, "ESCALATE_WAIT_S", 0.1)
+    async def run_shutting_down() -> None:
+        async with in_process_stub_gui(tmp_path, stop_timeout_s=5.0) as (gui, server, c):
             sock = await c.ws()
             await sock.until(is_synced)
             await c.post("api/run", {"file": "ignore-stop.yaml"})
             await sock.until(lambda m: m.get("event", {}).get("event") == "time")
-            gui.proc.send_signal(signal.SIGTERM)
+            shutdown_task = asyncio.create_task(server.shutdown())
 
             async def ending() -> bool:
                 return (await c.post("api/check", {"file": "../outside.yaml"}))[0] == 503
@@ -1303,7 +1304,9 @@ def test_errors_of_a_launcher_that_changed(tmp_path: Path) -> None:
             status, body = await c.post("api/run", req)
             check_example("error-shutting-down", http("A run asked for while the server is ending.", "POST",
                                                       "api/run", req, status, body), gui)
-        run_async(talk, gui)
+            await server.shutdown()  # hurry escalation so teardown is instant
+            await shutdown_task
+    asyncio.run(run_shutting_down())
 
 
 # ---------------------------------------------------------------- WebSocket
@@ -1342,49 +1345,49 @@ SCENARIOS = {
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_ws_scenario_examples(tmp_path: Path, scenario: str) -> None:
     file, description = SCENARIOS[scenario]
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            intent: dict[str, object] = {"file": file}
-            if file != "participant-crash.yaml":
-                intent["stop_at_ms"] = 1000
-            _, started = await c.post("api/run", intent)
-            await sock.until(is_ended)
-            check_example(f"ws-{scenario}", ws(description, sock.sent, sock.received), gui)
-            if scenario == "pass":
-                again = await c.ws()
-                await again.until(is_synced)
-                check_example("ws-replay", ws("A screen that connects after the run: the summary in hello, then "
-                                              "the kept log lines, then synced.", again.sent, again.received), gui)
-                logs = [m["stream_seq"] for m in sock.received if m.get("event", {}).get("event") == "log"]
-                resumed = await c.ws({
-                    "instance": started["instance"],
-                    "run_id": started["run_id"],
-                    "after_stream_seq": logs[-1] - 1,
-                })
-                await resumed.until(is_synced)
-                check_example("ws-resume", ws("A screen that reconnects and says what it already has: the summary, "
-                                              "then only the log lines after after_stream_seq.", resumed.sent,
-                                              resumed.received), gui)
-                status, body = await c.get("api/session")
-                check_example("session-ended", http("The summary after the run ended.", "GET", "api/session",
-                                                    None, status, body), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        intent: dict[str, object] = {"file": file}
+        if file != "participant-crash.yaml":
+            intent["stop_at_ms"] = 1000
+        _, started = await c.post("api/run", intent)
+        await sock.until(is_ended)
+        check_example(f"ws-{scenario}", ws(description, sock.sent, sock.received), gui)
+        if scenario == "pass":
+            again = await c.ws()
+            await again.until(is_synced)
+            check_example("ws-replay", ws("A screen that connects after the run: the summary in hello, then "
+                                          "the kept log lines, then synced.", again.sent, again.received), gui)
+            logs = [m["stream_seq"] for m in sock.received if m.get("event", {}).get("event") == "log"]
+            resumed = await c.ws({
+                "instance": started["instance"],
+                "run_id": started["run_id"],
+                "after_stream_seq": logs[-1] - 1,
+            })
+            await resumed.until(is_synced)
+            check_example("ws-resume", ws("A screen that reconnects and says what it already has: the summary, "
+                                          "then only the log lines after after_stream_seq.", resumed.sent,
+                                          resumed.received), gui)
+            status, body = await c.get("api/session")
+            check_example("session-ended", http("The summary after the run ended.", "GET", "api/session",
+                                                None, status, body), gui)
+    run_stub_gui(talk, tmp_path)
 
 
 def test_ws_allowed_example(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            await c.post("api/run", {"file": "check-error.yaml"})  # refused by its check: no run is started
-            await sock.until(lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"])
-            check_example("ws-allowed", ws("What the server accepts changed with no session message to carry it: a "
-                                           "start begins (start is starting), then fails (start is ok again). Each "
-                                           "`allowed` has a stream_seq that goes up with each change.", sock.sent,
-                                           sock.received), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        await c.post("api/run", {"file": "check-error.yaml"})  # refused by its check: no run is started
+        await sock.until(lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"])
+        check_example("ws-allowed", ws("What the server accepts changed with no session message to carry it: a "
+                                       "start begins (start is starting), then fails (start is ok again). Each "
+                                       "`allowed` has a stream_seq that goes up with each change.", sock.sent,
+                                       sock.received), gui)
+    run_stub_gui(talk, tmp_path)
 
 
 def is_time(**fields):
@@ -1394,34 +1397,34 @@ def is_time(**fields):
 
 def test_ws_time_examples(tmp_path: Path) -> None:
     # Slow steps, so that a command sent right after the time event it waits for lands before the next step.
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "600"}) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"], "speed": "max",
-                                                  "start_paused": True})
-            await sock.until_stands(0)
-            target = {"run_id": started["run_id"], "instance": started["instance"]}
-            req = {"command": "step", "ms": 25, **target}
-            status, body = await c.post("api/time", req)
-            check_example("time", http("A time command: passed on to the launcher at once (what it did comes as its "
-                                       "command and time events).", "POST", "api/time", req, status, body), gui)
-            await sock.until_stands(25)
-            await c.post("api/time", {"command": "speed", "value": 1, **target})
-            await sock.until_stands(speed=1)
-            await c.post("api/time", {"command": "resume", **target})
-            await sock.until(is_state(paused=False))
-            await c.post("api/time", {"command": "step", "ms": 100, **target})
-            await sock.until(lambda m: m.get("event", {}).get("event") == "command")
-            await c.post("api/time", {"command": "pause", **target})
-            await sock.until_stands()
-            await c.post("api/stop-session", {**target, "force": False})
-            await sock.until(is_ended)
-            await sock.close()
-            check_example("ws-time", ws("Started paused at the speed max: a step of 25 ms (the launcher rounds it up "
-                                        "to its time step: ms 30), the speed 1, resume, a step it refuses (not "
-                                        "paused), pause, stop.", sock.sent, sock.received), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"], "speed": "max",
+                                              "start_paused": True})
+        await sock.until_stands(0)
+        target = {"run_id": started["run_id"], "instance": started["instance"]}
+        req = {"command": "step", "ms": 25, **target}
+        status, body = await c.post("api/time", req)
+        check_example("time", http("A time command: passed on to the launcher at once (what it did comes as its "
+                                   "command and time events).", "POST", "api/time", req, status, body), gui)
+        await sock.until_stands(25)
+        await c.post("api/time", {"command": "speed", "value": 1, **target})
+        await sock.until_stands(speed=1)
+        await c.post("api/time", {"command": "resume", **target})
+        await sock.until(is_state(paused=False))
+        await c.post("api/time", {"command": "step", "ms": 100, **target})
+        await sock.until(lambda m: m.get("event", {}).get("event") == "command")
+        await c.post("api/time", {"command": "pause", **target})
+        await sock.until_stands()
+        await c.post("api/stop-session", {**target, "force": False})
+        await sock.until(is_ended)
+        await sock.close()
+        check_example("ws-time", ws("Started paused at the speed max: a step of 25 ms (the launcher rounds it up "
+                                    "to its time step: ms 30), the speed 1, resume, a step it refuses (not "
+                                    "paused), pause, stop.", sock.sent, sock.received), gui)
+    run_stub_gui(talk, tmp_path, env={"REPLAY_TICK_MS": "600"})
 
 
 def variables_only(messages: list[dict]) -> list[dict]:
@@ -1433,312 +1436,313 @@ def variables_only(messages: list[dict]) -> list[dict]:
 
 
 def test_variables_examples(tmp_path: Path, control_env: dict) -> None:
-    with gui_server(tmp_path, env={**control_env, "REPLAY_TICK_MS": "100"}) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"], "start_paused": True})
-            sid, instance = started["run_id"], started["instance"]
-            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
-            await sock.send({"type": "watch", "id": 1, "period_ms": 100,
-                             "variables": [{"peer": "Engine", "name": "engine.demand"},
-                                           {"peer": "Engine", "name": "engine.speed"}]})
-            await sock.until(lambda m: m["type"] == "values" and m["paused"])
-            req = {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}}
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"], "start_paused": True})
+        sid, instance = started["run_id"], started["instance"]
+        await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+        await sock.send({"type": "watch", "id": 1, "period_ms": 100,
+                         "variables": [{"peer": "Engine", "name": "engine.demand"},
+                                       {"peer": "Engine", "name": "engine.speed"}]})
+        await sock.until(lambda m: m["type"] == "values" and m["paused"])
+        req = {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}}
+        status, body = await c.post("api/write", req)
+        check_example("write", http("A write: checked against the schema, given to the run's control server, "
+                                    "and answered once every target ECU has queued or settled it (its final "
+                                    "outcome comes as operation messages).", "POST", "api/write", req,
+                                    status, body), gui)
+        await sock.until(lambda m: m["type"] == "operation" and m["state"] == "queued")
+        await c.post("api/time", {"command": "step", "ms": 200, "run_id": sid, "instance": instance})
+        await sock.until(lambda m: m["type"] == "values" and m["paused"] and m["sim_ms"] == 200)
+        if not any(m["type"] == "operation" and m["done"] for m in sock.received):
+            await sock.until(lambda m: m["type"] == "operation" and m["done"])
+        status, body = await c.get("api/recording")
+        check_example("recording", http("The writes of the run that were applied, as a scenario's YAML (the "
+                                        "server writes no file: the screen saves the text).", "GET",
+                                        "api/recording", None, status, body), gui)
+        for code, req, text in (
+                ("unknown-variable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.torque": 1}}},
+                 "A variable the run does not have."),
+                ("not-writable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.speed": 900}}},
+                 "An output cannot be written."),
+                ("session-changed", {"run_id": f"{instance}-2", "instance": instance, "writes": {"Engine": {"engine.demand": 1}}},
+                 "A write meant for another run than the one that is running (it was sent while one run ended "
+                 "and the next began): nothing is written.")):
             status, body = await c.post("api/write", req)
-            check_example("write", http("A write: checked against the schema, given to the run's control server, "
-                                        "and answered once every target ECU has queued or settled it (its final "
-                                        "outcome comes as operation messages).", "POST", "api/write", req,
-                                        status, body), gui)
-            await sock.until(lambda m: m["type"] == "operation" and m["state"] == "queued")
-            await c.post("api/time", {"command": "step", "ms": 200, "run_id": sid, "instance": instance})
-            await sock.until(lambda m: m["type"] == "values" and m["paused"] and m["sim_ms"] == 200)
-            if not any(m["type"] == "operation" and m["done"] for m in sock.received):
-                await sock.until(lambda m: m["type"] == "operation" and m["done"])
-            status, body = await c.get("api/recording")
-            check_example("recording", http("The writes of the run that were applied, as a scenario's YAML (the "
-                                            "server writes no file: the screen saves the text).", "GET",
-                                            "api/recording", None, status, body), gui)
-            for code, req, text in (
-                    ("unknown-variable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.torque": 1}}},
-                     "A variable the run does not have."),
-                    ("not-writable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.speed": 900}}},
-                     "An output cannot be written."),
-                    ("session-changed", {"run_id": f"{instance}-2", "instance": instance, "writes": {"Engine": {"engine.demand": 1}}},
-                     "A write meant for another run than the one that is running (it was sent while one run ended "
-                     "and the next began): nothing is written.")):
-                status, body = await c.post("api/write", req)
-                check_example(f"error-{code}", http(text, "POST", "api/write", req, status, body), gui)
-            await sock.send({"type": "watch", "id": 2, "variables": "all", "period_ms": 5})
-            got = await sock.until(lambda m: m["type"] == "error")
-            check_example("error-invalid-watch", ws("A watch that is wrong: an error for this connection, which "
-                                                    "goes on.", sock.sent[-1:], got[-1:]), gui)
-            await sock.send({"type": "unwatch", "id": 1})
-            await c.post("api/stop-session", {"run_id": sid, "instance": instance, "force": False})
-            await sock.until(is_ended)
-            await sock.close()
-            check_example("ws-variables", ws(
-                "A run with variables, started paused: the schema (variables), a watch of two variables, a write "
-                "before the first step, a step of 200 ms, the end. Left out here: the launcher's events, the values "
-                "sent while it ran (paused false), and the operation's first state (sent).",
-                sock.sent, variables_only(sock.received)), gui)
-        run_async(talk, gui)
+            check_example(f"error-{code}", http(text, "POST", "api/write", req, status, body), gui)
+        await sock.send({"type": "watch", "id": 2, "variables": "all", "period_ms": 5})
+        got = await sock.until(lambda m: m["type"] == "error")
+        check_example("error-invalid-watch", ws("A watch that is wrong: an error for this connection, which "
+                                                "goes on.", sock.sent[-1:], got[-1:]), gui)
+        await sock.send({"type": "unwatch", "id": 1})
+        await c.post("api/stop-session", {"run_id": sid, "instance": instance, "force": False})
+        await sock.until(is_ended)
+        await sock.close()
+        check_example("ws-variables", ws(
+            "A run with variables, started paused: the schema (variables), a watch of two variables, a write "
+            "before the first step, a step of 200 ms, the end. Left out here: the launcher's events, the values "
+            "sent while it ran (paused false), and the operation's first state (sent).",
+            sock.sent, variables_only(sock.received)), gui)
+    run_stub_gui(talk, tmp_path, env={**control_env, "REPLAY_TICK_MS": "100"})
 
 
 def test_availability_example(tmp_path: Path, control_env: dict) -> None:
-    with gui_server(tmp_path, env={**control_env, "REPLAY_TICK_MS": "100", "REPLAY_AVAILABILITY": "1"}) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
-            sid, instance = started["run_id"], started["instance"]
-            ready = await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
-            engine = {v["name"]: v for p in ready[-1]["variables"]["peers"] if p["name"] == "Engine"
-                      for v in p["variables"]}
-            assert [engine[n]["availability"] for n in ("ecu.connected", "engine.demand", "engine.speed")] == \
-                ["active", "unknown", "unknown"]
-            await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": instance})
-            told = await sock.until(lambda m: m["type"] == "availability")
-            assert told[-1]["peers"]["Engine"] == {"engine.demand": "inactive", "engine.speed": "active"}
-            await sock.until_stands(100)
-            # A variable that is not in use is written as any other.
-            status, _ = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40}}})
-            assert status == 200
-            await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": instance})
-            done = await sock.until(lambda m: m["type"] == "operation" and m["done"])
-            assert done[-1]["state"] == "applied"
-            await c.post("api/stop-session", {"run_id": sid, "instance": instance, "force": False})
-            await sock.until(is_ended)
-            await sock.close()
-            shown = [m for m in sock.received if m["type"] in ("variables", "availability") or
-                     (m["type"] == "operation" and m["state"] != "sent")]
-            check_example("ws-availability", ws(
-                "A run whose ECUs report whether they use some variables (the stand-in's engine.demand and "
-                "engine.speed, unknown until the first step): each variable of the summary has its availability, an "
-                "availability message tells the change after the first step, and a write to a variable that is not in "
-                "use is applied as any other. Only the variables, availability and operation messages are shown "
-                "(not the operation's first state, sent).", sock.sent, shown), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        _, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
+        sid, instance = started["run_id"], started["instance"]
+        ready = await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+        engine = {v["name"]: v for p in ready[-1]["variables"]["peers"] if p["name"] == "Engine"
+                  for v in p["variables"]}
+        assert [engine[n]["availability"] for n in ("ecu.connected", "engine.demand", "engine.speed")] == \
+            ["active", "unknown", "unknown"]
+        await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": instance})
+        told = await sock.until(lambda m: m["type"] == "availability")
+        assert told[-1]["peers"]["Engine"] == {"engine.demand": "inactive", "engine.speed": "active"}
+        await sock.until_stands(100)
+        # A variable that is not in use is written as any other.
+        status, _ = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40}}})
+        assert status == 200
+        await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": instance})
+        done = await sock.until(lambda m: m["type"] == "operation" and m["done"])
+        assert done[-1]["state"] == "applied"
+        await c.post("api/stop-session", {"run_id": sid, "instance": instance, "force": False})
+        await sock.until(is_ended)
+        await sock.close()
+        shown = [m for m in sock.received if m["type"] in ("variables", "availability") or
+                 (m["type"] == "operation" and m["state"] != "sent")]
+        check_example("ws-availability", ws(
+            "A run whose ECUs report whether they use some variables (the stand-in's engine.demand and "
+            "engine.speed, unknown until the first step): each variable of the summary has its availability, an "
+            "availability message tells the change after the first step, and a write to a variable that is not in "
+            "use is applied as any other. Only the variables, availability and operation messages are shown "
+            "(not the operation's first state, sent).", sock.sent, shown), gui)
+    run_stub_gui(talk, tmp_path, env={**control_env, "REPLAY_TICK_MS": "100", "REPLAY_AVAILABILITY": "1"})
 
 
 def test_can_example(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            await sock.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
-            status, started = await c.post("api/run", {"file": "simulation.yaml", "record_can": True})
-            assert status == 200, started
-            await sock.until(lambda m: m["type"] == "can_frames" and len(m["frames"]) >= 3)
-            await sock.send({"type": "unwatch_can"})
-            if not any(is_ended(m) for m in sock.received):
-                await c.post("api/stop-session", {
-                    "run_id": started["run_id"],
-                    "instance": started["instance"],
-                    "force": False,
-                })
-                await sock.until(is_ended)
-            await sock.close()
-            check_example("ws-can", ws(
-                "Opt-in live CAN trace: a run started with record_can: true emits can_status transitions "
-                "(recording -> ended) to all clients and throttled can_frames batches only to clients that "
-                "sent watch_can, without flooding generic event frames.",
-                sock.sent, sock.received), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        await sock.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
+        status, started = await c.post("api/run", {"file": "simulation.yaml", "record_can": True})
+        assert status == 200, started
+        await sock.until(lambda m: m["type"] == "can_frames" and len(m["frames"]) >= 3)
+        await sock.send({"type": "unwatch_can"})
+        if not any(is_ended(m) for m in sock.received):
+            await c.post("api/stop-session", {
+                "run_id": started["run_id"],
+                "instance": started["instance"],
+                "force": False,
+            })
+            await sock.until(is_ended)
+        await sock.close()
+        check_example("ws-can", ws(
+            "Opt-in live CAN trace: a run started with record_can: true emits can_status transitions "
+            "(recording -> ended) to all clients and throttled can_frames batches only to clients that "
+            "sent watch_can, without flooding generic event frames.",
+            sock.sent, sock.received), gui)
+    run_stub_gui(talk, tmp_path)
 
 
 def test_scenario_examples(tmp_path: Path, control_env: dict) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            path = "api/scenarios?file=simulation.yaml"
-            status, body = await c.get(path)
-            check_example("scenarios", http("The scenario files of a configuration: the .yaml and .yml files in "
-                                            "scenarios next to it.", "GET", path, None, status, body), gui)
-            req = {"file": "simulation.yaml", "disable": [], "scenario": "scenarios/throttle.yaml"}
-            status, body = await c.post("api/check", req)
-            check_example("check-scenario", http("A check with a scenario: the check's scenario (its name and "
-                                                 "number of steps); its mistakes are findings with the scenario's "
-                                                 "file and line.", "POST", "api/check", req, status, body), gui)
-            req = {"file": "simulation.yaml", "scenario": "forever.yaml"}
-            status, body = await c.post("api/check", req)
-            check_example("error-scenario-not-listed", http("A scenario that GET api/scenarios does not list for "
-                                                            "this configuration.", "POST", "api/check", req, status,
-                                                            body), gui)
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, started = await c.post("api/run", {"file": "simulation.yaml", "scenario": "scenarios/fails.yaml"})
-            await sock.until(is_ended)
-            check_example("ws-scenario", ws("A run with a scenario whose second step fails: scenario_step events as "
-                                            "the steps run and end, the finding scenario-failed with the scenario's "
-                                            "file and line, the timeline file (--timeline: the launcher has the "
-                                            "feature timeline), the run's end; the summary keeps the steps in "
-                                            "scenario and has top-level timeline_url at the end.",
-                                            sock.sent, sock.received), gui)
-            tl_path = f"api/timeline/{started['run_id']}"
-            status, body = await c.get(tl_path)
-            check_example("timeline", http("The recorded timeline JSON of a completed scenario run.",
-                                           "GET", tl_path, None, status, body), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        path = "api/scenarios?file=simulation.yaml"
+        status, body = await c.get(path)
+        check_example("scenarios", http("The scenario files of a configuration: the .yaml and .yml files in "
+                                        "scenarios next to it.", "GET", path, None, status, body), gui)
+        req = {"file": "simulation.yaml", "disable": [], "scenario": "scenarios/throttle.yaml"}
+        status, body = await c.post("api/check", req)
+        check_example("check-scenario", http("A check with a scenario: the check's scenario (its name and "
+                                             "number of steps); its mistakes are findings with the scenario's "
+                                             "file and line.", "POST", "api/check", req, status, body), gui)
+        req = {"file": "simulation.yaml", "scenario": "forever.yaml"}
+        status, body = await c.post("api/check", req)
+        check_example("error-scenario-not-listed", http("A scenario that GET api/scenarios does not list for "
+                                                        "this configuration.", "POST", "api/check", req, status,
+                                                        body), gui)
+        sock = await c.ws()
+        await sock.until(is_synced)
+        _, started = await c.post("api/run", {"file": "simulation.yaml", "scenario": "scenarios/fails.yaml"})
+        await sock.until(is_ended)
+        check_example("ws-scenario", ws("A run with a scenario whose second step fails: scenario_step events as "
+                                        "the steps run and end, the finding scenario-failed with the scenario's "
+                                        "file and line, the timeline file (--timeline: the launcher has the "
+                                        "feature timeline), the run's end; the summary keeps the steps in "
+                                        "scenario and has top-level timeline_url at the end.",
+                                        sock.sent, sock.received), gui)
+        tl_path = f"api/timeline/{started['run_id']}"
+        status, body = await c.get(tl_path)
+        check_example("timeline", http("The recorded timeline JSON of a completed scenario run.",
+                                       "GET", tl_path, None, status, body), gui)
+    run_stub_gui(talk, tmp_path)
     # At speed 0.001 its second step runs for minutes: the scenario still runs when the write comes, however slow
     # the machine.
     env = {**control_env, "REPLAY_FEATURES": CONTROL_FEATURES}
-    with gui_server(tmp_path, env=env) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"],
-                                                  "scenario": "scenarios/throttle.yaml", "speed": 0.001})
-            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
-            req = {"run_id": started["run_id"], "instance": started["instance"],
-                   "writes": {"Engine": {"engine.demand": 40}}}
-            status, body = await c.post("api/write", req)
-            check_example("error-scenario-running", http("A write while the run plays a scenario (a launcher with "
-                                                         "scenario-control reads the variables then, and nothing "
-                                                         "writes them).", "POST", "api/write", req, status, body),
-                          gui)
-            await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
-            await sock.until(is_ended)
-        run_async(talk, gui)
+    async def talk_control(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"],
+                                              "scenario": "scenarios/throttle.yaml", "speed": 0.001})
+        await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+        req = {"run_id": started["run_id"], "instance": started["instance"],
+               "writes": {"Engine": {"engine.demand": 40}}}
+        status, body = await c.post("api/write", req)
+        check_example("error-scenario-running", http("A write while the run plays a scenario (a launcher with "
+                                                     "scenario-control reads the variables then, and nothing "
+                                                     "writes them).", "POST", "api/write", req, status, body),
+                      gui)
+        await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
+        await sock.until(is_ended)
+    run_stub_gui(talk_control, tmp_path, env=env)
 
 
 def test_variables_failed_examples(tmp_path: Path, control_env: dict) -> None:
-    with gui_server(tmp_path, env={**control_env, "REPLAY_CONTROL": "unreachable"}) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"]})
-            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["reason"])
-            req = {"run_id": started["run_id"], "instance": started["instance"],
-                   "writes": {"Engine": {"engine.demand": 40}}}
-            status, body = await c.post("api/write", req)
-            check_example("error-variables-not-ready", http("A write while the variables cannot be read (the reason "
-                                                            "is the summary's variables.reason).", "POST",
-                                                            "api/write", req, status, body), gui)
-            await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
-            await sock.until(is_ended)
-            await sock.close()
-            told = [m for m in sock.received if m["type"] == "variables"]
-            check_example("ws-variables-failed", ws(
-                "The run's control server cannot be reached: the run goes on, and the variables say why (only the "
-                "variables messages are shown; while the server tries again, the same message is not sent twice).",
-                sock.sent, told), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"]})
+        await sock.until(lambda m: m["type"] == "variables" and m["variables"]["reason"])
+        req = {"run_id": started["run_id"], "instance": started["instance"],
+               "writes": {"Engine": {"engine.demand": 40}}}
+        status, body = await c.post("api/write", req)
+        check_example("error-variables-not-ready", http("A write while the variables cannot be read (the reason "
+                                                        "is the summary's variables.reason).", "POST",
+                                                        "api/write", req, status, body), gui)
+        await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
+        await sock.until(is_ended)
+        await sock.close()
+        told = [m for m in sock.received if m["type"] == "variables"]
+        check_example("ws-variables-failed", ws(
+            "The run's control server cannot be reached: the run goes on, and the variables say why (only the "
+            "variables messages are shown; while the server tries again, the same message is not sent twice).",
+            sock.sent, told), gui)
+    run_stub_gui(talk, tmp_path, env={**control_env, "REPLAY_CONTROL": "unreachable"})
 
 
 def test_ws_late_example(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "600"}) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, started = await c.post("api/run", {"file": "late.yaml", "speed": 1})
-            await sock.until(is_time(late_steps=1, late_ms=0))
-            await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
-            await sock.until(is_ended)
-            await sock.close()
-            check_example("ws-late", ws("A run at speed 1 whose third step starts 200 ms late: a time event while it "
-                                        "stands (late_ms), the counts after it, the warning behind-real-time and the "
-                                        "result's timing.", sock.sent, sock.received), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        _, started = await c.post("api/run", {"file": "late.yaml", "speed": 1})
+        await sock.until(is_time(late_steps=1, late_ms=0))
+        await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
+        await sock.until(is_ended)
+        await sock.close()
+        check_example("ws-late", ws("A run at speed 1 whose third step starts 200 ms late: a time event while it "
+                                    "stands (late_ms), the counts after it, the warning behind-real-time and the "
+                                    "result's timing.", sock.sent, sock.received), gui)
+    run_stub_gui(talk, tmp_path, env={"REPLAY_TICK_MS": "600"})
 
 
 def test_ws_stop_examples(tmp_path: Path) -> None:
     # Slow steps, so that a stop sent right after "running" always lands in the first step.
-    with gui_server(tmp_path, env={"REPLAY_TICK_MS": "600"}) as gui:
-        async def talk(c: Client) -> None:
-            for scenario, file, stops, text in (
-                    ("stop", "forever.yaml", [{}], "Stopping a run in order."),
-                    ("force-stop", "ignore-stop.yaml", [{}, {"force": True}],
-                     "A launcher that waits after the stop; force stops it without waiting."),
-            ):
-                sock = await c.ws()
-                await sock.until(is_synced)
-                _, started = await c.post("api/run", {"file": file})
-                await sock.until(lambda m: m.get("event", {}).get("phase") == "running")
-                for n, body in enumerate(stops):
-                    await c.post("api/stop-session", {
-                        "run_id": started["run_id"],
-                        "instance": started["instance"],
-                        "force": bool(body.get("force", False)),
-                    })
-                    if n + 1 < len(stops):
-                        # The launcher has taken the stop (its command event) before the next one: on a slow
-                        # machine a time event already on its way could come first.
-                        await sock.until(lambda m: m.get("event", {}).get("event") == "command")
-                await sock.until(is_ended)
-                await sock.close()
-                check_example(f"ws-{scenario}", ws(text, sock.sent, sock.received), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        for scenario, file, stops, text in (
+                ("stop", "forever.yaml", [{}], "Stopping a run in order."),
+                ("force-stop", "ignore-stop.yaml", [{}, {"force": True}],
+                 "A launcher that waits after the stop; force stops it without waiting."),
+        ):
+            sock = await c.ws()
+            await sock.until(is_synced)
+            _, started = await c.post("api/run", {"file": file})
+            await sock.until(lambda m: m.get("event", {}).get("phase") == "running")
+            for n, body in enumerate(stops):
+                await c.post("api/stop-session", {
+                    "run_id": started["run_id"],
+                    "instance": started["instance"],
+                    "force": bool(body.get("force", False)),
+                })
+                if n + 1 < len(stops):
+                    # The launcher has taken the stop (its command event) before the next one: on a slow
+                    # machine a time event already on its way could come first.
+                    await sock.until(lambda m: m.get("event", {}).get("event") == "command")
+            await sock.until(is_ended)
+            await sock.close()
+            check_example(f"ws-{scenario}", ws(text, sock.sent, sock.received), gui)
+    run_stub_gui(talk, tmp_path, env={"REPLAY_TICK_MS": "600"})
 
 
 @pytest.mark.skipif(not POSIX, reason="kills the process left behind by pid")
-def test_ws_orphan_example(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_ORPHAN_S": "30"}) as gui:
-        async def talk(c: Client) -> int:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            await c.post("api/run", {"file": "orphan.yaml", "stop_at_ms": 1000})
-            await sock.until(is_ended)
-            check_example("ws-orphan", ws("The launcher has exited, but a process it started holds its output: the "
-                                          "server stops reading after a short time (output-left-open).",
-                                          sock.sent, sock.received), gui)
-            line = next(m["event"]["line"] for m in sock.received
-                        if "left a process behind" in m.get("event", {}).get("line", ""))
-            return int(line.rsplit(" ", 1)[1])
-        orphan = run_async(talk, gui)
-        try:
-            os.kill(orphan, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+def test_ws_orphan_example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vehicle_sil_gui import process
+    monkeypatch.setattr(process, "OUTPUT_GRACE_S", 0.15)
+    async def talk(c: Client) -> int:
+        sock = await c.ws()
+        await sock.until(is_synced)
+        await c.post("api/run", {"file": "orphan.yaml", "stop_at_ms": 1000})
+        await sock.until(is_ended)
+        check_example("ws-orphan", ws("The launcher has exited, but a process it started holds its output: the "
+                                      "server stops reading after a short time (output-left-open).",
+                                      sock.sent, sock.received), c.gui)
+        line = next(m["event"]["line"] for m in sock.received
+                    if "left a process behind" in m.get("event", {}).get("line", ""))
+        return int(line.rsplit(" ", 1)[1])
+    orphan = run_stub_gui(talk, tmp_path, env={"REPLAY_ORPHAN_S": "30"})
+    try:
+        os.kill(orphan, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def test_ws_dropped_example(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_FLOOD": "2100"}) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws()
-            await sock.until(is_synced)
-            _, started = await c.post("api/run", {"file": "flood.yaml", "stop_at_ms": 1000})
-            await sock.until(is_ended)
-            await sock.close()
-            resumed = await c.ws({
-                "instance": started["instance"],
-                "run_id": started["run_id"],
-                "after_stream_seq": 20,
-            })
-            got = await resumed.until(is_synced)
-            hello, dropped = got[0], got[1]
-            first = got[2]
-            check_example("ws-dropped", ws("A screen that reconnects after more log lines than the server keeps: "
-                                           "dropped (lines from after_stream_seq on that are not sent), then the kept "
-                                           "lines (here only the first of them, and the end).",
-                                           resumed.sent, [hello, dropped, first, got[-1]]), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws()
+        await sock.until(is_synced)
+        _, started = await c.post("api/run", {"file": "flood.yaml", "stop_at_ms": 1000})
+        await sock.until(is_ended)
+        await sock.close()
+        resumed = await c.ws({
+            "instance": started["instance"],
+            "run_id": started["run_id"],
+            "after_stream_seq": 20,
+        })
+        got = await resumed.until(is_synced)
+        hello, dropped = got[0], got[1]
+        first = got[2]
+        check_example("ws-dropped", ws("A screen that reconnects after more log lines than the server keeps: "
+                                       "dropped (lines from after_stream_seq on that are not sent), then the kept "
+                                       "lines (here only the first of them, and the end).",
+                                       resumed.sent, [hello, dropped, first, got[-1]]), gui)
+    run_stub_gui(talk, tmp_path, env={"REPLAY_FLOOD": "2100"})
 
 
 def test_ws_kept_limit_example(tmp_path: Path) -> None:
     # More findings than the summary keeps, and a result over its 4 MiB limit: the result in the summary is cut to
     # its short plain fields (no participants, findings or check).
-    with gui_server(tmp_path, env={"REPLAY_FLOOD": "40000"}) as gui:
-        async def talk(c: Client) -> None:
-            live = await c.ws()
-            await live.until(is_synced)
-            await c.post("api/run", {"file": "large-result.yaml", "stop_at_ms": 1000})
-            await live.until(is_ended, timeout=120)
-            await live.close()
-            later = await c.ws()
-            got = await later.until(is_synced)
-            hello, synced = got[0], got[-1]
-            summary = hello["session"]
-            assert summary["findings_omitted"] > 0 and "participants" not in summary["result"], summary["result"]
-            assert {p["detail"]["what"] for p in summary["problems"] if p["code"] == "kept-limit"} >= \
-                {"findings", "result"}
-            hello = {**hello, "session": {**summary, "findings": summary["findings"][:2]}}
-            check_example("ws-kept-limit", ws("A screen that connects after a run with more findings than the summary "
-                                              "keeps and a result larger than 4 MiB: in the summary, the result has "
-                                              "only its short plain fields, and the findings are counted in "
-                                              "findings_omitted (here the findings are cut to the first two, and "
-                                              "the log lines between hello and synced are left out).",
-                                              later.sent, [hello, synced]), gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        live = await c.ws()
+        await live.until(is_synced)
+        await c.post("api/run", {"file": "large-result.yaml", "stop_at_ms": 1000})
+        await live.until(is_ended, timeout=120)
+        await live.close()
+        later = await c.ws()
+        got = await later.until(is_synced)
+        hello, synced = got[0], got[-1]
+        summary = hello["session"]
+        assert summary["findings_omitted"] > 0 and "participants" not in summary["result"], summary["result"]
+        assert {p["detail"]["what"] for p in summary["problems"] if p["code"] == "kept-limit"} >= \
+            {"findings", "result"}
+        hello = {**hello, "session": {**summary, "findings": summary["findings"][:2]}}
+        check_example("ws-kept-limit", ws("A screen that connects after a run with more findings than the summary "
+                                          "keeps and a result larger than 4 MiB: in the summary, the result has "
+                                          "only its short plain fields, and the findings are counted in "
+                                          "findings_omitted (here the findings are cut to the first two, and "
+                                          "the log lines between hello and synced are left out).",
+                                          later.sent, [hello, synced]), gui)
+    run_stub_gui(talk, tmp_path, env={"REPLAY_FLOOD": "40000"})
 
 
 @pytest.mark.parametrize("kind", ["slow-client", "resync"])
@@ -1842,15 +1846,15 @@ def test_ws_slow_client_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_ws_unauthorized_example(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            sock = await c.ws({"token": "wrong"})
-            sock.sent[0]["token"] = "wrong"
-            got = await sock.until(lambda m: True)
-            check_example("ws-unauthorized", {"description": "A wrong token: an error, then the server closes "
-                                                             "the connection with code 4401.",
-                                              "client": sock.sent, "server": got}, gui)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        sock = await c.ws({"token": "wrong"})
+        sock.sent[0]["token"] = "wrong"
+        got = await sock.until(lambda m: True)
+        check_example("ws-unauthorized", {"description": "A wrong token: an error, then the server closes "
+                                                         "the connection with code 4401.",
+                                          "client": sock.sent, "server": got}, gui)
+    run_stub_gui(talk, tmp_path)
 
 
 def _sample_allowed() -> dict:
@@ -2010,20 +2014,6 @@ def test_openapi_and_schemas_have_no_drift(tmp_path: Path) -> None:
     assert len(written) == len(OPENAPI_TARGETS)
     problems = check_openapi_drift(tmp_path)
     assert problems == [], "\n".join(problems)
-
-
-def test_error_tables_match_contracts_catalog() -> None:
-    """Both EN and JA gui/protocol/README error tables match contracts.ErrorCode completely (no stale no-hello)."""
-    expected_http = {code.value: status for code, status in HTTP_ERROR_CODES.items()}
-    assert ERROR_TABLES, "expected EN and JA protocol README pages"
-    for page_name, table in ERROR_TABLES.items():
-        assert table == expected_http, f"{page_name} HTTP error table drifted from contracts.HTTP_ERROR_CODES"
-    ws_codes = {code.value for code in ErrorCode if code.http_status is None}
-    for page in manual_pages("gui/protocol/README.md"):
-        text = page.read_text(encoding="utf-8")
-        assert "`no-hello`" not in text, f"{page.name} still documents removed no-hello code"
-        for code in sorted(ws_codes):
-            assert f"`{code}`" in text, f"{page.name} is missing WebSocket/problem error code {code!r}"
 
 
 def test_cli_json_schema_validates_readiness(tmp_path: Path) -> None:

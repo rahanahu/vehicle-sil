@@ -59,13 +59,6 @@ public:
     void set_wakeup(vehicle_sil::can::Wakeup wakeup) override { receiver.set_wakeup(std::move(wakeup)); }
 };
 
-NetworkOptions quiet()
-{
-    NetworkOptions options;
-    options.warning = [](std::string_view) {};
-    return options;
-}
-
 } // namespace
 
 TEST_CASE(j1939_timers_wake_the_real_time_driver)

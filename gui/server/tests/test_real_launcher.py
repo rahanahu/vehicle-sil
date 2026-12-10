@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import REPLAY, Client, alive, gui_server, is_ended, is_synced, run_async, scaled, wait_until
+from conftest import REPLAY, Client, alive, gui_server, is_ended, is_synced, run_async, run_stub_gui, scaled, wait_until
 from fake_runtime import validate_events_v4_event, validate_version_json
 from real_configs import NETWORKS, examples_dir, executables, usable, write
 from vehicle_sil_gui import __version__
@@ -230,8 +230,7 @@ def test_real_targeted_stop_does_not_stop_the_next_run(tmp_path: Path) -> None:
         await sock.until(is_ended, timeout=60)
         await sock.close()
 
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
 def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> None:
@@ -420,8 +419,7 @@ def test_a_variant_chosen_in_the_browser_reaches_the_real_check_and_run(tmp_path
         assert status == 200, body
         got = await sock.until(is_ended)
         assert got[-1]["session"]["result"]["result"] == "passed", got[-1]["session"]["result"]
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
 @pytest.mark.parametrize("deadline", [None, "0.1"], ids=["default-waits", "explicit-deadline"])
@@ -565,8 +563,7 @@ def test_real_single_check_describes_once_per_start_and_recovers_after_failed_ch
         assert count_calls() - before == 2
         await sock.close()
 
-    with gui_server(tmp_path, root=cfg, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=cfg, launcher=Path(LAUNCHER))
 
 
 def test_real_template_provenance_multicase_error_and_recording_playback_parity(tmp_path: Path) -> None:
@@ -680,8 +677,7 @@ def test_real_template_provenance_multicase_error_and_recording_playback_parity(
         assert sess3["session"]["scenario"]["status"] == "passed"
         await ws.close()
 
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
 def test_real_recording_roundtrip_with_yaml_reserved_enum_names(tmp_path: Path) -> None:
@@ -943,8 +939,7 @@ def test_real_multicase_params_session_intent_rerun_and_hot_standby(tmp_path: Pa
         assert sess3["session"]["scenario"]["steps"][0]["name"] == "cool: throttle"
         await ws.close()
 
-    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))
 
 
 def test_real_gui_external_registry_consecutive_runs_and_stop(tmp_path: Path) -> None:
@@ -1019,13 +1014,13 @@ def test_real_gui_external_registry_consecutive_runs_and_stop(tmp_path: Path) ->
             assert uris[0] != uris[1], uris
             await ws.close()
 
-        with gui_server(
+        run_stub_gui(
+            talk,
             tmp_path,
             root=configs,
             launcher=launcher_exe,
-            args=("--external-registry", ext_uri),
-        ) as gui:
-            run_async(talk, gui)
+            external_registry_uri=ext_uri,
+        )
     finally:
         if reg_proc.poll() is None:
             reg_proc.terminate()
@@ -1214,8 +1209,7 @@ def test_real_gui_manual_external_participant_without_local_executable(tmp_path:
         await ws.close()
 
     try:
-        with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-            run_async(talk, gui)
+        run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
     finally:
         for proc in ext_procs:
             if proc.poll() is None:
@@ -1291,5 +1285,4 @@ def test_real_same_stamp_rename_invalidates_check_prepare_and_run_caches(tmp_pat
         assert [p["name"] for p in sess["session"]["participants"]] == ["MotorX", "Dashboard"]
         await ws.close()
 
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))

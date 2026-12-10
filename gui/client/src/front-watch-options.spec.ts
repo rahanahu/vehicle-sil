@@ -6,74 +6,70 @@ import {
   ANSWER_MS,
   Rig,
   alreadyRunning,
-  defaultRuntime,
   serverAllowed,
   summary,
   useFrontHarness,
+  helloMsg,
 } from './testing/front-harness';
 
 describe('the front door: live watch and batch period options', () => {
   const harness = useFrontHarness();
 
   describe('live watch and batch period options (WU-05)', () => {
-    const varHello = (runId = '1') => ({
-      type: 'hello',
-      vehicle_sil_gui: 5,
-      version: '0.7.0',
-      instance: 'x',
-      stream_seq: 1,
-      session: {
-        ...summary({}, runId),
-        variables: {
-          state: 'ready',
-          reason: null,
-          peers: [
-            {
-              name: 'Engine',
-              connected: true,
-              variables: [
-                {
-                  name: 'engine.offset',
-                  type: 'real',
-                  role: 'input',
-                  writable: true,
-                  builtin: false,
-                  unit: 'rpm',
-                  min: null,
-                  max: null,
-                  step: null,
-                  description: '',
-                  enum: null,
-                  availability: 'active',
-                },
-                {
-                  name: 'engine.speed',
-                  type: 'real',
-                  role: 'output',
-                  writable: false,
-                  builtin: false,
-                  unit: 'rpm',
-                  min: null,
-                  max: null,
-                  step: null,
-                  description: '',
-                  enum: null,
-                  availability: 'active',
-                },
-              ],
-            },
-          ],
-          peers_omitted: 0,
-          variables_omitted: 0,
-          operations: [],
-          operations_from_seq: 0,
-          operations_open_omitted: 0,
+    const varHello = (runId = '1') =>
+      helloMsg({
+        version: '0.7.0',
+        stream_seq: 1,
+        session: {
+          ...summary({}, runId),
+          variables: {
+            state: 'ready',
+            reason: null,
+            peers: [
+              {
+                name: 'Engine',
+                connected: true,
+                variables: [
+                  {
+                    name: 'engine.offset',
+                    type: 'real',
+                    role: 'input',
+                    writable: true,
+                    builtin: false,
+                    unit: 'rpm',
+                    min: null,
+                    max: null,
+                    step: null,
+                    description: '',
+                    enum: null,
+                    availability: 'active',
+                  },
+                  {
+                    name: 'engine.speed',
+                    type: 'real',
+                    role: 'output',
+                    writable: false,
+                    builtin: false,
+                    unit: 'rpm',
+                    min: null,
+                    max: null,
+                    step: null,
+                    description: '',
+                    enum: null,
+                    availability: 'active',
+                  },
+                ],
+              },
+            ],
+            peers_omitted: 0,
+            variables_omitted: 0,
+            operations: [],
+            operations_from_seq: 0,
+            operations_open_omitted: 0,
+          },
         },
-      },
-      allowed: serverAllowed(3, alreadyRunning),
-      replay: null,
-      runtime: defaultRuntime,
-    });
+        allowed: serverAllowed(3, alreadyRunning),
+      });
 
     const watchMessages = (socket: FakeSocket) =>
       socket.sent.filter((m) => {

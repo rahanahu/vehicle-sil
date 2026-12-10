@@ -490,6 +490,16 @@ public:
     /// set before is not running and is not called again.
     void set_disconnect_tap(DisconnectTap tap);
 
+    /// Called when an existing incarnation reconnects in agent_connected() (either after
+    /// agent_disconnected() or by directly replacing an active connection of the same incarnation):
+    /// `participant` and the reconnected `incarnation`.
+    using ReconnectTap = std::function<void(const std::string& participant, const std::string& incarnation)>;
+    /// Sets the one reconnect tap of the hub (empty: none): it is called under the hub's lock
+    /// whenever agent_connected() reconnects an existing incarnation and resets its live sample /
+    /// availability caches. It must be short, must not wait and must not call the hub. Once this
+    /// returns, the tap set before is not running and is not called again.
+    void set_reconnect_tap(ReconnectTap tap);
+
 private:
     struct PeerEntry
     {
@@ -585,6 +595,7 @@ private:
     AvailabilityTap availability_tap_;
     EventsTap events_tap_;
     DisconnectTap disconnect_tap_;
+    ReconnectTap reconnect_tap_;
     std::map<std::string, VariableMap, std::less<>> variable_maps_;
 };
 

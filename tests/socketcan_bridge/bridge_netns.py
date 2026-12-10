@@ -523,7 +523,7 @@ def launch(world: World) -> None:
                 from_simulation.append(can_id & 0x1FFFFFFF)
 
     def talk() -> None:
-        while not stop.wait(0.2):
+        while not stop.wait(0.1):
             try:
                 device.send(0x18FEF1F9 & 0x1FFFFFFF, b"\x01\x02\x03\x04", extended=True)
             except OSError:
@@ -553,7 +553,7 @@ def launch(world: World) -> None:
     try:
         run.stdin.write(json.dumps({
             "command": "run",
-            "intent": {"stop_at_ms": 3000, "speed": 1, "connect": {"J1939_CAN": "vcan0"}},
+            "intent": {"stop_at_ms": 1000, "speed": 1, "connect": {"J1939_CAN": "vcan0"}},
         }) + "\n")
         run.stdin.flush()
         run.wait(timeout=4 * WAIT)

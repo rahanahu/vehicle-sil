@@ -655,7 +655,7 @@ void ParamConstraintTracker::record_direct_usage(const std::string& root_name, P
 bool ParamConstraintTracker::is_unconflicted_string_constraint(const std::string& name) const
 {
     const auto cit = constraints_.find(name);
-    return cit != constraints_.end() && cit->second.template_type && *cit->second.template_type == ParamType::String &&
+    return cit != constraints_.end() && cit->second.effective_type && *cit->second.effective_type == ParamType::String &&
            !cit->second.conflict_reported;
 }
 

@@ -2,7 +2,7 @@
 // Without a `dir` argument, examples come from in-memory TypeScript fixture builders (`protocol-fixtures.ts`), which
 // run identically on Node and in ChromiumHeadless with zero disk I/O and zero Python dependency. Passing an explicit
 // `dir` (Node only) loads exported JSON captures from disk for cross-layer contract verification.
-import { buildProtocolExamples } from './protocol-fixtures';
+import { buildProtocolExample, buildProtocolExamples } from './protocol-fixtures';
 
 /** An HTTP example ({description, request, status, response}). */
 export interface HttpExample {
@@ -56,6 +56,11 @@ export async function protocolExamples(dir?: string): Promise<Map<string, unknow
     }
   }
   return examples;
+}
+
+/** Returns a fresh copy of one named HTTP protocol example without building the other 60. */
+export function httpExample(name: string): HttpExample {
+  return { name, ...(buildProtocolExample(name) as Omit<HttpExample, 'name'>) };
 }
 
 export async function httpExamples(dir?: string): Promise<HttpExample[]> {

@@ -423,7 +423,7 @@ TEST_CASE(simulation_failure_under_a_controller_elsewhere_is_seen_by_it)
 // participant is in Error any more). Alone in its process, the failed ECU ends the same way.
 TEST_CASE(simulation_failure_that_the_controller_elsewhere_does_not_abort_ends_after_the_wait)
 {
-    const auto wait = 400ms;
+    const auto wait = 150ms;
     vehicle_sil::detail::set_abort_wait(wait);
     enum class Layout { GoodBad, BadGood, BadAlone };
     for (const Layout layout : {Layout::GoodBad, Layout::BadGood, Layout::BadAlone})
@@ -462,7 +462,7 @@ TEST_CASE(simulation_failure_that_the_controller_elsewhere_does_not_abort_ends_a
                 {
                     controller.start(scaled_timeout(30s));
                     // No watch: this controller does not abort when a participant fails.
-                    end = controller.wait_until_finished(alone ? 1500ms : scaled_timeout(30s));
+                    end = controller.wait_until_finished(alone ? 400ms : scaled_timeout(30s));
                 }
                 catch (...)
                 {
@@ -926,7 +926,7 @@ TEST_CASE(simulation_reports_a_failed_other_participant)
 // the start's exception propagates (not SimulationError); the simulation does not run again.
 TEST_CASE(simulation_stops_everything_when_the_start_times_out)
 {
-    Simulation sim(SilKitOptions{.other_participants = {"Missing"}, .start_timeout = 500ms});
+    Simulation sim(SilKitOptions{.other_participants = {"Missing"}, .start_timeout = 80ms});
     auto& ecu = sim.add_ecu("A", 10ms);
     int steps = 0;
     ecu.on_step([&steps](SimTime) { ++steps; });

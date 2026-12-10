@@ -311,7 +311,9 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
     variables_.resize(scenario.variables.size());
     participants_read_ = participants_read(scenario);
     any_read_ = std::any_of(participants_read_.begin(), participants_read_.end(), [](bool r) { return r; });
+    uses_availability_ = scenario.uses_availability();
     samples_.resize(scenario.participants.size());
+    availabilities_.resize(scenario.participants.size());
     disconnects_.resize(scenario.participants.size());
     open_writes_.resize(scenario.steps.size(), 0);
     step_applied_.resize(scenario.steps.size());
@@ -414,6 +416,7 @@ void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
         const std::string& participant = scenario_.participants[v.participant].name;
         if (v.participant >= peers.size() || !peers[v.participant].connected)
         {
+            variables_[i].peer_disconnected_at_bind = true;
             variables_[i].problem = "participant '" + participant +
                                     "' has no control link in this run: its agent did not connect before the simulation "
                                     "started (the run's control-link findings and its lines say why)";
@@ -429,6 +432,7 @@ void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
             continue;
         }
         variables_[i].index = static_cast<std::size_t>(it - schema.begin());
+        variables_[i].availability_supported = it->availability.has_value();
     }
     for (ExtraVariable& ev : extra_variables_)
     {
@@ -463,7 +467,8 @@ void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
 }
 
 void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
-                              const std::vector<std::shared_ptr<const control::Snapshot>>& seed_samples)
+                              const std::vector<std::shared_ptr<const control::Snapshot>>& seed_samples,
+                              const std::vector<std::shared_ptr<const control::AvailabilitySnapshot>>& seed_availability)
 {
     if (begun_)
     {
@@ -480,15 +485,28 @@ void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
     for (std::size_t i = 0; i < scenario_.variables.size(); ++i)
     {
         const std::size_t participant = scenario_.variables[i].participant;
-        if (participant >= seed_samples.size() || !seed_samples[participant])
+        if (participant < seed_samples.size() && seed_samples[participant])
         {
-            continue;
+            const control::Snapshot& snap = *seed_samples[participant];
+            if (snap.time < p && variables_[i].index && *variables_[i].index < snap.values.size())
+            {
+                variables_[i].value = snap.values[*variables_[i].index];
+                variables_[i].value_time = snap.time;
+            }
         }
-        const control::Snapshot& snap = *seed_samples[participant];
-        if (snap.time < p && variables_[i].index && *variables_[i].index < snap.values.size())
+        if (uses_availability_ && participant < seed_availability.size() && seed_availability[participant])
         {
-            variables_[i].value = snap.values[*variables_[i].index];
-            variables_[i].value_time = snap.time;
+            const control::AvailabilitySnapshot& snap = *seed_availability[participant];
+            if (snap.time < p && variables_[i].availability_supported && variables_[i].index &&
+                *variables_[i].index < snap.states.size())
+            {
+                const std::size_t idx = *variables_[i].index;
+                variables_[i].observed_availability = snap.states[idx];
+                variables_[i].availability_time = snap.time;
+                variables_[i].availability_since_time =
+                    (idx < snap.since.size() && snap.since[idx].has_value()) ? snap.since[idx]
+                                                                             : std::optional<SimTime>(snap.time);
+            }
         }
     }
     run_.status = ScenarioStatus::Incomplete;
@@ -530,6 +548,15 @@ void ScenarioEngine::sample(std::size_t participant, std::shared_ptr<const contr
     if (participant < samples_.size() && sample && phase_ != Phase::Over && (!stop_at_ || sample->time < *stop_at_))
     {
         samples_[participant].push_back(std::move(sample));
+    }
+}
+
+void ScenarioEngine::availability(std::size_t participant, std::shared_ptr<const control::AvailabilitySnapshot> snapshot)
+{
+    if (uses_availability_ && participant < availabilities_.size() && snapshot && phase_ != Phase::Over &&
+        (!stop_at_ || snapshot->time < *stop_at_))
+    {
+        availabilities_[participant].push_back(std::move(snapshot));
     }
 }
 

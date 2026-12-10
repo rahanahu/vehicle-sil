@@ -940,7 +940,7 @@ passed: 0 errors, 1 warning, 1 note
 | `traffic` | ネットワークごとの送受信（[ネットワークの送受信](#ネットワークの送受信traffic)。下の表）。シミュレーションが始まらなかったときは `null` |
 | `findings[]` | 実行の指摘（照合の `findings[]` と同じ形） |
 | `check` | 照合の結果。`check --json` のオブジェクトから `participants` と `networks` を除いたもの（下を参照） |
-| `scenario` | `--scenario` を付けたときだけ。シナリオの結果（[scenario.md](scenario.md) の「出力」） |
+| `scenario` | `--scenario` を付けたときだけ。シナリオの結果（[scenario.md](scenario.md) の「出力」）。失敗手順の `steps[].failure.conditions[]` で `availability` を指定した条件には、5 つの追加フィールドが出力されます：`expected_availability`（`"active" \| "inactive" \| "unknown"`）、`actual_availability`（`"active" \| "inactive" \| "unknown" \| null`）、`availability_ms`（`number \| null`、最後に完全な状態報告を受信した時刻）、`availability_since_ms`（`number \| null`、`actual_availability` への遷移を観測した時刻）、`availability_reason`（`"mismatch" \| "not_reported" \| "no_sample_yet" \| "no_sample_in_window" \| "no_value_since_availability" \| "disconnected" \| null`。`null` は利用状態と同時観測の両方が成立し値比較のみが不成立だった場合）。`availability` 指定のない条件では省略されます |
 | `scenarios[]` | `--allow-scenarios`（`allow_scenarios: true`）のときだけ。動的シナリオ結果の配列（`{ "scenario_id", "scenario" }`。`scenario` は `"status"` の直後に `"start_ms"` を含み、インライン `yaml` の `"file"` は `"<inline>"`。未実行なら空配列 `[]`） |
 | `timeline` | `--timeline` で書いたタイムラインファイルの名前（引数のとおり）。`--timeline` がないとき、または何も起動しなかったときは `null` |
 | `end_detail` | 任意（参加者の失敗・コントローラーの失敗理由・`--timeout-ms` 超過のいずれかを伴う異常終了時のみ出力し、正常終了時は省略）: `{ "failed_participant", "failure_reason", "timed_out", "timeout_ms" }`（`timeout_ms` は `timed_out` が `true` のときのみ設定値、該当しない項目は `null`） |

@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import stat
 import threading
 import time
 
 import pytest
-from conftest import free_port, scaled
+from conftest import scaled
 from fake_control import variables
 from vehicle_sil_gui import control
 from vehicle_sil_gui.source import SnapshotInfo, SourceError, TimeInfo
@@ -306,7 +307,8 @@ def test_what_the_control_server_says_is_turned_into_the_servers_words(control_e
 
 def test_a_server_that_takes_the_call_and_says_nothing_is_given_up_and_tried_again(fake, monkeypatch) -> None:
     server = fake()
-    monkeypatch.setattr(control, "SYNC_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(control, "SYNC_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(control, "RECONNECT_MIN_S", 0.05)
 
     async def main() -> None:
         with server.changed:  # the server's Watch waits for this lock: it sends nothing
@@ -314,28 +316,36 @@ def test_a_server_that_takes_the_call_and_says_nothing_is_given_up_and_tried_aga
             sink = Sink()
             source.start(sink)
             _, reason, fatal = await sink.until("lost")
-            assert not fatal and reason.endswith("did not send its state in 0.3 s")
+            assert not fatal and reason.endswith("did not send its state in 0.15 s")
         await sink.until("synced")  # it answers again: the next try gets through
         await source.close()
     asyncio.run(main())
 
 
-def test_a_server_that_is_not_there_yet_is_tried_again_and_one_that_goes_is_noticed(fake, control_env) -> None:
+def test_a_server_that_is_not_there_yet_is_tried_again_and_one_that_goes_is_noticed(fake, control_env, monkeypatch) -> None:
     import fake_control
-    port = free_port()  # nothing there yet; the server starts there later
+    monkeypatch.setattr(control, "RECONNECT_MIN_S", 0.05)
+    monkeypatch.setattr(control, "RECONNECT_MAX_S", 0.1)
+    # Reserve an ephemeral port bound without listen() so connections fail with ECONNREFUSED
+    # while no concurrent process can claim the port before FakeControl binds it.
+    reserved = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    reserved.bind(("127.0.0.1", 0))
+    port = reserved.getsockname()[1]
 
     async def main() -> None:
         source = control.GrpcSource(library(), f"127.0.0.1:{port}", None)
         sink = Sink()
-        source.start(sink)
-        _, reason, fatal = await sink.until("lost")
-        assert not fatal and reason == f"the control server at 127.0.0.1:{port} cannot be reached"
-        with pytest.raises(SourceError) as e:
-            await source.read_snapshot(["Engine"], 0.5)
-        assert e.value.kind in ("unavailable", "timeout")
-        server = fake_control.FakeControl({"Engine": variables("Engine")})
-        server.start(f"127.0.0.1:{port}")
+        server = None
         try:
+            source.start(sink)
+            _, reason, fatal = await sink.until("lost")
+            assert not fatal and reason == f"the control server at 127.0.0.1:{port} cannot be reached"
+            with pytest.raises(SourceError) as e:
+                await source.read_snapshot(["Engine"], 0.3)
+            assert e.value.kind in ("unavailable", "timeout")
+            reserved.close()
+            server = fake_control.FakeControl({"Engine": variables("Engine")})
+            server.start(f"127.0.0.1:{port}")
             await sink.until("synced")
             del sink.calls[:]
             started = time.monotonic()
@@ -343,12 +353,14 @@ def test_a_server_that_is_not_there_yet_is_tried_again_and_one_that_goes_is_noti
             await sink.until("lost")
             assert time.monotonic() - started < scaled(5)
             # the loop stays free while it tries again
-            for _ in range(20):
+            for _ in range(5):
                 before = time.monotonic()
                 await asyncio.sleep(0.01)
                 assert time.monotonic() - before < scaled(1.0)
         finally:
-            server.stop()
+            reserved.close()
+            if server is not None:
+                server.stop()
             await source.close()
         assert not source._thread.is_alive()
     asyncio.run(main())
@@ -363,7 +375,7 @@ def test_a_call_that_gets_no_answer_ends_in_its_time_and_does_not_hold_the_loop(
         source.start(sink)
         await sink.until("synced")
         with server.changed:  # the server's calls wait for this lock: no answer
-            call_timeout = 0.5
+            call_timeout = 0.15
             started = time.monotonic()
             call = asyncio.create_task(source.read_snapshot(["Engine"], call_timeout))
             ticks = 0
@@ -377,7 +389,7 @@ def test_a_call_that_gets_no_answer_ends_in_its_time_and_does_not_hold_the_loop(
             with pytest.raises(SourceError) as e:
                 call.result()
             assert e.value.kind == "timeout"
-            assert 0.4 < elapsed < scaled(3.0), elapsed
+            assert 0.1 < elapsed < scaled(3.0), elapsed
             assert ticks >= 3 and worst < call_timeout * 0.8, (ticks, worst)
         await source.close()
     asyncio.run(main())

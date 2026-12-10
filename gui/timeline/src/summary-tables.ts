@@ -127,7 +127,61 @@ export function renderConditions(
       }
     }
     let got: string;
-    if (cond.valueText !== null)
+    const hasExpectedAvail = typeof cond.expectedAvailability === 'string';
+    if (hasExpectedAvail) {
+      const avSince = cond.availabilitySinceMs ?? null;
+      const avSeen = cond.availabilityMs ?? null;
+      const avTimes =
+        avSince !== null && avSeen !== null
+          ? c.t('conditions.availTimes', { since: fmtMs(avSince), seen: fmtMs(avSeen) })
+          : avSince !== null
+            ? c.t('conditions.availSince', { since: fmtMs(avSince) })
+            : avSeen !== null
+              ? c.t('conditions.availSeenAt', { seen: fmtMs(avSeen) })
+              : '';
+      const avStateText = cond.actualAvailability ?? c.t('readout.availabilityNone');
+      let availGot: string;
+      switch (cond.availabilityReason) {
+        case 'not_reported':
+          availGot = c.t('conditions.availNotReported');
+          break;
+        case 'no_sample_yet':
+          availGot = c.t('conditions.availNoSampleYet');
+          break;
+        case 'no_sample_in_window':
+          availGot = c.t('conditions.availNoSampleInWindow');
+          break;
+        case 'disconnected':
+          availGot = c.t('conditions.availDisconnected');
+          break;
+        case 'no_value_since_availability':
+          availGot = c.t('conditions.availNoValueSince', { state: avStateText, times: avTimes });
+          break;
+        default:
+          availGot = c.t('conditions.availWas', { state: avStateText, times: avTimes });
+          break;
+      }
+      if (compareItems.length === 0) {
+        got = availGot;
+      } else {
+        let valGot: string;
+        if (cond.valueText !== null) {
+          valGot =
+            c.t('conditions.was', { value: cond.valueText }) +
+            (cond.sampleMs !== null
+              ? c.t('conditions.sampleOf', { at: fmtMs(cond.sampleMs) })
+              : '');
+        } else if (cond.mode === 'during') {
+          valGot = c.t('conditions.noSample');
+        } else {
+          valGot = c.t('conditions.noValue');
+        }
+        got =
+          cond.availabilityReason !== null && cond.availabilityReason !== undefined
+            ? `${availGot}${c.t('conditions.availSep')}${valGot}`
+            : `${valGot}${c.t('conditions.availSep')}${availGot}`;
+      }
+    } else if (cond.valueText !== null)
       got =
         c.t('conditions.was', { value: cond.valueText }) +
         (cond.sampleMs !== null ? c.t('conditions.sampleOf', { at: fmtMs(cond.sampleMs) }) : '');

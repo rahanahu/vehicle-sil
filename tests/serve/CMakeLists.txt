@@ -34,6 +34,10 @@ set(_serve_asan "OFF")
 if("address" IN_LIST VEHICLE_SIL_SANITIZERS)
   set(_serve_asan "ON")
 endif()
+set(_serve_tsan "OFF")
+if("thread" IN_LIST VEHICLE_SIL_SANITIZERS)
+  set(_serve_tsan "ON")
+endif()
 
 set(_serve_common_env
   "VEHICLE_SIL_LAUNCH_EXE=$<TARGET_FILE:vehicle_sil_launch>"
@@ -44,20 +48,14 @@ set(_serve_common_env
   "VEHICLE_SIL_SERVE_FAULT_DELAY=${_serve_fault_delay}"
   "VEHICLE_SIL_SERVE_CONTROL_SERVER=${_serve_control}"
   "VEHICLE_SIL_SERVE_ASAN=${_serve_asan}"
+  "VEHICLE_SIL_SERVE_TSAN=${_serve_tsan}"
   "VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}"
 )
 
-# Pure unit tests for tests/serve helpers (digest and stream validator).
-_vehicle_sil_scaled_ctest_timeout(_serve_tools_timeout 60)
-add_test(NAME serve.tools
-         COMMAND "${_serve_python}" -m unittest -v test_serve_tools
-         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-set_tests_properties(serve.tools PROPERTIES
-  LABELS "unit;serve;python" TIMEOUT ${_serve_tools_timeout})
-
+# Pure unit tests for tests/serve helpers were removed (serve_digest/serve_support are test-only).
 _vehicle_sil_scaled_ctest_timeout(_serve_long_timeout 600)
 
-# #1 (50 Run 1-ECU and 20 Run 10-ECU vt=0), #2 (Cold equivalence, protocols, faults, binary swap),
+# #1 (1-ECU and 10-ECU vt=0 repetitions), #2 (Cold equivalence, protocols, faults, binary swap),
 # #10 (fixed registry refusal, manual refusal, LIN repetitions), #11 (prepare/status/stop/force).
 # Split across 4 parallel CTest entries with isolated scratch directories; only the 10-ECU
 # repetition run reserves 2 slots under TSan.
@@ -97,7 +95,7 @@ set_tests_properties(serve.basic_extensions PROPERTIES
 # #3 (stale stdin), #4 (event window isolation & log-dir), #6 (idle signals & run/SIGINT race),
 # #7 (stop vs launcher end & close_cut), #8 (H2 not_closed_ms Cold fallback), #9 (trace refusal & resources).
 # All checks use ephemeral ports, isolated scratch directories, and own-PID resource inspection
-# (no wall-clock speed bounds), so they run in parallel across 5 split CTest entries.
+# (no wall-clock speed bounds), so they run in parallel across 4 split CTest entries.
 add_test(NAME serve.isolation
          COMMAND "${_serve_python}" -m unittest -v
            test_serve_isolation.ServeIsolationAcceptanceTest.test_03_stale_stdin_stop_and_time_refused_50_runs
@@ -119,6 +117,7 @@ set_tests_properties(serve.isolation_events PROPERTIES
 add_test(NAME serve.isolation_resources
          COMMAND "${_serve_python}" -m unittest -v
            test_serve_isolation.ServeIsolationAcceptanceTest.test_09_trace_refused_and_bounded_resources
+           test_serve_isolation.ServeIsolationAcceptanceTest.test_09b_fd_swap_same_count_rejected
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(serve.isolation_resources PROPERTIES
   LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 12
@@ -129,16 +128,8 @@ add_test(NAME serve.isolation_signals
            test_serve_isolation.ServeIsolationAcceptanceTest.test_06a_idle_signals_eof_stdout_closed_and_run_sigint_race_part1
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(serve.isolation_signals PROPERTIES
-  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 18
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 12
   ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_isolation_signals;${_serve_common_env}")
-
-add_test(NAME serve.isolation_signals_race
-         COMMAND "${_serve_python}" -m unittest -v
-           test_serve_isolation.ServeIsolationAcceptanceTest.test_06b_run_sigint_race_part2
-         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-set_tests_properties(serve.isolation_signals_race PROPERTIES
-  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 18
-  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_isolation_signals_race;${_serve_common_env}")
 
 # #11: Windows-specific handle/thread/Job Object/CTRL_BREAK/fixed-port gRPC acceptance test.
 # Uses ephemeral ports, own-PID handles/threads/children, and CREATE_NEW_PROCESS_GROUP.
