@@ -88,6 +88,10 @@ def asan_built() -> bool:
     return os.environ.get("VEHICLE_SIL_SERVE_ASAN", "").upper() in ("1", "ON", "TRUE", "YES")
 
 
+def tsan_built() -> bool:
+    return os.environ.get("VEHICLE_SIL_SERVE_TSAN", "").upper() in ("1", "ON", "TRUE", "YES")
+
+
 class Scratch:
     """A directory of the test's own (emptied when it is made)."""
 
