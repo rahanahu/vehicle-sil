@@ -1,5 +1,5 @@
 // 実行画面のブラウザ固有 E2E 試験（本物の GUI サーバー + stub_launcher.py）。
-// 停止時刻バリデーション・遅延/ジッター表示・Control Link 異常文言などの表示分岐は gui/web/src/app/run/*.spec.ts で担保する。
+// 停止時刻バリデーション・ジッター表示・Control Link 異常文言などの表示分岐は gui/web/src/app/run/*.spec.ts で担保する。
 import { Locator, Page, WebSocketRoute, expect, test } from './support/gui-test';
 import { VIEWPORTS, findLayoutProblems, runViewportProblems } from './support/layout';
 import {
@@ -14,6 +14,7 @@ import {
   protocolExample,
   languageOf,
   result,
+  selectOption,
   selectRunTab,
   serverSession,
   start,
@@ -179,6 +180,28 @@ test('started paused: step (full-width digits & dblclick guard), resume, pause, 
   await expect(page.getByTestId('outcome')).not.toContainText('✕');
 });
 
+test('a run behind real time says so in words, also after it ended', async ({ page }) => {
+  await choose(page, 'late.yaml');
+  const session = await start(page);
+  await expect(page.getByTestId('late')).toContainText('実時間に遅れました', {
+    timeout: RUN_TIMEOUT,
+  });
+  await expect(page.getByTestId('late')).toContainText('200 ms');
+  await selectRunTab(page, 'diagnostics');
+  await expect(page.getByTestId('time-late')).toContainText('実時間に遅れました');
+  await expect(page.getByTestId('time-lateness')).toContainText('200 ms');
+  await press(stopButton(page));
+  await selectRunTab(page, 'overview');
+  await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
+  await expect(result(page, session).getByTestId('timing-late')).toContainText(
+    '実時間に遅れました',
+  );
+  await expect(result(page, session).getByTestId('finding').first()).toContainText(
+    'behind-real-time',
+  );
+  await expect(page.getByTestId('late')).toHaveText('');
+});
+
 test('quick participant switches debounce into one check and leave the disabled participant out of the run', async ({
   page,
 }) => {
@@ -222,7 +245,7 @@ test('quick participant switches debounce into one check and leave the disabled 
   await expect(page.getByTestId('status-Dashboard')).toContainText('外した');
 });
 
-test('double click on stop does not force-stop; force-stop dialog Cancel/Confirm and external-end auto-close restore focus', async ({
+test('double click on stop does not force-stop; force-stop dialog Cancel and Confirm restore focus', async ({
   page,
 }) => {
   await choose(page, 'ignore-stop.yaml');
@@ -260,10 +283,13 @@ test('double click on stop does not force-stop; force-stop dialog Cancel/Confirm
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
   await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Logger')).toContainText('強制終了した');
+});
 
-  // External stop closes an open force-stop dialog automatically
-  await selectRunTab(page, 'overview');
-  const session2 = await start(page);
+test('external stop closes an open force-stop dialog automatically and restores focus', async ({
+  page,
+}) => {
+  await choose(page, 'ignore-stop.yaml');
+  const session = await start(page);
   await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
   await press(stopButton(page));
@@ -273,7 +299,7 @@ test('double click on stop does not force-stop; force-stop dialog Cancel/Confirm
   await expect(page.getByRole('dialog')).toBeHidden();
   await expect(page.getByTestId('outcome')).toBeFocused();
   await selectRunTab(page, 'overview');
-  await expect(result(page, session2)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
+  await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
 });
 
 test('a double click on start starts one run across pending and armed window', async ({ page }) => {
@@ -433,8 +459,7 @@ test('a dropped WebSocket reconnects with offline HTTP stop and gapless log repl
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
 
   await selectRunTab(page, 'logs');
-  await page.getByTestId('log-source').click();
-  await page.getByRole('option', { name: 'Dashboard', exact: true }).click();
+  await selectOption(page, page.getByTestId('log-source'), 'Dashboard', { exact: true });
   await expect(page.getByTestId('log-count')).toContainText('全');
   await expect
     .poll(async () => {
@@ -446,7 +471,43 @@ test('a dropped WebSocket reconnects with offline HTTP stop and gapless log repl
   await expect(page.getByTestId('log-gap')).toHaveCount(0);
 });
 
-test('log flood keeps quiet participants, next run resets paused log state, and scrolled-back log stays pinned under WS stream', async ({
+test('log flood keeps quiet participants while reporting drops', async ({ page }) => {
+  await choose(page, 'flood.yaml');
+  await openAdvancedOptions(page);
+  await page.getByTestId('stop-at-ms').fill('1000');
+  const session = await start(page);
+  await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'logs');
+  await expect(page.getByTestId('log-dropped')).toContainText('Engine');
+  await selectOption(page, page.getByTestId('log-source'), 'Dashboard', { exact: true });
+  await page.getByTestId('log').evaluate((el) => (el.scrollTop = 0));
+  await expect(page.getByTestId('log-line').first()).toContainText('t=0 ms');
+  await expect(page.getByTestId('log-dropped')).toBeHidden();
+});
+
+test('a log paused in one run resets follow and clears old lines on the next run', async ({
+  page,
+}) => {
+  await choose(page, 'participant-crash.yaml');
+  const first = await start(page);
+  await expect(result(page, first)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'logs');
+  await page.getByTestId('log-filter').fill('went wrong');
+  await expect(page.getByTestId('log-count')).toContainText(/^\s*1 行/);
+  await page.getByTestId('log-follow').click();
+  await expect(page.getByTestId('log-follow')).not.toHaveClass(/checked/);
+
+  await choose(page, 'simulation.yaml');
+  await openAdvancedOptions(page);
+  await page.getByTestId('stop-at-ms').fill('1000');
+  const second = await start(page);
+  await expect(result(page, second)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'logs');
+  await expect(page.getByTestId('log-follow')).toHaveClass(/checked/);
+  await expect(page.getByTestId('log-count')).toContainText(/^\s*0 行/);
+});
+
+test('scrolled-back log stays pinned under live WS stream and out-of-order seq surfaces notice', async ({
   page,
 }) => {
   let route: WebSocketRoute | undefined;
@@ -456,38 +517,13 @@ test('log flood keeps quiet participants, next run resets paused log state, and 
   });
   await page.reload();
 
-  // 1. Flood keeps quiet Dashboard lines while reporting Engine drops
-  await choose(page, 'flood.yaml');
-  await openAdvancedOptions(page);
-  await page.getByTestId('stop-at-ms').fill('1000');
-  const first = await start(page);
-  await expect(result(page, first)).toBeVisible({ timeout: RUN_TIMEOUT });
-  await selectRunTab(page, 'logs');
-  await expect(page.getByTestId('log-dropped')).toContainText('Engine');
-  await page.getByTestId('log-source').click();
-  await page.getByRole('option', { name: 'Dashboard', exact: true }).click();
-  await page.getByTestId('log').evaluate((el) => (el.scrollTop = 0));
-  await expect(page.getByTestId('log-line').first()).toContainText('t=0 ms');
-  await expect(page.getByTestId('log-dropped')).toBeHidden();
-  await page.getByTestId('log-source').click();
-  await page.getByRole('option', { name: 'すべて', exact: true }).click();
-
-  // 2. Pause follow + filter on run 1, then start run 2 -> follow resumes and old run lines clear
-  await page.getByTestId('log-filter').fill('flood-only-nomatch');
-  await page.getByTestId('log-follow').click();
-  await expect(page.getByTestId('log-follow')).not.toHaveClass(/checked/);
-
   await choose(page, 'simulation.yaml');
   await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
   const session = await start(page);
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
   await selectRunTab(page, 'logs');
-  await expect(page.getByTestId('log-follow')).toHaveClass(/checked/);
-  await expect(page.getByTestId('log-count')).toContainText(/^\s*0 行/);
-  await page.getByTestId('log-filter').fill('');
 
-  // 3. Inject streaming lines over WS while scrolled mid-log: viewport stays pinned
   let seq = Number((await serverSession(page))?.['last_seq']) + 1;
   let streamSeq = 1_000_000;
   const send = (count: number) => {
@@ -523,7 +559,6 @@ test('log flood keeps quiet participants, next run resets paused log state, and 
   await page.getByTestId('log-to-end').click();
   await expect(page.getByTestId('log-follow')).toHaveClass(/checked/);
 
-  // Out-of-order seq surfaces notice
   route?.send(
     JSON.stringify({
       type: 'event',
@@ -621,18 +656,19 @@ test('everything can be done with the keyboard; Enter on start does not stop the
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
 });
 
-test('sub-tabs, launcher crash focus jumps, sticky scroll-padding, no-token prompt, and Run <-> Design shared config', async ({
-  page,
-  browser,
-  baseURL,
-}) => {
-  // No token prompt
+test('no-token visit prompts for #token=', async ({ browser, baseURL }) => {
   const unauth = await browser.newPage({ baseURL });
-  await unauth.goto('/');
-  await expect(unauth.getByTestId('no-token')).toContainText('#token=');
-  await unauth.close();
+  try {
+    await unauth.goto('/');
+    await expect(unauth.getByTestId('no-token')).toContainText('#token=');
+  } finally {
+    await unauth.close();
+  }
+});
 
-  // Sub-tabs, check-error badge, keyboard tab switching, sticky scroll-padding
+test('sub-tabs show check-error badge, keyboard tab switching, and sticky scroll-padding', async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 600, height: 480 });
   await choose(page, 'check-error.yaml');
   await expect(page.getByTestId('run-subtab-diagnostics-badge')).toHaveAttribute(
@@ -659,8 +695,11 @@ test('sub-tabs, launcher crash focus jumps, sticky scroll-padding, no-token prom
   await page.getByTestId('run-subtab-overview').focus();
   await page.keyboard.press('ArrowLeft');
   await expect(page.getByTestId('run-subtab-diagnostics')).toHaveAttribute('aria-selected', 'true');
+});
 
-  // Launcher crash: abnormal end card, stderr/log cross-tab focus jump, unknown participant status
+test('launcher crash shows abnormal end, collapsed problems-explained, unknown participants, and focus jumps', async ({
+  page,
+}) => {
   await choose(page, 'launcher-crash.yaml');
   await start(page);
   await expect(page.getByTestId('outcome')).toContainText('異常終了（終了コード 70）', {
@@ -674,16 +713,18 @@ test('sub-tabs, launcher crash focus jumps, sticky scroll-padding, no-token prom
   await expect(page.getByTestId('run-subtab-logs')).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('#run-stderr')).toBeFocused();
   await expect(page.getByTestId('stderr-last')).toContainText('dying on purpose');
+  await expect(page.getByTestId('problems-explained')).toContainText('no-result');
+  await expect(page.getByTestId('problems-explained')).not.toHaveAttribute('open');
   await page.getByRole('button', { name: '詳しく' }).click();
   await expect(page.getByTestId('run-subtab-overview')).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('#run-result')).toBeFocused();
+});
 
-  // Shared active config file selection between Run and Design screens
+test('Run and Design screens share the active config file selection', async ({ page }) => {
   await choose(page, 'forever.yaml');
   await page.locator('a[href="/design"]').first().click();
   await expect(page.getByTestId('design-file')).toContainText('forever.yaml');
-  await page.getByTestId('design-file').click();
-  await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
+  await selectOption(page, page.getByTestId('design-file'), 'simulation.yaml', { exact: true });
   await page.locator('a[href="/"]').first().click();
   await expect(page.getByTestId('config-select')).toContainText('simulation.yaml');
 });
@@ -694,10 +735,9 @@ for (const language of ['ja', 'en'] as const) {
   test.describe(`responsive layout (${language})`, () => {
     test.use({ locale: language === 'ja' ? 'ja-JP' : 'en-US' });
 
-    test(`status bar stays in view without overflow across stopping and failed states (${language}${language === 'ja' ? ' + dark' : ''})`, async ({
+    test(`status bar stays in view without overflow while stopping (${language})`, async ({
       page,
     }) => {
-      // Stopping state (force-stop button visible beside pause/resume)
       await choose(page, 'ignore-stop.yaml', language);
       await start(page);
       await selectRunTab(page, 'logs');
@@ -719,8 +759,11 @@ for (const language of ['ja', 'en'] as const) {
           .toEqual([]);
       }
       await stopIfRunning(page, language);
+    });
 
-      // Failed participant crash state (+ dark scheme check in JA)
+    test(`status bar stays in view without overflow after failure (${language}${language === 'ja' ? ' + dark' : ''})`, async ({
+      page,
+    }) => {
       await page.setViewportSize({ width: 1024, height: 768 });
       if (language === 'ja') await page.emulateMedia({ colorScheme: 'dark' });
       await choose(page, 'participant-crash.yaml', language);

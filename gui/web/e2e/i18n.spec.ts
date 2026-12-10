@@ -73,7 +73,7 @@ test('the run screen and outside-connect UI render in English without Japanese l
   expect(await page.locator('app-run-status').innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
 });
 
-test('switching language remembers choice over browser locale and keeps active run and choices intact', async ({
+test('mid-run language switch persists in localStorage and keeps the active run alive across reload', async ({
   page,
 }) => {
   await choose(page, 'forever.yaml', 'en');
@@ -81,7 +81,6 @@ test('switching language remembers choice over browser locale and keeps active r
   await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').nth(3)).toBeVisible({ timeout: RUN_TIMEOUT });
 
-  // Switch EN -> JA mid-run: focus returns to menu, choice saved in localStorage, run stays alive
   await switchTo(page, '日本語');
   await expect(page.getByTestId('language-menu')).toBeFocused();
   expect(await page.evaluate(() => localStorage.getItem('vehicle-sil-gui-language'))).toBe('ja');
@@ -90,7 +89,6 @@ test('switching language remembers choice over browser locale and keeps active r
   expect(after?.state).toBe('running');
   await expect(page.getByTestId('outcome')).toContainText('実行中');
 
-  // Reloading keeps stored Japanese over en-US browser locale
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('lang', 'ja');
   await expect(page.getByTestId('session-file')).toHaveText('forever.yaml');
@@ -98,8 +96,10 @@ test('switching language remembers choice over browser locale and keeps active r
   await press(stopButton(page));
   await selectRunTab(page, 'overview');
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
+});
 
-  // Unsent choices (file + disabled participant) carry across JA -> EN reload
+test('unsent config and participant choices survive a language switch reload', async ({ page }) => {
+  await switchTo(page, '日本語');
   await choose(page, 'simulation.yaml', 'ja');
   await selectRunTab(page, 'diagnostics');
   const logger = page.getByTestId('check-participant-Logger').getByRole('switch').first();
@@ -115,9 +115,7 @@ test('switching language remembers choice over browser locale and keeps active r
   ).not.toBeChecked();
 });
 
-test('missing translations and 404 translation bundle fall back cleanly to Japanese', async ({
-  page,
-}) => {
+test('missing translations fall back per-entry to Japanese', async ({ page }) => {
   await page.route('**/locale/messages.en.json', async (route) => {
     const response = await route.fetch();
     const file = (await response.json()) as {
@@ -133,8 +131,9 @@ test('missing translations and 404 translation bundle fall back cleanly to Japan
   await expect(page.getByRole('heading', { level: 1, name: 'Run' })).toBeVisible();
   await expect(startButton(page)).toHaveText(/開始/);
   await expect(page.getByRole('heading', { level: 2, name: '構成ファイル' })).toBeVisible();
+});
 
-  await page.unroute('**/locale/messages.en.json');
+test('404 translation bundle falls back cleanly to Japanese', async ({ page }) => {
   await page.route('**/locale/messages.en.json', (route) => route.fulfill({ status: 404 }));
   await page.reload();
   await expect(page.getByRole('heading', { level: 1, name: '実行' })).toBeVisible();

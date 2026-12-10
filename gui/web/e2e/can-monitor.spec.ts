@@ -38,10 +38,9 @@ test.afterEach(async ({ page }) => {
   await stopOnServer(page).catch(() => undefined);
 });
 
-test('live /can flow: idle CTA enables CAN recording on /run, streams Raw/J1939/Latest trace, and stays layout-clean', async ({
+test('idle /can CTA enables CAN recording on /run and unrecorded run shows not-recording banner', async ({
   page,
 }) => {
-  // 1. 実行なし（unattached）バナーからワンクリックで /run の CAN 記録を有効化
   await page.goto(`/can#token=${guiToken()}`);
   await expect(page.getByRole('heading', { level: 1, name: 'CAN モニター' })).toBeVisible();
   await expect(page).toHaveTitle('CAN モニター - vehicle-sil');
@@ -52,7 +51,6 @@ test('live /can flow: idle CTA enables CAN recording on /run, streams Raw/J1939/
   await expect(page.getByTestId('record-can').locator('input[type="checkbox"]')).toBeChecked();
   expect(new URL(page.url()).searchParams.has('recordCan')).toBe(false);
 
-  // 2. 記録オフの実行は not-recording バナーを表示
   await startRunWithCan(page, 'forever.yaml');
   await page.goto(`/can#token=${guiToken()}`);
   await expect(page.getByTestId('can-banner-not-recording')).toHaveAttribute(
@@ -60,10 +58,11 @@ test('live /can flow: idle CTA enables CAN recording on /run, streams Raw/J1939/
     'not-requested',
     { timeout: RUN_TIMEOUT },
   );
-  await stopOnServer(page);
+});
 
-  // 3. /run で CAN 記録を有効にして開始 -> チップと /can のライブトレース・J1939・Latest を確認
-  await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
+test('live /can streams Raw/J1939/Latest trace with /run chip count and stays layout-clean', async ({
+  page,
+}) => {
   await choose(page, 'forever.yaml');
   await openAdvancedOptions(page);
   await page.getByTestId('record-can').getByRole('checkbox').check();
@@ -80,12 +79,10 @@ test('live /can flow: idle CTA enables CAN recording on /run, streams Raw/J1939/
   await expect(page.getByTestId('can-row')).toHaveCount(3);
   await expect(page.getByTestId('can-row').nth(1)).toContainText('0x0CF00400');
 
-  // 実行画面に戻ると取得済みフレーム数がチップに反映
   await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
   await expect(page.getByTestId('run-can-count')).toContainText('CAN: 3 フレーム');
   await page.getByTestId('open-can-monitor').click();
 
-  // J1939 モード切替 + Inspector + 追従一時停止 + Latest ビュー
   await page.getByTestId('mode-j1939').click();
   await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'j1939');
   await expect(page.getByTestId('can-j1939-excluded')).toContainText('11-bit 標準フレーム 1 件');
@@ -105,9 +102,7 @@ test('live /can flow: idle CTA enables CAN recording on /run, streams Raw/J1939/
   }
 });
 
-test('post-run Replay, local .timeline.json file upload, invalid ?timeline= rejection, and bidirectional Timeline <-> /can roundtrip', async ({
-  page,
-}) => {
+test('post-run Replay and bidirectional Timeline <-> /can roundtrip', async ({ page }) => {
   const runId = await startRunWithCan(page, 'simulation.yaml', {
     scenario: 'scenarios/fails.yaml',
     record_can: true,
@@ -119,14 +114,12 @@ test('post-run Replay, local .timeline.json file upload, invalid ?timeline= reje
   });
   await expect(card.getByTestId('timeline-open-can-failure')).toBeVisible({ timeout: RUN_TIMEOUT });
 
-  // Failure strip -> /can?timeline=...&at=<failMs>
   await card.getByTestId('timeline-open-can-failure').click();
   await expect(page).toHaveURL(new RegExp(`/can\\?timeline=.*${runId}.*&at=`));
   await expect(page.getByTestId('can-replay-banner')).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect(page.locator('[data-testid="can-row"][data-focus-nearest="true"]')).toHaveCount(1);
   await expect(page.getByTestId('can-inspector')).toBeVisible();
 
-  // Select 20 ms frame -> jump back to Run Timeline -> return to /can at 20 ms
   await page.getByTestId('can-row').nth(1).click();
   await expect(page.getByTestId('inspector-time')).toHaveText('20.000');
   await expect(page.getByTestId('can-open-timeline-tab')).toHaveAttribute(
@@ -142,13 +135,15 @@ test('post-run Replay, local .timeline.json file upload, invalid ?timeline= reje
   await page.getByTestId('timeline-open-can').click();
   await expect(page).toHaveURL(/\/can\?timeline=.*&at=20$/);
   await expect(page.getByTestId('can-focus-badge')).toContainText('20.000');
+});
 
-  // External/cross-origin ?timeline= rejected safely
+test('local .timeline.json upload decodes J1939 DA kinds and cross-origin ?timeline= is rejected', async ({
+  page,
+}) => {
   await page.goto(`/can?timeline=${encodeURIComponent('https://evil.example/api/timeline/1')}`);
   await expect(page.getByTestId('can-replay-error')).toBeVisible();
   await expect(page.getByTestId('can-replay-banner')).toHaveCount(0);
 
-  // Local .timeline.json file upload via real <input type="file">
   const localTimeline = {
     vehicle_sil_timeline: 2,
     file: 'simulation.yaml',

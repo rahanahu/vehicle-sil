@@ -193,6 +193,8 @@ const CONTROL_FEATURES =
   'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,scenario,time-commands,control-links,control-server';
 
 test.describe('Step-0 parameter staging (shared control server)', () => {
+  test.describe.configure({ mode: 'serial' });
+
   let server: GuiServer;
   let target: Target;
 
@@ -217,6 +219,45 @@ test.describe('Step-0 parameter staging (shared control server)', () => {
 
   test.afterAll(async () => {
     await server?.stop();
+  });
+
+  test('refuses scenario + staged Step-0 parameter locally off /run with visible alert and 1-click clear', async ({
+    page,
+  }) => {
+    // Runs first on the fresh server so /variables populates role: parameter metadata from pre-run /api/check.
+    let runPostCalls = 0;
+    await page.route('**/api/run', async (route) => {
+      if (route.request().method() === 'POST') runPostCalls++;
+      await route.continue();
+    });
+
+    await page.goto(server.url);
+    await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
+    await choose(page, 'forever.yaml');
+    await page.getByTestId('scenario-select').click();
+    await page.getByRole('option', { name: /throttle/ }).click();
+    await expect(page.getByTestId('check-scenario')).toContainText('throttle.yaml', {
+      timeout: RUN_TIMEOUT,
+    });
+
+    await page.getByTestId('nav').getByRole('link', { name: '変数' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: '変数' })).toBeVisible();
+    const mode = widget(page, 'Engine', 'engine.mode');
+    await expect(mode).toBeVisible({ timeout: RUN_TIMEOUT });
+    await mode.getByTestId('widget-control').click();
+    await page.getByRole('option', { name: 'on' }).click();
+    await expect(page.getByTestId('header-staged-count')).toContainText('Step-0: 1 件');
+
+    runPostCalls = 0;
+    await press(page.getByTestId('start'));
+
+    const actionErr = page.getByTestId('header-action-error');
+    await expect(actionErr).toContainText('Step-0 予約済みパラメーターを併用できません');
+    expect(runPostCalls).toBe(0);
+
+    await page.getByTestId('header-action-error-clear-staged').click();
+    await expect(page.getByTestId('header-staged-params')).toHaveCount(0);
+    await expect(actionErr).toHaveCount(0);
   });
 
   test('stages Step-0 role: parameter on /variables and applies it automatically when starting from app-control-bar', async ({
@@ -270,43 +311,5 @@ test.describe('Step-0 parameter staging (shared control server)', () => {
     await page.getByTestId('variables-staged-clear').click();
     await expect(page.getByTestId('variables-staged-count')).toHaveCount(0);
     await expect(page.getByTestId('header-staged-params')).toHaveCount(0);
-  });
-
-  test('refuses scenario + staged Step-0 parameter locally off /run with visible alert and 1-click clear', async ({
-    page,
-  }) => {
-    let runPostCalls = 0;
-    await page.route('**/api/run', async (route) => {
-      if (route.request().method() === 'POST') runPostCalls++;
-      await route.continue();
-    });
-
-    await page.goto(server.url);
-    await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
-    await choose(page, 'forever.yaml');
-    await page.getByTestId('scenario-select').click();
-    await page.getByRole('option', { name: /throttle/ }).click();
-    await expect(page.getByTestId('check-scenario')).toContainText('throttle.yaml', {
-      timeout: RUN_TIMEOUT,
-    });
-
-    await page.getByTestId('nav').getByRole('link', { name: '変数' }).click();
-    await expect(page.getByRole('heading', { level: 1, name: '変数' })).toBeVisible();
-    const mode = widget(page, 'Engine', 'engine.mode');
-    await expect(mode).toBeVisible({ timeout: RUN_TIMEOUT });
-    await mode.getByTestId('widget-control').click();
-    await page.getByRole('option', { name: 'on' }).click();
-    await expect(page.getByTestId('header-staged-count')).toContainText('Step-0: 1 件');
-
-    runPostCalls = 0;
-    await press(page.getByTestId('start'));
-
-    const actionErr = page.getByTestId('header-action-error');
-    await expect(actionErr).toContainText('Step-0 予約済みパラメーターを併用できません');
-    expect(runPostCalls).toBe(0);
-
-    await page.getByTestId('header-action-error-clear-staged').click();
-    await expect(page.getByTestId('header-staged-params')).toHaveCount(0);
-    await expect(actionErr).toHaveCount(0);
   });
 });

@@ -18,6 +18,8 @@ import {
 const CONTROL_FEATURES =
   'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,run-stop-at,manual-participants,scenario,time-commands,control-links,control-server';
 
+test.describe.configure({ mode: 'serial' });
+
 let server: GuiServer;
 let target: Target;
 
@@ -170,7 +172,37 @@ test('per-ECU selector pills and High-Density Workbench mode work across viewpor
   }
 });
 
-test('started paused: parameter write before step 0, write-timeout error, and inactive availability dimming without blocking writes', async ({
+test('504 write-timeout shows error once without retrying and restores control state', async ({
+  page,
+}) => {
+  await startRun(page, target, 'forever.yaml');
+  await openVariables(page, target);
+  await expect(page.getByTestId('dashboard-section')).toHaveText(['Engine', 'Dashboard']);
+
+  let writes = 0;
+  await page.route('**/api/write', async (route) => {
+    writes += 1;
+    await route.fulfill({
+      status: 504,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        error: {
+          code: 'write-timeout',
+          message: 'the control server did not answer the write in time',
+          detail: null,
+        },
+      }),
+    });
+  });
+  const enabled = widget(page, 'Engine', 'engine.enabled');
+  await enabled.getByRole('switch', { name: 'engine.enabled' }).click();
+  await expect(enabled.getByTestId('widget-error')).toContainText('答えが来ませんでした');
+  await expect(enabled.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+  await page.unroute('**/api/write');
+  expect(writes).toBe(1);
+});
+
+test('started paused: parameter write before step 0 and inactive availability dimming without blocking writes', async ({
   page,
 }) => {
   await startRun(page, target, 'forever.yaml', true);
@@ -203,29 +235,6 @@ test('started paused: parameter write before step 0, write-timeout error, and in
   await mode.getByRole('combobox', { name: 'engine.mode' }).click();
   await page.getByRole('option', { name: 'on', exact: true }).click();
   await expect(mode.getByTestId('widget-write')).toHaveText(/受け付けました/);
-
-  // 504 write-timeout shows error once and does not retry
-  let writes = 0;
-  await page.route('**/api/write', async (route) => {
-    writes += 1;
-    await route.fulfill({
-      status: 504,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        error: {
-          code: 'write-timeout',
-          message: 'the control server did not answer the write in time',
-          detail: null,
-        },
-      }),
-    });
-  });
-  const enabled = widget(page, 'Engine', 'engine.enabled');
-  await enabled.getByRole('switch', { name: 'engine.enabled' }).click();
-  await expect(enabled.getByTestId('widget-error')).toContainText('答えが来ませんでした');
-  await expect(enabled.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
-  await page.unroute('**/api/write');
-  expect(writes).toBe(1);
 
   // Resume: parameter applies at step 0, then locks; inactive demand dims body (opacity 0.6) but stays writable
   await mode.scrollIntoViewIfNeeded();

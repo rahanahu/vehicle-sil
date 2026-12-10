@@ -44,9 +44,8 @@ async function runFailingScenario(page: Page): Promise<string> {
   return ((await answer.json()) as { run_id: string }).run_id;
 }
 
-test('timeline: failed scenario auto-expands inline element (dialog + Escape layering) and opens standalone tab with BroadcastChannel/401/#token= auth', async ({
+test('timeline: failed scenario auto-expands inline element with keyboard cursor, dialog, and 2-stage Escape', async ({
   page,
-  browser,
 }) => {
   const session = await runFailingScenario(page);
   const card = page.getByTestId('scenario-card');
@@ -55,12 +54,7 @@ test('timeline: failed scenario auto-expands inline element (dialog + Escape lay
     timeout: RUN_TIMEOUT,
   });
   await expect(card.getByTestId('scenario-outcome')).toHaveText(/シナリオは失敗しました/);
-  await expect(link).toHaveText('時間の軸');
-  const href = (await link.getAttribute('href')) ?? '';
-  expect(href).toMatch(/^timeline\/\?src=%2Fapi%2Ftimeline%2F[^&]+&lang=ja$/);
-  expect(href).not.toContain(server.token);
 
-  // 1. Inline Scenario card <vehicle-sil-timeline>: auto-expanded compact chrome, keyboard cursor, Top-Layer dialog + 2-stage Escape
   const toggle = card.getByTestId('timeline-toggle');
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
   const timeline = card.getByTestId('timeline-element');
@@ -93,8 +87,24 @@ test('timeline: failed scenario auto-expands inline element (dialog + Escape lay
   await card.getByTestId('scenario-step-jump-2').click();
   await expect(timeline).toBeVisible();
   await expect(card.getByTestId('timeline-readout')).toContainText('選んだ手順: 2');
+});
 
-  // 2. Standalone tab opened via link (with opener)
+test('timeline: standalone tab link passes token via opener, BroadcastChannel, and 401/#token= recovery', async ({
+  page,
+  browser,
+}) => {
+  const session = await runFailingScenario(page);
+  const card = page.getByTestId('scenario-card');
+  const link = card.getByTestId('scenario-timeline');
+  await expect(link).toHaveAttribute('href', new RegExp(`%2Fapi%2Ftimeline%2F${session}&`), {
+    timeout: RUN_TIMEOUT,
+  });
+  await expect(link).toHaveText('時間の軸');
+  const href = (await link.getAttribute('href')) ?? '';
+  expect(href).toMatch(/^timeline\/\?src=%2Fapi%2Ftimeline%2F[^&]+&lang=ja$/);
+  expect(href).not.toContain(server.token);
+
+  // Standalone tab opened via link (with opener)
   const opened = page.context().waitForEvent('page');
   await link.click();
   const tab = await opened;
@@ -114,7 +124,7 @@ test('timeline: failed scenario auto-expands inline element (dialog + Escape lay
   expect(problems).toEqual([]);
   await tab.close();
 
-  // 3. New tab in same BrowserContext WITHOUT opener obtains token via BroadcastChannel
+  // New tab in same BrowserContext WITHOUT opener obtains token via BroadcastChannel
   const noOpener = await page.context().newPage();
   try {
     await noOpener.goto(new URL(href, base).href);
@@ -126,7 +136,7 @@ test('timeline: failed scenario auto-expands inline element (dialog + Escape lay
     await noOpener.close();
   }
 
-  // 4. Separate BrowserContext (no token) gets HTTP 401 guidance, then recovers on #token= hash
+  // Separate BrowserContext (no token) gets HTTP 401 guidance, then recovers on #token= hash
   const stranger = await browser.newContext({ locale: 'ja-JP' });
   try {
     const alone = await stranger.newPage();

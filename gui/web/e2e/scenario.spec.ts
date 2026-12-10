@@ -12,6 +12,7 @@ import {
   inSync,
   openAdvancedOptions,
   press,
+  selectOption,
   selectRunTab,
   stopButton,
 } from './support/run-page';
@@ -95,13 +96,16 @@ async function chooseScenario(page: Page, scenario: string) {
   await inSync(page);
   const config = page.getByRole('combobox', { name: '構成ファイル' });
   await expect(config).toBeEnabled();
-  await config.click();
-  await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
+  await selectOption(page, config, 'simulation.yaml', { exact: true });
   const checked = page.waitForResponse(
     (r) => r.url().endsWith('/api/check') && r.request().postDataJSON().scenario === scenario,
   );
-  await page.getByRole('combobox', { name: 'シナリオ' }).click();
-  await page.getByRole('option', { name: scenario.split('/').pop(), exact: true }).click();
+  await selectOption(
+    page,
+    page.getByRole('combobox', { name: 'シナリオ' }),
+    scenario.split('/').pop()!,
+    { exact: true },
+  );
   await checked;
   await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-scenario')).toContainText(scenario);
@@ -118,9 +122,7 @@ async function startOnPage(page: Page) {
   expect((await response).status()).toBe(200);
 }
 
-test('runs passing scenario (default no-handover) and failing scenario with step breakdown', async ({
-  page,
-}) => {
+test('runs passing scenario with default no-handover', async ({ page }) => {
   await chooseScenario(page, 'scenarios/throttle.yaml');
   await expect(page.getByTestId('after-scenario-stop')).toHaveClass(/mat-mdc-radio-checked/);
   const runReq = page.waitForRequest((r) => r.url().endsWith('/api/run') && r.method() === 'POST');
@@ -136,9 +138,12 @@ test('runs passing scenario (default no-handover) and failing scenario with step
   await expect(card.getByTestId('scenario-step')).toHaveCount(3);
   await expect(page.getByTestId('result-card')).toContainText('シナリオが終わった');
   await expect(page.getByTestId('scenario-handover')).toHaveCount(0);
+});
 
+test('runs failing scenario with step breakdown', async ({ page }) => {
   await chooseScenario(page, 'scenarios/fails.yaml');
   await startOnPage(page);
+  const card = page.getByTestId('scenario-card');
   await expect(card.getByTestId('scenario-outcome')).toHaveText(/シナリオは失敗しました/, {
     timeout: RUN_TIMEOUT,
   });
@@ -221,7 +226,7 @@ test('saves the writes of a run as a scenario YAML (mid-run without end_ms and p
   expect(endText).not.toContain('hold_for_ms:');
 });
 
-test('handover disables stop_at_ms, pauses at end at speed=max, unlocks manual write + step, and skips handover on failed/interrupted runs', async ({
+test('handover disables stop_at_ms, pauses at end at speed=max, and unlocks manual write + step', async ({
   page,
 }) => {
   await page.goto(`${target.base}#token=${target.token}`);
@@ -229,10 +234,17 @@ test('handover disables stop_at_ms, pauses at end at speed=max, unlocks manual w
   await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
 
-  await page.getByRole('combobox', { name: '構成ファイル' }).click();
-  await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
-  await page.getByRole('combobox', { name: 'シナリオ' }).click();
-  await page.getByRole('option', { name: 'throttle.yaml', exact: true }).click();
+  await selectOption(
+    page,
+    page.getByRole('combobox', { name: '構成ファイル' }),
+    'simulation.yaml',
+    {
+      exact: true,
+    },
+  );
+  await selectOption(page, page.getByRole('combobox', { name: 'シナリオ' }), 'throttle.yaml', {
+    exact: true,
+  });
   await expect(page.getByTestId('after-scenario')).toBeVisible();
 
   const pauseCheck = page.waitForRequest(
@@ -294,8 +306,9 @@ test('handover disables stop_at_ms, pauses at end at speed=max, unlocks manual w
   await selectRunTab(page, 'overview');
   await expect(page.getByTestId('result-card')).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect(page.getByTestId('scenario-handover')).toHaveCount(0);
+});
 
-  // Failed scenario with after_scenario=pause never shows handover
+test('failed scenario with after_scenario=pause skips handover', async ({ page }) => {
   await chooseScenario(page, 'scenarios/fails.yaml');
   await page.getByTestId('after-scenario-pause').click();
   await startOnPage(page);

@@ -1,36 +1,51 @@
 // CAN 保存済み `.canlog` からの Vector ASC (`.asc`) 実サーバーダウンロード・J1939 フィルター保護・ローカルタイムライン無効化の E2E 試験。
 // 422 エラー・欠落/変換損失警告の表示分岐は gui/web/src/app/can/can-{export-panel,page-codecs-export}.spec.ts で担保する。
+import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, test } from './support/gui-test';
 import { CONFIGS, GuiServer, REPLAY_LAUNCHER, launchGuiServer } from './support/gui-server';
 import { RUN_TIMEOUT } from './support/run-page';
+import { scaled } from './support/timeouts';
 
-test('exports real .canlog as ASC directly on /can, filters by bus/time with J1939 carryover guard on ?timeline=, and disables export for local inline timelines', async ({
-  page,
-}) => {
-  test.skip(test.info().project.name !== 'static', 'runs against built static server');
-  const server: GuiServer = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    config: join(CONFIGS, 'simulation.yaml'),
-    env: { REPLAY_TICK_MS: '10', REPLAY_WRITE_CANLOG: '1' },
-    port: 0,
+test.describe('GUI ASC export from saved .canlog recordings (shared server)', () => {
+  test.describe.configure({ mode: 'serial' });
+
+  let server: GuiServer;
+  let origin: string;
+
+  const authHeaders = () => ({
+    Authorization: `Bearer ${server.token}`,
+    Origin: origin,
+    'Content-Type': 'application/json',
   });
-  try {
-    const origin = new URL(server.url).origin;
-    const authHeaders = {
-      Authorization: `Bearer ${server.token}`,
-      Origin: origin,
-      'Content-Type': 'application/json',
-    };
 
-    // 1. Open /can directly (live mode, no ?timeline=) and run a scenario with record_can=true
+  test.beforeAll(async () => {
+    test.skip(test.info().project.name !== 'static', 'runs against built static server');
+    server = await launchGuiServer({
+      launcher: REPLAY_LAUNCHER,
+      root: CONFIGS,
+      config: join(CONFIGS, 'simulation.yaml'),
+      env: { REPLAY_TICK_MS: '10', REPLAY_WRITE_CANLOG: '1' },
+      port: 0,
+    });
+    origin = new URL(server.url).origin;
+  });
+
+  test.afterAll(async () => {
+    await server?.stop();
+  });
+
+  test('exports real .canlog as ASC directly on /can after a recorded run ends', async ({
+    page,
+  }) => {
     await page.goto(`${origin}/can#token=${server.token}`);
+    await expect(page.getByTestId('can-banner-unattached')).toBeVisible({
+      timeout: scaled(10_000),
+    });
     await expect(page.getByTestId('can-export-toggle')).toBeDisabled({ timeout: RUN_TIMEOUT });
 
     const startRes = await page.request.post(`${origin}/api/run`, {
-      headers: authHeaders,
+      headers: authHeaders(),
       data: {
         file: 'simulation.yaml',
         scenario: 'scenarios/throttle.yaml',
@@ -40,7 +55,6 @@ test('exports real .canlog as ASC directly on /can, filters by bus/time with J19
     expect(startRes.status(), await startRes.text()).toBe(200);
     const { run_id: runId } = (await startRes.json()) as { run_id: string };
 
-    // Once ended with a verified .canlog sidecar, /can enables ASC export directly without ?timeline=
     await expect(page.getByTestId('can-export-toggle')).toBeEnabled({ timeout: RUN_TIMEOUT });
     expect(page.url()).not.toContain('timeline=');
 
@@ -63,8 +77,39 @@ test('exports real .canlog as ASC directly on /can, filters by bus/time with J19
     await expect(page.getByTestId('can-export-written')).toHaveText('4');
     await expect(page.getByTestId('can-export-source-gaps-ok')).toBeVisible();
     await expect(page.getByTestId('can-export-conversion-ok')).toBeVisible();
+  });
 
-    // 2. Open ?timeline=...&mode=j1939, activate J1939 PGN filter -> carryover guard active, export bus+time-filtered ASC
+  test('filters saved .canlog ASC export by bus/time with J1939 carryover guard on ?timeline=', async ({
+    page,
+  }) => {
+    const startRes = await page.request.post(`${origin}/api/run`, {
+      headers: authHeaders(),
+      data: {
+        file: 'simulation.yaml',
+        scenario: 'scenarios/throttle.yaml',
+        record_can: true,
+      },
+    });
+    expect(startRes.status(), await startRes.text()).toBe(200);
+    const { run_id: runId } = (await startRes.json()) as { run_id: string };
+
+    await expect
+      .poll(
+        async () => {
+          const sRes = await page.request.get(`${origin}/api/session`, {
+            headers: { Authorization: `Bearer ${server.token}` },
+          });
+          const sJson = (await sRes.json()) as {
+            session?: { id?: string; state?: string; timeline_url?: string | null } | null;
+          };
+          return sJson.session?.id === runId && sJson.session.state === 'ended'
+            ? (sJson.session.timeline_url ?? null)
+            : null;
+        },
+        { timeout: RUN_TIMEOUT },
+      )
+      .toBe(`api/timeline/${runId}`);
+
     await page.goto(
       `${origin}/can?timeline=api/timeline/${runId}&mode=j1939#token=${server.token}`,
     );
@@ -89,8 +134,12 @@ test('exports real .canlog as ASC directly on /can, filters by bus/time with J19
     expect(filtAsc).toContain('18EBFF00x');
     expect(filtAsc).not.toContain('DE AD BE EF');
     await expect(page.getByTestId('can-export-written')).toHaveText('3');
+  });
 
-    // 3. Loading a local inline .timeline.json disables ASC export button & closes panel
+  test('disables ASC export when loading a local inline .timeline.json', async ({ page }) => {
+    await page.goto(`${origin}/can#token=${server.token}`);
+    await expect(page.getByRole('heading', { level: 1, name: 'CAN モニター' })).toBeVisible();
+
     const localTimeline = {
       vehicle_sil_timeline: 2,
       file: 'simulation.yaml',
@@ -110,7 +159,5 @@ test('exports real .canlog as ASC directly on /can, filters by bus/time with J19
     await expect(page.getByTestId('can-replay-banner')).toContainText('Local Inline');
     await expect(page.getByTestId('can-export-toggle')).toBeDisabled();
     await expect(page.getByTestId('can-export-panel')).toHaveCount(0);
-  } finally {
-    await server.stop();
-  }
+  });
 });
