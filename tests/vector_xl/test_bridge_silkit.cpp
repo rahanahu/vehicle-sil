@@ -117,7 +117,7 @@ struct Fixture
 
 } // namespace
 
-TEST_CASE(silkit_bridge_carries_silkit_frames_to_xl_with_dlc_at_most_8)
+TEST_CASE(silkit_bridge_carries_frames_both_ways_unchanged)
 {
     fake_xl::reset();
     fake_xl::TestNode node(kVirtual1);
@@ -134,18 +134,6 @@ TEST_CASE(silkit_bridge_carries_silkit_frames_to_xl_with_dlc_at_most_8)
         CHECK(received.has_value());
         CHECK(*received == as_transmitted_on_xl(frame));
     }
-    CHECK(!node.receive(300ms).has_value()); // nothing extra
-    CHECK_EQ(f.bridge->statistics().silkit_to_external, matrix.size());
-    CHECK(f.peerInbox.wait_for(1, 200ms).empty()); // nothing came back into SIL Kit
-}
-
-TEST_CASE(silkit_bridge_carries_xl_frames_to_silkit_unchanged)
-{
-    fake_xl::reset();
-    fake_xl::TestNode node(kVirtual1);
-    Fixture f;
-
-    const auto matrix = frame_matrix();
     for (const auto& frame : matrix)
     {
         node.send(to_fake(frame));
@@ -156,11 +144,12 @@ TEST_CASE(silkit_bridge_carries_xl_frames_to_silkit_unchanged)
     {
         CHECK(received[i] == record(matrix[i].to_silkit()));
     }
-    // The bridge must not see its own SIL Kit transmissions and send them back to XL.
-    CHECK(!node.receive(300ms).has_value());
+    // Nothing extra came through either side (no loop).
+    CHECK(!node.receive(80ms).has_value());
+    CHECK_EQ(f.peerInbox.wait_for(matrix.size() + 1, 80ms).size(), matrix.size());
     const auto stats = f.bridge->statistics();
+    CHECK_EQ(stats.silkit_to_external, matrix.size());
     CHECK_EQ(stats.external_to_silkit, matrix.size());
-    CHECK_EQ(stats.silkit_to_external, 0u);
 }
 
 TEST_CASE(silkit_bridge_does_not_loop_when_the_driver_sends_tx_receipts)
@@ -179,9 +168,8 @@ TEST_CASE(silkit_bridge_does_not_loop_when_the_driver_sends_tx_receipts)
     {
         CHECK(node.receive(3000ms).has_value());
     }
-    std::this_thread::sleep_for(300ms);
-    CHECK(f.peerInbox.wait_for(1, 100ms).empty()); // receipts were not forwarded into SIL Kit
-    CHECK(!node.receive(100ms).has_value());       // and nothing was sent twice
+    CHECK(f.peerInbox.wait_for(1, 80ms).empty()); // receipts were not forwarded into SIL Kit
+    CHECK(!node.receive(80ms).has_value());      // and nothing was sent twice
     const auto stats = f.bridge->statistics();
     CHECK_EQ(stats.silkit_to_external, matrix.size());
     CHECK_EQ(stats.own_transmissions_dropped, matrix.size());

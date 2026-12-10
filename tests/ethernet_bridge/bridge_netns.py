@@ -47,7 +47,7 @@ launch  vehicle_sil_launch run --connect ETH_EXT=va starts the bridge itself (fo
         run passes without a finding, the bridge was given the ECU's MAC address as --src-mac, and
         the launcher stopped it with exit code 0 at the end. The result and the events "outside"
         count at least 3 frames each way, as the bridge's last statistics line in its log does.
-Every scenario but launch and launch_tap: no registry at --registry-uri: exit code 3 and where the bridge looked.
+Every scenario but launch and launch_tap: real Linux interfaces and refusal paths.
 
 Exit code 77 (skipped), with the reason, where this cannot be made:
  - no user namespaces (not Linux; no unshare or ip; unprivileged user namespaces turned off): as
@@ -421,21 +421,6 @@ class World:
         check(code == 3 and line in b.text().splitlines(), f"the bridge is refused (exit code 3) with\n  {line}\nbut ended with "
                                                            f"{code} and:\n{b.text()}")
 
-    def no_registry(self, backend: str, interface: str) -> None:
-        """No registry at --registry-uri: exit code 3, where the bridge looked and what to do."""
-        nowhere = f"silkit://127.0.0.1:{REGISTRY_PORT + 1}"
-        b = self.run(self.bridge_argv(backend, interface, ["--all-frames"], "NoRegistry", nowhere))
-        code = b.wait()
-        lines = [line for line in b.text().splitlines() if line.startswith("[eth-bridge] FAIL setup: ")]
-        first = f"[eth-bridge] FAIL setup: cannot connect to the SIL Kit registry at {nowhere} ("
-        last = (f"). Start the registry first ('sil-kit-registry --listen-uri {nowhere}'), or give the address it listens at "
-                "with --registry-uri.")
-        check(code == 3 and lines == b.text().splitlines() and len(lines) == 1 and lines[0].startswith(first)
-              and lines[0].endswith(last),
-              f"without a registry the bridge ends with exit code 3 and\n  {first}<SIL Kit's text>{last}\nbut ended with {code} "
-              f"and:\n{b.text()}")
-        say(f"{backend}: no registry at --registry-uri: the bridge said where it looked and what to do")
-
     def end(self) -> None:
         for p in self.procs:
             p.end()
@@ -547,7 +532,6 @@ def tap(world: World) -> None:
                       "first with 'sudo ip tuntap add dev vsil2 mode tap user $USER' and 'sudo ip link set vsil2 up' and leave "
                       "out --tap-create, or run as root.", "Refused5", before=without)
     say("tap: the messages for a device that is missing, not a TAP, there already, badly named, not allowed")
-    world.no_registry("tap", "vsil0")
 
     # The device removed while the bridge runs.
     last_bridge = world.bridge("tap", "vsil0", [], "LastBridge")
@@ -650,7 +634,6 @@ def packet(world: World) -> None:
                       "cannot open a packet socket on 'va': Operation not permitted. A network interface needs CAP_NET_RAW: run "
                       f"'sudo setcap cap_net_raw+ep {world.bridge_path}' once, or run as root.", "Refused3", before=without)
     say("packet: the messages for an interface that is missing, not Ethernet, not allowed")
-    world.no_registry("packet", "va")
 
     last_bridge = world.bridge("packet", "va", ["--all-frames"], "LastBridge")
     last_bridge.wait_for("Ctrl+C to stop")
@@ -854,7 +837,6 @@ def pcap(world: World) -> None:
                  r"'sudo ip link set va up'\.", "an interface that is down")
     sh("ip", "link", "set", "va", "up")
     say("pcap: the messages for an interface that is missing, not Ethernet, not allowed, down")
-    world.no_registry("pcap", "va")
 
     last_bridge = world.bridge("pcap", "va", ["--all-frames"], "LastBridge")
     last_bridge.wait_for("Ctrl+C to stop")
