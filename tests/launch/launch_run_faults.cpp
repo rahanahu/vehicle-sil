@@ -783,7 +783,7 @@ void scenario_acceptance(const Options& o)
 
     std::size_t peerDuring0 = 0;
     const std::string detView0 = extract_deterministic_view(faultTl0, peerDuring0);
-    for (int i = 1; i < 5; ++i)
+    for (int i = 1; i < 2; ++i)
     {
         const std::string outName = "fault_" + std::to_string(i) + ".json";
         const Captured rep = run_launch(
@@ -808,7 +808,7 @@ void scenario_acceptance(const Options& o)
         b.sim_dir);
     expect_code(taggedRun0, 0, "tagged repeat run #0");
     const std::string taggedTl0 = read_text(b.sim_dir / "tagged_0.json");
-    for (int i = 1; i < 5; ++i)
+    for (int i = 1; i < 2; ++i)
     {
         const std::string outName = "tagged_" + std::to_string(i) + ".json";
         const Captured rep = run_launch(

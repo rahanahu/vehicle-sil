@@ -317,7 +317,9 @@ void manual_frozen(const Options& o)
         // stepping depends on how far it got (logged), and both must end on the stop.
         // No stop_at_ms: if Late got to its first steps before it was frozen, the simulation must not
         // end before the stop command.
-        const fs::path dir = hand_dir(o, "frozen", hand_config(o, "# run-option --participant-stop-timeout-ms 1000\n", late_participant(o)),
+        const std::string stop_timeout = "# run-option --participant-stop-timeout-ms " +
+                                         std::to_string(scaled_timeout(250ms).count()) + "\n";
+        const fs::path dir = hand_dir(o, "frozen", hand_config(o, stop_timeout, late_participant(o)),
                                       {{"Auto", ""}, {"Hand", ""}, {"Late", ""}});
         Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"});
         const std::string hand = live.wait_for({"\"name\":\"Hand\"", "\"state\":\"manual\""});
@@ -327,7 +329,7 @@ void manual_frozen(const Options& o)
         ByHand lateByHand(json_text(lateEvent, "command_line"), json_text(lateEvent, "working_directory"));
         live.wait_for({"\"name\":\"Late\"", "\"state\":\"joined\""});
         lateByHand.freeze();
-        std::this_thread::sleep_for(500ms);
+        std::this_thread::sleep_for(150ms);
         const bool runningBeforeStop = !events_with(live.lines(), {"\"phase\":\"running\""}).empty();
         live.write("{\"command\":\"stop\"}\n");
         const auto [status, lines] = live.finish_unchecked(60s);
@@ -364,7 +366,9 @@ void manual_frozen(const Options& o)
         // ended: an error, so the stopped run failed), and the launcher closes its connection to it
         // (on Windows a TCP connection: closing a local-domain socket to a process that stands
         // still may never return there, docs/dependencies.md).
-        const fs::path dir = hand_dir(o, "frozen_running", hand_config(o, "# run-option --participant-stop-timeout-ms 1000\n", late_participant(o)),
+        const std::string stop_timeout = "# run-option --participant-stop-timeout-ms " +
+                                         std::to_string(scaled_timeout(250ms).count()) + "\n";
+        const fs::path dir = hand_dir(o, "frozen_running", hand_config(o, stop_timeout, late_participant(o)),
                                       {{"Auto", ""}, {"Hand", ""}, {"Late", ""}});
         Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"});
         const std::string hand = live.wait_for({"\"name\":\"Hand\"", "\"state\":\"manual\""});
@@ -373,9 +377,9 @@ void manual_frozen(const Options& o)
         live.wait_for({"\"name\":\"Hand\"", "\"state\":\"joined\""});
         ByHand lateByHand(json_text(lateEvent, "command_line"), json_text(lateEvent, "working_directory"));
         live.wait_for({"\"phase\":\"running\""});
-        std::this_thread::sleep_for(300ms);
+        live.wait_for({"\"event\":\"time\""});
         lateByHand.freeze();
-        std::this_thread::sleep_for(500ms);
+        std::this_thread::sleep_for(150ms);
         live.write("{\"command\":\"stop\"}\n");
         const auto [status, lines] = live.finish_unchecked(60s);
         lateByHand.thaw();
@@ -394,25 +398,30 @@ void manual_frozen(const Options& o)
 void manual_thawed(const Options& o)
 {
     {
-        // Frozen for 3 s after it joined, before the first step (Late cannot join while it is), then
-        // going on: the run passes. Whether its variables can be used is logged (its control link
-        // at the start).
+        // Frozen after it joined, before the first step (Late cannot start while it is), across a
+        // full launcher heartbeat, then thawed: the run passes. Whether its variables can be used
+        // is logged (its control link at the start).
         const fs::path dir = hand_dir(o, "thawed", hand_config(o, "# run-option --stop-at-ms 200\n", late_participant(o)), {{"Auto", ""}, {"Hand", "variables"}, {"Late", ""}});
         Live live(o, dir, {"serve", "--once", "sim.yaml"});
         const std::string hand = live.wait_for({"\"name\":\"Hand\"", "\"state\":\"manual\""});
         const std::string lateEvent = live.wait_for({"\"name\":\"Late\"", "\"state\":\"manual\""});
         ByHand byHand(json_text(hand, "command_line"), json_text(hand, "working_directory"));
         live.wait_for({"\"name\":\"Hand\"", "\"state\":\"joined\""});
+        const std::size_t heartbeats_before = events_with(live.lines(), {"\"event\":\"heartbeat\""}).size();
         byHand.freeze();
         ByHand lateByHand(json_text(lateEvent, "command_line"), json_text(lateEvent, "working_directory"));
-        std::this_thread::sleep_for(3000ms);
+        // Wait for a post-freeze heartbeat (~1 s) to prove the launcher stayed waiting while Hand
+        // was frozen and Late was launched, before thawing Hand.
+        live.wait_for_count({"\"event\":\"heartbeat\""}, heartbeats_before + 1);
+        require(events_with(live.lines(), {"\"phase\":\"running\""}).empty(),
+                "the simulation did not start while Hand was frozen");
         byHand.thaw();
         const auto [status, lines] = live.finish();
         require(status && status->code == 0, "a participant frozen before the first step and thawed: the run passes:\n" +
                                                  lines.back());
         const auto links = events_with(lines, {"\"event\":\"control_link\"", "\"name\":\"Hand\""});
         require(links.size() == 1, "one control_link of Hand");
-        log("RESULT the control link of Hand, frozen for 3 s before the start: " + links.front());
+        log("RESULT the control link of Hand, frozen across a heartbeat before the start: " + links.front());
         require(byHand.wait(30s).has_value() && lateByHand.wait(30s).has_value(), "Hand and Late have ended");
     }
 }
@@ -447,14 +456,14 @@ void manual_timeout(const Options& o)
     {
         // --timeout-ms counts from when the launcher began to wait: Late never comes.
         const fs::path dir = hand_dir(o, "timeout", hand_config(o, "", late_participant(o)), {{"Auto", ""}, {"Hand", ""}, {"Late", ""}});
-        Live live(o, dir, {"run", "--timeout-ms", "3000", "sim.yaml"});
+        Live live(o, dir, {"run", "--timeout-ms", "1500", "sim.yaml"});
         const std::string err = live.wait_for_error([](const std::string& text) { return !hand_command(text, "Hand").line.empty(); });
         const HandCommand hand = hand_command(err, "Hand");
         ByHand byHand(hand.line, hand.directory);
         const auto [status, out] = live.finish_unchecked(60s);
         require(status && status->code == 1, "--timeout-ms ends a run that waits for a participant started by hand:\n" +
                                                  out_of(out) + "--- stderr ---\n" + live.err());
-        require(contains(out_of(out), "error: sim.yaml: the simulation did not start within 3000 ms of wall-clock time "
+        require(contains(out_of(out), "error: sim.yaml: the simulation did not start within 1500 ms of wall-clock time "
                                       "(--timeout-ms"),
                 "the timeout finding:\n" + out_of(out));
         require(contains(out_of(out), "Late (manual) has not joined"), "the finding names Late:\n" + out_of(out));
@@ -552,9 +561,9 @@ void manual_stranger(const Options& o)
     const std::string uri = hand.line.substr(uriAt + 15, hand.line.find(' ', uriAt + 15) - uriAt - 15);
     ByHand sender("\"" + shown_path(o.test_ecu) + "\" --autonomous Sender " + uri, hand.directory);
     const fs::path running = fs::path(hand.directory) / "Sender.running";
-    for (int i = 0; i < 300 && !fs::exists(running); ++i)
+    for (int i = 0; i < 3000 && !fs::exists(running); ++i)
     {
-        std::this_thread::sleep_for(100ms);
+        std::this_thread::sleep_for(10ms);
     }
     require(fs::exists(running), "the autonomous participant Sender runs");
     std::string mistyped = hand.line;
@@ -567,8 +576,8 @@ void manual_stranger(const Options& o)
                              "participants of the file get; start it with the name the file gives it (--name)\n";
     const std::string told = live.wait_for_error([&](const std::string& text) { return contains(text, line); });
     require(contains(told, line), "the launcher names the stranger:\n" + told);
-    // The launcher looks again meanwhile (several times): it has said it once.
-    std::this_thread::sleep_for(1500ms);
+    // The launcher looks again meanwhile (~10 watch ticks): it has said it once.
+    std::this_thread::sleep_for(500ms);
     ByHand byHand(hand.line, hand.directory);
     const auto [status, out] = live.finish_unchecked();
     // When the virtual time stands still, whether the stranger still runs tells whether the others

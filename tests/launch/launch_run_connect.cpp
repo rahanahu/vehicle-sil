@@ -305,7 +305,7 @@ void connect_roundtrip(const Options& base)
     const Options o = connect_options(base);
     // Long enough for a statistics line of the bridges while the frames go (once a second): on Windows
     // the launcher may have to end them, and then their last one is what run has.
-    const fs::path dir = connect_dir(o, "roundtrip", "# run-option --stop-at-ms 2500\n", talker(o), {{"Talker", "talk CAN"}});
+    const fs::path dir = connect_dir(o, "roundtrip", "# run-option --stop-at-ms 1400\n", talker(o), {{"Talker", "talk CAN"}});
     const Captured run = launch(o, {"serve", "--once", "--speed", "1", "--strict", "--log-dir", "logs", "--connect", "ETH_EXT=fake0",
                                     "--connect", "CAN=virtual:1", "sim.yaml"},
                                 dir);
@@ -393,16 +393,16 @@ void connect_no_adapter(const Options& base)
     }
 }
 
-/// connect_bus_off: the CAN controller goes bus off one second after the bridge started and stays
-/// so. The run is short of the 30 s that stop it: it goes on to its end, says the change in a line,
-/// and ends with the warning outside-bus-off (the bus-off that is still on counts to the end);
-/// --strict would fail on it.
+/// connect_bus_off: the CAN controller goes bus off shortly after the bridge starts and stays
+/// so. The run is short of the 30 s that stop it (30 s boundary covered in tests/runner/test_run_outside.cpp):
+/// it goes on to its end, says the change in a line, and ends with the warning outside-bus-off
+/// (the bus-off that is still on counts to the end); --strict would fail on it.
 void connect_bus_off(const Options& base)
 {
     const Options o = connect_options(base);
     set_environment("VEHICLE_SIL_FAKE_XL_ECHO", "0");
-    set_environment("VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS", "1000");
-    const fs::path dir = connect_dir(o, "bus_off", "# run-option --stop-at-ms 4500\n", talker(o), {{"Talker", "talk CAN"}});
+    set_environment("VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS", "300");
+    const fs::path dir = connect_dir(o, "bus_off", "# run-option --stop-at-ms 1500\n", talker(o), {{"Talker", "talk CAN"}});
     const Captured run = launch(o, {"serve", "--once", "--speed", "1", "--log-dir", "logs", "--connect", "CAN=virtual:1", "sim.yaml"}, dir);
     set_environment("VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS", "");
     const std::vector<std::string> lines = check_events(run.standard_output);
@@ -426,50 +426,12 @@ void connect_bus_off(const Options& base)
             "a state event with the bridge and condition ok before it:\n" + out_of(lines));
 }
 
-/// connect_bus_off_lost: the CAN controller is bus off from the start and stays so (the bridge has
-/// no --bitrate, so it does not restart it). The launcher waits 30 s, the real time, and then
-/// aborts the run as for a bridge that ended: the error connect-lost with "bus off for 30 s", exit
-/// code 1, the simulation aborted, and the ECUs ended.
-void connect_bus_off_lost(const Options& base)
-{
-    const Options o = connect_options(base);
-    set_environment("VEHICLE_SIL_FAKE_XL_ECHO", "0");
-    set_environment("VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS", "0");
-    const fs::path dir = connect_dir(o, "bus_off_lost", "# run-option --stop-at-ms 300000\n", talker(o), {{"Talker", "talk CAN"}});
-    const std::string timeout = std::to_string(scaled_timeout(120s).count());
-    const auto began = std::chrono::steady_clock::now();
-    const Captured run = launch(o, {"serve", "--once", "--speed", "1", "--timeout-ms", timeout, "--connect", "ETH_EXT=fake0",
-                          "--connect", "CAN=virtual:1", "sim.yaml"}, dir);
-    const auto took = std::chrono::steady_clock::now() - began;
-    set_environment("VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS", "");
-    const std::vector<std::string> lines = check_events(run.standard_output);
-    expect_code(run, 1, "run --connect whose bus stays off");
-    require(took >= 30s && took < 30s + scaled_timeout(30s), "the run was aborted after 30 s, not before and not much later: " +
-                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()) + " ms\n" + out_of(lines));
-    const std::string lost = finding_in(lines, "connect-lost");
-    require(contains(lost, "network 'CAN': the connection to the real bus (virtual:1) was lost while the simulation was running: "
-                           "bridge.CAN reported bus off for 30 s") &&
-                contains(lost, "\"severity\":\"error\""),
-            "the finding connect-lost:\n" + out_of(lines));
-    require(contains(lines.back(), "\"simulation\":\"aborted\"") && contains(lines.back(), "\"result\":\"failed\""),
-            "the simulation was aborted:\n" + lines.back());
-    for (const char* code : {"participant-failed", "exit-code", "outside-bus-off"})
-    {
-        require(finding_in(lines, code).empty(), std::string("no finding ") + code + ":\n" + out_of(lines));
-    }
-    for (const char* ecu : {"Pinger", "Talker"})
-    {
-        require(events_with(lines, {std::string("\"name\":\"") + ecu + "\"", "\"state\":\"ended\""}).size() == 1,
-                std::string(ecu) + " ended:\n" + out_of(lines));
-    }
-}
-
 void connect_nothing_received(const Options& base)
 {
     const Options o = connect_options(base);
     // No echo node on the CAN channel; fake1 has no device behind it.
     set_environment("VEHICLE_SIL_FAKE_XL_ECHO", "");
-    const fs::path dir = connect_dir(o, "nothing_received", "# run-option --stop-at-ms 2500\n", talker(o), {{"Talker", "talk CAN"}});
+    const fs::path dir = connect_dir(o, "nothing_received", "# run-option --stop-at-ms 1400\n", talker(o), {{"Talker", "talk CAN"}});
     const std::vector<std::string> args{"--speed", "1", "--strict", "--log-dir", "logs", "--connect", "ETH_EXT=fake1",
                                         "--connect", "CAN=virtual:1", "sim.yaml"};
     std::vector<std::string> withEvents{"serve", "--once"};
@@ -1048,7 +1010,7 @@ void connect_device_shared(const Options& base)
     OutsideBridge outside(o, registry.uri());
     outside.wait_ready();
     {
-        const fs::path dir = connect_dir(o, "device_shared", "# run-option --stop-at-ms 2500\n", talker(o), {{"Talker", "talk CAN"}});
+        const fs::path dir = connect_dir(o, "device_shared", "# run-option --stop-at-ms 500\n", talker(o), {{"Talker", "talk CAN"}});
         const Captured run = launch(o, {"serve", "--once", "--speed", "1", "--log-dir", "logs", "--connect", "CAN=virtual:1", "sim.yaml"}, dir);
         const std::vector<std::string> lines = check_events(run.standard_output);
         expect_code(run, 0, "run --connect on a device that a bridge outside the run uses (a warning)");
@@ -1080,7 +1042,7 @@ void connect_device_shared(const Options& base)
     // A manual participant that has not come: the run waits for it, and has said it by then (from
     // the bridge's first link line, not only when the run is going), once.
     {
-        const fs::path dir = connect_dir(o, "device_shared_manual", "# run-option --stop-at-ms 2500\n", talker(o) + "  - name: Late\n    command: [" + ecu(o) + "]\n",
+        const fs::path dir = connect_dir(o, "device_shared_manual", "# run-option --stop-at-ms 500\n", talker(o) + "  - name: Late\n    command: [" + ecu(o) + "]\n",
                                          {{"Talker", "talk CAN"}});
         Live live(o, dir, {"serve", "--once", "--manual", "Late", "--speed", "1", "--connect", "CAN=virtual:1", "sim.yaml"});
         live.wait_for({"\"event\":\"log\"", "outside: CAN -> virtual:1: also used by another vehicle-sil bridge" + who_text(outside.id())});
@@ -1092,7 +1054,7 @@ void connect_device_shared(const Options& base)
                 "the launcher said it once:\n" + out_of(lines));
     }
     // --strict: an error, and the ECUs are not started.
-    const fs::path dir = connect_dir(o, "device_shared_strict", "# run-option --stop-at-ms 2500\n", talker(o), {{"Talker", "talk CAN"}});
+    const fs::path dir = connect_dir(o, "device_shared_strict", "# run-option --stop-at-ms 500\n", talker(o), {{"Talker", "talk CAN"}});
     const Captured run =
         launch(o, {"serve", "--once", "--strict", "--speed", "1", "--connect", "ETH_EXT=fake0", "--connect", "CAN=virtual:1", "sim.yaml"}, dir);
     const std::vector<std::string> lines = check_events(run.standard_output);
@@ -1120,8 +1082,9 @@ void connect_device_shared(const Options& base)
 /// connect_device_shared_later: a bridge outside the run comes to virtual:1 while a --strict run
 /// goes on. The launcher says it, waits 3 s, the real time (a bridge that another run started and
 /// that ends before its ECUs start must not take this run down), and then aborts the run: the
-/// error outside-device-shared, exit code 1, the simulation aborted. A bridge that is gone again
-/// within the 3 s does not stop the run: the warning, and --strict fails on it at the end.
+/// error outside-device-shared, exit code 1, the simulation aborted. (Clearing within the 3 s grace
+/// window is unit-tested with an injected clock in tests/runner/test_run_outside.cpp, and the warning
+/// path is covered by connect_device_shared.)
 void connect_device_shared_later(const Options& base)
 {
     const Options o = connect_options(base);
@@ -1165,24 +1128,6 @@ void connect_device_shared_later(const Options& base)
                     std::string(ecu) + " ended:\n" + out_of(lines));
         }
     }
-    // Gone again within 3 s: the run is not stopped.
-    const fs::path dir = connect_dir(o, "device_shared_gone", "# run-option --stop-at-ms 4000\n", talker(o), {{"Talker", "talk CAN"}});
-    Live live(o, dir, {"serve", "--once", "--strict", "--speed", "1", "--timeout-ms", timeout, "--connect", "ETH_EXT=fake0",
-                          "--connect", "CAN=virtual:1", "sim.yaml"});
-    live.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
-    {
-        OutsideBridge outside(o, registry.uri());
-        outside.wait_ready();
-        live.wait_for({"\"event\":\"log\"", "outside: CAN -> virtual:1: also used by another vehicle-sil bridge"});
-        // The launcher has recorded the sharing (the line is written when it does): the bridge goes now.
-    }
-    const auto [status, lines] = live.finish();
-    require(status && status->code == 1, "--strict fails on the warning: exit code " + code_text(status) + "\n" + out_of(lines));
-    require(contains(finding_in(lines, "outside-device-shared"), "\"severity\":\"warning\""),
-            "the warning outside-device-shared:\n" + out_of(lines));
-    require(contains(lines.back(), "\"simulation\":\"reached_stop_at\"") && contains(lines.back(), "\"result\":\"failed\"") &&
-                contains(lines.back(), "\"errors\":0,"),
-            "the run went to its end:\n" + lines.back());
 }
 
 /// connect_device_shared_own: two networks of the run on Vector Virtual CAN, which is one bus, and
@@ -1200,7 +1145,7 @@ void connect_device_shared_own(const Options& base)
                                  "# run-option --speed 1\n"
                                  "# run-option --late-tolerance-ms 60000\n"
                                  "registry_uri: silkit://127.0.0.1:0\n"
-                                 "# run-option --stop-at-ms 2500\n"
+                                 "# run-option --stop-at-ms 800\n"
                                  "networks:\n"
                                  "  - name: CAN\n"
                                  "    kind: can\n"
