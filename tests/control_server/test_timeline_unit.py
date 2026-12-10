@@ -2,6 +2,7 @@
 """Unit tests for python/vehicle_sil_control/timeline.py and CLI enhancements (stdlib only, no C++ build)."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import importlib
@@ -25,6 +26,7 @@ if str(_PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(_PYTHON_DIR))
 
 from vehicle_sil_control import Timeline, TimelineError, decode_j1939_id, diff_timelines  # noqa: E402
+from vehicle_sil_control.__main__ import _print_timeline_summary, _print_timeline_window  # noqa: E402
 
 _LAUNCH_FIXTURES_DIR = _REPO_ROOT / "tests" / "launch" / "timeline"
 _GUI_FIXTURES_DIR = _REPO_ROOT / "gui" / "timeline" / "tests" / "fixtures"
@@ -2632,6 +2634,267 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
         tl_anote2 = Timeline.from_dict(v3_anote2)
         self.assertEqual(tl_anote2.first_failure_ms, 100.0)  # step.at_ms, NOT stray 77
         self.assertEqual(tl_anote2.summary()["failures"][0]["conditions"], [])
+
+    def test_availability_roundtrip_query_summary_window_and_validation(self) -> None:
+        raw = _minimal_timeline(
+            scenario={
+                "file": "s.yaml",
+                "name": "avail_check",
+                "status": "failed",
+                "over_at_ms": 150.0,
+                "end_ms": None,
+                "failed_at_ms": 150.0,
+            },
+            recorded_to_ms=200.0,
+            variables=[
+                {"name": "AuxEcu.aux.lever_pos", "participant": "AuxEcu", "type": "real", "watched": True},
+                {"name": "AuxEcu.aux.valve_cmd", "participant": "AuxEcu", "type": "real", "watched": True},
+            ],
+            steps=[
+                {
+                    "index": 1,
+                    "kind": "expect",
+                    "text": "expect AuxEcu.aux.lever_pos availability active",
+                    "status": "failed",
+                    "start_ms": 50.0,
+                    "at_ms": 50.0,
+                    "end_ms": 50.0,
+                    "code": "scenario-failed",
+                    "watch": {
+                        "mode": "at",
+                        "from_ms": 50.0,
+                        "to_ms": None,
+                        "conditions": [
+                            {"variable": "AuxEcu.aux.lever_pos", "compare": [], "availability": "active"}
+                        ],
+                    },
+                    "failure": {
+                        "at_ms": 50.0,
+                        "code": "scenario-failed",
+                        "conditions": [
+                            {
+                                "condition": 0,
+                                "variable": "AuxEcu.aux.lever_pos",
+                                "expected": [],
+                                "actual": None,
+                                "sample_ms": None,
+                                "expected_availability": "active",
+                                "actual_availability": "inactive",
+                                "availability_ms": 40.0,
+                                "availability_since_ms": 40.0,
+                                "availability_reason": "mismatch",
+                            }
+                        ],
+                        "writes": [],
+                        "write": None,
+                    },
+                },
+                {
+                    "index": 2,
+                    "kind": "wait_until",
+                    "text": "wait_until AuxEcu.aux.lever_pos ge 0.5 and availability active",
+                    "status": "failed",
+                    "start_ms": 100.0,
+                    "at_ms": 150.0,
+                    "end_ms": 150.0,
+                    "code": "scenario-timeout",
+                    "watch": {
+                        "mode": "until",
+                        "from_ms": 100.0,
+                        "to_ms": 150.0,
+                        "conditions": [
+                            {
+                                "variable": "AuxEcu.aux.lever_pos",
+                                "compare": [{"op": "ge", "value": 0.5, "tolerance": None}],
+                                "availability": "active",
+                            }
+                        ],
+                    },
+                    "failure": {
+                        "at_ms": 150.0,
+                        "code": "scenario-timeout",
+                        "conditions": [
+                            {
+                                "condition": 0,
+                                "variable": "AuxEcu.aux.lever_pos",
+                                "expected": [{"op": "ge", "value": 0.5, "tolerance": None}],
+                                "actual": 0.8,
+                                "sample_ms": 0.0,
+                                "expected_availability": "active",
+                                "actual_availability": "active",
+                                "availability_ms": 120.0,
+                                "availability_since_ms": 120.0,
+                                "availability_reason": "no_value_since_availability",
+                            }
+                        ],
+                        "writes": [],
+                        "write": None,
+                    },
+                },
+            ],
+            series=[
+                {
+                    "variable": "AuxEcu.aux.lever_pos",
+                    "source": "sampled",
+                    "encoding": "value-changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 1,
+                    "first_ms": 0.0,
+                    "last_ms": 10.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 0.8]],
+                    "availability": [
+                        {"at_ms": 10.0, "state": "unknown"},
+                        {"at_ms": 40.0, "state": "inactive"},
+                        {"at_ms": 120.0, "state": "active"},
+                        {"at_ms": 180.0, "state": None},
+                    ],
+                },
+                {
+                    "variable": "AuxEcu.aux.valve_cmd",
+                    "source": "sampled",
+                    "encoding": "value-changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 1,
+                    "first_ms": 0.0,
+                    "last_ms": 200.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 0.0]],
+                },
+            ],
+            limits={
+                "points_per_series": 100000,
+                "points_total": 1000000,
+                "dropped": [],
+                "availability_per_series": 100000,
+                "availability_total": 1000000,
+                "availability_dropped": [],
+            },
+        )
+
+        tl = Timeline.from_dict(raw)
+        # Roundtrip preserves series[].availability, watch.conditions[].availability, failure.*, and limits.*.
+        rt = tl.to_dict()
+        self.assertEqual(rt["series"][0]["availability"], raw["series"][0]["availability"])
+        self.assertNotIn("availability", rt["series"][1])
+        self.assertEqual(rt["steps"][0]["watch"]["conditions"][0]["availability"], "active")
+        self.assertEqual(rt["steps"][0]["failure"]["conditions"][0]["availability_reason"], "mismatch")
+        self.assertEqual(rt["limits"]["availability_per_series"], 100000)
+        self.assertEqual(rt["limits"]["availability_total"], 1000000)
+        self.assertEqual(rt["limits"]["availability_dropped"], [])
+
+        # availability_at is completely independent of series.last_ms (which is 10.0 here).
+        self.assertIsNone(tl.availability_at("AuxEcu.aux.lever_pos", -1.0))
+        self.assertIsNone(tl.availability_at("AuxEcu.aux.lever_pos", 5.0))
+        self.assertEqual(tl.availability_at("AuxEcu.aux.lever_pos", 10.0), "unknown")
+        self.assertEqual(tl.availability_at("AuxEcu.aux.lever_pos", 39.9), "unknown")
+        self.assertEqual(tl.availability_at("AuxEcu.aux.lever_pos", 40.0), "inactive")
+        self.assertEqual(tl.availability_at("AuxEcu.aux.lever_pos", 150.0), "active")
+        self.assertIsNone(tl.availability_at("AuxEcu.aux.lever_pos", 180.0))
+        self.assertIsNone(tl.availability_at("AuxEcu.aux.lever_pos", 200.0))
+        self.assertIsNone(tl.availability_at("AuxEcu.aux.lever_pos", 200.1))
+        self.assertIsNone(tl.availability_at("AuxEcu.aux.valve_cmd", 50.0))
+
+        # Eviction gaps in limits.availability_dropped (both bounded and open-ended dropped_before_ms=None).
+        evicted_raw = copy.deepcopy(raw)
+        evicted_raw["limits"]["availability_dropped"] = [
+            {
+                "variable": "AuxEcu.aux.lever_pos",
+                "dropped": 5,
+                "dropped_from_ms": 0.0,
+                "dropped_before_ms": 40.0,
+            }
+        ]
+        tl_ev = Timeline.from_dict(evicted_raw)
+        self.assertIsNone(tl_ev.availability_at("AuxEcu.aux.lever_pos", 10.0))
+        self.assertIsNone(tl_ev.availability_at("AuxEcu.aux.lever_pos", 39.5))
+        self.assertEqual(tl_ev.availability_at("AuxEcu.aux.lever_pos", 40.0), "inactive")
+        self.assertTrue(tl_ev.summary()["limits"]["has_drops"])
+        self.assertEqual(len(tl_ev.summary()["limits"]["availability_dropped"]), 1)
+
+        open_ev_raw = copy.deepcopy(raw)
+        open_ev_raw["series"][0]["availability"] = []
+        open_ev_raw["limits"]["availability_dropped"] = [
+            {
+                "variable": "AuxEcu.aux.lever_pos",
+                "dropped": 3,
+                "dropped_from_ms": 20.0,
+                "dropped_before_ms": None,
+            }
+        ]
+        tl_open_ev = Timeline.from_dict(open_ev_raw)
+        self.assertIsNone(tl_open_ev.availability_at("AuxEcu.aux.lever_pos", 25.0))
+        self.assertIsNone(tl_open_ev.availability_at("AuxEcu.aux.lever_pos", 200.0))
+
+        # Summary failure formatting (pure availability + compound).
+        summ = tl.summary()
+        c0 = summ["failures"][0]["conditions"][0]
+        self.assertEqual(c0["expected_text"], "availability active")
+        self.assertEqual(c0["actual_text"], "availability inactive (mismatch)")
+        self.assertEqual(c0["expected_availability"], "active")
+        self.assertEqual(c0["actual_availability"], "inactive")
+        self.assertEqual(c0["availability_ms"], 40.0)
+        self.assertEqual(c0["availability_since_ms"], 40.0)
+        self.assertEqual(c0["availability_reason"], "mismatch")
+
+        c1 = summ["failures"][1]["conditions"][0]
+        self.assertEqual(c1["expected_text"], "ge 0.5 and availability active")
+        self.assertEqual(c1["availability_reason"], "no_value_since_availability")
+
+        # CLI summary never prints "expected None, actual - (sample -)" for pure availability failures.
+        buf_sum = io.StringIO()
+        with contextlib.redirect_stdout(buf_sum):
+            _print_timeline_summary(summ)
+        sum_text = buf_sum.getvalue()
+        self.assertNotIn("expected None", sum_text)
+        self.assertNotIn("actual - (sample -)", sum_text)
+        self.assertIn("expected availability active, actual availability inactive", sum_text)
+        self.assertIn("ge 0.5 and availability active", sum_text)
+        self.assertIn("no_value_since_availability", sum_text)
+
+        # Window query & CLI printing include availability transitions.
+        win = tl.window(from_ms=30.0, to_ms=150.0, variables=["AuxEcu.aux.lever_pos"])
+        s0 = win["series"][0]
+        self.assertEqual(s0["initial_availability"], "unknown")
+        self.assertEqual(
+            s0["availability"],
+            [
+                {"at_ms": 40.0, "state": "inactive"},
+                {"at_ms": 120.0, "state": "active"},
+            ],
+        )
+        self.assertEqual(s0["availability_total"], 2)
+        self.assertFalse(s0["availability_truncated"])
+        buf_win = io.StringIO()
+        with contextlib.redirect_stdout(buf_win):
+            _print_timeline_window(win)
+        win_text = buf_win.getvalue()
+        self.assertIn("availability: initial=unknown (2 transitions)", win_text)
+        self.assertIn("40 ms\tinactive", win_text)
+        self.assertIn("120 ms\tactive", win_text)
+
+        # Strict validation rejects malformed availability fields.
+        bad_cases = [
+            ("watch.availability invalid", lambda d: d["steps"][0]["watch"]["conditions"][0].update(availability="ready")),
+            ("watch.availability null", lambda d: d["steps"][0]["watch"]["conditions"][0].update(availability=None)),
+            ("expected_availability null", lambda d: d["steps"][0]["failure"]["conditions"][0].update(expected_availability=None)),
+            ("actual_availability invalid", lambda d: d["steps"][0]["failure"]["conditions"][0].update(actual_availability="on")),
+            ("availability_ms negative", lambda d: d["steps"][0]["failure"]["conditions"][0].update(availability_ms=-1.0)),
+            ("availability_since_ms bool", lambda d: d["steps"][0]["failure"]["conditions"][0].update(availability_since_ms=True)),
+            ("availability_reason invalid", lambda d: d["steps"][0]["failure"]["conditions"][0].update(availability_reason="unknown_reason")),
+            ("series.availability null", lambda d: d["series"][0].update(availability=None)),
+            ("series.availability unsorted", lambda d: d["series"][0].update(availability=[{"at_ms": 50.0, "state": "active"}, {"at_ms": 20.0, "state": "inactive"}])),
+            ("series.availability bad state", lambda d: d["series"][0].update(availability=[{"at_ms": 0.0, "state": "on"}])),
+            ("limits.availability_per_series bool", lambda d: d["limits"].update(availability_per_series=True)),
+            ("limits.availability_total negative", lambda d: d["limits"].update(availability_total=-1)),
+            ("limits.availability_dropped inverted", lambda d: d["limits"].update(availability_dropped=[{"variable": "AuxEcu.aux.lever_pos", "dropped": 1, "dropped_from_ms": 50.0, "dropped_before_ms": 10.0}])),
+        ]
+        for label, mutate in bad_cases:
+            with self.subTest(bad=label):
+                broken = copy.deepcopy(raw)
+                mutate(broken)
+                with self.assertRaises(TimelineError):
+                    Timeline.from_dict(broken)
 
 
 if __name__ == "__main__":

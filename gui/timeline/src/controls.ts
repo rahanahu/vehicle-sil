@@ -14,7 +14,7 @@ import {
 } from './drawers.ts';
 import {
   callStackFrames,
-  compareText,
+  conditionText,
   fmtMs,
   stepDisplayLine,
   stepFile,
@@ -38,6 +38,7 @@ import {
   stepViewFor,
   valueAt,
 } from './layout.ts';
+import { availabilityAt } from './reader.ts';
 import {
   renderHeader,
   renderParticipants,
@@ -193,7 +194,7 @@ export function renderStepBlock(
                 'li',
                 {},
                 h('code', { text: cond.variable }),
-                ` ${compareText(cond.compare, m.byName.get(cond.variable)?.info, c.t)}`,
+                ` ${conditionText(cond.compare, cond.availability, m.byName.get(cond.variable)?.info, c.t)}`,
               ),
             ),
           ),
@@ -338,12 +339,41 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
       const seenText = compareReadoutText('seen', sv, csv, v.info, compareV.info, c.t);
       if (sentText) parts.push(sentText);
       if (seenText) parts.push(seenText);
+      const hasAfterAvail =
+        Array.isArray(v.sampled?.availability) || Boolean(v.availabilityGaps?.length);
+      const hasBeforeAvail =
+        Array.isArray(compareV.sampled?.availability) || Boolean(compareV.availabilityGaps?.length);
+      if (hasAfterAvail || hasBeforeAvail) {
+        const avAfter = availabilityAt(v.sampled?.availability, at, end, v.availabilityGaps);
+        const avBefore = availabilityAt(
+          compareV.sampled?.availability,
+          at,
+          cRec,
+          compareV.availabilityGaps,
+        );
+        const noneLabel = c.t('readout.availabilityNone');
+        if (avBefore === avAfter) {
+          parts.push(c.t('readout.availability', { state: avAfter ?? noneLabel }));
+        } else {
+          parts.push(
+            c.t('readout.compare', {
+              word: c.t('word.availability'),
+              before: avBefore ?? noneLabel,
+              after: avAfter ?? noneLabel,
+            }),
+          );
+        }
+      }
     } else {
       if (w) parts.push(readoutText('sent', w, v.info, c.t));
       if (sv) parts.push(readoutText('seen', sv, v.info, c.t));
+      if (Array.isArray(v.sampled?.availability) || Boolean(v.availabilityGaps?.length)) {
+        const av = availabilityAt(v.sampled?.availability, at, end, v.availabilityGaps);
+        parts.push(c.t('readout.availability', { state: av ?? c.t('readout.availabilityNone') }));
+      }
     }
     const values = parts.join(' · ');
-    const exp = expectedAt(v, at, sv, c.t);
+    const exp = expectedAt(v, at, sv, c.t, end);
     const full = exp ? (values ? `${values} · ${exp.text}` : exp.text) : values;
     el.title = el.textContent = full;
     hoverValue.textContent = values || (exp ? c.t('mark.noValue') : '—');

@@ -557,6 +557,184 @@ class TimelineDiffCliFormattingTest(unittest.TestCase):
             self.assertIsNone(parsed["scenario_failure_diff"])
             self.assertEqual(parsed["step_diffs"][0]["condition_diffs"][0]["after_actual"], 9.005)
 
+    def test_availability_t5_history_divergence_and_cli_under_python_s(self) -> None:
+        base: dict[str, Any] = {
+            "vehicle_sil_timeline": 3,
+            "file": "simulation.yaml",
+            "recorded_to_ms": 200.0,
+            "scenario": {
+                "file": "scenario.yaml",
+                "name": "t5",
+                "status": "passed",
+                "over_at_ms": 200.0,
+                "end_ms": 200.0,
+            },
+            "variables": [
+                {"name": "AuxEcu.aux.lever_pos", "participant": "AuxEcu", "type": "real", "watched": True},
+            ],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "expect",
+                    "text": "expect AuxEcu.aux.lever_pos availability active",
+                    "status": "passed",
+                    "start_ms": 200.0,
+                    "at_ms": 200.0,
+                    "end_ms": 200.0,
+                }
+            ],
+            "series": [
+                {
+                    "variable": "AuxEcu.aux.lever_pos",
+                    "source": "sampled",
+                    "encoding": "value-changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 1,
+                    "first_ms": 0.0,
+                    "last_ms": 0.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 0.0]],
+                    "availability": [
+                        {"at_ms": 0.0, "state": "unknown"},
+                        {"at_ms": 20.0, "state": "active"},
+                    ],
+                }
+            ],
+            "limits": {
+                "points_per_series": 100000,
+                "points_total": 1000000,
+                "dropped": [],
+                "availability_per_series": 100000,
+                "availability_total": 1000000,
+                "availability_dropped": [],
+            },
+        }
+        after = copy.deepcopy(base)
+        after["series"][0]["availability"] = [
+            {"at_ms": 0.0, "state": "unknown"},
+            {"at_ms": 40.0, "state": "inactive"},
+            {"at_ms": 120.0, "state": "active"},
+        ]
+
+        # Roundtrip preserves series[].availability.
+        self.assertEqual(
+            Timeline.from_dict(base).to_dict()["series"][0]["availability"],
+            base["series"][0]["availability"],
+        )
+
+        # T5: identical step pass times and values, differing intermediate availability transitions.
+        d = diff_timelines(base, after)
+        self.assertFalse(d["identical"])
+        self.assertEqual(d["step_diffs"], [])
+        self.assertEqual(d["variables"]["items"], [])
+        self.assertEqual(
+            d["availability"],
+            {
+                "items": [
+                    {
+                        "variable": "AuxEcu.aux.lever_pos",
+                        "first_divergence_ms": 20.0,
+                        "before_at_first": "active",
+                        "after_at_first": "unknown",
+                        "final_before": "active",
+                        "final_after": "active",
+                        "transitions_before": 2,
+                        "transitions_after": 3,
+                    }
+                ],
+                "total": 1,
+                "limit": 50,
+                "truncated": False,
+            },
+        )
+
+        # Truncation with max_variables=0 still marks identical=False and reports total=1, truncated=True.
+        d_trunc = diff_timelines(base, after, max_variables=0)
+        self.assertFalse(d_trunc["identical"])
+        self.assertEqual(d_trunc["availability"]["items"], [])
+        self.assertEqual(d_trunc["availability"]["total"], 1)
+        self.assertTrue(d_trunc["availability"]["truncated"])
+
+        # Participant / variable filter excludes AuxEcu.aux.lever_pos symmetrically with diff.variables.
+        d_filtered = diff_timelines(base, after, participants=["OtherEcu"])
+        self.assertTrue(d_filtered["identical"])
+        self.assertEqual(d_filtered["availability"]["total"], 0)
+
+        # CLI subprocess under python -S prints availability divergence cleanly.
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "run_a.timeline.json"
+            pa = tmp_path / "run_b.timeline.json"
+            pb.write_text(json.dumps(base), encoding="utf-8")
+            pa.write_text(json.dumps(after), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("availability_diffs (1):", proc.stdout)
+            self.assertIn("AuxEcu.aux.lever_pos", proc.stdout)
+            self.assertIn("first=20 ms (active -> unknown)", proc.stdout)
+            self.assertIn("transitions=2 -> 3", proc.stdout)
+
+    def test_condition_diffs_availability_fields_and_atol_reasons(self) -> None:
+        before: dict[str, Any] = {
+            "vehicle_sil_timeline": 3,
+            "recorded_to_ms": 100.0,
+            "scenario": {"file": "s.yaml", "name": "av", "status": "failed", "failed_at_ms": 100.0},
+            "variables": [],
+            "steps": [
+                {
+                    "index": 1,
+                    "kind": "expect",
+                    "text": "expect AuxEcu.x",
+                    "status": "failed",
+                    "at_ms": 100.0,
+                    "code": "scenario-failed",
+                    "failure": {
+                        "at_ms": 100.0,
+                        "code": "scenario-failed",
+                        "writes": [],
+                        "write": None,
+                        "conditions": [
+                            {
+                                "condition": 0,
+                                "variable": "AuxEcu.x",
+                                "expected": [],
+                                "actual": None,
+                                "sample_ms": None,
+                                "expected_availability": "active",
+                                "actual_availability": "unknown",
+                                "availability_ms": 30.0,
+                                "availability_since_ms": 20.0,
+                                "availability_reason": "mismatch",
+                            }
+                        ],
+                    },
+                }
+            ],
+            "series": [],
+        }
+        after = copy.deepcopy(before)
+        after["steps"][0]["failure"]["conditions"][0]["actual_availability"] = "inactive"
+        after["steps"][0]["failure"]["conditions"][0]["availability_ms"] = 30.005
+
+        data, reasons = _diff_timelines_with_reasons(before, after, atol=0.01)
+        self.assertFalse(data["identical"])
+        cd = data["step_diffs"][0]["condition_diffs"][0]
+        self.assertEqual(cd["before_actual_availability"], "unknown")
+        self.assertEqual(cd["after_actual_availability"], "inactive")
+        self.assertEqual(cd["after_availability_ms"], 30.005)
+        self.assertEqual(reasons.steps[1].condition_fields[0], frozenset({"actual_availability"}))
+
+        text = _capture_print_diff(data, reasons)
+        self.assertIn("actual_availability unknown -> inactive", text)
+        self.assertNotIn("30.005", text)
+
 
 if __name__ == "__main__":
     unittest.main()

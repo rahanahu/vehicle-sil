@@ -1,7 +1,14 @@
 import { formatCanIdHex } from './events-can.ts';
-import { participantOf, readFaults, readTimeline } from './reader.ts';
+import {
+  availabilityAt,
+  availabilityGapsOf,
+  participantOf,
+  readFaults,
+  readTimeline,
+} from './reader.ts';
 import { isNum, isObject } from './types.ts';
 import type {
+  RawAvailabilityEntry,
   RawCanEvidence,
   RawCanEvidenceSignal,
   RawCanFrame,
@@ -15,6 +22,8 @@ import type {
   RawStep,
   RawTimeline,
   ScalarValue,
+  TimelineAvailabilityReason,
+  TimelineAvailabilityState,
   VehicleSilTimelineFault,
 } from './types.ts';
 
@@ -80,6 +89,16 @@ export interface TimelineStepConditionDiff {
   readonly afterActual: ScalarValue;
   readonly beforeSampleMs: number | null;
   readonly afterSampleMs: number | null;
+  readonly beforeExpectedAvailability: TimelineAvailabilityState | null;
+  readonly afterExpectedAvailability: TimelineAvailabilityState | null;
+  readonly beforeActualAvailability: TimelineAvailabilityState | null;
+  readonly afterActualAvailability: TimelineAvailabilityState | null;
+  readonly beforeAvailabilityMs: number | null;
+  readonly afterAvailabilityMs: number | null;
+  readonly beforeAvailabilitySinceMs: number | null;
+  readonly afterAvailabilitySinceMs: number | null;
+  readonly beforeAvailabilityReason: TimelineAvailabilityReason | null;
+  readonly afterAvailabilityReason: TimelineAvailabilityReason | null;
   readonly beforeCompared: RawFailedCompared[] | null;
   readonly afterCompared: RawFailedCompared[] | null;
 }
@@ -176,6 +195,17 @@ export interface TimelineVariableDiff {
   readonly finalAfter: ScalarValue;
 }
 
+export interface TimelineAvailabilityDiff {
+  readonly variable: string;
+  readonly firstDivergenceMs: number;
+  readonly beforeAtFirst: TimelineAvailabilityState | null;
+  readonly afterAtFirst: TimelineAvailabilityState | null;
+  readonly finalBefore: TimelineAvailabilityState | null;
+  readonly finalAfter: TimelineAvailabilityState | null;
+  readonly transitionsBefore: number;
+  readonly transitionsAfter: number;
+}
+
 export interface TimelineEventDiffEntry {
   readonly atMs: number;
   readonly participant: string;
@@ -209,6 +239,12 @@ export interface TimelineDiffResult {
   readonly removedVariables: string[];
   readonly variables: {
     readonly items: TimelineVariableDiff[];
+    readonly total: number;
+    readonly limit: number;
+    readonly truncated: boolean;
+  };
+  readonly availability: {
+    readonly items: TimelineAvailabilityDiff[];
     readonly total: number;
     readonly limit: number;
     readonly truncated: boolean;
@@ -260,6 +296,7 @@ interface DiffSeries {
   readonly appliedLen: number;
   readonly lastMs: number | null;
   readonly droppedGaps: DroppedGap[];
+  readonly availability: RawAvailabilityEntry[] | null;
 }
 
 const f64Buf = new ArrayBuffer(8);
@@ -419,6 +456,7 @@ function parseDiffSeries(doc: RawTimeline): Map<string, DiffSeries> {
       appliedLen,
       lastMs,
       droppedGaps: gapsByKey.get(key) ?? [],
+      availability: Array.isArray(s.availability) ? s.availability : null,
     });
   }
   return out;
@@ -761,6 +799,19 @@ function diffStepConditions(
         afterActual: cb.actual === undefined ? null : cb.actual,
         beforeSampleMs: null,
         afterSampleMs: isNum(cb.sample_ms) ? cb.sample_ms : null,
+        beforeExpectedAvailability: null,
+        afterExpectedAvailability:
+          typeof cb.expected_availability === 'string' ? cb.expected_availability : null,
+        beforeActualAvailability: null,
+        afterActualAvailability:
+          typeof cb.actual_availability === 'string' ? cb.actual_availability : null,
+        beforeAvailabilityMs: null,
+        afterAvailabilityMs: isNum(cb.availability_ms) ? cb.availability_ms : null,
+        beforeAvailabilitySinceMs: null,
+        afterAvailabilitySinceMs: isNum(cb.availability_since_ms) ? cb.availability_since_ms : null,
+        beforeAvailabilityReason: null,
+        afterAvailabilityReason:
+          typeof cb.availability_reason === 'string' ? cb.availability_reason : null,
         beforeCompared: null,
         afterCompared: cmpB,
       });
@@ -779,6 +830,21 @@ function diffStepConditions(
         afterActual: null,
         beforeSampleMs: isNum(ca.sample_ms) ? ca.sample_ms : null,
         afterSampleMs: null,
+        beforeExpectedAvailability:
+          typeof ca.expected_availability === 'string' ? ca.expected_availability : null,
+        afterExpectedAvailability: null,
+        beforeActualAvailability:
+          typeof ca.actual_availability === 'string' ? ca.actual_availability : null,
+        afterActualAvailability: null,
+        beforeAvailabilityMs: isNum(ca.availability_ms) ? ca.availability_ms : null,
+        afterAvailabilityMs: null,
+        beforeAvailabilitySinceMs: isNum(ca.availability_since_ms)
+          ? ca.availability_since_ms
+          : null,
+        afterAvailabilitySinceMs: null,
+        beforeAvailabilityReason:
+          typeof ca.availability_reason === 'string' ? ca.availability_reason : null,
+        afterAvailabilityReason: null,
         beforeCompared: cmpA,
         afterCompared: null,
       });
@@ -791,6 +857,16 @@ function diffStepConditions(
       const actB: ScalarValue = cb.actual === undefined ? null : cb.actual;
       const msA = isNum(ca.sample_ms) ? ca.sample_ms : null;
       const msB = isNum(cb.sample_ms) ? cb.sample_ms : null;
+      const expAvA = typeof ca.expected_availability === 'string' ? ca.expected_availability : null;
+      const expAvB = typeof cb.expected_availability === 'string' ? cb.expected_availability : null;
+      const actAvA = typeof ca.actual_availability === 'string' ? ca.actual_availability : null;
+      const actAvB = typeof cb.actual_availability === 'string' ? cb.actual_availability : null;
+      const avMsA = isNum(ca.availability_ms) ? ca.availability_ms : null;
+      const avMsB = isNum(cb.availability_ms) ? cb.availability_ms : null;
+      const avSinceA = isNum(ca.availability_since_ms) ? ca.availability_since_ms : null;
+      const avSinceB = isNum(cb.availability_since_ms) ? cb.availability_since_ms : null;
+      const avReasonA = typeof ca.availability_reason === 'string' ? ca.availability_reason : null;
+      const avReasonB = typeof cb.availability_reason === 'string' ? cb.availability_reason : null;
       const cmpA = Array.isArray(ca.compared) && ca.compared.length > 0 ? ca.compared : null;
       const cmpB = Array.isArray(cb.compared) && cb.compared.length > 0 ? cb.compared : null;
 
@@ -799,6 +875,11 @@ function diffStepConditions(
         !expectedEqual(expA, expB) ||
         !valuesClose(actA, actB, atol, rtol).isClose ||
         !valuesClose(msA, msB, atol, rtol).isClose ||
+        expAvA !== expAvB ||
+        actAvA !== actAvB ||
+        !valuesClose(avMsA, avMsB, atol, rtol).isClose ||
+        !valuesClose(avSinceA, avSinceB, atol, rtol).isClose ||
+        avReasonA !== avReasonB ||
         !comparedEqual(cmpA, cmpB, atol, rtol);
       if (changed) {
         diffs.push({
@@ -812,6 +893,16 @@ function diffStepConditions(
           afterActual: actB,
           beforeSampleMs: msA,
           afterSampleMs: msB,
+          beforeExpectedAvailability: expAvA,
+          afterExpectedAvailability: expAvB,
+          beforeActualAvailability: actAvA,
+          afterActualAvailability: actAvB,
+          beforeAvailabilityMs: avMsA,
+          afterAvailabilityMs: avMsB,
+          beforeAvailabilitySinceMs: avSinceA,
+          afterAvailabilitySinceMs: avSinceB,
+          beforeAvailabilityReason: avReasonA,
+          afterAvailabilityReason: avReasonB,
           beforeCompared: cmpA !== null ? cloneJson(cmpA) : null,
           afterCompared: cmpB !== null ? cloneJson(cmpB) : null,
         });
@@ -1450,6 +1541,79 @@ export function diffTimelines(
       compareTextAsc(a.source, b.source),
   );
 
+  // I/O availability history comparison over [0, commonEndMs] (symmetric with variable selection).
+  const beforeRecToForAvail = isNum(docA.recorded_to_ms) ? docA.recorded_to_ms : null;
+  const afterRecToForAvail = isNum(docB.recorded_to_ms) ? docB.recorded_to_ms : null;
+  const availDiverged: TimelineAvailabilityDiff[] = [];
+  for (const varName of commonVariables) {
+    const sa = seriesA.get(`${varName}\0sampled`);
+    const sb = seriesB.get(`${varName}\0sampled`);
+    const availA = sa ? sa.availability : null;
+    const availB = sb ? sb.availability : null;
+    if (availA === null && availB === null) continue;
+
+    const gapsA = availabilityGapsOf(docA.limits, varName);
+    const gapsB = availabilityGapsOf(docB.limits, varName);
+    const avTsSet = new Set<number>([0, commonEndMs]);
+    let transitionsBefore = 0;
+    if (availA !== null) {
+      for (const e of availA) {
+        if (e.at_ms >= 0 && e.at_ms <= commonEndMs) {
+          transitionsBefore++;
+          avTsSet.add(e.at_ms);
+        }
+      }
+    }
+    let transitionsAfter = 0;
+    if (availB !== null) {
+      for (const e of availB) {
+        if (e.at_ms >= 0 && e.at_ms <= commonEndMs) {
+          transitionsAfter++;
+          avTsSet.add(e.at_ms);
+        }
+      }
+    }
+    for (const g of gapsA) {
+      if (g.from >= 0 && g.from <= commonEndMs) avTsSet.add(g.from);
+      if (g.before !== null && g.before >= 0 && g.before <= commonEndMs) avTsSet.add(g.before);
+    }
+    for (const g of gapsB) {
+      if (g.from >= 0 && g.from <= commonEndMs) avTsSet.add(g.from);
+      if (g.before !== null && g.before >= 0 && g.before <= commonEndMs) avTsSet.add(g.before);
+    }
+
+    const probeTimes = [...avTsSet].sort((a, b) => a - b);
+    let firstDivMs: number | null = null;
+    let beforeAtFirst: TimelineAvailabilityState | null = null;
+    let afterAtFirst: TimelineAvailabilityState | null = null;
+    for (const tVal of probeTimes) {
+      if (tVal < 0 || tVal > commonEndMs) continue;
+      const stA = availabilityAt(availA, tVal, beforeRecToForAvail, gapsA);
+      const stB = availabilityAt(availB, tVal, afterRecToForAvail, gapsB);
+      if (stA !== stB) {
+        firstDivMs = tVal;
+        beforeAtFirst = stA;
+        afterAtFirst = stB;
+        break;
+      }
+    }
+    if (firstDivMs !== null) {
+      availDiverged.push({
+        variable: varName,
+        firstDivergenceMs: firstDivMs,
+        beforeAtFirst,
+        afterAtFirst,
+        finalBefore: availabilityAt(availA, commonEndMs, beforeRecToForAvail, gapsA),
+        finalAfter: availabilityAt(availB, commonEndMs, afterRecToForAvail, gapsB),
+        transitionsBefore,
+        transitionsAfter,
+      });
+    }
+  }
+  availDiverged.sort(
+    (a, b) => a.firstDivergenceMs - b.firstDivergenceMs || compareTextAsc(a.variable, b.variable),
+  );
+
   // Events multiset diff in [0, commonEndMs]
   const evCountsA = new Map<string, { entry: TimelineEventDiffEntry; count: number }>();
   const evCountsB = new Map<string, { entry: TimelineEventDiffEntry; count: number }>();
@@ -1570,6 +1734,7 @@ export function diffTimelines(
     addedVariables.length === 0 &&
     removedVariables.length === 0 &&
     diverged.length === 0 &&
+    availDiverged.length === 0 &&
     evDiffTotal === 0 &&
     canDiffTotal === 0 &&
     !canEvictedBefore &&
@@ -1593,6 +1758,12 @@ export function diffTimelines(
       total: diverged.length,
       limit: maxVariables,
       truncated: diverged.length > maxVariables,
+    },
+    availability: {
+      items: availDiverged.slice(0, maxVariables),
+      total: availDiverged.length,
+      limit: maxVariables,
+      truncated: availDiverged.length > maxVariables,
     },
     events: {
       onlyBefore: evOnlyBefore.slice(0, maxEvents),
@@ -1679,6 +1850,9 @@ export function earliestDivergenceMs(
   for (const item of diff.variables.items) {
     consider(item.firstDivergenceMs);
   }
+  for (const item of diff.availability?.items ?? []) {
+    consider(item.firstDivergenceMs);
+  }
 
   for (const sd of diff.stepDiffs) {
     const stepCandidates: number[] = [];
@@ -1701,6 +1875,8 @@ export function earliestDivergenceMs(
     for (const cd of sd.conditionDiffs) {
       pushStep(cd.beforeSampleMs);
       pushStep(cd.afterSampleMs);
+      pushStep(cd.beforeAvailabilityMs);
+      pushStep(cd.afterAvailabilityMs);
       const bc = Array.isArray(cd.beforeCompared) ? cd.beforeCompared : [];
       const ac = Array.isArray(cd.afterCompared) ? cd.afterCompared : [];
       if (cd.change !== 'changed') {

@@ -5,6 +5,7 @@ import type { PinCursorCallback } from './drawers.ts';
 import {
   callStackFrames,
   compareText,
+  conditionText,
   fmtMs,
   fmtNum,
   fmtValue,
@@ -1558,7 +1559,7 @@ function bandTitle(c: TimelineContext, b: WatchBand, info: RawVariable): string 
   return c.t('band.title', {
     step: b.step,
     mode: b.mode,
-    compare: compareText(b.compare, info, c.t),
+    compare: conditionText(b.compare, b.availability, info, c.t),
     range,
     limit,
     result,
@@ -1722,7 +1723,7 @@ function drawBandsNumber(
         (mk) =>
           mk.kind === 'condition' && isNum(mk.at) && mk.at >= b.from - 1e-6 && mk.at <= b.to + 1e-6,
       );
-    const compareStr = compareText(b.compare, v.info, c.t);
+    const compareStr = conditionText(b.compare, b.availability, v.info, c.t);
     if (!coveredByNgBadge && compareStr && visX1 > 0 && visX0 < scale.width) {
       const fullLabel = c.t('band.expect', { compare: compareStr });
       const maxLabelPx = Math.max(48, Math.min(220, scale.width - 16));
@@ -1818,7 +1819,9 @@ function drawBandsState(
       );
       const visX0 = Math.max(0, x0);
       const visX1 = Math.min(scale.width, x1);
-      const textVal = c.t('band.expect', { compare: compareText(b.compare, info, c.t) });
+      const textVal = c.t('band.expect', {
+        compare: conditionText(b.compare, b.availability, info, c.t),
+      });
       const textW = estimateTextWidth(textVal);
       if (visX1 - visX0 > textW + 6) {
         const lx = placeDiscreteLabelX(visX0, visX1, textW, area.y1 - 12, area.y1 + 2, placedBoxes);
@@ -1905,10 +1908,10 @@ function expectedForConditionMark(
   if (failedBand) {
     const sl = activeBandSlice(failedBand, at);
     if (failedBand.dynamic && sl) {
-      const resolved = compareText(sl.resolved, v.info, c.t);
+      const resolved = conditionText(sl.resolved, failedBand.availability, v.info, c.t);
       if (resolved) return resolved;
     }
-    const raw = compareText(failedBand.compare, v.info, c.t);
+    const raw = conditionText(failedBand.compare, failedBand.availability, v.info, c.t);
     if (raw) return raw;
   }
   const fConds = m?.failure?.conditions;
