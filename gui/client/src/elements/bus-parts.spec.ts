@@ -1,3 +1,4 @@
+import { deferred, settle } from '../testing/elements-harness';
 import { ActionError, WriteError } from '../index';
 import type {
   OperationView,
@@ -11,8 +12,6 @@ import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';
 import type { WriteOutcome, WriteQueuedInfo } from './index';
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function boolVar(name: string, overrides: Partial<VariableInfo> = {}): VariableInfo {
   return {
@@ -56,16 +55,6 @@ function busPeer(
 
 function reading(value: boolean) {
   return { value, sampleMs: 100, simMs: 100, paused: false };
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
 }
 
 async function mount(
