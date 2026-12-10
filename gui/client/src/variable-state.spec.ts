@@ -4,6 +4,7 @@ import {
   missingVariables,
   normalizeNumberText,
   parseVariableNumber,
+  pendingVariablePeers,
   sameCondition,
   validateVariableNumber,
   valueCondition,
@@ -272,5 +273,242 @@ describe('the condition of a value and whether it can be written', () => {
     // Truncated server catalog -> do not emit false positives
     expect(missingVariables(typoRefs, { ...baseState, peersOmitted: 1 })).toEqual([]);
     expect(missingVariables(typoRefs, { ...baseState, variablesOmitted: 1 })).toEqual([]);
+  });
+
+  it('defers missingVariables for configured late-connecting peers while still catching connected-peer typos and unknown peers', () => {
+    const engineSpeed = info({ name: 'speed', role: 'output', writable: false });
+    const pumpSpeed = info({ name: 'speed', role: 'output', writable: false });
+    const session = {
+      state: 'running' as const,
+      launcher: {
+        running: true,
+        mode: 'cold' as const,
+        processAlive: true,
+        exitCode: null,
+        signal: null,
+        silentSeconds: null,
+      },
+      result: null,
+      check: {
+        file: 'dual.yaml',
+        result: 'passed' as const,
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        stop_at_ms: null,
+        findings: [],
+        scenario: null,
+        networks: [],
+        participants: [
+          {
+            name: 'Engine',
+            line: 2,
+            required: true,
+            enabled: true,
+            manual: false,
+            step_ms: 10,
+            status: 'described' as const,
+            variables: [
+              {
+                name: 'speed',
+                type: 'real' as const,
+                causality: 'output' as const,
+                unit: 'rpm',
+                min: null,
+                max: null,
+                builtin: false,
+              },
+            ],
+            control: { transport: 'silkit', wire_version: 1, wire_revision: 0 },
+          },
+          {
+            name: 'Pump',
+            line: 5,
+            required: true,
+            enabled: true,
+            manual: false,
+            step_ms: 10,
+            status: 'described' as const,
+            variables: [
+              {
+                name: 'speed',
+                type: 'real' as const,
+                causality: 'output' as const,
+                unit: 'rpm',
+                min: null,
+                max: null,
+                builtin: false,
+              },
+            ],
+            control: { transport: 'silkit', wire_version: 1, wire_revision: 0 },
+          },
+          {
+            name: 'DisabledEcu',
+            line: 8,
+            required: false,
+            enabled: false,
+            manual: false,
+            step_ms: 10,
+            status: 'disabled' as const,
+            variables: null,
+            control: null,
+          },
+          {
+            name: 'PlainBridge',
+            line: 10,
+            required: true,
+            enabled: true,
+            manual: false,
+            step_ms: 10,
+            status: 'described' as const,
+            variables: [],
+            control: null,
+          },
+        ],
+      },
+      participants: [
+        {
+          name: 'Engine',
+          state: 'joined' as const,
+          required: true,
+          pid: 1,
+          exitCode: null,
+          signal: null,
+          failure: null,
+          message: null,
+          stopRequested: false,
+          omittedFields: [],
+          controlLink: {
+            state: 'connected' as const,
+            variables: 1,
+            version: 1,
+            late_messages: null,
+          },
+          manual: false,
+          commandLine: null,
+          workingDirectory: null,
+          environment: {},
+        },
+        {
+          name: 'Pump',
+          state: 'started' as const,
+          required: true,
+          pid: 2,
+          exitCode: null,
+          signal: null,
+          failure: null,
+          message: null,
+          stopRequested: false,
+          omittedFields: [],
+          controlLink: null,
+          manual: false,
+          commandLine: null,
+          workingDirectory: null,
+          environment: {},
+        },
+        {
+          name: 'NoHelloEcu',
+          state: 'joined' as const,
+          required: true,
+          pid: 3,
+          exitCode: null,
+          signal: null,
+          failure: null,
+          message: null,
+          stopRequested: false,
+          omittedFields: [],
+          controlLink: {
+            state: 'no_hello' as const,
+            variables: null,
+            version: null,
+            late_messages: null,
+          },
+          manual: false,
+          commandLine: null,
+          workingDirectory: null,
+          environment: {},
+        },
+        {
+          name: 'FailedEcu',
+          state: 'failed' as const,
+          required: true,
+          pid: 4,
+          exitCode: 1,
+          signal: null,
+          failure: 'crashed',
+          message: null,
+          stopRequested: false,
+          omittedFields: [],
+          controlLink: null,
+          manual: false,
+          commandLine: null,
+          workingDirectory: null,
+          environment: {},
+        },
+      ],
+    };
+
+    const pending = pendingVariablePeers(session);
+    expect([...pending].sort()).toEqual(['Engine', 'Pump']);
+
+    // Engine connected first -> status='ready', peersOmitted=0, variablesOmitted=0, only Engine in peers
+    const engineOnlyState: VariablesState = {
+      session: 'run-2ecu',
+      status: 'ready',
+      reason: null,
+      peers: [{ name: 'Engine', connected: true, variables: [engineSpeed] }],
+      peersOmitted: 0,
+      variablesOmitted: 0,
+      availability: new Map(),
+    };
+    const refs = [
+      { peer: 'Engine', name: 'speed' },
+      { peer: 'Engine', name: 'spee' },
+      { peer: 'Pump', name: 'speed' },
+      { peer: 'Unknown', name: 'foo' },
+      { peer: 'DisabledEcu', name: 'bar' },
+      { peer: 'PlainBridge', name: 'baz' },
+      { peer: 'NoHelloEcu', name: 'qux' },
+      { peer: 'FailedEcu', name: 'quux' },
+    ];
+    expect(missingVariables(refs, engineOnlyState, { pendingPeers: pending })).toEqual([
+      'Engine.spee',
+      'Unknown.foo',
+      'DisabledEcu.bar',
+      'PlainBridge.baz',
+      'NoHelloEcu.qux',
+      'FailedEcu.quux',
+    ]);
+
+    // Pump connects -> genuine typo Pump.spee warns, valid Pump.speed does not
+    const bothPeersState: VariablesState = {
+      ...engineOnlyState,
+      peers: [
+        { name: 'Engine', connected: true, variables: [engineSpeed] },
+        { name: 'Pump', connected: true, variables: [pumpSpeed] },
+      ],
+    };
+    expect(
+      missingVariables(
+        [
+          { peer: 'Pump', name: 'speed' },
+          { peer: 'Pump', name: 'spee' },
+        ],
+        bothPeersState,
+        { pendingPeers: pending },
+      ),
+    ).toEqual(['Pump.spee']);
+
+    // Run ends -> pendingVariablePeers is empty and status='ended' flags peers that never connected
+    expect(pendingVariablePeers({ ...session, state: 'ended' }).size).toBe(0);
+    expect(
+      missingVariables(
+        [{ peer: 'Pump', name: 'speed' }],
+        { ...engineOnlyState, status: 'ended' },
+        {
+          pendingPeers: pending,
+        },
+      ),
+    ).toEqual(['Pump.speed']);
   });
 });

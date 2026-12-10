@@ -396,4 +396,176 @@ describe('PanelHost', () => {
       sessionStorage.clear();
     }
   });
+
+  it('does not falsely warn on a late-connecting ECU in a 2-ECU config while still flagging connected-ECU typos and unknown peers', async () => {
+    sessionStorage.setItem('vehicle-sil-gui-token', 'token');
+    try {
+      const engineSchema = [
+        variable('speed', {
+          role: 'output',
+          writable: false,
+          unit: 'rpm',
+        }),
+      ];
+      const pumpSchema = [
+        variable('speed', {
+          role: 'output',
+          writable: false,
+          unit: 'rpm',
+        }),
+      ];
+      const { hello } = engineProtocol(engineSchema);
+      const makeVars = (state: string, peers: object[]) => ({
+        state,
+        reason: null,
+        peers,
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      });
+
+      TestBed.inject(GUI_CLIENT).connect();
+      const ws = sockets.last();
+      ws.open();
+      let streamSeq = 1;
+      const send = async (msg: Record<string, unknown>) => {
+        ws.send({ ...msg, stream_seq: streamSeq++ });
+        await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 10));
+      };
+
+      const { fixture, host } = await render(
+        {
+          panel: 'test-good-panel',
+          label: 'Dual ECU Gauge',
+          options: { max: 4000 },
+          variables: [
+            { peer: 'Engine', name: 'speed' },
+            { peer: 'Engine', name: 'spee' },
+            { peer: 'Pump', name: 'speed' },
+            { peer: 'Unknown', name: 'foo' },
+          ],
+        },
+        ['panels/good.js'],
+      );
+
+      // 1. 2-ECU config starts; Engine connects first -> server emits status='ready',
+      //    peers_omitted=0, variables_omitted=0 with ONLY Engine in variables.peers while Pump is still starting.
+      const baseHello = hello('ready', 'run-2ecu');
+      await send({
+        ...baseHello,
+        session: {
+          ...baseHello.session,
+          check: {
+            vehicle_sil_check: 2,
+            file: 'dual.yaml',
+            result: 'passed',
+            errors: 0,
+            warnings: 0,
+            notes: 0,
+            stop_at_ms: null,
+            findings: [],
+            scenario: null,
+            networks: [],
+            participants: [
+              {
+                name: 'Engine',
+                line: 2,
+                required: true,
+                enabled: true,
+                manual: false,
+                step_ms: 10,
+                status: 'described',
+                variables: [
+                  {
+                    name: 'speed',
+                    type: 'real',
+                    causality: 'output',
+                    unit: 'rpm',
+                    min: null,
+                    max: null,
+                    builtin: false,
+                  },
+                ],
+                control: { transport: 'silkit', wire_version: 1, wire_revision: 0 },
+              },
+              {
+                name: 'Pump',
+                line: 5,
+                required: true,
+                enabled: true,
+                manual: false,
+                step_ms: 10,
+                status: 'described',
+                variables: [
+                  {
+                    name: 'speed',
+                    type: 'real',
+                    causality: 'output',
+                    unit: 'rpm',
+                    min: null,
+                    max: null,
+                    builtin: false,
+                  },
+                ],
+                control: { transport: 'silkit', wire_version: 1, wire_revision: 0 },
+              },
+            ],
+          },
+          participants: [
+            { name: 'Engine', state: 'joined' },
+            { name: 'Pump', state: 'started' },
+          ],
+          variables: makeVars('ready', [
+            { name: 'Engine', connected: true, variables: engineSchema },
+          ]),
+        },
+      });
+      fixture.detectChanges();
+
+      // Engine.spee (connected ECU typo) and Unknown.foo (unconfigured peer) MUST warn;
+      // Pump.speed (configured late-connecting ECU) MUST NOT falsely warn!
+      const warningBeforePump = host.querySelector('[data-testid="panel-missing-variables"]');
+      expect(warningBeforePump).not.toBeNull();
+      expect(warningBeforePump!.textContent).toContain('Engine.spee');
+      expect(warningBeforePump!.textContent).toContain('Unknown.foo');
+      expect(warningBeforePump!.textContent).not.toContain('Engine.speed');
+      expect(warningBeforePump!.textContent).not.toContain('Pump.speed');
+
+      // 2. Switch panel to test Pump.spee (genuine typo) + Pump.speed (valid) once Pump connects
+      fixture.componentRef.setInput('panel', {
+        panel: 'test-good-panel',
+        label: 'Pump Gauge',
+        options: { max: 4000 },
+        variables: [
+          { peer: 'Pump', name: 'spee' },
+          { peer: 'Pump', name: 'speed' },
+        ],
+      });
+      fixture.detectChanges();
+      await fixture.whenStable();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      fixture.detectChanges();
+
+      // Still waiting for Pump -> no false warning yet
+      expect(host.querySelector('[data-testid="panel-missing-variables"]')).toBeNull();
+
+      // 3. Pump connects and reports its live variable catalog -> genuine typo Pump.spee warns, Pump.speed does not
+      await send({
+        type: 'variables',
+        run_id: 'run-2ecu',
+        variables: makeVars('ready', [
+          { name: 'Engine', connected: true, variables: engineSchema },
+          { name: 'Pump', connected: true, variables: pumpSchema },
+        ]),
+      });
+      fixture.detectChanges();
+      const warningAfterPump = host.querySelector('[data-testid="panel-missing-variables"]');
+      expect(warningAfterPump).not.toBeNull();
+      expect(warningAfterPump!.textContent).toContain('Pump.spee');
+      expect(warningAfterPump!.textContent).not.toContain('Pump.speed');
+    } finally {
+      sessionStorage.clear();
+    }
+  });
 });

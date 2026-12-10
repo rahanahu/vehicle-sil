@@ -115,6 +115,7 @@ export {
   missingVariables,
   normalizeNumberText,
   parseVariableNumber,
+  pendingVariablePeers,
   sameEditableSchema,
   validateVariableNumber,
   valueCondition,
@@ -122,6 +123,7 @@ export {
 } from './variable-state';
 export type {
   ConditionInput,
+  MissingVariablesOptions,
   NumberValidationProblem,
   NumberValidationResult,
   ValueCondition,

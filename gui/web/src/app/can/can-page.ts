@@ -567,7 +567,19 @@ export class CanPage {
       : null,
   );
 
-  /** リプレイのフォーカス時刻付近に一致するフレーム／J1939 メッセージが存在しないか（未読込ページ外は除外）。 */
+  /** ローカルリプレイの `.canlog` サイドカーに対し、インライン収録分が未読込・部分収録・欠落しているか。 */
+  private readonly hasIncompleteLocalCanLog = computed<boolean>(() => {
+    if (!this.isReplay() || this.isServerReplay()) return false;
+    const model = this.replayModel();
+    if (!model || model.canLog === null) return false;
+    return (
+      model.frames.length < model.canLog.retainedFrames ||
+      model.frames.length < model.canLog.totalFrames ||
+      model.canLog.droppedFrames > 0
+    );
+  });
+
+  /** リプレイのフォーカス時刻付近に一致するフレーム／J1939 メッセージが存在しないか（未読込ページ外・部分収録は除外）。 */
   protected readonly focusNoMatch = computed<boolean>(() => {
     if (!this.isReplay() || this.viewKind() !== 'trace') return false;
     const targetMs = this.focusAtMs();
@@ -579,7 +591,7 @@ export class CanPage {
       this.isTraceQueryLoading() ||
       this.replayRecordingState() === 'not-recorded' ||
       this.replayRecordingState() === 'empty' ||
-      this.localSidecarUnread() !== null
+      this.hasIncompleteLocalCanLog()
     ) {
       return false;
     }
@@ -1443,10 +1455,10 @@ export class CanPage {
     this.querySync.resetJ1939DetailSyncAndClear();
     this.selection.set({ kind: 'trace-frame', frame: rawFrame });
     if (this.isReplay()) {
+      this.replaySync.retireCurrentFocus();
       this.replayCursorAtMs.set(
         raw.at_ms !== null && Number.isFinite(raw.at_ms) ? raw.at_ms : null,
       );
-      this.replaySync.markCurrentFocusApplied();
     }
     commitBuckets();
     if (this.isLiveRunning() && !this.pausedFollow()) {

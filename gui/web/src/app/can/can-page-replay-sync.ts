@@ -186,6 +186,7 @@ export class CanPageReplaySyncController {
             this.deps.mode.set(modeParam);
             this.clearIncompatibleSelectionForMode(modeParam);
           }
+          const prevAt = untracked(() => this.focusAtMs());
           const nextAt = parseFiniteNonNegativeMs(params.get('at'));
           this.focusAtMs.set(nextAt);
           if (nextAt !== null) this.focusRequestSeq.update((v) => v + 1);
@@ -282,6 +283,10 @@ export class CanPageReplaySyncController {
             ) {
               this.focusAppliedKey = null;
               this.focusRetiredRequestKey = null;
+              if (this.focusAutoSelected || nextAt !== prevAt) {
+                rt.selection.set(null);
+                rt.querySync.clearJ1939Detail();
+              }
               this.focusAutoSelected = false;
               if (nextAt !== null) rt.traceScroll.requestFocusTimeScroll();
               else rt.traceScroll.clearScrollIntent();
@@ -309,6 +314,10 @@ export class CanPageReplaySyncController {
           ) {
             this.focusAppliedKey = null;
             this.focusRetiredRequestKey = null;
+            if (this.focusAutoSelected || nextAt !== prevAt) {
+              rt.selection.set(null);
+              rt.querySync.clearJ1939Detail();
+            }
             this.focusAutoSelected = false;
             if (nextAt !== null) rt.traceScroll.requestFocusTimeScroll();
             else rt.traceScroll.clearScrollIntent();
@@ -371,7 +380,8 @@ export class CanPageReplaySyncController {
         const match = rt.focusJ1939Match();
         if (!match) {
           const sel = untracked(() => rt.selection());
-          if (sel?.kind === 'trace-frame') {
+          if (sel?.kind === 'trace-frame' || (this.focusAutoSelected && sel !== null)) {
+            this.focusAutoSelected = false;
             rt.selection.set(null);
             rt.querySync.clearJ1939Detail();
             if (!focusRetired) {
@@ -394,14 +404,16 @@ export class CanPageReplaySyncController {
       const filtered = rt.filteredFrames();
       const match = rt.focusMatch();
       if (!match) {
-        if (currentMode === 'j1939') {
-          const sel = untracked(() => rt.selection());
-          if (sel?.kind === 'trace-frame' && !sel.frame.extended) {
-            rt.selection.set(null);
-            rt.querySync.clearJ1939Detail();
-            if (!focusRetired) {
-              this.focusAppliedKey = null;
-            }
+        const sel = untracked(() => rt.selection());
+        if (
+          (this.focusAutoSelected && sel !== null) ||
+          (currentMode === 'j1939' && sel?.kind === 'trace-frame' && !sel.frame.extended)
+        ) {
+          this.focusAutoSelected = false;
+          rt.selection.set(null);
+          rt.querySync.clearJ1939Detail();
+          if (!focusRetired) {
+            this.focusAppliedKey = null;
           }
         }
         return;
@@ -671,6 +683,8 @@ export class CanPageReplaySyncController {
     this.focusAppliedKey = null;
     this.focusRetiredRequestKey = null;
     this.focusAutoSelected = false;
+    rt?.selection.set(null);
+    rt?.querySync.clearJ1939Detail();
     rt?.traceScroll.requestFocusTimeScroll();
     this.focusAtMs.set(atMs);
     this.focusRequestSeq.update((v) => v + 1);

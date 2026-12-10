@@ -3261,4 +3261,424 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
       },
     });
   });
+
+  it('clears stale Raw CAN auto-selection when focus moves to a timestamp with no nearby frame and carries the new focus time', async () => {
+    const navSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    const store = TestBed.inject(TimelineCompareStore);
+    store.setLocalText(
+      'local:after',
+      canTimelineDoc({
+        recorded_to_ms: 900,
+        scenario: {
+          name: 'late-fail',
+          file: 'scenarios/late-fail.yaml',
+          status: 'failed',
+          failed_at_ms: 800,
+        },
+        can_frames: [
+          {
+            at_ms: 100,
+            network: 'CAN0',
+            id: 0x100,
+            dlc: 2,
+            data: '1122',
+          },
+        ],
+      }),
+      'after.timeline.json',
+    );
+    store.setLocalText(
+      'local:before',
+      canTimelineDoc({
+        recorded_to_ms: 900,
+        can_frames: [
+          {
+            at_ms: 100,
+            network: 'CAN0',
+            id: 0x100,
+            dlc: 2,
+            data: '1122',
+          },
+          {
+            at_ms: 800,
+            network: 'CAN0',
+            id: 0x100,
+            dlc: 2,
+            data: '3344',
+          },
+        ],
+      }),
+      'before.timeline.json',
+    );
+
+    // 1. Open Raw CAN at ?at=100 -> auto-selects the 100 ms row
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        mode: 'raw',
+        view: 'trace',
+        at: '100',
+      }),
+    );
+    await settle();
+    expect(byId('inspector-time')?.textContent?.trim()).toBe('100.000');
+
+    // 2. Move focus via URL to ?at=800 (no nearby frame within 250 ms)
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        mode: 'raw',
+        view: 'trace',
+        at: '800',
+      }),
+    );
+    await settle();
+    expect(byId('can-focus-badge')?.textContent).toContain('800.000');
+    expect(byId('can-focus-no-match')).not.toBeNull();
+    expect(byId('can-inspector')).toBeNull();
+
+    // Before/After switch MUST carry 800 ms (NOT stale 100 ms)
+    byId('can-compare-before')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:before',
+        compare: 'local:after',
+        compareRole: 'before',
+        mode: 'raw',
+        view: 'trace',
+        at: 800,
+      },
+    });
+
+    // 3. Re-focus at 100 ms (auto-selects 100 ms), then click Failure Time button (800 ms)
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        compare: 'local:before',
+        compareRole: 'after',
+        mode: 'raw',
+        view: 'trace',
+        at: '100',
+      }),
+    );
+    await settle();
+    expect(byId('inspector-time')?.textContent?.trim()).toBe('100.000');
+
+    byId('can-replay-failure-btn')!.click();
+    await settle();
+    expect(byId('can-focus-badge')?.textContent).toContain('800.000');
+    expect(byId('can-focus-no-match')).not.toBeNull();
+    expect(byId('can-inspector')).toBeNull();
+
+    byId('can-compare-before')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'local:before',
+        compare: 'local:after',
+        compareRole: 'before',
+        mode: 'raw',
+        view: 'trace',
+        at: 800,
+      },
+    });
+  });
+
+  it('carries manually selected Raw constituent frame time (750 ms) to both Before/After switch and Return to Timeline after J1939 focus auto-select (~800 ms)', async () => {
+    const navSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    const retention = canRetention({
+      max_bytes: 1_048_576,
+      retained_bytes: 4_096,
+      chunk_count: 1,
+      total_frames: 6,
+      oldest_ms: 700,
+      latest_ms: 850,
+    });
+    const afterDoc = canTimelineDoc({
+      recorded_to_ms: 900,
+      can_log: { format: 1, ...retention },
+      can_frames: [],
+      scenario: {
+        name: 'tp-constituent',
+        file: 'scenarios/tp.yaml',
+        status: 'failed',
+        over_at_ms: 800,
+      },
+    });
+    const msg800 = canJ1939Message({
+      seq: 20,
+      first_seq: 18,
+      last_seq: 20,
+      at_ns: 800_000_000,
+      at_ms: 800,
+      started_at_ns: 750_000_000,
+      started_at_ms: 750,
+      network: 'J1939_CAN',
+      transport: 'bam' as const,
+      status: 'complete' as const,
+      priority: 6,
+      pgn: 0xfeca,
+      pgn_hex: '0xFECA',
+      da_kind: 'global' as const,
+      length: 10,
+      expected_length: 10,
+      data: '0102030405060708090A',
+    });
+    const constituent750 = {
+      frame: {
+        seq: 18,
+        at_ns: 750_000_000,
+        at_ms: 750,
+        network: 'J1939_CAN',
+        id: 0x1cecff00,
+        id_hex: '0x1CECFF00',
+        extended: true,
+        dlc: 8,
+        data: '200A0002FFCAFE00',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      role: 'bam',
+      tp_seq: null,
+      retransmit: false,
+      conflicting: false,
+      bad_packet: false,
+      from_responder: false,
+      direction: 'initiator',
+    };
+    const frame800 = {
+      seq: 20,
+      at_ns: 800_000_000,
+      at_ms: 800,
+      network: 'J1939_CAN',
+      id: 0x1cebff00,
+      id_hex: '0x1CEBFF00',
+      extended: true,
+      dlc: 8,
+      data: '0208090AFFFFFFFF',
+      rtr: false,
+      fd: false,
+      j1939: null,
+    };
+
+    // 1. Open After in J1939 mode at ?at=800 -> auto-selects the 800 ms J1939 message
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-after-tp',
+        compare: 'api/timeline/run-before-tp',
+        compareRole: 'after',
+        mode: 'j1939',
+        view: 'trace',
+        at: '800',
+      }),
+    );
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-after-tp').flush(JSON.stringify(afterDoc));
+    await settle();
+    httpMock
+      .expectOne('api/runs/run-after-tp/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('J1939_CAN', 6)]));
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-after-tp/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush(canBucketsPage(retention, 700, 850));
+      } else if (req.request.url.includes('/j1939/messages')) {
+        req.flush(
+          canFramesPage(retention, {
+            networks: ['J1939_CAN'],
+            items: req.request.url.includes('direction=forward') ? [msg800] : [],
+            cursor_at_ns: null,
+            skipped_non_j1939_frames: 0,
+          }),
+        );
+      }
+    }
+    await settle();
+    for (const req of httpMock.match((r) =>
+      r.url.startsWith('api/runs/run-after-tp/can/j1939/messages'),
+    )) {
+      if (req.request.url.endsWith('/20')) {
+        req.flush({
+          retention,
+          networks: ['J1939_CAN'],
+          found: true,
+          message: msg800,
+          frames: [constituent750],
+          evicted: false,
+          partial_frames_evicted: false,
+        });
+      } else {
+        req.flush(
+          canFramesPage(retention, {
+            networks: ['J1939_CAN'],
+            items: [],
+            cursor_at_ns: null,
+            skipped_non_j1939_frames: 0,
+          }),
+        );
+      }
+    }
+    await settle();
+    for (const req of httpMock.match('api/runs/run-after-tp/can/j1939/messages/20')) {
+      req.flush({
+        retention,
+        networks: ['J1939_CAN'],
+        found: true,
+        message: msg800,
+        frames: [constituent750],
+        evicted: false,
+        partial_frames_evicted: false,
+      });
+    }
+    await settle();
+    expect(byId('inspector-j1939-time')?.textContent?.trim()).toBe('800.000');
+
+    // 2. User manually clicks the 750 ms Raw constituent frame
+    byId('inspector-j1939-frame-row')!.click();
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-after-tp/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush(canBucketsPage(retention, 700, 850));
+      } else if (req.request.url.includes('/frames')) {
+        req.flush(
+          canFramesPage(retention, {
+            networks: ['J1939_CAN'],
+            items: [constituent750.frame, frame800],
+          }),
+        );
+      }
+    }
+    await settle();
+    expect(byId('mode-raw')?.getAttribute('aria-pressed')).toBe('true');
+    expect(byId('inspector-time')?.textContent?.trim()).toBe('750.000');
+
+    // 3. Before/After comparison switch MUST carry 750 ms (NOT 800 ms)
+    byId('can-compare-before')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'api/timeline/run-before-tp',
+        compare: 'api/timeline/run-after-tp',
+        compareRole: 'before',
+        mode: 'raw',
+        view: 'trace',
+        at: 750,
+      },
+    });
+
+    // 4. Return to Timeline MUST ALSO carry 750 ms (NOT 800 ms)
+    byId('can-return-timeline')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/'], {
+      queryParams: {
+        timeline: 'api/timeline/run-after-tp',
+        compare: 'api/timeline/run-before-tp',
+        at: 750,
+      },
+    });
+  });
+
+  it('shows focus-no-match independently of local sidecar banner when all can_log frames are inline, and suppresses it when inline frames are partial or dropped', async () => {
+    const store = TestBed.inject(TimelineCompareStore);
+
+    // 1. Complete inline (1/1 frame at 100 ms, dropped_frames=0), focus at 800 ms -> focus-no-match MUST be shown
+    store.setLocalText(
+      'local:after',
+      canTimelineDoc({
+        recorded_to_ms: 900,
+        can_log: {
+          format: 1,
+          max_bytes: 1_048_576,
+          total_frames: 1,
+          retained_frames: 1,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 1,
+          oldest_ms: 100,
+          latest_ms: 100,
+        },
+        can_frames: [{ at_ms: 100, network: 'CAN0', id: 0x100, dlc: 1, data: 'AA' }],
+      }),
+      'complete_inline.timeline.json',
+    );
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        mode: 'raw',
+        view: 'trace',
+        at: '800',
+      }),
+    );
+    await settle();
+    expect(byId('can-focus-badge')?.textContent).toContain('800.000');
+    expect(byId('can-focus-no-match')).not.toBeNull();
+
+    // 2. Partial inline (1 inline frame < 10 retained in sidecar), focus at 800 ms -> NO unqualified focus-no-match
+    store.setLocalText(
+      'local:after',
+      canTimelineDoc({
+        recorded_to_ms: 900,
+        can_log: {
+          format: 1,
+          max_bytes: 1_048_576,
+          total_frames: 10,
+          retained_frames: 10,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 10,
+          oldest_ms: 100,
+          latest_ms: 850,
+        },
+        can_frames: [{ at_ms: 100, network: 'CAN0', id: 0x100, dlc: 1, data: 'AA' }],
+      }),
+      'partial_inline.timeline.json',
+    );
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        mode: 'raw',
+        view: 'trace',
+        at: '800',
+      }),
+    );
+    await settle();
+    expect(byId('can-banner-local-sidecar')).not.toBeNull();
+    expect(byId('can-focus-no-match')).toBeNull();
+
+    // 3. Dropped frames in sidecar (1 inline == 1 retained, but total_frames=10 / dropped_frames=9), focus at 800 ms -> NO unqualified focus-no-match
+    store.setLocalText(
+      'local:after',
+      canTimelineDoc({
+        recorded_to_ms: 900,
+        can_log: {
+          format: 1,
+          max_bytes: 1_048_576,
+          total_frames: 10,
+          retained_frames: 1,
+          dropped_frames: 9,
+          untimed_dropped: 0,
+          oldest_seq: 10,
+          latest_seq: 10,
+          oldest_ms: 100,
+          latest_ms: 100,
+        },
+        can_frames: [{ at_ms: 100, network: 'CAN0', id: 0x100, dlc: 1, data: 'AA' }],
+      }),
+      'dropped_inline.timeline.json',
+    );
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'local:after',
+        mode: 'raw',
+        view: 'trace',
+        at: '800',
+      }),
+    );
+    await settle();
+    expect(byId('can-focus-no-match')).toBeNull();
+  });
 });

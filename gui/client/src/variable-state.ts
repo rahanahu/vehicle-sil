@@ -1,3 +1,6 @@
+import type { CheckParticipant } from './protocol';
+import { isRunActive } from './session-state';
+import type { ParticipantView, SessionView } from './session-state';
 import type {
   VariableInfo,
   VariableReading,
@@ -255,16 +258,99 @@ export function parseVariableNumber(
   return validateVariableNumber(info, value);
 }
 
+/** Options for {@link missingVariables}. */
+export interface MissingVariablesOptions {
+  /**
+   * Configured participants of an active run that may still connect and report their variable
+   * catalog. References to these peers are not flagged while `state.status === 'ready'` and the
+   * peer has not yet appeared in `state.peers`.
+   */
+  readonly pendingPeers?: ReadonlySet<string> | readonly string[];
+}
+
+const TERMINAL_PARTICIPANT_STATES = new Set<string>([
+  'disabled',
+  'ended',
+  'killed',
+  'failed',
+  'not_started',
+]);
+
+/**
+ * Returns configured participant names of an active run that may still connect to the Control
+ * Server and publish their variable catalog.
+ *
+ * Excludes disabled, skipped, already-terminated participants, participants whose `control_link`
+ * has definitively failed/refused (`none`, `not_offered`, `version_mismatch`, `no_hello`), and
+ * described participants that declared zero variables and no control offer. Returns an empty set
+ * once the run is no longer active or has a final result.
+ */
+export function pendingVariablePeers(
+  session:
+    | Pick<SessionView, 'state' | 'launcher' | 'result' | 'check' | 'participants'>
+    | null
+    | undefined,
+): ReadonlySet<string> {
+  if (!session || !isRunActive(session as SessionView) || session.result !== null) {
+    return new Set();
+  }
+  const checkByName = new Map<string, CheckParticipant>();
+  for (const participant of session.check?.participants ?? []) {
+    if (participant.name) {
+      checkByName.set(participant.name, participant);
+    }
+  }
+  const partByName = new Map<string, ParticipantView>();
+  for (const participant of session.participants) {
+    if (participant.name) {
+      partByName.set(participant.name, participant);
+    }
+  }
+  const names = new Set<string>([...checkByName.keys(), ...partByName.keys()]);
+  const pending = new Set<string>();
+  for (const name of names) {
+    const cp = checkByName.get(name);
+    if (cp) {
+      if (cp.enabled === false || cp.status === 'disabled' || cp.status === 'skipped') {
+        continue;
+      }
+      if (
+        cp.status === 'described' &&
+        cp.variables !== null &&
+        cp.variables.length === 0 &&
+        cp.control === null
+      ) {
+        continue;
+      }
+    }
+    const pv = partByName.get(name);
+    if (pv) {
+      if (pv.state !== null && TERMINAL_PARTICIPANT_STATES.has(pv.state)) {
+        continue;
+      }
+      if (pv.controlLink !== null && pv.controlLink.state !== 'connected') {
+        continue;
+      }
+    }
+    pending.add(name);
+  }
+  return pending;
+}
+
 /**
  * Returns deduplicated `"Peer.name"` identifiers for any `refs` absent from an authoritative,
  * non-truncated run variable catalog (`status` is `'ready'` or `'ended'`).
  *
  * Returns `[]` while connecting, idle/off, failed, switching runs, or when the server omitted
  * peers/variables, and never treats a known variable with `availability === 'unknown'` as missing.
+ * When `options.pendingPeers` is provided while `state.status === 'ready'`, configured peers that
+ * have not yet appeared in `state.peers` are not flagged until they connect or leave the pending
+ * set (while typos on already-connected peers and unconfigured peer names are still flagged).
  */
 export function missingVariables(
   refs: readonly VariableRef[],
   state: Pick<VariablesState, 'status' | 'peers' | 'peersOmitted' | 'variablesOmitted'>,
+  options?: MissingVariablesOptions,
 ): string[] {
   if (refs.length === 0) return [];
   if (state.status !== 'ready' && state.status !== 'ended') return [];
@@ -280,10 +366,21 @@ export function missingVariables(
       names.add(variable.name);
     }
   }
+  const pending =
+    state.status === 'ready' && options?.pendingPeers
+      ? options.pendingPeers instanceof Set
+        ? options.pendingPeers
+        : new Set(options.pendingPeers)
+      : null;
   const missing: string[] = [];
   const seen = new Set<string>();
   for (const ref of refs) {
-    if (byPeer.get(ref.peer)?.has(ref.name)) continue;
+    const knownPeer = byPeer.get(ref.peer);
+    if (knownPeer) {
+      if (knownPeer.has(ref.name)) continue;
+    } else if (pending?.has(ref.peer)) {
+      continue;
+    }
     const full = `${ref.peer}.${ref.name}`;
     if (!seen.has(full)) {
       seen.add(full);

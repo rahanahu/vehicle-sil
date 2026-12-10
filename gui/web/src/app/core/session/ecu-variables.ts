@@ -15,6 +15,7 @@ import {
   WriteOptions,
   isRunActive,
   missingVariables,
+  pendingVariablePeers,
 } from '@vehicle-sil/gui-client';
 import { GUI_CLIENT, GUI_FRONT, readableSignal } from './gui-client';
 import { RunCommands } from './run-commands';
@@ -203,7 +204,9 @@ export class EcuVariables {
     const state = this.current();
     const session = this.server.session();
     if (session && state.session !== null && session.id !== state.session) return [];
-    return missingVariables(refs, state);
+    const pendingPeers =
+      session && state.session === session.id ? pendingVariablePeers(session) : undefined;
+    return missingVariables(refs, state, pendingPeers ? { pendingPeers } : undefined);
   }
 
   /** Returns the staged Step-0 value for `ref`, if staged. */
