@@ -34,13 +34,6 @@ constexpr Address kOther = 0x91;
 constexpr std::uint32_t kPgn = 0xFECA; ///< PDU2 group sent by broadcast
 
 /// Options without the warning about steps above 50 ms.
-NetworkOptions quiet()
-{
-    NetworkOptions options;
-    options.warning = [](std::string_view) {};
-    return options;
-}
-
 /// Records the messages a node receives.
 struct Inbox
 {

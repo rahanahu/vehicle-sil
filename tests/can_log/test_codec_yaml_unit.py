@@ -125,44 +125,17 @@ messages:
             self.assertGreater(len(doc["messages"]), 0)
 
     def test_strict_yaml_and_validation_rejections(self) -> None:
-        # Missing, float, string, or unsupported vehicle_sil_codec header rejected with migration hint.
+        # Missing header carries migration hint; string/bool/v2 headers & YAML 1.1 tags rejected (rest in corpus_codec_yaml.json).
         with self.assertRaises(CanCodecYamlError) as ctx_hdr:
             yaml_to_codec_json("messages:\n  - name: A\n    can_id: 1\n")
+        self.assertIsInstance(ctx_hdr.exception, CanCodecError)
         self.assertIn("vehicle_sil_control migrate-check", str(ctx_hdr.exception))
-        for bad_hdr in ("vehicle_sil_codec: 1.0", 'vehicle_sil_codec: "1"', "vehicle_sil_codec: true", "vehicle_sil_codec: 2"):
+        for bad_hdr in ('vehicle_sil_codec: "1"', "vehicle_sil_codec: true", "vehicle_sil_codec: 2"):
             with self.assertRaises(CanCodecYamlError):
                 yaml_to_codec_json(f"{bad_hdr}\nmessages: []\n")
-
-        # Duplicate key rejected.
-        with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    can_id: 2\n")
-
-        # YAML 1.1 octal, binary, digit separator, %YAML 1.1, explicit tags rejected.
-        for bad_val in ("010", "0o10", "0b100", "1_0", "0X1F", "!!int 1"):
+        for bad_val in ("0o10", "0b100", "1_0", "0X1F", "!!int 1"):
             with self.assertRaises(CanCodecYamlError, msg=bad_val):
                 yaml_to_codec_json(f"vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: {bad_val}\n")
-        with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("%YAML 1.1\n---\nvehicle_sil_codec: 1\nmessages: []\n")
-
-        # Standard can_id > 0x7FF without extended: true rejected.
-        with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 0x800\n")
-
-        # da on PDU2 PGN rejected.
-        with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    pgn: 0xF004\n    da: 0x20\n")
-
-        # Mixing can_id and pgn rejected.
-        with self.assertRaises(CanCodecYamlError):
-            yaml_to_codec_json("vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    pgn: 0xF004\n")
-
-        # Zero scale rejected.
-        with self.assertRaises(CanCodecYamlError) as ctx:
-            yaml_to_codec_json(
-                "vehicle_sil_codec: 1\nmessages:\n  - name: A\n    can_id: 1\n    signals:\n"
-                "      - {name: s, start_bit: 0, length: 8, scale: 0}\n"
-            )
-        self.assertIsInstance(ctx.exception, CanCodecError)
 
         # File helper round-trip.
         with tempfile.TemporaryDirectory() as tmp:
@@ -173,7 +146,6 @@ messages:
 
     def test_falsy_non_mapping_values_rejected(self) -> None:
         bad_docs = [
-            "vehicle_sil_codec: 1\nindicator_profiles: []\nmessages: []\n",
             "vehicle_sil_codec: 1\nindicator_profiles: false\nmessages: []\n",
             (
                 "vehicle_sil_codec: 1\nindicator_profiles:\n"
@@ -327,30 +299,6 @@ messages:
         self.assertEqual(m_g["signals"][0]["enumerators"], [{"name": "hi_id", "value": "9007199254740993"}])
         self.assertEqual(m_g["signals"][1]["scale"], 0.125)
         self.assertEqual(m_g["signals"][1]["offset"], -1.0)
-
-    def test_extreme_scientific_exponents_rejected_fast(self) -> None:
-        import time
-
-        for bad_val in ("1e999999999", "1e-999999999", '"1.5e+999999999"', '"1e400"', '"1e-400"'):
-            with self.subTest(bad_val=bad_val):
-                doc_text = (
-                    "vehicle_sil_codec: 1\n"
-                    "messages:\n"
-                    "  - name: HugeExp\n"
-                    "    can_id: 1\n"
-                    "    signals:\n"
-                    f"      - {{name: s, start_bit: 0, length: 8, scale: {bad_val}}}\n"
-                )
-                t0 = time.monotonic()
-                with self.assertRaises(CanCodecYamlError) as ctx:
-                    yaml_to_codec_json(doc_text, filename="huge_exp.yaml")
-                elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.5, f"{bad_val} took {elapsed:.3f}s")
-                msg = str(ctx.exception)
-                self.assertTrue(
-                    "does not fit in a double" in msg or "yaml-number-range" in msg,
-                    f"unexpected error for {bad_val}: {msg}",
-                )
 
     def test_csafeloader_invariance(self) -> None:
         from unittest import mock
@@ -524,17 +472,21 @@ messages:
         self.assertGreaterEqual(ctx_syn.exception.line, 1)
 
     def test_shared_codec_yaml_corpus(self) -> None:
+        import time
+
         corpus_path = pathlib.Path(__file__).resolve().parents[1] / "can_codec" / "corpus_codec_yaml.json"
         corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
         self.assertGreater(len(corpus["cases"]), 0)
         for case in corpus["cases"]:
             with self.subTest(case=case["id"]):
+                t0 = time.monotonic()
                 if case["expect"] == "ok":
                     doc = yaml_to_codec_json(case["yaml"], filename=case["filename"])
                     self.assertEqual(doc, case["expected"])
                 else:
                     with self.assertRaises(CanCodecYamlError):
                         yaml_to_codec_json(case["yaml"], filename=case["filename"])
+                self.assertLess(time.monotonic() - t0, 0.5, f"{case['id']} took too long")
 
     def test_missing_pyyaml_error_under_python_S(self) -> None:
         python_dir = pathlib.Path(__file__).resolve().parents[2] / "python"

@@ -98,7 +98,22 @@ def _can_log_contract_for(canlog_path: pathlib.Path) -> dict[str, Any]:
     }
 
 
-def _run_python_s(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_python_s(*args: str, real: bool = False) -> subprocess.CompletedProcess[str]:
+    """`python -S <args>`; `-m vehicle_sil_control ...` runs in-process unless `real` (stdlib-only is proven by the real runs)."""
+    if args[:2] == ("-m", "vehicle_sil_control") and not real:
+        import contextlib
+
+        from vehicle_sil_control.__main__ import main
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = main(list(args[2:]))
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+        return subprocess.CompletedProcess(
+            args=["python", *args], returncode=rc, stdout=out_buf.getvalue(), stderr=err_buf.getvalue()
+        )
     env = dict(os.environ, PYTHONPATH=str(_PYTHON_DIR))
     return subprocess.run(
         [sys.executable, "-S", *args],
@@ -930,12 +945,13 @@ class CliStdlibAndExampleTest(unittest.TestCase):
     def test_cli_stdout_json_preflight_error_before_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             missing = pathlib.Path(tmp) / "does_not_exist.canlog"
+            first_argv = ["-m", "vehicle_sil_control", "timeline", "export", str(missing), "--format", "asc", "-o", "-", "--json"]
             for argv in (
-                ["-m", "vehicle_sil_control", "timeline", "export", str(missing), "--format", "asc", "-o", "-", "--json"],
+                first_argv,
                 ["-m", "vehicle_sil_control", "--json", "timeline", "export", str(missing), "--format", "asc", "-o", "-"],
                 ["-m", "vehicle_sil_control", "timeline", "--json", "export", str(missing), "--format", "asc", "-o", "-"],
             ):
-                proc = _run_python_s(*argv)
+                proc = _run_python_s(*argv, real=argv is first_argv)
                 self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
                 self.assertEqual(proc.stdout, "", f"stdout must be empty on pre-flight error: {proc.stdout!r}")
                 self.assertIn("cannot combine '-o -'", proc.stderr)

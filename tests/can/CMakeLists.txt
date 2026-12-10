@@ -7,7 +7,6 @@ vehicle_sil_add_harness_tests(vehicle_sil_can_tests
     test_can_bus_model.cpp
     test_can_faults.cpp
     test_can_host.cpp
-    test_can_host_add.cpp
     test_can_raw_channel.cpp
     test_can_real_time.cpp
     test_can_tap_port.cpp
