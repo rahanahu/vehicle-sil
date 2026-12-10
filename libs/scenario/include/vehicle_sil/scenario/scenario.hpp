@@ -90,6 +90,8 @@ enum class Compare
 };
 /// "eq", "ne", "ge", "le", "gt", "lt", "near".
 [[nodiscard]] const char* compare_name(Compare op);
+/// "active", "inactive", "unknown".
+[[nodiscard]] const char* availability_name(control::Availability availability);
 
 struct ScenarioComparison
 {
@@ -105,6 +107,8 @@ struct ScenarioCondition
 {
     std::size_t variable = 0; ///< index in Scenario::variables
     std::vector<ScenarioComparison> all;
+    /// Expected ECU-reported I/O availability (empty when not checked).
+    std::optional<control::Availability> availability{};
     /// As in the messages: "Engine.engine.speed ge 1700, le 1900".
     std::string text;
     std::size_t line = 0; ///< 1-based line of this condition clause (0 if unset)
@@ -413,6 +417,8 @@ struct Scenario
     /// scenario top-level `codecs:`, or null when no codecs were loaded.
     std::shared_ptr<const can_codec::CodecRegistry> codecs{};
 
+    /// True if any non-skipped step has a condition that checks ECU-reported availability.
+    [[nodiscard]] bool uses_availability() const noexcept;
     /// True if any non-skipped step is an `expect_can` assertion.
     [[nodiscard]] bool uses_can_assertions() const noexcept;
     /// True if any non-skipped `expect_can` step targets Raw CAN on `network`.
@@ -441,6 +447,10 @@ struct CatalogParticipant
     /// its entry has none. The range of a written value is the map's to say
     /// (control::MappedSchema::in_range()): the run's hub decides with the same code.
     std::shared_ptr<const control::MappedSchema> map{};
+    /// Control wire revision announced in `--describe` (`control.wire_revision`). Defaults to 1.
+    int wire_revision = 1;
+    /// True when the executable's `--describe` features include `"describe-availability"`.
+    bool describe_availability = false;
 };
 using ScenarioCatalog = std::vector<CatalogParticipant>;
 

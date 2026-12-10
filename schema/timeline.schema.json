@@ -673,6 +673,10 @@
                           }
                         }
                       }
+                    },
+                    "availability": {
+                      "type": "string",
+                      "description": "Expected ECU-reported I/O availability (\"active\", \"inactive\", or \"unknown\"); omitted when the condition does not check availability."
                     }
                   }
                 }
@@ -810,6 +814,38 @@
                           }
                         }
                       }
+                    },
+                    "expected_availability": {
+                      "type": "string",
+                      "description": "Expected ECU-reported I/O availability (\"active\", \"inactive\", or \"unknown\") when the condition specifies availability; omitted otherwise."
+                    },
+                    "actual_availability": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Observed ECU-reported I/O availability (\"active\", \"inactive\", or \"unknown\"); null when unavailable, not reported, or not yet observed. Omitted when the condition does not specify availability."
+                    },
+                    "availability_ms": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "description": "Virtual time in milliseconds of the last accepted complete availability report for this variable; null when none was observed or the participant disconnected. Omitted when the condition does not specify availability."
+                    },
+                    "availability_since_ms": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "description": "Virtual time in milliseconds at which this variable transitioned to actual_availability; null when actual_availability is null. Omitted when the condition does not specify availability."
+                    },
+                    "availability_reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Why the availability clause or simultaneous observation failed (\"mismatch\", \"not_reported\", \"no_sample_yet\", \"no_sample_in_window\", \"no_value_since_availability\", or \"disconnected\"); null when availability and simultaneous observation held and only a value comparison failed. Omitted when the condition does not specify availability."
                     }
                   }
                 }
@@ -966,6 +1002,31 @@
                   ]
                 }
               ]
+            }
+          },
+          "availability": {
+            "type": "array",
+            "description": "Piecewise-constant effective availability transitions for a sampled series watched by at least one availability condition; omitted otherwise.",
+            "items": {
+              "type": "object",
+              "required": [
+                "at_ms",
+                "state"
+              ],
+              "properties": {
+                "at_ms": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Virtual time in milliseconds at which this effective availability state began."
+                },
+                "state": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Effective availability state (\"active\", \"inactive\", or \"unknown\"), or null when the participant disconnected and availability became unobservable."
+                }
+              }
             }
           }
         }
@@ -1428,6 +1489,54 @@
                   "null"
                 ],
                 "description": "The time of the oldest point that stayed, of the points that can go (all of a sampled series; of a written series those of a ramp or a wave)."
+              }
+            }
+          }
+        },
+        "availability_per_series": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Present when the scenario checks availability: the most availability transitions kept per watched series; omitted otherwise."
+        },
+        "availability_total": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Present when the scenario checks availability: the most availability transitions kept across all watched series together; omitted otherwise."
+        },
+        "availability_dropped": {
+          "type": "array",
+          "description": "Present when the scenario checks availability: watched series that lost older availability transitions at the timeline limits; empty if none did; omitted otherwise.",
+          "items": {
+            "type": "object",
+            "required": [
+              "variable",
+              "dropped",
+              "dropped_from_ms",
+              "dropped_before_ms"
+            ],
+            "properties": {
+              "variable": {
+                "type": "string",
+                "description": "The variable whose availability transitions were dropped."
+              },
+              "dropped": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How many older availability transitions were evicted."
+              },
+              "dropped_from_ms": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "The virtual time of the oldest availability transition evicted."
+              },
+              "dropped_before_ms": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "The virtual time of the oldest availability transition that stayed; null if none stayed."
               }
             }
           }

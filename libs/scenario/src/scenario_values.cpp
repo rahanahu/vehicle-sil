@@ -3,6 +3,7 @@
 // The scenario's reader (scenario_reader.hpp): variables and their values, hexadecimal included.
 #include "scenario_reader.hpp"
 #include "scenario_variable_hint.hpp"
+#include "vehicle_sil/ecu/describe.hpp"
 
 namespace vehicle_sil::scenario::reader {
 
@@ -130,6 +131,8 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
         scenario_.variables.push_back(std::move(out));
         variables_.infos.push_back(nullptr);
         variables_.maps.push_back(nullptr);
+        variables_.catalog_participants.push_back(nullptr);
+        variables_.is_builtin.push_back(false);
         variables_.index.emplace(text, scenario_.variables.size() - 1);
         return scenario_.variables.size() - 1;
     }
@@ -244,6 +247,13 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     scenario_.variables.push_back(std::move(out));
     variables_.infos.push_back(&*v);
     variables_.maps.push_back(p->map.get());
+    variables_.catalog_participants.push_back(&*p);
+    const std::size_t vIdx = static_cast<std::size_t>(v - p->variables.begin());
+    const std::string_view actualName =
+        (p->map != nullptr && vIdx < p->map->sources().size() && !p->map->sources()[vIdx].empty())
+            ? std::string_view(p->map->sources()[vIdx])
+            : std::string_view(v->name);
+    variables_.is_builtin.push_back(is_builtin_variable(actualName));
     variables_.index.emplace(text, scenario_.variables.size() - 1);
     return scenario_.variables.size() - 1;
 }

@@ -77,6 +77,11 @@ StepFailure describe_failure(const Scenario& scenario, const ScenarioStep& step,
         {
             item.compared.push_back(StepComparedValue{scenario.variables[rhs.variable].text, rhs.value, rhs.sample});
         }
+        item.expected_availability = fc.expected_availability;
+        item.actual_availability = fc.actual_availability;
+        item.availability_ms = fc.availability_ms;
+        item.availability_since_ms = fc.availability_since_ms;
+        item.availability_reason = fc.availability_reason;
         out.conditions.push_back(std::move(item));
     }
     out.writes.reserve(failure.writes.size());
@@ -115,6 +120,106 @@ std::optional<control::Value> finite_or_empty(const std::optional<control::Value
         return std::nullopt;
     }
     return val;
+}
+
+template <class Var>
+bool step_seen_since(const Var& var, const std::optional<SimTime>& since) noexcept
+{
+    if (var.disconnected_at)
+    {
+        return false;
+    }
+    if (!since)
+    {
+        return true;
+    }
+    return (var.value_time && *var.value_time >= *since) || (var.availability_time && *var.availability_time >= *since);
+}
+
+struct AvailabilityEval
+{
+    bool has_requirement = false;
+    bool ok = true;
+    bool judged = true;
+    std::optional<control::Availability> expected{};
+    std::optional<control::Availability> actual{};
+    std::optional<SimTime> availability_ms{};
+    std::optional<SimTime> availability_since_ms{};
+    std::optional<AvailabilityReason> reason{};
+};
+
+/// Evaluates the availability clause (and simultaneous observation for compound conditions).
+/// When `for_failure_evidence` is true, always reports the LHS's current simultaneous-observation
+/// status (used when a compound condition failed due to an RHS variable in a beside watch).
+template <class Var>
+AvailabilityEval evaluate_availability(const ScenarioCondition& condition, const Var& lhs,
+                                       const std::optional<SimTime>& since, bool for_failure_evidence = false) noexcept
+{
+    AvailabilityEval ev;
+    if (!condition.availability.has_value())
+    {
+        return ev;
+    }
+    ev.has_requirement = true;
+    ev.expected = condition.availability;
+    if (!lhs.availability_supported)
+    {
+        ev.ok = false;
+        ev.judged = true;
+        ev.reason = AvailabilityReason::NotReported;
+        return ev;
+    }
+    if (lhs.disconnected_at)
+    {
+        ev.ok = false;
+        ev.judged = true;
+        ev.reason = AvailabilityReason::Disconnected;
+        return ev;
+    }
+    if (!for_failure_evidence && since && !step_seen_since(lhs, since))
+    {
+        ev.ok = true;
+        ev.judged = false;
+        return ev;
+    }
+    if (!lhs.observed_availability)
+    {
+        ev.ok = false;
+        ev.judged = true;
+        ev.reason = AvailabilityReason::NoSampleYet;
+        return ev;
+    }
+    ev.actual = lhs.observed_availability;
+    ev.availability_ms = lhs.availability_time;
+    ev.availability_since_ms = lhs.availability_since_time;
+    if (*lhs.observed_availability != *condition.availability)
+    {
+        ev.ok = false;
+        ev.judged = true;
+        ev.reason = AvailabilityReason::Mismatch;
+        return ev;
+    }
+    if (!condition.all.empty())
+    {
+        const bool simOk = lhs.value.has_value() && lhs.value_time && lhs.availability_since_time &&
+                           *lhs.value_time >= *lhs.availability_since_time;
+        // For non-beside watches, or failure evidence, or beside watches once a window value sample arrived,
+        // simultaneous observation must hold. In beside evaluate() before any window value sample arrives,
+        // defer to later samples or close(watch, U).
+        if (!since || for_failure_evidence || has_sample_since(lhs, since))
+        {
+            if (!simOk)
+            {
+                ev.ok = false;
+                ev.judged = true;
+                ev.reason = AvailabilityReason::NoValueSinceAvailability;
+                return ev;
+            }
+        }
+    }
+    ev.ok = true;
+    ev.judged = true;
+    return ev;
 }
 
 template <class Vars>
@@ -163,6 +268,17 @@ std::vector<std::size_t> failed_rhs_variables(const ScenarioCondition& condition
 bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<SimTime> since, bool& judged) const
 {
     const Variable& lhs = variables_[condition.variable];
+    const AvailabilityEval av = evaluate_availability(condition, lhs, since);
+    if (av.has_requirement && !av.ok)
+    {
+        judged = true;
+        return true;
+    }
+    if (condition.all.empty())
+    {
+        judged = av.judged;
+        return false;
+    }
     if (lhs.disconnected_at)
     {
         judged = true;
@@ -188,15 +304,15 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
                 }
             }
         }
-        judged = false;
+        judged = av.has_requirement && av.judged;
         return false; // no sample of its ECU from `since` yet (and no disconnected/non-finite RHS in window): not judged
     }
-    if (!condition.all.empty() && is_non_finite(*lhs.value))
+    if (is_non_finite(*lhs.value))
     {
         judged = true;
         return true;
     }
-    bool any_judged = false;
+    bool any_judged = av.has_requirement && av.judged;
     for (const ScenarioComparison& c : condition.all)
     {
         if (c.rhs_variable)
@@ -242,26 +358,81 @@ TimelineFailure ScenarioEngine::unmet_values(const ScenarioStep& step, std::opti
         if (is_unmet(condition, since, judged))
         {
             const Variable& lhs = variables_[condition.variable];
-            const bool hasLhs = has_sample_since(lhs, since);
+            const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, since);
             const std::optional<control::Value> lhsVal = hasLhs ? finite_or_empty(lhs.value) : std::nullopt;
             TimelineFailedCondition failed{
                 i,
                 lhsVal,
                 lhsVal ? lhs.value_time : std::nullopt,
             };
-            for (const std::size_t rhsIdx : failed_rhs_variables(condition, variables_, since))
+            if (condition.availability.has_value())
             {
-                const Variable& rhs = variables_[rhsIdx];
-                const bool hasRhs = has_sample_since(rhs, since);
-                const std::optional<control::Value> rhsVal = hasRhs ? finite_or_empty(rhs.value) : std::nullopt;
-                failed.compared.push_back(TimelineComparedValue{
-                    rhsIdx,
-                    rhsVal,
-                    rhsVal ? rhs.value_time : std::nullopt,
-                });
+                const AvailabilityEval av = evaluate_availability(condition, lhs, since, /*for_failure_evidence=*/true);
+                failed.expected_availability = av.expected;
+                failed.actual_availability = av.actual;
+                failed.availability_ms = av.availability_ms;
+                failed.availability_since_ms = av.availability_since_ms;
+                failed.availability_reason = av.reason;
+            }
+            if (!condition.all.empty())
+            {
+                for (const std::size_t rhsIdx : failed_rhs_variables(condition, variables_, since))
+                {
+                    const Variable& rhs = variables_[rhsIdx];
+                    const bool hasRhs = has_sample_since(rhs, since);
+                    const std::optional<control::Value> rhsVal = hasRhs ? finite_or_empty(rhs.value) : std::nullopt;
+                    failed.compared.push_back(TimelineComparedValue{
+                        rhsIdx,
+                        rhsVal,
+                        rhsVal ? rhs.value_time : std::nullopt,
+                    });
+                }
             }
             out.conditions.push_back(std::move(failed));
         }
+    }
+    return out;
+}
+
+TimelineFailure ScenarioEngine::unmet_not_reported_values(const ScenarioStep& step) const
+{
+    TimelineFailure out;
+    for (std::size_t i = 0; i < step.conditions.size(); ++i)
+    {
+        const ScenarioCondition& condition = step.conditions[i];
+        if (!condition.availability.has_value() || variables_[condition.variable].availability_supported)
+        {
+            continue;
+        }
+        const Variable& lhs = variables_[condition.variable];
+        const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, std::nullopt);
+        const std::optional<control::Value> lhsVal = hasLhs ? finite_or_empty(lhs.value) : std::nullopt;
+        TimelineFailedCondition failed{
+            i,
+            lhsVal,
+            lhsVal ? lhs.value_time : std::nullopt,
+        };
+        failed.expected_availability = condition.availability;
+        failed.availability_reason = AvailabilityReason::NotReported;
+        out.conditions.push_back(std::move(failed));
+    }
+    return out;
+}
+
+std::string ScenarioEngine::unmet_not_reported(const ScenarioStep& step) const
+{
+    std::string out;
+    const bool distinctClauseLines = detail::has_distinct_lines(step.conditions);
+    for (const ScenarioCondition& condition : step.conditions)
+    {
+        if (!condition.availability.has_value() || variables_[condition.variable].availability_supported)
+        {
+            continue;
+        }
+        const std::string clauseLoc =
+            distinctClauseLines && condition.line > 0 ? " (line " + std::to_string(condition.line) + ")" : std::string{};
+        const std::string entry = condition.text + clauseLoc + ", but it does not report availability";
+        out += (out.empty() ? "" : "; ") + entry;
     }
     return out;
 }
@@ -279,39 +450,97 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
         {
             continue;
         }
-        const bool hasLhs = has_sample_since(lhs, since);
         const std::string clauseLoc =
             distinctClauseLines && condition.line > 0 ? " (line " + std::to_string(condition.line) + ")" : std::string{};
         const std::string& lhsPeer = scenario_.participants[v.participant].name;
-        std::string entry =
-            condition.text + clauseLoc + ", but " +
-            (hasLhs ? "it was " + value_text(*lhs.value, &v) + " (its sample of " + ms_text(*lhs.value_time) + " ms)"
-                    : lhs.disconnected_at
-                          ? "it was unavailable (participant '" + lhsPeer + "' disconnected at " +
-                                ms_text(*lhs.disconnected_at) + " ms)"
-                          : since ? "it had no sample from " + ms_text(*since) + " ms yet"
-                                  : std::string("it had no value yet (no sample of its ECU had arrived)"));
-        const std::vector<std::size_t> rhsVars = failed_rhs_variables(condition, variables_, since);
-        if (!rhsVars.empty())
+        const AvailabilityEval av = evaluate_availability(condition, lhs, since, /*for_failure_evidence=*/true);
+        const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, since);
+        std::string entry;
+        if (av.has_requirement && av.reason.has_value())
         {
-            entry += " while ";
-            for (std::size_t k = 0; k < rhsVars.size(); ++k)
-            {
-                const Variable& rhs = variables_[rhsVars[k]];
-                const ScenarioVariable& rv = scenario_.variables[rhsVars[k]];
-                const bool hasRhs = has_sample_since(rhs, since);
-                if (k > 0)
+            const auto avail_times = [&]() -> std::string {
+                std::string t;
+                if (av.availability_since_ms)
                 {
-                    entry += " and ";
+                    t += "since " + ms_text(*av.availability_since_ms) + " ms";
                 }
-                const std::string& rhsPeer = scenario_.participants[rv.participant].name;
-                entry += rv.text + " " +
-                         (hasRhs ? "was " + value_text(*rhs.value, &rv) + " (its sample of " + ms_text(*rhs.value_time) + " ms)"
-                                 : rhs.disconnected_at
-                                       ? "was unavailable (participant '" + rhsPeer + "' disconnected at " +
-                                             ms_text(*rhs.disconnected_at) + " ms)"
-                                       : since ? "had no sample from " + ms_text(*since) + " ms yet"
-                                               : std::string("had no value yet (no sample of its ECU had arrived)"));
+                if (av.availability_ms)
+                {
+                    if (!t.empty())
+                    {
+                        t += ", ";
+                    }
+                    t += "last seen at " + ms_text(*av.availability_ms) + " ms";
+                }
+                return t;
+            };
+            switch (*av.reason)
+            {
+            case AvailabilityReason::NotReported:
+                entry = condition.text + clauseLoc + ", but it does not report availability";
+                break;
+            case AvailabilityReason::Disconnected:
+                entry = condition.text + clauseLoc + ", but it was unavailable (participant '" + lhsPeer +
+                        "' disconnected at " + ms_text(*lhs.disconnected_at) + " ms)";
+                break;
+            case AvailabilityReason::NoSampleYet:
+                entry = condition.text + clauseLoc + ", but no availability report had arrived yet";
+                break;
+            case AvailabilityReason::NoSampleInWindow:
+                entry = condition.text + clauseLoc + ", but no sample arrived in that time";
+                break;
+            case AvailabilityReason::Mismatch:
+                entry = condition.text + clauseLoc + ", but its availability was " +
+                        std::string(availability_name(*av.actual)) + " (" + avail_times() + ")";
+                break;
+            case AvailabilityReason::NoValueSinceAvailability:
+            {
+                const std::string becameAt = av.availability_since_ms ? ms_text(*av.availability_since_ms) : std::string("?");
+                const std::string lastVal =
+                    hasLhs ? "last value was " + value_text(*lhs.value, &v) + " at " + ms_text(*lhs.value_time) + " ms"
+                           : std::string("no value sample yet");
+                entry = condition.text + clauseLoc + ", but no value sample arrived after its availability became " +
+                        std::string(availability_name(*av.actual)) + " at " + becameAt + " ms (" + lastVal +
+                        "; availability " + std::string(availability_name(*av.actual)) + " " + avail_times() + ")";
+                break;
+            }
+            }
+        }
+        else
+        {
+            entry =
+                condition.text + clauseLoc + ", but " +
+                (hasLhs ? "it was " + value_text(*lhs.value, &v) + " (its sample of " + ms_text(*lhs.value_time) + " ms)"
+                        : lhs.disconnected_at
+                              ? "it was unavailable (participant '" + lhsPeer + "' disconnected at " +
+                                    ms_text(*lhs.disconnected_at) + " ms)"
+                              : since ? "it had no sample from " + ms_text(*since) + " ms yet"
+                                      : std::string("it had no value yet (no sample of its ECU had arrived)"));
+        }
+        if (!condition.all.empty() && (!av.has_requirement || !av.reason.has_value()))
+        {
+            const std::vector<std::size_t> rhsVars = failed_rhs_variables(condition, variables_, since);
+            if (!rhsVars.empty())
+            {
+                entry += " while ";
+                for (std::size_t k = 0; k < rhsVars.size(); ++k)
+                {
+                    const Variable& rhs = variables_[rhsVars[k]];
+                    const ScenarioVariable& rv = scenario_.variables[rhsVars[k]];
+                    const bool hasRhs = has_sample_since(rhs, since);
+                    if (k > 0)
+                    {
+                        entry += " and ";
+                    }
+                    const std::string& rhsPeer = scenario_.participants[rv.participant].name;
+                    entry += rv.text + " " +
+                             (hasRhs ? "was " + value_text(*rhs.value, &rv) + " (its sample of " + ms_text(*rhs.value_time) + " ms)"
+                                     : rhs.disconnected_at
+                                           ? "was unavailable (participant '" + rhsPeer + "' disconnected at " +
+                                                 ms_text(*rhs.disconnected_at) + " ms)"
+                                           : since ? "had no sample from " + ms_text(*since) + " ms yet"
+                                                   : std::string("had no value yet (no sample of its ECU had arrived)"));
+                }
             }
         }
         out += (out.empty() ? "" : "; ") + entry;

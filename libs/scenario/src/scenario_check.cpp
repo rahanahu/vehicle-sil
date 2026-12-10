@@ -251,6 +251,11 @@ ScenarioCatalog scenario_catalog(const config::CheckReport& check)
             else
             {
                 c.step = *d.step();
+                if (d.control())
+                {
+                    c.wire_revision = d.control()->wire_revision;
+                }
+                c.describe_availability = d.takes(ecu_executable::kFeatureDescribeAvailability);
             }
         }
         out.push_back(std::move(c));

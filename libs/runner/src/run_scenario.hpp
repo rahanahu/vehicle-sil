@@ -187,6 +187,7 @@ private:
     std::optional<scenario::CanCutoff> can_cutoff_{};
     bool can_handover_ = false;
     bool can_preview_populated_ = false;
+    bool uses_availability_ = false; ///< active scenario checks availability (gates AvailabilitySnapshot delivery)
     std::unique_ptr<RunScenarioCanBridge> can_bridge_; ///< touched as engine_ is (window/scenario/main)
     std::optional<SimTime> dynamic_origin_{};          ///< active dynamic scenario origin (worker/main)
     std::optional<SimTime> dynamic_tp_seeded_to_{};    ///< exclusive upper bound already seeded into can_bridge_

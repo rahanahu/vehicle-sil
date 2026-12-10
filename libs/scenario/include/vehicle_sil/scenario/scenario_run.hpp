@@ -63,6 +63,11 @@ struct StepFailedCondition
     std::optional<control::Value> actual{};
     std::optional<SimTime> sample{};
     std::vector<StepComparedValue> compared{};
+    std::optional<control::Availability> expected_availability{};
+    std::optional<control::Availability> actual_availability{};
+    std::optional<SimTime> availability_ms{};
+    std::optional<SimTime> availability_since_ms{};
+    std::optional<AvailabilityReason> availability_reason{};
 };
 
 /// A write of the request a failed step failed on (self-contained, for run --json).
@@ -440,7 +445,8 @@ public:
     /// sets `now_ = p`, seeds variables from `seed_samples` (strictly `< p`), issues steps
     /// relative to `origin_`, and submits writes for `(p, p + tick]`.
     void begin_at(SimTime p, const std::vector<EnginePeer>& peers,
-                  const std::vector<std::shared_ptr<const control::Snapshot>>& seed_samples = {});
+                  const std::vector<std::shared_ptr<const control::Snapshot>>& seed_samples = {},
+                  const std::vector<std::shared_ptr<const control::AvailabilitySnapshot>>& seed_availability = {});
     /// Extra-only participants referenced by TimelineRecord::extra_variables() that are not in
     /// Scenario::participants, in first-seen order.
     [[nodiscard]] const std::vector<std::string>& extra_participants() const noexcept { return extra_participants_; }
@@ -448,6 +454,9 @@ public:
     /// mismatched peers are skipped cleanly without affecting scenario steps or verdicts.
     void begin_extra(const std::vector<EnginePeer>& peers);
     void sample(std::size_t participant, std::shared_ptr<const control::Snapshot> sample);
+    /// Queues one accepted availability snapshot of a scenario participant (ignored when
+    /// `!scenario.uses_availability()` so availability-free scenarios are completely unaffected).
+    void availability(std::size_t participant, std::shared_ptr<const control::AvailabilitySnapshot> snapshot);
     /// Records that a scenario participant disconnected at virtual time `at`. From `at` onward
     /// (until a newer sample with `sample->time > at` arrives from that participant), its
     /// variables are unavailable and cannot satisfy conditions or seed motions.
@@ -485,9 +494,14 @@ private:
     {
         std::optional<std::size_t> index; ///< in its participant's samples
         std::string problem;              ///< why it cannot be used in this run, or ""
+        bool peer_disconnected_at_bind = false; ///< true when bind_peers saw !connected
         std::optional<control::Value> value; ///< of the latest sample looked at
         std::optional<SimTime> value_time;
-        std::optional<SimTime> disconnected_at; ///< set on peer disconnect at t_disc; cleared by sample with t > t_disc
+        std::optional<SimTime> disconnected_at; ///< set on peer disconnect at t_disc; cleared by sample/availability with t > t_disc
+        bool availability_supported = false; ///< PeerInfo::schema[idx].availability.has_value()
+        std::optional<control::Availability> observed_availability; ///< nullopt until first live AvailabilitySnapshot
+        std::optional<SimTime> availability_time; ///< last accepted AvailabilitySnapshot time (never advanced by ValueSample)
+        std::optional<SimTime> availability_since_time; ///< transition time from AvailabilitySnapshot::since[idx]
     };
     struct Watch
     {
@@ -618,6 +632,9 @@ private:
     [[nodiscard]] std::string unmet(const ScenarioStep& step, std::optional<SimTime> since = std::nullopt) const;
     /// The same conditions, for the record: which, with the value and the time of its sample.
     [[nodiscard]] TimelineFailure unmet_values(const ScenarioStep& step, std::optional<SimTime> since = std::nullopt) const;
+    /// Permanent `not_reported` conditions of `step` only (for immediate failure on wait_until / within_ms).
+    [[nodiscard]] std::string unmet_not_reported(const ScenarioStep& step) const;
+    [[nodiscard]] TimelineFailure unmet_not_reported_values(const ScenarioStep& step) const;
     [[nodiscard]] bool is_unmet(const ScenarioCondition& condition, std::optional<SimTime> since, bool& judged) const;
     /// What a step failed of when `failed` (a target of `result`) did not apply its part of
     /// `write`: every write of the request with whether it was applied, as the results of
@@ -661,8 +678,10 @@ private:
     SimTime now_{};                  ///< the tick being handled
     std::vector<bool> participants_read_; ///< participants whose samples scenario conditions or motions read
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions
+    bool uses_availability_ = false; ///< true if any non-skipped scenario condition checks availability
     std::vector<Variable> variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> samples_; ///< per participant, not looked at yet
+    std::vector<std::deque<std::shared_ptr<const control::AvailabilitySnapshot>>> availabilities_; ///< per participant
     std::vector<std::deque<SimTime>> disconnects_; ///< per participant, disconnect timestamps not looked at yet
     std::vector<std::string> extra_participants_;
     std::vector<ExtraVariable> extra_variables_;
@@ -691,6 +710,8 @@ private:
     /// With a record, once the scenario is over: the samples that were not looked at.
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> left_;
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> extra_left_;
+    std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> avail_left_;
+    std::vector<std::pair<std::size_t, SimTime>> disconnect_left_;
 };
 
 } // namespace vehicle_sil::scenario

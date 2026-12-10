@@ -528,6 +528,19 @@ def _scenario_var_value_target(file_kind: str, key_stack: tuple[_KeySeg, ...]) -
     return None
 
 
+def _is_availability_field(file_kind: str, key_stack: tuple[_KeySeg, ...]) -> bool:
+    """Return True when `key_stack` points to `steps[].{expect,wait_until}.<var>.availability`."""
+    if file_kind not in ("scenario", "template") or len(key_stack) != 5:
+        return False
+    return (
+        key_stack[0] == "steps"
+        and isinstance(key_stack[1], int)
+        and key_stack[2] in ("expect", "wait_until")
+        and isinstance(key_stack[3], str)
+        and key_stack[4] == "availability"
+    )
+
+
 def _is_expect_can_signal_value(file_kind: str, key_stack: tuple[_KeySeg, ...]) -> bool:
     """Return True for decoded CAN signal value positions in `steps[].expect_can.expect.<sig>`."""
     if file_kind not in ("scenario", "template") or len(key_stack) < 5:
@@ -925,6 +938,32 @@ def _walk_legacy_nodes(
                         f"Quote \"{raw}\" to pass the value as a string, or use a 64-bit integer.",
                     )
                     return
+
+                if _is_availability_field(file_kind, key_stack):
+                    if not new_node.quoted and new_node.kind == "string" and new_node.value.lower() in _YAML_11_BOOL_WORDS:
+                        add(
+                            line,
+                            col,
+                            path,
+                            raw,
+                            "new_error",
+                            legacy_desc,
+                            f"error [scenario-value] availability must be \"active\", \"inactive\", or \"unknown\", found string {raw!r} (YAML 1.1 boolean word)",
+                            f"Write \"active\", \"inactive\", or \"unknown\" instead of {raw!r}.",
+                        )
+                        return
+                    if new_node.kind != "string":
+                        add(
+                            line,
+                            col,
+                            path,
+                            raw,
+                            "new_error",
+                            legacy_desc,
+                            f"error [scenario-value] availability must be \"active\", \"inactive\", or \"unknown\", found {new_node.kind} {raw!r}",
+                            f"Write \"active\", \"inactive\", or \"unknown\" instead of {raw!r}.",
+                        )
+                        return
 
                 str_rule = _string_field_rule(file_kind, key_stack, param_decl_types)
                 if str_rule is not None and not new_node.quoted:

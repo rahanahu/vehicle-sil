@@ -45,6 +45,20 @@ const char* watch_mode_name(WatchMode mode)
     return "at";
 }
 
+const char* availability_reason_name(AvailabilityReason reason)
+{
+    switch (reason)
+    {
+    case AvailabilityReason::Mismatch: return "mismatch";
+    case AvailabilityReason::NotReported: return "not_reported";
+    case AvailabilityReason::NoSampleYet: return "no_sample_yet";
+    case AvailabilityReason::NoSampleInWindow: return "no_sample_in_window";
+    case AvailabilityReason::NoValueSinceAvailability: return "no_value_since_availability";
+    case AvailabilityReason::Disconnected: return "disconnected";
+    }
+    return "mismatch";
+}
+
 TimelineRecord::TimelineRecord(const Scenario& scenario, TimelineLimits limits,
                                std::span<const RecordedVariable> extra_recorded) :
   limits_(limits)
@@ -52,6 +66,7 @@ TimelineRecord::TimelineRecord(const Scenario& scenario, TimelineLimits limits,
     const std::size_t count = scenario.variables.size();
     std::vector<bool> writes(count, false);
     std::vector<bool> reads(count, false);
+    std::vector<bool> avail_watched(count, false);
     for (const ScenarioStep& step : scenario.steps)
     {
         for (const ScenarioWrite& w : step.writes)
@@ -65,6 +80,11 @@ TimelineRecord::TimelineRecord(const Scenario& scenario, TimelineLimits limits,
         for (const ScenarioCondition& c : step.conditions)
         {
             reads[c.variable] = true;
+            if (step.skipped.empty() && c.availability.has_value())
+            {
+                avail_watched[c.variable] = true;
+                uses_availability_ = true;
+            }
             for (const ScenarioComparison& comp : c.all)
             {
                 if (comp.rhs_variable)
@@ -123,6 +143,7 @@ TimelineRecord::TimelineRecord(const Scenario& scenario, TimelineLimits limits,
         {
             sampled_[v] = series_.size();
             series_.push_back(Series{v, true});
+            series_.back().availability_watched = avail_watched[v];
         }
     }
     for (std::size_t k = 0; k < extra_variables_.size(); ++k)
@@ -259,6 +280,53 @@ void TimelineRecord::sampled(std::size_t variable, SimTime at, const control::Va
     }
 }
 
+void TimelineRecord::availability(std::size_t variable, SimTime at, std::optional<control::Availability> state)
+{
+    if (closed_ || variable >= sampled_.size() || !sampled_[variable])
+    {
+        return;
+    }
+    Series& series = series_[*sampled_[variable]];
+    if (!series.availability_watched)
+    {
+        return;
+    }
+    if (!series.availability.empty())
+    {
+        if (series.availability.back().at == at)
+        {
+            if (series.availability.size() >= 2 &&
+                series.availability[series.availability.size() - 2].state == state)
+            {
+                series.availability.pop_back();
+                if (availability_total_ > 0)
+                {
+                    --availability_total_;
+                }
+                return;
+            }
+            series.availability.back().state = state;
+            return;
+        }
+        if (series.availability.back().state == state)
+        {
+            return;
+        }
+    }
+    else if (series.availability_dropped == 0 && !state.has_value())
+    {
+        return;
+    }
+    series.availability.push_back(AvailabilityPoint{at, state});
+    ++availability_total_;
+    if (limits_.availability_per_series == 0 || limits_.availability_total == 0 ||
+        series.availability.size() >= 2 * limits_.availability_per_series ||
+        availability_total_ >= 2 * limits_.availability_total)
+    {
+        enforce_availability(false);
+    }
+}
+
 void TimelineRecord::line(Line line)
 {
     if (!closed_)
@@ -291,6 +359,16 @@ std::uint64_t TimelineRecord::dropped() const noexcept
     for (const Series& series : series_)
     {
         out += series.dropped;
+    }
+    return out;
+}
+
+std::uint64_t TimelineRecord::dropped_availability() const noexcept
+{
+    std::uint64_t out = 0;
+    for (const Series& series : series_)
+    {
+        out += series.availability_dropped;
     }
     return out;
 }
@@ -506,12 +584,18 @@ void TimelineRecord::close(std::optional<SimTime> to)
         {
             series.written.clear();
             series.samples.clear();
+            series.availability.clear();
+            if (series.availability_dropped > 0)
+            {
+                series.availability_dropped_before.reset();
+            }
             series.droppable = 0;
             series.sample_count = 0;
             series.first_sample.reset();
             series.last_sample.reset();
         }
         total_ = 0;
+        availability_total_ = 0;
         events_.clear();
         events_dropped_.clear();
         for (const ParticipantEvents& pe : participant_events_)
@@ -573,9 +657,28 @@ void TimelineRecord::close(std::optional<SimTime> to)
                 series.first_sample.reset();
             }
             series.last_sample = series.samples.empty() ? std::nullopt : std::optional<SimTime>(series.samples.back().last);
+            while (!series.availability.empty() && series.availability.back().at > limit)
+            {
+                series.availability.pop_back();
+            }
+            if (series.availability_dropped > 0)
+            {
+                if (series.availability.empty())
+                {
+                    series.availability_dropped_before.reset();
+                }
+                else
+                {
+                    series.availability_dropped_before = series.availability.front().at;
+                }
+            }
         }
     }
     enforce(true);
+    if (uses_availability_)
+    {
+        enforce_availability(true);
+    }
     if (events_enabled_)
     {
         events_total_ = 0;
@@ -844,6 +947,140 @@ void TimelineRecord::enforce(bool final)
         }
     }
     total_ = total;
+}
+
+void TimelineRecord::drop_oldest_availability(Series& series, std::size_t keep)
+{
+    if (series.availability.size() <= keep)
+    {
+        return;
+    }
+    const std::size_t drop = series.availability.size() - keep;
+    if (!series.availability_dropped_from)
+    {
+        series.availability_dropped_from = series.availability.front().at;
+    }
+    else
+    {
+        series.availability_dropped_from = std::min(*series.availability_dropped_from, series.availability.front().at);
+    }
+    series.availability_dropped += static_cast<std::uint64_t>(drop);
+    series.availability.erase(series.availability.begin(),
+                              series.availability.begin() + static_cast<std::ptrdiff_t>(drop));
+    if (!series.availability.empty())
+    {
+        series.availability_dropped_before = series.availability.front().at;
+    }
+    else
+    {
+        series.availability_dropped_before.reset();
+    }
+}
+
+void TimelineRecord::enforce_availability(bool final)
+{
+    const std::size_t perSeries =
+        final ? limits_.availability_per_series : limits_.availability_per_series + limits_.availability_per_series / 2;
+    const std::size_t all =
+        final ? limits_.availability_total : limits_.availability_total + limits_.availability_total / 2;
+    std::vector<std::size_t> counts(series_.size(), 0);
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < series_.size(); ++i)
+    {
+        if (!series_[i].availability_watched)
+        {
+            continue;
+        }
+        drop_oldest_availability(series_[i], perSeries);
+        counts[i] = series_[i].availability.size();
+        total += counts[i];
+    }
+    if (total > all)
+    {
+        if (all == 0)
+        {
+            for (Series& s : series_)
+            {
+                if (s.availability_watched)
+                {
+                    drop_oldest_availability(s, 0);
+                }
+            }
+            availability_total_ = 0;
+            return;
+        }
+        const auto fits = [&](std::size_t level) {
+            std::size_t sum = 0;
+            for (const std::size_t c : counts)
+            {
+                sum += std::min(c, level);
+            }
+            return sum <= all;
+        };
+        std::size_t low = 0;
+        std::size_t high = *std::max_element(counts.begin(), counts.end());
+        while (low < high)
+        {
+            const std::size_t middle = low + (high - low + 1) / 2;
+            if (fits(middle))
+            {
+                low = middle;
+            }
+            else
+            {
+                high = middle - 1;
+            }
+        }
+        total = 0;
+        for (std::size_t i = 0; i < series_.size(); ++i)
+        {
+            if (!series_[i].availability_watched)
+            {
+                continue;
+            }
+            drop_oldest_availability(series_[i], low + 1);
+            total += series_[i].availability.size();
+        }
+        while (total > all)
+        {
+            std::size_t victim = 0;
+            bool found = false;
+            for (std::size_t i = 0; i < series_.size(); ++i)
+            {
+                const Series& s = series_[i];
+                if (!s.availability_watched || s.availability.empty())
+                {
+                    continue;
+                }
+                if (!found)
+                {
+                    victim = i;
+                    found = true;
+                    continue;
+                }
+                const Series& cur = series_[victim];
+                if (s.availability.size() != cur.availability.size())
+                {
+                    if (s.availability.size() > cur.availability.size())
+                    {
+                        victim = i;
+                    }
+                }
+                else if (std::tuple{s.availability.front().at, s.variable} <
+                         std::tuple{cur.availability.front().at, cur.variable})
+                {
+                    victim = i;
+                }
+            }
+            if (!found)
+            {
+                break;
+            }
+            drop_oldest_availability(series_[victim], series_[victim].availability.size() - 1);
+            --total;
+        }
+    }
+    availability_total_ = total;
 }
 
 void TimelineRecord::drop_oldest_events(ParticipantEvents& pe, std::size_t keep)
