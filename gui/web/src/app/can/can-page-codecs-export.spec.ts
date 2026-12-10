@@ -5,7 +5,16 @@ import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { CanPage, LIVE_UPDATE_THROTTLE_MS } from './can-page';
-import { createCanPageHarness } from './can-page-test-harness';
+import {
+  canBucketsPage,
+  canFramesPage,
+  canJ1939Message,
+  canNetSummary,
+  canRetention,
+  canSummaryResponse,
+  canTimelineDoc,
+  createCanPageHarness,
+} from './can-page-test-harness';
 
 describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
   const harness = createCanPageHarness();
@@ -287,13 +296,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     expect(decode2.request.body.can_id).toBe(0x200);
 
     // Switch Run (activeSourceKey changes) -> decode #2 aborted and inspector closed
-    const ok = { ok: true, reason: null, message: null, caution: null };
-    fake.last().send({
-      type: 'session',
-      stream_seq: 3,
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      session: makeSession('run-2'),
-    });
+    harness.sendSession(makeSession('run-2'), 3);
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
     expect(decode2.cancelled).toBe(true);
@@ -318,40 +321,19 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    const retention = {
-      available: true,
+    const retention = canRetention({
       recording: true,
-      closed: false,
       clean_close: false,
       max_bytes: 1024,
       retained_bytes: 256,
-      chunk_count: 1,
       total_frames: 4,
-      retained_frames: 4,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 4,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 40_000_000,
-      oldest_ms: 1,
       latest_ms: 40,
-    };
+    });
     for (const r of httpMock.match('api/runs/run-j1939/can/summary')) {
-      r.flush({ format: 1, retention, networks: [{ name: 'CAN1', frames: 4, unique_ids: 2 }] });
+      r.flush(canSummaryResponse(retention, [{ name: 'CAN1', frames: 4, unique_ids: 2 }]));
     }
     for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-j1939/can/buckets'))) {
-      r.flush({
-        retention,
-        from_ns: 1_000_000,
-        to_ns: 40_000_000,
-        from_ms: 1,
-        to_ms: 40,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      r.flush(canBucketsPage(retention, 1, 40));
     }
     await settle();
 
@@ -359,26 +341,16 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     byId('mode-j1939')!.click();
     await settle();
 
-    const completeMsg = {
-      seq: 1,
-      first_seq: 1,
+    const completeMsg = canJ1939Message({
       last_seq: 2,
       at_ns: 20_000_000,
       at_ms: 20,
-      started_at_ns: 10_000_000,
-      started_at_ms: 10,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
       transport: 'bam' as const,
       status: 'complete' as const,
-      abort_reason: 0,
       priority: 6,
       pgn: 0xfeca,
       pgn_hex: '0xFECA',
-      pdu1: false,
       sa: 0x00,
-      sa_hex: '0x00',
       da: 0xff,
       da_hex: '0xFF',
       da_kind: 'global' as const,
@@ -387,10 +359,8 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       packets_expected: 2,
       packets_received: 2,
       frame_count: 3,
-      retransmit_count: 0,
-      conflicting_packets: 0,
       data: '0102030405060708090A',
-    };
+    });
     const incompleteMsg = {
       ...completeMsg,
       seq: 2,
@@ -403,20 +373,13 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     const jReq = httpMock.expectOne((r) =>
       r.url.startsWith('api/runs/run-j1939/can/j1939/messages'),
     );
-    jReq.flush({
-      retention,
-      networks: ['CAN1'],
-      items: [completeMsg, incompleteMsg],
-      has_more: false,
-      scan_limited: false,
-      cursor_at_ns: null,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-      skipped_non_j1939_frames: 0,
-    });
+    jReq.flush(
+      canFramesPage(retention, {
+        items: [completeMsg, incompleteMsg],
+        cursor_at_ns: null,
+        skipped_non_j1939_frames: 0,
+      }),
+    );
     await settle();
 
     // Click complete J1939 message -> fires decode with kind: 'j1939'
@@ -684,25 +647,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
   });
 
   it('gates ASC export across live, ended .canlog, external monitor, inline timeline, and server replay, and enforces J1939 filter carryover guard', async () => {
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 67_108_864,
-      retained_bytes: 2048,
-      chunk_count: 1,
-      total_frames: 4,
-      retained_frames: 4,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 4,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 10_000_000,
-      oldest_ms: 1,
-      latest_ms: 10,
-    };
+    const retention = canRetention({ retained_bytes: 2048, total_frames: 4, latest_ms: 10 });
 
     httpMock.expectOne('api/can-codecs').flush(codecListPayload([]));
     fake.last().open();
@@ -711,19 +656,12 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     sendHello('run-live', true);
     await settle();
     for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-live/can/'))) {
-      r.flush({
-        format: 1,
-        retention: { ...retention, recording: true, closed: false },
-        networks: [],
-        buckets: [],
-        from_ns: 1_000_000,
-        to_ns: 10_000_000,
-        from_ms: 1,
-        to_ms: 10,
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      r.flush(
+        canBucketsPage({ ...retention, recording: true, closed: false }, 1, 10, {
+          format: 1,
+          networks: [],
+        }),
+      );
     }
     await settle();
     const toggleBtn = byId<HTMLButtonElement>('can-export-toggle')!;
@@ -735,12 +673,8 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     expect(byId('can-export-panel')).toBeNull();
 
     // 2. Run ends with saved .canlog (timeline_url matches run_id) -> enabled!
-    const ok = { ok: true, reason: null, message: null, caution: null };
-    fake.last().send({
-      type: 'session',
-      stream_seq: 3,
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      session: {
+    harness.sendSession(
+      {
         ...makeSession('run-live', true),
         state: 'ended',
         phase: 'ended',
@@ -756,23 +690,12 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
         },
         can: { ...makeSession('run-live', true).can, state: 'ended' },
       },
-    });
+      3,
+    );
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
     for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-live/can/'))) {
-      r.flush({
-        format: 1,
-        retention,
-        networks: [],
-        buckets: [],
-        from_ns: 1_000_000,
-        to_ns: 10_000_000,
-        from_ms: 1,
-        to_ms: 10,
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      r.flush(canBucketsPage(retention, 1, 10, { format: 1, networks: [] }));
     }
     await settle();
     expect(toggleBtn.getAttribute('aria-disabled')).toBeNull();
@@ -836,55 +759,25 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       can_log: { format: 1, ...retention },
     });
     await settle();
-    httpMock.expectOne('api/runs/run-exp/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [
-        {
-          name: 'CAN1',
-          total_frames: 2,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-        {
-          name: 'CAN2',
-          total_frames: 2,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
-    });
+    httpMock
+      .expectOne('api/runs/run-exp/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('CAN1', 2), canNetSummary('CAN2', 2)]));
     await settle();
     for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-exp/can/'))) {
-      r.flush({
-        retention,
-        networks: ['CAN1', 'CAN2'],
-        items: [],
-        buckets: [],
-        from_ns: 1_000_000,
-        to_ns: 10_000_000,
-        from_ms: 1,
-        to_ms: 10,
-        approximate: false,
-        complete: true,
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 0,
-      });
+      r.flush(
+        canFramesPage(retention, {
+          networks: ['CAN1', 'CAN2'],
+          buckets: [],
+          from_ns: 1_000_000,
+          to_ns: 10_000_000,
+          from_ms: 1,
+          to_ms: 10,
+          approximate: false,
+          complete: true,
+          cursor_at_ns: null,
+          skipped_non_j1939_frames: 0,
+        }),
+      );
     }
     await settle();
 
@@ -913,27 +806,20 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     await vi.advanceTimersByTimeAsync(200);
     await settle();
     for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-exp/can/'))) {
-      r.flush({
-        retention,
-        networks: ['CAN1', 'CAN2'],
-        items: [],
-        buckets: [],
-        from_ns: 1_000_000,
-        to_ns: 10_000_000,
-        from_ms: 1,
-        to_ms: 10,
-        approximate: false,
-        complete: true,
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 0,
-      });
+      r.flush(
+        canFramesPage(retention, {
+          networks: ['CAN1', 'CAN2'],
+          buckets: [],
+          from_ns: 1_000_000,
+          to_ns: 10_000_000,
+          from_ms: 1,
+          to_ms: 10,
+          approximate: false,
+          complete: true,
+          cursor_at_ns: null,
+          skipped_non_j1939_frames: 0,
+        }),
+      );
     }
     await settle();
 
@@ -1026,25 +912,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
   });
 
   it('uses authoritative /can/summary for ended-run ASC export gating even when can_status omits max_bytes', async () => {
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 67_108_864,
-      retained_bytes: 2048,
-      chunk_count: 1,
-      total_frames: 4,
-      retained_frames: 4,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 4,
-      oldest_at_ns: 1_000_000,
-      latest_at_ns: 10_000_000,
-      oldest_ms: 1,
-      latest_ms: 10,
-    };
+    const retention = canRetention({ retained_bytes: 2048, total_frames: 4, latest_ms: 10 });
 
     httpMock.expectOne('api/can-codecs').flush(codecListPayload([]));
     fake.last().open();
@@ -1091,30 +959,15 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     expect(toggleBtn.getAttribute('aria-disabled')).toBe('true');
 
     for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-ended-no-max/can/'))) {
-      r.flush({
-        format: 1,
-        retention,
-        networks: [],
-        buckets: [],
-        from_ns: 1_000_000,
-        to_ns: 10_000_000,
-        from_ms: 1,
-        to_ms: 10,
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      r.flush(canBucketsPage(retention, 1, 10, { format: 1, networks: [] }));
     }
     await settle();
     expect(toggleBtn.getAttribute('aria-disabled')).toBeNull();
 
     // 2. Ended run whose WS can_status had max_bytes, but authoritative /can/summary returns format: null
     //    (inline-only timeline, no .canlog) -> stays DISABLED!
-    fake.last().send({
-      type: 'session',
-      stream_seq: 2,
-      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
-      session: {
+    harness.sendSession(
+      {
         ...makeSession('run-ended-inline', true),
         state: 'ended',
         phase: 'ended',
@@ -1130,23 +983,17 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
         },
         can: { ...makeSession('run-ended-inline', true).can, state: 'ended' },
       },
-    });
+      2,
+    );
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
     for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-ended-inline/can/'))) {
-      r.flush({
-        format: null,
-        retention: { ...retention, available: false, chunk_count: 0 },
-        networks: [],
-        buckets: [],
-        from_ns: 1_000_000,
-        to_ns: 10_000_000,
-        from_ms: 1,
-        to_ms: 10,
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      r.flush(
+        canBucketsPage({ ...retention, available: false, chunk_count: 0 }, 1, 10, {
+          format: null,
+          networks: [],
+        }),
+      );
     }
     await settle();
     expect(toggleBtn.getAttribute('aria-disabled')).toBe('true');
@@ -1177,15 +1024,8 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     //  - Single-frame J1939 PGN 0xFF10 (0x18FF1000)
     //  - TP.CM control frame PGN 0xEC00 (0x1CECFF00) -> control: must stay kind='raw'
     //  - RTR J1939 frame (0x18FF1100, rtr=true) -> control: must stay kind='raw'
-    const localDoc = {
-      vehicle_sil_timeline: 2,
-      file: 'simulation.yaml',
+    const localDoc = canTimelineDoc({
       recorded_to_ms: 30,
-      scenario: null,
-      variables: [],
-      steps: [],
-      series: [],
-      limits: { dropped: [] },
       can_frames: [
         { at_ms: 10, network: 'J1939_CAN', id: 0x18ff1000, extended: true, dlc: 2, data: '0807' },
         {
@@ -1206,7 +1046,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
           data: '',
         },
       ],
-    };
+    });
     const fileInput = byId('can-file-input') as HTMLInputElement;
     const file = new File([JSON.stringify(localDoc)], 'local.timeline.json', {
       type: 'application/json',
@@ -1433,25 +1273,7 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
     expect(traceDecodes[1].textContent?.trim()).toBe('—');
 
     // Server replay Trace -> requests ?decode=summary and populates cache without extra decode-batch
-    const retention = {
-      available: true,
-      recording: false,
-      closed: true,
-      clean_close: true,
-      max_bytes: 1_048_576,
-      retained_bytes: 4_096,
-      chunk_count: 1,
-      total_frames: 10,
-      retained_frames: 10,
-      dropped_frames: 0,
-      untimed_dropped: 0,
-      oldest_seq: 1,
-      latest_seq: 10,
-      oldest_at_ns: 10_000_000,
-      latest_at_ns: 100_000_000,
-      oldest_ms: 10,
-      latest_ms: 100,
-    };
+    const retention = canRetention({ max_bytes: 1_048_576, oldest_ms: 10 });
     queryParams$.next(convertToParamMap({ timeline: '/api/timeline/rep-inline' }));
     await settle();
     httpMock.expectOne('api/timeline/rep-inline').flush(
@@ -1470,76 +1292,46 @@ describe('CanPage CAN/J1939 signal codecs & inspector decode', () => {
       }),
     );
     await settle();
-    httpMock.expectOne('api/runs/rep-inline/can/summary').flush({
-      format: 1,
-      retention,
-      networks: [
-        {
-          name: 'CAN1',
-          total_frames: 10,
-          dropped_frames: 0,
-          untimed_dropped: 0,
-          dropped_from_ns: null,
-          dropped_before_ns: null,
-          dropped_from_ms: null,
-          dropped_before_ms: null,
-        },
-      ],
-    });
+    httpMock
+      .expectOne('api/runs/rep-inline/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('CAN1', 10)]));
     await vi.advanceTimersByTimeAsync(200);
     await settle();
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/rep-inline/can/buckets'))
-      .flush({
-        retention,
-        from_ns: 10_000_000,
-        to_ns: 100_000_000,
-        from_ms: 10,
-        to_ms: 100,
-        buckets: [],
-        approximate: false,
-        complete: true,
-        cursor_seq: null,
-      });
+      .flush(canBucketsPage(retention, 10, 100));
     const framesReq = httpMock.expectOne((r) => r.url.startsWith('api/runs/rep-inline/can/frames'));
     expect(framesReq.request.urlWithParams).toContain('decode=summary');
-    framesReq.flush({
-      codec_revision: 1,
-      retention,
-      networks: ['CAN1'],
-      items: [
-        {
-          seq: 9,
-          at_ns: 90_000_000,
-          at_ms: 90,
-          network: 'CAN1',
-          id: 0x123,
-          id_hex: '0x123',
-          extended: false,
-          dlc: 8,
-          data: '4006000000000000',
-          rtr: false,
-          fd: false,
-          j1939: null,
-          decode: {
-            status: 'decoded',
-            transfer_status: null,
-            source_id: 'codec-1',
-            message_name: 'Eng',
-            total_signals: 2,
-            error_count: 0,
-            signals: [{ name: 'Speed', state: 'valid', physical: 205, unit: 'rpm', label: null }],
+    framesReq.flush(
+      canFramesPage(retention, {
+        codec_revision: 1,
+        items: [
+          {
+            seq: 9,
+            at_ns: 90_000_000,
+            at_ms: 90,
+            network: 'CAN1',
+            id: 0x123,
+            id_hex: '0x123',
+            extended: false,
+            dlc: 8,
+            data: '4006000000000000',
+            rtr: false,
+            fd: false,
+            j1939: null,
+            decode: {
+              status: 'decoded',
+              transfer_status: null,
+              source_id: 'codec-1',
+              message_name: 'Eng',
+              total_signals: 2,
+              error_count: 0,
+              signals: [{ name: 'Speed', state: 'valid', physical: 205, unit: 'rpm', label: null }],
+            },
           },
-        },
-      ],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-    });
+        ],
+      }),
+    );
     await settle();
     const restTraceDecodes = [...el().querySelectorAll('[data-testid="trace-decode"]')];
     expect(restTraceDecodes.length).toBe(1);
