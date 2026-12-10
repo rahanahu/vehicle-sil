@@ -7,24 +7,21 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
   PREFIX launch LABELS unit launch TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   RUN_SERIAL "^check_parallel_live_processes_run_faster_than_serial$"
   NO_BATCH_SOURCES
+    test_config_executables.cpp
+    test_connect_tool.cpp
+  NO_TSAN_BATCH_SOURCES
     test_batch.cpp
     test_can_monitor.cpp
     test_check_parallel.cpp
     test_check_reports.cpp
-    test_config_executables.cpp
-    test_connect_tool.cpp
-    test_control_metrics.cpp
     test_events.cpp
     test_execution_runtime.cpp
-    test_init.cpp
     test_request.cpp
     test_request_file.cpp
     test_run.cpp
     test_run_controls.cpp
     test_run_sink.cpp
     test_serve.cpp
-    test_sha256.cpp
-    test_traffic.cpp
   SOURCES
     test_batch.cpp
     test_can_monitor.cpp

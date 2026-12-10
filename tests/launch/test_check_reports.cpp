@@ -2813,3 +2813,43 @@ TEST_CASE(check_file_scenario_only_disk_unreadable_json_text_and_exit_codes)
         CHECK(json.find("\"result\": \"usage\"") != std::string::npos);
     }
 }
+
+TEST_CASE(check_file_rejects_unreadable_directory_oversize_syntax_and_future_version)
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(VEHICLE_SIL_LAUNCH_SCRATCH) / "check-unreadable-kinds";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    const auto check_unreadable = [](const fs::path& p, const std::string& expected_substr) {
+        RunRequest req;
+        req.host.config = p.string();
+        const Checked r = check_file(req);
+        CHECK_EQ(check_exit_code(r), 3);
+        const std::string text = format_text(r);
+        CHECK(text.find(expected_substr) != std::string::npos);
+    };
+
+    check_unreadable(dir, "this is a directory: name the configuration file in it [file]");
+
+    const fs::path big = dir / "big.yaml";
+    {
+        std::ofstream out(big, std::ios::binary);
+    }
+    fs::resize_file(big, (std::uintmax_t{16} << 20) + 1);
+    check_unreadable(big, "the file is larger than 16 MiB, too large for a configuration");
+
+    const fs::path syntax = dir / "syntax.yaml";
+    {
+        std::ofstream out(syntax, std::ios::binary);
+        out << "vehicle_sil_simulation: 3\nnetworks: [a\nparticipants: []\n";
+    }
+    check_unreadable(syntax, ": syntax error: ");
+
+    const fs::path future = dir / "future.yaml";
+    {
+        std::ofstream out(future, std::ios::binary);
+        out << "vehicle_sil_simulation: 99\nsomething: new\n";
+    }
+    check_unreadable(future, ":1:25: vehicle_sil_simulation is 99, but this vehicle_sil_launch reads format 3");
+}
