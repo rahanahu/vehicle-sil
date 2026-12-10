@@ -18,6 +18,7 @@ Must fail (exit code 1) if:
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import json
 import math
 import pathlib
@@ -46,17 +47,39 @@ def _parse_scalar(raw: str) -> bool | int | float:
     return val
 
 
-def _values_match(actual: Any, expected: bool | int | float, tolerance: float | None) -> bool:
+def _parse_tolerance(raw: str) -> int | float:
+    try:
+        return int(raw, 0)
+    except ValueError:
+        pass
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected non-negative integer or finite float, got {raw!r}"
+        ) from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"expected finite float, got {raw!r}")
+    return val
+
+
+def _values_match(actual: Any, expected: bool | int | float, tolerance: int | float | None) -> bool:
     if isinstance(expected, bool) or isinstance(actual, bool):
         return type(actual) is type(expected) and actual == expected
-    if not isinstance(actual, (int, float)) or not math.isfinite(float(actual)):
+    if not isinstance(actual, (int, float)):
         return False
-    if tolerance is not None:
-        return abs(float(actual) - float(expected)) <= tolerance
-    return actual == expected
+    if isinstance(actual, float) and not math.isfinite(actual):
+        return False
+    if isinstance(expected, float) and not math.isfinite(expected):
+        return False
+    if tolerance is None:
+        return actual == expected
+    if isinstance(actual, int) and isinstance(expected, int) and isinstance(tolerance, int):
+        return abs(actual - expected) <= tolerance
+    return abs(Fraction(actual) - Fraction(expected)) <= Fraction(tolerance)
 
 
-def _fail(variable: str, expected: Any, tolerance: float | None, reason: str, message: str,
+def _fail(variable: str, expected: Any, tolerance: int | float | None, reason: str, message: str,
           *, transition_ms: float | None = None, value: Any = None) -> dict[str, Any]:
     return {
         "ok": False,
@@ -75,7 +98,7 @@ def verify_first_active_sample(
     variable: str,
     expected: bool | int | float,
     *,
-    tolerance: float | None = None,
+    tolerance: int | float | None = None,
     after_ms: float = 0.0,
 ) -> dict[str, Any]:
     """Verify the sampled value of ``variable`` at its first ``inactive -> active`` transition.
@@ -86,7 +109,11 @@ def verify_first_active_sample(
     if tolerance is not None:
         if isinstance(expected, bool):
             raise ValueError("tolerance cannot be used with boolean expectations")
-        if not math.isfinite(tolerance) or tolerance < 0.0:
+        if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
+            raise ValueError(f"tolerance must be a non-negative finite number, got {tolerance!r}")
+        if isinstance(tolerance, float) and not math.isfinite(tolerance):
+            raise ValueError(f"tolerance must be a non-negative finite number, got {tolerance!r}")
+        if tolerance < 0:
             raise ValueError(f"tolerance must be a non-negative finite number, got {tolerance!r}")
     if not math.isfinite(after_ms) or after_ms < 0.0:
         raise ValueError(f"after_ms must be a non-negative finite number, got {after_ms!r}")
@@ -102,16 +129,15 @@ def _check_loaded_timeline(
     variable: str,
     expected: bool | int | float,
     *,
-    tolerance: float | None,
+    tolerance: int | float | None,
     after_ms: float,
 ) -> dict[str, Any]:
-    summary = tl.summary()
-    recorded_to_ms = summary.get("recorded_to_ms")
+    recorded_to_ms = tl.recorded_to_ms
     if recorded_to_ms is None:
         return _fail(variable, expected, tolerance, "empty_timeline",
                      "timeline recorded nothing (recorded_to_ms is null)")
 
-    findings = summary.get("findings") or []
+    findings = tl.to_dict().get("findings") or []
     finding_codes = {f.get("code") for f in findings if isinstance(f, dict)}
     if "control-link-late-values" in finding_codes:
         return _fail(variable, expected, tolerance, "late_values",
@@ -184,7 +210,12 @@ def _check_loaded_timeline(
                          transition_ms=t_active)
 
     if not _values_match(actual, expected, tolerance):
-        tol_text = f" +/- {tolerance:g}" if tolerance is not None else ""
+        if tolerance is None:
+            tol_text = ""
+        elif isinstance(tolerance, float):
+            tol_text = f" +/- {tolerance:g}"
+        else:
+            tol_text = f" +/- {tolerance}"
         return _fail(variable, expected, tolerance, "value_mismatch",
                      f"{variable} at first active cycle ({t_active:g} ms after inactive -> active) "
                      f"was {actual!r}, expected {expected!r}{tol_text}",
@@ -213,7 +244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--var", required=True, help="variable name (<participant>.<variable>)")
     parser.add_argument("--expected", required=True, type=_parse_scalar,
                         help="expected value (bool, int, or finite float) at the transition timestamp")
-    parser.add_argument("--tolerance", type=float, default=None,
+    parser.add_argument("--tolerance", type=_parse_tolerance, default=None,
                         help="optional non-negative tolerance for numeric comparison")
     parser.add_argument("--after-ms", type=float, default=0.0,
                         help="ignore transitions strictly before this virtual time in ms (default: 0)")

@@ -149,6 +149,170 @@ class FirstCycleRecoveryVerifierTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_first_active_sample(tl_bool, "Receiver.receiver.oil_temp", True, tolerance=0.1)
 
+    def test_large_int_tolerance_and_bool_distinction(self) -> None:
+        # 2**53 + 1 vs 2**53 collapses under float64 rounding, so integer difference must stay exact.
+        tl_large = Timeline.from_dict(
+            _recovery_timeline(points=[[0.0, 0], [810.0, 9007199254740993]])
+        )
+        res_exact = verify_first_active_sample(tl_large, "Receiver.receiver.oil_temp", 9007199254740992)
+        self.assertFalse(res_exact["ok"])
+        self.assertEqual(res_exact["reason"], "value_mismatch")
+
+        for tol_zero in (0, 0.0):
+            with self.subTest(tol_zero=tol_zero):
+                res_tol0 = verify_first_active_sample(
+                    tl_large, "Receiver.receiver.oil_temp", 9007199254740992, tolerance=tol_zero
+                )
+                self.assertFalse(res_tol0["ok"])
+                self.assertEqual(res_tol0["reason"], "value_mismatch")
+
+        for tol_one in (1, 1.0):
+            with self.subTest(tol_one=tol_one):
+                res_tol1 = verify_first_active_sample(
+                    tl_large, "Receiver.receiver.oil_temp", 9007199254740992, tolerance=tol_one
+                )
+                self.assertTrue(res_tol1["ok"])
+
+        tl_diff2 = Timeline.from_dict(
+            _recovery_timeline(points=[[0.0, 0], [810.0, 9007199254740994]])
+        )
+        res_diff2 = verify_first_active_sample(
+            tl_diff2, "Receiver.receiver.oil_temp", 9007199254740992, tolerance=1
+        )
+        self.assertFalse(res_diff2["ok"])
+        self.assertEqual(res_diff2["reason"], "value_mismatch")
+
+        # Bool vs int must stay distinct even when tolerance is given.
+        for actual_bool, matching_int in ((True, 1), (False, 0)):
+            tl_b = Timeline.from_dict(
+                _recovery_timeline(points=[[0.0, False], [810.0, actual_bool]], var_type="bool")
+            )
+            for tol in (None, 0, 1, 1.0):
+                with self.subTest(actual=actual_bool, expected=matching_int, tol=tol):
+                    res = verify_first_active_sample(
+                        tl_b, "Receiver.receiver.oil_temp", matching_int, tolerance=tol
+                    )
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["reason"], "value_mismatch")
+
+            tl_i = Timeline.from_dict(
+                _recovery_timeline(points=[[0.0, 0], [810.0, matching_int]], var_type="integer")
+            )
+            res_int_vs_bool = verify_first_active_sample(
+                tl_i, "Receiver.receiver.oil_temp", actual_bool
+            )
+            self.assertFalse(res_int_vs_bool["ok"])
+            self.assertEqual(res_int_vs_bool["reason"], "value_mismatch")
+
+        with tempfile.TemporaryDirectory(prefix="vsil-first-cycle-int-") as tmp:
+            tl_path = pathlib.Path(tmp) / "large_int.timeline.json"
+            tl_path.write_text(
+                json.dumps(_recovery_timeline(points=[[0.0, 0], [810.0, 9007199254740993]])),
+                encoding="utf-8",
+            )
+            out_fail = io.StringIO()
+            with redirect_stdout(out_fail):
+                code_fail = cli_main([
+                    str(tl_path),
+                    "--var", "Receiver.receiver.oil_temp",
+                    "--expected", "9007199254740992",
+                    "--tolerance", "0",
+                    "--json",
+                ])
+            self.assertEqual(code_fail, 1)
+            self.assertEqual(json.loads(out_fail.getvalue())["reason"], "value_mismatch")
+
+            out_pass = io.StringIO()
+            with redirect_stdout(out_pass):
+                code_pass = cli_main([
+                    str(tl_path),
+                    "--var", "Receiver.receiver.oil_temp",
+                    "--expected", "9007199254740992",
+                    "--tolerance", "1",
+                    "--json",
+                ])
+            self.assertEqual(code_pass, 0)
+            self.assertTrue(json.loads(out_pass.getvalue())["ok"])
+
+    def test_can_log_missing_sidecar_does_not_break_verifier(self) -> None:
+        can_log_meta = {
+            "format": 1,
+            "max_bytes": 1048576,
+            "total_frames": 10,
+            "retained_frames": 10,
+            "dropped_frames": 0,
+            "untimed_dropped": 0,
+            "oldest_seq": 1,
+            "latest_seq": 10,
+            "oldest_ms": 0.0,
+            "latest_ms": 800.0,
+        }
+        with tempfile.TemporaryDirectory(prefix="vsil-first-cycle-canlog-") as tmp:
+            tmp_path = pathlib.Path(tmp)
+
+            ok_data = _recovery_timeline(points=[[0.0, 90], [810.0, 40]])
+            ok_data["can_log"] = copy.deepcopy(can_log_meta)
+            ok_path = tmp_path / "can_ok.timeline.json"
+            ok_path.write_text(json.dumps(ok_data), encoding="utf-8")
+
+            res_ok = verify_first_active_sample(ok_path, "Receiver.receiver.oil_temp", 40)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["transition_ms"], 810.0)
+            self.assertEqual(res_ok["value"], 40)
+
+            bad_data = _recovery_timeline(points=[[0.0, 90], [820.0, 40]])
+            bad_data["can_log"] = copy.deepcopy(can_log_meta)
+            bad_path = tmp_path / "can_bad.timeline.json"
+            bad_path.write_text(json.dumps(bad_data), encoding="utf-8")
+
+            res_bad = verify_first_active_sample(bad_path, "Receiver.receiver.oil_temp", 40)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["reason"], "value_mismatch")
+            self.assertEqual(res_bad["value"], 90)
+
+            # Findings and drop conditions still apply when can_log sidecar is absent.
+            late_data = _recovery_timeline(
+                points=[[0.0, 90], [810.0, 40]],
+                findings=[{"severity": "warning", "code": "control-link-late-values", "message": None}],
+            )
+            late_data["can_log"] = copy.deepcopy(can_log_meta)
+            late_path = tmp_path / "can_late.timeline.json"
+            late_path.write_text(json.dumps(late_data), encoding="utf-8")
+            self.assertEqual(
+                verify_first_active_sample(late_path, "Receiver.receiver.oil_temp", 40)["reason"],
+                "late_values",
+            )
+
+            as_sent_data = _recovery_timeline(
+                points=[[0.0, 40]],
+                findings=[{"severity": "note", "code": "scenario-samples-as-sent", "message": "as_sent"}],
+            )
+            as_sent_data["can_log"] = copy.deepcopy(can_log_meta)
+            as_sent_path = tmp_path / "can_as_sent.timeline.json"
+            as_sent_path.write_text(json.dumps(as_sent_data), encoding="utf-8")
+            self.assertEqual(
+                verify_first_active_sample(as_sent_path, "Receiver.receiver.oil_temp", 40)["reason"],
+                "value_unprovable_as_sent",
+            )
+
+            dropped_data = _recovery_timeline(
+                points=[[0.0, 40]],
+                dropped=[{
+                    "variable": "Receiver.receiver.oil_temp",
+                    "source": "sampled",
+                    "dropped": 5,
+                    "dropped_from_ms": 100.0,
+                    "dropped_before_ms": 800.0,
+                }],
+            )
+            dropped_data["can_log"] = copy.deepcopy(can_log_meta)
+            dropped_path = tmp_path / "can_dropped.timeline.json"
+            dropped_path.write_text(json.dumps(dropped_data), encoding="utf-8")
+            self.assertEqual(
+                verify_first_active_sample(dropped_path, "Receiver.receiver.oil_temp", 40)["reason"],
+                "value_unprovable",
+            )
+
     def test_fails_when_recovery_never_happened(self) -> None:
         cases = [
             ("stayed inactive", [

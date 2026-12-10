@@ -48,7 +48,7 @@ cd build/linux-gcc-debug/examples/first_cycle_recovery
 ../../tools/launch/vehicle_sil_launch run simulation.yaml \
   --scenario scenarios/variable_recovery_wait.yaml \
   --timeline normal.timeline.json
-PYTHONPATH=../../../python python3 -S check_first_active_sample.py \
+PYTHONPATH=../../../../python python3 -S check_first_active_sample.py \
   normal.timeline.json --var Receiver.receiver.oil_temp --expected 40
 
 # Buggy -> exit 1 (FAIL at 470 ms: value 90, expected 40)
@@ -56,7 +56,7 @@ PYTHONPATH=../../../python python3 -S check_first_active_sample.py \
   --scenario scenarios/variable_recovery_wait.yaml \
   --param buggy_first_cycle=true \
   --timeline buggy.timeline.json
-PYTHONPATH=../../../python python3 -S check_first_active_sample.py \
+PYTHONPATH=../../../../python python3 -S check_first_active_sample.py \
   buggy.timeline.json --var Receiver.receiver.oil_temp --expected 40
 ```
 
