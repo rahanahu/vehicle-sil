@@ -1,18 +1,23 @@
-import { provideHttpClient, withInterceptors } from '@angular/common/http';
-import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { Component, Type, input, viewChild } from '@angular/core';
-import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { BATCH_MS, VariableRef } from '@vehicle-sil/gui-client';
-import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
-import { authInterceptor } from '../core/auth/auth-interceptor';
-import { SOCKET_FACTORY } from '../core/session/gui-client';
-import { VisibleNow, provideVisibleNow } from '../testing/visible-now';
+import { TestBed } from '@angular/core/testing';
+import { VariableRef } from '@vehicle-sil/gui-client';
+import { Visibility } from './visibility';
+import { VisibleNow } from '../testing/visible-now';
+import {
+  TAKES,
+  engineProtocol,
+  launcherState,
+  ref,
+  synced,
+  useWidgetRig,
+  values,
+  variable,
+} from '../testing/widget-test-harness';
 import { numberProblemText } from './labels';
 import { NumberWidget } from './number-widget';
 import { SliderWidget } from './slider-widget';
 import { bindVariable } from './variable-binding';
 import { parseNumber } from './variable-state';
-import { Visibility } from './visibility';
 
 @Component({
   selector: 'app-test-needs-value-sibling',
@@ -36,22 +41,6 @@ class NumberWithNeedsValueSiblingHost {
   readonly sibling = viewChild.required(NeedsValueSibling);
 }
 
-const variable = (name: string, fields: object = {}) => ({
-  name,
-  type: 'real',
-  role: 'input',
-  writable: true,
-  builtin: false,
-  availability: 'active',
-  unit: '',
-  min: null,
-  max: null,
-  step: null,
-  description: '',
-  enum: null,
-  ...fields,
-});
-
 const SCHEMA = [
   variable('engine.demand', { unit: '%', min: 0, max: 100 }),
   variable('engine.alt_demand', { unit: '%', min: 0, max: 50 }),
@@ -61,167 +50,26 @@ const SCHEMA = [
   variable('engine.offset', { type: 'real', unit: 'ms' }),
 ];
 
-const variables = (state = 'ready', connected = true) => ({
-  state,
-  reason: null,
-  peers: [{ name: 'Engine', connected, variables: SCHEMA }],
-  peers_omitted: 0,
-  variables_omitted: 0,
-  operations: [],
-  operations_from_seq: 0,
-});
+const { variables, hello } = engineProtocol(SCHEMA);
 
-const TAKES = { ok: true, reason: null, message: null, caution: null };
 const REFUSED_SCENARIO = {
   ok: false,
   reason: 'scenario-running',
   message: 'scenario plays',
   caution: null,
 };
-const ALLOWED = { start: TAKES, stop: TAKES, force: TAKES, save: { ...TAKES, caution: null } };
-const RUNTIME = { mode: 'cold', state: 'idle', config: null, reason: null, message: null };
-
-const launcherState = (write: object = TAKES, rev = 5) => ({
-  seq: rev,
-  rev,
-  phase: 'running',
-  paused: false,
-  holding: false,
-  speed: 1,
-  pacing: 'on-time',
-  stop: { requests: 0, by: null },
-  scenario: false,
-  allowed: { write },
-  outside: [],
-});
-
-const hello = (
-  state = 'ready',
-  id: string | number = '1',
-  instance = 'inst-1',
-  write: object = TAKES,
-) => ({
-  type: 'hello',
-  vehicle_sil_gui: 5,
-  version: '0.1.0',
-  instance,
-  runtime: RUNTIME,
-  allowed: ALLOWED,
-  session: {
-    id: String(id),
-    state: 'running',
-    launcher: {
-      mode: 'cold',
-      pid: 1,
-      running: true,
-      process_alive: true,
-      exit_code: null,
-      signal: null,
-      silent_s: null,
-    },
-    stop: 'none',
-    allowed: ALLOWED,
-    timeline_url: null,
-    intent: {},
-    variables: variables(state),
-    launcher_state: launcherState(write),
-  },
-  replay: null,
-});
-
-const synced = (id: string | number = '1') => ({
-  type: 'synced',
-  run_id: String(id),
-  last_seq: null,
-});
-
-const values = (
-  sampleMs: number,
-  peerValues: Record<string, unknown>,
-  session: string | number = '1',
-) => ({
-  type: 'values',
-  watch_id: 1,
-  run_id: String(session),
-  sim_ms: sampleMs,
-  paused: false,
-  peers: { Engine: { sample_ms: sampleMs, values: peerValues } },
-});
-
-const ref = (name: string): VariableRef => ({ peer: 'Engine', name });
-
 describe('variable numeric validation and draft reset (NumberWidget / SliderWidget)', () => {
-  let fake: FakeWebSockets;
-  let http: HttpTestingController;
-  let nextStreamSeq = 1;
-
-  beforeEach(() => {
-    vi.useFakeTimers();
-    nextStreamSeq = 1;
-    sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
-    fake = new FakeWebSockets();
-    TestBed.configureTestingModule({
-      providers: [
-        provideHttpClient(withInterceptors([authInterceptor])),
-        provideHttpClientTesting(),
-        { provide: SOCKET_FACTORY, useValue: fake.factory },
-        provideVisibleNow(),
-      ],
-    });
-    http = TestBed.inject(HttpTestingController);
-    TestBed.inject(Visibility);
-  });
-
-  afterEach(() => {
-    TestBed.resetTestingModule();
-    vi.useRealTimers();
-    sessionStorage.clear();
-  });
+  const rig = useWidgetRig();
+  const { deliver, text, element } = rig;
 
   async function render<T>(component: Type<T>, name: string, state = 'ready') {
     const fixture = TestBed.createComponent(component);
     fixture.componentRef.setInput('ref', ref(name));
     fixture.detectChanges();
-    fake.last().open();
+    rig.fake.last().open();
     await deliver(fixture, hello(state), synced());
     return fixture;
   }
-
-  async function deliver(fixture: ComponentFixture<unknown>, ...messages: unknown[]) {
-    for (const message of messages) {
-      if (message && typeof message === 'object' && !('stream_seq' in message)) {
-        const t = (message as { type?: string }).type;
-        if (
-          t === 'hello' ||
-          t === 'runtime' ||
-          t === 'allowed' ||
-          t === 'event' ||
-          t === 'synced' ||
-          t === 'session' ||
-          t === 'variables' ||
-          t === 'operation' ||
-          t === 'availability'
-        ) {
-          fake.last().send({ ...(message as object), stream_seq: nextStreamSeq++ });
-          continue;
-        }
-      }
-      fake.last().send(message);
-    }
-    await vi.advanceTimersByTimeAsync(BATCH_MS);
-    fixture.detectChanges();
-  }
-
-  const text = (fixture: ComponentFixture<unknown>, testId: string) =>
-    (fixture.nativeElement as HTMLElement)
-      .querySelector(`[data-testid="${testId}"]`)
-      ?.textContent?.replace(/\s+/g, ' ')
-      .trim() ?? '';
-
-  const element = <E extends Element = HTMLElement>(
-    fixture: ComponentFixture<unknown>,
-    css: string,
-  ) => (fixture.nativeElement as HTMLElement).querySelector(css) as E;
 
   it('parseNumber and numberProblemText reject unsafe integers, normalize full-width input, and report invalid-range directly', () => {
     const intInfo = { type: 'integer', min: null, max: null };
@@ -258,7 +106,7 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     field.form!.requestSubmit();
     fixture.detectChanges();
     expect(text(fixture, 'widget-error')).toBe('✗ 範囲の設定が正しくありません');
-    expect(http.match('api/write')).toHaveLength(0);
+    expect(rig.http.match('api/write')).toHaveLength(0);
 
     // Launcher block clears client-side invalid status; unblocking leaves it idle (no zombie error)
     await deliver(fixture, {
@@ -282,7 +130,7 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     field.dispatchEvent(new Event('input'));
     field.form!.requestSubmit();
     fixture.detectChanges();
-    const req = http.expectOne('api/write');
+    const req = rig.http.expectOne('api/write');
     req.flush(
       { error: { code: 'not-writable', message: 'server refused', detail: null } },
       { status: 409, statusText: 'Conflict' },
@@ -309,7 +157,7 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     field.form!.requestSubmit();
     fixture.detectChanges();
     expect(text(fixture, 'widget-error')).toBe('✗ 整数を入れてください');
-    expect(http.match('api/write')).toHaveLength(0);
+    expect(rig.http.match('api/write')).toHaveLength(0);
 
     // Uncommitted draft resets on run_id change
     field.value = '123';
@@ -317,7 +165,7 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     fixture.detectChanges();
     expect(field.value).toBe('123');
 
-    await deliver(fixture, hello('ready', 2, 'inst-1'), synced(2));
+    await deliver(fixture, hello('ready', 2, TAKES, 'inst-1'), synced(2));
     expect(field.value).toBe('');
 
     // Uncommitted draft resets on server restart (instance change with same run_id)
@@ -326,11 +174,11 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     fixture.detectChanges();
     expect(field.value).toBe('456');
 
-    fake.last().close(1006);
+    rig.fake.last().close(1006);
     await vi.advanceTimersByTimeAsync(1_000);
-    fake.last().open();
-    nextStreamSeq = 1;
-    await deliver(fixture, hello('ready', 2, 'inst-2'), synced(2));
+    rig.fake.last().open();
+    rig.resetStreamSeq();
+    await deliver(fixture, hello('ready', 2, TAKES, 'inst-2'), synced(2));
     expect(field.value).toBe('');
 
     // Uncommitted draft resets when bound variable ref changes
@@ -364,7 +212,7 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     numInput.form!.requestSubmit();
     fixture.detectChanges();
     expect(text(fixture, 'widget-error')).toBe('✗ 100 以下にしてください');
-    expect(http.match('api/write')).toHaveLength(0);
+    expect(rig.http.match('api/write')).toHaveLength(0);
 
     await deliver(fixture, {
       type: 'event',
@@ -385,22 +233,22 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     numInput.value = '42';
     numInput.dispatchEvent(new Event('input'));
     fixture.detectChanges();
-    await deliver(fixture, values(100, { 'engine.demand': 10 }));
+    await deliver(fixture, values(100, false, { 'engine.demand': 10 }));
     expect(numInput.value).toBe('42');
 
     // Run_id switch clears draft
-    await deliver(fixture, hello('ready', 2, 'inst-1'), synced(2));
+    await deliver(fixture, hello('ready', 2, TAKES, 'inst-1'), synced(2));
     expect(numInput.value).toBe('');
 
     // Server restart (new instance, same run_id) clears draft
     numInput.value = '55';
     numInput.dispatchEvent(new Event('input'));
     fixture.detectChanges();
-    fake.last().close(1006);
+    rig.fake.last().close(1006);
     await vi.advanceTimersByTimeAsync(1_000);
-    fake.last().open();
-    nextStreamSeq = 1;
-    await deliver(fixture, hello('ready', 2, 'inst-2'), synced(2));
+    rig.fake.last().open();
+    rig.resetStreamSeq();
+    await deliver(fixture, hello('ready', 2, TAKES, 'inst-2'), synced(2));
     expect(numInput.value).toBe('');
 
     // Ref change clears draft
@@ -519,7 +367,7 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     const sibling = fixture.componentInstance.sibling();
 
     // Deliver a live reading so the needsValue sibling transitions from no-value to unblocked
-    await deliver(fixture, values(100, { 'engine.demand': 20 }));
+    await deliver(fixture, values(100, false, { 'engine.demand': 20 }));
     expect(sibling.variable.block()).toBeNull();
 
     // Submit out-of-range value (> max=100) on NumberWidget
