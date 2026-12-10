@@ -830,6 +830,12 @@ test.describe('workbench replay UI (forever.yaml)', () => {
       },
     };
     socket!.send(JSON.stringify({ type: 'session', stream_seq: 1_000_001, session }));
+    // The client batches notifications, so the session is drawn a little later. Drawing it adds the
+    // simulated time to the header, which can wrap and move the view buttons down. Wait until the
+    // session is drawn before clicking, so the click is not aimed at where the buttons were.
+    await expect(
+      page.getByRole('status').filter({ hasText: /^A participant failed$/ }),
+    ).toBeVisible();
     await expect(page.getByText(/Run #\d+/)).toHaveCount(0);
     await page.getByRole('button', { name: 'Results', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'simulation.yaml · failed' })).toBeVisible();
