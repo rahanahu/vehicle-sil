@@ -797,3 +797,313 @@ test('does not drift carried at=800 to auto-selected 600 ms J1939 message after 
   await page.getByTestId('can-compare-after').click();
   await expect(page).toHaveURL(/compareRole=after.*mode=raw.*at=800/);
 });
+
+test('keeps focus auto-select reactive across Before/After round-trip after picking a J1939 Raw constituent frame', async ({
+  page,
+}) => {
+  const mkRetention = (oldestMs: number, latestMs: number, total: number) => ({
+    available: true,
+    recording: false,
+    closed: true,
+    clean_close: true,
+    max_bytes: 1_048_576,
+    retained_bytes: 2_048,
+    chunk_count: 1,
+    total_frames: total,
+    retained_frames: total,
+    dropped_frames: 0,
+    untimed_dropped: 0,
+    oldest_seq: 1,
+    latest_seq: total,
+    oldest_ms: oldestMs,
+    latest_ms: latestMs,
+    oldest_at_ns: oldestMs * 1_000_000,
+    latest_at_ns: latestMs * 1_000_000,
+  });
+
+  const afterRet = mkRetention(700, 850, 6);
+  const beforeRet = mkRetention(700, 760, 2);
+
+  const msg800 = {
+    seq: 20,
+    first_seq: 18,
+    last_seq: 20,
+    at_ns: 800_000_000,
+    at_ms: 800,
+    started_at_ns: 750_000_000,
+    started_at_ms: 750,
+    ack_at_ns: null,
+    ack_at_ms: null,
+    network: 'J1939_CAN',
+    transport: 'bam',
+    status: 'complete',
+    abort_reason: 0,
+    priority: 6,
+    pgn: 0xfeca,
+    pgn_hex: '0xFECA',
+    pdu1: false,
+    sa: 0,
+    sa_hex: '0x00',
+    da: null,
+    da_hex: null,
+    da_kind: 'global',
+    length: 10,
+    expected_length: 10,
+    packets_expected: 2,
+    packets_received: 2,
+    frame_count: 3,
+    retransmit_count: 0,
+    conflicting_packets: 0,
+    data: '0102030405060708090A',
+  };
+
+  const constituent750 = {
+    frame: {
+      seq: 18,
+      at_ns: 750_000_000,
+      at_ms: 750,
+      network: 'J1939_CAN',
+      id: 0x1cecff00,
+      id_hex: '0x1CECFF00',
+      extended: true,
+      dlc: 8,
+      data: '200A0002FFCAFE00',
+      rtr: false,
+      fd: false,
+      j1939: null,
+    },
+    role: 'bam',
+    tp_seq: null,
+    retransmit: false,
+    conflicting: false,
+    bad_packet: false,
+    from_responder: false,
+    direction: 'initiator',
+  };
+
+  const afterFrame800 = {
+    seq: 20,
+    at_ns: 800_000_000,
+    at_ms: 800,
+    network: 'J1939_CAN',
+    id: 0x1cebff00,
+    id_hex: '0x1CEBFF00',
+    extended: true,
+    dlc: 8,
+    data: '0208090AFFFFFFFF',
+    rtr: false,
+    fd: false,
+    j1939: null,
+  };
+
+  const beforeFrame700 = {
+    ...constituent750.frame,
+    seq: 1,
+    at_ns: 700_000_000,
+    at_ms: 700,
+  };
+  const beforeFrame760 = {
+    ...constituent750.frame,
+    seq: 2,
+    at_ns: 760_000_000,
+    at_ms: 760,
+  };
+
+  await page.route('**/api/timeline/run-e2e-after-tp', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        vehicle_sil_timeline: 3,
+        recorded_to_ms: 900,
+        file: 'simulation.yaml',
+        scenario: {
+          name: 'tp-after',
+          file: 'scenarios/tp.yaml',
+          status: 'failed',
+          over_at_ms: 800,
+        },
+        variables: [],
+        steps: [],
+        series: [],
+        events: [],
+        can_log: { format: 1, ...afterRet },
+        can_frames: [],
+        faults: [],
+      }),
+    });
+  });
+
+  await page.route('**/api/timeline/run-e2e-before-tp', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        vehicle_sil_timeline: 3,
+        recorded_to_ms: 800,
+        file: 'simulation.yaml',
+        scenario: {
+          name: 'tp-before',
+          file: 'scenarios/tp.yaml',
+          status: 'passed',
+          over_at_ms: 800,
+        },
+        variables: [],
+        steps: [],
+        series: [],
+        events: [],
+        can_log: { format: 1, ...beforeRet },
+        can_frames: [],
+        faults: [],
+      }),
+    });
+  });
+
+  await page.route('**/api/runs/run-e2e-*-tp/can/**', async (route) => {
+    const url = new URL(route.request().url());
+    const isBefore = url.pathname.includes('run-e2e-before-tp');
+    const ret = isBefore ? beforeRet : afterRet;
+    const rawItems = isBefore
+      ? [beforeFrame700, beforeFrame760]
+      : [constituent750.frame, afterFrame800];
+    if (url.pathname.endsWith('/can/summary')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          format: 1,
+          retention: ret,
+          networks: [
+            {
+              name: 'J1939_CAN',
+              total_frames: ret.total_frames,
+              dropped_frames: 0,
+              untimed_dropped: 0,
+              dropped_from_ns: null,
+              dropped_before_ns: null,
+              dropped_from_ms: null,
+              dropped_before_ms: null,
+            },
+          ],
+        }),
+      });
+      return;
+    }
+    if (url.pathname.endsWith('/can/buckets')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention: ret,
+          from_ns: ret.oldest_at_ns,
+          to_ns: ret.latest_at_ns,
+          from_ms: ret.oldest_ms,
+          to_ms: ret.latest_ms,
+          buckets: [],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        }),
+      });
+      return;
+    }
+    if (url.pathname.endsWith('/can/j1939/messages/20')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention: ret,
+          networks: ['J1939_CAN'],
+          found: true,
+          message: msg800,
+          frames: [constituent750],
+          evicted: false,
+          partial_frames_evicted: false,
+        }),
+      });
+      return;
+    }
+    if (url.pathname.endsWith('/can/j1939/messages')) {
+      const dir = url.searchParams.get('direction');
+      const items = isBefore ? [] : dir === 'forward' ? [msg800] : [];
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention: ret,
+          networks: ['J1939_CAN'],
+          items,
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          cursor_at_ns: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+          skipped_non_j1939_frames: 0,
+        }),
+      });
+      return;
+    }
+    if (url.pathname.endsWith('/can/frames')) {
+      const dir = url.searchParams.get('direction');
+      const fromMs = url.searchParams.get('from_ms');
+      const items =
+        dir === 'forward' && fromMs !== null
+          ? rawItems.filter((f) => f.at_ms >= Number(fromMs))
+          : dir === 'backward' && url.searchParams.get('to_ms') !== null
+            ? rawItems.filter((f) => f.at_ms <= Number(url.searchParams.get('to_ms')))
+            : rawItems;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          retention: ret,
+          networks: ['J1939_CAN'],
+          items,
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  // 1. Open After (J1939 800 ms) -> auto-selects 800 ms J1939 message
+  await page.goto(
+    `/can?timeline=api/timeline/run-e2e-after-tp&compare=api/timeline/run-e2e-before-tp&compareRole=after&mode=j1939&view=trace&at=800#token=${guiToken()}`,
+  );
+  await expect(page.getByTestId('inspector-j1939-time')).toHaveText('800.000', {
+    timeout: RUN_TIMEOUT,
+  });
+
+  // 2. Pick Raw constituent frame at 750 ms -> switches to Raw CAN and opens 750 ms inspector
+  await page.getByTestId('inspector-j1939-frame-row').click();
+  await expect(page.getByTestId('mode-raw')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('inspector-time')).toHaveText('750.000');
+
+  // 3. Click Before -> carries at=750, auto-selects nearest frame (760 ms), and opens can-inspector
+  await page.getByTestId('can-compare-before').click();
+  await expect(page).toHaveURL(/compareRole=before.*mode=raw.*at=750/);
+  await expect(page.getByTestId('can-inspector')).toHaveCount(1);
+  await expect(page.getByTestId('inspector-time')).toHaveText('760.000');
+
+  // 4. Click After -> carries at=750 (no drift), auto-selects 750 ms, and opens can-inspector
+  await page.getByTestId('can-compare-after').click();
+  await expect(page).toHaveURL(/compareRole=after.*mode=raw.*at=750/);
+  await expect(page.getByTestId('can-inspector')).toHaveCount(1);
+  await expect(page.getByTestId('inspector-time')).toHaveText('750.000');
+
+  // 5. Return to Timeline -> preserves at=750
+  await page.getByTestId('can-return-timeline').click();
+  await expect(page).toHaveURL(
+    /\/\?timeline=api(?:%2F|\/)timeline(?:%2F|\/)run-e2e-after-tp&compare=api(?:%2F|\/)timeline(?:%2F|\/)run-e2e-before-tp&at=750/,
+  );
+});

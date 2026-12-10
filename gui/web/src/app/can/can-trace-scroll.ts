@@ -67,6 +67,7 @@ export class CanTraceScrollController {
   private scrollRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly traceRangeTick = signal(0);
   private readonly scrollIntentTick = signal(0);
+  private readonly pendingRawJump = signal(false);
 
   constructor(private readonly deps: CanTraceScrollDeps) {}
 
@@ -173,30 +174,35 @@ export class CanTraceScrollController {
   }
 
   hasPendingRawJump(): boolean {
-    return this.scrollIntent.kind === 'raw-seq';
+    return this.pendingRawJump();
   }
 
   requestFocusTimeScroll(): void {
     this.clearScrollRetryTimer();
-    this.scrollIntent = { kind: 'focus-time', retries: 0 };
+    this.setScrollIntent({ kind: 'focus-time', retries: 0 });
     untracked(() => this.scrollIntentTick.update((v) => v + 1));
   }
 
   requestRawSeqScroll(seq: number): void {
     this.clearScrollRetryTimer();
-    this.scrollIntent = { kind: 'raw-seq', seq, retries: 0 };
+    this.setScrollIntent({ kind: 'raw-seq', seq, retries: 0 });
     untracked(() => this.scrollIntentTick.update((v) => v + 1));
   }
 
   requestJ1939SeqScroll(seq: number): void {
     this.clearScrollRetryTimer();
-    this.scrollIntent = { kind: 'j1939-seq', seq, retries: 0 };
+    this.setScrollIntent({ kind: 'j1939-seq', seq, retries: 0 });
     untracked(() => this.scrollIntentTick.update((v) => v + 1));
   }
 
   clearScrollIntent(): void {
     this.clearScrollRetryTimer();
-    this.scrollIntent = { kind: 'none' };
+    this.setScrollIntent({ kind: 'none' });
+  }
+
+  private setScrollIntent(next: TraceScrollIntent): void {
+    this.scrollIntent = next;
+    this.pendingRawJump.set(next.kind === 'raw-seq');
   }
 
   dispose(): void {

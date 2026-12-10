@@ -3556,7 +3556,7 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
     expect(byId('mode-raw')?.getAttribute('aria-pressed')).toBe('true');
     expect(byId('inspector-time')?.textContent?.trim()).toBe('750.000');
 
-    // 3. Before/After comparison switch MUST carry 750 ms (NOT 800 ms)
+    // 3. Before/After comparison switch MUST carry 750 ms (NOT 800 ms) and auto-open inspector on Before & After
     byId('can-compare-before')!.click();
     expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
       queryParams: {
@@ -3569,7 +3569,125 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
       },
     });
 
-    // 4. Return to Timeline MUST ALSO carry 750 ms (NOT 800 ms)
+    const beforeRetention = canRetention({
+      chunk_count: 1,
+      total_frames: 2,
+      retained_frames: 2,
+      oldest_ms: 700,
+      latest_ms: 760,
+    });
+    const beforeDoc = canTimelineDoc({
+      recorded_to_ms: 800,
+      can_log: { format: 1, ...beforeRetention },
+      can_frames: [],
+      scenario: {
+        name: 'tp-constituent-before',
+        file: 'scenarios/tp.yaml',
+        status: 'passed',
+        over_at_ms: 800,
+      },
+    });
+    const beforeFrame700 = {
+      ...constituent750.frame,
+      seq: 1,
+      at_ns: 700_000_000,
+      at_ms: 700,
+    };
+    const beforeFrame760 = {
+      ...constituent750.frame,
+      seq: 2,
+      at_ns: 760_000_000,
+      at_ms: 760,
+    };
+
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-before-tp',
+        compare: 'api/timeline/run-after-tp',
+        compareRole: 'before',
+        mode: 'raw',
+        view: 'trace',
+        at: '750',
+      }),
+    );
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-before-tp').flush(JSON.stringify(beforeDoc));
+    await settle();
+    httpMock
+      .expectOne('api/runs/run-before-tp/can/summary')
+      .flush(canSummaryResponse(beforeRetention, [canNetSummary('J1939_CAN', 2)]));
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-before-tp/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush(canBucketsPage(beforeRetention, 700, 760));
+      } else if (req.request.url.includes('/frames')) {
+        req.flush(
+          canFramesPage(beforeRetention, {
+            networks: ['J1939_CAN'],
+            items: [beforeFrame700, beforeFrame760],
+          }),
+        );
+      }
+    }
+    await settle();
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(byId('inspector-time')?.textContent?.trim()).toBe('760.000');
+
+    // 4. Switching back to After MUST carry 750 ms (no drift to 760 or 800) and auto-open 750.000
+    byId('can-compare-after')!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: {
+        timeline: 'api/timeline/run-after-tp',
+        compare: 'api/timeline/run-before-tp',
+        compareRole: 'after',
+        mode: 'raw',
+        view: 'trace',
+        at: 750,
+      },
+    });
+    queryParams$.next(
+      convertToParamMap({
+        timeline: 'api/timeline/run-after-tp',
+        compare: 'api/timeline/run-before-tp',
+        compareRole: 'after',
+        mode: 'raw',
+        view: 'trace',
+        at: '750',
+      }),
+    );
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-after-tp').flush(JSON.stringify(afterDoc));
+    await settle();
+    httpMock
+      .expectOne('api/runs/run-after-tp/can/summary')
+      .flush(canSummaryResponse(retention, [canNetSummary('J1939_CAN', 6)]));
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-after-tp/can/'))) {
+      if (req.request.url.includes('/buckets')) {
+        req.flush(canBucketsPage(retention, 700, 850));
+      } else if (req.request.url.includes('/frames')) {
+        req.flush(
+          canFramesPage(retention, {
+            networks: ['J1939_CAN'],
+            items: [constituent750.frame, frame800],
+          }),
+        );
+      }
+    }
+    await settle();
+    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-after-tp/can/frames'))) {
+      req.flush(
+        canFramesPage(retention, {
+          networks: ['J1939_CAN'],
+          items: [],
+        }),
+      );
+    }
+    await settle();
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(byId('inspector-time')?.textContent?.trim()).toBe('750.000');
+
+    // 5. Return to Timeline MUST ALSO carry 750 ms (NOT 800 ms or 760 ms)
     byId('can-return-timeline')!.click();
     expect(navSpy).toHaveBeenLastCalledWith(['/'], {
       queryParams: {
