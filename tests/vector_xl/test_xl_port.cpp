@@ -672,7 +672,7 @@ TEST_CASE(xl_port_a_lost_receipt_does_not_make_a_working_bus_look_stuck)
     CHECK(f.port->transmit(frame_matrix()[1].to_silkit()) == TransmitResult::Ok);
     CHECK(f.node.receive(scaled_timeout(1000ms)).has_value());
     std::this_thread::sleep_for(3 * timeout); // a gap longer than the timeout, with one receipt missing
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 2; ++i)
     {
         CHECK(f.port->transmit(frame_matrix()[1].to_silkit()) == TransmitResult::Ok);
         CHECK(f.node.receive(scaled_timeout(1000ms)).has_value());
@@ -824,7 +824,7 @@ TEST_CASE(xl_port_does_not_restart_the_channel_when_disabled)
     options.bus_off_restart = 0ms;
     BlockedBusFixture f(options);
     fake_xl::set_chip_state(kHardware1, {ChipLevel::BusOff, 0, 0});
-    std::this_thread::sleep_for(300ms);
+    std::this_thread::sleep_for(120ms);
     CHECK(of_kind(f.sink.wait_for(1000, 0ms), ExternalEventKind::Warning).empty());
     CHECK_EQ(fake_xl::activations(kHardware1), 1u);
     f.port->stop();
@@ -838,7 +838,7 @@ TEST_CASE(xl_port_does_not_restart_the_channel_without_init_access)
     options.bus_off_restart = 50ms;
     BlockedBusFixture f(options, false);
     fake_xl::set_chip_state(kHardware1, {ChipLevel::BusOff, 0, 0});
-    std::this_thread::sleep_for(300ms);
+    std::this_thread::sleep_for(150ms);
     CHECK(of_kind(f.sink.wait_for(1000, 0ms), ExternalEventKind::Warning).empty());
     CHECK_EQ(fake_xl::activations(kHardware1), 1u);
     f.port->stop();

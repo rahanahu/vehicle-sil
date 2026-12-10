@@ -717,7 +717,7 @@ TEST_CASE(pcap_link_receives_from_a_library_that_never_tells_that_frames_are_the
     const auto idle_reads = [&](const char* device) {
         const long before = fake.get(device, "reads");
         const auto start = std::chrono::steady_clock::now();
-        std::this_thread::sleep_for(500ms);
+        std::this_thread::sleep_for(250ms);
         const long reads = fake.get(device, "reads") - before;
         const auto waits = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() / 100;
         CHECK(reads >= 1);

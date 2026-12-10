@@ -9,10 +9,10 @@
 //   LinStatus  4 ms  slave: counts the commands; wakes the cluster at 700 ms
 //
 // Scenarios:
-//   cluster        checks the traces against each other: schedule timing, master frames at
-//                  both slaves, slave responses at the master, sleep and wakeup of every node
-//   cluster-paced  as cluster, then runs again with the echo slave paced to real time and
-//                  requires byte-identical traces
+//   cluster-paced  runs reference (checks the traces against each other: schedule timing, master
+//                  frames at both slaves, slave responses at the master, sleep and wakeup of every
+//                  node), then runs again with the echo slave paced to real time and requires
+//                  byte-identical traces
 //   cluster-master-10ms  as cluster-paced with the master stepping once per slot: a frame the
 //                  master publishes at T must still reach the slaves before their steps after T
 #include "launcher_support.hpp"
@@ -202,10 +202,6 @@ int run_scenario(const Options& o)
 {
     const RunResult reference = run_simulation(o.setup, "reference", peers(o));
     check_reference(o, reference);
-    if (o.scenario == "cluster")
-    {
-        return 0;
-    }
     if (o.scenario == "cluster-paced" || o.scenario == "cluster-master-10ms")
     {
         const RunResult paced = run_simulation(o.setup, "paced", peers(o, {"--real-time-factor", "1"}));
