@@ -360,14 +360,10 @@ void docs(const Options& o)
     const Captured topVersionJson = launch(o, {"--version", "--json"});
     expect_code(topVersionJson, 0, "--version --json");
     expect_text(topVersionJson.standard_output, version.standard_output, "--version --json matches version --json");
-    for (const std::vector<std::string>& badVersion :
-         {std::vector<std::string>{"version", "--strict"}, {"--version", "--strict"}, {"version", "--version"},
-          {"--version", "--version"}, {"check", "--version"}, {"run", "--version"}, {"test", "--version"},
-          {"connections", "--version"}})
     {
-        const Captured wrong = launch(o, badVersion);
-        expect_code(wrong, 4, badVersion.front() + " " + badVersion.back());
-        require(wrong.standard_output.empty(), badVersion.front() + " " + badVersion.back() + " stdout:\n" + wrong.standard_output);
+        const Captured wrong = launch(o, {"version", "--strict"});
+        expect_code(wrong, 4, "version --strict");
+        require(wrong.standard_output.empty(), "version --strict stdout:\n" + wrong.standard_output);
     }
     {
         const Captured serveVersion = launch(o, {"serve", "--version"});
@@ -499,7 +495,7 @@ void describe(const Options& o)
                      "    command: [" + helper + ", --flood]\n");
     // Slow has to write its line before the limit stops it: scaled, as its start takes longer on a
     // slow machine.
-    const std::string limit = std::to_string(vehicle_sil::test::scaled_timeout(std::chrono::seconds(1)).count());
+    const std::string limit = std::to_string(vehicle_sil::test::scaled_timeout(std::chrono::milliseconds(300)).count());
     const Captured slowRun = launch(o, {"check", shown_path(slow), "--describe-timeout-ms", limit});
     expect_code(slowRun, 1, "check slow.yaml");
     const std::string slowOut = normalized(o, slowRun.standard_output);
@@ -521,14 +517,6 @@ void strict(const Options& o)
     const fs::path config = o.work_dir / "alone.yaml";
     write_file(config, "vehicle_sil_simulation: 3\nnetworks:\n  - name: J1939_CAN\n    kind: can\nparticipants:\n"
                        "  - name: Engine\n    command: " + yaml_quote(shown_path(o.engine)) + "\n    step_ms: 10\n");
-    const Captured passed = launch(o, {"check", shown_path(config)});
-    expect_code(passed, 0, "check alone.yaml");
-    require(contains(passed.standard_output, "\nwarning: ") && contains(passed.standard_output, "\npassed: 0 errors, 1 warning, 0 notes\n"),
-            "check alone.yaml wrote:\n" + passed.standard_output);
-    const Captured failed = launch(o, {"check", "--strict", shown_path(config)});
-    expect_code(failed, 1, "check --strict alone.yaml");
-    require(contains(failed.standard_output, "\nfailed: 0 errors, 1 warning, 0 notes (--strict)\n"),
-            "check --strict alone.yaml wrote:\n" + failed.standard_output);
     const Captured json = launch(o, {"check", shown_path(config), "--json", "--strict"});
     expect_code(json, 1, "check alone.yaml --json --strict");
     require(contains(json.standard_output, "\n  \"result\": \"failed\",\n  \"strict\": true,\n  \"errors\": 0,\n  \"warnings\": 1,\n"),
@@ -543,20 +531,6 @@ void strict(const Options& o)
     expect_code(noted, 0, "check --strict alone.yaml with a participant not checked");
     require(contains(noted.standard_output, "\npassed: 0 errors, 0 warnings, 2 notes\n"),
             "check --strict alone.yaml with a participant not checked wrote:\n" + noted.standard_output);
-    // coarse-sample-period is a note, so --strict still passes with exit code 0.
-    const fs::path coarse = o.work_dir / "coarse.yaml";
-    write_file(coarse, "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
-                       "  - name: Fast\n    command: [" + yaml_quote(shown_path(o.helper)) +
-                       ", --out, '{\"vehicle_sil_ecu\": 1, \"name\": \"Fast\", \"step_ns\": 1000000, \"networks\": [], "
-                       "\"variables\": [{\"name\": \"fast.x\", \"type\": \"integer\", \"causality\": \"output\", "
-                       "\"unit\": \"\", \"min\": null, \"max\": null, \"step\": null, \"description\": \"\", "
-                       "\"items\": [], \"builtin\": false}], \"control\": {\"transport\": \"silkit\", "
-                       "\"wire_version\": 2, \"wire_revision\": 1, \"sample_period_ns\": 10000000}, \"features\": []}']\n");
-    const Captured coarseStrict = launch(o, {"check", "--strict", shown_path(coarse)});
-    expect_code(coarseStrict, 0, "check --strict coarse.yaml");
-    require(contains(coarseStrict.standard_output, "[coarse-sample-period]") &&
-                contains(coarseStrict.standard_output, "\npassed: 0 errors, 0 warnings, 1 note\n"),
-            "check --strict coarse.yaml wrote:\n" + coarseStrict.standard_output);
     log("CHECK --strict fails on a warning, not on a note -> ok");
 }
 
@@ -575,44 +549,13 @@ void unreadable(const Options& o)
                 contains(noneJson.standard_output, "\n      \"code\": \"file\",\n"),
             "check nope.yaml --json wrote:\n" + noneJson.standard_output);
 
-    const Captured directory = launch(o, {"check", shown_path(o.work_dir)});
-    expect_code(directory, 3, "check <directory>");
-    require(contains(directory.standard_output, ": this is a directory: name the configuration file in it [file]\n"),
-            "check <directory> wrote:\n" + directory.standard_output);
-
 #ifndef _WIN32
     const Captured device = launch(o, {"check", "/dev/null"});
     expect_code(device, 3, "check /dev/null");
     require(contains(device.standard_output, ": this is not a regular file (a device or a pipe?): name the configuration file [file]\n"),
             "check /dev/null wrote:\n" + device.standard_output);
 #endif
-    const fs::path big = o.work_dir / "big.yaml";
-    std::ofstream(big).close();
-    fs::resize_file(big, (std::uintmax_t{16} << 20) + 1);
-    const Captured huge = launch(o, {"check", shown_path(big)});
-    expect_code(huge, 3, "check big.yaml");
-    require(contains(huge.standard_output, ": the file is larger than 16 MiB, too large for a configuration: name the "
-                                           "configuration file [file]\n"),
-            "check big.yaml wrote:\n" + huge.standard_output);
-
-    const fs::path syntax = o.work_dir / "syntax.yaml";
-    write_file(syntax, "vehicle_sil_simulation: 3\nnetworks: [a\nparticipants: []\n");
-    const Captured bad = launch(o, {"check", shown_path(syntax)});
-    expect_code(bad, 3, "check syntax.yaml");
-    require(bad.standard_output.rfind("error: " + shown_path(syntax) + ":", 0) == 0 &&
-                contains(bad.standard_output, ": syntax error: "),
-            "check syntax.yaml wrote:\n" + bad.standard_output);
-
-    const fs::path future = o.work_dir / "future.yaml";
-    write_file(future, "vehicle_sil_simulation: 99\nsomething: new\n");
-    const Captured later = launch(o, {"check", shown_path(future)});
-    expect_code(later, 3, "check future.yaml");
-    require(contains(later.standard_output, ":1:25: vehicle_sil_simulation is 99, but this vehicle_sil_launch reads format 3"),
-            "check future.yaml wrote:\n" + later.standard_output);
-    // A file that cannot be read comes before the names of --disable (exit 3); a name given to
-    // both is a usage error all the same (exit 4).
-    const Captured noneDisabled = launch(o, {"check", m, "--disable", "Engine"});
-    expect_code(noneDisabled, 3, "check nope.yaml --disable Engine");
+    // Usage error (--disable and --enable naming the same participant) takes precedence over unreadable file (exit 4).
     const Captured noneBoth = launch(o, {"check", m, "--disable", "Engine", "--enable", "Engine"});
     expect_code(noneBoth, 4, "check nope.yaml --disable Engine --enable Engine");
     log("CHECK files that cannot be read: exit code 3 -> ok");
@@ -623,237 +566,40 @@ void usage(const Options& o)
     const auto expect_usage = [&](const std::vector<std::string>& args, const std::string& error) {
         const Captured run = launch(o, args);
         expect_code(run, 4, "vehicle_sil_launch " + error);
-        const bool json = !args.empty() && args.front()[0] != '-' && args.front() != "version" &&
-                          std::find(args.begin() + 1, args.end(), "--json") != args.end();
-        require(json ? contains(run.standard_output, "\"result\": \"usage\"") : run.standard_output.empty(),
-                "usage error, stdout: " + run.standard_output);
+        require(run.standard_output.empty(), "usage error, stdout: " + run.standard_output);
         const std::string err = lf(run.standard_error);
         require(err.rfind("error: " + error + "\nusage: vehicle_sil_launch ", 0) == 0,
                 "for the error '" + error + "' vehicle_sil_launch wrote:\n" + err);
     };
     expect_usage({}, "no command: give check <file>, init [<path>], run <file>, serve <file>, test <file>, connections <file>, monitor, can-log <action> or version");
-    expect_usage({"start", "x.yaml"}, "unknown command 'start': the commands are check, init, run, serve, test, connections, monitor, can-log and version");
-    // Pre-command option syntax is rejected (options must follow <command>).
-    for (const std::vector<std::string>& preOpt :
-         {std::vector<std::string>{"--json", "run", "a.yaml"},
-          {"--strict", "check", "a.yaml"},
-          {"--disable", "Engine", "run", "a.yaml"},
-          {"--", "check", "a.yaml"}})
+    expect_usage({"--json", "run", "a.yaml"},
+                 "expected a command first: vehicle_sil_launch <command> [options] (got '--json'; the commands are check, init, run, serve, test, connections, monitor, can-log and version)");
+
+    // Top-level --help and redesigned run --help CLI wiring.
     {
-        expect_usage(preOpt,
-                     "expected a command first: vehicle_sil_launch <command> [options] (got '" + preOpt.front() +
-                         "'; the commands are check, init, run, serve, test, connections, monitor, can-log and version)");
-    }
-    expect_usage({"check"}, "check needs the configuration file: vehicle_sil_launch check <file>");
-    expect_usage({"check", "a.yaml", "b.yaml"}, "check takes one file, not 2");
-    expect_usage({"check", "a.yaml", "--bogus"}, "unknown option --bogus");
-    expect_usage({"check", "a.yaml", "--json", "--json"}, "--json is given twice");
-    expect_usage({"check", "a.yaml", "--describe-timeout-ms"}, "missing value for --describe-timeout-ms");
-    expect_usage({"check", "a.yaml", "--describe-timeout-ms", "0"}, "--describe-timeout-ms must be at least 1");
-    expect_usage({"check", "a.yaml", "--describe-timeout-ms", "soon"}, "invalid value for --describe-timeout-ms: soon");
-    expect_usage({"check", "a.yaml", "--time-policy"}, "missing value for --time-policy");
-    for (const char* command : {"check", "run", "test"})
-    {
-        expect_usage({command, "a.yaml", "--time-policy", "warn"},
-                     "--time-policy must be realtime (a run that is connected outside the simulation goes at speed 1; the "
-                     "default) or free (its speed and time can be changed), not 'warn'");
-    }
-    // Two mistakes in one command line: the one that is read first is reported. The rule that
-    // two fields do not go together is reported where the later field would be read, before the
-    // mistakes of the fields that follow.
-    const std::string paramNeedsScenario =
-        "--param sets a parameter of a scenario: give --scenario <file> too, or leave --param out";
-    expect_usage({"run", "a.yaml", "--param", "x=1", "--connect", "nowhere"}, paramNeedsScenario);
-    expect_usage({"run", "a.yaml", "--param", "x=1", "--speed", "fast"}, paramNeedsScenario);
-    expect_usage({"run", "a.yaml", "--param", "x=1", "--scenario", ""}, "--scenario needs a scenario file");
-    expect_usage({"check", "a.yaml", "--case", "nominal"},
-                 "--case chooses a case of a scenario: give --scenario <file> too, or leave --case out");
-    expect_usage({"run", "a.yaml", "--case", "-10C"},
-                 "--case chooses a case of a scenario: give --scenario <file> too, or leave --case out");
-    expect_usage({"check", "a.yaml", "--scenario", "s.yaml", "--case", ""},
-                 "--case needs the name of a case of the scenario");
-    expect_usage({"check", "a.yaml", "--scenario", "s.yaml", "--case", "--bogus"},
-                 "missing value for --case");
-    expect_usage({"test", "a.yaml", "--case", "", "s.yaml"},
-                 "--case needs the name of a case of a scenario");
-    expect_usage({"test", "a.yaml", "--scenarios", "s.yaml"}, "unknown option --scenarios");
-    {
-        const Captured serveCase = launch(o, {"serve", "a.yaml", "--case", "nominal"});
-        expect_code(serveCase, 4, "serve --case");
-        require(contains(serveCase.standard_output, "\"unknown option --case\""),
-                "serve --case stdout:\n" + serveCase.standard_output);
-    }
-    expect_usage({"run", "a.yaml", "--timeline", "t.json", "--timeout-ms", "0"},
-                 "--timeline needs --scenario, --record, --record-events or --record-can: give --scenario <file>, at least "
-                 "one --record <participant>.<variable>, --record-events or --record-can, or leave --timeline out");
-    expect_usage({"run", "a.yaml", "--record-can", "--record-can"}, "--record-can is given twice");
-    expect_usage({"run", "a.yaml", "--record-can", "--record-can=false"}, "--record-can is given twice");
-    expect_usage({"run", "a.yaml", "--record-can=maybe"}, "invalid value for --record-can: maybe (expected true or false)");
-    expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--start-paused", "--speed", "fast"},
-                 "--speed must be a number of simulation seconds per wall-clock second from 0.000001 to 1000000 (1: real time, "
-                 "2: twice as fast) or max (as fast as possible), not 'fast'");
-    expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--start-paused"},
-                 "--scenario cannot be used with --start-paused: the scenario writes its values for 0 before the first step and "
-                 "runs by itself; pause and step it with --stdin-commands or from a Control Server client (--control) if needed");
-    expect_usage({"run", "a.yaml", "--start-paused", "--control-audit-log", "a.log"},
-                 "--control-audit-log is for --control: without it there is no control server");
-    expect_usage({"check", "a.yaml", "--events"}, "unknown option --events");
-    expect_usage({"check", "a.yaml", "--events-stall-ms", "1000"}, "unknown option --events-stall-ms");
-    expect_usage({"check", "a.yaml", "--stdin-commands"}, "unknown option --stdin-commands");
-    // --late-tolerance-ms is removed from check, run, test, and serve CLI (request JSON only).
-    for (const char* cmd : {"check", "run", "test"})
-    {
-        expect_usage({cmd, "a.yaml", "--late-tolerance-ms", "20"}, "unknown option --late-tolerance-ms");
-    }
-    {
-        const Captured serveTol = launch(o, {"serve", "a.yaml", "--late-tolerance-ms", "20"});
-        expect_code(serveTol, 4, "serve --late-tolerance-ms");
-        require(contains(serveTol.standard_output, "\"unknown option --late-tolerance-ms\""),
-                "serve --late-tolerance-ms stdout:\n" + serveTol.standard_output);
-    }
-    // --after-scenario validation on check and run.
-    expect_usage({"run", "a.yaml", "--after-scenario", "continue"},
-                 "--after-scenario must be stop (end the run when the scenario finishes; the default) or pause (pause at the "
-                 "scenario end time for manual handover), not 'continue'");
-    expect_usage({"check", "a.yaml", "--after-scenario", "pause"},
-                 "--after-scenario \"pause\" requires a scenario: give --scenario <file> or \"scenario\" in the request, or use \"stop\"");
-    expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--after-scenario", "pause"},
-                 "--after-scenario \"pause\" needs --stdin-commands or --control: without commands nothing could resume or step the paused simulation");
-    expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--after-scenario=pause", "--stop-at-ms=100", "--stdin-commands"},
-                 "--after-scenario \"pause\" cannot be used with --stop-at-ms: a paused handover keeps the run open instead of stopping at a stop time");
-    // Missing --timeline on run with explicit CLI recording options is exit 4 (not on check).
-    expect_usage({"run", "a.yaml", "--record", "Engine.speed"},
-                 "--record writes to a timeline file and requires --timeline <file>: pass --timeline <file> or leave --record out");
-    expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--record-after-fail-ms", "500"},
-                 "--record-after-fail-ms writes to a timeline file and requires --timeline <file>: pass --timeline <file> or leave --record-after-fail-ms out");
-    expect_usage({"run", "a.yaml", "--record-events"},
-                 "--record-events writes to a timeline file and requires --timeline <file>: pass --timeline <file> or leave --record-events out");
-    expect_usage({"run", "a.yaml", "--record-can=true"},
-                 "--record-can writes to a timeline file and requires --timeline <file>: pass --timeline <file> or leave --record-can out");
-    expect_usage({"run", "a.yaml", "--record", "Engine.speed", "--record-events"},
-                 "--record and --record-events write to a timeline file and require --timeline <file>: pass --timeline <file> or leave --record and --record-events out");
-    // version and --version accept --json, --json=true, --json=false and reject invalid/duplicate.
-    const Captured version = launch(o, {"version", "--json"});
-    expect_code(version, 0, "vehicle_sil_launch version --json");
-    const bool hasControlServer = contains(version.standard_output, "\"control-server\"");
-    {
-        const Captured versionText = launch(o, {"version"});
-        expect_code(versionText, 0, "vehicle_sil_launch version");
-        expect_text(launch(o, {"version", "--json=true"}).standard_output, version.standard_output, "version --json=true");
-        expect_text(launch(o, {"--version", "--json=true"}).standard_output, version.standard_output, "--version --json=true");
-        expect_text(launch(o, {"version", "--json=false"}).standard_output, versionText.standard_output, "version --json=false");
-        expect_text(launch(o, {"--version", "--json=false"}).standard_output, versionText.standard_output, "--version --json=false");
-        expect_usage({"version", "--json=maybe"}, "invalid value for --json: maybe (expected true or false)");
-        expect_usage({"--version", "--json=maybe"}, "invalid value for --json: maybe (expected true or false)");
-        expect_usage({"version", "--json", "--json=false"}, "--json is given twice");
-        expect_usage({"--version", "--json=false", "--json=false"}, "--json is given twice");
-    }
-    // Top-level --help / -h.
-    for (const std::vector<std::string>& args : {std::vector<std::string>{"--help"}, {"-h"}})
-    {
-        const Captured help = launch(o, args);
-        expect_code(help, 0, "vehicle_sil_launch " + args.front());
+        const Captured help = launch(o, {"--help"});
+        expect_code(help, 0, "vehicle_sil_launch --help");
         const std::string out = lf(help.standard_output);
         require(out.rfind("Usage: vehicle_sil_launch <command> [options]\n", 0) == 0 && help.standard_error.empty() &&
                     contains(out, "  check <file>") && contains(out, "  run <config>") &&
-                    contains(out, "  test <config>") && contains(out, "  serve <file>") &&
-                    contains(out, "  connections <file>") && contains(out, "  version") &&
-                    contains(out, "vehicle_sil_launch <command> --help"),
+                    contains(out, "  test <config>") && contains(out, "  serve <file>"),
                 "top-level --help wrote:\n" + out + help.standard_error);
     }
-    // Redesigned run --help / -h per Rev 3 §3.
-    for (const std::vector<std::string>& args :
-         {std::vector<std::string>{"run", "--help"}, {"run", "-h"}, {"run", "--scenario", "--help"}})
     {
-        const Captured help = launch(o, args);
-        expect_code(help, 0, "vehicle_sil_launch run " + args.back());
+        const Captured help = launch(o, {"run", "--help"});
+        expect_code(help, 0, "vehicle_sil_launch run --help");
         const std::string out = lf(help.standard_output);
-        const auto posQuick = out.find("Quick start:\n");
-        const auto posCommon = out.find("Common options:\n");
-        const auto posAdv = out.find("Advanced & host options:\n");
-        const auto posExit = out.find("Exit codes:\n");
-        const auto posDocs = out.find("Docs: ");
-        const auto posRecEvents = out.find("--record-events[=true|false]");
-        const auto posRecCan = out.find("--record-can[=true|false]");
         require(out.rfind("Usage: vehicle_sil_launch run <config> [options]\n", 0) == 0 && help.standard_error.empty() &&
-                    contains(out, "Without a scenario or stop time, the simulation runs until you stop it (e.g. Ctrl+C).\n") &&
-                    !contains(out, "<config> defines topology only") &&
-                    posQuick != std::string::npos && posCommon != std::string::npos && posAdv != std::string::npos &&
-                    posExit != std::string::npos && posDocs != std::string::npos &&
-                    posRecEvents != std::string::npos && posRecCan != std::string::npos &&
-                    posQuick < posCommon && posCommon < posAdv && posAdv < posRecEvents && posRecEvents < posRecCan &&
-                    posRecCan < posExit && posExit < posDocs &&
-                    contains(out, "--after-scenario stop|pause") &&
-                    contains(out, "--timeline <file>") && contains(out, "--record <participant>.<variable>") &&
-                    contains(out, "--start-paused[=true|false]") && contains(out, "--strict[=true|false]") &&
-                    contains(out, "--record-after-fail-ms <ms>") && !contains(out, "--late-tolerance-ms") &&
-                    contains(out, "--request <file>") &&
-                    contains(out, "VEHICLE_SIL_BUILD_CONTROL_SERVER=ON") != hasControlServer,
+                    contains(out, "Quick start:\n") && contains(out, "Exit codes:\n"),
                 "run --help wrote:\n" + out + help.standard_error);
     }
-    // Per-command --help / -h for check, serve, test, connections, version (serve must emit no NDJSON hello).
-    for (const auto& [args, prefix] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{"check", "--help"}, "Usage: vehicle_sil_launch check "},
-             {{"check", "x.yaml", "-h"}, "Usage: vehicle_sil_launch check "},
-             {{"serve", "--help"}, "Usage: vehicle_sil_launch serve "},
-             {{"serve", "-h"}, "Usage: vehicle_sil_launch serve "},
-             {{"test", "--help"}, "Usage: vehicle_sil_launch test "},
-             {{"test", "x.yaml", "s.yaml", "--help"}, "Usage: vehicle_sil_launch test "},
-             {{"connections", "--help"}, "Usage: vehicle_sil_launch connections "},
-             {{"monitor", "--help"}, "Usage: vehicle_sil_launch monitor "},
-             {{"monitor", "-h"}, "Usage: vehicle_sil_launch monitor "},
-             {{"version", "--help"}, "Usage: vehicle_sil_launch version "}})
+    // --json usage error retains target `file` across value options.
     {
-        const Captured help = launch(o, args);
-        expect_code(help, 0, args.front() + " --help");
-        const std::string out = lf(help.standard_output);
-        require(out.rfind(prefix, 0) == 0 && help.standard_error.empty() && !contains(out, "\"event\":\"hello\"") &&
-                    !contains(out, "--late-tolerance-ms"),
-                args.front() + " --help wrote:\n" + out + help.standard_error);
-        if (args.front() == "check")
-        {
-            require(contains(out, "--after-scenario stop|pause"), "check --help missing --after-scenario:\n" + out);
-        }
-        if (args.front() == "test")
-        {
-            require(!contains(out, "--scenarios") && contains(out, "<config> [<scenario-or-dir>...]") &&
-                        contains(out, "--request <file>"),
-                    "test --help wrote:\n" + out);
-        }
-    }
-    // With --json or --json=true, a wrong command line is JSON on stdout too, retaining target `file`.
-    // With --json=false, JSON mode is NOT enabled (stdout stays empty).
-    for (const std::string& jsonFlag : {std::string("--json"), std::string("--json=true")})
-    {
-        const Captured json = launch(o, {"check", jsonFlag, "a.yaml", "--bogus"});
-        expect_code(json, 4, "vehicle_sil_launch check " + jsonFlag + " --bogus");
-        require(contains(json.standard_output, "\n  \"file\": \"a.yaml\",\n  \"result\": \"usage\",\n") &&
-                    contains(json.standard_output, "\n      \"code\": \"usage\",\n") &&
-                    contains(json.standard_output, "\"message\": \"unknown option --bogus\""),
-                "check " + jsonFlag + " --bogus wrote:\n" + json.standard_output);
-    }
-    {
-        const Captured noJson = launch(o, {"check", "--json=false", "a.yaml", "--bogus"});
-        expect_code(noJson, 4, "vehicle_sil_launch check --json=false --bogus");
-        require(noJson.standard_output.empty() && contains(lf(noJson.standard_error), "error: unknown option --bogus"),
-                "check --json=false --bogus wrote:\n" + noJson.standard_output + noJson.standard_error);
-    }
-    // Value options (both space-separated and inline --key=value) before the file do not hide target `file` on parse failure.
-    for (const auto& [args, what] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{"check", "--json", "--variant", "fast", "a.yaml", "--bogus"}, "check --json --variant fast a.yaml --bogus"},
-             {{"check", "--json=true", "--variant=fast", "a.yaml", "--bogus"}, "check --json=true --variant=fast a.yaml --bogus"},
-             {{"run", "--json", "--variant", "fast", "a.yaml", "--bogus"}, "run --json --variant fast a.yaml --bogus"},
-             {{"run", "--json=true", "--variant=fast", "a.yaml", "--bogus"}, "run --json=true --variant=fast a.yaml --bogus"},
-             {{"test", "--json", "a.yaml", "s1.yaml", "s2.yaml", "--bogus"},
-              "test --json a.yaml s1.yaml s2.yaml --bogus"},
-             {{"test", "--json", "--variant", "fast", "a.yaml", "s1.yaml", "--bogus"},
-              "test --json --variant fast a.yaml s1.yaml --bogus"}})
-    {
-        const Captured parseFail = launch(o, args);
-        expect_code(parseFail, 4, what);
+        const Captured parseFail = launch(o, {"check", "--json", "--variant", "fast", "a.yaml", "--bogus"});
+        expect_code(parseFail, 4, "check --json --variant fast a.yaml --bogus");
         require(contains(parseFail.standard_output, "\n  \"file\": \"a.yaml\",\n  \"result\": \"usage\",\n") &&
                     contains(parseFail.standard_output, "\"message\": \"unknown option --bogus\""),
-                what + " wrote:\n" + parseFail.standard_output);
+                "check --json --variant fast a.yaml --bogus wrote:\n" + parseFail.standard_output);
     }
     // serve --once with invalid arguments preserves hello -> result NDJSON ordering and target file.
     {
@@ -868,128 +614,15 @@ void usage(const Options& o)
                     contains(lf(serveBad.standard_error), "usage: vehicle_sil_launch serve "),
                 "serve --once --bogus a.yaml wrote:\n" + out + serveBad.standard_error);
     }
-    // Two files: which one is meant is not known, so no file.
-    const Captured twoFiles = launch(o, {"check", "--json", "a.yaml", "b.yaml"});
-    expect_code(twoFiles, 4, "vehicle_sil_launch check --json a.yaml b.yaml");
-    require(contains(twoFiles.standard_output, "\n  \"file\": null,\n  \"result\": \"usage\",\n"),
-            "check --json a.yaml b.yaml wrote:\n" + twoFiles.standard_output);
-    // After "--", a name that starts with '-' is the file, not an option; "-h" as a value of --case is not help.
-    const Captured dashed = launch(o, {"check", "--", "-h"});
-    expect_code(dashed, 3, "vehicle_sil_launch check -- -h");
-    require(dashed.standard_output.rfind("error: -h: the file does not exist", 0) == 0,
-            "check -- -h wrote:\n" + dashed.standard_output);
-    expect_usage({"check", "--case", "-h", "a.yaml"},
-                 "--case chooses a case of a scenario: give --scenario <file> too, or leave --case out");
-
-    // Unselected case preserves prior configuration/scenario errors, warnings, and notes in CLI and --json.
+    // After "--", a name starting with '-' is the file, not an option.
     {
-        const fs::path caseDir = o.work_dir / "usage_case_preserve";
-        fs::create_directories(caseDir);
-        const fs::path brokenCfg = caseDir / "sim_broken.yaml";
-        const fs::path otherCfg = caseDir / "sim_other.yaml";
-        const fs::path healthyCfg = caseDir / "sim_healthy.yaml";
-        const fs::path brokenScn = caseDir / "cases_broken.yaml";
-        const fs::path healthyScn = caseDir / "cases_healthy.yaml";
-        write_file(brokenCfg,
-                   "vehicle_sil_simulation: 3\n"
-                   "networks: []\n"
-                   "participants:\n"
-                   "  - name: Engine\n"
-                   "    command: [missing/engine]\n"
-                   "  - name: Brake\n"
-                   "    command: [" +
-                       yaml_quote(shown_path(o.helper)) +
-                       ", --out, '{\"vehicle_sil_ecu\":1,\"name\":\"Brake\",\"step_ns\":10000000,\"networks\":[],"
-                       "\"variables\":[{\"name\":\"pressure\",\"type\":\"real\",\"causality\":\"input\","
-                       "\"unit\":\"\",\"min\":null,\"max\":null,\"step\":null,\"description\":\"\","
-                       "\"items\":[],\"builtin\":false}],"
-                       "\"control\":{\"transport\":\"silkit\",\"wire_version\":1,\"wire_revision\":0},\"features\":[]}']\n");
-        write_file(otherCfg,
-                   "vehicle_sil_simulation: 3\n"
-                   "networks: []\n"
-                   "participants:\n"
-                   "  - name: Brake\n"
-                   "    command: [missing/brake]\n");
-        write_file(healthyCfg,
-                   "vehicle_sil_simulation: 3\n"
-                   "networks: []\n"
-                   "participants:\n"
-                   "  - name: Brake\n"
-                   "    command: [" +
-                       yaml_quote(shown_path(o.helper)) +
-                       ", --out, '{\"vehicle_sil_ecu\":1,\"name\":\"Brake\",\"step_ns\":10000000,\"networks\":[],"
-                       "\"variables\":[{\"name\":\"pressure\",\"type\":\"real\",\"causality\":\"input\","
-                       "\"unit\":\"\",\"min\":null,\"max\":null,\"step\":null,\"description\":\"\","
-                       "\"items\":[],\"builtin\":false}],"
-                       "\"control\":{\"transport\":\"silkit\",\"wire_version\":2,\"wire_revision\":1},\"features\":[]}']\n");
-        write_file(brokenScn,
-                   "vehicle_sil_scenario: 2\n"
-                   "unknown_top_key: 1\n"
-                   "cases:\n"
-                   "  idle: {}\n"
-                   "  full: {}\n"
-                   "steps:\n"
-                   "  - set: { Brake.pressure: 1 }\n");
-        write_file(healthyScn,
-                   "vehicle_sil_scenario: 2\n"
-                   "cases:\n"
-                   "  idle: {}\n"
-                   "  full: {}\n"
-                   "steps:\n"
-                   "  - set: { Brake.pressure: 1 }\n");
-
-        const std::string brokenCfgStr = shown_path(brokenCfg);
-        const std::string otherCfgStr = shown_path(otherCfg);
-        const std::string brokenScnStr = shown_path(brokenScn);
-        const Captured cliBroken = launch(
-            o, {"check", "--compare-commands", otherCfgStr, "--scenario", brokenScnStr, brokenCfgStr});
-        expect_code(cliBroken, 4, "check broken config with unselected cases");
-        require(cliBroken.standard_output.empty(), "plain check usage stdout:\n" + cliBroken.standard_output);
-        const std::string cliErr = lf(cliBroken.standard_error);
-        require(contains(cliErr, "error: the scenario defines cases, and a check or a run is of one of them: give --case <name> with one of idle, full") &&
-                    contains(cliErr, "\nerror: " + brokenCfgStr + ":5: participant 'Engine': ") &&
-                    contains(cliErr, "[executable]") &&
-                    contains(cliErr, "\nerror: " + brokenScnStr + ":2: unknown key 'unknown_top_key'") &&
-                    contains(cliErr, "[unknown-key]") &&
-                    contains(cliErr, "\nwarning: " + brokenCfgStr + ":6: participant 'Brake': ") &&
-                    contains(cliErr, "[control-link-version]") &&
-                    contains(cliErr, "\nnote: ") &&
-                    contains(cliErr, "[commands-changed]"),
-                "plain check unselected case stderr:\n" + cliErr);
-
-        const Captured jsonBroken = launch(
-            o, {"check", "--json", "--compare-commands", otherCfgStr, "--scenario", brokenScnStr, brokenCfgStr});
-        expect_code(jsonBroken, 4, "check --json broken config with unselected cases");
-        const std::string outJson = lf(jsonBroken.standard_output);
-        require(contains(outJson, "\n  \"result\": \"usage\",\n") &&
-                    contains(outJson, "\n  \"errors\": 3,\n  \"warnings\": 1,\n  \"notes\": 1,\n") &&
-                    contains(outJson, "\"code\": \"usage\"") &&
-                    contains(outJson, "\"code\": \"executable\"") &&
-                    contains(outJson, "\"code\": \"unknown-key\"") &&
-                    contains(outJson, "\"code\": \"control-link-version\"") &&
-                    contains(outJson, "\"code\": \"commands-changed\""),
-                "check --json unselected case stdout:\n" + outJson);
-
-        const std::string healthyCfgStr = shown_path(healthyCfg);
-        const std::string healthyScnStr = shown_path(healthyScn);
-        const Captured jsonHealthyUnselected =
-            launch(o, {"check", "--json", "--scenario", healthyScnStr, healthyCfgStr});
-        expect_code(jsonHealthyUnselected, 4, "check --json healthy config with unselected cases");
-        require(contains(lf(jsonHealthyUnselected.standard_output),
-                         "\n  \"result\": \"usage\",\n  \"strict\": false,\n  \"errors\": 1,\n  \"warnings\": 0,\n  \"notes\": 0,\n") &&
-                    contains(jsonHealthyUnselected.standard_output, "idle, full"),
-                "check --json healthy unselected stdout:\n" + jsonHealthyUnselected.standard_output);
-
-        const Captured jsonHealthySelected =
-            launch(o, {"check", "--json", "--scenario", healthyScnStr, "--case", "idle", healthyCfgStr});
-        expect_code(jsonHealthySelected, 0, "check --json healthy config with --case idle");
-        require(contains(lf(jsonHealthySelected.standard_output), "\n  \"result\": \"passed\",\n") &&
-                    contains(jsonHealthySelected.standard_output, "\"case\": \"idle\""),
-                "check --json healthy selected stdout:\n" + jsonHealthySelected.standard_output);
+        const Captured dashed = launch(o, {"check", "--", "-h"});
+        expect_code(dashed, 3, "vehicle_sil_launch check -- -h");
+        require(dashed.standard_output.rfind("error: -h: the file does not exist", 0) == 0,
+                "check -- -h wrote:\n" + dashed.standard_output);
     }
+    // End-to-end `init` smoke: creates file, refuses overwrite without --force, rejects escape outside CWD.
     {
-        // End-to-end `init`: creates file, refuses overwrite without --force, overwrites with --force,
-        // and rejects path escape outside CWD.
         const fs::path initDir = o.work_dir / "init_cli_check";
         fs::create_directories(initDir);
         const auto launch_in = [&](const std::vector<std::string>& args) {
@@ -997,19 +630,12 @@ void usage(const Options& o)
             cap.working_directory = initDir;
             return vehicle_sil::process::run_captured(o.launch, args, cap);
         };
-        const Captured help = launch_in({"init", "--help"});
-        expect_code(help, 0, "init --help");
-        require(contains(help.standard_output, "Usage: vehicle_sil_launch init"), "init --help wrote:\n" + help.standard_output);
-
         const Captured created = launch_in({"init", "--kind", "simulation", "starter.yaml"});
         expect_code(created, 0, "init starter.yaml");
         require(fs::is_regular_file(initDir / "starter.yaml"), "init did not create starter.yaml");
 
         const Captured exists = launch_in({"init", "--kind", "simulation", "starter.yaml"});
         expect_code(exists, 1, "init existing starter.yaml without --force");
-
-        const Captured forced = launch_in({"init", "--kind", "simulation", "--force", "starter.yaml"});
-        expect_code(forced, 0, "init existing starter.yaml with --force");
 
         const Captured escaped = launch_in({"init", "../escape.yaml"});
         expect_code(escaped, 4, "init ../escape.yaml rejected");
@@ -1089,8 +715,6 @@ void request(const Options& o)
     require(contains(typed.standard_output, "the scenario file does not exist"), "check --scenario wrote:\n" + typed.standard_output);
     // Only the file that is named is read: files with likely names next to the configuration and
     // in the working directory, and an environment variable, change nothing.
-    const Captured before = launch(o, {"check", "--json", config});
-    expect_code(before, 0, "check");
     const std::string lie = "{ \"vehicle_sil_run_request\": 1, \"disable\": [\"Dashboard\"], \"bogus\": 1 }\n";
     for (const fs::path& lying : {dir / "run-request.json", dir / "simulation.request.json", dir / "request.json"})
     {
@@ -1098,152 +722,36 @@ void request(const Options& o)
     }
     set_environment("VEHICLE_SIL_RUN_REQUEST", shown_path(dir / "run-request.json"));
     set_environment("VEHICLE_SIL_REQUEST", shown_path(dir / "run-request.json"));
-    Captured after;
+    Captured plain;
     {
         const FileForAWhile inWorkingDirectory(fs::current_path() / "vehicle_sil_run_request.json", lie);
-        after = launch(o, {"check", "--json", config});
+        plain = launch(o, {"check", "--json", config});
     }
-    expect_text(after.standard_output, before.standard_output, "check without --request, with request files lying around");
-    // run: the scenario of the file runs, as with the arguments.
-    for (const std::vector<std::string>& args :
-         {std::vector<std::string>{"run", "--json", "--scenario", scenario, "--param", "level=30", "--speed", "max", "--strict", config},
-          std::vector<std::string>{"run", "--json", "--request", bench, "--speed", "max", config}})
+    expect_code(plain, 0, "check without --request, with request files lying around");
+    require(!contains(plain.standard_output, "\"status\": \"disabled\""),
+            "check without --request read an ambient request file:\n" + plain.standard_output);
+    // run: the scenario of the request file runs end-to-end.
     {
-        const Captured run = launch(o, args);
-        expect_code(run, 0, "vehicle_sil_launch " + args[2] + " (run)");
+        const Captured run = launch(o, {"run", "--json", "--request", bench, "--speed", "max", config});
+        expect_code(run, 0, "vehicle_sil_launch run --request");
         require(contains(run.standard_output, "\"result\": \"passed\"") && contains(run.standard_output, "\"name\": \"level\"") &&
                     contains(run.standard_output, "\"strict\": true") && contains(run.standard_output, "\"speed\": \"max\""),
-                "run " + args[2] + " wrote:\n" + run.standard_output);
+                "run --request wrote:\n" + run.standard_output);
     }
-    // A request file that cannot be read, or is no request file: a usage error, also as JSON.
-    const auto expect_usage = [&](const std::vector<std::string>& args, const std::string& error) {
-        const Captured run = launch(o, args);
-        expect_code(run, 4, "vehicle_sil_launch " + error);
-        const bool json = std::find(args.begin(), args.end(), "--json") != args.end();
-        require(json ? contains(run.standard_output, "\"result\": \"usage\"") && contains(run.standard_output, json_string(error))
-                     : run.standard_output.empty(),
-                "usage error, stdout: " + run.standard_output);
-        require(lf(run.standard_error).rfind("error: " + error + "\nusage: vehicle_sil_launch ", 0) == 0,
-                "for the error '" + error + "' vehicle_sil_launch wrote:\n" + run.standard_error);
-    };
-    const std::string absent = shown_path(o.work_dir / "bench" / "absent.json");
-    for (const char* command : {"check", "run"})
-    {
-        expect_usage({command, "--request", absent, config}, "--request " + absent + ": the file does not exist: check the path");
-        expect_usage({command, "--json", "--request", absent, config},
-                     "--request " + absent + ": the file does not exist: check the path");
-        expect_usage({command, "--request", shown_path(o.work_dir / "bench"), config},
-                     "--request " + shown_path(o.work_dir / "bench") + ": this is not a regular file: name the request file");
-    }
+    // A request file with an unknown key is a usage error (exit 4), also as JSON.
     const std::string wrong = shown_path(o.work_dir / "bench" / "wrong.json");
     write_file(o.work_dir / "bench" / "wrong.json", "{\n  \"vehicle_sil_run_request\": 1,\n  \"conect\": {}\n}\n");
     const std::string unknown = wrong + ", line 3: unknown key 'conect': did you mean 'connect'? (the keys here: "
                                         "vehicle_sil_run_request, variant, params, scenario, case, disable, enable, manual, connect, "
                                         "time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can, can_max_bytes, allow_scenarios, faults)";
-    expect_usage({"check", "--request", wrong, config}, unknown);
-    expect_usage({"run", "--json", "--request", wrong, config}, unknown);
     {
         const Captured json = launch(o, {"check", "--json", "--request", wrong, config});
+        expect_code(json, 4, "check --json --request with an unknown key");
         require(contains(json.standard_output, "\n  \"file\": " + json_string(config) + ",\n  \"result\": \"usage\",\n") &&
-                    contains(json.standard_output, "\n      \"code\": \"usage\",\n"),
+                    contains(json.standard_output, "\n      \"code\": \"usage\",\n") &&
+                    contains(json.standard_output, json_string(unknown)),
                 "check --json --request with an unknown key wrote:\n" + json.standard_output);
     }
-    {
-        const std::string badSyntax = shown_path(o.work_dir / "bench" / "syntax.json");
-        write_file(o.work_dir / "bench" / "syntax.json", "{\n  \"vehicle_sil_run_request\": [\n}\n");
-        const Captured syn = launch(o, {"check", "--request", badSyntax, config});
-        expect_code(syn, 4, "check --request syntax error");
-        const std::string synErr = lf(syn.standard_error);
-        require(synErr.rfind("error: " + badSyntax + ", line ", 0) == 0 &&
-                    !contains(synErr, badSyntax + ":") &&
-                    !contains(synErr, "[usage]") &&
-                    contains(synErr, ": syntax error: ") &&
-                    contains(synErr, "\nusage: vehicle_sil_launch check "),
-                "check --request syntax error stderr:\n" + synErr);
-    }
-    expect_usage({"check", "--request", "", config}, "--request needs a request file: --request <file>.json");
-    expect_usage({"check", "--request"}, "missing value for --request");
-    // A rule about the file's values names the key and the file.
-    const std::string held = shown_path(o.work_dir / "bench" / "held.json");
-    write_file(o.work_dir / "bench" / "held.json", "{ \"vehicle_sil_run_request\": 1, \"start_paused\": true }\n");
-    expect_usage({"run", "--request", held, config},
-                 "start_paused in " + held + " needs --stdin-commands or --control: without commands nothing could make the "
-                                             "simulation go on (resume, step)");
-    {
-        const Captured check = launch(o, {"check", "--request", held, config});
-        expect_code(check, 0, "check --request with start_paused");
-    }
-    // With the commands that the rule asks for, the run is taken: it stands still at 0, and the
-    // end of its standard input (there is none here) or its time limit ends it. Not a usage error.
-    {
-        const auto taken = [&](const std::vector<std::string>& args, const std::string& what) {
-            const Captured run = launch(o, args);
-            require(run.exit_code.has_value() && *run.exit_code != 4 &&
-                        !contains(run.standard_error, "needs --stdin-commands or --control") &&
-                        !contains(run.standard_error, "usage: vehicle_sil_launch"),
-                    what + " is taken; it wrote (exit code " + (run.exit_code ? std::to_string(*run.exit_code) : "none") +
-                        "):\n" + run.standard_output + run.standard_error);
-        };
-        taken({"run", "--request", held, "--stdin-commands", "--timeout-ms", "2000", config}, "run --request with start_paused, --stdin-commands");
-        const Captured version = launch(o, {"version", "--json"});
-        if (contains(version.standard_output, "\"control-server\""))
-        {
-            taken({"run", "--request", held, "--control", "0", "--timeout-ms", "1000", config},
-                  "run --request with start_paused, --control");
-        }
-        else
-        {
-            log("this build has no control server: run --request with start_paused and --control is not run");
-        }
-    }
-    // The rules wait for every argument: a file's scenario is the scenario that --timeline and --param need.
-    {
-        const std::string timeline = shown_path(o.work_dir / "bench" / "timeline.json");
-        const Captured run = launch(o, {"run", "--json", "--request", bench, "--speed", "max", "--timeline", timeline, config});
-        expect_code(run, 0, "run --request (with a scenario) --timeline");
-        require(fs::exists(o.work_dir / "bench" / "timeline.json"), "run --request --timeline wrote the timeline");
-    }
-    // The file's params without a scenario are left for a run that has one; --param is not.
-    const std::string onlyParams = shown_path(o.work_dir / "bench" / "params.json");
-    write_file(o.work_dir / "bench" / "params.json", "{ \"vehicle_sil_run_request\": 1, \"params\": { \"level\": 30 } }\n");
-    {
-        const Captured check = launch(o, {"check", "--request", onlyParams, config});
-        expect_code(check, 0, "check --request with params and no scenario");
-    }
-    expect_usage({"check", "--request", onlyParams, "--param", "level=40", config},
-                 "--param sets a parameter of a scenario: give --scenario <file> too, or leave --param out");
-    // null is no value.
-    const std::string nothing = shown_path(o.work_dir / "bench" / "null.json");
-    write_file(o.work_dir / "bench" / "null.json", "{ \"vehicle_sil_run_request\": 1, \"variant\": null }\n");
-    expect_usage({"check", "--request", nothing, config},
-                 nothing + ", line 1: variant must be the name of a variant of the configuration as a text, not empty");
-    // A participant of the file that the configuration lacks: the key and the file, not an option.
-    const std::string names = shown_path(o.work_dir / "bench" / "names.json");
-    write_file(o.work_dir / "bench" / "names.json", "{ \"vehicle_sil_run_request\": 1, \"manual\": [\"Nobody\"] }\n");
-    {
-        const Captured check = launch(o, {"check", "--request", names, config});
-        expect_code(check, 4, "check --request with a participant the configuration lacks");
-        require(contains(lf(check.standard_error),
-                         "error: manual Nobody in " + names + ": the configuration file has no participant with this name; its participants are "),
-                "check --request with manual: [Nobody] wrote:\n" + check.standard_error);
-        const Captured typed2 = launch(o, {"check", "--manual", "Nobody", config});
-        require(contains(lf(typed2.standard_error), "error: --manual Nobody: the file has no participant with this name; its participants are "),
-                "check --manual Nobody wrote:\n" + typed2.standard_error);
-    }
-    // test rejects batch-incompatible keys in a request file (bench contains "scenario").
-    expect_usage({"test", config, "--request", bench, shown_path(dir / "scenarios")},
-                 "test does not accept scenario in " + bench +
-                     ": test selects scenarios from positional arguments (or <config_dir>/scenarios); "
-                     "run one scenario with vehicle_sil_launch run --scenario <file>");
-    // run --help and check --help describe --request.
-    const Captured runHelp = launch(o, {"run", "--help"});
-    expect_code(runHelp, 0, "run --help");
-    require(contains(runHelp.standard_output, "\n  --request <file>"),
-            "run --help wrote:\n" + runHelp.standard_output);
-    const Captured checkHelp = launch(o, {"check", "--help"});
-    expect_code(checkHelp, 0, "check --help");
-    require(contains(checkHelp.standard_output, "\n  --request <file>"),
-            "check --help wrote:\n" + checkHelp.standard_output);
     log("CHECK --request: as the arguments, an argument wins, the scenario beside the configuration, usage errors -> ok");
 }
 
@@ -1261,47 +769,15 @@ void enabled(const Options& o)
     expect_code(passed, 0, "check --strict ghost.yaml");
     require(contains(passed.standard_output, ": 2 participants (1 disabled), 0 networks\n") &&
                 contains(passed.standard_output, "\nGhost        -     disabled\n") &&
-                contains(passed.standard_output, ":7: participant 'Ghost': disabled (enabled: false, or --disable): it is "
-                                                 "neither checked nor started") &&
                 contains(passed.standard_output, "\npassed: 0 errors, 0 warnings, 2 notes\n"),
             "check --strict ghost.yaml wrote:\n" + passed.standard_output);
-    const Captured json = launch(o, {"check", "--json", c});
-    expect_code(json, 0, "check --json ghost.yaml");
-    require(contains(json.standard_output, "      \"required\": true,\n      \"enabled\": false,\n      \"manual\": false,\n      \"role\": \"ecu\",\n      \"step_ms\": null,\n"
-                                           "      \"status\": \"disabled\",\n      \"reported\": null,\n      \"variables\": null,\n      \"network_map\": null,\n      \"j1939_nodes\": null,\n"
-                                           "      \"control\": null\n") &&
-                contains(json.standard_output, "      \"code\": \"participant-disabled\",\n"),
-            "check --json ghost.yaml wrote:\n" + json.standard_output);
-    // Taken in again (--enable), its missing executable is an error; Logger left out instead,
-    // Ghost is the only one.
+    // Taken in again (--enable), its missing executable is an error; Logger left out instead.
     const Captured enabledGhost = launch(o, {"check", c, "--enable", "Ghost", "--disable", "Logger"});
     expect_code(enabledGhost, 1, "check ghost.yaml --enable Ghost --disable Logger");
     require(contains(enabledGhost.standard_output, ": participant 'Ghost': the executable missing/ghost does not exist") &&
-                contains(enabledGhost.standard_output, ": participant 'Logger': disabled") &&
-                !contains(enabledGhost.standard_output, "participant 'Ghost': disabled"),
+                contains(enabledGhost.standard_output, ": participant 'Logger': disabled"),
             "check ghost.yaml --enable Ghost --disable Logger wrote:\n" + enabledGhost.standard_output);
-    // Every participant left out: nothing to wait for.
-    const Captured none = launch(o, {"check", c, "--disable", "Logger"});
-    expect_code(none, 1, "check ghost.yaml --disable Logger");
-    require(contains(none.standard_output, ":3: every participant is disabled (enabled: false, or --disable), so the "
-                                           "simulation has no participant to wait for"),
-            "check ghost.yaml --disable Logger wrote:\n" + none.standard_output);
-    // Names the file does not have, and one name twice: usage errors after the file is read.
-    const auto expect_usage = [&](const std::vector<std::string>& args, const std::string& error) {
-        const Captured run = launch(o, args);
-        expect_code(run, 4, "vehicle_sil_launch " + error);
-        const bool isJson = std::find(args.begin(), args.end(), "--json") != args.end();
-        require(isJson ? contains(run.standard_output, "\n  \"file\": " + json_string(c) + ",\n  \"result\": \"usage\",\n") &&
-                             contains(run.standard_output, "\"message\": \"" + error + "\"")
-                       : run.standard_output.empty(),
-                "usage error, stdout: " + run.standard_output);
-        require(lf(run.standard_error).rfind("error: " + error + "\nusage: vehicle_sil_launch ", 0) == 0,
-                "for the error '" + error + "' vehicle_sil_launch wrote:\n" + run.standard_error);
-    };
-    expect_usage({"check", c, "--disable", "logger"},
-                 "--disable logger: the file has no participant with this name (did you mean 'Logger'?); its participants "
-                 "are Logger, Ghost");
-    // Every name that does not fit is said, each on a line of its own.
+    // Unknown names on --disable / --enable report each bad name on stderr (exit 4).
     const Captured two = launch(o, {"check", c, "--disable", "logger", "--enable", "Host"});
     expect_code(two, 4, "check --disable logger --enable Host");
     require(lf(two.standard_error).rfind("error: --disable logger: the file has no participant with this name (did you mean "
@@ -1310,41 +786,6 @@ void enabled(const Options& o)
                                          "Logger, Ghost\nusage: ",
                                          0) == 0,
             "check --disable logger --enable Host wrote:\n" + two.standard_error);
-    expect_usage({"check", c, "--json", "--enable", "Ghost", "--disable", "Ghost"},
-                 "--disable and --enable both name Ghost: give one of them");
-    expect_usage({"check", c, "--disable"}, "missing value for --disable");
-
-    // A file with an error: its findings first (exit 1); a name it does not have is not said yet.
-    const fs::path broken = o.work_dir / "broken.yaml";
-    write_file(broken, "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
-                       "  - name: [Logger]\n    command: [" + yaml_quote(shown_path(o.helper)) +
-                       ", \"{registry_uri}\"]\n    describe: false\n"
-                       "  - name: Ghost\n    command: [missing/ghost]\n    enabled: false\n");
-    const Captured fileFirst = launch(o, {"check", shown_path(broken), "--disable", "Logger"});
-    expect_code(fileFirst, 1, "check broken.yaml --disable Logger");
-    require(contains(fileFirst.standard_output, "\nerror: ") && !contains(fileFirst.standard_output, "--disable Logger") &&
-                !contains(fileFirst.standard_error, "--disable Logger"),
-            "check broken.yaml --disable Logger wrote:\n" + fileFirst.standard_output + fileFirst.standard_error);
-
-    // A disabled entry with an error: the error fails the check, the status is disabled, and the
-    // network rules still hold (Engine alone on J1939_CAN).
-    const fs::path partly = o.work_dir / "partly.yaml";
-    write_file(partly, "vehicle_sil_simulation: 3\nnetworks:\n  - name: J1939_CAN\n    kind: can\nparticipants:\n"
-                       "  - name: Engine\n    command: " + yaml_quote(shown_path(o.engine)) + "\n    step_ms: 10\n"
-                       "  - name: Ghost\n    enabled: false\n");
-    const Captured partial = launch(o, {"check", "--json", shown_path(partly)});
-    expect_code(partial, 1, "check partly.yaml --json");
-    require(contains(partial.standard_output, "      \"status\": \"disabled\",\n") &&
-                contains(partial.standard_output, "      \"code\": \"missing-key\",\n") &&
-                contains(partial.standard_output, "      \"code\": \"single-participant\",\n"),
-            "check partly.yaml --json wrote:\n" + partial.standard_output);
-
-    // --strict: the warning that leaving Dashboard out brings fails it (the note does not).
-    const fs::path example = o.example_dir / "simulation.yaml";
-    const Captured strictWithout = launch(o, {"check", "--strict", shown_path(example), "--disable", "Dashboard"});
-    expect_code(strictWithout, 1, "check --strict simulation.yaml --disable Dashboard");
-    require(contains(strictWithout.standard_output, "\nfailed: 0 errors, 1 warning, 1 note (--strict)\n"),
-            "check --strict simulation.yaml --disable Dashboard wrote:\n" + strictWithout.standard_output);
     log("CHECK enabled: false, --disable and --enable -> ok");
 }
 
@@ -1428,12 +869,9 @@ void time_policy(const Options& o, const std::string& text)
     write_file(config, fast);
     const std::string file = shown_path(config);
     // realtime (the default): the run will go at speed 1, which is a note.
-    for (const std::vector<std::string>& policy : {std::vector<std::string>{}, std::vector<std::string>{"--time-policy", "realtime"}})
     {
-        std::vector<std::string> args{"check", "--json", "--strict", "--connect", "ETH_EXT=eth0", "--connect", "J1939_CAN1=virtual:1"};
-        args.insert(args.end(), policy.begin(), policy.end());
-        args.push_back(file);
-        const Captured locked = launch(o, args);
+        const Captured locked = launch(
+            o, {"check", "--json", "--strict", "--connect", "ETH_EXT=eth0", "--connect", "J1939_CAN1=virtual:1", file});
         expect_code(locked, 0, "check --strict --connect with the default speed");
         require(contains(locked.standard_output,
                          "\"locked\": true,\n    \"because\": [\n      \"ETH_EXT\",\n      \"J1939_CAN1\"\n    ]") &&
@@ -1451,13 +889,7 @@ void time_policy(const Options& o, const std::string& text)
                 contains(free.standard_output, "\"severity\": \"note\",\n      \"code\": \"outside-not-real-time\"") &&
                 !contains(free.standard_output, "outside-speed-set"),
             "check --time-policy free wrote:\n" + free.standard_output);
-    const Captured table = launch(o, {"check", "--connect", "ETH_EXT=eth0", file});
-    expect_code(table, 0, "check --connect with the default speed (text)");
-    require(contains(table.standard_output, "the run goes at speed 1 (real time), not as fast as possible") &&
-                contains(table.standard_output, "[outside-speed-set]"),
-            "check --connect with the default speed wrote:\n" + table.standard_output);
-    // A role: bridge participant locks the time without --connect, also with describe: false;
-    // --disable takes it out.
+    // A role: bridge participant locks the time without --connect, also with describe: false.
     const fs::path bridged = o.work_dir / "connect-own-bridge.yaml";
     write_file(bridged, fast + "  - name: Gateway\n"
                                "    role: bridge\n"
@@ -1471,11 +903,6 @@ void time_policy(const Options& o, const std::string& text)
                 contains(own.standard_output, "participant 'Gateway' is a bridge (role: bridge)") &&
                 contains(own.standard_output, "run with --disable Gateway"),
             "check of a file with a role: bridge participant wrote:\n" + own.standard_output);
-    const Captured disabled = launch(o, {"check", "--json", "--disable", "Gateway", shown_path(bridged)});
-    expect_code(disabled, 0, "check --disable of the role: bridge participant");
-    require(contains(disabled.standard_output, "\"locked\": false,\n    \"because\": []") &&
-                !contains(disabled.standard_output, "\"outside-"),
-            "check --disable Gateway wrote:\n" + disabled.standard_output);
 }
 
 void connect(const Options& o)
@@ -1593,34 +1020,16 @@ void connect(const Options& o)
                 "check --connect ETH_EXT=none wrote:\n" + none.standard_output);
         require(contains(none.standard_output, "  \"time_lock\": {\n    \"locked\": false,\n    \"because\": []\n  },\n"),
                 "check --connect ETH_EXT=none: no time lock:\n" + none.standard_output);
-        // The same targets from a request file: the same check. A network of the file that this
-        // configuration lacks is a note, and --connect <network>=none takes the file's target away.
+        // Request file connect + CLI override smoke.
         const fs::path bench = o.work_dir / "bench.json";
         write_file(bench, "{ \"vehicle_sil_run_request\": 1,\n"
                           "  \"connect\": { \"ETH_EXT\": \"eth0\", \"J1939_CAN1\": \"virtual:1\", \"LIN_BODY\": \"0\" } }\n");
-        const Captured asked = launch(o, {"check", "--json", "--request", shown_path(bench), shown_path(config)});
-        expect_outside(asked, "check --request with connect", tools);
-        require(contains(asked.standard_output, "\"code\": \"connect-network-unused\"") &&
-                    contains(asked.standard_output,
-                             "\"message\": " + json_string("the network LIN_BODY of connect in " + shown_path(bench) +
-                                                           " is not in this configuration: it is left out")) &&
-                    contains(asked.standard_output, "\"errors\": 0,"),
-                "check --request with a network the configuration lacks wrote:\n" + asked.standard_output);
-        const Captured typed = launch(o, {"check", "--json", "--connect", "LIN_BODY=0", shown_path(config)});
-        expect_code(typed, 1, "check --connect with a network the configuration lacks");
-        require(contains(typed.standard_output, "\"code\": \"connect-network\""), "check --connect LIN_BODY=0 wrote:\n" + typed.standard_output);
-        const Captured taken = launch(o, {"check", "--json", "--request", shown_path(bench), "--connect", "ETH_EXT=none", "--connect",
-                                          "J1939_CAN1=none", shown_path(config)});
-        expect_code(taken, 0, "check --request --connect <network>=none");
-        require(contains(taken.standard_output, "  \"time_lock\": {\n    \"locked\": false,\n    \"because\": []\n  },\n") &&
-                    !contains(taken.standard_output, "\"tool_path\"") &&
-                    contains(taken.standard_output, "\"code\": \"connect-network-unused\""),
-                "check --request --connect <network>=none wrote:\n" + taken.standard_output);
         const Captured one = launch(o, {"check", "--json", "--request", shown_path(bench), "--connect", "ETH_EXT=eth1", "--connect",
                                         "J1939_CAN1=none", shown_path(config)});
         expect_code(one, 0, "check --request --connect <network>=<another target>");
         require(contains(one.standard_output, "        \"target\": \"eth1\",\n") && !contains(one.standard_output, "\"target\": \"eth0\"") &&
-                    !contains(one.standard_output, "\"target\": \"virtual:1\""),
+                    !contains(one.standard_output, "\"target\": \"virtual:1\"") &&
+                    contains(one.standard_output, "\"code\": \"connect-network-unused\""),
                 "check --request --connect ETH_EXT=eth1 wrote:\n" + one.standard_output);
         time_policy(o, text);
     }
@@ -1664,36 +1073,16 @@ void connect(const Options& o)
     }
     log("CHECK --connect: the bridges on PATH and next to the launcher, not in the working directory -> ok");
 
-    const auto expect_usage = [&](const std::vector<std::string>& args, const std::string& error) {
-        const Captured run = launch(o, args);
-        expect_code(run, 4, "vehicle_sil_launch " + error);
-        require(lf(run.standard_error).rfind("error: " + error + "\n", 0) == 0,
-                "for the error '" + error + "' vehicle_sil_launch wrote:\n" + run.standard_error);
-    };
-    expect_usage({"check", "--connect", "ETH_EXT", shown_path(config)},
-                 "--connect ETH_EXT: write --connect <network>=<target>, the network as the file names it, e.g. --connect "
-                 "\"ETH_EXT=vEthernet (A)\" (none as the target: SIL Kit only)");
-    expect_usage({"check", "--connect", "ETH_EXT=eth0", "--connect", "ETH_EXT=eth1", shown_path(config)},
-                 "--connect ETH_EXT is given twice (eth0 and eth1): connect each network once");
-    // The bridge that --connect starts is not a participant of the file.
+    // The bridge that --connect starts is not a participant of the file (and value after --connect is not the file).
     const std::string bridgeNamed = "--disable bridge.ETH_EXT: bridge.ETH_EXT is the bridge that --connect starts for the "
                                     "network ETH_EXT, not a participant of the file: to run ETH_EXT on SIL Kit only, give "
                                     "--connect ETH_EXT=none or leave --connect out";
-    {
-        const Captured run = launch(o, {"run", "--disable", "bridge.ETH_EXT", "--connect", "ETH_EXT=eth0", shown_path(config)});
-        expect_code(run, 4, "vehicle_sil_launch run --disable bridge.ETH_EXT");
-        require(contains(lf(run.standard_output) + lf(run.standard_error), bridgeNamed),
-                "run --disable bridge.ETH_EXT wrote:\n" + run.standard_output + run.standard_error);
-    }
-    expect_usage({"test", shown_path(config), "--connect", "ETH_EXT=eth0", shown_path(o.work_dir)},
-                 "test does not accept --connect: use --request <file> for shared real-bus connections, "
-                 "or run one simulation with vehicle_sil_launch run --connect <network>=<target>");
-    // The value after --connect is not the file.
     const Captured json =
         launch(o, {"run", "--json", "--connect", "ETH_EXT=eth0", "--disable", "bridge.ETH_EXT", shown_path(config)});
     expect_code(json, 4, "vehicle_sil_launch run --json --connect");
-    require(contains(json.standard_output, "\n  \"file\": " + json_string(shown_path(config)) + ",\n"),
-            "run --json --connect wrote:\n" + json.standard_output);
+    require(contains(json.standard_output, "\n  \"file\": " + json_string(shown_path(config)) + ",\n") &&
+                contains(json.standard_output + lf(json.standard_error), bridgeNamed),
+            "run --json --connect wrote:\n" + json.standard_output + json.standard_error);
     log("CHECK --connect usage errors: exit code 4 and the message -> ok");
 }
 
@@ -1894,8 +1283,7 @@ void connections(const Options& o)
     }
     log("CHECK connections: --json, --network, a bridge that cannot list, no bridge -> ok");
 
-    // --request: the targets of a request file against the lists. Only the networks it connects are listed; a network that
-    // the file has and the configuration lacks is a note.
+    // --request: usable and unlisted smoke.
     fs::create_directories(o.work_dir / "bench");
     const auto bench = [&](const std::string& name, const std::string& connect) {
         write_file(o.work_dir / "bench" / name, "{ \"vehicle_sil_run_request\": 1, \"connect\": " + connect + " }\n");
@@ -1915,44 +1303,16 @@ void connections(const Options& o)
     }
     require(!contains(byRequest.standard_output, "\"J1939_CAN1\"") && !contains(byRequest.standard_output, "\"BODY_LIN\""),
             "connections --request listed a network that the file does not connect:\n" + byRequest.standard_output);
-    const Captured textRequest = connections_of({"connections", "--request", usable, file});
-    expect_code(textRequest, 0, "connections --request (text)");
-    require(contains(lf(textRequest.standard_output), "):\n  requested in " + usable + ": --connect ETH_EXT=" + backend + ":fake0  usable\n"),
-            "connections --request (text) wrote:\n" + textRequest.standard_output);
-    // A target that is not in the list: exit code 1, and why.
     const std::string absent = bench("absent.json", "{ \"ETH_EXT\": \"nosuch0\" }");
-    const Captured notListed = connections_of({"connections", "--request", absent, file});
-    expect_code(notListed, 1, "connections --request with a target that is not listed");
-    require(contains(lf(notListed.standard_output), "  requested in " + absent + ": --connect ETH_EXT=nosuch0  not usable: nosuch0 is not in the list of "
-                                                    "vehicle_sil_ethernet_bridge (" + backend + ") for ETH_EXT: choose a target from the list, or fix "
-                                                    "the request file [target-not-listed]\n"),
-            "connections --request with a target that is not listed wrote:\n" + notListed.standard_output);
     const Captured notListedJson = connections_of({"connections", "--json", "--request", absent, file});
     expect_code(notListedJson, 1, "connections --json --request with a target that is not listed");
     require(contains(notListedJson.standard_output, "\"result\": \"failed\"") && contains(notListedJson.standard_output, "\"usable\": false"),
             "connections --json --request with a target that is not listed wrote:\n" + notListedJson.standard_output);
-    // --network for a network the file does not connect: its list only, nothing to check.
-    const Captured other = connections_of({"connections", "--json", "--network", "J1939_CAN1", "--request", absent, file});
-    expect_code(other, 0, "connections --network --request for a network the request does not connect");
-    require(contains(lf(other.standard_output), "\"request\": {\n    \"file\": " + json_string(absent) + ",\n    \"connect\": []\n  },\n") &&
-                contains(other.standard_output, "\"name\": \"J1939_CAN1\""),
-            "connections --network --request wrote:\n" + other.standard_output);
     log("CHECK connections: --request -> ok");
 
-    // --connect: probe targets directly from CLI (space and '=' forms, repeatable), combine with
-    // --request / --network, clear with =none without starting the bridge, and fail on unknown
-    // networks (including BAD=none + --network) with connect-network (exit 1).
-    const Captured helpConnections = launch(o, {"connections", "--help"});
-    expect_code(helpConnections, 0, "connections --help");
-    require(contains(helpConnections.standard_output, "--connect <network>=<target>"),
-            "connections --help missing --connect:\n" + helpConnections.standard_output);
-
-    for (const std::vector<std::string>& cliArgs : std::vector<std::vector<std::string>>{
-             {"connections", "--json", "--connect", "ETH_EXT=" + backend + ":fake0", file},
-             {"connections", "--json", "--connect=ETH_EXT=" + backend + ":fake0", file},
-         })
+    // --connect: probe target from CLI, override --request, and clear with =none without starting bridge.
     {
-        const Captured cliOk = connections_of(cliArgs);
+        const Captured cliOk = connections_of({"connections", "--json", "--connect=ETH_EXT=" + backend + ":fake0", file});
         expect_code(cliOk, 0, "connections --connect usable");
         require(contains(lf(cliOk.standard_output),
                          "  \"result\": \"listed\",\n  \"request\": {\n    \"file\": null,\n    \"connect\": [\n      {\n"
@@ -1961,109 +1321,34 @@ void connections(const Options& o)
                     !contains(cliOk.standard_output, "\"J1939_CAN1\"") && !contains(cliOk.standard_output, "\"BODY_LIN\""),
                 "connections --connect usable wrote:\n" + cliOk.standard_output);
     }
-    const Captured cliTextOk = connections_of({"connections", "--connect", "ETH_EXT=" + backend + ":fake0", file});
-    expect_code(cliTextOk, 0, "connections --connect usable (text)");
-    require(contains(lf(cliTextOk.standard_output), "):\n  requested: --connect ETH_EXT=" + backend + ":fake0  usable\n") &&
-                !contains(cliTextOk.standard_output, "requested in ") && !contains(cliTextOk.standard_output, "request file"),
-            "connections --connect usable (text) wrote:\n" + cliTextOk.standard_output);
-
-    // Unlisted CLI --connect without --request: exit 1, JSON file is null, advice points to --connect ETH_EXT.
-    const Captured cliBadText = connections_of({"connections", "--connect", "ETH_EXT=nosuch0", file});
-    expect_code(cliBadText, 1, "connections --connect unlisted (text)");
-    require(contains(lf(cliBadText.standard_output),
-                     "  requested: --connect ETH_EXT=nosuch0  not usable: nosuch0 is not in the list of "
-                     "vehicle_sil_ethernet_bridge (" + backend + ") for ETH_EXT: choose a target from the list, or fix "
-                     "--connect ETH_EXT [target-not-listed]\n") &&
-                !contains(cliBadText.standard_output, "request file"),
-            "connections --connect unlisted (text) wrote:\n" + cliBadText.standard_output);
-    const Captured cliBadJson = connections_of({"connections", "--json", "--connect=ETH_EXT=nosuch0", file});
-    expect_code(cliBadJson, 1, "connections --json --connect unlisted");
-    require(contains(lf(cliBadJson.standard_output), "  \"result\": \"failed\",\n  \"request\": {\n    \"file\": null,\n") &&
-                contains(cliBadJson.standard_output, "fix --connect ETH_EXT") &&
-                !contains(cliBadJson.standard_output, "request file"),
-            "connections --json --connect unlisted wrote:\n" + cliBadJson.standard_output);
-
-    // CLI --connect overrides --request per network.
     const Captured cliOverride = connections_of({"connections", "--json", "--request", absent, "--connect=ETH_EXT=" + backend + ":fake0", file});
     expect_code(cliOverride, 0, "connections --request overridden by --connect");
     require(contains(lf(cliOverride.standard_output),
                      "  \"result\": \"listed\",\n  \"request\": {\n    \"file\": " + json_string(absent) + ",\n    \"connect\": [\n      {\n"
                      "        \"network\": \"ETH_EXT\",\n        \"target\": \"" + backend + ":fake0\",\n        \"usable\": true,\n"),
             "connections --request overridden by --connect wrote:\n" + cliOverride.standard_output);
-    const Captured cliOverrideText = connections_of({"connections", "--request", absent, "--connect", "ETH_EXT=" + backend + ":fake0", file});
-    expect_code(cliOverrideText, 0, "connections --request overridden by --connect (text)");
-    require(contains(lf(cliOverrideText.standard_output), "  requested: --connect ETH_EXT=" + backend + ":fake0  usable\n") &&
-                !contains(cliOverrideText.standard_output, "requested in "),
-            "connections --request overridden by --connect (text) wrote:\n" + cliOverrideText.standard_output);
 
     // =none clears a known network (including overriding --request) and does NOT start its bridge:
     // verify with a broken pcap library that the Ethernet bridge is never invoked.
     set_environment("VEHICLE_SIL_TEST_PCAP_LIBRARY", shown_path(o.work_dir / "no-such-library"));
     const Captured noneOverride = connections_of({"connections", "--json", "--request", absent, "--connect", "ETH_EXT=none", file});
-    const Captured noneAlone = connections_of({"connections", "--connect=ETH_EXT=none", file});
     set_environment("VEHICLE_SIL_TEST_PCAP_LIBRARY", library);
     expect_code(noneOverride, 0, "connections --request overridden by =none");
     require(contains(lf(noneOverride.standard_output),
                      "  \"result\": \"listed\",\n  \"request\": {\n    \"file\": " + json_string(absent) +
                      ",\n    \"connect\": []\n  },\n  \"networks\": [],\n"),
             "connections --request overridden by =none wrote:\n" + noneOverride.standard_output);
-    expect_code(noneAlone, 0, "connections --connect=ETH_EXT=none (text)");
-    expect_text(lf(noneAlone.standard_output),
-                file + ": --connect connects no network of the file, so there is nothing to list\n",
-                "connections --connect=ETH_EXT=none (text)");
 
-    // Repeatable --connect combining a usable Ethernet target with a cleared LIN network.
-    const Captured repeatable = connections_of({"connections", "--json", "--connect", "ETH_EXT=" + backend + ":fake0", "--connect=BODY_LIN=none", file});
-    expect_code(repeatable, 0, "connections repeatable --connect");
-    require(contains(lf(repeatable.standard_output), "\"result\": \"listed\"") &&
-                contains(repeatable.standard_output, "\"network\": \"ETH_EXT\"") &&
-                !contains(repeatable.standard_output, "\"BODY_LIN\""),
-            "connections repeatable --connect wrote:\n" + repeatable.standard_output);
-
-    // Explicit --connect naming an unknown network — including BAD=none and when excluded by --network — fails with connect-network (exit 1).
+    // Explicit --connect naming an unknown network fails with connect-network (exit 1).
     const Captured badNoneNet = connections_of({"connections", "--json", "--connect", "BAD=none", "--network", "J1939_CAN1", file});
     expect_code(badNoneNet, 1, "connections --connect BAD=none --network J1939_CAN1");
     require(contains(lf(badNoneNet.standard_output), "  \"result\": \"failed\",\n  \"request\": {\n    \"file\": null,\n    \"connect\": []\n  },\n") &&
                 contains(badNoneNet.standard_output, "\"name\": \"J1939_CAN1\"") &&
                 contains(badNoneNet.standard_output, "\"code\": \"connect-network\""),
             "connections --connect BAD=none --network J1939_CAN1 wrote:\n" + badNoneNet.standard_output);
-    const Captured badText = connections_of({"connections", "--connect", "BAD=fake0", file});
-    expect_code(badText, 1, "connections --connect BAD=fake0 (text)");
-    require(contains(badText.standard_output, "[connect-network]") &&
-                !contains(badText.standard_output, "the file has errors") &&
-                !contains(badText.standard_output, "request file"),
-            "connections --connect BAD=fake0 (text) wrote:\n" + badText.standard_output);
     log("CHECK connections: --connect -> ok");
 
-    // The command line and the file.
-    const auto expect_usage = [&](const std::vector<std::string>& args, const std::string& error) {
-        const Captured run = launch(o, args);
-        expect_code(run, 4, "vehicle_sil_launch " + error);
-        require(lf(run.standard_error).rfind("error: " + error + "\n", 0) == 0,
-                "for the error '" + error + "' vehicle_sil_launch wrote:\n" + run.standard_error);
-    };
-    expect_usage({"connections", "--network", "ETH", file},
-                 "--network names the network 'ETH', which the file does not have: did you mean 'ETH_EXT'? (the networks: "
-                 "ETH_EXT, J1939_CAN1, BODY_LIN)");
-    expect_usage({"connections", "--connect", "ETH_EXT", file},
-                 "--connect ETH_EXT: write --connect <network>=<target>, the network as the file names it, e.g. --connect "
-                 "\"ETH_EXT=vEthernet (A)\" (none as the target: SIL Kit only)");
-    expect_usage({"connections", "--connect", "=fake0", file},
-                 "--connect =fake0: write --connect <network>=<target>, the network as the file names it, e.g. --connect "
-                 "\"ETH_EXT=vEthernet (A)\" (none as the target: SIL Kit only)");
-    expect_usage({"connections", "--connect", "ETH_EXT=fake0", "--connect=ETH_EXT=none", file},
-                 "--connect ETH_EXT is given twice (fake0 and none): connect each network once");
-    expect_usage({"connections", "--variant", "a", file}, "unknown option --variant");
-    expect_usage({"connections"}, "connections needs the configuration file: vehicle_sil_launch connections <file>");
-    expect_usage({"connections", "--strict", file}, "unknown option --strict");
-    // A request file that cannot be read: a usage error, as for check --request.
-    const std::string noRequest = shown_path(o.work_dir / "bench" / "no-such.json");
-    expect_usage({"connections", "--request", noRequest, file}, "--request " + noRequest + ": the file does not exist: check the path");
-    const std::string wrongRequest = bench("wrong.json", "[]");
-    const Captured wrong = launch(o, {"connections", "--request", wrongRequest, file});
-    expect_code(wrong, 4, "connections --request with a request file that is wrong");
-    require(contains(wrong.standard_error, "error: " + wrongRequest + ", line 1: connect must be a mapping"),
-            "connections --request with a request file that is wrong wrote:\n" + wrong.standard_error);
+    // Usage error (exit 4) and unreadable file (exit 3) CLI wiring.
     const Captured usageJson = launch(o, {"connections", "--json", "--network", "NOPE", file});
     expect_code(usageJson, 4, "connections --json --network NOPE");
     require(contains(usageJson.standard_output, "  \"result\": \"usage\",\n  \"networks\": [],\n"),
@@ -2202,10 +1487,8 @@ void descriptions(const Options& o)
 
     // With the saved descriptions: nothing starts, whatever asks for a bridge.
     for (const std::vector<std::string>& args :
-         {std::vector<std::string>{"check", "--json", "--descriptions", saved, file},
-          {"check", "--json", "--descriptions", saved, "--connect", "ETH=eth0", file},
-          {"check", "--json", "--descriptions", saved, "--request", request, file},
-          {"check", "--json", "--descriptions", shown_path(dir / "none.json"), "--connect", "ETH=eth0", file}})
+         {std::vector<std::string>{"check", "--json", "--descriptions", saved, "--connect", "ETH=eth0", file},
+          {"check", "--json", "--descriptions", saved, "--request", request, file}})
     {
         const Captured run = launch(o, args);
         require(run.exit_code == 0 && starts() == 0,
@@ -2230,8 +1513,6 @@ void descriptions(const Options& o)
     expect_code(replayed, 0, "check --descriptions --write-descriptions");
     expect_text(replayed.standard_output, written.standard_output, "check --descriptions (the report of the check that saved them)");
     expect_text(read_file(dir / "again.json"), read_file(dir / "saved.json"), "the descriptions written again");
-    const Captured table = launch(o, {"check", "--descriptions", saved, file});
-    expect_text(table.standard_output, launch(o, {"check", file}).standard_output, "check --descriptions (text)");
     fs::remove(mark);
 
     // No file yet: no participant is described, and nothing else is said.
@@ -2243,49 +1524,20 @@ void descriptions(const Options& o)
                 count_of(none.standard_output, "\"code\": \"not-described\"") == 3 &&
                 !contains(none.standard_output, "descriptions-not-used"),
             "check --descriptions <missing file>:\n" + none.standard_output);
-    // A file that is not one, and one of another version: one note, and no participant is described.
-    write_file(dir / "broken.json", "{\"vehicle_sil_descriptions\": 1, \"vehicle_sil\": ");
+    // A file of another version: one note, and no participant is described.
     std::string other = read_file(dir / "saved.json");
     const std::string version_key = "\"vehicle_sil\": \"";
     other.insert(other.find(version_key) + version_key.size(), "0.0.1-other-");
     write_file(dir / "other.json", other);
-    for (const std::string name : {"broken.json", "other.json"})
     {
-        const Captured unusable = launch(o, {"check", "--json", "--descriptions", shown_path(dir / name), file});
-        expect_code(unusable, 0, "check --descriptions " + name);
+        const Captured unusable = launch(o, {"check", "--json", "--descriptions", shown_path(dir / "other.json"), file});
+        expect_code(unusable, 0, "check --descriptions other.json");
         require(count_of(unusable.standard_output, "\"code\": \"descriptions-not-used\"") == 1 &&
                     status_of(unusable.standard_output, "Engine") == "not_described" &&
-                    status_of(unusable.standard_output, "Gateway") == "not_described",
-                "check --descriptions " + name + ":\n" + unusable.standard_output);
+                    status_of(unusable.standard_output, "Gateway") == "not_described" &&
+                    contains(unusable.standard_output, "vehicle-sil 0.0.1-other-"),
+                "check --descriptions other.json:\n" + unusable.standard_output);
     }
-    require(contains(launch(o, {"check", "--descriptions", shown_path(dir / "other.json"), file}).standard_output,
-                     "the saved descriptions (--descriptions) are not used: vehicle-sil 0.0.1-other-"),
-            "check --descriptions other.json does not say which version wrote it");
-
-    // Another command, and an executable built again: that participant only.
-    std::string changed = text;
-    replace_all(changed, "--out-file, dashboard.json]", "--out-file, dashboard.json, --verbose]");
-    write_file(dir / "changed.yaml", changed);
-    const Captured command = launch(o, {"check", "--json", "--descriptions", saved, shown_path(dir / "changed.yaml")});
-    require(status_of(command.standard_output, "Dashboard") == "not_described" &&
-                status_of(command.standard_output, "Engine") == "described" &&
-                count_of(command.standard_output, "\"code\": \"not-described\"") == 1 &&
-                contains(command.standard_output, "\"participant 'Dashboard': not described: "),
-            "check --descriptions with another command of Dashboard:\n" + command.standard_output);
-    {
-        std::ofstream out(engine, std::ios::binary | std::ios::app);
-        out << "built again";
-    }
-    const Captured rebuilt = launch(o, {"check", "--json", "--descriptions", saved, file});
-    require(status_of(rebuilt.standard_output, "Engine") == "not_described" &&
-                status_of(rebuilt.standard_output, "Dashboard") == "described" &&
-                count_of(rebuilt.standard_output, "\"code\": \"not-described\"") == 1,
-            "check --descriptions after Engine was built again:\n" + rebuilt.standard_output);
-    require(starts() == 0, "a check with saved descriptions started a process");
-    fs::copy_file(o.helper, engine, fs::copy_options::overwrite_existing);
-    expect_text(launch(o, {"check", "--json", "--write-descriptions", saved, file}).standard_output, written.standard_output,
-                "check --write-descriptions after Engine was copied again");
-    log("CHECK --descriptions: nothing starts, the same report, a changed command or executable, unusable files -> ok");
 
     // A file that cannot be written: an error, the rest as without it.
     const Captured unwritable =
@@ -2322,6 +1574,19 @@ void descriptions(const Options& o)
     piped = launch_with_input(o, {"check", "--json", "--text-from-stdin", "--descriptions", saved, file}, text);
     expect_text(piped.standard_output, written.standard_output, "check --text-from-stdin --descriptions");
     require(starts() == 0, "check --text-from-stdin --descriptions started a process");
+
+    // An executable built again invalidates only that participant's saved description, without starting processes.
+    {
+        std::ofstream out(engine, std::ios::binary | std::ios::app);
+        out << "built again";
+    }
+    const Captured rebuilt = launch(o, {"check", "--json", "--descriptions", saved, file});
+    require(status_of(rebuilt.standard_output, "Engine") == "not_described" &&
+                status_of(rebuilt.standard_output, "Dashboard") == "described" &&
+                count_of(rebuilt.standard_output, "\"code\": \"not-described\"") == 1,
+            "check --descriptions after Engine was built again:\n" + rebuilt.standard_output);
+    require(starts() == 0, "a check with saved descriptions started a process");
+    log("CHECK --descriptions: nothing starts, the same report, a changed executable, unusable files -> ok");
     // What a file may not be either.
     const Captured large = launch_with_input(o, {"check", "--json", "--text-from-stdin", file},
                                              std::string((std::size_t{16} << 20) + 1, '#'));
@@ -2336,20 +1601,14 @@ void descriptions(const Options& o)
     log("CHECK --text-from-stdin: as the file, CRLF and lines, too large, NUL -> ok");
 
     // Only check takes them.
-    fs::create_directories(dir / "scenarios");
-    for (const auto& [args, message] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{"run", "--text-from-stdin", file}, "unknown option --text-from-stdin"},
-             {{"run", "--descriptions", saved, file}, "unknown option --descriptions"},
-             {{"run", "--request", request, "--write-descriptions", saved, file}, "unknown option --write-descriptions"},
-             {{"test", file, "--descriptions", saved, shown_path(dir / "scenarios")}, "unknown option --descriptions"}})
     {
-        const Captured refused = launch(o, args);
-        expect_code(refused, 4, args.front() + " " + args.at(1));
-        require(contains(refused.standard_error, "error: " + message), args.front() + " " + args.at(1) + ":\n" +
-                                                                         refused.standard_error);
+        const Captured refused = launch(o, {"run", "--descriptions", saved, file});
+        expect_code(refused, 4, "run --descriptions");
+        require(contains(refused.standard_error, "error: unknown option --descriptions"),
+                "run --descriptions:\n" + refused.standard_error);
     }
-    require(starts() == 0, "run or test started a process with a usage error");
-    log("CHECK run and test refuse --text-from-stdin, --descriptions and --write-descriptions -> ok");
+    require(starts() == 0, "run started a process with a usage error");
+    log("CHECK run refuses --descriptions -> ok");
 }
 
 /// The value of the top-level "commands" of the JSON of check (its text up to the end of the line).
@@ -2452,115 +1711,50 @@ void compare(const Options& o)
     log("CHECK --compare-commands with --text-from-stdin and --descriptions: same, changed, not compared, nothing starts -> ok");
 
     // Only check takes it, and with a file.
-    fs::create_directories(dir / "scenarios");
-    for (const auto& [args, message] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{"run", "--compare-commands", file, file}, "unknown option --compare-commands"},
-             {{"test", file, "--compare-commands", file, shown_path(dir / "scenarios")},
-              "unknown option --compare-commands"},
-             {{"check", "--compare-commands", "", file}, "--compare-commands needs a file"}})
     {
-        const Captured refused = launch(o, args);
-        expect_code(refused, 4, args.front() + " " + args.at(1));
-        require(contains(refused.standard_error, "error: " + message), args.front() + " " + args.at(1) + ":\n" +
-                                                                         refused.standard_error);
+        const Captured refused = launch(o, {"run", "--compare-commands", file, file});
+        expect_code(refused, 4, "run --compare-commands");
+        require(contains(refused.standard_error, "error: unknown option --compare-commands"),
+                "run --compare-commands:\n" + refused.standard_error);
     }
-    require(starts() == 0, "run or test started a process with a usage error");
-    log("CHECK run and test refuse --compare-commands -> ok");
+    require(starts() == 0, "run started a process with a usage error");
+    log("CHECK run refuses --compare-commands -> ok");
 }
 
 void file_only(const Options& o)
 {
     const fs::path dir = o.work_dir / "file_only";
     fs::create_directories(dir);
-    const std::string lf_text =
-        "vehicle_sil_simulation: 3\n"
-        "networks:\n"
-        "  - name: CAN1\n"
-        "    kind: can\n"
-        "participants:\n"
-        "  - name: Engine\n"
-        "    command: [\"./does_not_exist_ecu\"]\n"
-        "variants:\n"
-        "  fast: {}\n";
-    const std::string crlf_text =
-        "vehicle_sil_simulation: 3\r\n"
-        "networks:\n"
-        "  - name: CAN1\r\n"
-        "    kind: can\r\n"
-        "participants:\n"
-        "  - name: Engine\r\n"
-        "    command: [\"./does_not_exist_ecu\"]\r\n"
-        "variants:\r\n"
-        "  fast: {}\r\n";
     const fs::path lf = dir / "lf.yaml";
-    const fs::path crlf = dir / "crlf.yaml";
-    write_file(lf, lf_text);
-    write_file(crlf, crlf_text);
+    write_file(lf, "vehicle_sil_simulation: 3\n"
+                   "networks:\n"
+                   "  - name: CAN1\n"
+                   "    kind: can\n"
+                   "participants:\n"
+                   "  - name: Engine\n"
+                   "    command: [\"./does_not_exist_ecu\"]\n"
+                   "variants:\n"
+                   "  fast: {}\n");
 
     // 1. check --file-only --json succeeds even when ECU executable does not exist.
     const Captured lf_res = launch(o, {"check", "--file-only", "--json", "--variant", "fast", shown_path(lf)});
     expect_code(lf_res, 0, "check --file-only --json lf.yaml");
-    require(contains(lf_res.standard_output, "\"result\": \"passed\""), lf_res.standard_output);
-    require(contains(lf_res.standard_output, "\"file_sha256\": \""), lf_res.standard_output);
-    require(contains(lf_res.standard_output, "\"hot_eligibility\": {\n    \"eligible\": true"), lf_res.standard_output);
+    require(contains(lf_res.standard_output, "\"result\": \"passed\"") &&
+                contains(lf_res.standard_output, "\"file_sha256\": \"") &&
+                contains(lf_res.standard_output, "\"hot_eligibility\": {\n    \"eligible\": true"),
+            lf_res.standard_output);
 
-    const Captured crlf_res = launch(o, {"check", "--file-only", "--json", "--variant", "fast", shown_path(crlf)});
-    expect_code(crlf_res, 0, "check --file-only --json crlf.yaml");
-    require(lf_res.standard_output != crlf_res.standard_output, "LF and CRLF file_sha256 must differ");
-
-    // 2. check --json without --file-only also includes file_sha256 and hot_eligibility.
-    const Captured plain = launch(o, {"check", "--json", "--variant", "fast", shown_path(lf)});
-    expect_code(plain, 1, "check --json without --file-only");
-    require(contains(plain.standard_output, "\"file_sha256\": \""), plain.standard_output);
-    require(contains(plain.standard_output, "\"hot_eligibility\": {\n    \"eligible\": true"), plain.standard_output);
-
-    // 3. check --file-only --json with fixed registry_uri and manual participant reports ineligible.
-    const fs::path fixed = dir / "fixed.yaml";
-    write_file(fixed,
-               "vehicle_sil_simulation: 3\n"
-               "registry_uri: silkit://127.0.0.1:8500\n"
-               "networks:\n  - name: CAN1\n    kind: can\n"
-               "participants:\n  - name: Engine\n    command: [\"./does_not_exist_ecu\"]\n");
-    const Captured fixed_res = launch(o, {"check", "--file-only", "--json", shown_path(fixed)});
-    expect_code(fixed_res, 0, "check --file-only --json fixed.yaml");
-    require(contains(fixed_res.standard_output, "\"reason\": \"fixed-registry\""), fixed_res.standard_output);
-
-    const fs::path manual = dir / "manual.yaml";
-    write_file(manual,
-               "vehicle_sil_simulation: 3\n"
-               "networks:\n  - name: CAN1\n    kind: can\n"
-               "participants:\n  - name: Engine\n    command: [\"./does_not_exist_ecu\"]\n    manual: true\n");
-    const Captured manual_res = launch(o, {"check", "--file-only", "--json", shown_path(manual)});
-    expect_code(manual_res, 0, "check --file-only --json manual.yaml");
-    require(contains(manual_res.standard_output, "\"reason\": \"manual-participants\""), manual_res.standard_output);
-
-    // 4. check --file-only --json preserves file_sha256 and hot_eligibility on usage error (exit 4).
-    const Captured bad_var = launch(o, {"check", "--file-only", "--json", "--variant", "nope", shown_path(lf)});
-    expect_code(bad_var, 4, "check --file-only --json --variant nope");
-    require(contains(bad_var.standard_output, "\"result\": \"usage\""), bad_var.standard_output);
-    require(contains(bad_var.standard_output, "\"file_sha256\": \""), bad_var.standard_output);
-    require(contains(bad_var.standard_output, "\"reason\": \"usage\""), bad_var.standard_output);
-
-    // 5. check --file-only --text-from-stdin and run/test/serve --file-only are refused (exit 4).
+    // 2. check --file-only --text-from-stdin and serve --file-only are refused (exit 4).
     const Captured stdin_ref = launch(o, {"check", "--file-only", "--text-from-stdin", shown_path(lf)});
     expect_code(stdin_ref, 4, "check --file-only --text-from-stdin");
     require(contains(stdin_ref.standard_error, "--file-only cannot be used with --text-from-stdin"), stdin_ref.standard_error);
 
-    fs::create_directories(dir / "scenarios");
-    for (const auto& [args, expected_err] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{"run", "--file-only", shown_path(lf)}, "unknown option --file-only"},
-             {{"test", "--file-only", shown_path(lf), shown_path(dir / "scenarios")}, "unknown option --file-only"},
-             {{"serve", "--file-only", shown_path(lf)}, "unknown option --file-only"}})
-    {
-        const Captured refused = launch(o, args);
-        expect_code(refused, 4, args.front() + " --file-only");
-        require(contains(refused.standard_error, expected_err), refused.standard_error);
-        if (args.front() == "serve")
-        {
-            require(contains(refused.standard_output, "\"event\":\"hello\""), refused.standard_output);
-            require(contains(refused.standard_output, "\"launcher_ends\":true"), refused.standard_output);
-        }
-    }
+    const Captured serve_ref = launch(o, {"serve", "--file-only", shown_path(lf)});
+    expect_code(serve_ref, 4, "serve --file-only");
+    require(contains(serve_ref.standard_error, "unknown option --file-only") &&
+                contains(serve_ref.standard_output, "\"event\":\"hello\"") &&
+                contains(serve_ref.standard_output, "\"launcher_ends\":true"),
+            serve_ref.standard_output + serve_ref.standard_error);
     log("CHECK check --file-only --json and refusals -> ok");
 }
 

@@ -399,6 +399,32 @@ TEST_CASE(cli_request_run_maps_host_options_control_and_diagnostics)
                            parse_args(Subcommand::Run, {"--external-registry", "http://bad", "sim.yaml"}), env_with_control));
                    }),
                    "silkit://"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_run_request(
+                           parse_args(Subcommand::Run, {"--scenario", "s.yaml", "--start-paused", "sim.yaml"}),
+                           env_with_control));
+                   }),
+                   "--scenario cannot be used with --start-paused"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_run_request(
+                           parse_args(Subcommand::Run, {"--scenario", "s.yaml", "--after-scenario", "pause", "sim.yaml"}),
+                           env_with_control));
+                   }),
+                   "--after-scenario \"pause\" needs --stdin-commands or --control"));
+    CHECK(contains(expect_usage_error([&] {
+                       static_cast<void>(build_run_request(
+                           parse_args(Subcommand::Run,
+                                      {"--scenario", "s.yaml", "--after-scenario=pause", "--stop-at-ms=100",
+                                       "--stdin-commands", "sim.yaml"}),
+                           env_with_control));
+                   }),
+                   "--after-scenario \"pause\" cannot be used with --stop-at-ms"));
+    // Removed option --late-tolerance-ms is rejected on check, run, test, and serve.
+    for (const Subcommand sub : {Subcommand::Check, Subcommand::Run, Subcommand::Test, Subcommand::Serve})
+    {
+        CHECK(contains(expect_usage_error([&] { static_cast<void>(parse_args(sub, {"--late-tolerance-ms", "20", "sim.yaml"})); }),
+                       "unknown option --late-tolerance-ms"));
+    }
 }
 
 TEST_CASE(cli_request_request_file_errors_surface_as_request_file_error)
