@@ -108,6 +108,10 @@ void write_variables(json::JsonWriter& w, std::string_view key, const std::vecto
         }
         w.end_array();
         w.boolean("builtin", is_builtin_variable(variable.name));
+        if (variable.reports_availability || variable.availability.has_value())
+        {
+            w.boolean("reports_availability", true);
+        }
         w.end_object();
     }
     w.end_array();

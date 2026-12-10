@@ -519,12 +519,13 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `variables[].initial` | ECU の宣言が終わった時点、最初のステップより前の値。真偽値、整数（`"enum"` は `value`）または数値。ECU が最初のステップや開始処理で別の値を設定すると、0 ms の値はこれと違うことがある。読めなかったときは `null` |
 | `variables[].items` | `"enum"` の値の配列（`name` と、64 ビットの整数の `value`）。ほかの型では空 |
 | `variables[].builtin` | `true` は vehicle-sil が追加する組み込み変数（名前が `ecu.` で始まる `ecu.connected` と `ecu.bus.<net>.{connected,tx,rx}`）、`false` は ECU が宣言した変数 |
+| `variables[].reports_availability` | 省略可能。変数が `VariableOptions::availability` 付きで宣言され、実行中に利用状態を報告するなら `true`、そうでなければ省略します。初期状態ではなく、報告するかどうかだけを表します |
 | `control` | この実行ファイルが `--registry-uri` のときに変数をシミュレーションに公開するなら、その方法。公開しない（`--no-control`）なら `null` |
 | `control.transport` | トランスポート。今は `"silkit"`（SIL Kit の publish/subscribe）だけ |
 | `control.wire_version` | メッセージの形式のバージョン（整数） |
 | `control.wire_revision` | 実行ファイルが書く、その形式の改訂番号（整数）。同じバージョンで改訂の違うランチャーも、変数をふつうに読み書きします。古い実行ファイルからは後の改訂で足したもの（改訂 1: 変数の利用状態）が届かないので、check が注記します（`control-link-revision`） |
 | `control.sample_period_ns` | 制御エージェントが変数をサンプリングする周期（整数ナノ秒、`AgentOptions::sample_period`、`0` は毎ステップ、未報告なら `null`）。正の周期よりステップ幅が短い ECU には check が注記します（`coarse-sample-period`） |
-| `features` | この実行ファイルが、起動する側から受け取れる引数や動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取ります。`ecu_main` の実行ファイルは、どの引数で呼んでも同じ一覧を出します |
+| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書きます。`ecu_main` の実行ファイルは、どの引数で呼んでも同じ一覧を出します |
 
 キーのない JSON の読み方は次のとおりです。
 
@@ -538,7 +539,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 
 `variables[].builtin` は、画面などが、アプリの変数と分けて表示するのに使います。`control.wire_version` が `vehicle_sil_launch` のバージョンと違えば、変数を読み書きできません。
 
-変数は ECU が宣言する候補で、利用状態は含みません。宣言が NVM の内容などの起動時の設定で変わるなら、ECU を組み立てる中で読みます。`--describe` はステップを走らせないので、ステップの中で決まるものは候補に入りません。
+変数は ECU が宣言する候補で、実行時の利用状態そのものは含みません（報告するかどうかだけを `reports_availability` で示します）。宣言が NVM の内容などの起動時の設定で変わるなら、ECU を組み立てる中で読みます。`--describe` はステップを走らせないので、ステップの中で決まるものは候補に入りません。
 
 例: `vehicle_sil_engine_ecu --describe` の出力です（CTest の `ecu_main.describe` が、実行ファイルの出力とこのブロックをバイト単位で照合します）。
 
@@ -654,7 +655,8 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
   "features": [
     "map-network",
     "j1939-node",
-    "sample-every-step"
+    "sample-every-step",
+    "describe-availability"
   ]
 }
 ```

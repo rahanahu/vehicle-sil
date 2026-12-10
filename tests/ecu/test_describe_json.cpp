@@ -294,12 +294,25 @@ TEST_CASE(full_description)
     everyStep.control->sample_period = vehicle_sil::SimDuration::zero();
     CHECK(to_json(everyStep).find("\"sample_period_ns\": 0\n") != std::string::npos);
 
-    // Whether a variable reports its availability, and how it starts, is not written: the
-    // description has the candidates, not what the steps decide.
+    // Whether a variable reports its availability is written as "reports_availability": true,
+    // without any initial availability state. Variables that do not report omit the key.
     vehicle_sil::EcuDescription reporting = d;
     reporting.variables.at(0).availability = control::Availability::Unknown;
-    reporting.variables.at(1).availability = control::Availability::Inactive;
-    CHECK(to_json(reporting) == to_json(d));
+    reporting.variables.at(1).reports_availability = true;
+    const std::string reporting_json = to_json(reporting);
+    CHECK(reporting_json.find("\"builtin\": true,\n      \"reports_availability\": true\n") != std::string::npos);
+    CHECK(reporting_json.find("\"builtin\": false,\n      \"reports_availability\": true\n") != std::string::npos);
+    CHECK(reporting_json.find("\"availability\"") == std::string::npos);
+    CHECK(reporting_json.find("\"unknown\"") == std::string::npos);
+
+    // Changing the declared initial availability state does not change the JSON output.
+    vehicle_sil::EcuDescription reporting_inactive = d;
+    reporting_inactive.variables.at(0).availability = control::Availability::Inactive;
+    reporting_inactive.variables.at(1).availability = control::Availability::Active;
+    CHECK(to_json(reporting_inactive) == reporting_json);
+
+    // Non-reporting variables omit "reports_availability".
+    CHECK(to_json(d).find("reports_availability") == std::string::npos);
 }
 
 TEST_CASE(numbers_read_back_to_the_same_double)
