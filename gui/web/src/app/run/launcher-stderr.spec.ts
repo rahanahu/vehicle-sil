@@ -58,6 +58,15 @@ describe('extractCrashAlert', () => {
     ...partial,
   });
 
+  const exitedLauncher = (exitCode: number) => ({
+    running: false,
+    mode: 'cold',
+    processAlive: false,
+    exitCode,
+    signal: null,
+    silentSeconds: null,
+  });
+
   const sessionOf = (partial: Partial<SessionView> = {}): SessionView =>
     ({
       id: 'r1',
@@ -67,14 +76,7 @@ describe('extractCrashAlert', () => {
       problems: [],
       logs: [],
       result: null,
-      launcher: {
-        running: false,
-        mode: 'cold',
-        processAlive: false,
-        exitCode: 0,
-        signal: null,
-        silentSeconds: null,
-      },
+      launcher: exitedLauncher(0),
       ...partial,
     }) as unknown as SessionView;
 
@@ -117,14 +119,7 @@ describe('extractCrashAlert', () => {
 
   it('builds a crash alert with launcher stderr tail when the launcher crashes', () => {
     const session = sessionOf({
-      launcher: {
-        running: false,
-        mode: 'cold',
-        processAlive: false,
-        exitCode: 70,
-        signal: null,
-        silentSeconds: null,
-      },
+      launcher: exitedLauncher(70),
       problems: [line('fatal launcher panic'), line('aborting now')],
     });
     const alert = extractCrashAlert(
@@ -149,14 +144,7 @@ describe('extractCrashAlert', () => {
       line: `heartbeat tick ${idx + 1}`,
     }));
     const session = sessionOf({
-      launcher: {
-        running: false,
-        mode: 'cold',
-        processAlive: false,
-        exitCode: 70,
-        signal: null,
-        silentSeconds: null,
-      },
+      launcher: exitedLauncher(70),
       problems: [
         line('replay_launcher: dying on purpose (fault launcher-crash)'),
         line('fatal abort detail'),
@@ -188,14 +176,7 @@ describe('extractCrashAlert', () => {
   it('suppresses stale crash alerts while a new run is starting or status.run_id belongs to a different run', () => {
     const crashedRun1 = sessionOf({
       id: 'r1',
-      launcher: {
-        running: false,
-        mode: 'cold',
-        processAlive: false,
-        exitCode: 70,
-        signal: null,
-        silentSeconds: null,
-      },
+      launcher: exitedLauncher(70),
       problems: [line('fatal crash from run 1')],
     });
     expect(

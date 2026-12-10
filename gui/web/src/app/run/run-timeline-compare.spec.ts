@@ -30,6 +30,14 @@ class Cell<T> implements Readable<T> {
   }
 }
 
+/** 本物の `Front` の代わり: 2 つの実行の記録を、URL で返し分ける。 */
+function fakeFront(timelines: Readable<RetainedTimelineSummary[]>) {
+  const timeline = vi.fn(async (opts?: { url?: string }) =>
+    opts?.url === 'api/timeline/before-1' ? makeDoc('before-1', 1200) : makeDoc('after-2', 1500),
+  );
+  return { front: { timelines, timeline } as unknown as Front, timeline };
+}
+
 function makeDoc(name: string, speedAt50: number, recordedToMs = 100): TimelineDocument {
   return {
     vehicle_sil_timeline: 3,
@@ -89,17 +97,12 @@ describe('RunTimelineCompare', () => {
       snapshot: { queryParamMap: initialMap },
       queryParamMap: queryParams$.asObservable(),
     };
-    timelineFetchSpy = vi.fn(async (opts?: { url?: string }) =>
-      opts?.url === 'api/timeline/before-1' ? makeDoc('before-1', 1200) : makeDoc('after-2', 1500),
-    );
-    const fakeFront = {
-      timelines: timelinesCell,
-      timeline: timelineFetchSpy,
-    };
+    const fake = fakeFront(timelinesCell);
+    timelineFetchSpy = fake.timeline;
     TestBed.configureTestingModule({
       providers: [
         provideRouter([]),
-        { provide: GUI_FRONT, useValue: fakeFront as unknown as Front },
+        { provide: GUI_FRONT, useValue: fake.front },
         { provide: RunSession, useValue: { session: sessionSig } },
         { provide: ActivatedRoute, useValue: routeMock },
         RunTimelineCompare,
@@ -111,6 +114,10 @@ describe('RunTimelineCompare', () => {
     compare = TestBed.inject(RunTimelineCompare);
     TestBed.tick();
   }
+
+  /** `Router.navigate` の引数: 今の URL の問い合わせだけを、前の履歴を残して（既定）書き換える。 */
+  const navArgs = (queryParams: object, replaceUrl = false) =>
+    [[], { relativeTo: routeMock, queryParams, queryParamsHandling: 'merge', replaceUrl }] as const;
 
   function pushParams(params: Record<string, string>): void {
     const map = convertToParamMap(params);
@@ -141,23 +148,17 @@ describe('RunTimelineCompare', () => {
   it('pins both ?timeline and ?compare simultaneously when starting comparison from live view', async () => {
     setup();
     compare.startCompareWithServer('api/timeline/after-2', 'api/timeline/before-1');
-    expect(navSpy).toHaveBeenCalledWith([], {
-      relativeTo: routeMock,
-      queryParams: { timeline: 'api/timeline/after-2', compare: 'api/timeline/before-1' },
-      queryParamsHandling: 'merge',
-      replaceUrl: false,
-    });
+    expect(navSpy).toHaveBeenCalledWith(
+      ...navArgs({ timeline: 'api/timeline/after-2', compare: 'api/timeline/before-1' }),
+    );
 
     const localFile = new File([JSON.stringify(makeDoc('local-base', 1100))], 'base.timeline.json');
     const ok = await compare.startCompareWithLocalFile('api/timeline/after-2', localFile);
     expect(ok).toBe(true);
     expect(store.localBefore()?.fileName).toBe('base.timeline.json');
-    expect(navSpy).toHaveBeenLastCalledWith([], {
-      relativeTo: routeMock,
-      queryParams: { timeline: 'api/timeline/after-2', compare: 'local:before' },
-      queryParamsHandling: 'merge',
-      replaceUrl: false,
-    });
+    expect(navSpy).toHaveBeenLastCalledWith(
+      ...navArgs({ timeline: 'api/timeline/after-2', compare: 'local:before' }),
+    );
   });
 
   it('loads both server timelines once, computes diff & divergenceAt, and appends &compare= to standalone URL', async () => {
@@ -176,12 +177,9 @@ describe('RunTimelineCompare', () => {
 
     // Swap sides flips URL params cleanly
     compare.swapSides();
-    expect(navSpy).toHaveBeenLastCalledWith([], {
-      relativeTo: routeMock,
-      queryParams: { timeline: 'api/timeline/before-1', compare: 'api/timeline/after-2' },
-      queryParamsHandling: 'merge',
-      replaceUrl: false,
-    });
+    expect(navSpy).toHaveBeenLastCalledWith(
+      ...navArgs({ timeline: 'api/timeline/before-1', compare: 'api/timeline/after-2' }),
+    );
   });
 
   it('degrades empty local:* slots on hard reload via replaceUrl without issuing HTTP fetches for local:*', () => {
@@ -191,24 +189,18 @@ describe('RunTimelineCompare', () => {
       expect.objectContaining({ url: expect.stringContaining('local:') }),
     );
     expect(compare.reloadNotice()).toBeTruthy();
-    expect(navSpy).toHaveBeenCalledWith([], {
-      relativeTo: routeMock,
-      queryParams: { timeline: 'api/timeline/before-1', compare: null },
-      queryParamsHandling: 'merge',
-      replaceUrl: true,
-    });
+    expect(navSpy).toHaveBeenCalledWith(
+      ...navArgs({ timeline: 'api/timeline/before-1', compare: null }, true),
+    );
 
     // 2. Both local slots empty -> degrade to live screen with 0 HTTP fetches
     TestBed.resetTestingModule();
     setup({ timeline: 'local:after', compare: 'local:before' });
     expect(timelineFetchSpy).not.toHaveBeenCalled();
     expect(compare.reloadNotice()).toBeTruthy();
-    expect(navSpy).toHaveBeenCalledWith([], {
-      relativeTo: routeMock,
-      queryParams: { timeline: null, compare: null, at: null },
-      queryParamsHandling: 'merge',
-      replaceUrl: true,
-    });
+    expect(navSpy).toHaveBeenCalledWith(
+      ...navArgs({ timeline: null, compare: null, at: null }, true),
+    );
   });
 
   it('omits standalone link when After is local:* and omits &compare= when Before is local:*', () => {
@@ -248,12 +240,9 @@ describe('RunTimelineCompare', () => {
 
     // Returning to live clears query params and banner
     compare.returnToLive();
-    expect(navSpy).toHaveBeenLastCalledWith([], {
-      relativeTo: routeMock,
-      queryParams: { timeline: null, compare: null, at: null },
-      queryParamsHandling: 'merge',
-      replaceUrl: false,
-    });
+    expect(navSpy).toHaveBeenLastCalledWith(
+      ...navArgs({ timeline: null, compare: null, at: null }),
+    );
   });
 
   it('picks the unoccupied local slot when uploading a local file after swapSides()', async () => {
@@ -272,12 +261,9 @@ describe('RunTimelineCompare', () => {
     expect(okBefore).toBe(true);
     expect(store.localBefore()?.fileName).toBe('fileA.timeline.json');
     expect(store.localAfter()?.fileName).toBe('fileB.timeline.json');
-    expect(navSpy).toHaveBeenLastCalledWith([], {
-      relativeTo: routeMock,
-      queryParams: { timeline: 'local:before', compare: 'local:after' },
-      queryParamsHandling: 'merge',
-      replaceUrl: false,
-    });
+    expect(navSpy).toHaveBeenLastCalledWith(
+      ...navArgs({ timeline: 'local:before', compare: 'local:after' }),
+    );
     pushParams({ timeline: 'local:before', compare: 'local:after' });
     expect(compare.afterLabel()).toBe('fileA.timeline.json');
     expect(compare.beforeLabel()).toBe('fileB.timeline.json');
@@ -290,12 +276,9 @@ describe('RunTimelineCompare', () => {
     expect(okAfter).toBe(true);
     expect(store.localBefore()?.fileName).toBe('fileC.timeline.json');
     expect(store.localAfter()?.fileName).toBe('fileB.timeline.json');
-    expect(navSpy).toHaveBeenLastCalledWith([], {
-      relativeTo: routeMock,
-      queryParams: { timeline: 'local:before', compare: 'local:after' },
-      queryParamsHandling: 'merge',
-      replaceUrl: false,
-    });
+    expect(navSpy).toHaveBeenLastCalledWith(
+      ...navArgs({ timeline: 'local:before', compare: 'local:after' }),
+    );
   });
 
   it('clears local:* comparisons via clearForSelfRunStart() with a real Router without triggering reload degradation or stuck URLs', async () => {
@@ -307,19 +290,11 @@ describe('RunTimelineCompare', () => {
       readonly compare = inject(RunTimelineCompare);
     }
 
-    const realTimelines = new Cell<RetainedTimelineSummary[]>([]);
-    const realSession = signal<SessionView | null>(null);
-    const realFetch = vi.fn(async (opts?: { url?: string }) =>
-      opts?.url === 'api/timeline/before-1' ? makeDoc('before-1', 1200) : makeDoc('after-2', 1500),
-    );
     TestBed.configureTestingModule({
       providers: [
         provideRouter([{ path: '', component: RealRouterHost }]),
-        {
-          provide: GUI_FRONT,
-          useValue: { timelines: realTimelines, timeline: realFetch } as unknown as Front,
-        },
-        { provide: RunSession, useValue: { session: realSession } },
+        { provide: GUI_FRONT, useValue: fakeFront(new Cell<RetainedTimelineSummary[]>([])).front },
+        { provide: RunSession, useValue: { session: signal<SessionView | null>(null) } },
       ],
     });
     const router = TestBed.inject(Router);
