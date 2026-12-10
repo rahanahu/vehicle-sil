@@ -23,7 +23,9 @@ import type {
   SeriesGap,
   SeriesModel,
   TimelineAvailabilityState,
+  TimelineEventsRecording,
   TimelineNetworkKind,
+  VehicleSilTimelineCanLogMeta,
   VehicleSilTimelineFault,
 } from './types.ts';
 
@@ -695,6 +697,17 @@ function normalizeTimelineDocument(
     steps: normalizedSteps,
     series: normalizedSeries,
   };
+  if (hasOwn(raw, 'recording') && raw['recording'] !== null && raw['recording'] !== undefined) {
+    const rawRec: unknown = raw['recording'];
+    if (!isObject(rawRec)) return { errorField: 'recording' };
+    if (
+      hasOwn(rawRec, 'events') &&
+      rawRec['events'] !== undefined &&
+      typeof rawRec['events'] !== 'boolean'
+    ) {
+      return { errorField: fieldPath('recording', 'events') };
+    }
+  }
   if (normalizedLimits !== undefined) {
     normalizedDoc.limits = normalizedLimits;
   }
@@ -986,15 +999,25 @@ export function readFaults(raw: unknown): VehicleSilTimelineFault[] {
         : null;
     const applied =
       effectiveStartMs !== null && effectiveEndMs !== null && effectiveEndMs >= effectiveStartMs;
+    const placement = typeof item['placement'] === 'string' ? item['placement'] : '';
     const rawDrop = isObject(item['drop_counts']) ? item['drop_counts'] : null;
-    const txCanceled =
+    let txCanceled: number | null =
       rawDrop && isNum(rawDrop['tx_canceled']) && rawDrop['tx_canceled'] >= 0
         ? Math.trunc(rawDrop['tx_canceled'])
-        : 0;
-    const rxSuppressed =
+        : null;
+    let rxSuppressed: number | null =
       rawDrop && isNum(rawDrop['rx_suppressed']) && rawDrop['rx_suppressed'] >= 0
         ? Math.trunc(rawDrop['rx_suppressed'])
-        : 0;
+        : null;
+    if (
+      placement === 'ecu_gate' &&
+      txCanceled === 0 &&
+      rxSuppressed === 0 &&
+      item['drop_counts_measured'] !== true
+    ) {
+      txCanceled = null;
+      rxSuppressed = null;
+    }
     const matchedControllers =
       isNum(item['matched_controllers']) && item['matched_controllers'] >= 0
         ? Math.trunc(item['matched_controllers'])
@@ -1004,7 +1027,6 @@ export function readFaults(raw: unknown): VehicleSilTimelineFault[] {
       typeof rawController === 'string' && rawController.trim().length > 0
         ? rawController.trim()
         : null;
-    const placement = typeof item['placement'] === 'string' ? item['placement'] : '';
     const rawNetworkKind = item['network_kind'];
     let networkKind: TimelineNetworkKind | null = null;
     if (typeof rawNetworkKind === 'string' && VALID_NETWORK_KINDS.has(rawNetworkKind)) {
@@ -1031,4 +1053,73 @@ export function readFaults(raw: unknown): VehicleSilTimelineFault[] {
     });
   }
   return faults;
+}
+
+/**
+ * Determines ECU event recording state from explicit `timeline.recording.events`,
+ * falling back to `'enabled'` when `events` or `limits.events_*` is present, and
+ * `'unknown'` for legacy timelines where recording disabled cannot be distinguished.
+ */
+export function readEventsRecording(tl: RawTimeline): TimelineEventsRecording {
+  if (isObject(tl.recording) && typeof tl.recording['events'] === 'boolean') {
+    return tl.recording['events'] ? 'enabled' : 'disabled';
+  }
+  if (
+    Array.isArray(tl.events) ||
+    (isObject(tl.limits) &&
+      (isNum(tl.limits['events_per_participant']) ||
+        isNum(tl.limits['events_total']) ||
+        Array.isArray(tl.limits['events_dropped'])))
+  ) {
+    return 'enabled';
+  }
+  return 'unknown';
+}
+
+/** Parses optional top-level `timeline.can_log` sidecar metadata, or returns `null` when absent/invalid. */
+export function readCanLogMeta(raw: unknown): VehicleSilTimelineCanLogMeta | null {
+  if (!isObject(raw)) return null;
+  const format = isNum(raw['format']) && raw['format'] >= 1 ? Math.trunc(raw['format']) : null;
+  const maxBytes =
+    isNum(raw['max_bytes']) && raw['max_bytes'] >= 1 ? Math.trunc(raw['max_bytes']) : null;
+  const totalFrames =
+    isNum(raw['total_frames']) && raw['total_frames'] >= 0 ? Math.trunc(raw['total_frames']) : null;
+  const retainedFrames =
+    isNum(raw['retained_frames']) && raw['retained_frames'] >= 0
+      ? Math.trunc(raw['retained_frames'])
+      : null;
+  if (format === null || maxBytes === null || totalFrames === null || retainedFrames === null) {
+    return null;
+  }
+  const droppedFrames =
+    isNum(raw['dropped_frames']) && raw['dropped_frames'] >= 0
+      ? Math.trunc(raw['dropped_frames'])
+      : 0;
+  const untimedDropped =
+    isNum(raw['untimed_dropped']) && raw['untimed_dropped'] >= 0
+      ? Math.trunc(raw['untimed_dropped'])
+      : 0;
+  const oldestSeq =
+    isNum(raw['oldest_seq']) && raw['oldest_seq'] >= 0 ? Math.trunc(raw['oldest_seq']) : 0;
+  const latestSeq =
+    isNum(raw['latest_seq']) && raw['latest_seq'] >= 0 ? Math.trunc(raw['latest_seq']) : 0;
+  const oldestMs = isNum(raw['oldest_ms']) && raw['oldest_ms'] >= 0 ? raw['oldest_ms'] : null;
+  const latestMs = isNum(raw['latest_ms']) && raw['latest_ms'] >= 0 ? raw['latest_ms'] : null;
+  const bytes = isNum(raw['bytes']) && raw['bytes'] >= 0 ? Math.trunc(raw['bytes']) : null;
+  const sha256 =
+    typeof raw['sha256'] === 'string' && raw['sha256'].length > 0 ? raw['sha256'] : null;
+  return {
+    format,
+    maxBytes,
+    totalFrames,
+    retainedFrames,
+    droppedFrames,
+    untimedDropped,
+    oldestSeq,
+    latestSeq,
+    oldestMs,
+    latestMs,
+    bytes,
+    sha256,
+  };
 }

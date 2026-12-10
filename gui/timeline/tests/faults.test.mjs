@@ -175,7 +175,7 @@ test('readFaults & buildModel parse can_bus_simulator, ecu_gate, open-ended requ
     effectiveStartMs: 300,
     effectiveEndMs: 1000,
     endReason: 'run_ended',
-    dropCounts: { txCanceled: 0, rxSuppressed: 0 },
+    dropCounts: { txCanceled: null, rxSuppressed: null },
     matchedControllers: 1,
     applied: true,
   });
@@ -851,5 +851,80 @@ test('multibus network_kind renders CAN/LIN/ETH badges and restricts Open CAN & 
     assert.equal(el.cursor, 820);
     assert.equal(openEvents.length, 2);
     assert.equal(openEvents[1].fault.networkKind, null);
+  });
+});
+
+test('ecu_gate unmeasured drop_counts (null and legacy {0,0}) render Unmeasured/未計測 while can_bus_simulator measured 0 renders TX 0 / RX 0', async () => {
+  const doc = {
+    ...reference('waits'),
+    recorded_to_ms: 4000,
+    faults: [
+      {
+        index: 0,
+        placement: 'ecu_gate',
+        network: 'CAN0',
+        network_kind: 'can',
+        participant: 'Pump',
+        direction: 'rx',
+        requested_start_ms: 2500,
+        requested_end_ms: 3500,
+        effective_start_ms: 2500,
+        effective_end_ms: 3500,
+        end_reason: 'cleared',
+        drop_counts: { tx_canceled: null, rx_suppressed: null },
+        matched_controllers: 1,
+      },
+      {
+        index: 1,
+        placement: 'ecu_gate',
+        network: 'CAN0',
+        network_kind: 'can',
+        participant: 'Pump',
+        direction: 'rx',
+        requested_start_ms: 1000,
+        requested_end_ms: 1200,
+        effective_start_ms: 1000,
+        effective_end_ms: 1200,
+        end_reason: 'cleared',
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+        matched_controllers: 1,
+      },
+      {
+        index: 2,
+        placement: 'can_bus_simulator',
+        network: 'CAN0',
+        network_kind: 'can',
+        participant: 'Pump',
+        direction: 'rx',
+        requested_start_ms: 100,
+        requested_end_ms: 200,
+        effective_start_ms: 100,
+        effective_end_ms: 200,
+        end_reason: 'scheduled_end',
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+        matched_controllers: 1,
+      },
+    ],
+  };
+
+  await withMockDom(async ({ Element }) => {
+    const el = await mount(Element, doc);
+    const rows = el._shadow.querySelectorAll('[data-testid=fault-row]');
+    assert.equal(rows.length, 3);
+    assert.match(rows[0].textContent, /Unmeasured/);
+    assert.doesNotMatch(rows[0].textContent, /TX 0 \/ RX 0/);
+    assert.match(rows[1].textContent, /Unmeasured/);
+    assert.doesNotMatch(rows[1].textContent, /TX 0 \/ RX 0/);
+    assert.match(rows[2].textContent, /TX 0 \/ RX 0/);
+
+    const elJa = new Element();
+    elJa.setAttribute('lang', 'ja');
+    elJa.data = doc;
+    elJa.connectedCallback();
+    await flush();
+    const rowsJa = elJa._shadow.querySelectorAll('[data-testid=fault-row]');
+    assert.match(rowsJa[0].textContent, /未計測/);
+    assert.doesNotMatch(rowsJa[0].textContent, /TX 0 \/ RX 0/);
+    assert.match(rowsJa[2].textContent, /TX 0 \/ RX 0/);
   });
 });

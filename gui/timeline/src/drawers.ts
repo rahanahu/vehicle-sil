@@ -6,6 +6,7 @@ import { fmtMs } from './format.ts';
 import { faultDirectionWord, faultEndReasonWord, faultPlacementWord } from './i18n.ts';
 import {
   faultDirectionClass,
+  faultDropsText,
   faultEffectiveText,
   faultPlacementClass,
   faultTargetLabel,
@@ -59,8 +60,26 @@ export function renderEcuEventsChrome(
   const box = c.$('ecu-events');
   if (!box) return;
   if (m.events.length === 0 && m.eventsDropped.length === 0) {
-    box.hidden = true;
-    box.replaceChildren();
+    const statusKey =
+      m.eventsRecording === 'enabled'
+        ? 'events.enabledEmpty'
+        : m.eventsRecording === 'disabled'
+          ? 'events.recordingDisabled'
+          : 'events.recordingUnknown';
+    const statusClass =
+      m.eventsRecording === 'enabled'
+        ? ['banner', 'small'].join(' ')
+        : ['banner', 'small', 'muted'].join(' ');
+    box.hidden = false;
+    box.replaceChildren(
+      h('div', {
+        class: statusClass,
+        role: 'status',
+        'data-testid': 'events-status-banner',
+        'data-events-recording': m.eventsRecording,
+        text: c.t(statusKey),
+      }),
+    );
     return;
   }
   box.hidden = false;
@@ -344,7 +363,7 @@ export function renderCanFramesChrome(
 ): void {
   const box = c.$('can-frames');
   if (!box) return;
-  if (m.canFrames.length === 0 && m.canDropped.length === 0) {
+  if (m.canFrames.length === 0 && m.canDropped.length === 0 && m.canLog === null) {
     box.hidden = true;
     box.replaceChildren();
     return;
@@ -389,6 +408,30 @@ export function renderCanFramesChrome(
         '.',
       )
     : null;
+
+  let canLogPreviewBanner: HTMLElement | null = null;
+  if (m.canLog !== null) {
+    const inlineCount = m.canFrames.length;
+    const totalCount = m.canLog.totalFrames;
+    const retainedCount = m.canLog.retainedFrames;
+    const previewKey =
+      inlineCount === 0 && totalCount > 0
+        ? 'can.externalLogPreviewEmpty'
+        : inlineCount < totalCount || inlineCount < retainedCount || m.canLog.droppedFrames > 0
+          ? 'can.externalLogPreviewPartial'
+          : 'can.externalLogPreviewComplete';
+    canLogPreviewBanner = h('div', {
+      class: 'banner small',
+      role: 'status',
+      'data-testid': 'can-log-preview-banner',
+      'data-preview-kind': previewKey,
+      text: c.t(previewKey, {
+        inline: inlineCount,
+        total: totalCount,
+        retained: retainedCount,
+      }),
+    });
+  }
 
   const excludedBanner =
     mode === 'j1939' && excludedStdCount > 0
@@ -627,6 +670,7 @@ export function renderCanFramesChrome(
     'details',
     { class: 'can-frames-panel', open: true, 'data-testid': 'can-frames-panel' },
     summaryEl,
+    canLogPreviewBanner,
     droppedBanner,
     excludedBanner,
     tpNoticeBanner,
@@ -930,10 +974,7 @@ export function renderFaultsDrawer(
       h('td', { text: faultEndReasonWord(fault.endReason, c.t) }),
       h('td', {
         class: 'num',
-        text: c.t('faults.drops', {
-          tx: fault.dropCounts.txCanceled,
-          rx: fault.dropCounts.rxSuppressed,
-        }),
+        text: faultDropsText(fault, c.t),
       }),
       h('td', { class: 'num', text: String(fault.matchedControllers) }),
       h('td', {}, actionCellContent),

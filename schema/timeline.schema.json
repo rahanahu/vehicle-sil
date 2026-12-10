@@ -1296,22 +1296,31 @@
             "description": "Why the fault interval ended: \"scheduled_end\" (can_bus_simulator), \"cleared\", \"run_ended\", or \"aborted\"."
           },
           "drop_counts": {
-            "type": "object",
-            "description": "Counts of frame deliveries canceled or suppressed by this rule (reported by can_bus_simulator; always 0 for placement \"ecu_gate\").",
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Counts of frame deliveries canceled or suppressed by this rule (integer >= 0 when measured, e.g., by can_bus_simulator; null values or null object when unmeasured, e.g., synthesized placement \"ecu_gate\").",
             "required": [
               "tx_canceled",
               "rx_suppressed"
             ],
             "properties": {
               "tx_canceled": {
-                "type": "integer",
+                "type": [
+                  "integer",
+                  "null"
+                ],
                 "minimum": 0,
-                "description": "Number of transmit requests canceled for controllers matched by this rule."
+                "description": "Number of transmit requests canceled for controllers matched by this rule, or null when unmeasured."
               },
               "rx_suppressed": {
-                "type": "integer",
+                "type": [
+                  "integer",
+                  "null"
+                ],
                 "minimum": 0,
-                "description": "Number of incoming frame deliveries suppressed for controllers matched by this rule."
+                "description": "Number of incoming frame deliveries suppressed for controllers matched by this rule, or null when unmeasured."
               }
             }
           },
@@ -1648,6 +1657,19 @@
               }
             }
           }
+        }
+      }
+    },
+    "recording": {
+      "type": "object",
+      "description": "Explicit flags indicating which opt-in recording streams were enabled for this run. Emitted by current vehicle_sil_launch; omitted in legacy timelines where recording disabled cannot be inferred from key absence alone.",
+      "required": [
+        "events"
+      ],
+      "properties": {
+        "events": {
+          "type": "boolean",
+          "description": "true when --record-events (or \"record_events\": true) was enabled for this run; false when ECU event recording was disabled."
         }
       }
     },

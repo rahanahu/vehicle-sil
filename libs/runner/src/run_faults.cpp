@@ -389,11 +389,15 @@ std::optional<std::vector<FaultRun>> parse_fault_report_json(
             {
                 return std::nullopt;
             }
-            if (!read_u64(tree, find_child(tree, drops, "tx_canceled"), r.drop_counts.tx_canceled) ||
-                !read_u64(tree, find_child(tree, drops, "rx_suppressed"), r.drop_counts.rx_suppressed))
+            std::uint64_t tx_canceled = 0;
+            std::uint64_t rx_suppressed = 0;
+            if (!read_u64(tree, find_child(tree, drops, "tx_canceled"), tx_canceled) ||
+                !read_u64(tree, find_child(tree, drops, "rx_suppressed"), rx_suppressed))
             {
                 return std::nullopt;
             }
+            r.drop_counts.tx_canceled = tx_canceled;
+            r.drop_counts.rx_suppressed = rx_suppressed;
             if (!read_u64(tree, find_child(tree, item, "matched_controllers"), r.matched_controllers))
             {
                 return std::nullopt;

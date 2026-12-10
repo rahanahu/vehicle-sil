@@ -9,7 +9,15 @@ import { conditionText, fmtValue, stepDisplayLine, stepFile } from './format.ts'
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { sameStartGroups } from './layout.ts';
-import { availabilityGapsOf, gapOf, participantOf, readFaults, readSeries } from './reader.ts';
+import {
+  availabilityGapsOf,
+  gapOf,
+  participantOf,
+  readCanLogMeta,
+  readEventsRecording,
+  readFaults,
+  readSeries,
+} from './reader.ts';
 import {
   KNOWN,
   compareTarget,
@@ -494,6 +502,8 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
               (isNum(d.untimed_dropped) && d.untimed_dropped > 0)),
         )
       : [];
+  const eventsRecording = readEventsRecording(tl);
+  const canLog = readCanLogMeta(tl.can_log);
   const faults = readFaults(tl.faults);
   let hasAppliedFault = false;
   for (const fault of faults) {
@@ -526,8 +536,10 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
     events,
     eventGroups: groupEventsByTime(events),
     eventsDropped,
+    eventsRecording,
     canFrames,
     canDropped,
+    canLog,
     faults,
     late: findings.some((f) => f.code === 'control-link-late-values'),
     domain: events.length > 0 || canFrames.length > 0 || hasAppliedFault ? finalDomain : domain,
@@ -628,7 +640,9 @@ export function modelMetadata(
     recordedTo: model.recordedTo,
     stepCount: model.steps.length,
     eventCount: model.events.length,
+    eventsRecording: model.eventsRecording,
     canFrameCount: model.canFrames.length,
+    canLog: model.canLog ? { ...model.canLog } : null,
     failure: f
       ? {
           step: f.step ? f.step.index : null,

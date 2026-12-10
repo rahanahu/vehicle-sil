@@ -545,6 +545,66 @@ describe('CanPage replay & cross-navigation', () => {
     expect(el().querySelectorAll('[data-testid="can-active-fault-item"]')).toHaveLength(2);
   });
 
+  it('renders unmeasured drop counts as 未計測 for ecu_gate while keeping measured 0 for can_bus_simulator', async () => {
+    queryParams$.next(
+      convertToParamMap({ timeline: '/api/timeline/run-gate-unmeasured', at: '150' }),
+    );
+    await settle();
+    httpMock.expectOne('api/timeline/run-gate-unmeasured').flush(
+      JSON.stringify(
+        timelineDoc({
+          recorded_to_ms: 300,
+          can_frames: [
+            { at_ms: 150, network: 'CAN0', id: 0x100, extended: false, dlc: 1, data: 'AA' },
+          ],
+          faults: [
+            {
+              index: 0,
+              placement: 'ecu_gate',
+              network: 'CAN0',
+              network_kind: 'can',
+              participant: 'Pump',
+              direction: 'rx',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'cleared',
+              drop_counts: { tx_canceled: null, rx_suppressed: null },
+              matched_controllers: 1,
+            },
+            {
+              index: 1,
+              placement: 'can_bus_simulator',
+              network: 'CAN0',
+              network_kind: 'can',
+              participant: 'Engine',
+              direction: 'tx',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'scheduled_end',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
+          ],
+        }),
+      ),
+    );
+    await settle();
+
+    const dropCells = [
+      ...el().querySelectorAll<HTMLElement>('[data-testid="can-fault-drops"]'),
+    ].map((node) => node.textContent?.trim() ?? '');
+    expect(dropCells).toHaveLength(2);
+    expect(dropCells[0]).toContain('TX キャンセル: 未計測');
+    expect(dropCells[0]).toContain('RX 抑止: 未計測');
+    expect(dropCells[0]).not.toContain(': 0');
+    expect(dropCells[1]).toContain('TX キャンセル: 0');
+    expect(dropCells[1]).toContain('RX 抑止: 0');
+  });
+
   it('hides CanFaultBanner in live external monitor mode and preserves it in Replay after monitor ends', async () => {
     // 1. Live external monitor mode renders no CanFaultBanner and issues no /api/runs/* queries
     fake.last().open();
@@ -2107,6 +2167,32 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
     expect(byId('can-banner-local-sidecar')).not.toBeNull();
     expect(text('can-banner-local-sidecar')).toContain('656');
     expect(text('can-banner-local-sidecar')).toContain('1');
+    expect(text('can-banner-local-sidecar')).toContain('インラインプレビュー');
+    expect(text('can-banner-local-sidecar')).not.toContain('見つかりません');
+
+    // 2b. Full inline preview (1 inline frame == 1 retained) still indicates inline preview without claiming missing
+    await loadLocalFile(
+      canTimelineDoc({
+        recorded_to_ms: 100,
+        can_log: {
+          format: 1,
+          max_bytes: 67_108_864,
+          total_frames: 1,
+          retained_frames: 1,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          oldest_seq: 1,
+          latest_seq: 1,
+          oldest_ms: 10,
+          latest_ms: 10,
+        },
+        can_frames: [{ at_ms: 10, network: 'CAN0', id: 0x100, dlc: 1, data: 'AA' }],
+      }),
+      'sidecar_complete_preview.timeline.json',
+    );
+    expect(byId('can-banner-local-sidecar')).not.toBeNull();
+    expect(text('can-banner-local-sidecar')).toContain('インラインプレビュー');
+    expect(text('can-banner-local-sidecar')).not.toContain('見つかりません');
 
     // 3. Control: inline timeline with NO can_log and empty can_frames: [] shows can-banner-empty-recorded, NOT sidecar banner
     await loadLocalFile(canTimelineDoc({ can_frames: [] }), 'empty_inline.timeline.json');

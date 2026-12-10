@@ -70,6 +70,7 @@ _KNOWN_TOP_KEYS = frozenset({
     "can_frames",
     "faults",
     "limits",
+    "recording",
     "can_log",
 })
 
@@ -823,6 +824,8 @@ class Timeline:
         faults: list[dict[str, Any]] | None = None,
         lines: list[dict[str, Any]] | None = None,
         source_path: pathlib.Path | None = None,
+        recording: Mapping[str, Any] | None = None,
+        events_recording: str | None = None,
         can_log: Mapping[str, Any] | None = None,
         has_can_key: bool | None = None,
         extra_top_keys: Mapping[str, Any] | None = None,
@@ -845,6 +848,19 @@ class Timeline:
         self._faults: list[dict[str, Any]] = list(faults) if faults is not None else []
         self._findings = findings
         self._limits = limits
+        self._recording: dict[str, Any] | None = (
+            _clone_json(dict(recording)) if isinstance(recording, Mapping) else None
+        )
+        if events_recording is not None:
+            self._events_recording: str = events_recording
+        elif self._recording is not None and isinstance(self._recording.get("events"), bool):
+            self._events_recording = "enabled" if self._recording["events"] else "disabled"
+        elif ("events" in raw and raw["events"] is not None) or any(
+            k in limits for k in ("events_per_participant", "events_total", "events_dropped")
+        ):
+            self._events_recording = "enabled"
+        else:
+            self._events_recording = "unknown"
         self._source_path: pathlib.Path | None = source_path
         self._can_log: dict[str, Any] | None = (
             _clone_json(dict(can_log)) if isinstance(can_log, Mapping) else None
@@ -1037,6 +1053,24 @@ class Timeline:
         if raw_limits is not None and not isinstance(raw_limits, Mapping):
             raise TimelineError("timeline 'limits' must be an object")
         limits = _clone_json(raw_limits) if isinstance(raw_limits, Mapping) else {}
+
+        raw_recording = data.get("recording")
+        if raw_recording is not None and not isinstance(raw_recording, Mapping):
+            raise TimelineError("timeline 'recording' must be an object or null")
+        recording_meta: dict[str, Any] | None = None
+        if isinstance(raw_recording, Mapping):
+            if "events" in raw_recording and not isinstance(raw_recording["events"], bool):
+                raise TimelineError("timeline 'recording.events' must be a boolean")
+            recording_meta = _clone_json(raw_recording)
+
+        if recording_meta is not None and "events" in recording_meta:
+            events_recording = "enabled" if recording_meta["events"] else "disabled"
+        elif ("events" in data and data["events"] is not None) or any(
+            k in limits for k in ("events_per_participant", "events_total", "events_dropped")
+        ):
+            events_recording = "enabled"
+        else:
+            events_recording = "unknown"
 
         raw_can_log = data.get("can_log")
         if raw_can_log is not None and not isinstance(raw_can_log, Mapping):
@@ -1586,19 +1620,37 @@ class Timeline:
                 )
 
             raw_dc = raw_f["drop_counts"]
-            if not isinstance(raw_dc, Mapping):
-                raise TimelineError(f"timeline 'faults[{idx}].drop_counts' must be an object")
-            for dc_key in ("tx_canceled", "rx_suppressed"):
-                if dc_key not in raw_dc:
-                    raise TimelineError(
-                        f"timeline 'faults[{idx}].drop_counts' missing required key {dc_key!r}"
-                    )
-            tx_canceled = _validate_non_negative_int(
-                raw_dc["tx_canceled"], f"faults[{idx}].drop_counts.tx_canceled"
-            )
-            rx_suppressed = _validate_non_negative_int(
-                raw_dc["rx_suppressed"], f"faults[{idx}].drop_counts.rx_suppressed"
-            )
+            if raw_dc is None:
+                tx_canceled: int | None = None
+                rx_suppressed: int | None = None
+            else:
+                if not isinstance(raw_dc, Mapping):
+                    raise TimelineError(f"timeline 'faults[{idx}].drop_counts' must be an object or null")
+                for dc_key in ("tx_canceled", "rx_suppressed"):
+                    if dc_key not in raw_dc:
+                        raise TimelineError(
+                            f"timeline 'faults[{idx}].drop_counts' missing required key {dc_key!r}"
+                        )
+                raw_tx = raw_dc["tx_canceled"]
+                raw_rx = raw_dc["rx_suppressed"]
+                tx_canceled = (
+                    None
+                    if raw_tx is None
+                    else _validate_non_negative_int(raw_tx, f"faults[{idx}].drop_counts.tx_canceled")
+                )
+                rx_suppressed = (
+                    None
+                    if raw_rx is None
+                    else _validate_non_negative_int(raw_rx, f"faults[{idx}].drop_counts.rx_suppressed")
+                )
+                if (
+                    raw_f["placement"] == "ecu_gate"
+                    and tx_canceled == 0
+                    and rx_suppressed == 0
+                    and raw_f.get("drop_counts_measured") is not True
+                ):
+                    tx_canceled = None
+                    rx_suppressed = None
             matched_ctrl = _validate_non_negative_int(
                 raw_f["matched_controllers"], f"faults[{idx}].matched_controllers"
             )
@@ -1637,6 +1689,8 @@ class Timeline:
             faults=faults,
             lines=lines,
             source_path=source_path,
+            recording=recording_meta,
+            events_recording=events_recording,
             can_log=can_log_meta,
             has_can_key=("can_frames" in data and data["can_frames"] is not None) or (can_log_meta is not None),
             extra_top_keys={k: _clone_json(v) for k, v in data.items() if k not in _KNOWN_TOP_KEYS},
@@ -1650,6 +1704,11 @@ class Timeline:
     def faults(self) -> list[dict[str, Any]]:
         """Copy of normalized selective communication fault records (empty list if none)."""
         return [_copy_fault(f) for f in self._faults]
+
+    @property
+    def events_recording(self) -> str:
+        """ECU event recording state: ``"enabled"``, ``"disabled"``, or ``"unknown"`` (legacy timeline)."""
+        return self._events_recording
 
     @property
     def source_format(self) -> int:
@@ -1856,6 +1915,8 @@ class Timeline:
             out["faults"] = faults_out
         if self._limits or "limits" in self._present_optional_keys:
             out["limits"] = _clone_json(self._limits)
+        if self._recording is not None or "recording" in self._present_optional_keys:
+            out["recording"] = _clone_json(self._recording)
         if self._can_log is not None or "can_log" in self._present_optional_keys:
             out["can_log"] = _clone_json(self._can_log)
         for k, v in self._extra_top_keys.items():
@@ -2429,13 +2490,38 @@ class Timeline:
         applied_faults = 0
         total_tx_canceled = 0
         total_rx_suppressed = 0
+        measured_tx_faults = 0
+        measured_rx_faults = 0
+        unmeasured_tx_faults = 0
+        unmeasured_rx_faults = 0
+        unmeasured_drop_faults = 0
         for f in self._faults:
             pl = f["placement"]
             fault_by_placement[pl] = fault_by_placement.get(pl, 0) + 1
             if f["applied"]:
                 applied_faults += 1
-            total_tx_canceled += f["drop_counts"]["tx_canceled"]
-            total_rx_suppressed += f["drop_counts"]["rx_suppressed"]
+            dc = f["drop_counts"]
+            tx_val = dc["tx_canceled"]
+            rx_val = dc["rx_suppressed"]
+            if tx_val is None:
+                unmeasured_tx_faults += 1
+            else:
+                measured_tx_faults += 1
+                total_tx_canceled += tx_val
+            if rx_val is None:
+                unmeasured_rx_faults += 1
+            else:
+                measured_rx_faults += 1
+                total_rx_suppressed += rx_val
+            if tx_val is None or rx_val is None:
+                unmeasured_drop_faults += 1
+
+        summary_tx_canceled: int | None = (
+            0 if not self._faults else (total_tx_canceled if measured_tx_faults > 0 else None)
+        )
+        summary_rx_suppressed: int | None = (
+            0 if not self._faults else (total_rx_suppressed if measured_rx_faults > 0 else None)
+        )
 
         limits_summary, warnings_list = self._collect_limit_warnings()
         total_vars = len(self._variables)
@@ -2459,6 +2545,7 @@ class Timeline:
                 "truncated": total_vars > max_variables,
             },
             "events": {
+                "recording": self._events_recording,
                 "total": len(self._events),
                 "by_level": ev_by_level,
                 "by_participant": ev_by_participant,
@@ -2475,8 +2562,11 @@ class Timeline:
                 "total": len(self._faults),
                 "applied": applied_faults,
                 "unapplied": len(self._faults) - applied_faults,
-                "tx_canceled": total_tx_canceled,
-                "rx_suppressed": total_rx_suppressed,
+                "tx_canceled": summary_tx_canceled,
+                "rx_suppressed": summary_rx_suppressed,
+                "tx_canceled_unmeasured": unmeasured_tx_faults,
+                "rx_suppressed_unmeasured": unmeasured_rx_faults,
+                "unmeasured_drop_counts": unmeasured_drop_faults,
                 "by_placement": fault_by_placement,
                 "limit": max_faults,
                 "truncated": len(self._faults) > max_faults,
@@ -2677,6 +2767,7 @@ class Timeline:
             if ev_truncated:
                 any_truncated = True
             events_block = {
+                "recording": self._events_recording,
                 "items": matched_ev[:limit],
                 "total": len(matched_ev),
                 "limit": limit,
@@ -2835,6 +2926,7 @@ class Timeline:
 
         total = len(matched)
         return {
+            "recording": self._events_recording,
             "items": matched[:limit],
             "total": total,
             "limit": limit,

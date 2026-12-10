@@ -874,8 +874,10 @@ void scenario_acceptance(const Options& o)
                 "ecu_gate effective interval must be strictly positive");
         require(str_val(t, find_key(t, f0, "end_reason")) == "cleared", "ecu_gate end_reason == cleared");
         const ryml::id_type drops = find_key(t, f0, "drop_counts");
-        require(i64_val(t, find_key(t, drops, "tx_canceled")) == 0, "ecu_gate tx_canceled == 0");
-        require(i64_val(t, find_key(t, drops, "rx_suppressed")) == 0, "ecu_gate rx_suppressed == 0");
+        const ryml::id_type txKey = find_key(t, drops, "tx_canceled");
+        const ryml::id_type rxKey = find_key(t, drops, "rx_suppressed");
+        require(txKey != ryml::NONE && t.val_is_null(txKey), "ecu_gate tx_canceled == null (unmeasured)");
+        require(rxKey != ryml::NONE && t.val_is_null(rxKey), "ecu_gate rx_suppressed == null (unmeasured)");
         require(i64_val(t, find_key(t, f0, "matched_controllers")) == 1, "ecu_gate matched_controllers == 1");
 
         // Bus observer still sees Engine transmitting on J1939_CAN during Dashboard's RX-only gate window.

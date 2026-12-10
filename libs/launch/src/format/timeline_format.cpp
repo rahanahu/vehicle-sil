@@ -783,8 +783,22 @@ void write_faults(JsonWriter& w, const std::vector<runner::FaultRun>& faults)
         w.real("effective_end_ms", f.effective_end_ms);
         w.string("end_reason", runner::fault_end_reason_name(f.end_reason));
         w.begin_object("drop_counts");
-        w.unsigned_integer("tx_canceled", f.drop_counts.tx_canceled);
-        w.unsigned_integer("rx_suppressed", f.drop_counts.rx_suppressed);
+        if (f.drop_counts.tx_canceled)
+        {
+            w.unsigned_integer("tx_canceled", *f.drop_counts.tx_canceled);
+        }
+        else
+        {
+            w.null("tx_canceled");
+        }
+        if (f.drop_counts.rx_suppressed)
+        {
+            w.unsigned_integer("rx_suppressed", *f.drop_counts.rx_suppressed);
+        }
+        else
+        {
+            w.null("rx_suppressed");
+        }
         w.end_object();
         w.unsigned_integer("matched_controllers", f.matched_controllers);
         w.end_object();
@@ -1136,7 +1150,7 @@ void extract_gate_faults_from_series(const TimelineInput& input, const scenario:
             f.effective_start_ms = to_ms_double(start_eff);
             f.effective_end_ms = std::max(*f.effective_start_ms, to_ms_double(tr.effective_at));
             f.end_reason = runner::FaultEndReason::Cleared;
-            f.drop_counts = {0, 0};
+            f.drop_counts = {std::nullopt, std::nullopt};
             f.matched_controllers = 1;
             out.push_back(std::move(f));
         }
@@ -1164,7 +1178,7 @@ void extract_gate_faults_from_series(const TimelineInput& input, const scenario:
         }
         f.effective_end_ms = end_ms;
         f.end_reason = input.run_aborted ? runner::FaultEndReason::Aborted : runner::FaultEndReason::RunEnded;
-        f.drop_counts = {0, 0};
+        f.drop_counts = {std::nullopt, std::nullopt};
         f.matched_controllers = 1;
         out.push_back(std::move(f));
     }
@@ -1477,6 +1491,9 @@ std::string format_timeline_json(const TimelineInput& input)
     }
     w.end_array();
     write_limits(w, input, include_events, include_can, include_availability);
+    w.begin_object("recording");
+    w.boolean("events", include_events);
+    w.end_object();
     if (include_can && input.can_log != nullptr)
     {
         const can_log::CanSummaryResult summary = input.can_log->summary();

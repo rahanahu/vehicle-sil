@@ -19,17 +19,21 @@ export type {
   VehicleSilTimelineMessages,
   VehicleSilTimelineOpenCanDetail,
   VehicleSilTimelinePart,
+  VehicleSilTimelineCanLogMeta,
   VehicleSilTimelineProperties,
   VehicleSilTimelineWatchCondition,
   TimelineAvailabilityReason,
   TimelineAvailabilityState,
+  TimelineEventsRecording,
   TimelineNetworkKind,
 } from '../vehicle-sil-timeline.d.ts';
 
 import type {
   TimelineAvailabilityReason,
   TimelineAvailabilityState,
+  TimelineEventsRecording,
   TimelineNetworkKind,
+  VehicleSilTimelineCanLogMeta,
   VehicleSilTimelineFault,
 } from '../vehicle-sil-timeline.d.ts';
 
@@ -395,8 +399,8 @@ export interface RawCanFrame {
 }
 
 export interface RawFaultDropCounts {
-  tx_canceled?: number;
-  rx_suppressed?: number;
+  tx_canceled?: number | null;
+  rx_suppressed?: number | null;
 }
 
 export interface RawFault {
@@ -448,8 +452,10 @@ export interface RawTimeline {
   series: RawSeries[];
   findings?: RawFinding[];
   limits?: RawLimits;
+  recording?: { events?: boolean; [key: string]: unknown } | null;
   events?: RawEcuEvent[];
   can_frames?: RawCanFrame[];
+  can_log?: Record<string, unknown> | null;
   faults?: RawFault[];
   [key: string]: unknown;
 }
@@ -684,8 +690,10 @@ export interface TimelineModel {
   events: EcuEventModel[];
   eventGroups: EcuEventGroup[];
   eventsDropped: RawEventsDropped[];
+  eventsRecording: TimelineEventsRecording;
   canFrames: CanFrameModel[];
   canDropped: RawCanDropped[];
+  canLog: VehicleSilTimelineCanLogMeta | null;
   faults: VehicleSilTimelineFault[];
   late: boolean;
   domain: TimelineView;

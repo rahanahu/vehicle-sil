@@ -615,10 +615,11 @@ export class CanPage {
   });
 
   /**
-   * ローカル `.timeline.json` が隣接 `.canlog` サイドカーを持つため単体ファイル選択では
-   * 全フレームを読み込めていない状態（特にインライン `can_frames` が空の場合）。
+   * ローカル `.timeline.json` が外部 `.canlog` サイドカーを宣言しているときのインラインプレビュー情報。
+   * 単体ファイル選択では隣接 `.canlog` ファイルの有無や内容を参照できないため、常にプレビュー表示であることを明示する。
    */
   protected readonly localSidecarUnread = computed<{
+    readonly kind: 'empty' | 'partial' | 'preview';
     readonly totalFrames: number;
     readonly retainedFrames: number;
     readonly inlineFrames: number;
@@ -628,11 +629,22 @@ export class CanPage {
     }
     const model = this.replayModel();
     if (!model || model.canLog === null) return null;
-    if (model.frames.length >= model.canLog.retainedFrames) return null;
+    const inlineFrames = model.frames.length;
+    const totalFrames = model.canLog.totalFrames;
+    const retainedFrames = model.canLog.retainedFrames;
+    const kind: 'empty' | 'partial' | 'preview' =
+      inlineFrames === 0 && totalFrames > 0
+        ? 'empty'
+        : inlineFrames < retainedFrames ||
+            inlineFrames < totalFrames ||
+            model.canLog.droppedFrames > 0
+          ? 'partial'
+          : 'preview';
     return {
-      totalFrames: model.canLog.totalFrames,
-      retainedFrames: model.canLog.retainedFrames,
-      inlineFrames: model.frames.length,
+      kind,
+      totalFrames,
+      retainedFrames,
+      inlineFrames,
     };
   });
 

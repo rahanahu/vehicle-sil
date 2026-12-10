@@ -42,10 +42,12 @@ enum class FaultEndReason : std::uint8_t
 [[nodiscard]] std::optional<FaultEndReason> fault_end_reason_named(std::string_view name) noexcept;
 
 /// Per-rule drop counters reported by the fault injector.
+/// std::nullopt indicates the placement does not measure that counter (e.g., ecu_gate),
+/// distinct from a measured 0.
 struct FaultDropCounts
 {
-    std::uint64_t tx_canceled = 0;
-    std::uint64_t rx_suppressed = 0;
+    std::optional<std::uint64_t> tx_canceled = 0;
+    std::optional<std::uint64_t> rx_suppressed = 0;
 
     friend bool operator==(const FaultDropCounts&, const FaultDropCounts&) = default;
 };

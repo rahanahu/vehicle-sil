@@ -462,6 +462,10 @@
       "source": "TX キャンセル: {$INTERPOLATION} / RX 抑止: {$INTERPOLATION_1}",
       "target": "TX canceled: {$INTERPOLATION} / RX suppressed: {$INTERPOLATION_1}"
     },
+    "canFaultDropUnmeasured": {
+      "source": "未計測",
+      "target": "unmeasured"
+    },
     "canFaultPlacementEcuGate": {
       "source": "ECU ゲート (ecu_gate)",
       "target": "ECU gate (ecu_gate)"
@@ -1275,12 +1279,16 @@
       "target": " CAN recording was enabled, but 0 CAN frames were recorded. "
     },
     "canBannerLocalSidecarEmpty": {
-      "source": " このタイムラインには隣接する {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} ファイルに {$INTERPOLATION} 件の CAN フレームが記録されていますが、ブラウザの単体ファイル選択では {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} サイドカーを読み込めません。サーバー上の録画リプレイ、または CLI （{$START_TAG_CODE}vehicle_sil_control timeline can{$CLOSE_TAG_CODE}）を使用してください。 ",
-      "target": " This timeline records {$INTERPOLATION} CAN frames in its sibling {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} file, but single-file browser open cannot read the {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} sidecar. Open a server-hosted replay or use the CLI ({$START_TAG_CODE}vehicle_sil_control timeline can{$CLOSE_TAG_CODE}). "
+      "source": " インラインプレビューは 0 件です: このタイムラインは外部 {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} に全 {$INTERPOLATION} 件の CAN フレームを宣言していますが、ブラウザの単体ファイル選択では隣接する {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} ファイルの有無や内容を参照できません。サーバー上の録画リプレイ、または CLI（{$START_TAG_CODE}vehicle_sil_control timeline can{$CLOSE_TAG_CODE}）を使用してください。 ",
+      "target": " Inline preview is empty: this timeline declares {$INTERPOLATION} CAN frames in an external {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} file, and single-file browser open cannot inspect sibling {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} files. Open a server-hosted replay or use the CLI ({$START_TAG_CODE}vehicle_sil_control timeline can{$CLOSE_TAG_CODE}). "
     },
     "canBannerLocalSidecarPartial": {
-      "source": " このタイムラインの全 {$INTERPOLATION} 件の CAN フレームは隣接する {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} ファイルに保存されています。ブラウザの単体ファイル選択では {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} サイドカーを読み込めないため、インライン収録分の {$INTERPOLATION_1} 件のみを表示しています。 ",
-      "target": " All {$INTERPOLATION} CAN frames for this timeline are stored in its sibling {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} file. Because single-file browser open cannot read the {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} sidecar, only {$INTERPOLATION_1} inline preview frames are shown. "
+      "source": " インラインプレビュー表示: このタイムラインは外部 {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} に全 {$INTERPOLATION} 件の CAN フレームを宣言しています。ブラウザの単体ファイル選択では隣接する {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} ファイルの有無や内容を参照できないため、JSON 内インライン収録分の {$INTERPOLATION_1} 件のみを表示しています。 ",
+      "target": " Inline preview only: this timeline declares {$INTERPOLATION} CAN frames in an external {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} file. Single-file browser open cannot inspect sibling {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} files, so only {$INTERPOLATION_1} inline preview frames from this JSON are shown. "
+    },
+    "canBannerLocalSidecarPreview": {
+      "source": " インラインプレビュー表示（{$INTERPOLATION} 件）: このタイムラインは外部 {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE}（全 {$INTERPOLATION_1} 件）を宣言しています。ブラウザの単体ファイル選択では隣接する {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} ファイルの有無や内容を参照しないため、JSON 内のインライン収録分のみを表示しています。 ",
+      "target": " Inline preview ({$INTERPOLATION} frames): this timeline declares an external {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} ({$INTERPOLATION_1} total). Single-file browser open does not inspect sibling {$START_TAG_CODE}.canlog{$CLOSE_TAG_CODE} files, so only inline JSON frames are shown. "
     },
     "5552030229163557295": {
       "source": " 表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU が受信・処理したことを示すものではありません。 ",

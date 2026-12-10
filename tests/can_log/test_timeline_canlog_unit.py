@@ -423,11 +423,40 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
                     tl_corrupt.can_frames()
 
             # Missing sidecar (must not expose raw FileNotFoundError as __cause__)
+            # CAN-requiring CLI operations detect the missing .canlog, while non-CAN variable/event queries keep working.
             canlog_path.unlink()
             with Timeline.load(tl_path) as tl_missing:
                 with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar") as cm:
                     tl_missing.can_frames()
                 self.assertIsNone(cm.exception.__cause__)
+                self.assertEqual(tl_missing.stats()["total"], 0)
+                self.assertEqual(tl_missing.events()["total"], 0)
+                self.assertEqual(tl_missing.window(from_ms=0, to_ms=100, include_can=False)["series"], [])
+
+            proc_missing_can = self._run_cli_s("timeline", "can", str(tl_path), real=True)
+            self.assertNotEqual(proc_missing_can.returncode, 0)
+            self.assertIn("missing sibling CAN log sidecar", proc_missing_can.stderr)
+
+            proc_missing_j1939 = self._run_cli_s("timeline", "j1939", str(tl_path), real=True)
+            self.assertNotEqual(proc_missing_j1939.returncode, 0)
+            self.assertIn("missing sibling CAN log sidecar", proc_missing_j1939.stderr)
+
+            proc_missing_stats = self._run_cli_s("timeline", "stats", str(tl_path), real=True)
+            self.assertEqual(proc_missing_stats.returncode, 0, proc_missing_stats.stderr)
+
+            proc_missing_events = self._run_cli_s("timeline", "events", str(tl_path), real=True)
+            self.assertEqual(proc_missing_events.returncode, 0, proc_missing_events.stderr)
+
+            proc_missing_win_nocan = self._run_cli_s(
+                "timeline", "window", str(tl_path), "--from-ms", "0", "--to-ms", "100", real=True
+            )
+            self.assertEqual(proc_missing_win_nocan.returncode, 0, proc_missing_win_nocan.stderr)
+
+            proc_missing_win_can = self._run_cli_s(
+                "timeline", "window", str(tl_path), "--from-ms", "0", "--to-ms", "100", "--can", real=True
+            )
+            self.assertNotEqual(proc_missing_win_can.returncode, 0)
+            self.assertIn("missing sibling CAN log sidecar", proc_missing_win_can.stderr)
 
     def test_mixed_canlog_and_inline_timeline_diff_over_256_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

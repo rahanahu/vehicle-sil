@@ -833,6 +833,28 @@ export function faultEffectiveText(fault: VehicleSilTimelineFault, tr: Translato
   });
 }
 
+/** Formatted drop counts for table cells and aria labels (`Unmeasured` / `未計測` when unmeasured). */
+export function faultDropsText(fault: VehicleSilTimelineFault, tr: Translator = t): string {
+  const { txCanceled, rxSuppressed } = fault.dropCounts;
+  if (txCanceled === null && rxSuppressed === null) {
+    return tr('faults.dropsUnmeasured');
+  }
+  const unmeasured = tr('faults.dropsUnmeasuredShort');
+  return tr('faults.drops', {
+    tx: txCanceled === null ? unmeasured : txCanceled,
+    rx: rxSuppressed === null ? unmeasured : rxSuppressed,
+  });
+}
+
+/** Formatted drop counts for single-line readouts and tooltips where no column heading is shown. */
+export function faultDropsReadoutText(fault: VehicleSilTimelineFault, tr: Translator = t): string {
+  const { txCanceled, rxSuppressed } = fault.dropCounts;
+  if (txCanceled === null && rxSuppressed === null) {
+    return tr('faults.dropsReadoutUnmeasured');
+  }
+  return faultDropsText(fault, tr);
+}
+
 /** Formatted single-line hover/focus readout for an applied or unapplied fault. */
 export function faultReadoutText(fault: VehicleSilTimelineFault, tr: Translator = t): string {
   return tr('faults.readout', {
@@ -841,10 +863,7 @@ export function faultReadoutText(fault: VehicleSilTimelineFault, tr: Translator 
     target: faultTargetLabel(fault),
     direction: faultDirectionWord(fault.direction, tr),
     window: faultEffectiveText(fault, tr),
-    drops: tr('faults.drops', {
-      tx: fault.dropCounts.txCanceled,
-      rx: fault.dropCounts.rxSuppressed,
-    }),
+    drops: faultDropsReadoutText(fault, tr),
     reason: faultEndReasonWord(fault.endReason, tr),
   });
 }
@@ -861,10 +880,7 @@ export function faultAriaLabel(fault: VehicleSilTimelineFault, tr: Translator = 
     target: faultTargetLabel(fault),
     direction: faultDirectionWord(fault.direction, tr),
     window: faultEffectiveText(fault, tr),
-    drops: tr('faults.drops', {
-      tx: fault.dropCounts.txCanceled,
-      rx: fault.dropCounts.rxSuppressed,
-    }),
+    drops: faultDropsText(fault, tr),
     reason: faultEndReasonWord(fault.endReason, tr),
   });
 }

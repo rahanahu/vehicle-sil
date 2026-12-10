@@ -130,10 +130,29 @@ export interface VehicleSilTimelineFocusOptions {
 /** Bus kind of a faulted network. */
 export type TimelineNetworkKind = 'can' | 'lin' | 'ethernet';
 
-/** Drop counts reported for a selective CAN fault rule. */
+/** ECU event recording state determined from timeline metadata (`unknown` for legacy timelines without recording metadata). */
+export type TimelineEventsRecording = 'enabled' | 'disabled' | 'unknown';
+
+/** Metadata for a declared external binary `.canlog` sidecar in `timeline.can_log`. */
+export interface VehicleSilTimelineCanLogMeta {
+  format: number;
+  maxBytes: number;
+  totalFrames: number;
+  retainedFrames: number;
+  droppedFrames: number;
+  untimedDropped: number;
+  oldestSeq: number;
+  latestSeq: number;
+  oldestMs: number | null;
+  latestMs: number | null;
+  bytes: number | null;
+  sha256: string | null;
+}
+
+/** Drop counts reported for a selective communication fault (`null` when unmeasured, e.g., `ecu_gate`). */
 export interface VehicleSilTimelineFaultDropCounts {
-  txCanceled: number;
-  rxSuppressed: number;
+  txCanceled: number | null;
+  rxSuppressed: number | null;
 }
 
 /** Parsed selective communication fault telemetry entry in `TimelineModel`, `load`, and `opencan` events. */
@@ -181,8 +200,12 @@ export interface VehicleSilTimelineLoadDetail {
   stepCount: number;
   /** Number of recorded virtual-time ECU events in the loaded timeline. */
   eventCount: number;
+  /** ECU event recording state (`'enabled' | 'disabled' | 'unknown'`). */
+  eventsRecording: TimelineEventsRecording;
   /** Number of recorded virtual-time CAN frames in the loaded timeline. */
   canFrameCount: number;
+  /** Declared external `.canlog` sidecar metadata, or `null` when absent. */
+  canLog: VehicleSilTimelineCanLogMeta | null;
   /** Failure summary when the scenario failed, else null. */
   failure: VehicleSilTimelineLoadFailure | null;
   /** Variables present in the timeline with failure-relevance and activity flags. */
@@ -656,10 +679,10 @@ export interface TimelineDocumentCanFrame {
   fd?: boolean;
 }
 
-/** Serialized drop counts inside a timeline fault entry. */
+/** Serialized drop counts inside a timeline fault entry (`null` when unmeasured). */
 export interface TimelineDocumentFaultDropCounts {
-  tx_canceled?: number;
-  rx_suppressed?: number;
+  tx_canceled?: number | null;
+  rx_suppressed?: number | null;
 }
 
 /** Serialized selective communication fault telemetry entry in a timeline document. */
@@ -715,8 +738,10 @@ export interface TimelineDocument {
   series: TimelineDocumentSeries[];
   findings?: TimelineFinding[];
   limits?: TimelineDocumentLimits;
+  recording?: { events?: boolean; [key: string]: unknown } | null;
   events?: TimelineDocumentEcuEvent[];
   can_frames?: TimelineDocumentCanFrame[];
+  can_log?: Record<string, unknown> | null;
   faults?: TimelineDocumentFault[];
   [key: string]: unknown;
 }
@@ -981,8 +1006,10 @@ export interface TimelineModel {
   events: TimelineEcuEvent[];
   eventGroups: TimelineEcuEventGroup[];
   eventsDropped: TimelineDroppedEvents[];
+  eventsRecording: TimelineEventsRecording;
   canFrames: TimelineCanFrame[];
   canDropped: TimelineDroppedCan[];
+  canLog: VehicleSilTimelineCanLogMeta | null;
   faults: VehicleSilTimelineFault[];
   late: boolean;
   domain: TimelineView;

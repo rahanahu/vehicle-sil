@@ -349,21 +349,32 @@
           CAN 記録は有効でしたが、記録された CAN フレームは 0 件です。
         </p>
       } @else if (localSidecarUnread(); as sidecar) {
-        <p class="pad mb2 banner t-err" role="alert" data-testid="can-banner-local-sidecar">
-          @if (sidecar.inlineFrames === 0) {
+        <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-local-sidecar">
+          @if (sidecar.kind === 'empty') {
             <ng-container i18n="@@canBannerLocalSidecarEmpty">
-              このタイムラインには隣接する <code>.canlog</code> ファイルに
+              インラインプレビューは 0 件です: このタイムラインは外部 <code>.canlog</code> に全
               {{ sidecar.totalFrames }}
-              件の CAN フレームが記録されていますが、ブラウザの単体ファイル選択では
-              <code>.canlog</code> サイドカーを読み込めません。サーバー上の録画リプレイ、または CLI
-              （<code>vehicle_sil_control timeline can</code>）を使用してください。
+              件の CAN フレームを宣言していますが、ブラウザの単体ファイル選択では隣接する
+              <code>.canlog</code>
+              ファイルの有無や内容を参照できません。サーバー上の録画リプレイ、または CLI（<code
+                >vehicle_sil_control timeline can</code
+              >）を使用してください。
+            </ng-container>
+          } @else if (sidecar.kind === 'partial') {
+            <ng-container i18n="@@canBannerLocalSidecarPartial">
+              インラインプレビュー表示: このタイムラインは外部 <code>.canlog</code> に全
+              {{ sidecar.totalFrames }}
+              件の CAN フレームを宣言しています。ブラウザの単体ファイル選択では隣接する
+              <code>.canlog</code> ファイルの有無や内容を参照できないため、JSON 内インライン収録分の
+              {{ sidecar.inlineFrames }} 件のみを表示しています。
             </ng-container>
           } @else {
-            <ng-container i18n="@@canBannerLocalSidecarPartial">
-              このタイムラインの全 {{ sidecar.totalFrames }} 件の CAN フレームは隣接する
-              <code>.canlog</code> ファイルに保存されています。ブラウザの単体ファイル選択では
-              <code>.canlog</code> サイドカーを読み込めないため、インライン収録分の
-              {{ sidecar.inlineFrames }} 件のみを表示しています。
+            <ng-container i18n="@@canBannerLocalSidecarPreview">
+              インラインプレビュー表示（{{ sidecar.inlineFrames }} 件）: このタイムラインは外部
+              <code>.canlog</code>（全
+              {{ sidecar.totalFrames }} 件）を宣言しています。ブラウザの単体ファイル選択では隣接する
+              <code>.canlog</code> ファイルの有無や内容を参照しないため、JSON
+              内のインライン収録分のみを表示しています。
             </ng-container>
           }
         </p>
