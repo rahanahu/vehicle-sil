@@ -224,6 +224,7 @@ def _check_path_lines(tmp: Path) -> None:
     mod = _load_get_tools_module(GET_TOOLS)
     win_target = PureWindowsPath(f"D:\\tools\\{WINDOWS}")
     win_current = PureWindowsPath("D:\\tools\\current")
+    win_bin_str = str(win_current / "bin")
     win_py_str = str(win_current / "python")
     out = io.StringIO()
     with (
@@ -233,7 +234,7 @@ def _check_path_lines(tmp: Path) -> None:
     ):
         mod.report(win_target, "windows-x86_64", "unpacked", current=win_current, current_is_link=True)
     win_out = out.getvalue()
-    check(f'set "PATH={win_current / "bin"};%PATH%"' in win_out
+    check(f'set "PATH={win_bin_str};%PATH%"' in win_out
           and f'set "PYTHONPATH={win_py_str};%PYTHONPATH%"' in win_out
           and f'"{win_py_str};$env:PYTHONPATH"' in win_out,
           f"Windows native backslash report under os.name=nt, MSYSTEM unset: {win_out}")
@@ -247,7 +248,7 @@ def _check_path_lines(tmp: Path) -> None:
         mod.report(win_target, "windows-x86_64", "unpacked", current=win_current, current_is_link=True)
     msys_out = out_msys.getvalue()
     check('export PYTHONPATH="D:/tools/current/python${PYTHONPATH:+;$PYTHONPATH}"' in msys_out
-          and "cygpath -u 'D:\\tools\\current\\bin'" in msys_out,
+          and f"cygpath -u '{win_bin_str}'" in msys_out,
           f"Windows MSYS2 report under os.name=nt, MSYSTEM=UCRT64: {msys_out}")
 
 
