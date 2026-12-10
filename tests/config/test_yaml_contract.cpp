@@ -231,14 +231,8 @@ TEST_CASE(yaml_contract_directives_and_document_markers)
     CHECK(declared.root->find("c")->as_bool() == undeclared.root->find("c")->as_bool());
     CHECK(with_comment.root->find("a")->as_int64() == 10);
 
-    // Rejected directives
-    CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.1\n---\na: 1\n"), "yaml-version"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.3\n---\na: 1\n"), "yaml-version"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.2\n%YAML 1.2\n---\na: 1\n"), "yaml-version"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.2\na: 1\n"), "yaml-version"));
+    // Directives rejected beyond corpus.json (dir-yaml-11/13/duplicate/missing/unknown, tag-directive):
     CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.2\n"), "yaml-version"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("%TAG !e! tag:example.com,2000:app/\n---\na: 1\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("%FOO bar\n---\na: 1\n"), "yaml-version"));
     CHECK(has_error_code(parse_yaml_contract_yaml("---\n%YAML 1.1\n"), "yaml-version"));
     CHECK(has_error_code(parse_yaml_contract_yaml("a: 1\n...\n...\n"), "yaml-syntax"));
     CHECK(has_error_code(parse_yaml_contract_yaml("---\na: 1\n...\n...\n"), "yaml-syntax"));
@@ -253,14 +247,9 @@ TEST_CASE(yaml_contract_directives_and_document_markers)
     CHECK(parse_yaml_contract_yaml("---\n").root->is_null());
     CHECK(parse_yaml_contract_yaml("---\n...\n").ok());
     CHECK(parse_yaml_contract_yaml("a: 1\n...\n").ok());
-    CHECK(parse_yaml_contract_yaml("---\na: 1\n...\n").ok());
 
-    // Multiple documents (including empty trailing --- and second {} / null) must all be rejected
-    CHECK(!parse_yaml_contract_yaml("a: 1\n---\n").ok());
+    // Multi-document / trailing-marker edge cases beyond corpus.json (doc-second-*):
     CHECK(!parse_yaml_contract_yaml("---\na: 1\n---\n").ok());
-    CHECK(!parse_yaml_contract_yaml("a: 1\n---\n{}\n").ok());
-    CHECK(!parse_yaml_contract_yaml("a: 1\n---\nnull\n").ok());
-    CHECK(!parse_yaml_contract_yaml("a: 1\n---\nb: 2\n").ok());
     CHECK(!parse_yaml_contract_yaml("---\n---\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: 1\n...\n---\n").ok());
     CHECK(!parse_yaml_contract_yaml("a: 1\n...\nb: 2\n").ok());
@@ -319,19 +308,13 @@ TEST_CASE(yaml_contract_rejects_anchors_aliases_merge_and_explicit_tags)
     CHECK(has_error_code(parse_yaml_contract_yaml("a: &anc 1\nb: *anc\n"), "yaml-syntax"));
     CHECK(has_error_code(parse_yaml_contract_yaml("&root\na: 1\n"), "yaml-syntax"));
 
-    // Merge key '<<' reserved as a key (plain and quoted), allowed as a value
-    CHECK(has_error_code(parse_yaml_contract_yaml("<<: {a: 1}\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("\"<<\": 1\n"), "yaml-syntax"));
+    // Merge key '<<' as a value is allowed (key rejection is in corpus.json: merge-key-*).
     const auto val_shift = parse_yaml_contract_yaml("op: <<\nop2: \"<<\"\n");
     CHECK(val_shift.ok());
     CHECK(val_shift.root->find("op")->as_string() == "<<");
     CHECK(val_shift.root->find("op2")->as_string() == "<<");
 
-    // Explicit tags on values, keys, and containers
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: ! 123\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: !!str 123\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: !!int 10\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: !local foo\n"), "yaml-syntax"));
+    // Explicit tags on keys and containers (scalar tags are in corpus.json: tag-*).
     CHECK(has_error_code(parse_yaml_contract_yaml("!!str a: 1\n"), "yaml-syntax"));
     CHECK(has_error_code(parse_yaml_contract_yaml("a: !custom {x: 1}\n"), "yaml-syntax"));
     CHECK(has_error_code(parse_yaml_contract_yaml("a: !seq [1, 2]\n"), "yaml-syntax"));
@@ -843,19 +826,14 @@ TEST_CASE(yaml_contract_optional_resource_budgets)
 
 TEST_CASE(yaml_contract_parity_reserved_indicators_adjacent_comment_and_markers)
 {
-    // 1. Plain scalars starting with YAML 1.2 reserved/indicator chars (%, @, `, ,, ], })
-    //    must be rejected in both block and flow contexts.
+    // Edge controls beyond corpus.json (plain-leading-*, quoted-scalar-adjacent-hash-*,
+    // indented-doc-end-marker-rejected, doc-start-same-line-*, block-map-same-line-*):
+
+    // 1. Additional reserved-indicator positions and valid non-leading/flow-quoted controls.
     for (std::string_view bad : {
-             std::string_view("unit: %\n"),
-             std::string_view("{unit: %}\n"),
              std::string_view("v: %foo\n"),
-             std::string_view("v: @todo\n"),
              std::string_view("{v: @todo}\n"),
-             std::string_view("v: `code\n"),
              std::string_view("{v: `code}\n"),
-             std::string_view("v: ,foo\n"),
-             std::string_view("v: ]foo\n"),
-             std::string_view("v: }foo\n"),
              std::string_view("@key: 1\n"),
          })
     {
@@ -863,13 +841,7 @@ TEST_CASE(yaml_contract_parity_reserved_indicators_adjacent_comment_and_markers)
         CHECK(!r.ok());
         CHECK(has_error_code(r, "yaml-syntax"));
     }
-
-    // Valid controls: quoted indicator and non-leading '%'.
     {
-        const auto quoted_pct = parse_yaml_contract_yaml("unit: \"%\"\n");
-        CHECK(quoted_pct.ok());
-        CHECK(quoted_pct.root->find("unit")->as_string() == "%");
-
         const auto flow_quoted_pct = parse_yaml_contract_yaml("{unit: \"%\"}\n");
         CHECK(flow_quoted_pct.ok());
         CHECK(flow_quoted_pct.root->find("unit")->as_string() == "%");
@@ -879,74 +851,47 @@ TEST_CASE(yaml_contract_parity_reserved_indicators_adjacent_comment_and_markers)
         CHECK(mid_pct.root->find("unit")->as_string() == "100%");
     }
 
-    // 2. Quoted scalar immediately followed by '#' comment without whitespace is rejected;
-    //    spaced '#' comment is accepted.
-    CHECK(has_error_code(parse_yaml_contract_yaml("unit: \"rpm\"#speed\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("unit: 'rpm'#speed\n"), "yaml-syntax"));
+    // 2. Indented '...' after sequences/flow/doc-end is rejected; plain continuation ("1 ...")
+    //    and block scalar indented '...' remain valid.
+    for (std::string_view bad : {
+             std::string_view("a: \"hello\"\n  ... # trailing\n"),
+             std::string_view("a: [1]\n  ...\n"),
+             std::string_view("a:\n  - 1\n  ...\n"),
+             std::string_view("a: 1\n...\n  ...\n"),
+             std::string_view("vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n  ...\n"),
+         })
     {
-        const auto ok_comment = parse_yaml_contract_yaml("unit: \"rpm\" #speed\n");
-        CHECK(ok_comment.ok());
-        CHECK(ok_comment.root->find("unit")->as_string() == "rpm");
+        CHECK(has_error_code(parse_yaml_contract_yaml(bad), "yaml-syntax"));
     }
-
-    // 3. Indented '...' document-end marker is rejected; column-1 '...', indented '...' continuing
-    //    a plain scalar ("1 ..."), and indented '...' inside a block scalar match YAML 1.2 / PyYAML.
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: \"hello\"\n  ...\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: \"hello\"\n  ... # trailing\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: [1]\n  ...\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("a:\n  - 1\n  ...\n"), "yaml-syntax"));
-    CHECK(has_error_code(parse_yaml_contract_yaml("a: 1\n...\n  ...\n"), "yaml-syntax"));
-    CHECK(has_error_code(
-        parse_yaml_contract_yaml("vehicle_sil_codec: 1\nmessages:\n  - name: M\n    can_id: 1\n  ...\n"),
-        "yaml-syntax"));
     {
         const auto ok_plain_cont = parse_yaml_contract_yaml("a: 1\n  ...\n");
         CHECK(ok_plain_cont.ok());
         CHECK(ok_plain_cont.root->find("a")->as_string() == "1 ...");
-
-        const auto ok_doc_end = parse_yaml_contract_yaml("a: 1\n...\n");
-        CHECK(ok_doc_end.ok());
-        CHECK(ok_doc_end.root->find("a")->as_int64() == std::int64_t{1});
 
         const auto ok_block_dots = parse_yaml_contract_yaml("a: |\n  hello\n  ...\n");
         CHECK(ok_block_dots.ok());
         CHECK(ok_block_dots.root->find("a")->as_string() == "hello\n...\n");
     }
 
-    // 4. '---' same-line block mapping / sequence is rejected; next-line block mapping,
-    //    same-line comment, same-line flow mapping, and same-line scalar remain valid.
-    CHECK(has_error_code(parse_yaml_contract_yaml("--- vehicle_sil_codec: 1\n"), "yaml-syntax"));
+    // 3. '---' same-line sequence/directive errors and comment/scalar controls.
     CHECK(has_error_code(parse_yaml_contract_yaml("%YAML 1.2\n--- vehicle_sil_codec: 1\n"), "yaml-syntax"));
     CHECK(has_error_code(parse_yaml_contract_yaml("--- - item\n"), "yaml-syntax"));
     {
-        const auto ok_next = parse_yaml_contract_yaml("---\nvehicle_sil_codec: 1\n");
-        CHECK(ok_next.ok());
-        CHECK(ok_next.root->find("vehicle_sil_codec")->as_int64() == std::int64_t{1});
-
         const auto ok_comment = parse_yaml_contract_yaml("--- # header\nvehicle_sil_codec: 1\n");
         CHECK(ok_comment.ok());
         CHECK(ok_comment.root->find("vehicle_sil_codec")->as_int64() == std::int64_t{1});
-
-        const auto ok_flow = parse_yaml_contract_yaml("--- {vehicle_sil_codec: 1}\n");
-        CHECK(ok_flow.ok());
-        CHECK(ok_flow.root->find("vehicle_sil_codec")->as_int64() == std::int64_t{1});
 
         const auto ok_scalar = parse_yaml_contract_yaml("--- \"a: b\"\n");
         CHECK(ok_scalar.ok());
         CHECK(ok_scalar.root->as_string() == "a: b");
     }
 
-    // 5. Block mapping entry on the same line as an outer mapping key (`a: ? foo`, `a: foo: bar`, etc.)
-    //    is invalid YAML 1.2 (and explicit '?' keys are forbidden); must fail with yaml-syntax.
+    // 4. Additional same-line block mapping rejections and valid controls.
     for (std::string_view bad_same_line_map : {
-             std::string_view("a: ? foo\n"),
              std::string_view("a: ?\n"),
              std::string_view("a: ? 1\n"),
              std::string_view("a: : foo\n"),
              std::string_view("a: :\n"),
-             std::string_view("a: foo: bar\n"),
-             std::string_view("a: foo:\n"),
-             std::string_view("a:\n  b: ? foo\n"),
              std::string_view("a:\n  - b: ? foo\n"),
          })
     {
@@ -954,8 +899,6 @@ TEST_CASE(yaml_contract_parity_reserved_indicators_adjacent_comment_and_markers)
         CHECK(!r.ok());
         CHECK(has_error_code(r, "yaml-syntax"));
     }
-    // Valid controls: next-line block mapping, comment after colon, flow mapping, compact sequence mapping,
-    // quoted "? foo", and non-indicator plain "?foo".
     {
         const auto ok_next_map = parse_yaml_contract_yaml("a:\n  b: 1\n");
         CHECK(ok_next_map.ok());
@@ -972,10 +915,6 @@ TEST_CASE(yaml_contract_parity_reserved_indicators_adjacent_comment_and_markers)
         const auto ok_seq_map = parse_yaml_contract_yaml("a:\n  - b: 1\n");
         CHECK(ok_seq_map.ok());
         CHECK(ok_seq_map.root->find("a")->sequence_items[0]->find("b")->as_int64() == std::int64_t{1});
-
-        const auto ok_quoted_q = parse_yaml_contract_yaml("a: \"? foo\"\n");
-        CHECK(ok_quoted_q.ok());
-        CHECK(ok_quoted_q.root->find("a")->as_string() == "? foo");
 
         const auto ok_plain_q = parse_yaml_contract_yaml("a: ?foo\n");
         CHECK(ok_plain_q.ok());
