@@ -10,10 +10,11 @@ vehicle_sil_add_harness_tests(vehicle_sil_unit_tests
 add_test(NAME unit.timeout_scale_cmake
          COMMAND ${CMAKE_COMMAND} -DHELPER=${PROJECT_SOURCE_DIR}/cmake/VehicleSilTestHelpers.cmake
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/test_timeout_scale_cmake.cmake)
-set_tests_properties(unit.timeout_scale_cmake PROPERTIES LABELS "unit" TIMEOUT 60)
+_vehicle_sil_scaled_ctest_timeout(_unit_check_timeout 60)
+set_tests_properties(unit.timeout_scale_cmake PROPERTIES LABELS "unit" TIMEOUT ${_unit_check_timeout})
 
 if(VEHICLE_SIL_J1939_CODEGEN_PYTHON)
   add_test(NAME unit.timeout_scale_python
            COMMAND "${VEHICLE_SIL_J1939_CODEGEN_PYTHON}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_timeout_scale.py")
-  set_tests_properties(unit.timeout_scale_python PROPERTIES LABELS "unit;python" TIMEOUT 60)
+  set_tests_properties(unit.timeout_scale_python PROPERTIES LABELS "unit;python" TIMEOUT ${_unit_check_timeout})
 endif()

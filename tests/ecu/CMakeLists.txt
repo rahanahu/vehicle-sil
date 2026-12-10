@@ -28,9 +28,10 @@ add_test(NAME ecu.boundary_check_allows_a_listed_unresolved_include
          COMMAND ${CMAKE_COMMAND} -DDIR=${CMAKE_CURRENT_SOURCE_DIR}/boundary_fixtures/unresolved
                  -DALLOW_UNRESOLVED=vehicle_sil/nowhere/missing.hpp
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckNoSilKit.cmake)
+_vehicle_sil_scaled_ctest_timeout(_ecu_check_timeout 60)
 set_tests_properties(ecu.no_silkit_boundary ecu.simulation_headers_boundary ecu.boundary_check_rejects_a_peer_include
                      ecu.boundary_check_rejects_an_unresolved_include ecu.boundary_check_allows_a_listed_unresolved_include
-                     PROPERTIES LABELS "unit;ecu" TIMEOUT 60)
+                     PROPERTIES LABELS "unit;ecu" TIMEOUT ${_ecu_check_timeout})
 set_tests_properties(ecu.boundary_check_rejects_an_unresolved_include PROPERTIES
                      PASS_REGULAR_EXPRESSION "fixture\\.hpp: vehicle_sil/nowhere/missing\\.hpp \\(not found")
 # CMake wraps the first line of the message; match the indented line that names the chain.
