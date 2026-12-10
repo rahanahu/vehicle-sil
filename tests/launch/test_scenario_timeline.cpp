@@ -3974,3 +3974,69 @@ TEST_CASE(timeline_emits_authoritative_scenario_failed_at_ms)
         CHECK(preJson.find("failed_at_ms") == std::string::npos);
     }
 }
+
+TEST_CASE(timeline_json_emits_availability_watch_failure_series_and_limits_only_when_used)
+{
+    // Non-availability scenario omits all availability keys from watch, failure, series, and limits.
+    {
+        const std::string plain = timeline_of(kHead + "  - at_ms: 0\n    expect: { Body.level: 99 }\n", 10ms);
+        CHECK(plain.find("availability") == std::string::npos);
+    }
+
+    // Availability scenario emits watch.conditions[].availability, failure 5 keys, series[].availability
+    // (including "unknown" and null), and limits.availability_* (including dropped_before_ms: null).
+    ScenarioCatalog cat = catalog();
+    cat[0].describe_availability = true;
+    cat[0].variables[0].reports_availability = true;
+    const Scenario s = read("vehicle_sil_scenario: 2\n"
+                            "steps:\n"
+                            "  - at_ms: 0\n"
+                            "    expect: { Body.level: { availability: active } }\n",
+                            cat);
+    TimelineLimits lim;
+    lim.availability_per_series = 2;
+    lim.availability_total = 2;
+    TimelineRecord rec(s, lim);
+    rec.watch(0, TimelineRecord::Watch{WatchMode::At, at(0ms), std::nullopt});
+    rec.availability(0, at(0ms), control::Availability::Unknown);
+    rec.availability(0, at(10ms), control::Availability::Inactive);
+    rec.availability(0, at(20ms), control::Availability::Active);
+    rec.availability(0, at(30ms), std::nullopt);
+    TimelineFailure fail;
+    TimelineFailedCondition fc{0, std::nullopt, std::nullopt};
+    fc.expected_availability = control::Availability::Active;
+    fc.actual_availability = control::Availability::Unknown;
+    fc.availability_ms = at(0ms);
+    fc.availability_since_ms = at(0ms);
+    fc.availability_reason = AvailabilityReason::Mismatch;
+    fail.conditions.push_back(fc);
+    rec.failed(0, std::move(fail));
+    rec.close(at(5ms)); // trims kept > 5 ms after 0 ms was evicted -> dropped_before_ms == null
+
+    ScenarioRun run = scenario_not_run(s);
+    run.file = "scenario.yaml";
+    run.status = ScenarioStatus::Failed;
+    run.steps[0].status = StepStatus::Failed;
+    run.steps[0].at = at(0ms);
+    run.steps[0].code = "scenario-failed";
+    TimelineInput in;
+    in.file = "simulation.yaml";
+    in.time_step_ms = 10;
+    in.catalog = &cat;
+    in.scenario = &s;
+    in.run = &run;
+    in.record = &rec;
+    const std::string json = format_timeline_json(in);
+    CHECK(json.find("\"availability\": \"active\"") != std::string::npos);
+    CHECK(json.find("\"expected_availability\": \"active\"") != std::string::npos);
+    CHECK(json.find("\"actual_availability\": \"unknown\"") != std::string::npos);
+    CHECK(json.find("\"availability_ms\": 0") != std::string::npos);
+    CHECK(json.find("\"availability_since_ms\": 0") != std::string::npos);
+    CHECK(json.find("\"availability_reason\": \"mismatch\"") != std::string::npos);
+    CHECK(json.find("\"availability\": []") != std::string::npos);
+    CHECK(json.find("\"availability_per_series\": 2") != std::string::npos);
+    CHECK(json.find("\"availability_total\": 2") != std::string::npos);
+    CHECK(json.find("\"availability_dropped\": [") != std::string::npos);
+    CHECK(json.find("\"dropped_from_ms\": 0") != std::string::npos);
+    CHECK(json.find("\"dropped_before_ms\": null") != std::string::npos);
+}
