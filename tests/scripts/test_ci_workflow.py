@@ -408,10 +408,10 @@ class ChangesTruthTable(unittest.TestCase):
         full_pr = '["linux-gcc-debug", "linux-gcc-release", "linux-gcc-static", "linux-gcc-control"]'
         full_main = '["linux-gcc-debug", "linux-gcc-release", "linux-gcc-static", "linux-gcc-control", "linux-clang-asan"]'
         gui_server_filter = r"^schema\."
-        scripts_filter = r"^(scripts|template)\."
-        trace_scripts_filter = r"^(scripts|template)\.|^launch_run\.trace_files$"
-        bench_scripts_filter = r"^(scripts|template)\.|^benchmark\.smoke_determinism$"
-        both_scripts_filter = r"^(scripts|template)\.|^launch_run\.trace_files$|^benchmark\.smoke_determinism$"
+        scripts_filter = r"^(scripts\.|template\.get_tools$)"
+        trace_scripts_filter = r"^(scripts\.|template\.get_tools$)|^launch_run\.trace_files$"
+        bench_scripts_filter = r"^(scripts\.|template\.get_tools$)|^benchmark\.smoke_determinism$"
+        both_scripts_filter = r"^(scripts\.|template\.get_tools$)|^launch_run\.trace_files$|^benchmark\.smoke_determinism$"
 
         def exp(**overrides: str) -> dict[str, str]:
             base = {
@@ -452,8 +452,11 @@ class ChangesTruthTable(unittest.TestCase):
             ("GUI server + C++-tested doc falls back to full debug + control", "pull_request",
              ["gui/server/src/vehicle_sil_gui/server.py", "docs/simulation-config.md"],
              exp(gui="true", gui_server="true", presets=std)),
-            ("pure non-GUI scripts + _package + .agents/scripts fast path", "pull_request",
+            ("pure non-GUI scripts + _package + .agents/scripts fast path (configure-only Windows)", "pull_request",
              ["scripts/package.py", "scripts/_package/version.py", ".agents/scripts/swarm-telemetry.py", "tests/scripts/test_package.py"],
+             exp(windows="true", presets="[]", ctest_filter=scripts_filter)),
+            ("scripts/verify.py escalates to linux-gcc-debug and full Windows build", "pull_request",
+             ["scripts/verify.py", "tests/scripts/test_verify.py"],
              exp(windows="true", presets=debug, ctest_filter=scripts_filter)),
             ("scripts/trace-report.py adds launch_run.trace_files", "pull_request",
              ["scripts/trace-report.py", "tests/scripts/test_trace_report.py"],
@@ -579,7 +582,7 @@ class ChangesTruthTable(unittest.TestCase):
                 self.assertEqual(actuals[rel]["gui_server"], "true", f"{rel} must trigger gui-server")
 
     def test_changes_pairwise_monotonicity_and_filter_consistency(self):
-        # One representative per distinct routing equivalence class (14 classes -> 91 pairs).
+        # One representative per distinct routing equivalence class (16 classes -> 120 pairs).
         reps = [
             "AGENTS.md",                                # pure docs_only
             "docs/simulation-config.md",                # debug_reads_docs
@@ -591,6 +594,8 @@ class ChangesTruthTable(unittest.TestCase):
             "libs/launch/src/run.cpp",                  # pure C++
             "libs/can_codec/src/decoder.cpp",           # gui_reads (non-web)
             "tests/can_log/corpus_prefix_match.json",   # gui_web_reads
+            "scripts/package.py",                       # non_gui_scripts (presets=[])
+            "scripts/verify.py",                        # non_gui_scripts (escalates to debug)
             "scripts/trace-report.py",                  # non_gui_scripts (+ trace filter)
             "scripts/benchmark-vtime.py",               # non_gui_scripts (+ benchmark filter)
             "CMakeLists.txt",                           # build (full=true, not_gui)
@@ -629,6 +634,30 @@ class ChangesTruthTable(unittest.TestCase):
                 self.assertEqual(dab["gui_server"], "true", f"{a} + {b} dropped gui_server under full gui: ab={dab}")
             if dab["tsan"] == "true":
                 self.assertEqual(dab["ctest_filter"], "", f"{a} + {b} set ctest_filter with tsan=true: ab={dab}")
+
+    def test_linux_presets_exclude_python_duplicated_ctests_and_windows_skips_build_for_scripts_only(self):
+        linux_run = next(s for s in JOBS["linux"]["steps"] if s.get("name") == "Configure, build and test")["run"]
+        self.assertIn("--exclude '^(scripts\\.|template\\.get_tools$)'", linux_run)
+        self.assertIn("--exclude '^(scripts\\.|template\\.get_tools$|can_log\\..*python_unit$)'", linux_run)
+        self.assertIn(
+            "--exclude '^(scripts\\.|template\\.get_tools$|schema\\.files_and_launcher$|can_log\\..*python_unit$)'",
+            linux_run,
+        )
+        tsan_run = next(s for s in JOBS["linux-tsan"]["steps"] if s.get("name") == "Configure, build and test")["run"]
+        self.assertIn("--exclude '^(scripts\\.|template\\.get_tools$|schema\\.files_and_launcher$)'", tsan_run)
+        oldest_run = next(
+            s for s in JOBS["linux-oldest-cmake"]["steps"] if s.get("name") == "Configure, build and test"
+        )["run"]
+        self.assertIn(
+            "--exclude '^(scripts\\.|template\\.get_tools$|schema\\.files_and_launcher$|can_log\\..*python_unit$)'",
+            oldest_run,
+        )
+        win_step = next(s for s in JOBS["windows"]["steps"] if s.get("name") == "Configure, build and test")
+        self.assertEqual(win_step["env"]["PRESETS"], "${{ needs.changes.outputs.presets }}")
+        win_run = win_step["run"]
+        self.assertIn("CTEST_FILTER\" = '^(scripts\\.|template\\.get_tools$)' ] && [ \"$PRESETS\" = '[]' ]", win_run)
+        self.assertIn("cmake --preset windows-mingw-release", win_run)
+        self.assertIn("extra+=(--no-build)", win_run)
 
 
 if __name__ == "__main__":
