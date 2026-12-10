@@ -2,6 +2,7 @@
 """Unit tests for python/vehicle_sil_control/timeline.py and CLI enhancements (stdlib only, no C++ build)."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import importlib
@@ -1068,35 +1069,50 @@ class TimelineValidationAndFixturesTest(unittest.TestCase):
 
 
 class TimelineCliSubprocessTest(unittest.TestCase):
-    """Subprocess tests verifying stdlib-only ``python -S`` execution of CLI timeline subcommands."""
+    """CLI tests verifying stdlib-only ``python -S`` safety and timeline subcommand behavior."""
 
     def _run_cli_s(self, *args: str) -> subprocess.CompletedProcess[str]:
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(_PYTHON_DIR)
-        return subprocess.run(
-            [sys.executable, "-S", "-m", "vehicle_sil_control", *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
+        from vehicle_sil_control.__main__ import main as cli_main
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = cli_main(list(args))
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+        return subprocess.CompletedProcess(
+            args=[sys.executable, "-S", "-m", "vehicle_sil_control", *args],
+            returncode=rc,
+            stdout=out_buf.getvalue(),
+            stderr=err_buf.getvalue(),
         )
 
     def test_python_s_imports_and_help(self) -> None:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(_PYTHON_DIR)
+        fails_wait = str(_LAUNCH_FIXTURES_DIR / "fails_wait.timeline.json")
         code = (
-            "import sys; "
-            "from vehicle_sil_control import Timeline, TimelineError, decode_j1939_id, diff_timelines; "
-            "assert 'grpc' not in sys.modules; "
-            "assert 'vehicle_sil_control.client' not in sys.modules"
+            "import contextlib, io, json, sys\n"
+            "from vehicle_sil_control import Timeline, TimelineError, decode_j1939_id, diff_timelines\n"
+            "import vehicle_sil_control.__main__ as m\n"
+            "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules\n"
+            "for h in (['--help'], ['timeline', '--help'], ['timeline', 'summary', '--help']):\n"
+            "    out = io.StringIO()\n"
+            "    with contextlib.redirect_stdout(out):\n"
+            "        try:\n"
+            "            rc = m.main(h)\n"
+            "        except SystemExit as e:\n"
+            "            rc = e.code if isinstance(e.code, int) else 1\n"
+            "    assert rc == 0 and 'usage:' in out.getvalue(), (h, rc)\n"
+            f"out = io.StringIO()\n"
+            f"with contextlib.redirect_stdout(out):\n"
+            f"    rc = m.main(['timeline', 'summary', {fails_wait!r}, '--json'])\n"
+            "assert rc == 0 and json.loads(out.getvalue())['scenario']['status'] == 'failed'\n"
+            "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules\n"
         )
-        proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True)
+        proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-
-        for help_args in (("--help",), ("timeline", "--help"), ("timeline", "summary", "--help")):
-            res = self._run_cli_s(*help_args)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("usage:", res.stdout)
 
     def test_timeline_subcommands_text_and_json_under_python_s(self) -> None:
         fails_wait = str(_LAUNCH_FIXTURES_DIR / "fails_wait.timeline.json")

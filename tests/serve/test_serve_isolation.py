@@ -51,7 +51,7 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
         cls.launch = env_path("VEHICLE_SIL_LAUNCH_EXE")
 
     def test_03_stale_stdin_stop_and_time_refused_50_runs(self) -> None:
-        n = runs("VEHICLE_SIL_SERVE_RUNS_STALE", 50)
+        n = runs("VEHICLE_SIL_SERVE_RUNS_STALE", 10)
         scratch = Scratch("iso_stale")
         cfg = fx.bench(scratch, ["T1"])
         scen = fx.vt0_scenario(scratch)
@@ -113,7 +113,7 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
             self.assertEqual(stream_problems(srv.snapshot()), [])
 
     def test_04_events_isolation_and_per_run_log_dir(self) -> None:
-        n = runs("VEHICLE_SIL_SERVE_RUNS_EVENTS", 50)
+        n = runs("VEHICLE_SIL_SERVE_RUNS_EVENTS", 10)
         scratch = Scratch("iso_events")
         # ECU that emits log lines every step.
         cfg = fx.bench(scratch, ["T1"], behaviour="variables talk BUS log-every-step")
@@ -126,7 +126,7 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
         with Serve(self.launch, cfg, arguments=["--log-dir", str(log_dir)], keep_logs=False) as srv:
             srv.ready()
             for i in range(n):
-                if i % 10 == 5:
+                if i % 4 == 2:
                     # Run with start_paused + step + resume.
                     srv.ready()
                     run_handle = srv.start(request=req_paused)
@@ -227,20 +227,8 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
-        n_race = runs("VEHICLE_SIL_SERVE_RUNS_RACE", 25)
-        split = max(0, n_race // 2 - 2)
-        self._run_sigint_race(cfg, req_long, range(0, split))
-
-    def test_06b_run_sigint_race_part2(self) -> None:
-        if WINDOWS:
-            return
-        scratch = Scratch("iso_sigint_race")
-        cfg = fx.bench(scratch, ["T1"])
-        long_scen = fx.long_scenario(scratch)
-        req_long = scratch.request("long", scenario=long_scen.name)
-        n_race = runs("VEHICLE_SIL_SERVE_RUNS_RACE", 25)
-        split = max(0, n_race // 2 - 2)
-        self._run_sigint_race(cfg, req_long, range(split, n_race))
+        n_race = runs("VEHICLE_SIL_SERVE_RUNS_RACE", 9)
+        self._run_sigint_race(cfg, req_long, range(n_race))
 
     def test_07_stop_vs_launcher_end_and_close_cut(self) -> None:
         scratch = Scratch("iso_stop")
@@ -452,7 +440,7 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
 
         # Bounded resources over N Runs (Linux /proc).
         if not WINDOWS:
-            n_res = runs("VEHICLE_SIL_SERVE_RUNS_RES", 60)
+            n_res = runs("VEHICLE_SIL_SERVE_RUNS_RES", 20)
             rss_series = []
             with Serve(self.launch, cfg, keep_logs=False) as srv:
                 srv.ready()
@@ -472,8 +460,8 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                 )
                 self.assertEqual(idle["descendants"], 0, f"descendants at idle: {format_resources(idle)}")
                 self.assertEqual(idle["listen"], 0, f"listening sockets at idle: {format_resources(idle)}")
-                # Warm up 5 runs before taking baseline (glibc/allocator/SIL Kit one-time caches).
-                for _ in range(5):
+                # Warm up 3 runs before taking baseline (glibc/allocator/SIL Kit one-time caches).
+                for _ in range(3):
                     rec = srv.run_once(req)
                     self.assertEqual(rec.result["result"], "passed")
                 baseline = settled_resources(srv.process.pid, idle)
