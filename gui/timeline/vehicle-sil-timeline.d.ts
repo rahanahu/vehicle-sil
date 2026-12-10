@@ -393,10 +393,29 @@ export interface TimelineDocumentComparison {
   [key: string]: unknown;
 }
 
+/** I/O availability state reported by an ECU or expected by a scenario condition. */
+export type TimelineAvailabilityState = 'active' | 'inactive' | 'unknown';
+
+/** Structured failure reason for an availability condition in `steps[].failure.conditions[]`. */
+export type TimelineAvailabilityReason =
+  | 'mismatch'
+  | 'not_reported'
+  | 'no_sample_yet'
+  | 'no_sample_in_window'
+  | 'no_value_since_availability'
+  | 'disconnected';
+
+/** Serialized availability transition entry in `series[].availability[]`. */
+export interface TimelineDocumentAvailabilityEntry {
+  at_ms: number;
+  state: TimelineAvailabilityState | null;
+}
+
 /** Variable condition inside a serialized step watch block. */
 export interface TimelineDocumentWatchCondition {
   variable: string;
   compare: TimelineDocumentComparison[];
+  availability?: TimelineAvailabilityState;
   [key: string]: unknown;
 }
 
@@ -424,6 +443,11 @@ export interface TimelineDocumentFailedCondition {
   actual?: number | boolean | null;
   value?: number | boolean | null;
   sample_ms?: number | null;
+  expected_availability?: TimelineAvailabilityState;
+  actual_availability?: TimelineAvailabilityState | null;
+  availability_ms?: number | null;
+  availability_since_ms?: number | null;
+  availability_reason?: TimelineAvailabilityReason | null;
   compared?: TimelineDocumentFailedCompared[];
 }
 
@@ -544,6 +568,7 @@ export interface TimelineDocumentSeries {
   first_ms?: number | null;
   last_ms?: number | null;
   samples?: number | null;
+  availability?: TimelineDocumentAvailabilityEntry[];
   [key: string]: unknown;
 }
 
@@ -575,11 +600,23 @@ export interface TimelineDroppedCan {
   dropped_before_ms?: number;
 }
 
+/** Dropped availability transitions summary in `limits.availability_dropped`. */
+export interface TimelineDroppedAvailability {
+  variable: string;
+  dropped: number;
+  dropped_from_ms?: number | null;
+  dropped_before_ms?: number | null;
+  [key: string]: unknown;
+}
+
 /** Recorder limit metadata inside a timeline document. */
 export interface TimelineDocumentLimits {
   dropped?: TimelineDroppedSeries[];
   events_dropped?: TimelineDroppedEvents[];
   can_dropped?: TimelineDroppedCan[];
+  availability_per_series?: number;
+  availability_total?: number;
+  availability_dropped?: TimelineDroppedAvailability[];
   [key: string]: unknown;
 }
 
@@ -695,6 +732,13 @@ export interface TimelineSeriesGap {
   dropped: number;
 }
 
+/** Interval where availability transitions were evicted due to recorder limits (`before: null` = open-ended). */
+export interface TimelineAvailabilityGap {
+  from: number;
+  before: number | null;
+  dropped: number;
+}
+
 /** Columnar time series built for one variable source (`written` or `sampled`). */
 export interface TimelineSeries {
   source: string;
@@ -708,6 +752,7 @@ export interface TimelineSeries {
   firstMs: number | null;
   lastMs: number | null;
   samples: number | null;
+  availability?: TimelineDocumentAvailabilityEntry[] | null;
 }
 
 /** Comparison resolved to a concrete value over one band slice. */
@@ -755,6 +800,7 @@ export interface TimelineWatchBand {
   limit: number | null;
   limitValue: number | null;
   compare: TimelineDocumentComparison[];
+  availability: TimelineAvailabilityState | null;
   dynamic: boolean;
   slices: TimelineBandSlice[];
   status: string;
@@ -777,6 +823,11 @@ export interface TimelineFailureCondition {
   valueText: string | null;
   sampleMs: number | null;
   mode: string | null;
+  expectedAvailability?: TimelineAvailabilityState | null;
+  actualAvailability?: TimelineAvailabilityState | null;
+  availabilityMs?: number | null;
+  availabilitySinceMs?: number | null;
+  availabilityReason?: TimelineAvailabilityReason | null;
   compared?: TimelineFailureCompared[];
 }
 
@@ -852,6 +903,7 @@ export interface TimelineVariable {
     sampled?: TimelineSeriesGap;
     [key: string]: TimelineSeriesGap | undefined;
   };
+  availabilityGaps?: TimelineAvailabilityGap[];
   failing: boolean;
 }
 
@@ -1014,6 +1066,16 @@ export interface TimelineStepConditionDiff {
   readonly afterActual: TimelineScalarValue;
   readonly beforeSampleMs: number | null;
   readonly afterSampleMs: number | null;
+  readonly beforeExpectedAvailability: TimelineAvailabilityState | null;
+  readonly afterExpectedAvailability: TimelineAvailabilityState | null;
+  readonly beforeActualAvailability: TimelineAvailabilityState | null;
+  readonly afterActualAvailability: TimelineAvailabilityState | null;
+  readonly beforeAvailabilityMs: number | null;
+  readonly afterAvailabilityMs: number | null;
+  readonly beforeAvailabilitySinceMs: number | null;
+  readonly afterAvailabilitySinceMs: number | null;
+  readonly beforeAvailabilityReason: TimelineAvailabilityReason | null;
+  readonly afterAvailabilityReason: TimelineAvailabilityReason | null;
   readonly beforeCompared: TimelineDocumentFailedCompared[] | null;
   readonly afterCompared: TimelineDocumentFailedCompared[] | null;
 }
@@ -1115,6 +1177,18 @@ export interface TimelineVariableDiff {
   readonly finalAfter: TimelineScalarValue;
 }
 
+/** I/O availability history divergence reported by `diffTimelines()`. */
+export interface TimelineAvailabilityDiff {
+  readonly variable: string;
+  readonly firstDivergenceMs: number;
+  readonly beforeAtFirst: TimelineAvailabilityState | null;
+  readonly afterAtFirst: TimelineAvailabilityState | null;
+  readonly finalBefore: TimelineAvailabilityState | null;
+  readonly finalAfter: TimelineAvailabilityState | null;
+  readonly transitionsBefore: number;
+  readonly transitionsAfter: number;
+}
+
 /** Event entry inside `TimelineDiffResult.events`. */
 export interface TimelineEventDiffEntry {
   readonly atMs: number;
@@ -1151,6 +1225,12 @@ export interface TimelineDiffResult {
   readonly removedVariables: string[];
   readonly variables: {
     readonly items: TimelineVariableDiff[];
+    readonly total: number;
+    readonly limit: number;
+    readonly truncated: boolean;
+  };
+  readonly availability: {
+    readonly items: TimelineAvailabilityDiff[];
     readonly total: number;
     readonly limit: number;
     readonly truncated: boolean;
@@ -1238,6 +1318,14 @@ export declare function modelMetadata(
   model: TimelineModel,
   file?: string | null,
 ): VehicleSilTimelineLoadDetail;
+
+/** Evaluates piecewise-constant effective I/O availability state at virtual time `atMs` (independent of `lastMs`). */
+export declare function availabilityAt(
+  entries: readonly TimelineDocumentAvailabilityEntry[] | null | undefined,
+  atMs: number,
+  recordedTo: number | null,
+  gaps?: readonly TimelineAvailabilityGap[] | null,
+): TimelineAvailabilityState | null;
 
 /** Evaluates the held value and application state of a series at virtual time `atMs`. */
 export declare function valueAt(

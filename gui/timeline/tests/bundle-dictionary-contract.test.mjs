@@ -44,26 +44,10 @@ test('the one file is what the sources make, gives the same functions and CSS, a
   assert.equal(one.VehicleSilTimelineStyles, undefined);
   // IIFE bundle has no module system: safe for <script src> and inline script tags.
   assert.doesNotMatch(iife, /\brequire\(|module\.exports|\bexport\s|^import\s/m);
-  // Pure ESM bundle for @vehicle-sil/gui-client/timeline exports the named analysis APIs with no CommonJS branching.
+  // The ESM bundle has no CommonJS branching (its named exports are imported and exercised in public-exports-and-attrs).
   const esm = await buildTimelineEsm();
   assert.doesNotMatch(esm, /\brequire\(|module\.exports/);
   assert.match(esm, /\bexport\s*\{/);
-  for (const name of [
-    'readTimeline',
-    'readFaults',
-    'buildModel',
-    'modelMetadata',
-    'valueAt',
-    'isFaultActiveAt',
-    'decodeJ1939Id',
-    'filterCanFrames',
-    'filterEcuEvents',
-    'diffTimelines',
-    'earliestDivergenceMs',
-    'TIMELINE_MESSAGES',
-  ]) {
-    assert.match(esm, new RegExp(`\\b${name}\\b`), `ESM bundle exports ${name}`);
-  }
 });
 
 test('the scripts can be put inline in a page: no closing script tag, no comment opener', () => {

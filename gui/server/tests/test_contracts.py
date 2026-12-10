@@ -1192,13 +1192,22 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
 
 def test_http_error_codes_match_protocol_readme_tables() -> None:
-    readme = (REPOSITORY / "gui" / "protocol" / "README.md").read_text(encoding="utf-8")
-    doc_codes = {
-        code: int(status)
-        for status, code in re.findall(r"^\| (\d{3}) \| `([a-z-]+)` \|", readme, re.MULTILINE)
-    }
+    from conftest import manual_pages
+
     catalog = {code.value: status for code, status in C.HTTP_ERROR_CODES.items()}
-    assert catalog == doc_codes
+    ws_codes = {code.value for code in C.ErrorCode if code.http_status is None}
+    pages = manual_pages("gui/protocol/README.md")
+    assert pages, "expected EN and JA protocol README pages"
+    for page in pages:
+        text = page.read_text(encoding="utf-8")
+        doc_codes = {
+            code: int(status)
+            for status, code in re.findall(r"^\| (\d{3}) \| `([a-z-]+)` \|", text, re.MULTILINE)
+        }
+        assert catalog == doc_codes, f"{page.name} HTTP error table drifted from contracts.HTTP_ERROR_CODES"
+        assert "`no-hello`" not in text, f"{page.name} still documents removed no-hello code"
+        for code in sorted(ws_codes):
+            assert f"`{code}`" in text, f"{page.name} is missing WebSocket/problem error code {code!r}"
 
 
 # ------------------------------------------------------------ Events v4 & subprocess parsers

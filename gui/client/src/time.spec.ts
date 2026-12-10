@@ -4,7 +4,7 @@ import { ClientTime, TimeState } from './time';
 import { Writable } from './values';
 import { FakeHttp } from './testing/fake-http';
 import { FakeSocket, FakeWebSockets } from './testing/fake-web-socket';
-import { httpExamples, webSocketExamples } from './testing/protocol-examples';
+import { httpExample, webSocketExamples } from './testing/protocol-examples';
 
 /** How long the tests wait for the launcher's answer (shorter than in production). */
 const ANSWER_MS = 1000;
@@ -44,7 +44,7 @@ describe('TimeControl', () => {
 
   beforeAll(async () => {
     server = new Map((await webSocketExamples()).map((e) => [e.name, e.server]));
-    app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+    app = httpExample('app').response;
   });
 
   beforeEach(() => {

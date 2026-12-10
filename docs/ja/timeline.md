@@ -50,9 +50,9 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 - 図の下の表に、同じ手順、入力の線、指摘があります。
 - ページは英語か日本語です。アドレスの `?lang=en` か `?lang=ja`、なければブラウザの言語、それもなければ英語です。ファイルとランチャーの名前、値、文は、そのまま出します。
 - Web サーバーから配ったページは、`?src=` でファイルのアドレスを受け取り、任意で同一オリジンの基準ファイルを `?compare=`、初期カーソル時刻を `?at=<ms>` で指定できます（`timeline.html?src=runs/after.timeline.json&compare=runs/before.timeline.json`）。両側の読み込みが完了すると基準波形をゴースト重畳し、`Before → After (Δ)` のカーソル読み取りと `earliestDivergenceMs(diffTimelines(before, after))` による初回乖離マーカーを自動表示します。ローカルの基準ファイルは **基準と比較…** ボタンから選べます。
-- ページが読むのは、形の版 2 と版 3 のファイルです（旧版の版 2 ファイルは入力を変更せずにメモリ上で版 3 形へ正規化して読み込みます）。ほかの版（版 1 を含む）のファイルは、描かずに、表示できないと言います。知らないキーは無視し、知らない値と、変数の型に合わない値は、描かずに段の下に名前を出します。表示できないファイルを開くと、ページは何も出さない状態に戻ります（前のファイルの図を、そのファイルのものと取り違えないため）。表示しているファイルの名前は、上の欄に出ます。ブラウザや Node からの自動化向けに、`@vehicle-sil/gui-client/timeline` は Python の `diff_timelines()` と同一セマンティクスの `diffTimelines()`、`earliestDivergenceMs()`、および `isWallClockVariable()` も公開します（`variables`・`participants`・`excludeWallClock` フィルタにかかわらずステップ外のシナリオ失敗 `scenarioFailureDiff` / `scenario_failure_diff` と各ステップの判定根拠 `conditionDiffs`・`writeDiffs`・`beforeFailureWrite` / `afterFailureWrite`・`canEvidenceDiff` を比較し、安全整数範囲 `-(2^53 - 1) .. (2^53 - 1)` 内で Python・TypeScript 完全一致を保証します。なお CAN フレーム全体の比較範囲は従来どおりインラインプレビュー vs `.canlog` の差を維持します）。
+- ページが読むのは、形の版 2 と版 3 のファイルです（旧版の版 2 ファイルは入力を変更せずにメモリ上で版 3 形へ正規化して読み込みます）。ほかの版（版 1 を含む）のファイルは、描かずに、表示できないと言います。知らないキーは無視し、知らない値と、変数の型に合わない値は、描かずに段の下に名前を出します。表示できないファイルを開くと、ページは何も出さない状態に戻ります（前のファイルの図を、そのファイルのものと取り違えないため）。表示しているファイルの名前は、上の欄に出ます。ブラウザや Node からの自動化向けに、`@vehicle-sil/gui-client/timeline` は Python の `diff_timelines()` と同一セマンティクスの `diffTimelines()`、`earliestDivergenceMs()`、および `isWallClockVariable()` も公開します（`variables`・`participants`・`excludeWallClock` フィルタにかかわらずステップ外のシナリオ失敗 `scenarioFailureDiff` / `scenario_failure_diff` と各ステップの判定根拠 `conditionDiffs`—I/O 利用状態 5 項目 `beforeExpectedAvailability`/`afterExpectedAvailability`、`beforeActualAvailability`/`afterActualAvailability`、`beforeAvailabilityMs`/`afterAvailabilityMs`、`beforeAvailabilitySinceMs`/`afterAvailabilitySinceMs`、`beforeAvailabilityReason`/`afterAvailabilityReason` を含む—・`writeDiffs`・`beforeFailureWrite` / `afterFailureWrite`・`canEvidenceDiff` を比較し、さらにトップレベルの `availability` 差分ブロック `items`・`total`・`limit`・`truncated` で各変数の `variable`・`firstDivergenceMs`・`beforeAtFirst`・`afterAtFirst`・`finalBefore`・`finalAfter`・`transitionsBefore`・`transitionsAfter` を返します。遷移件数は `[0, common_end_ms]` 内の `state: null` 切断記録を含めて数え、`maxVariables` 切り詰め前の `availability.total > 0` で `identical = false` となります）。`earliestDivergenceMs()` は `availability.items[].firstDivergenceMs` と `conditionDiffs` の `beforeAvailabilityMs` / `afterAvailabilityMs` も候補時刻に含め、安全整数範囲 `-(2^53 - 1) .. (2^53 - 1)` 内で Python・TypeScript 完全一致を保証します（なお CAN フレーム全体の比較範囲は従来どおりインラインプレビュー vs `.canlog` の差を維持します）。
 
-ブラウザや gRPC パッケージを使わず端末からタイムラインファイルを調べるには、ビルド済みツールの `python/` ディレクトリ（またはリポジトリの `python/`）を `PYTHONPATH` に追加し、オフラインの `vehicle_sil_control timeline` CLI（`python3 -S -m vehicle_sil_control timeline summary <file> --json`）を実行します。JSON のみや旧インラインのタイムラインは Python 標準ライブラリだけで読め、`can_log` を宣言したタイムライン（`--record-can` で生成）や `.canlog` 直接照会ではネイティブ共有ライブラリ `vehicle_sil_can_log_c` を遅延読込します（ビルド済み `tools` の `python/vehicle_sil_control/_native/` に同梱済み。ソースチェックアウトから使う場合は `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` で単体ビルドします）。移動・共有時は `*.timeline.json` と `*.canlog` を必ずペアで扱ってください（`can_log` が宣言されている場合だけ兄弟 `.canlog` を検証して読み込みます）。
+ブラウザや gRPC パッケージを使わず端末からタイムラインファイルを調べるには、ビルド済みツールの `python/` ディレクトリ（またはリポジトリの `python/`）を `PYTHONPATH` に追加し、オフラインの `vehicle_sil_control timeline` CLI（`python3 -S -m vehicle_sil_control timeline summary <file> --json`）を実行します。JSON のみや旧インラインのタイムラインは Python 標準ライブラリだけで読め、`can_log` を宣言したタイムライン（`--record-can` で生成）や `.canlog` 直接照会ではネイティブ共有ライブラリ `vehicle_sil_can_log_c` を遅延読込します（ビルド済み `tools` の `python/vehicle_sil_control/_native/` に同梱済み。ソースチェックアウトから使う場合は `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` で単体ビルドします）。移動・共有時は `*.timeline.json` と `*.canlog` を必ずペアで扱ってください（`can_log` が宣言されている場合だけ兄弟 `.canlog` を検証して読み込みます）。`timeline summary` は失敗条件の期待・実測利用状態・観測時刻・`availability_reason` を整形表示し（状態単独失敗で `expected None` や仮のサンプル時刻を出しません）、`timeline window` は対象系列の `initial_availability`・窓内 `availability` 遷移・`availability_total`・`availability_truncated`・`availability_dropped_gaps` を返します。`timeline diff` は `availability_diffs` と `condition_diffs` の利用状態 5 項目を表示します（`--json` では `availability` と `condition_diffs` の全項目を返します）。
 
 ```sh
 export PYTHONPATH="$PWD/tools/vehicle-sil-tools-<version>-linux-x86_64/python${PYTHONPATH:+:$PYTHONPATH}"
@@ -84,6 +84,8 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 
 読む側は、知らないキーを無視します。知らない値（系列の `source` と `encoding`、`watch` の `mode`、条件の `op`、手順の `kind`、線の `kind` と `base_source`、`shape` の `type`）は、その部分を描かずに名前と `text` を出します。形式のバージョンを上げずに、キーと値が増えることがあります。手順の `status` は、これに入りません。[結果を決める値](scenario.md#結果を決める値)を見てください。
 
+- **旧リーダー（`v0.11.0` 以前）との互換性**: 形式バージョン `3` および既存の必須キーは一切変わらないため、`v0.11.0` 以前の Python（`Timeline.load()`）および GUI（`readTimeline()`）リーダーも I/O 利用状態フィールドを含むタイムラインをエラーなく読み込め、手順の合否・仮想時刻・エラーコード・スカラー値（`series[].points`、`failure.conditions[].actual`）の差分は従来どおり検出します。ただし旧リーダーは `series[].availability` と `failure.conditions[].*availability*` を無視し（旧 `Timeline.to_dict()` は `series[].availability` を欠落させます）、利用状態履歴または利用状態失敗根拠だけが異なる 2 実行の比較保証には `v0.12.0` 以降のリーダーが必要です。
+
 この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）、最上位の `can_log` と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、最上位の `faults`（および障害要素の省略可能な `controller`・`requested_end_ms`。Run に障害ルールが 1 件以上あるか、バス別 ECU ゲートが `false` になったときだけ）、変数の `recorded`、手順の `expect_skipped`、`can_evidence`（およびその条件付きターゲット・時刻・連番キー）、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` と `failure.conditions[].expected[]` の `variable`、`failure.conditions[]` の `compared`、線の `file`、`scenario` の `case`・`failed_at_ms`・`code`・`message`・`failed_file`・`failed_line`・`failed_name`・`failed_call_stack` で、該当するときだけ書きます。
 
 手順の `lines` は、その手順が置いた線の、いちばん上の `lines[]` の中の位置（0 から）の配列です（書かない手順、時刻が `recorded_to_ms` より後の手順、書き込みを 1 つも送らなかった手順では空）。
@@ -97,7 +99,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 | `once` | `within_ms` つきの `expect`、`wait_until`、`expect_can` | `from_ms` の値と、その後のサンプル（`expect_can` では `[from_ms, to_ms]` に観測された CAN/J1939 メッセージ。`watch.conditions` は空で、デコード済み信号の期待値は `can_evidence` に入る）。成り立った時刻は手順の `at_ms` | 待つ上限 |
 | `during` | `ramp` と `wave` の横の `expect` | 時刻が `from_ms` から `to_ms` までのサンプルだけ | 終わりの値が ECU に入るステップ（手順の `end_ms` より後のことがある。[scenario.md](scenario.md) の「動かしている間ずっと確認する」） |
 
-- `watch.conditions[]` は変数ごとで、`variable` と `compare[]`（`op` は `eq`、`ne`、`ge`、`le`、`gt`、`lt`、`near`。`value`（変数間比較のときは `value: null` と `"variable": "<participant>.<名前>"`）。`near` には `tolerance`。ほかの `op` では `tolerance` は `null`）です。
+- `watch.conditions[]` は変数ごとで、`variable`、`compare[]`（`op` は `eq`、`ne`、`ge`、`le`、`gt`、`lt`、`near`。`value`（変数間比較のときは `value: null` と `"variable": "<participant>.<名前>"`）。`near` には `tolerance`。ほかの `op` では `tolerance` は `null`。状態単独条件では空配列 `[]`）、および任意の `availability`（`"active" | "inactive" | "unknown"`。条件が `availability` を指定しているときのみ出力）です。
 - シナリオが届かなかった手順（`not_run`）の `from_ms` と `to_ms` は `null` です。
 
 失敗した手順の `failure` は、`run --json` の `steps[].failure` と揃えた形で失敗の中身を持ちます（ほかの手順では `null`。人向けの文は `message`）。
@@ -126,7 +128,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 }
 ```
 
-- `conditions[]` は、成り立たなかった条件の全部です。`condition` は `watch.conditions[]` の添字（0 から）、`variable` は読んだ変数、`expected` は期待比較の配列（`watch.conditions[].compare[]` と同じ形）、`actual` と `sample_ms` は、そのときの値と、その値のサンプルの時刻です。値がまだなかった条件、非有限値だった条件、`during` の区間にサンプルが 1 つもなかった条件では、`actual` と `sample_ms` はどちらも `null` です。その条件の変数間比較が失敗したときは、`compared` に右辺の変数（`{ "variable", "value", "sample_ms" }`。右辺のサンプルが未着・非有限・`during` 区間内で未着のときは `value` と `sample_ms` が `null`）を並べます。
+- `conditions[]` は、成り立たなかった条件の全部です。`condition` は `watch.conditions[]` の添字（0 から）、`variable` は読んだ変数、`expected` は期待比較の配列（`watch.conditions[].compare[]` と同じ形。状態単独条件では空配列 `[]`）、`actual` と `sample_ms` は、そのときの値と、その値のサンプルの時刻です。値がまだなかった条件、非有限値だった条件、`during` の区間にサンプルが 1 つもなかった条件では、`actual` と `sample_ms` はどちらも `null` です。その条件の変数間比較が失敗したときは、`compared` に右辺の変数（`{ "variable", "value", "sample_ms" }`。右辺のサンプルが未着・非有限・`during` 区間内で未着のときは `value` と `sample_ms` が `null`）を並べます。条件が `availability` を指定しているときは、5 つの追加フィールドが一括出力されます（指定のない条件では省略）：`expected_availability`（`"active" | "inactive" | "unknown"`）、`actual_availability`（`"active" | "inactive" | "unknown" | null`）、`availability_ms`（`number | null`、最後に完全な状態報告を受信した時刻）、`availability_since_ms`（`number | null`、`actual_availability` への遷移を観測した時刻）、`availability_reason`（`"mismatch" | "not_reported" | "no_sample_yet" | "no_sample_in_window" | "no_value_since_availability" | "disconnected" | null`。`null` は左辺の利用状態と同時観測の両方が成立し値比較のみが不成立だった場合に限ります）。
 - `writes[]` と `write` は、失敗した書き込みです（下）。書き込みの失敗でない手順では、`writes[]` は空で、`write` は `null` です。
 
 書き込みで失敗した手順では、`writes[]` に、シナリオがその時刻に一緒に送った書き込みが全部入ります。次の例では、1 つの `set` が participant `Body` の 2 つの変数を書き、2 つ目を ECU の setter が断りました。
@@ -272,6 +274,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 - 点は 1 行に 1 つです。時刻は戻りません。同じ時刻の点が続くことがあり（`ramp` の終わりと次の `set`）、順は送った順です。
 - 値は、bool が `true` と `false`、enum が項目の値（名前は `variables[].items`）、数にならない real が `null` です。
 - サンプルは「ステップの終わりの値、時刻はステップの始まり」です（[scenario.md](scenario.md) の「値の見え方」）。`sampled` の値は、点から次の点まで（最後の点は `last_ms` まで）続くものとして読みます。
+- **I/O 利用状態の列（`series[].availability`）**: スキップされない `availability` 条件で 1 回以上参照された変数の `source: "sampled"` 系列にのみ出力されます（シナリオが `availability` を使わない場合は省略）。要素は `{ "at_ms": <数値>, "state": "active" | "inactive" | "unknown" | null }` の `at_ms` 昇順配列（連続する同一状態は重複除去）で、`[0, recorded_to_ms]` における区分的定数の有効状態を表します。`"unknown"` は ECU が明示的に `Availability::Unknown` を報告した区間であり、`null` は観測不能区間—初回報告前（`t < availability[0].at_ms` または空配列 `[]`）、Control Peer 切断後（`{ "at_ms": t_disc, "state": null }`、`--record-after-fail-ms` 中の切断を含む）、および `limits.availability_dropped` で古い遷移を捨てた区間—を表します。有効状態は `series.last_ms` で切れず、各要素の `at_ms` から次の要素または `recorded_to_ms` まで持続します。
 - `changes` の「変わった」は、書いた文字が違うことです（`0` と `-0` は別、`null` が続けば同じ）。
 - `written` の系列の `not_applied_from` が `null` でなければ、その添字（0 から）の点から後ろは、送ったが、ECU に入ったことがわかっていません。値が変わったように描かないでください。次の 2 つです。
   - 失敗した手順の書き込みのうち、`applied` が `false` か `null` のものの点（`failed.writes[]` のその要素の `point`）と、その後ろ。エージェントがすぐ断ったときも、ECU がステップで断ったときも付きます。同じ `set`（または同じ時刻の `dither` の書き込み）の中で ECU に入った書き込み（`applied: true`）には付きません。
@@ -515,6 +518,15 @@ Run に 1 件以上の CAN 選択通信障害ルールが宣言されている�
   | `dropped_before_ms` | 捨てる対象の点（`sampled` は全部、`written` は `ramp` と `wave` の点）のうち、残ったいちばん古いものの時刻 |
 
 - **`dropped_from_ms` から `dropped_before_ms` の手前までは、値が欠けています。** 描く道具は、この区間をまたいで点をつながないでください。`written` の系列では、`set` の点がこの区間の中や前に残ります（その時刻に送った値としては正しい）が、その点から `dropped_before_ms` までの間の `ramp` と `wave` の値はありません。
+- シナリオが `availability` 条件を使うとき、`limits` には `availability_per_series`（100,000）、`availability_total`（1,000,000）、`availability_dropped[]`（破棄がなければ空）も入ります（値の点数上限とは独立です）。全体の状態遷移上限を超えたときは、保持件数の多い系列から古い遷移を捨てます。
+
+  | `availability_dropped[]` のキー | 値 |
+  |---|---|
+  | `variable` | 状態遷移を捨てた変数 |
+  | `dropped` | 古い側から捨てた状態遷移の数 |
+  | `dropped_from_ms` | 捨てた遷移のうち最も古い仮想時刻（`dropped` が 0 のときは `null`） |
+  | `dropped_before_ms` | 残った遷移のうち最も古い仮想時刻（残りが 0 件のときは `null`、`[dropped_from_ms, recorded_to_ms]` 全域が観測不能であることを表す） |
+
 - `--record-events` / `"record_events"` が有効なとき、`limits` には `events_per_participant`（2,000）、`events_total`（5,000）、`events_dropped[]`（破棄がなければ空）も入ります。イベントの全体上限を超えたときは、保持件数の多い participant から古いイベントを捨てます。
 
   | `events_dropped[]` のキー | 値 |

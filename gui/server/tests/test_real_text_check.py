@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import Client, gui_server, run_async
+from conftest import Client, run_stub_gui
 
 LAUNCHER = os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")
 REASON = ("no real launcher: set VEHICLE_SIL_GUI_LAUNCHER to build/<preset>/tools/launch/vehicle_sil_launch "
@@ -72,8 +72,7 @@ def test_a_text_check_starts_nothing(tmp_path: Path) -> None:
         assert status == 200 and statuses(reply) == {"Engine": "described", "Dashboard": "described"}, reply
         assert starts() == 4
 
-    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))
 
 
 def test_saving_keeps_the_commands_by_default(tmp_path: Path) -> None:
@@ -121,10 +120,8 @@ def test_saving_keeps_the_commands_by_default(tmp_path: Path) -> None:
         assert status == 200 and reply["check"]["result"] == "passed", reply
         assert starts() == 4  # the new command described itself
 
-    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER)) as gui:
-        run_async(by_default, gui)
-    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER), args=("--allow-command-changes",)) as gui:
-        run_async(allowed, gui)
+    run_stub_gui(by_default, tmp_path, root=root, launcher=Path(LAUNCHER))
+    run_stub_gui(allowed, tmp_path, root=root, launcher=Path(LAUNCHER), command_changes_allowed=True)
 
 
 def reply_stamp(text: str) -> str:
@@ -178,8 +175,7 @@ def test_saved_check_reuses_descriptions_and_falls_back_when_executable_changes(
         status, reply = await c.post("api/check", {"file": "sim.yaml"})
         assert status == 200 and starts() == 4, reply
 
-    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))
 
 
 def test_saving_variants_config_against_real_launcher(tmp_path: Path) -> None:
@@ -370,7 +366,5 @@ def test_saving_variants_config_against_real_launcher(tmp_path: Path) -> None:
         assert status == 422 and reply["error"]["code"] == "config-unreadable", reply
         assert not (root / "bad-variants.yaml").exists()
 
-    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER)) as gui:
-        run_async(by_default, gui)
-    with gui_server(tmp_path, root=root, launcher=Path(LAUNCHER), args=("--allow-command-changes",)) as gui:
-        run_async(allowed, gui)
+    run_stub_gui(by_default, tmp_path, root=root, launcher=Path(LAUNCHER))
+    run_stub_gui(allowed, tmp_path, root=root, launcher=Path(LAUNCHER), command_changes_allowed=True)

@@ -342,23 +342,17 @@ void control_metrics(const Options& o)
                 "stderr reports control metrics write failure on failing run:\n" + fail_bad_path.standard_error);
     }
 
-    // 7. CLI rejection: empty value and non-run subcommands exit 4 without writing any file.
+    // 7. Representative CLI rejection (full subcommand matrix is unit-tested in tests/launch/test_cli_request.cpp).
     {
         const fs::path dir = o.work_dir / "cli_reject";
         fs::create_directories(dir);
         write_file(dir / "sim.yaml", "vehicle_sil_simulation: 3\nnetworks: []\nparticipants: []\n");
-        expect_code(launch(o, {"run", "--control-metrics", "", "sim.yaml"}, dir), 4, "empty --control-metrics");
         expect_code(launch(o, {"check", "--control-metrics", "x.json", "sim.yaml"}, dir), 4, "check --control-metrics");
-        expect_code(launch(o, {"test", "--control-metrics", "x.json", "sim.yaml", "s.yaml"}, dir), 4,
-                    "test --control-metrics");
-        expect_code(launch(o, {"serve", "--control-metrics", "x.json", "sim.yaml"}, dir), 4, "serve --control-metrics");
-        expect_code(launch(o, {"serve", "--once", "--control-metrics", "x.json", "sim.yaml"}, dir), 4,
-                    "serve --once --control-metrics");
         require(!fs::exists(dir / "x.json"), "rejected CLI invocations must not create x.json");
     }
 
-    // 8. Output path collisions with config / --scenario / --timeline / --request exit 4 without modifying files;
-    //    overwriting a standalone pre-existing metrics file still succeeds.
+    // 8. Representative output path collision (full collision/symlink matrix is unit-tested in
+    //    tests/launch/test_control_metrics.cpp) and standalone overwrite.
     {
         const fs::path sc = scenario_ecus(o, "",
                                           "vehicle_sil_scenario: 2\n"
@@ -368,53 +362,11 @@ void control_metrics(const Options& o)
                                           "  - at_ms: 30\n"
                                           "    expect: { Body.level: 10 }\n");
         const std::string orig_sim = read_text(sc / "sim.yaml");
-        const std::string orig_scen = read_text(sc / "s.yaml");
-        const std::string orig_req = "{\n  \"vehicle_sil_run_request\": 1,\n  \"scenario\": \"s.yaml\"\n}\n";
-        write_file(sc / "req.json", orig_req);
 
-        // Collide with sim.yaml (exact and ./sim.yaml)
         const Captured col_sim = launch(o, {"run", "sim.yaml", "--control-metrics", "sim.yaml"}, sc);
         expect_code(col_sim, 4, "collision with config file");
         require(contains(col_sim.standard_error, "--control-metrics"), "collision diagnostic:\n" + col_sim.standard_error);
         expect_text(read_text(sc / "sim.yaml"), orig_sim, "sim.yaml untouched after collision");
-
-        const Captured col_dot_sim = launch(o, {"run", "sim.yaml", "--control-metrics", "./sim.yaml"}, sc);
-        expect_code(col_dot_sim, 4, "collision with ./sim.yaml");
-        expect_text(read_text(sc / "sim.yaml"), orig_sim, "sim.yaml untouched after ./ collision");
-
-#ifndef _WIN32
-        std::error_code ec;
-        fs::create_symlink(sc / "sim.yaml", sc / "sim_link.yaml", ec);
-        if (!ec)
-        {
-            const Captured col_link = launch(o, {"run", "sim.yaml", "--control-metrics", "sim_link.yaml"}, sc);
-            expect_code(col_link, 4, "collision with symlink to config file");
-            expect_text(read_text(sc / "sim.yaml"), orig_sim, "sim.yaml untouched after symlink collision");
-        }
-#endif
-
-        // Collide with --scenario (direct and via --request)
-        const Captured col_scen =
-            launch(o, {"run", "sim.yaml", "--scenario", "s.yaml", "--control-metrics", "./s.yaml"}, sc);
-        expect_code(col_scen, 4, "collision with --scenario");
-        expect_text(read_text(sc / "s.yaml"), orig_scen, "s.yaml untouched after --scenario collision");
-
-        const Captured col_req_scen =
-            launch(o, {"run", "sim.yaml", "--request", "req.json", "--control-metrics", "s.yaml"}, sc);
-        expect_code(col_req_scen, 4, "collision with request-file scenario");
-        expect_text(read_text(sc / "s.yaml"), orig_scen, "s.yaml untouched after request-file scenario collision");
-
-        // Collide with --timeline
-        const Captured col_tl = launch(
-            o, {"run", "sim.yaml", "--scenario", "s.yaml", "--timeline", "tl.json", "--control-metrics", "./tl.json"}, sc);
-        expect_code(col_tl, 4, "collision with --timeline");
-        require(!fs::exists(sc / "tl.json"), "tl.json must not be created on collision");
-
-        // Collide with --request
-        const Captured col_req =
-            launch(o, {"run", "sim.yaml", "--request", "req.json", "--control-metrics", "./req.json"}, sc);
-        expect_code(col_req, 4, "collision with --request");
-        expect_text(read_text(sc / "req.json"), orig_req, "req.json untouched after collision");
 
         // Re-overwriting a standalone pre-existing metrics file MUST still succeed.
         write_file(sc / "metrics.json", "{\"stale\": true}\n");

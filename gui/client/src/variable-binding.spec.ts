@@ -7,12 +7,22 @@ import {
   watch,
   type Front,
 } from './index';
-import { BATCH_MS } from './connection';
 import { isHolding } from './session-state';
 import { FakeHttp, FakeRequest } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { alreadyRunning, defaultRuntime, serverAllowed } from './testing/front-harness';
-import { httpExamples } from './testing/protocol-examples';
+import { httpExample } from './testing/protocol-examples';
+import {
+  HOLDING_STATE,
+  createStreamDeliver,
+  makeOperationMsg,
+  makeSynced,
+  makeValuesMsg,
+  makeVarDef,
+  makeVarHello,
+  makeVarSession,
+  makeVariablesSummary,
+} from './testing/variables-harness';
 import { BoundVariable, DROPPED_MESSAGE, VariableBinding } from './variable-binding';
 import { VariableRef } from './variables';
 
@@ -20,27 +30,11 @@ import { VariableRef } from './variables';
 // visible, and binds of the same variable sharing the write status. The write status transitions themselves are tested
 // in variable-writes.spec.ts.
 
-const variable = (name: string, fields: object) => ({
-  name,
-  type: 'real',
-  role: 'input',
-  writable: true,
-  builtin: false,
-  availability: 'active',
-  unit: '',
-  min: null,
-  max: null,
-  step: null,
-  description: '',
-  enum: null,
-  ...fields,
-});
-
 const SCHEMA = [
-  variable('engine.demand', { unit: '%', min: 0, max: 100 }),
-  variable('engine.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
-  variable('engine.enabled', { type: 'bool' }),
-  variable('engine.mode', {
+  makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+  makeVarDef('engine.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
+  makeVarDef('engine.enabled', { type: 'bool' }),
+  makeVarDef('engine.mode', {
     type: 'enum',
     role: 'parameter',
     enum: [
@@ -48,110 +42,43 @@ const SCHEMA = [
       { name: 'on', value: 1 },
     ],
   }),
-  variable('engine.offset', { unit: 'rpm' }),
+  makeVarDef('engine.offset', { unit: 'rpm' }),
 ];
 
-const variables = (state = 'ready', connected = true, more: object = {}) => ({
-  state,
-  reason: null,
-  peers: [{ name: 'Engine', connected, variables: SCHEMA }],
-  peers_omitted: 0,
-  variables_omitted: 0,
-  operations: [],
-  operations_from_seq: 0,
-  ...more,
-});
-
-/** The launcher's state of a run that waits before its first step (as the summary carries it). */
-const holdingState = {
-  seq: 5,
-  rev: 5,
-  phase: 'waiting',
-  paused: true,
-  holding: true,
-  speed: 'max',
-  pacing: 'not-paced',
-  stop: { requests: 0, by: null },
-  scenario: false,
-  allowed: { write: { ok: true, reason: null, message: null, caution: null } },
-  outside: [],
-};
-
-/** The launcher's state of a running run that takes writes. */
+const variables = (state = 'ready', connected = true, more: object = {}) =>
+  makeVariablesSummary([{ name: 'Engine', connected, variables: SCHEMA }], state, more);
+const holdingState = HOLDING_STATE;
 const runningState = { ...holdingState, phase: 'running', paused: false, holding: false };
-
-/** A `state` event of the launcher (rev and seq from `seq`). */
 const launcherEvent = (seq: number, state: object, session: string | number = '1') => ({
   type: 'event',
   run_id: String(session),
   event: { ...state, event: 'state', seq: 100 + seq, rev: 100 + seq, t_ms: seq },
 });
-
-const hello = (state = 'ready', id: string | number = '1', session: object = {}) => ({
-  type: 'hello',
-  vehicle_sil_gui: 5,
-  version: '0.1.0',
-  instance: 'x',
-  runtime: defaultRuntime,
-  allowed: serverAllowed(1, alreadyRunning),
-  session: {
-    id: String(id),
-    state: 'running',
-    launcher: {
-      mode: 'cold',
-      pid: 1,
-      running: true,
-      process_alive: true,
-      exit_code: null,
-      signal: null,
-      silent_s: null,
-    },
-    stop: 'none',
-    allowed: serverAllowed(1, alreadyRunning),
-    timeline_url: null,
-    intent: {},
-    variables: variables(state),
-    launcher_state: runningState,
-    ...session,
-  },
-  replay: null,
-});
-
-const synced = (id: string | number = '1') => ({
-  type: 'synced',
-  run_id: String(id),
-  last_seq: null,
-});
-
+const hello = (state = 'ready', id: string | number = '1', session: object = {}) =>
+  makeVarHello(
+    makeVarSession(id, { variables: variables(state), launcher_state: runningState, ...session }),
+  );
+const synced = (id: string | number = '1') => makeSynced(id);
 const values = (
   sampleMs: number,
   paused: boolean,
   peerValues: Record<string, unknown>,
   session: string | number = '1',
-) => ({
-  type: 'values',
-  watch_id: 1,
-  run_id: String(session),
-  sim_ms: sampleMs,
-  paused,
-  peers: { Engine: { sample_ms: sampleMs, values: peerValues } },
-});
-
+) =>
+  makeValuesMsg(
+    1,
+    sampleMs,
+    paused,
+    { Engine: { sample_ms: sampleMs, values: peerValues } },
+    session,
+  );
 const changed = (state = 'ready', connected = true, more: object = {}) => ({
   type: 'variables',
   run_id: '1',
   variables: variables(state, connected, more),
 });
-
-const operation = (seq: number, state: string, done: boolean) => ({
-  type: 'operation',
-  run_id: '1',
-  seq,
-  state,
-  done,
-  peers: { Engine: { state, applied_at_ms: 200, late: false, reason: null } },
-});
-
+const operation = (seq: number, state: string, done: boolean) =>
+  makeOperationMsg(seq, state, done, { applied_at_ms: 200 });
 const ref = (name: string): VariableRef => ({ peer: 'Engine', name });
 
 describe('client.variables.bind', () => {
@@ -159,11 +86,10 @@ describe('client.variables.bind', () => {
   let http: FakeHttp;
   let client: GuiClient;
   let front: Front;
-  let nextStreamSeq = 1;
+  let deliver: (...messages: unknown[]) => Promise<void>;
 
   beforeEach(() => {
     vi.useFakeTimers();
-    nextStreamSeq = 1;
     fake = new FakeWebSockets();
     http = new FakeHttp();
     front = createFront({
@@ -178,6 +104,7 @@ describe('client.variables.bind', () => {
     client = front.low;
     client.connect();
     socket().open();
+    deliver = createStreamDeliver(socket);
   });
 
   afterEach(() => {
@@ -186,30 +113,6 @@ describe('client.variables.bind', () => {
   });
 
   const socket = () => fake.sockets[fake.sockets.length - 1];
-
-  async function deliver(...messages: unknown[]) {
-    for (const message of messages) {
-      if (message && typeof message === 'object' && !('stream_seq' in message)) {
-        const t = (message as { type?: string }).type;
-        if (
-          t === 'hello' ||
-          t === 'runtime' ||
-          t === 'allowed' ||
-          t === 'event' ||
-          t === 'synced' ||
-          t === 'session' ||
-          t === 'variables' ||
-          t === 'operation' ||
-          t === 'availability'
-        ) {
-          socket().send({ ...(message as object), stream_seq: nextStreamSeq++ });
-          continue;
-        }
-      }
-      socket().send(message);
-    }
-    await vi.advanceTimersByTimeAsync(BATCH_MS);
-  }
 
   /** The watch and unwatch the client sent. */
   const watches = () =>
@@ -745,7 +648,7 @@ describe('client.variables.bind', () => {
   });
 
   it("shows the server's refusal of a write during a scenario as its code", async () => {
-    const example = (await httpExamples()).find((e) => e.name === 'error-scenario-running');
+    const example = httpExample('error-scenario-running');
     const enabled = client.variables.bind(ref('engine.enabled'));
     await deliver(hello(), synced());
     enabled.write(true);

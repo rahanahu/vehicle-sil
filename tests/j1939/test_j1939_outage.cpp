@@ -41,13 +41,6 @@ constexpr Address kA = 0x10;
 constexpr Address kB = 0x20;
 constexpr std::uint32_t kPgn = 0xEF00;
 
-NetworkOptions quiet()
-{
-    NetworkOptions options;
-    options.warning = [](std::string_view) {};
-    return options;
-}
-
 /// ECUs on one virtual bus, each a Network with its own host stepped every 10 ms.
 struct Ecus
 {

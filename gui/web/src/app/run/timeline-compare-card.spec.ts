@@ -81,6 +81,23 @@ function baseDoc(overrides: Partial<TimelineDocument> = {}): TimelineDocument {
 }
 
 function makeLoadDetail(): VehicleSilTimelineLoadDetail {
+  const variable = (
+    name: string,
+    extra: Partial<VehicleSilTimelineLoadDetail['variables'][number]>,
+  ) => ({
+    name,
+    participant: name.split('.')[0]!,
+    type: 'real',
+    causality: 'output',
+    unit: '',
+    written: false,
+    watched: true,
+    recorded: false,
+    failing: false,
+    relatedToFailure: false,
+    changedNearFailure: false,
+    ...extra,
+  });
   return {
     file: 'after.timeline.json',
     manual: false,
@@ -94,35 +111,69 @@ function makeLoadDetail(): VehicleSilTimelineLoadDetail {
     canFrameCount: 2,
     failure: null,
     variables: [
-      {
-        name: 'ADAS.aeb.active',
-        participant: 'ADAS',
+      variable('ADAS.aeb.active', {
         type: 'bool',
         causality: 'input',
-        unit: '',
         written: true,
         watched: false,
-        recorded: false,
-        failing: false,
-        relatedToFailure: false,
-        changedNearFailure: false,
-      },
-      {
-        name: 'Brake.hyd.pressure',
-        participant: 'Brake',
-        type: 'real',
-        causality: 'output',
+      }),
+      variable('Brake.hyd.pressure', {
         unit: 'bar',
-        written: false,
-        watched: true,
         recorded: true,
         failing: true,
         relatedToFailure: true,
         changedNearFailure: true,
-      },
+      }),
     ],
   };
 }
+
+type DocStep = TimelineDocument['steps'][number];
+
+const SCENARIO_FILE = 'scenarios/brake.yaml';
+
+/** 失敗した `expect` の 1 手順。`Brake.hyd.pressure ge 80` が `actual` で外れ、書き込みと CAN の証拠が付く。 */
+function failedExpect(o: {
+  at: number;
+  actual: number;
+  writes: NonNullable<DocStep['failure']>['writes'];
+  write?: number;
+  can: NonNullable<DocStep['can_evidence']>;
+}): DocStep {
+  return {
+    index: 1,
+    kind: 'expect',
+    status: 'failed',
+    at_ms: o.at,
+    code: 'condition-unmet',
+    text: 'expect Brake.hyd.pressure ge 80',
+    failure: {
+      at_ms: o.at,
+      code: 'condition-unmet',
+      ...(o.write === undefined ? {} : { write: o.write }),
+      conditions: [
+        {
+          condition: 0,
+          variable: 'Brake.hyd.pressure',
+          expected: [{ op: 'ge', value: 80 }],
+          actual: o.actual,
+          sample_ms: o.at,
+        },
+      ],
+      writes: o.writes,
+    },
+    can_evidence: o.can,
+  };
+}
+
+/** `Brake.hyd.pressure` の標本だけの系列（0 ms で 0 または `first`、100 ms 以降は `level`）。 */
+const pressureSeries = (level: number, first = 0, to = 200): TimelineDocument['series'] => [
+  {
+    variable: 'Brake.hyd.pressure',
+    source: 'sampled',
+    points: [[0, first], [100, level], ...(to > 100 ? [[to, level] as [number, number]] : [])],
+  },
+];
 
 @Component({
   imports: [TimelineCompareCard],
@@ -195,64 +246,34 @@ describe('TimelineCompareCard', () => {
 
   it('renders Step Evidence diffs, jumps to diverged signals while clearing hidden/preset/search filters, and forwards compare/local:* /can navigation', async () => {
     const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const scenario = (failedAt: number, code: string) => ({
+      name: 'brake-check',
+      file: SCENARIO_FILE,
+      status: 'failed' as const,
+      over_at_ms: 200,
+      failed_at_ms: failedAt,
+      code,
+    });
+    const j1939 = { network: 'CAN1', kind: 'j1939' as const, pgn: 0xf004, sa: 0x0b };
+    const brakePressureSignal = (actual: string) => [
+      { name: 'BrakePressure', expected: '>= 80', actual, state: 'ok' as const, matched: false },
+    ];
     const before = baseDoc({
-      scenario: {
-        name: 'brake-check',
-        file: 'scenarios/brake.yaml',
-        status: 'failed',
-        over_at_ms: 200,
-        failed_at_ms: 150,
-        code: 'step-timeout',
-      },
+      scenario: scenario(150, 'step-timeout'),
       steps: [
-        {
-          index: 1,
-          kind: 'expect',
-          status: 'failed',
-          at_ms: 100,
-          code: 'condition-unmet',
-          text: 'expect Brake.hyd.pressure ge 80',
-          failure: {
-            at_ms: 100,
-            code: 'condition-unmet',
-            write: 0,
-            conditions: [
-              {
-                condition: 0,
-                variable: 'Brake.hyd.pressure',
-                expected: [{ op: 'ge', value: 80 }],
-                actual: 60,
-                sample_ms: 100,
-              },
-            ],
-            writes: [
-              {
-                variable: 'ADAS.aeb.active',
-                at_ms: 50,
-                value: true,
-                applied: true,
-              },
-            ],
-          },
-          can_evidence: {
-            network: 'CAN1',
-            kind: 'j1939',
-            pgn: 0xf004,
-            sa: 0x0b,
+        failedExpect({
+          at: 100,
+          actual: 60,
+          write: 0,
+          writes: [{ variable: 'ADAS.aeb.active', at_ms: 50, value: true, applied: true }],
+          can: {
+            ...j1939,
             at_ms: 100,
             observable_at_ms: 95,
             matched_count: 1,
-            signals: [
-              {
-                name: 'BrakePressure',
-                expected: '>= 80',
-                actual: '60',
-                state: 'ok',
-                matched: false,
-              },
-            ],
+            signals: brakePressureSignal('60'),
           },
-        },
+        }),
       ],
       events: [{ at_ms: 110, participant: 'Brake', level: 'warning', text: 'low pressure' }],
       can_frames: [
@@ -266,92 +287,27 @@ describe('TimelineCompareCard', () => {
         },
       ],
     });
-
     const after = baseDoc({
-      scenario: {
-        name: 'brake-check',
-        file: 'scenarios/brake.yaml',
-        status: 'failed',
-        over_at_ms: 200,
-        failed_at_ms: 160,
-        code: 'write-rejected',
-      },
+      scenario: scenario(160, 'write-rejected'),
       steps: [
-        {
-          index: 1,
-          kind: 'expect',
-          status: 'failed',
-          at_ms: 120,
-          code: 'condition-unmet',
-          text: 'expect Brake.hyd.pressure ge 80',
-          failure: {
-            at_ms: 120,
-            code: 'condition-unmet',
-            write: 1,
-            conditions: [
-              {
-                condition: 0,
-                variable: 'Brake.hyd.pressure',
-                expected: [{ op: 'ge', value: 80 }],
-                actual: 45,
-                sample_ms: 120,
-              },
-            ],
-            writes: [
-              {
-                variable: 'ADAS.aeb.active',
-                at_ms: 55,
-                value: true,
-                applied: false,
-                reason: 'late',
-              },
-              {
-                variable: 'Brake.hyd.pressure',
-                at_ms: 60,
-                value: 45,
-                applied: true,
-              },
-            ],
-          },
-          can_evidence: {
-            network: 'CAN1',
-            kind: 'j1939',
-            pgn: 0xf004,
-            sa: 0x0b,
+        failedExpect({
+          at: 120,
+          actual: 45,
+          write: 1,
+          writes: [
+            { variable: 'ADAS.aeb.active', at_ms: 55, value: true, applied: false, reason: 'late' },
+            { variable: 'Brake.hyd.pressure', at_ms: 60, value: 45, applied: true },
+          ],
+          can: {
+            ...j1939,
             at_ms: 120,
             observable_at_ms: 115,
             matched_count: 0,
-            signals: [
-              {
-                name: 'BrakePressure',
-                expected: '>= 80',
-                actual: '45',
-                state: 'ok',
-                matched: false,
-              },
-            ],
+            signals: brakePressureSignal('45'),
           },
-        },
+        }),
       ],
-      series: [
-        {
-          variable: 'ADAS.aeb.active',
-          source: 'written',
-          points: [
-            [0, false],
-            [50, true],
-          ],
-        },
-        {
-          variable: 'Brake.hyd.pressure',
-          source: 'sampled',
-          points: [
-            [0, 0],
-            [100, 45],
-            [200, 45],
-          ],
-        },
-      ],
+      series: [baseDoc().series[0]!, ...pressureSeries(45)],
       events: [],
       can_frames: [],
     });
@@ -487,33 +443,8 @@ describe('TimelineCompareCard', () => {
 
   it('renders non-timed diff reasons cleanly without "null ms" when divergenceAt is null', async () => {
     const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
-    const before = baseDoc({
-      recorded_to_ms: 100,
-      series: [
-        {
-          variable: 'Brake.hyd.pressure',
-          source: 'sampled',
-          points: [
-            [0, 0],
-            [100, 90],
-          ],
-        },
-      ],
-    });
-    const after = baseDoc({
-      recorded_to_ms: 200,
-      series: [
-        {
-          variable: 'Brake.hyd.pressure',
-          source: 'sampled',
-          points: [
-            [0, 0],
-            [100, 90],
-            [200, 90],
-          ],
-        },
-      ],
-    });
+    const before = baseDoc({ recorded_to_ms: 100, series: pressureSeries(90, 0, 100) });
+    const after = baseDoc({ recorded_to_ms: 200, series: pressureSeries(90) });
     setPair(before, after);
     await fixture.whenStable();
 
@@ -545,65 +476,32 @@ describe('TimelineCompareCard', () => {
 
   it('renders 0 ms (Step 0) divergence header and all 0 ms jump buttons without treating 0 as falsy', async () => {
     const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const scenario = (code: string) => ({
+      name: 'step0-check',
+      file: 'scenarios/step0.yaml',
+      status: 'failed' as const,
+      over_at_ms: 100,
+      failed_at_ms: 0,
+      code,
+    });
+    const rawCan = {
+      network: 'CAN1',
+      kind: 'raw' as const,
+      can_id: 0x123,
+      at_ms: 0,
+      observable_at_ms: 0,
+    };
     const before = baseDoc({
-      scenario: {
-        name: 'step0-check',
-        file: 'scenarios/step0.yaml',
-        status: 'failed',
-        over_at_ms: 100,
-        failed_at_ms: 0,
-        code: 'before-step0',
-      },
+      scenario: scenario('before-step0'),
       steps: [
-        {
-          index: 1,
-          kind: 'expect',
-          status: 'failed',
-          at_ms: 0,
-          code: 'condition-unmet',
-          text: 'expect Brake.hyd.pressure ge 80',
-          failure: {
-            at_ms: 0,
-            code: 'condition-unmet',
-            conditions: [
-              {
-                condition: 0,
-                variable: 'Brake.hyd.pressure',
-                expected: [{ op: 'ge', value: 80 }],
-                actual: 10,
-                sample_ms: 0,
-              },
-            ],
-            writes: [
-              {
-                variable: 'ADAS.aeb.active',
-                at_ms: 0,
-                value: false,
-                applied: true,
-              },
-            ],
-          },
-          can_evidence: {
-            network: 'CAN1',
-            kind: 'raw',
-            can_id: 0x123,
-            at_ms: 0,
-            observable_at_ms: 0,
-            matched_count: 1,
-            signals: [],
-          },
-        },
+        failedExpect({
+          at: 0,
+          actual: 10,
+          writes: [{ variable: 'ADAS.aeb.active', at_ms: 0, value: false, applied: true }],
+          can: { ...rawCan, matched_count: 1, signals: [] },
+        }),
       ],
-      series: [
-        {
-          variable: 'Brake.hyd.pressure',
-          source: 'sampled',
-          points: [
-            [0, 10],
-            [100, 10],
-          ],
-        },
-      ],
+      series: pressureSeries(10, 10, 100),
       faults: [
         {
           index: 0,
@@ -623,67 +521,19 @@ describe('TimelineCompareCard', () => {
       events: [{ at_ms: 0, participant: 'Brake', level: 'warning', text: 'step0 warn' }],
       can_frames: [{ at_ms: 0, network: 'CAN1', id: 0x123, extended: false, dlc: 1, data: '01' }],
     });
-
     const after = baseDoc({
-      scenario: {
-        name: 'step0-check',
-        file: 'scenarios/step0.yaml',
-        status: 'failed',
-        over_at_ms: 100,
-        failed_at_ms: 0,
-        code: 'after-step0',
-      },
+      scenario: scenario('after-step0'),
       steps: [
-        {
-          index: 1,
-          kind: 'expect',
-          status: 'failed',
-          at_ms: 0,
-          code: 'condition-unmet',
-          text: 'expect Brake.hyd.pressure ge 80',
-          failure: {
-            at_ms: 0,
-            code: 'condition-unmet',
-            conditions: [
-              {
-                condition: 0,
-                variable: 'Brake.hyd.pressure',
-                expected: [{ op: 'ge', value: 80 }],
-                actual: 20,
-                sample_ms: 0,
-              },
-            ],
-            writes: [
-              {
-                variable: 'ADAS.aeb.active',
-                at_ms: 0,
-                value: true,
-                applied: false,
-                reason: 'late',
-              },
-            ],
-          },
-          can_evidence: {
-            network: 'CAN1',
-            kind: 'raw',
-            can_id: 0x123,
-            at_ms: 0,
-            observable_at_ms: 0,
-            matched_count: 0,
-            signals: [],
-          },
-        },
-      ],
-      series: [
-        {
-          variable: 'Brake.hyd.pressure',
-          source: 'sampled',
-          points: [
-            [0, 20],
-            [100, 20],
+        failedExpect({
+          at: 0,
+          actual: 20,
+          writes: [
+            { variable: 'ADAS.aeb.active', at_ms: 0, value: true, applied: false, reason: 'late' },
           ],
-        },
+          can: { ...rawCan, matched_count: 0, signals: [] },
+        }),
       ],
+      series: pressureSeries(20, 20, 100),
       faults: [],
       events: [],
       can_frames: [],
@@ -736,5 +586,169 @@ describe('TimelineCompareCard', () => {
         at: 0,
       },
     });
+  });
+
+  it('T5: renders dedicated compare-availability-diffs independently of variable diffs and jumps on click', async () => {
+    const before = baseDoc({
+      variables: [
+        {
+          name: 'AuxEcu.aux.lever_pos',
+          participant: 'AuxEcu',
+          type: 'real',
+          causality: 'output',
+          unit: '',
+          written: false,
+          watched: true,
+          recorded: true,
+        },
+      ],
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'passed',
+          at_ms: 200,
+          text: 'expect AuxEcu.aux.lever_pos availability active',
+        },
+      ],
+      series: [
+        {
+          variable: 'AuxEcu.aux.lever_pos',
+          source: 'sampled',
+          points: [[0, 0]],
+          availability: [
+            { at_ms: 0, state: 'unknown' },
+            { at_ms: 20, state: 'active' },
+          ],
+        },
+      ],
+    });
+    const after = baseDoc({
+      variables: before.variables,
+      steps: before.steps,
+      series: [
+        {
+          variable: 'AuxEcu.aux.lever_pos',
+          source: 'sampled',
+          points: [[0, 0]],
+          availability: [
+            { at_ms: 0, state: 'unknown' },
+            { at_ms: 40, state: 'inactive' },
+            { at_ms: 120, state: 'active' },
+          ],
+        },
+      ],
+    });
+
+    setPair(before, after);
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    // Step diffs and scalar variable diffs are empty, yet availability diffs section renders.
+    expect(root().querySelector('[data-testid="compare-variable-diffs"]')).toBeNull();
+    const availSection = root().querySelector('[data-testid="compare-availability-diffs"]');
+    expect(availSection).not.toBeNull();
+    expect(availSection!.textContent).toContain('AuxEcu.aux.lever_pos');
+    expect(availSection!.textContent).toContain('20 ms: active → unknown');
+
+    const jumpBtn = root().querySelector<HTMLButtonElement>(
+      '[data-testid="compare-availability-jump"]',
+    );
+    expect(jumpBtn).not.toBeNull();
+    const pinSpy = vi.spyOn(timelineEl()!, 'pinCursor');
+    jumpBtn!.click();
+    expect(pinSpy).toHaveBeenCalledWith(20);
+  });
+
+  it('renders availability conditionDiffs fields and uses availabilityMs fallback for jump button', async () => {
+    const before = baseDoc({
+      scenario: {
+        name: 'avail-cond',
+        file: 's.yaml',
+        status: 'failed',
+        over_at_ms: 100,
+        failed_at_ms: 100,
+      },
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'failed',
+          at_ms: 100,
+          code: 'scenario-failed',
+          text: 'expect AuxEcu.aux.lever_pos availability active',
+          failure: {
+            at_ms: 100,
+            code: 'scenario-failed',
+            conditions: [
+              {
+                condition: 0,
+                variable: 'AuxEcu.aux.lever_pos',
+                expected: [],
+                actual: null,
+                sample_ms: null,
+                expected_availability: 'active',
+                actual_availability: 'unknown',
+                availability_ms: 35,
+                availability_since_ms: 10,
+                availability_reason: 'mismatch',
+              },
+            ],
+            writes: [],
+            write: null,
+          },
+        },
+      ],
+      series: [],
+    });
+    const after = baseDoc({
+      scenario: before.scenario,
+      steps: [
+        {
+          ...before.steps[0],
+          failure: {
+            at_ms: 100,
+            code: 'scenario-failed',
+            conditions: [
+              {
+                condition: 0,
+                variable: 'AuxEcu.aux.lever_pos',
+                expected: [],
+                actual: null,
+                sample_ms: null,
+                expected_availability: 'active',
+                actual_availability: 'inactive',
+                availability_ms: 45,
+                availability_since_ms: 45,
+                availability_reason: 'mismatch',
+              },
+            ],
+            writes: [],
+            write: null,
+          },
+        },
+      ],
+      series: [],
+    });
+
+    setPair(before, after);
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    const availRow = root().querySelector('[data-testid="compare-condition-availability"]');
+    expect(availRow).not.toBeNull();
+    expect(availRow!.textContent).toContain('unknown → inactive');
+    expect(availRow!.textContent).toContain('35 ms →');
+    expect(availRow!.textContent).toContain('45 ms');
+
+    const condJump = root().querySelector<HTMLButtonElement>(
+      '[data-testid="compare-condition-jump"]',
+    );
+    expect(condJump).not.toBeNull();
+    expect(condJump!.textContent).toContain('45 ms');
   });
 });

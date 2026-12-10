@@ -1,3 +1,4 @@
+import { makeJ1939Item, makeQueryItem, makeRetention } from './can-query-test-helpers';
 import { createClient } from './client';
 import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
 import {
@@ -44,7 +45,7 @@ import {
   protocolSchemas,
   webSocketExamples,
 } from './testing/protocol-examples';
-import { PROTOCOL_EXAMPLE_NAMES } from './testing/protocol-fixtures';
+import { PROTOCOL_EXAMPLE_NAMES, buildProtocolExample } from './testing/protocol-fixtures';
 
 const HTTP_READERS: Record<string, (value: unknown) => unknown> = {
   'GET api/app': readAppInfo,
@@ -376,18 +377,19 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       return rb.content['application/json'].schema;
     };
 
-    const allHttpExamples = new Map((await httpExamples()).map((e) => [e.name, e.response]));
+    const exampleResp = (name: string) =>
+      (buildProtocolExample(name) as { response: unknown }).response;
     const recorded: HttpRequest[] = [];
     const http: HttpTransport = (req, done) => {
       recorded.push(req);
       const path = req.path.split('?')[0];
       const replies: Record<string, unknown> = {
         'api/prepare': { instance: 'inst-1' },
-        'api/check': allHttpExamples.get('check-passed'),
-        'api/describe': allHttpExamples.get('describe'),
+        'api/check': exampleResp('check-passed'),
+        'api/describe': exampleResp('describe'),
         'api/config': { file: 'simulation.yaml', stamp: 'a'.repeat(64) },
         'api/scenario': { file: 'scenarios/saved.yaml', stamp: 'b'.repeat(64) },
-        'api/connections': allHttpExamples.get('connections'),
+        'api/connections': exampleResp('connections'),
         'api/run': { instance: 'inst-1', run_id: 'inst-1-1' },
         'api/stop-session': { instance: 'inst-1', run_id: 'inst-1-1' },
         'api/time': { run_id: 'inst-1-1', command: { command: 'pause' } },
@@ -437,7 +439,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       });
 
       // Bring WS session online so targeted stop / time / write build real targeted requests
-      const runningResp = allHttpExamples.get('session-running') as {
+      const runningResp = exampleResp('session-running') as {
         instance: string;
         session: Record<string, unknown>;
         allowed: Record<string, unknown>;
@@ -709,8 +711,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
 
   it('validates client WS frames against ws-client.schema.json and covers all 15 ws-server types', async () => {
     const { wsClient, wsServer } = await protocolSchemas(protocolDir());
-    const runningResp = (await httpExamples()).find((e) => e.name === 'session-running')
-      ?.response as {
+    const runningResp = (buildProtocolExample('session-running') as { response: unknown })
+      .response as {
       session: Record<string, unknown>;
       allowed: Record<string, unknown>;
       runtime: Record<string, unknown>;
@@ -1069,25 +1071,38 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     const { openapi } = await protocolSchemas(protocolDir());
     const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
 
-    const retention = {
-      available: true,
-      recording: true,
-      closed: false,
-      clean_close: true,
-      max_bytes: 67_108_864,
-      retained_bytes: 131_072,
-      chunk_count: 2,
+    const retention = makeRetention({
       total_frames: 5_000,
       retained_frames: 4_800,
       dropped_frames: 200,
-      untimed_dropped: 0,
       oldest_seq: 201,
       latest_seq: 5_000,
       oldest_at_ns: 200_000_000,
       latest_at_ns: 5_000_000_000,
       oldest_ms: 200,
       latest_ms: 5_000,
-    };
+    });
+    const sampleJ1939Msg = makeJ1939Item(201, 203, {
+      last_seq: 204,
+      started_at_ns: 200_000_000,
+      started_at_ms: 200,
+      network: 'J1939_CAN',
+      transport: 'bam',
+      priority: 7,
+      pgn: 0xfeca,
+      pgn_hex: '0xFECA',
+      sa: 0x21,
+      sa_hex: '0x21',
+      da: 0xff,
+      da_hex: '0xFF',
+      da_kind: 'global',
+      length: 20,
+      expected_length: 20,
+      packets_expected: 3,
+      packets_received: 3,
+      frame_count: 4,
+      data: '101112131415161718191A1B1C1D1E1F20212223',
+    });
 
     const cases: {
       route: string;
@@ -1119,32 +1134,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         payload: {
           retention,
           networks: ['J1939_CAN'],
-          items: [
-            {
-              seq: 201,
-              at_ns: 200_000_000,
-              at_ms: 200,
-              network: 'J1939_CAN',
-              id: 0x0cf00400,
-              id_hex: '0x0CF00400',
-              extended: true,
-              dlc: 8,
-              data: '0102030405060708',
-              rtr: false,
-              fd: false,
-              j1939: {
-                priority: 3,
-                pgn: 0xf004,
-                pgn_hex: '0xF004',
-                sa: 0,
-                sa_hex: '0x00',
-                da: null,
-                da_hex: null,
-                da_kind: 'none',
-                pdu1: false,
-              },
-            },
-          ],
+          items: [makeQueryItem(201, 200)],
           has_more: true,
           scan_limited: false,
           cursor_seq: 201,
@@ -1185,40 +1175,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         payload: {
           retention,
           networks: ['J1939_CAN'],
-          items: [
-            {
-              seq: 201,
-              first_seq: 201,
-              last_seq: 204,
-              at_ns: 203_000_000,
-              at_ms: 203,
-              started_at_ns: 200_000_000,
-              started_at_ms: 200,
-              ack_at_ns: null,
-              ack_at_ms: null,
-              network: 'J1939_CAN',
-              transport: 'bam',
-              status: 'complete',
-              abort_reason: 0,
-              priority: 7,
-              pgn: 0xfeca,
-              pgn_hex: '0xFECA',
-              pdu1: false,
-              sa: 0x21,
-              sa_hex: '0x21',
-              da: 0xff,
-              da_hex: '0xFF',
-              da_kind: 'global',
-              length: 20,
-              expected_length: 20,
-              packets_expected: 3,
-              packets_received: 3,
-              frame_count: 4,
-              retransmit_count: 0,
-              conflicting_packets: 0,
-              data: '101112131415161718191A1B1C1D1E1F20212223',
-            },
-          ],
+          items: [sampleJ1939Msg],
           has_more: false,
           scan_limited: false,
           cursor_at_ns: null,
@@ -1239,38 +1196,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           found: true,
           evicted: false,
           partial_frames_evicted: false,
-          message: {
-            seq: 201,
-            first_seq: 201,
-            last_seq: 204,
-            at_ns: 203_000_000,
-            at_ms: 203,
-            started_at_ns: 200_000_000,
-            started_at_ms: 200,
-            ack_at_ns: null,
-            ack_at_ms: null,
-            network: 'J1939_CAN',
-            transport: 'bam',
-            status: 'complete',
-            abort_reason: 0,
-            priority: 7,
-            pgn: 0xfeca,
-            pgn_hex: '0xFECA',
-            pdu1: false,
-            sa: 0x21,
-            sa_hex: '0x21',
-            da: 0xff,
-            da_hex: '0xFF',
-            da_kind: 'global',
-            length: 20,
-            expected_length: 20,
-            packets_expected: 3,
-            packets_received: 3,
-            frame_count: 4,
-            retransmit_count: 0,
-            conflicting_packets: 0,
-            data: '101112131415161718191A1B1C1D1E1F20212223',
-          },
+          message: sampleJ1939Msg,
           frames: [
             {
               frame: {
@@ -1535,8 +1461,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       >
     )['200'].content['application/json'].schema;
 
-    const runningResp = (await httpExamples()).find((e) => e.name === 'session-running')
-      ?.response as {
+    const runningResp = (buildProtocolExample('session-running') as { response: unknown })
+      .response as {
       instance: string;
       session: Record<string, unknown>;
       allowed: Record<string, unknown>;

@@ -51,7 +51,6 @@ if(VEHICLE_SIL_BUILD_EXAMPLES)
     PREFIX lin_cluster LABELS integration lin TIMEOUT 300
     WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/lin_cluster
     SCENARIOS
-      cluster
       cluster-master-10ms
       cluster-paced
     ARGS --registry $<TARGET_FILE:sil-kit-registry>

@@ -15,10 +15,11 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import secrets
 
 import aiohttp
 from aiohttp.test_utils import TestServer
@@ -107,6 +108,137 @@ class Gui:
 
     def stderr_text(self) -> str:
         return self.stderr.read_text(encoding="utf-8", errors="replace")
+
+
+@asynccontextmanager
+async def in_process_stub_gui(
+    tmp_path: Path,
+    *,
+    root: Path = CONFIGS,
+    env: dict[str, str] | None = None,
+    launcher: Path = REPLAY,
+    replay_mistakes: bool = False,
+    initial_file: str | None = None,
+    dev_origin: str | None = None,
+    web_dir: Path | None = None,
+    stop_timeout_s: float | None = None,
+    participant_start_timeout_ms: int = 30000,
+    participant_stop_timeout_ms: int = 10000,
+    external_registry_uri: str | None = None,
+    check_timeout_s: float | None = None,
+    silent_after_s: float | None = None,
+    keep_runs: int = 4,
+    variables: bool = True,
+    save: bool = True,
+    command_changes_allowed: bool = False,
+    auth: bool = True,
+) -> AsyncIterator[tuple[Gui, object, "Client"]]:
+    """Runs the real GuiServer + ServeRuntime + stub/custom launcher in-process over BoundTestServer (127.0.0.1:0).
+
+    Avoids spawning a new `python -m vehicle_sil_gui` subprocess while keeping real aiohttp HTTP/WS, real
+    ConfigService/RunManager/ServeRuntime, and real launcher subprocesses (with REPLAY_REPORT verification).
+    """
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.server import CHECK_TIMEOUT_S, GuiServer, Options
+    from vehicle_sil_gui.session import SILENT_AFTER_S
+
+    report = tmp_path / f"replay-{time.monotonic_ns()}.txt"
+    stderr = tmp_path / f"server-{time.monotonic_ns()}.err"
+    stderr.write_bytes(b"")
+
+    updates: dict[str, str | None] = {
+        "REPLAY_FAULT": None,
+        "REPLAY_CASE": None,
+        "REPLAY_REPORT": str(report),
+    }
+    if "REPLAY_TICK_MS" not in os.environ:
+        updates["REPLAY_TICK_MS"] = "10"
+    if "REPLAY_NO_SLEEPERS" not in os.environ:
+        updates["REPLAY_NO_SLEEPERS"] = "1"
+    if "VEHICLE_SIL_CONTROL_STUBS" not in os.environ and (stubs := _default_control_stubs()) is not None:
+        updates["VEHICLE_SIL_CONTROL_STUBS"] = str(stubs)
+    for k, v in (env or {}).items():
+        updates[k] = v
+
+    saved_env: dict[str, str | None] = {k: os.environ.get(k) for k in updates}
+    prev_tempdir = tempfile.tempdir
+    for k, v in updates.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    if any(k in updates for k in ("TMPDIR", "TEMP", "TMP")):
+        tempfile.tempdir = None
+
+    server: GuiServer | None = None
+    test_server: BoundTestServer | None = None
+    http: aiohttp.ClientSession | None = None
+    try:
+        launcher_obj = Launcher(launcher)
+        await launcher_obj.probe()
+        token = "" if not auth else secrets.token_urlsafe(32)
+        server = GuiServer(Options(
+            root=root,
+            launcher=launcher_obj,
+            port=0,
+            token=token,
+            initial_file=initial_file,
+            dev_origin=dev_origin,
+            web_dir=web_dir,
+            stop_timeout_s=stop_timeout_s,
+            participant_start_timeout_ms=participant_start_timeout_ms,
+            participant_stop_timeout_ms=participant_stop_timeout_ms,
+            external_registry_uri=external_registry_uri,
+            check_timeout_s=CHECK_TIMEOUT_S if check_timeout_s is None else check_timeout_s,
+            silent_after_s=SILENT_AFTER_S if silent_after_s is None else silent_after_s,
+            keep_runs=keep_runs,
+            variables=variables,
+            save=save,
+            command_changes_allowed=command_changes_allowed,
+            auth=auth,
+        ))
+        test_server = BoundTestServer(server)
+        await test_server.start_server()
+        port = test_server.port
+        assert port is not None
+        url = f"http://127.0.0.1:{port}/" if not auth else f"http://127.0.0.1:{port}/#token={token}"
+        gui = Gui(proc=None, port=port, token=token, url=url, stderr=stderr)
+        http = aiohttp.ClientSession()
+        yield gui, server, Client(gui, http)
+    finally:
+        try:
+            if http is not None:
+                await http.close()
+        finally:
+            try:
+                if server is not None:
+                    await server.shutdown()
+            finally:
+                try:
+                    if test_server is not None:
+                        await test_server.close()
+                finally:
+                    tempfile.tempdir = prev_tempdir
+                    for k, prev in saved_env.items():
+                        if prev is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = prev
+        mistakes = report.read_text(encoding="utf-8") if report.exists() else ""
+        if mistakes and not replay_mistakes:
+            raise AssertionError(f"the stand-in launcher (replay_launcher.py) ended on a mistake:\n{mistakes}")
+
+
+def run_stub_gui(
+    test: Callable[["Client"], Awaitable[object]],
+    tmp_path: Path,
+    **kwargs,
+) -> object:
+    """Runs an async test coroutine against an in-process real GuiServer + ServeRuntime + stub launcher."""
+    async def main():
+        async with in_process_stub_gui(tmp_path, **kwargs) as (_gui, _server, client):
+            return await test(client)
+    return asyncio.run(main())
 
 
 @contextmanager
@@ -310,29 +442,6 @@ class BoundTestServer(TestServer):
         self._gui_server.origins.discard("http://127.0.0.1:0")
         self._gui_server.hosts.add(f"127.0.0.1:{self.port}")
         self._gui_server.origins.add(f"http://127.0.0.1:{self.port}")
-
-
-def free_port() -> int:
-    """A TCP port on 127.0.0.1 that nothing listens on now, for a test that listens there only later. It is taken
-    below the ports that the system hands out by itself (to port 0 and to outgoing connections: on Linux from what
-    /proc/sys/net/ipv4/ip_local_port_range says, elsewhere from 49152): a port from there may go, in the meantime,
-    to another test's server at port 0. At random, so that two copies of a test rarely meet."""
-    import random
-    import socket
-    below = 49152
-    try:
-        below = int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0])
-    except (OSError, ValueError, IndexError):
-        pass
-    candidates = [random.randrange(20000, below) for _ in range(100)] if below - 20000 >= 1000 else []
-    for port in [*candidates, 0]:
-        with socket.socket() as s:
-            try:
-                s.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return s.getsockname()[1]
-    raise OSError("no free port on 127.0.0.1")
 
 
 def wait_until(condition: Callable[[], bool], timeout: float = 10) -> bool:

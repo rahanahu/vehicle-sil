@@ -203,7 +203,7 @@ public:
     bool alive() { return !proc_->poll().has_value(); }
 
     template <typename Pred>
-    void wait_stdout(Pred&& pred, const std::string& what, std::chrono::milliseconds timeout = 60s)
+    void wait_stdout(Pred&& pred, const std::string& what, std::chrono::milliseconds timeout = 20s)
     {
         std::unique_lock lock(mu_);
         const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
@@ -220,7 +220,7 @@ public:
     }
 
     template <typename Pred>
-    void wait_stderr(Pred&& pred, const std::string& what, std::chrono::milliseconds timeout = 60s)
+    void wait_stderr(Pred&& pred, const std::string& what, std::chrono::milliseconds timeout = 20s)
     {
         std::unique_lock lock(mu_);
         const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
@@ -246,7 +246,7 @@ public:
             what);
     }
 
-    process::ExitStatus wait_exit(const std::string& what, std::chrono::milliseconds timeout = 60s)
+    process::ExitStatus wait_exit(const std::string& what, std::chrono::milliseconds timeout = 20s)
     {
         const auto st = proc_->wait_for(scaled_timeout(timeout));
         static_cast<void>(proc_->finish_output(scaled_timeout(10s)));
@@ -258,7 +258,7 @@ public:
 
     std::pair<process::ExitStatus, std::chrono::milliseconds>
     wait_exit_timed(std::chrono::steady_clock::time_point from, const std::string& what,
-                    std::chrono::milliseconds timeout = 60s)
+                    std::chrono::milliseconds timeout = 20s)
     {
         const auto st = proc_->wait_for(scaled_timeout(timeout));
         const auto elapsed =
@@ -814,6 +814,10 @@ void scenario_clean_shutdown(const SuiteOptions& o)
         const auto [st, elapsed] = ver.wait_exit_timed(from, "--version baseline");
         require(!st.signal.has_value() && st.code == 0, "--version exited 0");
         baseline_ms = std::min(baseline_ms, elapsed);
+        if (baseline_ms < 500ms)
+        {
+            break;
+        }
     }
 #if defined(__SANITIZE_THREAD__)
     constexpr bool kUnderTsan = true;
@@ -867,6 +871,14 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             require(!lines.empty() && contains(lines.back(), R"("state":"ended")"),
                     "stop-cmd monitor emitted ended:\n" + mon.debug_dump());
             best = std::min(best, elapsed);
+#ifndef _WIN32
+            if (best < stop_limit_ms)
+            {
+                break;
+            }
+#else
+            break;
+#endif
         }
 #ifndef _WIN32
         require(best < stop_limit_ms,
@@ -897,6 +909,14 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             require(!lines.empty() && contains(lines.back(), R"("state":"ended")"),
                     "eof monitor emitted ended:\n" + mon.debug_dump());
             best = std::min(best, elapsed);
+#ifndef _WIN32
+            if (best < stop_limit_ms)
+            {
+                break;
+            }
+#else
+            break;
+#endif
         }
 #ifndef _WIN32
         require(best < stop_limit_ms,
@@ -926,6 +946,14 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             require(!lines.empty() && contains(lines.back(), R"("state":"ended")"),
                     "timeout-json monitor emitted ended:\n" + mon.debug_dump());
             best = std::min(best, elapsed);
+#ifndef _WIN32
+            if (best < timeout_limit_ms)
+            {
+                break;
+            }
+#else
+            break;
+#endif
         }
 #ifndef _WIN32
         require(best < timeout_limit_ms,
@@ -951,6 +979,14 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             require(!st.signal.has_value() && st.code == 0,
                     "timeout-text monitor exited 0:\n" + mon.debug_dump());
             best = std::min(best, elapsed);
+#ifndef _WIN32
+            if (best < timeout_limit_ms)
+            {
+                break;
+            }
+#else
+            break;
+#endif
         }
 #ifndef _WIN32
         require(best < timeout_limit_ms,
@@ -982,6 +1018,10 @@ void scenario_clean_shutdown(const SuiteOptions& o)
             require(!lines.empty() && contains(lines.back(), R"("state":"ended")"),
                     "sigint-stdin monitor emitted ended:\n" + mon.debug_dump());
             best = std::min(best, elapsed);
+            if (best < stop_limit_ms)
+            {
+                break;
+            }
         }
         require(best < stop_limit_ms,
                 "monitor --stdin-commands --json SIGINT with open stdin joined cleanly, took " +

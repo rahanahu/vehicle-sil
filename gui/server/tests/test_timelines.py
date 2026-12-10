@@ -11,7 +11,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
-from conftest import CONFIGS, REPLAY, REPOSITORY, BoundTestServer, Client, gui_server, is_ended, is_synced, run_async, stop_server
+from conftest import CONFIGS, REPLAY, REPOSITORY, BoundTestServer, Client, is_ended, is_synced, run_stub_gui
 
 from vehicle_sil_gui import timelines as timeline_files
 from vehicle_sil_gui.launcher import Launcher, serve_run_command
@@ -44,182 +44,175 @@ async def get_raw(c: Client, path: str, **headers) -> tuple[int, bytes, dict]:
 
 
 def test_a_scenario_run_records_its_timeline_and_the_server_serves_it(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        where: list[Path] = []
+    where: list[Path] = []
 
-        async def talk(c: Client) -> None:
-            session, run_start = await run_to_end(c, {"file": "simulation.yaml", "scenario": FAIL})
-            assert "timeline" not in run_start
-            assert "timeline" not in session["result"]["scenario"]
-            path = Path(session["result"]["timeline"])
-            assert path.is_absolute() and path.parent.name.startswith("vehicle-sil-gui-timelines-")
-            where.append(path.parent)
-            assert "timeline_url" not in session["scenario"]
-            url = session["timeline_url"]
-            assert url == api_path(session["id"]) == f"api/timeline/{session['id']}"
+    async def talk(c: Client) -> None:
+        session, run_start = await run_to_end(c, {"file": "simulation.yaml", "scenario": FAIL})
+        assert "timeline" not in run_start
+        assert "timeline" not in session["result"]["scenario"]
+        path = Path(session["result"]["timeline"])
+        assert path.is_absolute() and path.parent.name.startswith("vehicle-sil-gui-timelines-")
+        where.append(path.parent)
+        assert "timeline_url" not in session["scenario"]
+        url = session["timeline_url"]
+        assert url == api_path(session["id"]) == f"api/timeline/{session['id']}"
 
-            status, body, headers = await get_raw(c, url)
-            assert status == 200, body
-            assert json.loads(body)["vehicle_sil_timeline"] == 3
-            assert headers["Content-Type"].startswith("application/json")
-            assert headers["Content-Disposition"] == 'inline; filename="fails.timeline.json"'
-            assert headers["Cache-Control"] == "no-store" and headers["Content-Security-Policy"] == CSP
+        status, body, headers = await get_raw(c, url)
+        assert status == 200, body
+        assert json.loads(body)["vehicle_sil_timeline"] == 3
+        assert headers["Content-Type"].startswith("application/json")
+        assert headers["Content-Disposition"] == 'inline; filename="fails.timeline.json"'
+        assert headers["Cache-Control"] == "no-store" and headers["Content-Security-Policy"] == CSP
 
-            # The token is needed, as for every api/ request
-            for token in (None, "wrong"):
-                status, body, headers = await get_raw(c, url, token=token)
-                assert status == 401 and json.loads(body)["error"]["code"] == "unauthorized"
+        # The token is needed, as for every api/ request
+        for token in (None, "wrong"):
+            status, body, headers = await get_raw(c, url, token=token)
+            assert status == 401 and json.loads(body)["error"]["code"] == "unauthorized"
 
-            # Another run: a manual run without record has none; an id the server never gave has none
-            other, run_start_other = await run_to_end(c, {"file": "simulation.yaml", "stop_at_ms": 1000})
-            assert "timeline" not in run_start_other and other["scenario"] is None and "scenario" not in other["result"]
-            assert other.get("timeline_url") is None
-            for wrong in (other["id"], "999", "x", "-1", "1e3", "１"):
-                status, body = await c.get(f"api/timeline/{wrong}")
-                assert (status, body["error"]["code"]) == (404, "no-timeline"), (wrong, body)
-                assert "records one" in body["error"]["message"]
-            # The first run's file is still there
-            status, _, _ = await get_raw(c, url)
-            assert status == 200
-        run_async(talk, gui)
-        assert stop_server(gui.proc) == 0
+        # Another run: a manual run without record has none; an id the server never gave has none
+        other, run_start_other = await run_to_end(c, {"file": "simulation.yaml", "stop_at_ms": 1000})
+        assert "timeline" not in run_start_other and other["scenario"] is None and "scenario" not in other["result"]
+        assert other.get("timeline_url") is None
+        for wrong in (other["id"], "999", "x", "-1", "1e3", "１"):
+            status, body = await c.get(f"api/timeline/{wrong}")
+            assert (status, body["error"]["code"]) == (404, "no-timeline"), (wrong, body)
+            assert "records one" in body["error"]["message"]
+        # The first run's file is still there
+        status, _, _ = await get_raw(c, url)
+        assert status == 200
+    run_stub_gui(talk, tmp_path)
     assert where and not where[0].exists(), "the server removes its timeline files when it ends"
 
 
 def test_a_manual_run_with_record_writes_and_serves_a_timeline(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            session, run_start = await run_to_end(
-                c,
-                {
-                    "file": "simulation.yaml",
-                    "stop_at_ms": 1000,
-                    "record": ["Engine.engine.speed", "Dashboard.dashboard.speed"],
-                },
-            )
-            assert "timeline" not in run_start
-            assert session["scenario"] is None
-            assert "scenario" not in session["result"]
-            path = Path(session["result"]["timeline"])
-            assert path.is_absolute() and path.parent.name.startswith("vehicle-sil-gui-timelines-")
-            url = session["timeline_url"]
-            assert url == api_path(session["id"])
+    async def talk(c: Client) -> None:
+        session, run_start = await run_to_end(
+            c,
+            {
+                "file": "simulation.yaml",
+                "stop_at_ms": 1000,
+                "record": ["Engine.engine.speed", "Dashboard.dashboard.speed"],
+            },
+        )
+        assert "timeline" not in run_start
+        assert session["scenario"] is None
+        assert "scenario" not in session["result"]
+        path = Path(session["result"]["timeline"])
+        assert path.is_absolute() and path.parent.name.startswith("vehicle-sil-gui-timelines-")
+        url = session["timeline_url"]
+        assert url == api_path(session["id"])
 
-            status, body, headers = await get_raw(c, url)
-            assert status == 200, body
-            tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 3
-            assert tl["scenario"] is None
-            assert tl["recorded_to_ms"] == 1000
-            assert tl["steps"] == [] and tl["lines"] == []
-            assert [v["name"] for v in tl["variables"]] == ["Engine.engine.speed", "Dashboard.dashboard.speed"]
-            assert all(v["recorded"] is True and v["written"] is False and v["watched"] is False for v in tl["variables"])
-            assert headers["Content-Disposition"] == 'inline; filename="simulation.timeline.json"'
-        run_async(talk, gui)
+        status, body, headers = await get_raw(c, url)
+        assert status == 200, body
+        tl = json.loads(body)
+        assert tl["vehicle_sil_timeline"] == 3
+        assert tl["scenario"] is None
+        assert tl["recorded_to_ms"] == 1000
+        assert tl["steps"] == [] and tl["lines"] == []
+        assert [v["name"] for v in tl["variables"]] == ["Engine.engine.speed", "Dashboard.dashboard.speed"]
+        assert all(v["recorded"] is True and v["written"] is False and v["watched"] is False for v in tl["variables"])
+        assert headers["Content-Disposition"] == 'inline; filename="simulation.timeline.json"'
+    run_stub_gui(talk, tmp_path)
 
 
 def test_a_manual_run_with_record_events_writes_and_serves_a_timeline(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            session, run_start = await run_to_end(
-                c,
-                {
-                    "file": "simulation.yaml",
-                    "stop_at_ms": 500,
-                    "record_events": True,
-                },
-            )
-            assert "timeline" not in run_start
-            assert session["scenario"] is None
-            url = session["timeline_url"]
-            assert url == api_path(session["id"])
+    async def talk(c: Client) -> None:
+        session, run_start = await run_to_end(
+            c,
+            {
+                "file": "simulation.yaml",
+                "stop_at_ms": 500,
+                "record_events": True,
+            },
+        )
+        assert "timeline" not in run_start
+        assert session["scenario"] is None
+        url = session["timeline_url"]
+        assert url == api_path(session["id"])
 
-            status, body, headers = await get_raw(c, url)
-            assert status == 200, body
-            tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 3
-            assert tl["scenario"] is None
-            assert tl["recorded_to_ms"] == 500
-            assert tl["variables"] == [] and tl["series"] == []
-            assert len(tl["events"]) >= 2
-            assert tl["events"][0]["at_ms"] == 0
-            assert tl["limits"]["events_dropped"] == []
-            assert headers["Content-Disposition"] == 'inline; filename="simulation.timeline.json"'
-        run_async(talk, gui)
+        status, body, headers = await get_raw(c, url)
+        assert status == 200, body
+        tl = json.loads(body)
+        assert tl["vehicle_sil_timeline"] == 3
+        assert tl["scenario"] is None
+        assert tl["recorded_to_ms"] == 500
+        assert tl["variables"] == [] and tl["series"] == []
+        assert len(tl["events"]) >= 2
+        assert tl["events"][0]["at_ms"] == 0
+        assert tl["limits"]["events_dropped"] == []
+        assert headers["Content-Disposition"] == 'inline; filename="simulation.timeline.json"'
+    run_stub_gui(talk, tmp_path)
 
 
 def test_a_scenario_run_with_record_events_includes_events_and_omits_when_off(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            with_ev, _ = await run_to_end(
-                c, {"file": "simulation.yaml", "scenario": PASS, "record_events": True},
-            )
-            status, body, _ = await get_raw(c, with_ev["timeline_url"])
-            assert status == 200
-            tl_with = json.loads(body)
-            assert isinstance(tl_with["events"], list) and len(tl_with["events"]) >= 2
-            assert tl_with["limits"]["events_dropped"] == []
+    async def talk(c: Client) -> None:
+        with_ev, _ = await run_to_end(
+            c, {"file": "simulation.yaml", "scenario": PASS, "record_events": True},
+        )
+        status, body, _ = await get_raw(c, with_ev["timeline_url"])
+        assert status == 200
+        tl_with = json.loads(body)
+        assert isinstance(tl_with["events"], list) and len(tl_with["events"]) >= 2
+        assert tl_with["limits"]["events_dropped"] == []
 
-            without_ev, _ = await run_to_end(c, {"file": "simulation.yaml", "scenario": PASS})
-            status2, body2, _ = await get_raw(c, without_ev["timeline_url"])
-            assert status2 == 200
-            tl_without = json.loads(body2)
-            assert "events" not in tl_without
-            assert "events_dropped" not in tl_without["limits"]
-        run_async(talk, gui)
+        without_ev, _ = await run_to_end(c, {"file": "simulation.yaml", "scenario": PASS})
+        status2, body2, _ = await get_raw(c, without_ev["timeline_url"])
+        assert status2 == 200
+        tl_without = json.loads(body2)
+        assert "events" not in tl_without
+        assert "events_dropped" not in tl_without["limits"]
+    run_stub_gui(talk, tmp_path)
 
 
 def test_a_manual_run_with_record_can_writes_and_serves_a_timeline(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            session, run_start = await run_to_end(
-                c,
-                {
-                    "file": "simulation.yaml",
-                    "stop_at_ms": 500,
-                    "record_can": True,
-                },
-            )
-            assert "timeline" not in run_start
-            assert session["scenario"] is None
-            url = session["timeline_url"]
-            assert url == api_path(session["id"])
+    async def talk(c: Client) -> None:
+        session, run_start = await run_to_end(
+            c,
+            {
+                "file": "simulation.yaml",
+                "stop_at_ms": 500,
+                "record_can": True,
+            },
+        )
+        assert "timeline" not in run_start
+        assert session["scenario"] is None
+        url = session["timeline_url"]
+        assert url == api_path(session["id"])
 
-            status, body, headers = await get_raw(c, url)
-            assert status == 200, body
-            tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 3
-            assert tl["scenario"] is None
-            assert tl["recorded_to_ms"] == 500
-            assert tl["variables"] == [] and tl["series"] == []
-            assert len(tl["can_frames"]) >= 2
-            assert tl["can_frames"][0]["at_ms"] == 0
-            assert tl["can_frames"][0]["network"] == "J1939_CAN"
-            assert tl["limits"]["can_dropped"] == []
-            assert headers["Content-Disposition"] == 'inline; filename="simulation.timeline.json"'
-        run_async(talk, gui)
+        status, body, headers = await get_raw(c, url)
+        assert status == 200, body
+        tl = json.loads(body)
+        assert tl["vehicle_sil_timeline"] == 3
+        assert tl["scenario"] is None
+        assert tl["recorded_to_ms"] == 500
+        assert tl["variables"] == [] and tl["series"] == []
+        assert len(tl["can_frames"]) >= 2
+        assert tl["can_frames"][0]["at_ms"] == 0
+        assert tl["can_frames"][0]["network"] == "J1939_CAN"
+        assert tl["limits"]["can_dropped"] == []
+        assert headers["Content-Disposition"] == 'inline; filename="simulation.timeline.json"'
+    run_stub_gui(talk, tmp_path)
 
 
 def test_a_scenario_run_with_record_can_includes_frames_and_omits_when_off(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            with_can, _ = await run_to_end(
-                c, {"file": "simulation.yaml", "scenario": PASS, "record_can": True},
-            )
-            status, body, _ = await get_raw(c, with_can["timeline_url"])
-            assert status == 200
-            tl_with = json.loads(body)
-            assert isinstance(tl_with["can_frames"], list) and len(tl_with["can_frames"]) >= 2
-            assert tl_with["limits"]["can_dropped"] == []
+    async def talk(c: Client) -> None:
+        with_can, _ = await run_to_end(
+            c, {"file": "simulation.yaml", "scenario": PASS, "record_can": True},
+        )
+        status, body, _ = await get_raw(c, with_can["timeline_url"])
+        assert status == 200
+        tl_with = json.loads(body)
+        assert isinstance(tl_with["can_frames"], list) and len(tl_with["can_frames"]) >= 2
+        assert tl_with["limits"]["can_dropped"] == []
 
-            # Second run in the same hot server without record_can omits can_frames & can_dropped
-            without_can, _ = await run_to_end(c, {"file": "simulation.yaml", "scenario": PASS})
-            status2, body2, _ = await get_raw(c, without_can["timeline_url"])
-            assert status2 == 200
-            tl_without = json.loads(body2)
-            assert "can_frames" not in tl_without
-            assert "can_dropped" not in tl_without["limits"]
-        run_async(talk, gui)
+        # Second run in the same hot server without record_can omits can_frames & can_dropped
+        without_can, _ = await run_to_end(c, {"file": "simulation.yaml", "scenario": PASS})
+        status2, body2, _ = await get_raw(c, without_can["timeline_url"])
+        assert status2 == 200
+        tl_without = json.loads(body2)
+        assert "can_frames" not in tl_without
+        assert "can_dropped" not in tl_without["limits"]
+    run_stub_gui(talk, tmp_path)
 
 
 def _built_timeline_page(directory: Path) -> Path:

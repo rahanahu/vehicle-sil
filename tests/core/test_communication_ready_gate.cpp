@@ -48,7 +48,7 @@ AfterStop communication_ready_after_stop(Registered registered)
 {
     const InProcessRegistry registry;
     auto options = coordinated_options("Late", registry.uri, VirtualTimeOptions{1ms});
-    options.shutdown_timeout = 100ms; // stop() waits this long: nothing stops a lifecycle before Running
+    options.shutdown_timeout = 40ms; // stop() waits this long: nothing stops a lifecycle before Running
     ParticipantRuntime runtime(options);
     std::atomic<int> calls{0};
     runtime.set_step_handler([](SimTime, SimDuration) {});
@@ -65,7 +65,7 @@ AfterStop communication_ready_after_stop(Registered registered)
         runtime.set_communication_ready_handler_async([&] { ++calls; });
         break;
     }
-    CHECK(throws<StartTimeoutError>([&] { runtime.start(100ms); }));
+    CHECK(throws<StartTimeoutError>([&] { runtime.start(40ms); }));
     runtime.stop("the start timed out");
     CHECK_EQ(calls.load(), 0);
 
@@ -106,27 +106,15 @@ AfterStop communication_ready_after_stop(Registered registered)
 
 } // namespace
 
-TEST_CASE(communication_ready_after_stop_does_not_call_the_handler_that_was_set)
+TEST_CASE(communication_ready_after_stop_does_not_call_handlers_and_completes_window)
 {
-    const auto result = communication_ready_after_stop(Registered::Set);
-    CHECK_EQ(result.calls, 0);
-    CHECK(result.went_on);
-}
-
-TEST_CASE(communication_ready_after_stop_does_not_call_an_added_handler)
-{
-    const auto result = communication_ready_after_stop(Registered::Added);
-    CHECK_EQ(result.calls, 0);
-    CHECK(result.went_on);
-}
-
-TEST_CASE(communication_ready_after_stop_completes_the_window_without_calling_its_handler)
-{
-    // Nobody is told that the window opened, so nobody would complete it: the runtime does, and
-    // the lifecycle goes on to where the stop reaches it, as with the other two kinds.
-    const auto result = communication_ready_after_stop(Registered::Async);
-    CHECK_EQ(result.calls, 0);
-    CHECK(result.went_on);
+    // Covers set, added, and async (window auto-completed by runtime) CommunicationReady handlers.
+    for (const Registered mode : {Registered::Set, Registered::Added, Registered::Async})
+    {
+        const auto result = communication_ready_after_stop(mode);
+        CHECK_EQ(result.calls, 0);
+        CHECK(result.went_on);
+    }
 }
 
 TEST_CASE(communication_ready_handler_that_runs_is_waited_for_by_stop)
@@ -155,8 +143,8 @@ TEST_CASE(communication_ready_handler_that_runs_is_waited_for_by_stop)
         runtime.stop("the start timed out");
         done_when_stop_returned.store(done.load());
     });
-    // Long enough for a stop() that only waits for the shutdown (shutdown_timeout) to return.
-    std::this_thread::sleep_for(300ms);
+    // Long enough for a stop() that only waits for the shutdown (shutdown_timeout = 50 ms) to return.
+    std::this_thread::sleep_for(120ms);
     release.store(true);
     stopper.join();
     CHECK(done_when_stop_returned.load());

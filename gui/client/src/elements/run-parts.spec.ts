@@ -1,10 +1,9 @@
+import { settle } from '../testing/elements-harness';
 import { userEvent } from 'vitest/browser';
 import { ActionError } from '../index';
 import { fakeFront, ok, refused } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { pageIntent, setReasonText } from './index';
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function mount<K extends 'vsil-status' | 'vsil-run-controls' | 'vsil-time-controls'>(
   tag: K,
