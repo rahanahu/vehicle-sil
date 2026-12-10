@@ -14,7 +14,8 @@ import { vi } from 'vitest';
 import { GUI_FRONT } from '../core/session/gui-client';
 import { TimelineCompareStore } from '../core/timeline-compare-store';
 import { RunSession } from './run-session';
-import { RunTimelineCompare } from './run-timeline-compare';
+import { RunTimelineCompare, nonTimedDiffReasons, stepDiffJumpMs } from './run-timeline-compare';
+import { diffTimelines } from '@vehicle-sil/gui-client/timeline';
 
 class Cell<T> implements Readable<T> {
   private readonly listeners = new Set<(v: T) => void>();
@@ -360,5 +361,100 @@ describe('RunTimelineCompare', () => {
     expect(realCompare.reloadNotice()).toBeNull();
     expect(realStore.localAfter()).toBeNull();
     expect(realStore.localBefore()).toBeNull();
+  });
+
+  it('includes availabilityMs in stepDiffJumpMs and truncated availability diffs in nonTimedDiffReasons', () => {
+    const before: TimelineDocument = {
+      vehicle_sil_timeline: 3,
+      recorded_to_ms: 200,
+      scenario: { name: 'avail', file: 's.yaml', status: 'passed', over_at_ms: 200 },
+      variables: [
+        {
+          name: 'AuxEcu.aux.lever_pos',
+          participant: 'AuxEcu',
+          type: 'real',
+          watched: true,
+        },
+      ],
+      steps: [],
+      series: [
+        {
+          variable: 'AuxEcu.aux.lever_pos',
+          source: 'sampled',
+          points: [[0, 0]],
+          availability: [
+            { at_ms: 0, state: 'unknown' },
+            { at_ms: 20, state: 'active' },
+          ],
+        },
+      ],
+    };
+    const after: TimelineDocument = {
+      ...before,
+      series: [
+        {
+          variable: 'AuxEcu.aux.lever_pos',
+          source: 'sampled',
+          points: [[0, 0]],
+          availability: [
+            { at_ms: 0, state: 'unknown' },
+            { at_ms: 40, state: 'inactive' },
+            { at_ms: 120, state: 'active' },
+          ],
+        },
+      ],
+    };
+    const truncatedDiff = diffTimelines(before, after, { maxVariables: 0 });
+    expect(truncatedDiff.identical).toBe(false);
+    expect(truncatedDiff.availability.total).toBe(1);
+    const reasons = nonTimedDiffReasons(truncatedDiff);
+    expect(reasons.some((r) => r.includes('1'))).toBe(true);
+
+    const sdJump = stepDiffJumpMs({
+      index: 1,
+      change: 'changed',
+      kind: 'expect',
+      beforeKind: 'expect',
+      text: null,
+      beforeStatus: 'failed',
+      afterStatus: 'failed',
+      beforeAtMs: null,
+      afterAtMs: null,
+      beforeCode: 'scenario-failed',
+      afterCode: 'scenario-failed',
+      beforeFailureWrite: null,
+      afterFailureWrite: null,
+      beforeFailureWriteVariable: null,
+      afterFailureWriteVariable: null,
+      conditionDiffs: [
+        {
+          condition: 0,
+          change: 'changed',
+          beforeVariable: 'AuxEcu.aux.lever_pos',
+          afterVariable: 'AuxEcu.aux.lever_pos',
+          beforeExpected: [],
+          afterExpected: [],
+          beforeActual: null,
+          afterActual: null,
+          beforeSampleMs: null,
+          afterSampleMs: null,
+          beforeExpectedAvailability: 'active',
+          afterExpectedAvailability: 'active',
+          beforeActualAvailability: 'unknown',
+          afterActualAvailability: 'inactive',
+          beforeAvailabilityMs: 30,
+          afterAvailabilityMs: 45,
+          beforeAvailabilitySinceMs: 10,
+          afterAvailabilitySinceMs: 45,
+          beforeAvailabilityReason: 'mismatch',
+          afterAvailabilityReason: 'mismatch',
+          beforeCompared: null,
+          afterCompared: null,
+        },
+      ],
+      writeDiffs: [],
+      canEvidenceDiff: null,
+    });
+    expect(sdJump).toBe(30);
   });
 });

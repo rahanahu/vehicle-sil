@@ -3250,6 +3250,10 @@
       "source": "追加・削除された信号のみ相違（+{$added} / -{$removed}）",
       "target": "Only added/removed signals differ (+{$added} / -{$removed})"
     },
+    "6659477855482633743": {
+      "source": "I/O 利用状態の履歴が相違（{$count} 件）",
+      "target": "I/O availability histories differ ({$count})"
+    },
     "5813608535763167172": {
       "source": "CAN リング欠落により完全一致判定不可",
       "target": "CAN ring eviction prevents confirming exact equality"
@@ -3577,6 +3581,18 @@
     "4199560137393428994": {
       "source": "Before のみ:",
       "target": "Before only:"
+    },
+    "7346242211448124511": {
+      "source": " 利用状態が乖離した信号（{$INTERPOLATION} 件） ",
+      "target": " Diverged I/O availability ({$INTERPOLATION}) "
+    },
+    "4966127987506654327": {
+      "source": " 遷移 {$INTERPOLATION} → {$INTERPOLATION_1} ",
+      "target": " transitions {$INTERPOLATION} → {$INTERPOLATION_1} "
+    },
+    "5752032524780733298": {
+      "source": " ほかに {$INTERPOLATION} 件の利用状態差分があります。 ",
+      "target": " {$INTERPOLATION} more availability differences not shown. "
     },
     "4492337953305065270": {
       "source": "Fault・イベント・インライン CAN 差分",

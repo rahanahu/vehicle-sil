@@ -737,4 +737,168 @@ describe('TimelineCompareCard', () => {
       },
     });
   });
+
+  it('T5: renders dedicated compare-availability-diffs independently of variable diffs and jumps on click', async () => {
+    const before = baseDoc({
+      variables: [
+        {
+          name: 'AuxEcu.aux.lever_pos',
+          participant: 'AuxEcu',
+          type: 'real',
+          causality: 'output',
+          unit: '',
+          written: false,
+          watched: true,
+          recorded: true,
+        },
+      ],
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'passed',
+          at_ms: 200,
+          text: 'expect AuxEcu.aux.lever_pos availability active',
+        },
+      ],
+      series: [
+        {
+          variable: 'AuxEcu.aux.lever_pos',
+          source: 'sampled',
+          points: [[0, 0]],
+          availability: [
+            { at_ms: 0, state: 'unknown' },
+            { at_ms: 20, state: 'active' },
+          ],
+        },
+      ],
+    });
+    const after = baseDoc({
+      variables: before.variables,
+      steps: before.steps,
+      series: [
+        {
+          variable: 'AuxEcu.aux.lever_pos',
+          source: 'sampled',
+          points: [[0, 0]],
+          availability: [
+            { at_ms: 0, state: 'unknown' },
+            { at_ms: 40, state: 'inactive' },
+            { at_ms: 120, state: 'active' },
+          ],
+        },
+      ],
+    });
+
+    setPair(before, after);
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    // Step diffs and scalar variable diffs are empty, yet availability diffs section renders.
+    expect(root().querySelector('[data-testid="compare-variable-diffs"]')).toBeNull();
+    const availSection = root().querySelector('[data-testid="compare-availability-diffs"]');
+    expect(availSection).not.toBeNull();
+    expect(availSection!.textContent).toContain('AuxEcu.aux.lever_pos');
+    expect(availSection!.textContent).toContain('20 ms: active → unknown');
+
+    const jumpBtn = root().querySelector<HTMLButtonElement>(
+      '[data-testid="compare-availability-jump"]',
+    );
+    expect(jumpBtn).not.toBeNull();
+    const pinSpy = vi.spyOn(timelineEl()!, 'pinCursor');
+    jumpBtn!.click();
+    expect(pinSpy).toHaveBeenCalledWith(20);
+  });
+
+  it('renders availability conditionDiffs fields and uses availabilityMs fallback for jump button', async () => {
+    const before = baseDoc({
+      scenario: {
+        name: 'avail-cond',
+        file: 's.yaml',
+        status: 'failed',
+        over_at_ms: 100,
+        failed_at_ms: 100,
+      },
+      steps: [
+        {
+          index: 1,
+          kind: 'expect',
+          status: 'failed',
+          at_ms: 100,
+          code: 'scenario-failed',
+          text: 'expect AuxEcu.aux.lever_pos availability active',
+          failure: {
+            at_ms: 100,
+            code: 'scenario-failed',
+            conditions: [
+              {
+                condition: 0,
+                variable: 'AuxEcu.aux.lever_pos',
+                expected: [],
+                actual: null,
+                sample_ms: null,
+                expected_availability: 'active',
+                actual_availability: 'unknown',
+                availability_ms: 35,
+                availability_since_ms: 10,
+                availability_reason: 'mismatch',
+              },
+            ],
+            writes: [],
+            write: null,
+          },
+        },
+      ],
+      series: [],
+    });
+    const after = baseDoc({
+      scenario: before.scenario,
+      steps: [
+        {
+          ...before.steps[0],
+          failure: {
+            at_ms: 100,
+            code: 'scenario-failed',
+            conditions: [
+              {
+                condition: 0,
+                variable: 'AuxEcu.aux.lever_pos',
+                expected: [],
+                actual: null,
+                sample_ms: null,
+                expected_availability: 'active',
+                actual_availability: 'inactive',
+                availability_ms: 45,
+                availability_since_ms: 45,
+                availability_reason: 'mismatch',
+              },
+            ],
+            writes: [],
+            write: null,
+          },
+        },
+      ],
+      series: [],
+    });
+
+    setPair(before, after);
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    const availRow = root().querySelector('[data-testid="compare-condition-availability"]');
+    expect(availRow).not.toBeNull();
+    expect(availRow!.textContent).toContain('unknown → inactive');
+    expect(availRow!.textContent).toContain('35 ms →');
+    expect(availRow!.textContent).toContain('45 ms');
+
+    const condJump = root().querySelector<HTMLButtonElement>(
+      '[data-testid="compare-condition-jump"]',
+    );
+    expect(condJump).not.toBeNull();
+    expect(condJump!.textContent).toContain('45 ms');
+  });
 });
