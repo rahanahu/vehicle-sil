@@ -179,7 +179,7 @@ def test_write_before_the_start_and_read_while_it_stands_still(tmp_path: Path) -
             last = (await ws.until(is_values(2)))[-1]
             assert last["paused"] is False and "engine.speed" in last["peers"]["Engine"]["values"]
             text = json.dumps(ws.received)
-            assert gui.token not in text and "operator vehicle-sil-gui" not in text
+            assert c.gui.token not in text and "operator vehicle-sil-gui" not in text
             await ws.close()
         run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER), env=env)
         assert cred_paths and not cred_paths[0].exists()
@@ -896,8 +896,12 @@ def test_real_scenario_handover_holds_at_max_speed_and_unlocks_writes(tmp_path: 
         assert sess_ho["session"]["scenario"]["status"] == "passed"
         assert sess_ho["session"]["scenario"]["over_at_ms"] == 400
 
-        # Even at speed="max", virtual time holds at 400 ms until Step/Resume: round-trip a pause
-        # command to prove the real C++ launcher loop processed input without advancing virtual time.
+        # Even at speed="max", virtual time holds at 400 ms until Step/Resume: wait for the launcher's
+        # paused time event at 400 ms, then round-trip a pause command to prove the C++ launcher loop
+        # processed input without advancing virtual time.
+        time_reached = lambda m: m["type"] == "event" and m["event"]["event"] == "time" and m["event"]["sim_ms"] >= 400
+        if not any(time_reached(m) for m in ws.received):
+            await ws.until(time_reached)
         st_p, _ = await c.post("api/time", {"command": "pause", "id": 99, "run_id": sid, "instance": inst})
         assert st_p == 200
         await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "command" and m["event"].get("id") == 99)
