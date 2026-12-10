@@ -106,8 +106,9 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
                   seqOffset = 0;
                   lastStreamSeq = packet['stream_seq'];
                 } else if (seqOffset > 0) {
-                  lastStreamSeq = Math.max(lastStreamSeq + 1, packet['stream_seq'] + seqOffset);
-                  client.send(JSON.stringify({ ...packet, stream_seq: lastStreamSeq }));
+                  const mappedSeq = packet['stream_seq'] + seqOffset;
+                  lastStreamSeq = Math.max(lastStreamSeq, mappedSeq);
+                  client.send(JSON.stringify({ ...packet, stream_seq: mappedSeq }));
                   return;
                 } else {
                   lastStreamSeq = Math.max(lastStreamSeq, packet['stream_seq']);
@@ -198,8 +199,9 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
         await expect.poll(() => Boolean(socket && variables)).toBe(true);
         const complete = variables!;
         // Hold live upstream `variables` updates while exercising synthetic transient peer states so
-        // a real server refresh cannot overwrite them mid-batch, and keep `stream_seq` monotonic so
-        // later real events (including run end) are not dropped as stale.
+        // a real server refresh cannot overwrite them mid-batch, and shift subsequent upstream
+        // `stream_seq` by the synthetic offset so later real events (including run end) remain
+        // ordered while duplicate/out-of-order frames stay droppable by SessionFeed.
         suppressVariables = true;
         try {
           // A new run first reports no peers, then another ECU can appear before the selected one.
