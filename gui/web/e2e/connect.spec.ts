@@ -1,18 +1,20 @@
 // 実行の画面でネットワークを外につなぐ（<vsil-connect> / <vsil-outside> + 1x 実時間固定バッジ）の E2E 試験。
-import { expect, test } from '@playwright/test';
-import { CONFIGS, REPLAY_LAUNCHER, GuiServer, launchGuiServer } from './support/gui-server';
+import { expect, test } from './support/gui-test';
 import { VIEWPORTS, findLayoutProblems } from './support/layout';
 import {
   RUN_TIMEOUT,
   WORDS,
   choose,
   openAdvancedOptions,
+  openRun,
+  press,
   selectRunTab,
   start,
   startButton,
   stopButton,
+  stopIfRunning,
+  stopOnServer,
 } from './support/run-page';
-import { stopRun } from './support/variables-page';
 
 const SHOTS_DIR = process.env['VEHICLE_SIL_GUI_SHOTS'];
 
@@ -20,12 +22,6 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
   page,
 }, testInfo) => {
   test.skip(testInfo.project.name !== 'static', 'only with the built screen');
-  const server: GuiServer = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    env: { REPLAY_TICK_MS: '150' },
-    port: 0,
-  });
   const posted: { path: string; body: unknown }[] = [];
   page.on('request', (request) => {
     if (request.method() === 'POST')
@@ -43,11 +39,10 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
   };
 
   try {
-    await page.goto(server.url);
-    await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
+    await openRun(page, 'ja');
+    await stopIfRunning(page, 'ja');
     await choose(page, 'connect.yaml');
     await openAdvancedOptions(page);
-    await page.getByTestId('stop-at-ms').fill('1000');
 
     const eth = page.getByTestId('connect-ETH_EXT');
     const select = eth.locator('select');
@@ -99,13 +94,12 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     await expect(page.getByTestId('connect-ETH_EXT')).toBeHidden();
     await shoot('running');
 
-    // Run ends: outside row clears, selection remains without re-listing, single shared WebSocket
+    // Stop run deterministically: outside row clears, selection remains without re-listing, single shared WebSocket
+    await press(stopButton(page));
     await expect(page.getByTestId('outcome')).not.toHaveAttribute('data-tone', 'active', {
-      timeout: 3 * RUN_TIMEOUT,
+      timeout: RUN_TIMEOUT,
     });
-    await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
-      timeout: 3 * RUN_TIMEOUT,
-    });
+    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.start));
     await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('outside-card')).toHaveCount(0, { timeout: RUN_TIMEOUT });
     await selectRunTab(page, 'overview');
@@ -127,8 +121,6 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     await expect(select).toHaveValue('none');
     await expect(page.getByTestId('connect-summary')).toHaveCount(0);
   } finally {
-    await stopRun(page, { base: new URL('/', server.url).href, token: server.token });
-    await page.close();
-    await server.stop();
+    await stopOnServer(page).catch(() => undefined);
   }
 });

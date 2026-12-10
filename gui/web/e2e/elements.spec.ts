@@ -56,7 +56,7 @@ async function serve(
     root: CONFIGS,
     config: join(CONFIGS, config),
     env: {
-      REPLAY_TICK_MS: '20',
+      REPLAY_TICK_MS: '10',
       REPLAY_VARIABLES: 'more',
       ...(features ? { REPLAY_FEATURES: features } : {}),
       ...env,

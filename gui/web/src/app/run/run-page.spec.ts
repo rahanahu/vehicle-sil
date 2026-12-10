@@ -843,6 +843,150 @@ describe('RunPage', () => {
       replaceUrl: true,
     });
   });
+
+  it('resets paused log follow and clears previous run lines on the next run', async () => {
+    const fixture = await openWithFiles();
+    await passCheck();
+
+    const run1 = await startRun(fixture);
+    const run1Res = response('run') as { run_id: string };
+    run1.flush(run1Res);
+    await harness.sendSession(
+      harness.endedSession({
+        id: run1Res.run_id,
+        state: 'running',
+        result: null,
+        launcher: {
+          mode: 'cold',
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+      }),
+      10,
+    );
+    await settle();
+
+    await harness.feed([
+      {
+        type: 'event',
+        stream_seq: 12,
+        run_id: run1Res.run_id,
+        event: {
+          event: 'log',
+          seq: 1,
+          t_ms: 10,
+          source: 'Dashboard',
+          line: 'error: something went wrong',
+        },
+      },
+    ]);
+    await settle();
+
+    const filterInput = element<HTMLInputElement>(fixture, 'log-filter');
+    type(filterInput, 'went wrong');
+    expect(text(fixture, 'log-count')).toMatch(/^\s*1 行/);
+
+    const followSwitch = element<HTMLElement>(
+      fixture,
+      'log-follow',
+    ).querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    followSwitch.click();
+    await settle();
+    expect(followSwitch.getAttribute('aria-checked')).toBe('false');
+
+    await harness.sendSession(harness.endedSession({ id: run1Res.run_id }), 13);
+    await settle();
+    await flushChecks();
+
+    const run2 = await startRun(fixture);
+    const run2Res = { ...run1Res, run_id: `${run1Res.run_id}-next` };
+    run2.flush(run2Res);
+    await harness.sendSession(
+      harness.endedSession({
+        id: run2Res.run_id,
+        state: 'running',
+        result: null,
+        launcher: {
+          mode: 'cold',
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+      }),
+      15,
+    );
+    await settle();
+
+    await harness.feed([
+      {
+        type: 'event',
+        stream_seq: 17,
+        run_id: run2Res.run_id,
+        event: {
+          event: 'log',
+          seq: 1,
+          t_ms: 10,
+          source: 'Engine',
+          line: 'simulation completed',
+        },
+      },
+    ]);
+    await settle();
+
+    const nextFollowSwitch = element<HTMLElement>(
+      fixture,
+      'log-follow',
+    ).querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    expect(nextFollowSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(text(fixture, 'log-count')).toMatch(/^\s*0 行/);
+    expect(text(fixture, 'log-count')).toContain('全 1 行');
+  });
+
+  it('shows and clears finishing notice while launcher stays running after result', async () => {
+    const fixture = await openWithFiles();
+    await passCheck();
+
+    const run = await startRun(fixture);
+    const runRes = response('run') as { run_id: string };
+    run.flush(runRes);
+    const finalMsg = server('ws-pass').at(-1) as { session: Record<string, unknown> };
+    const finalSession = finalMsg.session;
+    const finalAllowed = finalSession['allowed'] as Record<string, unknown>;
+    await harness.sendSession(
+      {
+        ...finalSession,
+        id: runRes.run_id,
+        state: 'running',
+        launcher: {
+          mode: 'cold',
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+        allowed: {
+          ...finalAllowed,
+          start: { ok: false, reason: 'already-running', message: 'running' },
+          stop: { ok: true, reason: null, message: null },
+        },
+      },
+      10,
+    );
+    await settle();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="finishing"]')).not.toBeNull();
+    expect(text(fixture, 'finishing')).toContain('ランチャーはまだ終わっていません');
+
+    await harness.sendSession({ ...finalSession, id: runRes.run_id }, 12);
+    await settle();
+    expect(fixture.nativeElement.querySelector('[data-testid="finishing"]')).toBeNull();
+  });
 });
 
 describe('readRunChoices', () => {

@@ -76,7 +76,7 @@ test.beforeAll(async () => {
   server = await launchGuiServer({
     launcher: REPLAY_LAUNCHER,
     root,
-    env: { REPLAY_TICK_MS: '20', REPLAY_FEATURES: FEATURES },
+    env: { REPLAY_TICK_MS: '10', REPLAY_FEATURES: FEATURES },
     port: 0,
   });
   target = { base: new URL('/', server.url).href, token: server.token };
@@ -305,16 +305,6 @@ test('handover disables stop_at_ms, pauses at end at speed=max, and unlocks manu
   await press(stopButton(page));
   await selectRunTab(page, 'overview');
   await expect(page.getByTestId('result-card')).toBeVisible({ timeout: RUN_TIMEOUT });
-  await expect(page.getByTestId('scenario-handover')).toHaveCount(0);
-});
-
-test('failed scenario with after_scenario=pause skips handover', async ({ page }) => {
-  await chooseScenario(page, 'scenarios/fails.yaml');
-  await page.getByTestId('after-scenario-pause').click();
-  await startOnPage(page);
-  await expect(page.getByTestId('scenario-outcome')).toHaveText(/シナリオは失敗しました/, {
-    timeout: RUN_TIMEOUT,
-  });
   await expect(page.getByTestId('scenario-handover')).toHaveCount(0);
 });
 

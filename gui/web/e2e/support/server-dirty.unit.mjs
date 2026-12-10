@@ -4,7 +4,12 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { captureServerBaseline, isServerDirty, snapshotConfigsDir } from './server-dirty.ts';
+import {
+  captureServerBaseline,
+  checkServerDirty,
+  isServerDirty,
+  snapshotConfigsDir,
+} from './server-dirty.ts';
 
 async function withMockServer(handler, fn) {
   const state = {
@@ -41,12 +46,22 @@ test('isServerDirty detects codec_revision changes even when items is empty, plu
         return {};
       },
       async (baseUrl, state) => {
-        const baseline = await captureServerBaseline(baseUrl, 'tok', root);
+        const knownDigest = snapshotConfigsDir(root);
+        const baseline = await captureServerBaseline(baseUrl, 'tok', root, knownDigest);
         assert.ok(baseline !== null);
+        assert.equal(baseline.rootDigest, knownDigest);
+        assert.deepEqual(await checkServerDirty(baseUrl, 'tok', baseline, root), {
+          dirty: false,
+          rootChanged: false,
+        });
         assert.equal(await isServerDirty(baseUrl, 'tok', baseline, root), false);
 
         // Registering and then unregistering all codecs leaves items: [] but increments codec_revision
         state.codecs = { codec_revision: 2, items: [], sync_warnings: [], networks: {} };
+        assert.deepEqual(await checkServerDirty(baseUrl, 'tok', baseline, root), {
+          dirty: true,
+          rootChanged: false,
+        });
         assert.equal(await isServerDirty(baseUrl, 'tok', baseline, root), true);
 
         // Sync warning alone (e.g. broken config codec declaration) marks server dirty
@@ -82,6 +97,10 @@ test('isServerDirty detects codec_revision changes even when items is empty, plu
         const beforeDigest = snapshotConfigsDir(root);
         writeFileSync(join(root, 'simulation.yaml'), 'vehicle_sil_simulation: 3\n# edited\n');
         assert.notEqual(snapshotConfigsDir(root), beforeDigest);
+        assert.deepEqual(await checkServerDirty(baseUrl, 'tok', baseline, root), {
+          dirty: true,
+          rootChanged: true,
+        });
         assert.equal(await isServerDirty(baseUrl, 'tok', baseline, root), true);
       },
     );

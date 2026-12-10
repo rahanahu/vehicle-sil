@@ -61,7 +61,7 @@ test('config manual: true locks switch on, joins later, and reminds user to stop
 }) => {
   await choose(page, 'manual.yaml');
   await openAdvancedOptions(page);
-  await page.getByTestId('stop-at-ms').fill('1000');
+  await page.getByTestId('stop-at-ms').fill('100');
   await selectRunTab(page, 'diagnostics');
   const manual = page.getByTestId('manual-Dashboard').getByRole('switch');
   await expect(manual).toBeChecked();
