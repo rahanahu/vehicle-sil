@@ -1527,7 +1527,8 @@ def test_running_never_exposes_ready_with_empty_peers(tmp_path: Path, control_en
                 v = m["variables"]
                 if v["state"] == "ready":
                     assert len(v["peers"]) > 0, v
-        await ws.until(is_variables("ready"))
+        if not any(is_variables("ready")(m) for m in ws.received):
+            await ws.until(is_variables("ready"))
         ready_msgs = [m for m in ws.received if m.get("type") == "variables"
                       and m.get("run_id") == started["run_id"] and m["variables"]["state"] == "ready"]
         assert ready_msgs and len(ready_msgs[0]["variables"]["peers"]) == 2
