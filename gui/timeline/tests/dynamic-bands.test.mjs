@@ -9,8 +9,10 @@ import {
   flush,
   makeDynamicTimeline,
   makeSeries,
+  makeStep,
   makeVariable,
   model,
+  mount,
   withMockDom,
 } from './support.mjs';
 
@@ -27,7 +29,7 @@ test('dynamic band resolves ZOH slices from rhsVar.sampled only (never written) 
       makeVariable('Dashboard.speed', { unit: 'rpm', min: 0, max: 6000 }),
     ],
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'expect',
@@ -36,9 +38,6 @@ test('dynamic band resolves ZOH slices from rhsVar.sampled only (never written) 
         start_ms: 0,
         at_ms: 100,
         end_ms: 100,
-        code: null,
-        message: null,
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -50,8 +49,7 @@ test('dynamic band resolves ZOH slices from rhsVar.sampled only (never written) 
             },
           ],
         },
-        failed: null,
-      },
+      }),
     ],
     series: [
       // Written series has completely different values (9999) and starts at 0 ms: MUST be ignored!
@@ -112,7 +110,7 @@ test('dynamic band resolves ZOH slices from rhsVar.sampled only (never written) 
 test('dynamic band splits and skips rhsVar.gaps.sampled intervals without painting missing ranges', () => {
   const tl = makeDynamicTimeline({
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 4,
         kind: 'expect',
@@ -121,9 +119,6 @@ test('dynamic band splits and skips rhsVar.gaps.sampled intervals without painti
         start_ms: 0,
         at_ms: 100,
         end_ms: 100,
-        code: null,
-        message: null,
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -135,8 +130,7 @@ test('dynamic band splits and skips rhsVar.gaps.sampled intervals without painti
             },
           ],
         },
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries(
@@ -184,7 +178,7 @@ test('during mode uses only rhs samples with sample_ms >= from_ms, while always 
   const makeCase = (mode) =>
     makeDynamicTimeline({
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 4,
           kind: mode === 'during' ? 'ramp' : 'expect',
@@ -193,9 +187,6 @@ test('during mode uses only rhs samples with sample_ms >= from_ms, while always 
           start_ms: 50,
           at_ms: 100,
           end_ms: 100,
-          code: null,
-          message: null,
-          lines: [],
           watch: {
             mode,
             from_ms: 50,
@@ -207,8 +198,7 @@ test('during mode uses only rhs samples with sample_ms >= from_ms, while always 
               },
             ],
           },
-          failed: null,
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -268,7 +258,7 @@ test('multi-comparison intersection combines constants and multiple variables pe
       makeVariable('Target.val', { type: 'integer', unit: '', min: 0, max: 500 }),
     ],
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 3,
         kind: 'expect',
@@ -277,9 +267,6 @@ test('multi-comparison intersection combines constants and multiple variables pe
         start_ms: 0,
         at_ms: 100,
         end_ms: 100,
-        code: null,
-        message: null,
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -295,8 +282,7 @@ test('multi-comparison intersection combines constants and multiple variables pe
             },
           ],
         },
-        failed: null,
-      },
+      }),
     ],
     series: [
       // [0, 30): A=100, B=250 -> [100, min(250, 200)] = [100, 200]
@@ -354,7 +340,7 @@ test('laneRange keeps 2-argument compatibility, ignores null ± tolerance coerci
       makeVariable('Dashboard.speed', { unit: 'rpm', min: 0, max: 6000 }),
     ],
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 3,
         kind: 'expect',
@@ -363,9 +349,6 @@ test('laneRange keeps 2-argument compatibility, ignores null ± tolerance coerci
         start_ms: 0,
         at_ms: 40,
         end_ms: 40,
-        code: null,
-        message: null,
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -377,8 +360,7 @@ test('laneRange keeps 2-argument compatibility, ignores null ± tolerance coerci
             },
           ],
         },
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries(
@@ -407,7 +389,7 @@ test('once timeout dashed line resolves dynamic limitValue when compare[0].value
   await withMockDom(async ({ Element: MockElement }) => {
     const tl = makeDynamicTimeline({
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 3,
           kind: 'wait_until',
@@ -416,9 +398,6 @@ test('once timeout dashed line resolves dynamic limitValue when compare[0].value
           start_ms: 0,
           at_ms: 30,
           end_ms: 30,
-          code: null,
-          message: null,
-          lines: [],
           watch: {
             mode: 'once',
             from_ms: 0,
@@ -430,8 +409,7 @@ test('once timeout dashed line resolves dynamic limitValue when compare[0].value
               },
             ],
           },
-          failed: null,
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -466,10 +444,7 @@ test('once timeout dashed line resolves dynamic limitValue when compare[0].value
 
     // Verify DOM rendering places .threshold.limit at the resolved y (not at area.y0 = 4).
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     const limitLines = findNodes(
       el._shadow,
       (n) => n.tagName === 'line' && n.attrs.class === 'threshold limit',
@@ -507,7 +482,7 @@ test('discrete bool and enum lanes resolve and render dynamic watch bands with i
         makeVariable('Dash.lamp', { type: 'bool', unit: '', min: null, max: null }),
       ],
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 3,
           kind: 'expect',
@@ -516,9 +491,6 @@ test('discrete bool and enum lanes resolve and render dynamic watch bands with i
           start_ms: 0,
           at_ms: 100,
           end_ms: 100,
-          code: null,
-          message: null,
-          lines: [],
           watch: {
             mode: 'always',
             from_ms: 0,
@@ -537,8 +509,7 @@ test('discrete bool and enum lanes resolve and render dynamic watch bands with i
               },
             ],
           },
-          failed: null,
-        },
+        }),
       ],
       series: [
         // [0, 30): Trans.gear = 0 (P) -> contradicts ne 0 -> EMPTY slice!
@@ -600,10 +571,7 @@ test('discrete bool and enum lanes resolve and render dynamic watch bands with i
     );
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     const dynBoxes = findNodes(
       el._shadow,
       (n) => n.tagName === 'rect' && n.attrs.class === 'expect-box dynamic',
@@ -628,7 +596,7 @@ test('failed variable comparison renders both-side values, sample times, both-la
       },
       recorded_to_ms: 40,
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 8,
           kind: 'expect',
@@ -640,7 +608,6 @@ test('failed variable comparison renders both-side values, sample times, both-la
           code: 'scenario-failed',
           message:
             'at 40 ms Dashboard.speed near Engine.speed (tolerance 10), but it was 1650 (its sample of 40 ms) while Engine.speed was 1800 (its sample of 30 ms)',
-          lines: [],
           watch: {
             mode: 'always',
             from_ms: 0,
@@ -666,7 +633,7 @@ test('failed variable comparison renders both-side values, sample times, both-la
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -696,10 +663,7 @@ test('failed variable comparison renders both-side values, sample times, both-la
     ]);
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     const condText = el._shadow.querySelectorAll('[data-testid=failed-conditions]')[0].textContent;
     assert.equal(
       condText,
@@ -741,10 +705,7 @@ test('failed variable comparison renders both-side values, sample times, both-la
     nullXss.steps[0].failed.conditions[0].compared = [
       { variable: xssVar, value: null, sample_ms: null },
     ];
-    const el2 = new Element();
-    el2.data = nullXss;
-    el2.connectedCallback();
-    await flush();
+    const el2 = await mount(Element, nullXss);
     assert.equal(el2._shadow.querySelectorAll('img').length, 0);
     const condNull = el2._shadow.querySelectorAll('[data-testid=failed-conditions]')[0].textContent;
     assert.ok(
@@ -889,10 +850,7 @@ test('over-2^53 64-bit integer comparison failure: browser Number rounds 9007199
     assert.match(m.byName.get('Engine.counter').notes.join(), /beyond ±9007199254740991/);
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = rawJson;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, rawJson);
     // Failure message string preserves the exact C++ 64-bit integer difference.
     const msg = el._shadow.querySelectorAll('[data-testid=failure-message]')[0].textContent;
     assert.ok(msg.includes('9007199254740993'), msg);
@@ -908,7 +866,7 @@ test('ne-only dynamic band draws threshold.ne without allowed rect, and unobserv
   await withMockDom(async ({ Element: MockElement }) => {
     const tl = makeDynamicTimeline({
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 3,
           kind: 'expect',
@@ -917,9 +875,6 @@ test('ne-only dynamic band draws threshold.ne without allowed rect, and unobserv
           start_ms: 0,
           at_ms: 40,
           end_ms: 40,
-          code: null,
-          message: null,
-          lines: [],
           watch: {
             mode: 'always',
             from_ms: 0,
@@ -931,9 +886,8 @@ test('ne-only dynamic band draws threshold.ne without allowed rect, and unobserv
               },
             ],
           },
-          failed: null,
-        },
-        {
+        }),
+        makeStep({
           index: 2,
           line: 6,
           kind: 'wait_until',
@@ -944,7 +898,6 @@ test('ne-only dynamic band draws threshold.ne without allowed rect, and unobserv
           end_ms: null,
           code: 'scenario-timeout',
           message: 'timed out',
-          lines: [],
           watch: {
             mode: 'once',
             from_ms: 50,
@@ -970,7 +923,7 @@ test('ne-only dynamic band draws threshold.ne without allowed rect, and unobserv
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries('Engine.speed', 'sampled', [[0, 1000]], { last_ms: 60 }),
@@ -1019,7 +972,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
     // 1. Passed once [0, 200] where rhs jumps at exact at_ms = 40: terminal slice [40, 40] and limitValue = 50.
     const onceJump = makeDynamicTimeline({
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 3,
           kind: 'wait_until',
@@ -1028,9 +981,6 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
           start_ms: 0,
           at_ms: 40,
           end_ms: 40,
-          code: null,
-          message: null,
-          lines: [],
           watch: {
             mode: 'once',
             from_ms: 0,
@@ -1042,8 +992,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
               },
             ],
           },
-          failed: null,
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -1073,10 +1022,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
 
     // Verify DOM rendering draws both slices and aligns .threshold.limit with the matched 50 slice.
     const Element = MockElement;
-    const el = new Element();
-    el.data = onceJump;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, onceJump);
     const sliceTitles = findNodes(
       el._shadow,
       (n) => n.tagName === 'g' && n.attrs.class === 'band-slice',
@@ -1144,7 +1090,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
       },
       recorded_to_ms: 40,
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 4,
           kind: 'ramp',
@@ -1155,7 +1101,6 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
           end_ms: null,
           code: 'scenario-failed',
           message: 'failed at 40 ms',
-          lines: [],
           watch: {
             mode: 'during',
             from_ms: 10,
@@ -1181,7 +1126,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -1280,10 +1225,7 @@ test('constant comparison bound above 2^53 triggers conditions-rounded-note whil
     }`;
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = rawConstOver;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, rawConstOver);
     const notes = el._shadow.querySelectorAll('[data-testid=conditions-rounded-note]');
     assert.equal(notes.length, 1);
     assert.match(notes[0].textContent, /beyond ±9007199254740991/);
@@ -1291,10 +1233,7 @@ test('constant comparison bound above 2^53 triggers conditions-rounded-note whil
     // Fractional tolerance on a safe integer variable must NOT falsely trigger the rounding note.
     const safeFrac = JSON.parse(rawConstOver);
     safeFrac.steps[0].watch.conditions[0].compare = [{ op: 'near', value: 200, tolerance: 0.5 }];
-    const el2 = new Element();
-    el2.data = safeFrac;
-    el2.connectedCallback();
-    await flush();
+    const el2 = await mount(Element, safeFrac);
     assert.equal(el2._shadow.querySelectorAll('[data-testid=conditions-rounded-note]').length, 0);
   });
 });
@@ -1303,7 +1242,7 @@ test('multi-ne integer intersection omits slices when every integer in [intLo, i
   const tl = makeDynamicTimeline({
     variables: [makeVariable('ECU.count', { type: 'integer', unit: '', min: 0, max: 100 })],
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 3,
         kind: 'expect',
@@ -1314,7 +1253,6 @@ test('multi-ne integer intersection omits slices when every integer in [intLo, i
         end_ms: null,
         code: 'scenario-failed',
         message: 'failed',
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -1338,7 +1276,7 @@ test('multi-ne integer intersection omits slices when every integer in [intLo, i
           writes: [],
           write: null,
         },
-      },
+      }),
     ],
     series: [makeSeries('ECU.count', 'sampled', [[0, 10]], { last_ms: 20 })],
   });

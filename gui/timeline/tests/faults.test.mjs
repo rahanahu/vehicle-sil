@@ -16,6 +16,7 @@ import {
   makeDynamicTimeline,
   makeSeries,
   model,
+  mount,
   reference,
   withMockDom,
 } from './support.mjs';
@@ -553,10 +554,7 @@ test('DOM rendering: pointer-events: none bands, stacked accessible strip, hover
         matched_controllers: 0,
       },
     ]);
-    const elUnapplied = new Element();
-    elUnapplied.data = unappliedOnly;
-    elUnapplied.connectedCallback();
-    await flush();
+    const elUnapplied = await mount(Element, unappliedOnly);
     assert.equal(elUnapplied._shadow.querySelectorAll('[data-testid=fault-band]').length, 0);
     assert.equal(elUnapplied._shadow.querySelectorAll('[data-testid=fault-bar]').length, 0);
     assert.equal(elUnapplied._shadow.getElementById('faults-drawer').hidden, false);
@@ -584,10 +582,7 @@ test('XSS safety: untrusted HTML/script strings in fault fields stay plain text 
         matched_controllers: 1,
       },
     ]);
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
 
     const bar = el._shadow.querySelectorAll('[data-testid=fault-bar]')[0];
     el._shadow.getElementById('chart').dispatchEvent({ type: 'focusin', target: bar });
@@ -700,10 +695,7 @@ test('half-open [effectiveStartMs, effectiveEndMs) boundary, controller trimming
       },
     ]);
 
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
 
     const rows = () => el._shadow.querySelectorAll('[data-testid=fault-row]');
     const openBtns = () => el._shadow.querySelectorAll('[data-testid=fault-open-can]');
@@ -814,10 +806,7 @@ test('multibus network_kind renders CAN/LIN/ETH badges and restricts Open CAN & 
   );
 
   await withMockDom(async ({ Element }) => {
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     const openEvents = [];
     el.addEventListener('opencan', (e) => openEvents.push(e.detail));
 

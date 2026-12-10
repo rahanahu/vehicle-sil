@@ -18,18 +18,17 @@ import {
   flush,
   makeDynamicTimeline,
   makeSeries,
+  makeStep,
   makeVariable,
   model,
+  mount,
   reference,
   withMockDom,
 } from './support.mjs';
 
 test('logic analyzer: event lane sits below variable lanes and is omitted cleanly when steps is empty', async () => {
   await withMockDom(async ({ Element }) => {
-    const el = new Element();
-    el.data = reference('fails_beside');
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, reference('fails_beside'));
 
     const chart = el._shadow.getElementById('chart');
     const laneClasses = chart.children
@@ -42,10 +41,7 @@ test('logic analyzer: event lane sits below variable lanes and is omitted cleanl
     const eventless = JSON.parse(JSON.stringify(reference('motions')));
     eventless.steps = [];
     eventless.lines = [];
-    const el2 = new Element();
-    el2.data = eventless;
-    el2.connectedCallback();
-    await flush();
+    const el2 = await mount(Element, eventless);
     const chart2 = el2._shadow.getElementById('chart');
     const stepLanes2 = chart2.children.filter(
       (c) => typeof c.className === 'string' && c.className.split(' ').includes('steps'),
@@ -124,7 +120,7 @@ test('logic analyzer: simultaneous events render cluster badge and list all sibl
   await withMockDom(async ({ Element: MockElement }) => {
     const tl = JSON.parse(JSON.stringify(reference('fails_beside')));
     tl.steps = [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'set',
@@ -134,12 +130,7 @@ test('logic analyzer: simultaneous events render cluster badge and list all sibl
         start_ms: 50,
         at_ms: 50,
         end_ms: 50,
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
+      }),
       {
         ...tl.steps[1],
         index: 2,
@@ -155,10 +146,7 @@ test('logic analyzer: simultaneous events render cluster badge and list all sibl
     );
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
 
     const clusters = el._shadow.querySelectorAll('.sim-cluster');
     assert.equal(clusters.length, 1);
@@ -206,7 +194,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
         },
       ],
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 4,
           kind: 'set',
@@ -215,13 +203,8 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
           start_ms: 0,
           at_ms: 0,
           end_ms: 0,
-          code: null,
-          message: null,
-          lines: [],
-          watch: null,
-          failed: null,
-        },
-        {
+        }),
+        makeStep({
           index: 2,
           line: 8,
           kind: 'ramp',
@@ -233,7 +216,6 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
           end_ms: 940,
           code: 'scenario-failed',
           message: 'pressure dropped',
-          lines: [],
           watch: {
             mode: 'during',
             from_ms: 540,
@@ -249,7 +231,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -384,7 +366,7 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
         }),
       ],
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 5,
           kind: 'set',
@@ -393,13 +375,8 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
           start_ms: 200,
           at_ms: 200,
           end_ms: 200,
-          code: null,
-          message: null,
-          lines: [],
-          watch: null,
-          failed: null,
-        },
-        {
+        }),
+        makeStep({
           index: 2,
           line: 8,
           kind: 'expect',
@@ -410,7 +387,6 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
           end_ms: 300,
           code: 'scenario-failed',
           message: 'fault latched',
-          lines: [],
           watch: {
             mode: 'during',
             from_ms: 200,
@@ -429,7 +405,7 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries('Brake.pressure', 'sampled', [[0, 100]], { last_ms: 250 }),
@@ -531,7 +507,7 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
   const tl = makeDynamicTimeline({
     variables: [makeVariable('Brake.pressure', { unit: 'bar', min: 0, max: 180 })],
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 1,
         kind: 'set',
@@ -541,13 +517,8 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
         at_ms: 0,
         end_ms: 0,
         status: 'passed',
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
-      {
+      }),
+      makeStep({
         index: 2,
         line: 2,
         kind: 'wait',
@@ -557,13 +528,8 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
         at_ms: 940,
         end_ms: 940,
         status: 'passed',
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
-      {
+      }),
+      makeStep({
         index: 3,
         line: 3,
         kind: 'check',
@@ -573,12 +539,7 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
         at_ms: 940,
         end_ms: 940,
         status: 'passed',
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries(
@@ -633,7 +594,7 @@ test('modelMetadata keeps watched strictly from info.watched and exposes recorde
       }),
     ],
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'set',
@@ -642,12 +603,7 @@ test('modelMetadata keeps watched strictly from info.watched and exposes recorde
         start_ms: 0,
         at_ms: 0,
         end_ms: 0,
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries('Engine.engine.throttle', 'written', [[0, 50]], { encoding: 'all' }),
@@ -724,7 +680,7 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
         }),
       ],
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 5,
           kind: 'wait_until',
@@ -735,7 +691,6 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
           end_ms: null,
           code: 'scenario-timeout',
           message: 'timed out at 200 ms',
-          lines: [],
           watch: {
             mode: 'once',
             from_ms: 0,
@@ -754,7 +709,7 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -804,10 +759,7 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
 
     // 3. Header fact displays post-failure recorded span in EN and JA.
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     const factsEn = el._shadow.getElementById('facts').textContent;
     assert.ok(factsEn.includes('recorded to 500 ms (+300 ms after failure)'), factsEn);
 
@@ -832,10 +784,7 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
         { last_ms: 200 },
       ),
     ];
-    const elLegacy = new Element();
-    elLegacy.data = legacy;
-    elLegacy.connectedCallback();
-    await flush();
+    const elLegacy = await mount(Element, legacy);
     const legacyFacts = elLegacy._shadow.getElementById('facts').textContent;
     assert.ok(legacyFacts.includes('recorded to 200 ms'), legacyFacts);
     assert.ok(!legacyFacts.includes('after failure'), legacyFacts);
@@ -873,10 +822,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     assert.equal(scenarioMeta.manual, false);
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
 
     assert.equal(el._shadow.getElementById('title').textContent, 'Manual run (simulation.yaml)');
     const facts = el._shadow.getElementById('facts');
@@ -939,10 +885,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
         dropped_before_ms: 30,
       },
     ];
-    const elNotices = new Element();
-    elNotices.data = withNotices;
-    elNotices.connectedCallback();
-    await flush();
+    const elNotices = await mount(Element, withNotices);
     assert.ok(
       elNotices._shadow.getElementById('summary').textContent.includes('Points are missing.'),
     );
@@ -956,10 +899,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     const emptyManual = JSON.parse(JSON.stringify(tl));
     emptyManual.recorded_to_ms = null;
     emptyManual.series = [];
-    const elEmpty = new Element();
-    elEmpty.data = emptyManual;
-    elEmpty.connectedCallback();
-    await flush();
+    const elEmpty = await mount(Element, emptyManual);
     assert.ok(
       elEmpty._shadow
         .getElementById('summary')
@@ -1204,7 +1144,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
   });
 
   const passedSteps = [
-    {
+    makeStep({
       index: 1,
       line: 7,
       kind: 'set',
@@ -1213,12 +1153,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
       start_ms: 0,
       at_ms: 0,
       end_ms: 0,
-      code: null,
-      message: null,
-      lines: [],
-      watch: null,
-      failed: null,
-    },
+    }),
   ];
 
   // 1. Post-steps failure with failed_at_ms (120) != over_at_ms (130) != recorded_to_ms (200), CAN disabled.
@@ -1337,7 +1272,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
       { file: 's.yaml', name: 'f5', status: 'failed', over_at_ms: 200, end_ms: 200 },
       [
         ...passedSteps,
-        {
+        makeStep({
           index: 2,
           line: 12,
           kind: 'wait_until',
@@ -1348,10 +1283,8 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
           end_ms: null,
           code: 'scenario-timeout',
           message: 'timed out',
-          lines: [],
-          watch: null,
           failed: { at_ms: null, code: 'scenario-timeout' },
-        },
+        }),
       ],
       200,
     );
@@ -1396,7 +1329,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
         failed_at_ms: 40,
       },
       [
-        {
+        makeStep({
           index: 1,
           line: 8,
           kind: 'expect',
@@ -1407,10 +1340,8 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
           end_ms: 25,
           code: 'scenario-failed',
           message: 'mismatch',
-          lines: [],
-          watch: null,
           failed: { at_ms: 25, code: 'scenario-failed' },
-        },
+        }),
       ],
       100,
     );

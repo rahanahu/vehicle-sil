@@ -86,6 +86,16 @@ export function makeDynamicTimeline(overrides) {
   };
 }
 
+/** A scenario step; `extra` sets the fields a test cares about (status, watch, failed, ...). */
+export const makeStep = (extra) => ({
+  code: null,
+  message: null,
+  lines: [],
+  watch: null,
+  failed: null,
+  ...extra,
+});
+
 export function makeSeries(variable, source, points, extra) {
   return {
     variable,
@@ -103,6 +113,15 @@ export function makeSeries(variable, source, points, extra) {
 
 /** Resolves after pending microtasks (promise continuations) have run. */
 export const flush = () => new Promise((r) => Promise.resolve().then(r));
+
+/** Creates a mock timeline element, gives it `data`, connects it and lets the first render settle. */
+export async function mount(Element, data) {
+  const el = new Element();
+  el.data = data;
+  el.connectedCallback();
+  await flush();
+  return el;
+}
 
 /**
  * Makes `setAttribute`/`removeAttribute` on a mock element call `attributeChangedCallback` synchronously for

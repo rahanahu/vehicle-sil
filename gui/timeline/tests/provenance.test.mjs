@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { callStackFrames, lineFile, lineTitle, stepFile, stepTitle } from '../src/format.ts';
 import { setLanguage } from '../src/i18n.ts';
-import { findNodes, flush, makeSeries, model, reference, withMockDom } from './support.mjs';
+import {
+  findNodes,
+  flush,
+  makeSeries,
+  makeStep,
+  model,
+  mount,
+  reference,
+  withMockDom,
+} from './support.mjs';
 
 test('provenance helpers resolve scenario case, step file/name/call_stack, and line file in EN and JA', () => {
   const data = JSON.parse(JSON.stringify(reference('fails_beside')));
@@ -247,7 +256,7 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
         },
       ],
       steps: [
-        {
+        makeStep({
           index: 2,
           file: 'scenarios/templates/inner.yaml',
           line: 5,
@@ -275,7 +284,6 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
               params: { min_speed: 999 },
             },
           ],
-          lines: [],
           watch: {
             mode: 'at',
             from_ms: 20,
@@ -291,7 +299,7 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -310,10 +318,7 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
     };
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     const banner = el._shadow.querySelectorAll('[data-testid=failure]')[0];
     assert.ok(banner, 'failure banner should render');
     const bannerText = banner.textContent;

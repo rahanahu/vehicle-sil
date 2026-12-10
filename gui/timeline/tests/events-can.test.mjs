@@ -8,7 +8,7 @@ import {
   formatCanIdHex,
 } from '../src/events-can.ts';
 import { modelMetadata } from '../src/model.ts';
-import { findNodes, fixture, flush, model, reference, withMockDom } from './support.mjs';
+import { findNodes, fixture, flush, model, mount, reference, withMockDom } from './support.mjs';
 
 test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinCursor(), and events_dropped banner', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
@@ -45,10 +45,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     const legacyTl = reference('waits');
     assert.equal(modelMetadata(model(legacyTl), 'waits.timeline.json').eventCount, 0);
     const Element = MockElement;
-    const elLegacy = new Element();
-    elLegacy.data = legacyTl;
-    elLegacy.connectedCallback();
-    await flush();
+    const elLegacy = await mount(Element, legacyTl);
     assert.equal(elLegacy._shadow.getElementById('ecu-events').hidden, true);
     assert.equal(elLegacy._shadow.querySelectorAll('[data-testid=ecu-event-tick]').length, 0);
 
@@ -145,10 +142,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     emptyEventsManual.variables = [];
     emptyEventsManual.series = [];
     emptyEventsManual.events = [];
-    const elEmptyEv = new Element();
-    elEmptyEv.data = emptyEventsManual;
-    elEmptyEv.connectedCallback();
-    await flush();
+    const elEmptyEv = await mount(Element, emptyEventsManual);
     assert.ok(
       elEmptyEv._shadow
         .getElementById('summary')
@@ -194,10 +188,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
         agent_dropped: 3,
       },
     ];
-    const elDrop = new Element();
-    elDrop.data = droppedTl;
-    elDrop.connectedCallback();
-    await flush();
+    const elDrop = await mount(Element, droppedTl);
     const bannerEn = elDrop._shadow.querySelectorAll('[data-testid=events-dropped-banner]')[0];
     assert.ok(bannerEn, 'events_dropped honesty banner must render');
     assert.ok(
@@ -329,10 +320,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     const legacyTl = reference('waits');
     assert.equal(modelMetadata(model(legacyTl), 'waits.timeline.json').canFrameCount, 0);
     const Element = MockElement;
-    const elLegacy = new Element();
-    elLegacy.data = legacyTl;
-    elLegacy.connectedCallback();
-    await flush();
+    const elLegacy = await mount(Element, legacyTl);
     assert.equal(elLegacy._shadow.getElementById('can-frames').hidden, true);
 
     // 4. Embedded drawer rendering (even with hide="tables"), zero CAN SVG elements on chart, click-to-pin, Δt, nearest highlight
@@ -433,10 +421,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     // 5. Mutual exclusion between ECU event selection and CAN frame selection
     const bothTl = JSON.parse(JSON.stringify(tl));
     bothTl.events = [{ at_ms: 20, participant: 'Engine', level: 'info', text: 'claimed' }];
-    const elBoth = new Element();
-    elBoth.data = bothTl;
-    elBoth.connectedCallback();
-    await flush();
+    const elBoth = await mount(Element, bothTl);
     const evRow = elBoth._shadow.querySelectorAll('[data-testid=ecu-event-row]')[0];
     const canRow = elBoth._shadow.querySelectorAll('[data-testid=can-frame-row]')[2];
     canRow.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
@@ -460,10 +445,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
         untimed_dropped: 7,
       },
     ];
-    const elDrop = new Element();
-    elDrop.data = dropOnlyTl;
-    elDrop.connectedCallback();
-    await flush();
+    const elDrop = await mount(Element, dropOnlyTl);
     assert.equal(elDrop._shadow.getElementById('can-frames').hidden, false);
     const bannerEn = elDrop._shadow.querySelectorAll('[data-testid=can-dropped-banner]')[0];
     assert.ok(bannerEn, 'can_dropped banner must render even when can_frames is empty');
@@ -491,10 +473,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     manualCanTl.variables = [];
     manualCanTl.series = [];
     manualCanTl.can_frames = tl.can_frames.slice(0, 3);
-    const elManualCan = new Element();
-    elManualCan.data = manualCanTl;
-    elManualCan.connectedCallback();
-    await flush();
+    const elManualCan = await mount(Element, manualCanTl);
     assert.ok(
       elManualCan._shadow
         .getElementById('summary')
@@ -521,10 +500,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
       dlc: 8,
       data: '0000006009000000',
     }));
-    const elBig = new Element();
-    elBig.data = bigTl;
-    elBig.connectedCallback();
-    await flush();
+    const elBig = await mount(Element, bigTl);
     assert.equal(elBig._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 500);
     const showAllBtn = elBig._shadow.querySelectorAll('[data-testid=can-frames-show-all]')[0];
     assert.ok(showAllBtn && showAllBtn.textContent.includes('20000'));
@@ -548,10 +524,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
         data: '<script>alert(2)</script>',
       },
     ];
-    const elXss = new Element();
-    elXss.data = xssTl;
-    elXss.connectedCallback();
-    await flush();
+    const elXss = await mount(Element, xssTl);
     const xssBox = elXss._shadow.getElementById('can-frames');
     assert.equal(findNodes(xssBox, (n) => n.tagName === 'img' || n.tagName === 'script').length, 0);
     assert.ok(xssBox.textContent.includes('<img src=x onerror=alert(1)>'));
@@ -581,10 +554,7 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
     ];
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
 
     const canRows = () => el._shadow.querySelectorAll('[data-testid=can-frame-row]');
     const evRows = () => el._shadow.querySelectorAll('[data-testid=ecu-event-row]');
@@ -717,10 +687,7 @@ test('CAN drawer explicit Raw CAN | J1939 toggle: columns, STD exclusion notice,
       },
     ];
 
-    const el = new MockElement();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(MockElement, tl);
 
     const click = (node) =>
       node.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
@@ -982,10 +949,7 @@ test('filterCanFrames Raw mode enforces 3-rule CAN ID prefix matching while pres
       { at_ms: 20, network: 'CAN1', id: 0x5123, extended: true, dlc: 4, data: 'AABBCCDD' },
       { at_ms: 30, network: 'CAN1', id: 0x00123456, extended: true, dlc: 4, data: '11223344' },
     ];
-    const el = new MockElement();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(MockElement, tl);
 
     const searchInput = el._shadow.getElementById('can-frames-search');
     const visibleIds = () =>
@@ -1046,10 +1010,7 @@ test('J1939 frames mode: EN/JA button label, 1-frame=1-row invariance, and TP (0
         data: '028899AABBCCDDEE',
       },
     ];
-    const el = new MockElement();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(MockElement, tl);
 
     const click = (node) =>
       node.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });

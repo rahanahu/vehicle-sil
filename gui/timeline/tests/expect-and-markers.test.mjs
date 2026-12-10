@@ -8,7 +8,9 @@ import {
   flush,
   makeDynamicTimeline,
   makeSeries,
+  makeStep,
   model,
+  mount,
   reference,
   withMockDom,
 } from './support.mjs';
@@ -40,7 +42,7 @@ test('expectedAt evaluates static, dynamic, once, and discrete expectations with
   // Dynamic near band resolves RHS value at cursor time and reports delta from allowed range.
   const dynTl = makeDynamicTimeline({
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'expect',
@@ -51,7 +53,6 @@ test('expectedAt evaluates static, dynamic, once, and discrete expectations with
         end_ms: null,
         code: 'scenario-failed',
         message: 'mismatch',
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -77,7 +78,7 @@ test('expectedAt evaluates static, dynamic, once, and discrete expectations with
           writes: [],
           write: null,
         },
-      },
+      }),
     ],
     series: [
       makeSeries(
@@ -130,10 +131,7 @@ test('expectedAt evaluates static, dynamic, once, and discrete expectations with
 
 test('waveform lanes render dashed expect bands, legible expect labels, NG diff callout badges, and hover expected-vs-actual comparison', async () => {
   await withMockDom(async ({ Element }) => {
-    const el = new Element();
-    el.data = reference('fails_beside');
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, reference('fails_beside'));
 
     const shadow = el._shadow;
     // Legend shows expect dashed swatch on lanes that have watch bands.
@@ -196,7 +194,7 @@ test('dynamic near band renders dashed tolerance boundary lines and resolved NG 
       },
       recorded_to_ms: 40,
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 8,
           kind: 'expect',
@@ -207,7 +205,6 @@ test('dynamic near band renders dashed tolerance boundary lines and resolved NG 
           end_ms: null,
           code: 'scenario-failed',
           message: 'mismatch',
-          lines: [],
           watch: {
             mode: 'always',
             from_ms: 0,
@@ -233,7 +230,7 @@ test('dynamic near band renders dashed tolerance boundary lines and resolved NG 
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -249,10 +246,7 @@ test('dynamic near band renders dashed tolerance boundary lines and resolved NG 
       ],
     });
 
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     el.resetView();
 
     const shadow = el._shadow;
@@ -281,7 +275,7 @@ test('diamond step markers widen hit target, replace native <title>, and show ze
       },
       recorded_to_ms: 60,
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 12,
           kind: 'set',
@@ -291,13 +285,8 @@ test('diamond step markers widen hit target, replace native <title>, and show ze
           start_ms: 10,
           at_ms: 10,
           end_ms: 10,
-          code: null,
-          message: null,
-          lines: [],
-          watch: null,
-          failed: null,
-        },
-        {
+        }),
+        makeStep({
           index: 2,
           line: 18,
           kind: 'expect',
@@ -309,7 +298,6 @@ test('diamond step markers widen hit target, replace native <title>, and show ze
           end_ms: 60,
           code: 'scenario-failed',
           message: 'actual was 1200',
-          lines: [],
           watch: {
             mode: 'at',
             from_ms: 60,
@@ -328,7 +316,7 @@ test('diamond step markers widen hit target, replace native <title>, and show ze
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries('Engine.speed', 'sampled', [[0, 1200]], { last_ms: 60 }),
@@ -336,10 +324,7 @@ test('diamond step markers widen hit target, replace native <title>, and show ze
       ],
     });
 
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     el.resetView();
 
     const shadow = el._shadow;
@@ -420,7 +405,7 @@ test('B1: showStepTooltip resets --tip-x/--tip-y before measuring, hideStepToolt
     const tl = makeDynamicTimeline({
       recorded_to_ms: 100,
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 4,
           kind: 'set',
@@ -430,13 +415,8 @@ test('B1: showStepTooltip resets --tip-x/--tip-y before measuring, hideStepToolt
           start_ms: 40,
           at_ms: 40,
           end_ms: 40,
-          code: null,
-          message: null,
-          lines: [],
-          watch: null,
-          failed: null,
-        },
-        {
+        }),
+        makeStep({
           index: 2,
           line: 8,
           kind: 'set',
@@ -446,20 +426,12 @@ test('B1: showStepTooltip resets --tip-x/--tip-y before measuring, hideStepToolt
           start_ms: 95,
           at_ms: 95,
           end_ms: 95,
-          code: null,
-          message: null,
-          lines: [],
-          watch: null,
-          failed: null,
-        },
+        }),
       ],
       series: [makeSeries('Engine.speed', 'sampled', [[0, 1000]], { last_ms: 100 })],
     });
 
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, tl);
     el.resetView();
 
     const shadow = el._shadow;
@@ -557,7 +529,7 @@ test('B2: NG diff badge caps width to chosen side without crossing failure circl
       },
       recorded_to_ms: 100,
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 10,
           kind: 'expect',
@@ -568,7 +540,6 @@ test('B2: NG diff badge caps width to chosen side without crossing failure circl
           end_ms: null,
           code: 'scenario-failed',
           message: 'out of tolerance',
-          lines: [],
           watch: {
             mode: 'always',
             from_ms: 0,
@@ -598,7 +569,7 @@ test('B2: NG diff badge caps width to chosen side without crossing failure circl
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries('Engine.speed', 'sampled', [[0, 1500.5]], { last_ms: 100 }),
@@ -674,7 +645,7 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
   // 1. Dynamic slice ending at a sampled gap [40, 100): atEnd is false, activeBandSlice(40) is null.
   const gapTl = makeDynamicTimeline({
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'expect',
@@ -683,9 +654,6 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
         start_ms: 0,
         at_ms: 100,
         end_ms: 100,
-        code: null,
-        message: null,
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -697,8 +665,7 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
             },
           ],
         },
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries('Engine.speed', 'sampled', [[0, 1500]], { last_ms: 100 }),
@@ -731,7 +698,7 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
   const nullEndTl = makeDynamicTimeline({
     recorded_to_ms: 50,
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'expect',
@@ -740,9 +707,6 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
         start_ms: 0,
         at_ms: 50,
         end_ms: 50,
-        code: null,
-        message: null,
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -754,8 +718,7 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
             },
           ],
         },
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries(
@@ -780,7 +743,7 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
   const emptyTl = makeDynamicTimeline({
     recorded_to_ms: 60,
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'expect',
@@ -789,9 +752,6 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
         start_ms: 0,
         at_ms: 60,
         end_ms: 60,
-        code: null,
-        message: null,
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -806,8 +766,7 @@ test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open Z
             },
           ],
         },
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries(
@@ -841,7 +800,7 @@ test('B4: expectedAt returns neutral (expectPending) when actual value is missin
   const passTl = makeDynamicTimeline({
     recorded_to_ms: 100,
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'expect',
@@ -850,9 +809,6 @@ test('B4: expectedAt returns neutral (expectPending) when actual value is missin
         start_ms: 0,
         at_ms: 100,
         end_ms: 100,
-        code: null,
-        message: null,
-        lines: [],
         watch: {
           mode: 'always',
           from_ms: 0,
@@ -861,8 +817,7 @@ test('B4: expectedAt returns neutral (expectPending) when actual value is missin
             { variable: 'Dashboard.speed', compare: [{ op: 'le', value: 200, tolerance: null }] },
           ],
         },
-        failed: null,
-      },
+      }),
     ],
     series: [makeSeries('Dashboard.speed', 'sampled', [[50, 150]], { last_ms: 100 })],
   });
@@ -932,10 +887,7 @@ test('B5: hover-readout balances flex shrink across name, value, and expect with
   );
 
   await withMockDom(async ({ Element }) => {
-    const el = new Element();
-    el.data = reference('fails_beside');
-    el.connectedCallback();
-    await flush();
+    const el = await mount(Element, reference('fails_beside'));
     const shadow = el._shadow;
 
     const hoverReadouts = shadow.querySelectorAll('.hover-readout');
@@ -992,7 +944,7 @@ test('discrete bool/enum lanes avoid colliding .expect-label and .state-label wi
         },
       ],
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 9,
           kind: 'expect',
@@ -1003,7 +955,6 @@ test('discrete bool/enum lanes avoid colliding .expect-label and .state-label wi
           end_ms: null,
           code: 'scenario-failed',
           message: 'discrete mismatch',
-          lines: [],
           watch: {
             mode: 'always',
             from_ms: 0,
@@ -1034,7 +985,7 @@ test('discrete bool/enum lanes avoid colliding .expect-label and .state-label wi
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries('ADAS.aeb_engaged', 'sampled', [[0, false]], { last_ms: 100 }),
@@ -1045,10 +996,7 @@ test('discrete bool/enum lanes avoid colliding .expect-label and .state-label wi
     });
 
     for (const width of [800, 360]) {
-      const el = new Element();
-      el.data = tl;
-      el.connectedCallback();
-      await flush();
+      const el = await mount(Element, tl);
       const shadow = el._shadow;
       const chart = shadow.getElementById('chart');
       chart.clientWidth = width;
