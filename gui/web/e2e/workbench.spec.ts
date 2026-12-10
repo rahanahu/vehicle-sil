@@ -71,18 +71,48 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
     let restarted: Awaited<ReturnType<typeof launchGuiServer>> | null = null;
     try {
       let socket: WebSocketRoute | undefined;
+      let lastStreamSeq = 0;
+      let seqOffset = 0;
+      let suppressVariables = false;
+      const sendSynthetic = (packet: Record<string, unknown>) => {
+        seqOffset += 1;
+        lastStreamSeq += 1;
+        socket!.send(JSON.stringify({ ...packet, stream_seq: lastStreamSeq }));
+      };
       let variables:
         | { run_id: string; variables: { peers: { name: string }[]; [key: string]: unknown } }
         | undefined;
       if (storage === 'blocked') {
         await page.routeWebSocket(/\/ws$/, (client) => {
           socket = client;
+          lastStreamSeq = 0;
+          seqOffset = 0;
           const upstream = client.connectToServer();
           upstream.onMessage((message) => {
             if (typeof message === 'string') {
-              const packet = JSON.parse(message);
-              if (packet.type === 'variables' && packet.variables?.peers?.length >= 2)
-                variables = packet;
+              const packet = JSON.parse(message) as Record<string, unknown>;
+              if (
+                packet['type'] === 'variables' &&
+                ((packet['variables'] as { peers?: unknown[] } | undefined)?.peers?.length ?? 0) >=
+                  2
+              ) {
+                variables = packet as typeof variables;
+              }
+              if (suppressVariables && packet['type'] === 'variables') {
+                return;
+              }
+              if (typeof packet['stream_seq'] === 'number') {
+                if (packet['type'] === 'hello') {
+                  seqOffset = 0;
+                  lastStreamSeq = packet['stream_seq'];
+                } else if (seqOffset > 0) {
+                  lastStreamSeq = Math.max(lastStreamSeq + 1, packet['stream_seq'] + seqOffset);
+                  client.send(JSON.stringify({ ...packet, stream_seq: lastStreamSeq }));
+                  return;
+                } else {
+                  lastStreamSeq = Math.max(lastStreamSeq, packet['stream_seq']);
+                }
+              }
             }
             client.send(message);
           });
@@ -167,38 +197,37 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
       if (storage === 'blocked') {
         await expect.poll(() => Boolean(socket && variables)).toBe(true);
         const complete = variables!;
-        // A new run first reports no peers, then another ECU can appear before the selected one.
-        socket!.send(
-          JSON.stringify({
+        // Hold live upstream `variables` updates while exercising synthetic transient peer states so
+        // a real server refresh cannot overwrite them mid-batch, and keep `stream_seq` monotonic so
+        // later real events (including run end) are not dropped as stale.
+        suppressVariables = true;
+        try {
+          // A new run first reports no peers, then another ECU can appear before the selected one.
+          sendSynthetic({
             type: 'variables',
-            stream_seq: 1_000_001,
             run_id: complete.run_id,
             variables: { ...complete.variables, state: 'connecting', peers: [] },
-          }),
-        );
-        await expect(page.getByText('0 / 0 signals')).toBeVisible();
-        socket!.send(
-          JSON.stringify({
+          });
+          await expect(page.getByText('0 / 0 signals')).toBeVisible();
+          sendSynthetic({
             type: 'variables',
-            stream_seq: 1_000_002,
             run_id: complete.run_id,
             variables: {
               ...complete.variables,
               peers: complete.variables.peers.filter((p) => p.name === 'Dashboard'),
             },
-          }),
-        );
-        await expect(peer.locator('option[value="Dashboard"]')).toHaveCount(1);
-        await expect(peer).toHaveValue('Engine');
-        await expect(peer.getByRole('option', { name: 'Engine (waiting)' })).toHaveCount(1);
-        socket!.send(
-          JSON.stringify({
+          });
+          await expect(peer.locator('option[value="Dashboard"]')).toHaveCount(1);
+          await expect(peer).toHaveValue('Engine');
+          await expect(peer.getByRole('option', { name: 'Engine (waiting)' })).toHaveCount(1);
+          sendSynthetic({
             type: 'variables',
-            stream_seq: 1_000_003,
-            run_id: complete.run_id,
-            variables: complete.variables,
-          }),
-        );
+            run_id: variables!.run_id,
+            variables: variables!.variables,
+          });
+        } finally {
+          suppressVariables = false;
+        }
         await expect(peer).toHaveValue('Engine');
         await expect(throttle).toBeEnabled({ timeout: RUN_TIMEOUT });
       }
