@@ -46,7 +46,7 @@ std::atomic<bool> g_interrupted{false};
 
 void on_signal(int)
 {
-    g_interrupted.store(true);
+    g_interrupted.store(true, std::memory_order_release);
 }
 
 enum class Level
@@ -520,9 +520,15 @@ int main(int argc, char** argv)
         {
             names += (names.empty() ? "" : ", ") + network;
         }
+        // Installed before advertising readiness / waiting in start() so SIGINT/SIGTERM
+        // cannot hit SIG_DFL while the simulation begins or start() is still unwinding.
+        std::signal(SIGINT, on_signal);
+        std::signal(SIGTERM, on_signal);
         log(Level::Info, "participant '" + options.name + "' simulates " + names + " with a step of " +
                              std::to_string(to_ns(SimTime{} + config.step_size)) + " ns; waiting for the simulation to start");
-        runtime->start(options.start_timeout);
+        runtime->start(options.start_timeout, []() -> std::string {
+            return g_interrupted.load(std::memory_order_acquire) ? "interrupted by signal" : std::string{};
+        });
     }
     catch (const std::exception& e)
     {
@@ -530,19 +536,21 @@ int main(int argc, char** argv)
         return cli::kExitSetupFailed;
     }
 
-    // Installed only now: until the simulation runs, Ctrl+C keeps its default effect.
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
     log(Level::Info, "simulation running");
 
     std::optional<orch::ParticipantState> state;
-    while (!(state = runtime->wait_until_finished(std::chrono::milliseconds(50))))
+    while (true)
     {
-        if (g_interrupted.load())
+        if (g_interrupted.load(std::memory_order_acquire))
         {
             log(Level::Info, "interrupted, stopping");
             runtime->stop("vehicle_sil_can_bus_simulator interrupted");
             state = runtime->wait_until_finished(std::chrono::milliseconds(5000));
+            break;
+        }
+        state = runtime->wait_until_finished(std::chrono::milliseconds(50));
+        if (state)
+        {
             break;
         }
     }
