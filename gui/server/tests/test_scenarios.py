@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from conftest import (CONTROL_FEATURES, REPOSITORY, Client, gui_server, is_ended, is_synced, is_variables, manual_pages,
-                      run_async)
+from conftest import (CONTROL_FEATURES, REPOSITORY, Client, is_ended, is_synced, is_variables, manual_pages,
+                      run_stub_gui)
 
 from vehicle_sil_gui import recording
 from vehicle_sil_gui.paths import ConfigFile, ConfigRoot, PathRejected
@@ -149,7 +149,7 @@ def test_resolve_scenario_and_list_without_titles_skip_reading_scenario_files(
     ]
 
 
-def test_the_listing_and_a_check_with_a_scenario(gui) -> None:
+def test_the_listing_and_a_check_with_a_scenario(tmp_path: Path) -> None:
     async def talk(c: Client) -> None:
         status, body = await c.get("api/scenarios?file=simulation.yaml")
         assert status == 200 and body["directory"] == "scenarios" and body["found"] is True
@@ -169,14 +169,14 @@ def test_the_listing_and_a_check_with_a_scenario(gui) -> None:
         assert body["error"]["detail"]["result"] == "usage" and body["error"]["detail"]["findings"][0]["code"] == "usage"
         status, body = await c.get("api/session")
         assert body["session"] is None
-    run_async(talk, gui)
+    run_stub_gui(talk, tmp_path)
 
 
 # ---------------------------------------------------------------- runs
 
 
 @pytest.mark.parametrize("scenario, outcome", [(PASS, "passed"), (FAIL, "failed")])
-def test_a_run_with_a_scenario_keeps_its_steps_in_the_summary(gui, scenario: str, outcome: str) -> None:
+def test_a_run_with_a_scenario_keeps_its_steps_in_the_summary(tmp_path: Path, scenario: str, outcome: str) -> None:
     async def talk(c: Client) -> None:
         ws = await c.ws()
         await ws.until(is_synced)
@@ -203,115 +203,112 @@ def test_a_run_with_a_scenario_keeps_its_steps_in_the_summary(gui, scenario: str
         assert hello["session"]["scenario"] == s
         _, rec = await c.get("api/recording")
         assert rec["recording"]["available"] is False and "scenario" in rec["recording"]["reason"]
-    run_async(talk, gui)
+    run_stub_gui(talk, tmp_path)
 
 
 def test_with_scenario_control_variables_are_read_and_writes_refused(tmp_path: Path, control_env: dict) -> None:
     # At speed 0.001 the second step (a wait of 500 ms of virtual time) runs for minutes, and the file has no
     # stop_at_ms: the scenario is still running when the write comes, however slow the machine.
     env = {**control_env, "REPLAY_FEATURES": CONTROL_FEATURES}
-    with gui_server(tmp_path, env=env) as gui:
-        async def talk(c: Client) -> None:
-            ws = await c.ws()
-            await ws.until(is_synced)
-            status, started = await c.post("api/run", {"file": "forever.yaml", "scenario": PASS, "speed": 0.001})
-            assert status == 200, started
-            run_id = started["run_id"]
-            await ws.until(is_variables("ready"))
-            await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 20})
-            await ws.until(lambda m: m["type"] == "values" and m["peers"])
-            status, body = await c.post("api/write", {"run_id": run_id, "instance": started["instance"],
-                                                      "writes": {"Engine": {"engine.demand": 1}}})
-            assert (status, body["error"]["code"]) == (409, "scenario-running")
-            assert "scenario" in body["error"]["message"]  # the launcher's own sentence (its allowed.write)
-            await c.post("api/stop-session", {"run_id": run_id, "instance": started["instance"], "force": False})
-            await ws.until(is_ended)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+        status, started = await c.post("api/run", {"file": "forever.yaml", "scenario": PASS, "speed": 0.001})
+        assert status == 200, started
+        run_id = started["run_id"]
+        await ws.until(is_variables("ready"))
+        await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 20})
+        await ws.until(lambda m: m["type"] == "values" and m["peers"])
+        status, body = await c.post("api/write", {"run_id": run_id, "instance": started["instance"],
+                                                  "writes": {"Engine": {"engine.demand": 1}}})
+        assert (status, body["error"]["code"]) == (409, "scenario-running")
+        assert "scenario" in body["error"]["message"]  # the launcher's own sentence (its allowed.write)
+        await c.post("api/stop-session", {"run_id": run_id, "instance": started["instance"], "force": False})
+        await ws.until(is_ended)
+    run_stub_gui(talk, tmp_path, env=env)
 
 
 def test_the_time_commands_go_to_the_launcher_while_a_scenario_runs(tmp_path: Path, control_env: dict) -> None:
     """The server's time commands are the launcher's standard input, which a scenario's run takes as any run does
     (docs/scenario.md; only the control server's clients are refused them): pause, a step, a speed, resume."""
     env = {**control_env, "REPLAY_FEATURES": CONTROL_FEATURES}
-    with gui_server(tmp_path, env=env) as gui:
-        async def talk(c: Client) -> None:
-            ws = await c.ws()
-            await ws.until(is_synced)
-            status, started = await c.post("api/run", {"file": "forever.yaml", "scenario": PASS, "speed": 0.001})
-            assert status == 200, started
-            await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "scenario_step"
-                           and m["event"]["index"] == 2)
-            target = {"run_id": started["run_id"], "instance": started["instance"]}
-            for command in ({"command": "pause"}, {"command": "step", "ms": 10}, {"command": "speed", "value": 0.002},
-                            {"command": "resume"}):
-                status, body = await c.post("api/time", {**command, **target})
-                assert status == 200, (command, body)
-                got = await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "command"
-                                     and m["event"]["command"] == command["command"])
-                assert got[-1]["event"]["accepted"] is True, got[-1]
-            await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
-            got = await ws.until(is_ended)
-            assert got[-1]["session"]["scenario"]["status"] == "incomplete"
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+        status, started = await c.post("api/run", {"file": "forever.yaml", "scenario": PASS, "speed": 0.001})
+        assert status == 200, started
+        await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "scenario_step"
+                       and m["event"]["index"] == 2)
+        target = {"run_id": started["run_id"], "instance": started["instance"]}
+        for command in ({"command": "pause"}, {"command": "step", "ms": 10}, {"command": "speed", "value": 0.002},
+                        {"command": "resume"}):
+            status, body = await c.post("api/time", {**command, **target})
+            assert status == 200, (command, body)
+            got = await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "command"
+                                 and m["event"]["command"] == command["command"])
+            assert got[-1]["event"]["accepted"] is True, got[-1]
+        await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
+        got = await ws.until(is_ended)
+        assert got[-1]["session"]["scenario"]["status"] == "incomplete"
+    run_stub_gui(talk, tmp_path, env=env)
 
 
 # ---------------------------------------------------------------- the record of the writes
 
 
 def test_the_applied_writes_come_back_as_a_scenario(tmp_path: Path, control_env: dict) -> None:
-    with gui_server(tmp_path, env={**control_env, "REPLAY_TICK_MS": "50"}) as gui:
-        async def talk(c: Client) -> None:
-            _, body = await c.get("api/recording")
-            assert body == {"recording": None}
-            ws = await c.ws()
-            await ws.until(is_synced)
-            status, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
-            run_id = started["run_id"]
-            await ws.until(is_variables("ready"))
-            _, body = await c.get("api/recording")
-            r = body["recording"]
-            assert (r["available"], r["writes"], r["yaml"]) == (True, 0, None) and "no write" in r["reason"]
-            target = {"run_id": run_id, "instance": started["instance"]}
-            # Before the first step: a parameter (an enum by its name) and an input, applied at 0
-            status, body = await c.post("api/write", {**target, "writes": {
-                "Engine": {"engine.mode": "on", "engine.demand": 30}, "Dashboard": {"ecu.connected": False}}})
-            assert status == 200, body
-            first = body["operation"]
-            await c.post("api/time", {"command": "resume", **target})
-            await ws.until(lambda m: m["type"] == "operation" and m["seq"] == first and m["done"])
-            status, body = await c.post("api/write", {**target,
-                                                      "writes": {"Engine": {"engine.demand": 62.5}}})
-            second = body["operation"]
-            got = await ws.until(lambda m: m["type"] == "operation" and m["seq"] == second and m["done"])
-            applied = got[-1]["peers"]["Engine"]["applied_at_ms"]
-            # A write that is refused is not recorded
-            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "off"}}})
-            assert status == 200, body
-            refused = body["operation"]
-            await ws.until(lambda m: m["type"] == "operation" and m["seq"] == refused and m["done"])
-            _, body = await c.get("api/recording")
-            r = body["recording"]
-            assert (r["available"], r["writes"], r["omitted"], r["steps"], r["end_ms"]) == (True, 4, 0, 2, None), r
-            scenario = yaml.safe_load(r["yaml"])
-            assert scenario == {"vehicle_sil_scenario": 2, "name": f"recorded from forever.yaml (run {run_id})",
-                                "steps": [{"at_ms": 0, "set": {"Engine.engine.mode": "on", "Engine.engine.demand": 30.0,
-                                                                "Dashboard.ecu.connected": False}},
-                                          {"after_ms": applied, "set": {"Engine.engine.demand": 62.5}}]}
-            assert '"on"' in r["yaml"]  # an enum's name is quoted: `on` alone would be a bool in YAML 1.1
-            assert all("expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
-                       for step in scenario["steps"])
-            assert "within_ms:" in r["yaml"] and "timeout_ms:" in r["yaml"]
-            await c.post("api/stop-session", {"run_id": run_id, "instance": started["instance"], "force": False})
-            got = await ws.until(is_ended)
-            end_sim_ms = got[-1]["session"]["result"]["timing"]["sim_ms"]
-            _, body = await c.get("api/recording")  # the run that ended last
-            r_end = body["recording"]
-            assert r_end["state"] == "ended" and r_end["end_ms"] == end_sim_ms
-            end_scenario = yaml.safe_load(r_end["yaml"])
-            assert end_scenario == {**scenario, "end_ms": end_sim_ms}
-            assert all("expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
-                       for step in end_scenario["steps"])
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        _, body = await c.get("api/recording")
+        assert body == {"recording": None}
+        ws = await c.ws()
+        await ws.until(is_synced)
+        status, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
+        run_id = started["run_id"]
+        await ws.until(is_variables("ready"))
+        _, body = await c.get("api/recording")
+        r = body["recording"]
+        assert (r["available"], r["writes"], r["yaml"]) == (True, 0, None) and "no write" in r["reason"]
+        target = {"run_id": run_id, "instance": started["instance"]}
+        # Before the first step: a parameter (an enum by its name) and an input, applied at 0
+        status, body = await c.post("api/write", {**target, "writes": {
+            "Engine": {"engine.mode": "on", "engine.demand": 30}, "Dashboard": {"ecu.connected": False}}})
+        assert status == 200, body
+        first = body["operation"]
+        await c.post("api/time", {"command": "resume", **target})
+        await ws.until(lambda m: m["type"] == "operation" and m["seq"] == first and m["done"])
+        status, body = await c.post("api/write", {**target,
+                                                  "writes": {"Engine": {"engine.demand": 62.5}}})
+        second = body["operation"]
+        got = await ws.until(lambda m: m["type"] == "operation" and m["seq"] == second and m["done"])
+        applied = got[-1]["peers"]["Engine"]["applied_at_ms"]
+        # A write that is refused is not recorded
+        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "off"}}})
+        assert status == 200, body
+        refused = body["operation"]
+        await ws.until(lambda m: m["type"] == "operation" and m["seq"] == refused and m["done"])
+        _, body = await c.get("api/recording")
+        r = body["recording"]
+        assert (r["available"], r["writes"], r["omitted"], r["steps"], r["end_ms"]) == (True, 4, 0, 2, None), r
+        scenario = yaml.safe_load(r["yaml"])
+        assert scenario == {"vehicle_sil_scenario": 2, "name": f"recorded from forever.yaml (run {run_id})",
+                            "steps": [{"at_ms": 0, "set": {"Engine.engine.mode": "on", "Engine.engine.demand": 30.0,
+                                                            "Dashboard.ecu.connected": False}},
+                                      {"after_ms": applied, "set": {"Engine.engine.demand": 62.5}}]}
+        assert '"on"' in r["yaml"]  # an enum's name is quoted: `on` alone would be a bool in YAML 1.1
+        assert all("expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
+                   for step in scenario["steps"])
+        assert "within_ms:" in r["yaml"] and "timeout_ms:" in r["yaml"]
+        await c.post("api/stop-session", {"run_id": run_id, "instance": started["instance"], "force": False})
+        got = await ws.until(is_ended)
+        end_sim_ms = got[-1]["session"]["result"]["timing"]["sim_ms"]
+        _, body = await c.get("api/recording")  # the run that ended last
+        r_end = body["recording"]
+        assert r_end["state"] == "ended" and r_end["end_ms"] == end_sim_ms
+        end_scenario = yaml.safe_load(r_end["yaml"])
+        assert end_scenario == {**scenario, "end_ms": end_sim_ms}
+        assert all("expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
+                   for step in end_scenario["steps"])
+    run_stub_gui(talk, tmp_path, env={**control_env, "REPLAY_TICK_MS": "50"})
 
 
 def test_the_yaml_is_safe_for_any_name_and_value() -> None:
@@ -451,141 +448,141 @@ def test_recording_large_result_preserves_end_ms_and_not_started_omits_it(tmp_pa
     (tmp_path / "big").mkdir()
     (tmp_path / "ns").mkdir()
     # 1. Large result (> Limits.object_bytes) still preserves result.timing.sim_ms as recording end_ms
-    with gui_server(tmp_path / "big", env={**control_env, "REPLAY_FAULT": "large-result"}) as gui:
-        async def talk_big(c: Client) -> None:
-            ws = await c.ws()
-            await ws.until(is_synced)
-            status, started = await c.post("api/run", {"file": "simulation.yaml", "start_paused": True, "stop_at_ms": 200})
-            assert status == 200, started
-            run_id = started["run_id"]
-            inst = started["instance"]
-            await ws.until(is_variables("ready"))
-            status, w = await c.post("api/write", {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.demand": 25}}})
-            assert status == 200, w
-            await c.post("api/time", {"command": "resume", "run_id": run_id, "instance": inst})
-            got = await ws.until(is_ended)
-            assert any(m["type"] == "error" and m["code"] == "kept-limit" for m in got)
-            _, rec = await c.get("api/recording")
-            r = rec["recording"]
-            assert r["state"] == "ended" and r["end_ms"] == 200, r
-            assert yaml.safe_load(r["yaml"])["end_ms"] == 200
-        run_async(talk_big, gui)
+    async def talk_big(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+        status, started = await c.post("api/run", {"file": "simulation.yaml", "start_paused": True, "stop_at_ms": 200})
+        assert status == 200, started
+        run_id = started["run_id"]
+        inst = started["instance"]
+        await ws.until(is_variables("ready"))
+        status, w = await c.post("api/write", {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.demand": 25}}})
+        assert status == 200, w
+        await c.post("api/time", {"command": "resume", "run_id": run_id, "instance": inst})
+        got = await ws.until(is_ended)
+        assert any(m["type"] == "error" and m["code"] == "kept-limit" for m in got)
+        _, rec = await c.get("api/recording")
+        r = rec["recording"]
+        assert r["state"] == "ended" and r["end_ms"] == 200, r
+        assert yaml.safe_load(r["yaml"])["end_ms"] == 200
+    run_stub_gui(talk_big, tmp_path / "big", env={**control_env, "REPLAY_FAULT": "large-result"})
 
     # 2. Run stopped while simulation == "not_started" (waiting for manual participant) leaves end_ms None
-    with gui_server(tmp_path / "ns", env=control_env) as gui:
-        async def talk_ns(c: Client) -> None:
-            ws = await c.ws()
-            await ws.until(is_synced)
-            status, started = await c.post("api/run", {"file": "simulation.yaml", "manual": ["Engine"]})
-            assert status == 200, started
-            if not any(m["type"] == "event" and m["event"]["event"] == "phase"
-                       and m["event"]["phase"] == "waiting" for m in ws.received):
-                await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "phase"
-                               and m["event"]["phase"] == "waiting")
-            await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
-            got = await ws.until(is_ended)
-            assert got[-1]["session"]["result"]["simulation"] == "not_started"
-            _, rec = await c.get("api/recording")
-            assert rec["recording"]["end_ms"] is None
-        run_async(talk_ns, gui)
+    async def talk_ns(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+        status, started = await c.post("api/run", {"file": "simulation.yaml", "manual": ["Engine"]})
+        assert status == 200, started
+        if not any(m["type"] == "event" and m["event"]["event"] == "phase"
+                   and m["event"]["phase"] == "waiting" for m in ws.received):
+            await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "phase"
+                           and m["event"]["phase"] == "waiting")
+        await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
+        got = await ws.until(is_ended)
+        assert got[-1]["session"]["result"]["simulation"] == "not_started"
+        _, rec = await c.get("api/recording")
+        assert rec["recording"]["end_ms"] is None
+    run_stub_gui(talk_ns, tmp_path / "ns", env=control_env)
 
 
 def test_after_scenario_validation_and_handover_lifecycle(tmp_path: Path, control_env: dict) -> None:
     (tmp_path / "ho").mkdir()
     # Handover lifecycle + request validation + negative invariants
     env = {**control_env, "REPLAY_FEATURES": CONTROL_FEATURES}
-    with gui_server(tmp_path / "ho", env=env) as gui:
-        async def talk(c: Client) -> None:
-            # Invalid combinations rejected before starting
-            for endpoint in ("api/run", "api/check"):
-                for bad_body in (
-                    {"file": "simulation.yaml", "after_scenario": "pause"},
-                    {"file": "simulation.yaml", "scenario": PASS, "after_scenario": "pause", "stop_at_ms": 500},
-                    {"file": "simulation.yaml", "scenario": PASS, "after_scenario": "hold"},
-                    {"file": "simulation.yaml", "scenario": PASS, "after_scenario": None},
-                ):
-                    st, body = await c.post(endpoint, bad_body)
-                    assert (st, body["error"]["code"]) == (400, "invalid-field"), (endpoint, bad_body, st, body)
-            st_txt, body_txt = await c.post("api/check", {"file": "simulation.yaml", "text": "x", "after_scenario": "pause"})
-            assert (st_txt, body_txt["error"]["code"]) == (400, "invalid-field"), body_txt
-
-            ws = await c.ws()
-            await ws.until(is_synced)
-
-            # A. Handover run with speed="max"
-            st, started = await c.post("api/run", {
-                "file": "simulation.yaml", "scenario": PASS, "after_scenario": "pause", "speed": "max",
-            })
-            assert st == 200, started
-            sid, inst = started["run_id"], started["instance"]
-            await ws.until(is_variables("ready"))
-            ho_pred = lambda m: (
-                m["type"] == "event" and m["event"]["event"] == "state" and m["event"].get("handed_over") is True
-            )
-            if not any(ho_pred(m) for m in ws.received):
-                await ws.until(ho_pred)
-            ho_state = next(m["event"] for m in reversed(ws.received) if ho_pred(m))
-            assert ho_state["paused"] is True and ho_state["paused_at_ms"] == 1000
-            assert ho_state["scenario"] is True and ho_state["scenario_over_at_ms"] == 1000
-            assert ho_state["allowed"]["write"]["ok"] is True
-
-            _, sess_body = await c.get("api/session")
-            sc = sess_body["session"]["scenario"]
-            assert sc["handed_over"] is True and sc["status"] == "passed" and sc["over_at_ms"] == 1000
-
-            # Holds at speed="max" without advancing
-            await asyncio.sleep(0.25)
-            _, sess_held = await c.get("api/session")
-            assert sess_held["session"]["time"]["sim_ms"] == 1000
-            assert sess_held["session"]["launcher_state"]["paused"] is True
-
-            # Manual write + step while handed over
-            before_step = len(ws.received)
-            st_w, w_body = await c.post("api/write", {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.demand": 75}}})
-            assert st_w == 200, w_body
-            queued_pred = lambda m: m["type"] == "operation" and m["seq"] == w_body["operation"] and m["state"] == "queued"
-            if not any(queued_pred(m) for m in ws.received[before_step:]):
-                await ws.until(queued_pred)
-            st_step, _ = await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": inst})
-            assert st_step == 200
-            done_pred = lambda m: m["type"] == "operation" and m["seq"] == w_body["operation"] and m["done"]
-            if not any(done_pred(m) for m in ws.received[before_step:]):
-                await ws.until(done_pred)
-            step_time_pred = lambda m: m["type"] == "event" and m["event"]["event"] == "time" and m["event"]["sim_ms"] == 1100
-            if not any(step_time_pred(m) for m in ws.received[before_step:]):
-                await ws.until(step_time_pred)
-
-            await c.post("api/stop-session", {"run_id": sid, "instance": inst, "force": False})
-            got_end = await ws.until(is_ended)
-            end_sc = got_end[-1]["session"]["scenario"]
-            assert end_sc["handed_over"] is True and end_sc["status"] == "passed"
-
-            # B. Negative cases: normal stop, failed scenario, incomplete stop all keep handed_over False
-            for run_body, stop_early, expected_status in (
-                ({"file": "simulation.yaml", "scenario": PASS, "after_scenario": "stop"}, False, "passed"),
-                ({"file": "simulation.yaml", "scenario": FAIL, "after_scenario": "pause"}, False, "failed"),
-                ({"file": "forever.yaml", "scenario": PASS, "after_scenario": "pause", "speed": 0.001}, True, "incomplete"),
+    async def talk(c: Client) -> None:
+        # Invalid combinations rejected before starting
+        for endpoint in ("api/run", "api/check"):
+            for bad_body in (
+                {"file": "simulation.yaml", "after_scenario": "pause"},
+                {"file": "simulation.yaml", "scenario": PASS, "after_scenario": "pause", "stop_at_ms": 500},
+                {"file": "simulation.yaml", "scenario": PASS, "after_scenario": "hold"},
+                {"file": "simulation.yaml", "scenario": PASS, "after_scenario": None},
             ):
-                before_len = len(ws.received)
-                st_n, s_n = await c.post("api/run", run_body)
-                assert st_n == 200, s_n
-                if stop_early:
-                    step2 = lambda m: (
-                        m["type"] == "event" and m["event"]["event"] == "scenario_step" and m["event"]["index"] == 2
-                    )
-                    if not any(step2(m) for m in ws.received[before_len:]):
-                        await ws.until(step2)
-                    await c.post("api/stop-session", {"run_id": s_n["run_id"], "instance": s_n["instance"], "force": False})
-                if not any(is_ended(m) for m in ws.received[before_len:]):
-                    await ws.until(is_ended)
-                neg_events = ws.received[before_len:]
-                assert not any(m["type"] == "event" and m["event"]["event"] == "state"
-                               and m["event"].get("handed_over") is True for m in neg_events)
-                _, neg_sess = await c.get("api/session")
-                assert neg_sess["session"]["scenario"]["status"] == expected_status
-                assert neg_sess["session"]["scenario"]["handed_over"] is False
-            await ws.close()
-        run_async(talk, gui)
+                st, body = await c.post(endpoint, bad_body)
+                assert (st, body["error"]["code"]) == (400, "invalid-field"), (endpoint, bad_body, st, body)
+        st_txt, body_txt = await c.post("api/check", {"file": "simulation.yaml", "text": "x", "after_scenario": "pause"})
+        assert (st_txt, body_txt["error"]["code"]) == (400, "invalid-field"), body_txt
+
+        ws = await c.ws()
+        await ws.until(is_synced)
+
+        # A. Handover run with speed="max"
+        st, started = await c.post("api/run", {
+            "file": "simulation.yaml", "scenario": PASS, "after_scenario": "pause", "speed": "max",
+        })
+        assert st == 200, started
+        sid, inst = started["run_id"], started["instance"]
+        await ws.until(is_variables("ready"))
+        ho_pred = lambda m: (
+            m["type"] == "event" and m["event"]["event"] == "state" and m["event"].get("handed_over") is True
+        )
+        if not any(ho_pred(m) for m in ws.received):
+            await ws.until(ho_pred)
+        ho_state = next(m["event"] for m in reversed(ws.received) if ho_pred(m))
+        assert ho_state["paused"] is True and ho_state["paused_at_ms"] == 1000
+        assert ho_state["scenario"] is True and ho_state["scenario_over_at_ms"] == 1000
+        assert ho_state["allowed"]["write"]["ok"] is True
+
+        _, sess_body = await c.get("api/session")
+        sc = sess_body["session"]["scenario"]
+        assert sc["handed_over"] is True and sc["status"] == "passed" and sc["over_at_ms"] == 1000
+
+        # Holds at speed="max" without advancing: round-trip a pause command to prove the
+        # launcher loop processed input without advancing virtual time.
+        st_p, _ = await c.post("api/time", {"command": "pause", "id": 99, "run_id": sid, "instance": inst})
+        assert st_p == 200
+        await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "command" and m["event"].get("id") == 99)
+        _, sess_held = await c.get("api/session")
+        assert sess_held["session"]["time"]["sim_ms"] == 1000
+        assert sess_held["session"]["launcher_state"]["paused"] is True
+
+        # Manual write + step while handed over
+        before_step = len(ws.received)
+        st_w, w_body = await c.post("api/write", {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.demand": 75}}})
+        assert st_w == 200, w_body
+        queued_pred = lambda m: m["type"] == "operation" and m["seq"] == w_body["operation"] and m["state"] == "queued"
+        if not any(queued_pred(m) for m in ws.received[before_step:]):
+            await ws.until(queued_pred)
+        st_step, _ = await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": inst})
+        assert st_step == 200
+        done_pred = lambda m: m["type"] == "operation" and m["seq"] == w_body["operation"] and m["done"]
+        if not any(done_pred(m) for m in ws.received[before_step:]):
+            await ws.until(done_pred)
+        step_time_pred = lambda m: m["type"] == "event" and m["event"]["event"] == "time" and m["event"]["sim_ms"] == 1100
+        if not any(step_time_pred(m) for m in ws.received[before_step:]):
+            await ws.until(step_time_pred)
+
+        await c.post("api/stop-session", {"run_id": sid, "instance": inst, "force": False})
+        got_end = await ws.until(is_ended)
+        end_sc = got_end[-1]["session"]["scenario"]
+        assert end_sc["handed_over"] is True and end_sc["status"] == "passed"
+
+        # B. Negative cases: normal stop, failed scenario, incomplete stop all keep handed_over False
+        for run_body, stop_early, expected_status in (
+            ({"file": "simulation.yaml", "scenario": PASS, "after_scenario": "stop"}, False, "passed"),
+            ({"file": "simulation.yaml", "scenario": FAIL, "after_scenario": "pause"}, False, "failed"),
+            ({"file": "forever.yaml", "scenario": PASS, "after_scenario": "pause", "speed": 0.001}, True, "incomplete"),
+        ):
+            before_len = len(ws.received)
+            st_n, s_n = await c.post("api/run", run_body)
+            assert st_n == 200, s_n
+            if stop_early:
+                step2 = lambda m: (
+                    m["type"] == "event" and m["event"]["event"] == "scenario_step" and m["event"]["index"] == 2
+                )
+                if not any(step2(m) for m in ws.received[before_len:]):
+                    await ws.until(step2)
+                await c.post("api/stop-session", {"run_id": s_n["run_id"], "instance": s_n["instance"], "force": False})
+            if not any(is_ended(m) for m in ws.received[before_len:]):
+                await ws.until(is_ended)
+            neg_events = ws.received[before_len:]
+            assert not any(m["type"] == "event" and m["event"]["event"] == "state"
+                           and m["event"].get("handed_over") is True for m in neg_events)
+            _, neg_sess = await c.get("api/session")
+            assert neg_sess["session"]["scenario"]["status"] == expected_status
+            assert neg_sess["session"]["scenario"]["handed_over"] is False
+        await ws.close()
+    run_stub_gui(talk, tmp_path / "ho", env=env)
 
 
 def test_templates_subdir_is_excluded_and_multicase_returns_clean_error(tmp_path: Path) -> None:
@@ -691,36 +688,35 @@ def test_templates_subdir_is_excluded_and_multicase_returns_clean_error(tmp_path
                         encoding="utf-8")
     launcher.chmod(0o755)
 
-    with gui_server(tmp_path, root=root, launcher=launcher) as gui:
-        async def talk(c: Client) -> None:
-            st, body = await c.get("api/scenarios?file=simulation.yaml")
-            assert st == 200
-            assert [f["path"] for f in body["scenarios"]] == ["scenarios/cases.yaml", "scenarios/direct_template.yaml"]
+    async def talk(c: Client) -> None:
+        st, body = await c.get("api/scenarios?file=simulation.yaml")
+        assert st == 200
+        assert [f["path"] for f in body["scenarios"]] == ["scenarios/cases.yaml", "scenarios/direct_template.yaml"]
 
-            # Template in scenarios/templates/ cannot be checked or run
-            for ep in ("api/check", "api/run"):
-                st, b = await c.post(ep, {"file": "simulation.yaml", "scenario": "scenarios/templates/shared.yaml"})
-                assert (st, b["error"]["code"]) == (400, "scenario-not-listed"), (ep, b)
+        # Template in scenarios/templates/ cannot be checked or run
+        for ep in ("api/check", "api/run"):
+            st, b = await c.post(ep, {"file": "simulation.yaml", "scenario": "scenarios/templates/shared.yaml"})
+            assert (st, b["error"]["code"]) == (400, "scenario-not-listed"), (ep, b)
 
-            # Multi-case without --case returns structured error cleanly
-            st, chk_case = await c.post("api/check", {"file": "simulation.yaml", "scenario": "scenarios/cases.yaml"})
-            assert st == 200 and chk_case["exit_code"] == 4 and chk_case["check"]["result"] == "usage"
-            st, run_case = await c.post("api/run", {"file": "simulation.yaml", "scenario": "scenarios/cases.yaml"})
-            assert (st, run_case["error"]["code"]) == (422, "check-failed"), run_case
-            assert run_case["error"]["detail"]["result"] == "usage"
+        # Multi-case without --case returns structured error cleanly
+        st, chk_case = await c.post("api/check", {"file": "simulation.yaml", "scenario": "scenarios/cases.yaml"})
+        assert st == 200 and chk_case["exit_code"] == 4 and chk_case["check"]["result"] == "usage"
+        st, run_case = await c.post("api/run", {"file": "simulation.yaml", "scenario": "scenarios/cases.yaml"})
+        assert (st, run_case["error"]["code"]) == (422, "check-failed"), run_case
+        assert run_case["error"]["detail"]["result"] == "usage"
 
-            # Direct template in scenarios/ returns not-a-scenario cleanly
-            st, chk_tpl = await c.post("api/check", {"file": "simulation.yaml", "scenario": "scenarios/direct_template.yaml"})
-            assert st == 200 and chk_tpl["exit_code"] == 1
-            assert chk_tpl["check"]["findings"][0]["code"] == "not-a-scenario"
-            st, run_tpl = await c.post("api/run", {"file": "simulation.yaml", "scenario": "scenarios/direct_template.yaml"})
-            assert (st, run_tpl["error"]["code"]) == (422, "check-failed"), run_tpl
-            assert run_tpl["error"]["detail"]["findings"][0]["code"] == "not-a-scenario"
+        # Direct template in scenarios/ returns not-a-scenario cleanly
+        st, chk_tpl = await c.post("api/check", {"file": "simulation.yaml", "scenario": "scenarios/direct_template.yaml"})
+        assert st == 200 and chk_tpl["exit_code"] == 1
+        assert chk_tpl["check"]["findings"][0]["code"] == "not-a-scenario"
+        st, run_tpl = await c.post("api/run", {"file": "simulation.yaml", "scenario": "scenarios/direct_template.yaml"})
+        assert (st, run_tpl["error"]["code"]) == (422, "check-failed"), run_tpl
+        assert run_tpl["error"]["detail"]["findings"][0]["code"] == "not-a-scenario"
 
-            # Server remains healthy
-            st, sess = await c.get("api/session")
-            assert st == 200 and sess["session"] is None
-        run_async(talk, gui)
+        # Server remains healthy
+        st, sess = await c.get("api/session")
+        assert st == 200 and sess["session"] is None
+    run_stub_gui(talk, tmp_path, root=root, launcher=launcher)
 
 
 def test_stub_launcher_stringifies_param_values_for_check_contract(tmp_path: Path) -> None:
@@ -813,13 +809,12 @@ def test_save_scenario_confinement_overwrite_and_no_save(tmp_path: Path) -> None
     )
 
     # 1. --no-save -> 403 save-disabled without touching disk
-    with gui_server(tmp_path, root=root, args=("--no-save",)) as ro_gui:
-        async def check_no_save(c: Client) -> None:
-            st, err = await c.post("api/scenario", {"file": "scenarios/new.yaml", "text": valid_yaml})
-            assert st == 403 and err["error"]["code"] == "save-disabled", (st, err)
-            assert not (root / "scenarios").exists()
+    async def check_no_save(c: Client) -> None:
+        st, err = await c.post("api/scenario", {"file": "scenarios/new.yaml", "text": valid_yaml})
+        assert st == 403 and err["error"]["code"] == "save-disabled", (st, err)
+        assert not (root / "scenarios").exists()
 
-        run_async(check_no_save, ro_gui)
+    run_stub_gui(check_no_save, tmp_path, root=root, save=False)
 
     # 2. Strict path confinement, overwrite protection, symlink escapes, and YAML validation
     async def run_in_process() -> None:

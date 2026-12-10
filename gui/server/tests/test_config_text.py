@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import CONFIGS, Client, gui_server, run_async, scaled
+from conftest import CONFIGS, Client, run_stub_gui, scaled
 from vehicle_sil_gui.config_service import MAX_TEXT
 
 TEXT_LAUNCHER = Path(__file__).resolve().parent / "text_launcher.py"
@@ -43,10 +43,12 @@ class Log:
         return [e for e in entries if e["argv"][:1] == ["check"]]
 
 
-def serve(tmp_path: Path, root: Path, args: tuple = ()):
+def serve(tmp_path: Path, root: Path, **options):
     log = Log(tmp_path / "text-launcher.jsonl")
-    return gui_server(tmp_path, root=root, launcher=TEXT_LAUNCHER, env={"TEXT_LAUNCHER_LOG": str(log.path)},
-                      args=args), log
+    def run(main):
+        return run_stub_gui(main, tmp_path, root=root, launcher=TEXT_LAUNCHER,
+                            env={"TEXT_LAUNCHER_LOG": str(log.path)}, **options)
+    return run, log
 
 
 def touch(path: Path) -> None:
@@ -102,8 +104,7 @@ def test_a_text_is_checked_from_stdin_with_the_descriptions_of_the_saved_file(tm
         assert option(log.checks()[3]["argv"], "--write-descriptions") == saved  # the same file, written again
         return saved
 
-    with server as gui:
-        saved = run_async(main, gui)
+    saved = server(main)
     assert not Path(saved).parent.exists()  # the server's end removes them
 
 
@@ -131,8 +132,7 @@ def test_a_text_check_leaves_the_names_and_the_targets_of_the_saved_file(tmp_pat
         status, reply = await c.post("api/check", {"file": "connect.yaml", "connect": {"ETH_EXT": "fake0"}})
         assert status == 200 and reply["check"]["result"] == "passed", reply
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_a_text_is_checked_with_no_description_when_the_saved_file_cannot_give_them(tmp_path: Path,
@@ -166,8 +166,7 @@ def test_a_text_is_checked_with_no_description_when_the_saved_file_cannot_give_t
         describe, checked = log.checks()[-2:]
         assert "--write-descriptions" in describe["argv"] and checked["descriptions"] is False
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_a_text_takes_the_variant_and_strict_only(tmp_path: Path, root: Path) -> None:
@@ -207,8 +206,7 @@ def test_a_text_takes_the_variant_and_strict_only(tmp_path: Path, root: Path) ->
         assert describe["request"] == {"vehicle_sil_run_request": 1, "variant": "small"}
         assert checked["request"] == {"vehicle_sil_run_request": 1, "variant": "small", "strict": True}
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_the_sizes_of_a_text(tmp_path: Path, root: Path) -> None:
@@ -233,8 +231,7 @@ def test_the_sizes_of_a_text(tmp_path: Path, root: Path) -> None:
         refused(*await c.post("api/run", {"file": FILE, "params": {"p": "x" * 70_000}}), (413, "too-large"))
         refused(*await c.post("api/describe", {"file": "x" * 70_000}), (413, "too-large"))
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_the_names_of_the_servers_files_are_hidden(tmp_path: Path, root: Path) -> None:
@@ -253,8 +250,7 @@ def test_the_names_of_the_servers_files_are_hidden(tmp_path: Path, root: Path) -
         assert reply["error"]["detail"] == ["stand-in: cannot read the saved descriptions"]
         assert saved not in json.dumps(reply)
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_describe_again(tmp_path: Path, root: Path) -> None:
@@ -281,8 +277,7 @@ def test_describe_again(tmp_path: Path, root: Path) -> None:
             refused(*await c.post("api/describe", body), (400, "invalid-field"))
         refused(*await c.post("api/describe", {"file": "notes.txt"}), (400, "not-a-configuration"))
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_a_text_is_checked_with_no_description_when_describing_fails(tmp_path: Path, root: Path) -> None:
@@ -291,7 +286,7 @@ def test_a_text_is_checked_with_no_description_when_describing_fails(tmp_path: P
     (which says what went wrong)."""
     with open(root / FILE, "a", encoding="utf-8") as f:
         f.write("# stand-in: describe hangs\n")
-    server, log = serve(tmp_path, root, args=("--check-timeout", f"{scaled(0.4):g}"))
+    server, log = serve(tmp_path, root, check_timeout_s=scaled(0.4))
 
     async def main(c: Client) -> None:
         body = {"file": FILE, "text": unsaved(root)}
@@ -311,8 +306,7 @@ def test_a_text_is_checked_with_no_description_when_describing_fails(tmp_path: P
         assert status == 200, reply
         assert ["--write-descriptions" in e["argv"] for e in log.checks()[-2:]] == [True, False]
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_the_run_page_s_check_and_a_run_write_no_descriptions(tmp_path: Path, root: Path) -> None:
@@ -330,8 +324,7 @@ def test_the_run_page_s_check_and_a_run_write_no_descriptions(tmp_path: Path, ro
         assert status == 200, reply
         assert ["--write-descriptions" in e["argv"] for e in log.checks()[checks:]] == [True, False]
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_saved_file_check_reuses_and_invalidates_descriptions_cache(tmp_path: Path, root: Path) -> None:
@@ -390,8 +383,7 @@ def test_saved_file_check_reuses_and_invalidates_descriptions_cache(tmp_path: Pa
         assert status == 200 and reply["check"]["result"] == "passed", reply
         assert ["--write-descriptions" in e["argv"] for e in log.checks()[before:]] == [True, False]
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_reading_the_text_of_a_configuration_file(tmp_path: Path, root: Path) -> None:
@@ -439,8 +431,7 @@ def test_reading_the_text_of_a_configuration_file(tmp_path: Path, root: Path) ->
             refused(*await c.get(f"api/config?file={query}"), expected)
         refused(*await c.get("api/config"), (400, "invalid-path"))
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 @pytest.mark.skipif(not POSIX or (hasattr(os, "geteuid") and os.geteuid() == 0),
@@ -455,7 +446,6 @@ def test_a_configuration_file_that_cannot_be_read(tmp_path: Path, root: Path) ->
         assert message.startswith("secret.yaml cannot be read (") and "check that this user can read it" in message
 
     try:
-        with server as gui:
-            run_async(main, gui)
+        server(main)
     finally:
         (root / "secret.yaml").chmod(0o644)

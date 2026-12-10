@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import REPOSITORY, Client, gui_server, is_ended, run_async, scaled
+from conftest import REPOSITORY, Client, in_process_stub_gui, is_ended, run_stub_gui, scaled
 from real_configs import dual_bus_peer_executable, examples_dir, executables, usable, write
 
 LAUNCHER = os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")
@@ -132,8 +132,7 @@ def test_real_live_can_stream_observes_unmodified_standard_silkit_participant(tm
         assert can_summary["total_frames"] == len(seen_frames)
         assert can_summary["dropped"]["total"] == 0
 
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
 def test_real_dual_bus_standard_silkit_peer_same_id(tmp_path: Path) -> None:
@@ -221,8 +220,7 @@ def test_real_dual_bus_standard_silkit_peer_same_id(tmp_path: Path) -> None:
         assert len(can_b_201) == 3
         assert all(f[1] <= 100.0 for f in can_b_201)
 
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
 def test_real_failing_scenario_timeline_can_and_cli_extraction(tmp_path: Path) -> None:
@@ -276,8 +274,7 @@ def test_real_failing_scenario_timeline_can_and_cli_extraction(tmp_path: Path) -
         assert any(t < 50 for t in j1939_times), f"expected pre-failure frames, got {j1939_times}"
         assert any(t >= 50 for t in j1939_times), f"expected at/post-failure frames, got {j1939_times}"
 
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
     env = dict(os.environ)
     py_dir = str(REPOSITORY / "python")
@@ -438,8 +435,7 @@ def test_real_live_grpc_can_queries_and_post_run_canlog_transition(tmp_path: Pat
         C.CanBucketsResponse.model_validate(post_buckets)
         assert sum(b["count"] for b in post_buckets["buckets"]) == post_sum["retention"]["retained_frames"]
 
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
 def test_real_5000_frame_latest_parity_and_ring_vs_ws_eviction_distinction(tmp_path: Path) -> None:
@@ -654,51 +650,57 @@ def test_real_5000_frame_latest_parity_and_ring_vs_ws_eviction_distinction(tmp_p
 
     gui_tmp = Path(tempfile.mkdtemp(prefix="vsl5k-"))
     try:
-        with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER), env={"TMPDIR": str(gui_tmp)}) as gui:
-            run_async(talk, gui)
-            # Inspect saved .canlog of the 5,000-frame run via Python Timeline/CanLogReader AND C++ CLI!
-            canlogs = sorted(gui_tmp.glob("vehicle-sil-gui-timelines-*/*.canlog"))
-            assert len(canlogs) == 2, f"expected 2 .canlog files under {gui_tmp}, got {canlogs}"
-            def _total_of(path: Path) -> int:
-                with CanLogReader(path) as r:
-                    return int(r.summary()["retention"]["total_frames"])
+        async def main() -> None:
+            async with in_process_stub_gui(
+                tmp_path, root=configs, launcher=Path(LAUNCHER), env={"TMPDIR": str(gui_tmp)},
+            ) as (_gui, _server, c):
+                await talk(c)
+                # Inspect saved .canlog of the 5,000-frame run via Python Timeline/CanLogReader AND C++ CLI!
+                canlogs = sorted(gui_tmp.glob("vehicle-sil-gui-timelines-*/*.canlog"))
+                assert len(canlogs) == 2, f"expected 2 .canlog files under {gui_tmp}, got {canlogs}"
 
-            canlog_path = next(p for p in canlogs if _total_of(p) == 5000)
-            tl_path = canlog_path.with_name(canlog_path.stem + ".json")
-            assert tl_path.is_file()
+                def _total_of(path: Path) -> int:
+                    with CanLogReader(path) as r:
+                        return int(r.summary()["retention"]["total_frames"])
 
-            with CanLogReader(canlog_path) as reader:
-                assert reader.latest_backend == "native_c_abi"
-                py_reader_lat = reader.latest()
-            with Timeline.load(tl_path) as tl:
-                assert tl.can_log is not None and tl.can_log["total_frames"] == 5000
-                py_tl_lat = tl.can_latest()
+                canlog_path = next(p for p in canlogs if _total_of(p) == 5000)
+                tl_path = canlog_path.with_name(canlog_path.stem + ".json")
+                assert tl_path.is_file()
 
-            cli_proc = subprocess.run(
-                [str(LAUNCHER), "can-log", "latest", str(canlog_path), "--json"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=True,
-            )
-            cpp_cli_lat = json.loads(cli_proc.stdout)
+                with CanLogReader(canlog_path) as reader:
+                    assert reader.latest_backend == "native_c_abi"
+                    py_reader_lat = reader.latest()
+                with Timeline.load(tl_path) as tl:
+                    assert tl.can_log is not None and tl.can_log["total_frames"] == 5000
+                    py_tl_lat = tl.can_latest()
 
-            for label, lat_doc in (
-                ("CanLogReader.latest", py_reader_lat),
-                ("Timeline.can_latest", py_tl_lat),
-                ("vehicle_sil_launch can-log latest", cpp_cli_lat),
-            ):
-                assert lat_doc["overflow"] == 0, label
-                assert len(lat_doc["entries"]) == 2, label
-                c123, c456 = lat_doc["entries"]
-                assert c123["latest"]["id"] == 0x123 and c123["count"] == 1, label
-                assert c123["latest"]["at_ns"] == 10_000_000, label
-                assert c123["latest"]["data"] == "12300001", label
-                assert c123["prev_data"] is None and c123["prev_dlc"] is None, label
-                assert c456["latest"]["id"] == 0x456 and c456["count"] == 4999, label
-                assert c456["latest"]["at_ns"] == 10_000_000, label
-                assert c456["latest"]["data"] == "45601387", label
-                assert c456["prev_data"] == "45601386" and c456["prev_dlc"] == 4, label
+                cli_proc = subprocess.run(
+                    [str(LAUNCHER), "can-log", "latest", str(canlog_path), "--json"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=True,
+                )
+                cpp_cli_lat = json.loads(cli_proc.stdout)
+
+                for label, lat_doc in (
+                    ("CanLogReader.latest", py_reader_lat),
+                    ("Timeline.can_latest", py_tl_lat),
+                    ("vehicle_sil_launch can-log latest", cpp_cli_lat),
+                ):
+                    assert lat_doc["overflow"] == 0, label
+                    assert len(lat_doc["entries"]) == 2, label
+                    c123, c456 = lat_doc["entries"]
+                    assert c123["latest"]["id"] == 0x123 and c123["count"] == 1, label
+                    assert c123["latest"]["at_ns"] == 10_000_000, label
+                    assert c123["latest"]["data"] == "12300001", label
+                    assert c123["prev_data"] is None and c123["prev_dlc"] is None, label
+                    assert c456["latest"]["id"] == 0x456 and c456["count"] == 4999, label
+                    assert c456["latest"]["at_ns"] == 10_000_000, label
+                    assert c456["latest"]["data"] == "45601387", label
+                    assert c456["prev_data"] == "45601386" and c456["prev_dlc"] == 4, label
+
+        asyncio.run(main())
     finally:
         shutil.rmtree(gui_tmp, ignore_errors=True)
 
@@ -832,8 +834,7 @@ def test_real_standalone_external_can_monitor_autonomous_and_untimed(tmp_path: P
             await ws.send({"type": "unwatch_can"})
             await ws.close()
 
-        with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-            run_async(talk, gui)
+        run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
     finally:
         if writer_proc is not None:
             if writer_proc.stdin is not None:
@@ -1138,8 +1139,7 @@ def test_real_j1939_tp_live_to_saved_replay_parity(tmp_path: Path) -> None:
         assert replay_bam_detail["message"] == live_bam_detail["message"]
         assert replay_bam_detail["frames"] == live_bam_detail["frames"]
 
-    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
 
