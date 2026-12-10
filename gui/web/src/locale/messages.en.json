@@ -982,6 +982,14 @@
       "source": "シグナルのデコード結果がありません。",
       "target": "No decoded signal result is available."
     },
+    "canInspectorJ1939DecodeGuidance": {
+      "source": " このバス（{$INTERPOLATION}）には J1939 定義（{$INTERPOLATION_1} 件）が登録されています。Raw CAN タブは Raw CAN 定義のみを照合するため、PGN 照合・多重化・TP 再構成を含むデコードは J1939 タブで確認してください。 ",
+      "target": " This bus ({$INTERPOLATION}) has {$INTERPOLATION_1} registered J1939 definition(s). The Raw CAN tab only checks Raw CAN definitions; switch to the J1939 tab to check decoding with PGN matching, multiplexing, and TP reassembly. "
+    },
+    "canInspectorSwitchToJ1939Btn": {
+      "source": " J1939 タブへ切替 ",
+      "target": " Switch to J1939 tab "
+    },
     "canInspectorJ1939RefHint": {
       "source": "Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。",
       "target": "In Raw CAN mode, 29-bit extended IDs are shown as a J1939 reference only."
@@ -1269,6 +1277,10 @@
     "5122294374830368773": {
       "source": "フォーカス: {$INTERPOLATION} ms",
       "target": "Focus: {$INTERPOLATION} ms"
+    },
+    "canFocusNoMatch": {
+      "source": "フォーカス時刻付近に一致するフレームなし",
+      "target": "No matching frame near focus time"
     },
     "179202585638307441": {
       "source": " このタイムラインには CAN フレームが記録されていません（CAN 記録オフで実行されました）。 ",
@@ -4485,6 +4497,10 @@
     "2801277815975594602": {
       "source": " 書く ",
       "target": " Write "
+    },
+    "panelMissingVariablesHeading": {
+      "source": "この実行にない変数が指定されています:",
+      "target": "Variables not found in this run:"
     },
     "panelReloadAria": {
       "source": "{$title} パネルを再読み込み",

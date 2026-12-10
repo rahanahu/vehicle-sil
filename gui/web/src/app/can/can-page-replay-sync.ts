@@ -84,6 +84,7 @@ export class CanPageReplaySyncController {
   private fileLoadSeq = 0;
   private focusAppliedKey: string | null = null;
   private focusRetiredRequestKey: string | null = null;
+  private focusAutoSelected = false;
   private probingReplayVersion: number | null = null;
   private runtime: CanPageReplaySyncRuntime | null = null;
 
@@ -185,6 +186,7 @@ export class CanPageReplaySyncController {
             this.deps.mode.set(modeParam);
             this.clearIncompatibleSelectionForMode(modeParam);
           }
+          const prevAt = untracked(() => this.focusAtMs());
           const nextAt = parseFiniteNonNegativeMs(params.get('at'));
           this.focusAtMs.set(nextAt);
           if (nextAt !== null) this.focusRequestSeq.update((v) => v + 1);
@@ -281,6 +283,11 @@ export class CanPageReplaySyncController {
             ) {
               this.focusAppliedKey = null;
               this.focusRetiredRequestKey = null;
+              if (this.focusAutoSelected || nextAt !== prevAt) {
+                rt.selection.set(null);
+                rt.querySync.clearJ1939Detail();
+              }
+              this.focusAutoSelected = false;
               if (nextAt !== null) rt.traceScroll.requestFocusTimeScroll();
               else rt.traceScroll.clearScrollIntent();
               return EMPTY;
@@ -307,6 +314,11 @@ export class CanPageReplaySyncController {
           ) {
             this.focusAppliedKey = null;
             this.focusRetiredRequestKey = null;
+            if (this.focusAutoSelected || nextAt !== prevAt) {
+              rt.selection.set(null);
+              rt.querySync.clearJ1939Detail();
+            }
+            this.focusAutoSelected = false;
             if (nextAt !== null) rt.traceScroll.requestFocusTimeScroll();
             else rt.traceScroll.clearScrollIntent();
             if (this.isServerReplay()) {
@@ -368,7 +380,8 @@ export class CanPageReplaySyncController {
         const match = rt.focusJ1939Match();
         if (!match) {
           const sel = untracked(() => rt.selection());
-          if (sel?.kind === 'trace-frame') {
+          if (sel?.kind === 'trace-frame' || (this.focusAutoSelected && sel !== null)) {
+            this.focusAutoSelected = false;
             rt.selection.set(null);
             rt.querySync.clearJ1939Detail();
             if (!focusRetired) {
@@ -381,6 +394,7 @@ export class CanPageReplaySyncController {
         const key = this.buildFocusKey('j1939', currentMode, atMs, reqSeq);
         if (this.focusAppliedKey !== key) {
           this.focusAppliedKey = key;
+          this.focusAutoSelected = true;
           untracked(() => rt.selectJ1939Message(msgs[match.primaryIndex], { fromFocus: true }));
           rt.traceScroll.requestFocusTimeScroll();
         }
@@ -390,14 +404,16 @@ export class CanPageReplaySyncController {
       const filtered = rt.filteredFrames();
       const match = rt.focusMatch();
       if (!match) {
-        if (currentMode === 'j1939') {
-          const sel = untracked(() => rt.selection());
-          if (sel?.kind === 'trace-frame' && !sel.frame.extended) {
-            rt.selection.set(null);
-            rt.querySync.clearJ1939Detail();
-            if (!focusRetired) {
-              this.focusAppliedKey = null;
-            }
+        const sel = untracked(() => rt.selection());
+        if (
+          (this.focusAutoSelected && sel !== null) ||
+          (currentMode === 'j1939' && sel?.kind === 'trace-frame' && !sel.frame.extended)
+        ) {
+          this.focusAutoSelected = false;
+          rt.selection.set(null);
+          rt.querySync.clearJ1939Detail();
+          if (!focusRetired) {
+            this.focusAppliedKey = null;
           }
         }
         return;
@@ -411,6 +427,7 @@ export class CanPageReplaySyncController {
           rt.renderWindow.set(needed);
         }
         this.focusAppliedKey = key;
+        this.focusAutoSelected = true;
         rt.querySync.clearJ1939Detail();
         rt.selection.set({ kind: 'trace-frame', frame: filtered[match.primaryIndex] });
         rt.traceScroll.requestFocusTimeScroll();
@@ -439,6 +456,7 @@ export class CanPageReplaySyncController {
     this.replayVersion.update((v) => v + 1);
     this.focusAppliedKey = null;
     this.focusRetiredRequestKey = null;
+    this.focusAutoSelected = false;
     this.runtime?.traceScroll.clearScrollIntent();
 
     const qpm = this.deps.route?.snapshot.queryParamMap;
@@ -495,7 +513,8 @@ export class CanPageReplaySyncController {
   /**
    * Before ⇄ After 切替やリプレイバーからの `/` 復帰で引き継ぐ仮想時刻（ms）を算出する。
    * - `Latest` ビューでは、Run 終端時刻や近傍フレームへのドリフトを避けるため `focusAtMs() ?? replayCursorAtMs()` を優先する。
-   * - `Trace` ビューでは `selectedInspectorAtMs() ?? replayCursorAtMs() ?? focusAtMs()` を返す。
+   * - `Trace` ビューで `?at=` 自動選択のまま未操作のときは `focusAtMs()` を優先し、比較切替のたびに時刻がドリフトするのを防ぐ。
+   * - 利用者が手動で別の行を選択したときは `selectedAt` を引き継ぐ。
    */
   computeCarryAtMs(): number | null {
     const view = untracked(() => this.deps.viewKind());
@@ -506,8 +525,13 @@ export class CanPageReplaySyncController {
     } else {
       const selectedAt =
         sel === null ? null : sel.kind === 'j1939-message' ? sel.message.at_ms : sel.frame.atMs;
-      rawAt =
-        selectedAt ?? untracked(() => this.replayCursorAtMs()) ?? untracked(() => this.focusAtMs());
+      rawAt = this.focusAutoSelected
+        ? (untracked(() => this.focusAtMs()) ??
+          selectedAt ??
+          untracked(() => this.replayCursorAtMs()))
+        : (selectedAt ??
+          untracked(() => this.replayCursorAtMs()) ??
+          untracked(() => this.focusAtMs()));
     }
     return rawAt !== null && Number.isFinite(rawAt) && rawAt >= 0 ? rawAt : null;
   }
@@ -589,33 +613,43 @@ export class CanPageReplaySyncController {
     this.returnToTimeline(atMs);
   }
 
+  isFocusAutoSelected(): boolean {
+    return this.focusAutoSelected;
+  }
+
   retireCurrentFocus(): void {
+    this.focusAutoSelected = false;
     const focusAt = untracked(() => this.focusAtMs());
     if (focusAt === null) return;
     const reqSeq = untracked(() => this.focusRequestSeq());
     this.focusRetiredRequestKey = this.buildFocusRequestKey(focusAt, reqSeq);
   }
 
+  focusAtTime(atMs: number): void {
+    this.focusReplayAt(atMs);
+  }
+
   clearIncompatibleSelectionForMode(nextMode: CanTraceMode): void {
-    if (nextMode !== 'j1939') return;
     const rt = this.runtime;
     if (!rt) return;
     const sel = untracked(() => rt.selection());
+    if (sel === null) return;
+    const incompatible =
+      nextMode === 'j1939'
+        ? (sel.kind === 'trace-frame' && (rt.useReconstructedJ1939() || !sel.frame.extended)) ||
+          (sel.kind === 'latest-row' && (rt.useReconstructedJ1939() || !sel.frame.extended))
+        : sel.kind === 'j1939-message';
+    if (!incompatible) return;
+    this.focusAutoSelected = false;
+    rt.selection.set(null);
+    rt.querySync.clearJ1939Detail();
+    const focusAt = untracked(() => this.focusAtMs());
+    const reqSeq = untracked(() => this.focusRequestSeq());
     if (
-      sel !== null &&
-      (sel.kind === 'trace-frame' || sel.kind === 'latest-row') &&
-      !sel.frame.extended
+      focusAt !== null &&
+      this.focusRetiredRequestKey !== this.buildFocusRequestKey(focusAt, reqSeq)
     ) {
-      rt.selection.set(null);
-      rt.querySync.clearJ1939Detail();
-      const focusAt = untracked(() => this.focusAtMs());
-      const reqSeq = untracked(() => this.focusRequestSeq());
-      if (
-        focusAt !== null &&
-        this.focusRetiredRequestKey !== this.buildFocusRequestKey(focusAt, reqSeq)
-      ) {
-        this.focusAppliedKey = null;
-      }
+      this.focusAppliedKey = null;
     }
   }
 
@@ -648,6 +682,9 @@ export class CanPageReplaySyncController {
     this.deps.viewKind.set('trace');
     this.focusAppliedKey = null;
     this.focusRetiredRequestKey = null;
+    this.focusAutoSelected = false;
+    rt?.selection.set(null);
+    rt?.querySync.clearJ1939Detail();
     rt?.traceScroll.requestFocusTimeScroll();
     this.focusAtMs.set(atMs);
     this.focusRequestSeq.update((v) => v + 1);
@@ -788,6 +825,7 @@ export class CanPageReplaySyncController {
 
   private resetQueryForReplayTransition(): void {
     this.probingReplayVersion = null;
+    this.focusAutoSelected = false;
     this.runtime?.querySync.resetQueryTimersAndKeys();
     this.serverReplayRunId.set(null);
     this.runtime?.querySync.clearRun();
@@ -819,6 +857,7 @@ export class CanPageReplaySyncController {
     this.focusAtMs.set(null);
     this.focusAppliedKey = null;
     this.focusRetiredRequestKey = null;
+    this.focusAutoSelected = false;
     this.runtime?.traceScroll.clearScrollIntent();
   }
 

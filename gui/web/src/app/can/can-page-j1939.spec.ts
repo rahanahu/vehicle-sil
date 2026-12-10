@@ -1,8 +1,14 @@
 import { HttpTestingController } from '@angular/common/http/testing';
+import { TestBed } from '@angular/core/testing';
 import { convertToParamMap } from '@angular/router';
-import { BATCH_MS } from '@vehicle-sil/gui-client';
+import {
+  BATCH_MS,
+  CanJ1939MessageDetailResponse,
+  CanJ1939MessageItem,
+} from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
+import { GUI_CLIENT } from '../core/session/gui-client';
 import { LIVE_UPDATE_THROTTLE_MS } from './can-page';
 import {
   canBucketsPage,
@@ -1220,5 +1226,941 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     byId('mode-raw')!.click();
     await settle();
     expect(byId('can-inspector')).toBeNull();
+  });
+
+  describe('concurrent RTS/CTS Raw -> J1939 switch', () => {
+    const concurrentRetention = canRetention({ total_frames: 10, oldest_ms: 10, latest_ms: 19 });
+    const concurrentRawItems = [
+      {
+        seq: 1,
+        at_ns: 10_000_000,
+        at_ms: 10,
+        network: 'CAN1',
+        id: 0x1cec2110,
+        id_hex: '0x1CEC2110',
+        extended: true,
+        dlc: 8,
+        data: '100E000202CEFE00',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 2,
+        at_ns: 11_000_000,
+        at_ms: 11,
+        network: 'CAN1',
+        id: 0x1cec1021,
+        id_hex: '0x1CEC1021',
+        extended: true,
+        dlc: 8,
+        data: '100E000202D0FE00',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 3,
+        at_ns: 12_000_000,
+        at_ms: 12,
+        network: 'CAN1',
+        id: 0x1cec1021,
+        id_hex: '0x1CEC1021',
+        extended: true,
+        dlc: 8,
+        data: '110201FFFFCEFE00',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 4,
+        at_ns: 13_000_000,
+        at_ms: 13,
+        network: 'CAN1',
+        id: 0x1cec2110,
+        id_hex: '0x1CEC2110',
+        extended: true,
+        dlc: 8,
+        data: '110201FFFFD0FE00',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 5,
+        at_ns: 14_000_000,
+        at_ms: 14,
+        network: 'CAN1',
+        id: 0x1ceb2110,
+        id_hex: '0x1CEB2110',
+        extended: true,
+        dlc: 8,
+        data: '01A1A2A3A4A5A6A7',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 6,
+        at_ns: 15_000_000,
+        at_ms: 15,
+        network: 'CAN1',
+        id: 0x1ceb1021,
+        id_hex: '0x1CEB1021',
+        extended: true,
+        dlc: 8,
+        data: '01B1B2B3B4B5B6B7',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 7,
+        at_ns: 16_000_000,
+        at_ms: 16,
+        network: 'CAN1',
+        id: 0x1ceb2110,
+        id_hex: '0x1CEB2110',
+        extended: true,
+        dlc: 8,
+        data: '02A8A9AAABACADAE',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 8,
+        at_ns: 17_000_000,
+        at_ms: 17,
+        network: 'CAN1',
+        id: 0x1ceb1021,
+        id_hex: '0x1CEB1021',
+        extended: true,
+        dlc: 8,
+        data: '02B8B9BABBBCBDBE',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 9,
+        at_ns: 18_000_000,
+        at_ms: 18,
+        network: 'CAN1',
+        id: 0x1cec1021,
+        id_hex: '0x1CEC1021',
+        extended: true,
+        dlc: 8,
+        data: '130E0002FFCEFE00',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+      {
+        seq: 10,
+        at_ns: 19_000_000,
+        at_ms: 19,
+        network: 'CAN1',
+        id: 0x1cec2110,
+        id_hex: '0x1CEC2110',
+        extended: true,
+        dlc: 8,
+        data: '130E0002FFD0FE00',
+        rtr: false,
+        fd: false,
+        j1939: null,
+      },
+    ];
+    const transferA: CanJ1939MessageItem = canJ1939Message({
+      seq: 1,
+      first_seq: 1,
+      last_seq: 9,
+      started_at_ns: 10_000_000,
+      started_at_ms: 10,
+      at_ns: 16_000_000,
+      at_ms: 16,
+      ack_at_ns: 18_000_000,
+      ack_at_ms: 18,
+      network: 'CAN1',
+      transport: 'rts_cts',
+      priority: 7,
+      pgn: 0xfece,
+      pgn_hex: '0xFECE',
+      sa: 0x10,
+      sa_hex: '0x10',
+      da: 0x21,
+      da_hex: '0x21',
+      da_kind: 'specific',
+      length: 14,
+      expected_length: 14,
+      packets_expected: 2,
+      packets_received: 2,
+      frame_count: 5,
+      data: 'A1A2A3A4A5A6A7A8A9AAABACADAE',
+    });
+    const transferB: CanJ1939MessageItem = canJ1939Message({
+      seq: 2,
+      first_seq: 2,
+      last_seq: 10,
+      started_at_ns: 11_000_000,
+      started_at_ms: 11,
+      at_ns: 17_000_000,
+      at_ms: 17,
+      ack_at_ns: 19_000_000,
+      ack_at_ms: 19,
+      network: 'CAN1',
+      transport: 'rts_cts',
+      priority: 7,
+      pgn: 0xfed0,
+      pgn_hex: '0xFED0',
+      sa: 0x21,
+      sa_hex: '0x21',
+      da: 0x10,
+      da_hex: '0x10',
+      da_kind: 'specific',
+      length: 14,
+      expected_length: 14,
+      packets_expected: 2,
+      packets_received: 2,
+      frame_count: 5,
+      data: 'B1B2B3B4B5B6B7B8B9BABBBCBDBE',
+    });
+
+    const makeDetailPayload = (
+      msg: CanJ1939MessageItem,
+      seqs: readonly number[],
+      overrides: Partial<CanJ1939MessageDetailResponse> = {},
+    ) => ({
+      retention: concurrentRetention,
+      networks: ['CAN1'],
+      found: true,
+      evicted: false,
+      partial_frames_evicted: false,
+      message: msg,
+      frames: seqs.map((seq, idx) => ({
+        frame: concurrentRawItems[seq - 1],
+        role: idx === 0 ? 'rts' : idx === 1 ? 'cts' : idx === seqs.length - 1 ? 'eom_ack' : 'dt',
+        tp_seq: idx === 2 ? 1 : idx === 3 ? 2 : null,
+        retransmit: false,
+        conflicting: false,
+        bad_packet: false,
+        from_responder: idx === 1 || idx === seqs.length - 1,
+        direction: idx === 1 || idx === seqs.length - 1 ? 'responder' : 'initiator',
+      })),
+      ...overrides,
+    });
+
+    const detailA = makeDetailPayload(transferA, [1, 3, 5, 7, 9]);
+    const detailB = makeDetailPayload(transferB, [2, 4, 6, 8, 10]);
+
+    const setupConcurrentReplay = async (runId: string) => {
+      queryParams$.next(convertToParamMap({ timeline: `api/timeline/${runId}`, mode: 'raw' }));
+      await settle();
+
+      for (const req of httpMock.match('api/can-codecs')) {
+        req.flush(
+          harness.codecListPayload([
+            {
+              id: 'j1939-can1',
+              network: 'CAN1',
+              filename: 'j1939.yaml',
+              format: 'yaml',
+              source_kind: 'file',
+              file: 'j1939.yaml',
+              message_count: 2,
+              raw_count: 0,
+              j1939_count: 2,
+            },
+          ]),
+        );
+      }
+      httpMock.expectOne(`api/timeline/${runId}`).flush({
+        vehicle_sil_timeline: 2,
+        run_id: runId,
+        scenario: { name: 'Concurrent RTS/CTS', status: 'passed' },
+        recorded_to_ms: 19,
+        can_networks: ['CAN1'],
+        can_frames: [],
+        can_log: { format: 1, ...concurrentRetention },
+      });
+      await settle();
+
+      httpMock
+        .expectOne(`api/runs/${runId}/can/summary`)
+        .flush(canSummaryResponse(concurrentRetention, [canNetSummary('CAN1', 10)]));
+      await settle();
+
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/buckets`))) {
+        req.flush(canBucketsPage(concurrentRetention, 10, 19));
+      }
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/frames`))) {
+        req.flush(canFramesPage(concurrentRetention, { items: concurrentRawItems }));
+      }
+      for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+        req.flush({ results: [] });
+      }
+      await settle();
+    };
+
+    const unmatchedRawDecodeResponse = {
+      kind: 'raw',
+      network: 'CAN1',
+      matched: false,
+      status: 'unmatched',
+      transfer_status: null,
+      source_id: null,
+      filename: null,
+      definition: null,
+      payload_length: 8,
+      expected_length: null,
+      reason: null,
+      signals: [],
+    };
+
+    const flushUnmatchedRawDecode = async () => {
+      for (const req of httpMock.match('api/can-codecs/decode')) {
+        if (!req.cancelled) req.flush(unmatchedRawDecodeResponse);
+      }
+      for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+        if (!req.cancelled) req.flush({ results: [] });
+      }
+      await settle();
+    };
+
+    const flushJ1939ListForSwitch = async (runId: string) => {
+      for (let round = 0; round < 3; round++) {
+        for (const req of httpMock.match((r) =>
+          r.url.startsWith(`api/runs/${runId}/can/buckets`),
+        )) {
+          req.flush(canBucketsPage(concurrentRetention, 10, 19));
+        }
+        const listReqs = httpMock.match((r) =>
+          r.url.startsWith(`api/runs/${runId}/can/j1939/messages?`),
+        );
+        if (listReqs.length === 0) break;
+        for (const req of listReqs) {
+          req.flush(
+            canFramesPage(concurrentRetention, {
+              items: req.request.url.includes('direction=forward')
+                ? [transferA, transferB]
+                : req.request.url.includes('before_ms=')
+                  ? []
+                  : [transferA, transferB],
+              cursor_at_ns: null,
+              skipped_non_j1939_frames: 0,
+            }),
+          );
+        }
+        await settle();
+      }
+    };
+
+    it('selects Transfer A for #1,#3,#5,#7,#9 and Transfer B for #2,#4,#6,#8,#10 via switchModeFromInspector()', async () => {
+      const runId = 'run-concurrent-10';
+      await setupConcurrentReplay(runId);
+
+      for (let seq = 1; seq <= 10; seq++) {
+        const rawRow = harness
+          .el()
+          .querySelector<HTMLElement>(`[data-testid="can-row"][data-seq="${seq}"]`);
+        expect(rawRow, `raw row #${seq} should render`).not.toBeNull();
+        rawRow!.click();
+        await settle();
+        await flushUnmatchedRawDecode();
+
+        const switchBtn = byId('inspector-switch-j1939');
+        expect(switchBtn, `switch button for raw #${seq}`).not.toBeNull();
+        switchBtn!.click();
+        await settle();
+        await flushJ1939ListForSwitch(runId);
+
+        const isInterior = seq >= 3 && seq <= 8;
+        if (isInterior) {
+          // Ambiguous interior seqs (#3..#8) must query both candidate details to verify ownership
+          const probeA = httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/1`);
+          const probeB = httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/2`);
+          // Flush in reverse order (B before A) to prove order independence
+          probeB.flush(detailB);
+          probeA.flush(detailA);
+          await settle();
+        }
+
+        const expectedSeq = seq % 2 === 1 ? 1 : 2;
+        const expectedPgn = seq % 2 === 1 ? '0xFECE' : '0xFED0';
+        const expectedSa = seq % 2 === 1 ? '0x10' : '0x21';
+        const expectedDetail = seq % 2 === 1 ? detailA : detailB;
+
+        // Inspector detail fetch for the selected transfer
+        const inspectorDetail = httpMock.expectOne(
+          `api/runs/${runId}/can/j1939/messages/${expectedSeq}`,
+        );
+        inspectorDetail.flush(expectedDetail);
+        for (const req of httpMock.match('api/can-codecs/decode')) {
+          req.flush({ ...unmatchedRawDecodeResponse, kind: 'j1939', payload_length: 14 });
+        }
+        await settle();
+
+        expect(byId('can-inspector')?.getAttribute('data-inspector-kind')).toBe('j1939-message');
+        expect(byId('inspector-pgn')?.textContent, `raw #${seq} PGN`).toContain(expectedPgn);
+        expect(byId('inspector-sa')?.textContent, `raw #${seq} SA`).toContain(expectedSa);
+
+        // Return to Raw mode for the next frame
+        byId('mode-raw')!.click();
+        await settle();
+        for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/`))) {
+          if (req.request.url.includes('/buckets')) {
+            req.flush(canBucketsPage(concurrentRetention, 10, 19));
+          } else if (req.request.url.includes('/frames')) {
+            req.flush(canFramesPage(concurrentRetention, { items: concurrentRawItems }));
+          }
+        }
+        for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+          req.flush({ results: [] });
+        }
+        await settle();
+      }
+    });
+
+    it('does not auto-select another transfer when constituent-frame ownership cannot be determined', async () => {
+      const runId = 'run-concurrent-unresolvable';
+      await setupConcurrentReplay(runId);
+
+      // Select raw #3 (A's CTS with reversed SA/DA matching B) and switch to J1939 tab
+      const row3 = harness.el().querySelector<HTMLElement>('[data-testid="can-row"][data-seq="3"]');
+      row3!.click();
+      await settle();
+      await flushUnmatchedRawDecode();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+
+      // Simulate Transfer A detail failing (500) while Transfer B detail succeeds without #3
+      httpMock
+        .expectOne(`api/runs/${runId}/can/j1939/messages/1`)
+        .flush(
+          { error: { code: 'internal', message: 'detail unavailable' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/2`).flush(detailB);
+      await settle();
+
+      // Must NOT auto-select Transfer B (nor guess Transfer A)
+      expect(byId('can-inspector')).toBeNull();
+
+      // Repeat for evicted/empty constituent frame lists on both candidates
+      byId('mode-raw')!.click();
+      await settle();
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/`))) {
+        if (req.request.url.includes('/buckets')) {
+          req.flush(canBucketsPage(concurrentRetention, 10, 19));
+        } else if (req.request.url.includes('/frames')) {
+          req.flush(canFramesPage(concurrentRetention, { items: concurrentRawItems }));
+        }
+      }
+      await settle();
+
+      harness.el().querySelector<HTMLElement>('[data-testid="can-row"][data-seq="4"]')!.click();
+      await settle();
+      await flushUnmatchedRawDecode();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+
+      httpMock
+        .expectOne(`api/runs/${runId}/can/j1939/messages/1`)
+        .flush(makeDetailPayload(transferA, [], { partial_frames_evicted: true }));
+      httpMock
+        .expectOne(`api/runs/${runId}/can/j1939/messages/2`)
+        .flush(makeDetailPayload(transferB, [], { partial_frames_evicted: true }));
+      await settle();
+
+      expect(byId('can-inspector')).toBeNull();
+    });
+
+    it('ignores stale detail responses when user switches row, mode, or Run while waiting', async () => {
+      const runId = 'run-concurrent-race-1';
+      await setupConcurrentReplay(runId);
+
+      // 1. Row-selection race: start switch from raw #3, then manually click Transfer B before probes settle
+      harness.el().querySelector<HTMLElement>('[data-testid="can-row"][data-seq="3"]')!.click();
+      await settle();
+      await flushUnmatchedRawDecode();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+
+      const probeA1 = httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/1`);
+      const probeB1 = httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/2`);
+
+      // User clicks Transfer B row directly while probes are still in flight
+      harness.el().querySelector<HTMLElement>('[data-testid="can-row"][data-seq="2"]')!.click();
+      await settle();
+      expect(probeA1.cancelled).toBe(true);
+      expect(probeB1.cancelled).toBe(true);
+      httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/2`).flush(detailB);
+      await settle();
+      expect(byId('inspector-pgn')?.textContent).toContain('0xFED0');
+
+      // 2. Mode-switch race (with deferred client promise that resolves AFTER abort to test generation guard)
+      byId('mode-raw')!.click();
+      await settle();
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/`))) {
+        if (req.request.url.includes('/buckets')) {
+          req.flush(canBucketsPage(concurrentRetention, 10, 19));
+        } else if (req.request.url.includes('/frames')) {
+          req.flush(canFramesPage(concurrentRetention, { items: concurrentRawItems }));
+        }
+      }
+      await settle();
+
+      const guiClient = TestBed.inject(GUI_CLIENT);
+      const deferredResolvers: ((resp: CanJ1939MessageDetailResponse) => void)[] = [];
+      const detailSpy = vi.spyOn(guiClient, 'getCanJ1939MessageDetail').mockImplementation(
+        () =>
+          new Promise<CanJ1939MessageDetailResponse>((resolve) => {
+            deferredResolvers.push(resolve);
+          }),
+      );
+
+      harness.el().querySelector<HTMLElement>('[data-testid="can-row"][data-seq="3"]')!.click();
+      await settle();
+      await flushUnmatchedRawDecode();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+      expect(deferredResolvers).toHaveLength(2);
+
+      // Switch back to Raw before deferred probes resolve
+      byId('mode-raw')!.click();
+      await settle();
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/`))) {
+        if (req.request.url.includes('/buckets')) {
+          req.flush(canBucketsPage(concurrentRetention, 10, 19));
+        } else if (req.request.url.includes('/frames')) {
+          req.flush(canFramesPage(concurrentRetention, { items: concurrentRawItems }));
+        }
+      }
+      await settle();
+
+      // Now resolve the stale probes late -> MUST NOT overwrite selection or reopen J1939 inspector
+      deferredResolvers[0](detailA as CanJ1939MessageDetailResponse);
+      deferredResolvers[1](detailB as CanJ1939MessageDetailResponse);
+      await settle();
+      expect(byId('mode-raw')?.getAttribute('aria-pressed')).toBe('true');
+      expect(byId('can-inspector')).toBeNull();
+
+      // 3. Run/Replay switch race: start switch from raw #3 on run-1, navigate to run-2 before probes resolve
+      deferredResolvers.length = 0;
+      harness.el().querySelector<HTMLElement>('[data-testid="can-row"][data-seq="3"]')!.click();
+      await settle();
+      await flushUnmatchedRawDecode();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+      expect(deferredResolvers).toHaveLength(2);
+
+      // Navigate to a different Run replay while probes for run-1 are still pending
+      const runId2 = 'run-concurrent-race-2';
+      queryParams$.next(convertToParamMap({ timeline: `api/timeline/${runId2}`, mode: 'j1939' }));
+      await settle();
+      httpMock.expectOne(`api/timeline/${runId2}`).flush({
+        vehicle_sil_timeline: 2,
+        run_id: runId2,
+        scenario: { name: 'Other Run', status: 'passed' },
+        recorded_to_ms: 19,
+        can_networks: ['CAN1'],
+        can_frames: [],
+        can_log: { format: 1, ...concurrentRetention },
+      });
+      await settle();
+      httpMock
+        .expectOne(`api/runs/${runId2}/can/summary`)
+        .flush(canSummaryResponse(concurrentRetention, [canNetSummary('CAN1', 10)]));
+      await settle();
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId2}/can/buckets`))) {
+        req.flush(canBucketsPage(concurrentRetention, 10, 19));
+      }
+      for (const req of httpMock.match((r) =>
+        r.url.startsWith(`api/runs/${runId2}/can/j1939/messages?`),
+      )) {
+        req.flush(
+          canFramesPage(concurrentRetention, {
+            items: [transferA, transferB],
+            cursor_at_ns: null,
+            skipped_non_j1939_frames: 0,
+          }),
+        );
+      }
+      await settle();
+
+      // Resolve stale run-1 probes late -> MUST NOT select anything on run-2
+      deferredResolvers[0](detailA as CanJ1939MessageDetailResponse);
+      deferredResolvers[1](detailB as CanJ1939MessageDetailResponse);
+      await settle();
+      expect(byId('can-inspector')).toBeNull();
+
+      detailSpy.mockRestore();
+    });
+
+    it('aborts in-flight detail probes on filter edit and rejects stale responses after filter clear-back ABA', async () => {
+      const runId = 'run-concurrent-filter-aba';
+      await setupConcurrentReplay(runId);
+
+      // 1. Real HttpClient probes must be aborted immediately when the user edits a J1939 filter
+      harness.el().querySelector<HTMLElement>('[data-testid="can-row"][data-seq="3"]')!.click();
+      await settle();
+      await flushUnmatchedRawDecode();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+
+      const probeA = httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/1`);
+      const probeB = httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/2`);
+
+      const pgnInput = byId<HTMLInputElement>('filter-j1939-pgn')!;
+      pgnInput.value = 'FED0';
+      pgnInput.dispatchEvent(new Event('input'));
+      await settle();
+
+      expect(probeA.cancelled).toBe(true);
+      expect(probeB.cancelled).toBe(true);
+      expect(byId('can-inspector')).toBeNull();
+
+      // Clear filter back to empty and flush debounced J1939 refresh
+      pgnInput.value = '';
+      pgnInput.dispatchEvent(new Event('input'));
+      await vi.advanceTimersByTimeAsync(400);
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+
+      // 2. ABA guard with deferred promises (ignoring signal): filter edit -> clear-back -> late resolve must NOT hijack selection
+      byId('mode-raw')!.click();
+      await settle();
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/`))) {
+        if (req.cancelled) continue;
+        if (req.request.url.includes('/buckets')) {
+          req.flush(canBucketsPage(concurrentRetention, 10, 19));
+        } else if (req.request.url.includes('/frames')) {
+          req.flush(canFramesPage(concurrentRetention, { items: concurrentRawItems }));
+        }
+      }
+      await settle();
+
+      const guiClient = TestBed.inject(GUI_CLIENT);
+      const deferredResolvers: ((resp: CanJ1939MessageDetailResponse) => void)[] = [];
+      const detailSpy = vi.spyOn(guiClient, 'getCanJ1939MessageDetail').mockImplementation(
+        () =>
+          new Promise<CanJ1939MessageDetailResponse>((resolve) => {
+            deferredResolvers.push(resolve);
+          }),
+      );
+
+      harness.el().querySelector<HTMLElement>('[data-testid="can-row"][data-seq="3"]')!.click();
+      await settle();
+      await flushUnmatchedRawDecode();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+      expect(deferredResolvers).toHaveLength(2);
+
+      // Edit filter to FED0, settle, then clear filter back to '' (ABA: searchCriteriaKey returns to initial value)
+      const pgnInput2 = byId<HTMLInputElement>('filter-j1939-pgn')!;
+      pgnInput2.value = 'FED0';
+      pgnInput2.dispatchEvent(new Event('input'));
+      await settle();
+
+      pgnInput2.value = '';
+      pgnInput2.dispatchEvent(new Event('input'));
+      await vi.advanceTimersByTimeAsync(400);
+      await settle();
+      await flushJ1939ListForSwitch(runId);
+
+      // Release stale pre-filter probes -> generation bumped on filter edit, so selection MUST remain null
+      deferredResolvers[0](detailA as CanJ1939MessageDetailResponse);
+      deferredResolvers[1](detailB as CanJ1939MessageDetailResponse);
+      await settle();
+      expect(byId('can-inspector')).toBeNull();
+
+      detailSpy.mockRestore();
+    });
+  });
+
+  describe('single-frame Raw -> J1939 switch seq matching', () => {
+    const sfRetention = canRetention({
+      total_frames: 301,
+      oldest_seq: 1,
+      latest_seq: 301,
+      oldest_ms: 100,
+      latest_ms: 100,
+    });
+    const raw301 = {
+      seq: 301,
+      at_ns: 100_000_000,
+      at_ms: 100,
+      network: 'CAN1',
+      id: 0x18feca21,
+      id_hex: '0x18FECA21',
+      extended: true,
+      dlc: 8,
+      data: '00FF000000000000',
+      rtr: false,
+      fd: false,
+      j1939: {
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        pdu1: false,
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: null,
+        da_hex: null,
+        da_kind: 'none' as const,
+        priority: 6,
+      },
+    };
+    const makeSingleJ1939 = (seq: number, pgn: number, pgnHex: string, sa: number, saHex: string) =>
+      canJ1939Message({
+        seq,
+        first_seq: seq,
+        last_seq: seq,
+        at_ns: 100_000_000,
+        at_ms: 100,
+        started_at_ns: 100_000_000,
+        started_at_ms: 100,
+        network: 'CAN1',
+        transport: 'single',
+        pgn,
+        pgn_hex: pgnHex,
+        sa,
+        sa_hex: saHex,
+        da: null,
+        da_hex: null,
+        da_kind: 'none',
+        data: '00FF000000000000',
+      });
+    const page1Items = Array.from({ length: 250 }, (_, idx) =>
+      makeSingleJ1939(idx + 1, 0xfeee, '0xFEEE', 0x10, '0x10'),
+    );
+    const msg301 = makeSingleJ1939(301, 0xfeca, '0xFECA', 0x21, '0x21');
+
+    const setupSingleFrameReplay = async (runId: string) => {
+      queryParams$.next(convertToParamMap({ timeline: `api/timeline/${runId}`, mode: 'raw' }));
+      await settle();
+
+      for (const req of httpMock.match('api/can-codecs')) {
+        req.flush(
+          harness.codecListPayload([
+            {
+              id: 'j1939-can1-sf',
+              network: 'CAN1',
+              filename: 'j1939.yaml',
+              format: 'yaml',
+              source_kind: 'file',
+              file: 'j1939.yaml',
+              message_count: 2,
+              raw_count: 0,
+              j1939_count: 2,
+            },
+          ]),
+        );
+      }
+      httpMock.expectOne(`api/timeline/${runId}`).flush({
+        vehicle_sil_timeline: 2,
+        run_id: runId,
+        scenario: { name: 'Single-frame 301', status: 'passed' },
+        recorded_to_ms: 100,
+        can_networks: ['CAN1'],
+        can_frames: [],
+        can_log: { format: 1, ...sfRetention },
+      });
+      await settle();
+
+      httpMock
+        .expectOne(`api/runs/${runId}/can/summary`)
+        .flush(canSummaryResponse(sfRetention, [canNetSummary('CAN1', 301)]));
+      await settle();
+
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/buckets`))) {
+        req.flush(canBucketsPage(sfRetention, 100, 100));
+      }
+      for (const req of httpMock.match((r) => r.url.startsWith(`api/runs/${runId}/can/frames`))) {
+        req.flush(canFramesPage(sfRetention, { items: [raw301] }));
+      }
+      for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+        req.flush({ results: [] });
+      }
+      await settle();
+    };
+
+    const switchFromRaw301 = async (
+      runId: string,
+      j1939Items: readonly CanJ1939MessageItem[],
+      hasMore: boolean,
+    ) => {
+      const row301 = harness
+        .el()
+        .querySelector<HTMLElement>('[data-testid="can-row"][data-seq="301"]');
+      expect(row301).not.toBeNull();
+      row301!.click();
+      await settle();
+      for (const req of httpMock.match('api/can-codecs/decode')) {
+        if (!req.cancelled) {
+          req.flush({
+            kind: 'raw',
+            network: 'CAN1',
+            matched: false,
+            status: 'unmatched',
+            transfer_status: null,
+            source_id: null,
+            filename: null,
+            definition: null,
+            payload_length: 8,
+            expected_length: null,
+            reason: null,
+            signals: [],
+          });
+        }
+      }
+      await settle();
+
+      byId('inspector-switch-j1939')!.click();
+      await settle();
+
+      for (let round = 0; round < 3; round++) {
+        for (const req of httpMock.match((r) =>
+          r.url.startsWith(`api/runs/${runId}/can/buckets`),
+        )) {
+          req.flush(canBucketsPage(sfRetention, 100, 100));
+        }
+        for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+          if (!req.cancelled) {
+            req.flush({
+              results: req.request.body.items.map(() => ({
+                status: 'unmatched',
+                transfer_status: null,
+                source_id: null,
+                message_name: null,
+                total_signals: 0,
+                error_count: 0,
+                signals: [],
+              })),
+            });
+          }
+        }
+        const listReqs = httpMock.match((r) =>
+          r.url.startsWith(`api/runs/${runId}/can/j1939/messages?`),
+        );
+        if (listReqs.length === 0) break;
+        for (const req of listReqs) {
+          const isBackward = req.request.url.includes('before_ms=');
+          req.flush(
+            canFramesPage(sfRetention, {
+              items: isBackward ? [] : j1939Items,
+              has_more: isBackward ? false : hasMore,
+              cursor_seq:
+                isBackward || !hasMore ? null : (j1939Items[j1939Items.length - 1]?.seq ?? null),
+              cursor_at_ns: isBackward || !hasMore ? null : 100_000_000,
+              skipped_non_j1939_frames: 0,
+            }),
+          );
+        }
+        await settle();
+      }
+      for (const req of httpMock.match('api/can-codecs/decode-batch')) {
+        if (!req.cancelled) {
+          req.flush({
+            results: req.request.body.items.map(() => ({
+              status: 'unmatched',
+              transfer_status: null,
+              source_id: null,
+              message_name: null,
+              total_signals: 0,
+              error_count: 0,
+              signals: [],
+            })),
+          });
+        }
+      }
+      await settle();
+    };
+
+    it('leaves Inspector unselected when switching from #301 and loaded J1939 page 1 only has #1..#250 (hasNewer=true)', async () => {
+      const runId = 'run-sf-301-miss';
+      await setupSingleFrameReplay(runId);
+
+      await switchFromRaw301(runId, page1Items, true);
+
+      expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('true');
+      expect(byId('can-inspector')).toBeNull();
+    });
+
+    it('selects #301 when #301 is present in the loaded J1939 page', async () => {
+      const runId = 'run-sf-301-hit';
+      await setupSingleFrameReplay(runId);
+
+      await switchFromRaw301(runId, [...page1Items.slice(240), msg301], false);
+
+      httpMock.expectOne(`api/runs/${runId}/can/j1939/messages/301`).flush({
+        retention: sfRetention,
+        networks: ['CAN1'],
+        found: true,
+        evicted: false,
+        partial_frames_evicted: false,
+        message: msg301,
+        frames: [
+          {
+            frame: raw301,
+            role: 'single',
+            tp_seq: null,
+            retransmit: false,
+            conflicting: false,
+            bad_packet: false,
+            from_responder: false,
+            direction: 'initiator',
+          },
+        ],
+      });
+      for (const req of httpMock.match('api/can-codecs/decode')) {
+        if (!req.cancelled) {
+          req.flush({
+            kind: 'j1939',
+            network: 'CAN1',
+            matched: false,
+            status: 'unmatched',
+            transfer_status: null,
+            source_id: null,
+            filename: null,
+            definition: null,
+            payload_length: 8,
+            expected_length: null,
+            reason: null,
+            signals: [],
+          });
+        }
+      }
+      await settle();
+
+      expect(byId('can-inspector')?.getAttribute('data-inspector-kind')).toBe('j1939-message');
+      expect(byId('inspector-pgn')?.textContent).toContain('0xFECA');
+      expect(byId('inspector-sa')?.textContent).toContain('0x21');
+    });
+
+    it('leaves Inspector unselected when loaded page has another row with same timestamp, PGN, and SA but different seq', async () => {
+      const runId = 'run-sf-301-same-fields-diff-seq';
+      await setupSingleFrameReplay(runId);
+
+      const otherSeqSameFields = makeSingleJ1939(302, 0xfeca, '0xFECA', 0x21, '0x21');
+      await switchFromRaw301(runId, [otherSeqSameFields], false);
+
+      expect(byId('mode-j1939')?.getAttribute('aria-pressed')).toBe('true');
+      expect(byId('can-inspector')).toBeNull();
+    });
   });
 });

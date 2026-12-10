@@ -327,6 +327,14 @@
               >フォーカス: {{ formatTime(focusAtMs()) }} ms</span
             >
           }
+          @if (focusNoMatch()) {
+            <span
+              class="pill focus-no-match"
+              data-testid="can-focus-no-match"
+              i18n="@@canFocusNoMatch"
+              >フォーカス時刻付近に一致するフレームなし</span
+            >
+          }
         </div>
       </div>
 
@@ -1211,12 +1219,14 @@
         [decodeLoading]="decodeLoading()"
         [decodeError]="decodeError()"
         [codecCountForBus]="selectedBusCodecCount()"
+        [j1939CodecCountForBus]="selectedBusJ1939CodecCount()"
         [timelineUrl]="inspectorTimelineUrl()"
         [canOpenInRunTimeline]="canOpenInRunTimeline()"
         [standaloneTimelineHref]="standaloneTimelineHref()"
         (closeInspector)="closeInspector()"
         (openTimelineAt)="openTimelineAt($event)"
         (jumpToRawFrame)="jumpToRawConstituentFrame($event)"
+        (switchMode)="switchModeFromInspector($event)"
       />
     }
   </div>

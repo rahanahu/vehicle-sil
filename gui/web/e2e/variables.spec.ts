@@ -305,3 +305,93 @@ test('started paused with a control server: Run page waits before step 0 and res
     timeout: RUN_TIMEOUT,
   });
 });
+
+test('custom panel frame warns on misspelled variables once run catalog is ready and clears after fix + Reload', async ({
+  page,
+}) => {
+  let fixedTypo = false;
+  await page.route('**/api/dashboard*', async (route) => {
+    const url = new URL(route.request().url());
+    const file = url.searchParams.get('file') ?? 'forever.yaml';
+    const panelVars = fixedTypo
+      ? [{ peer: 'Engine', name: 'engine.speed' }]
+      : [
+          { peer: 'Engine', name: 'engine.spee' },
+          { peer: 'Engine', name: 'engine.speed' },
+        ];
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        file,
+        path: 'forever.dashboard.yaml',
+        found: true,
+        errors: [],
+        dashboard: {
+          title: 'Panel Diagnostics',
+          panels: [
+            {
+              module: 'panels/diag-gauge.js',
+              url: 'panels/test-key/panels/diag-gauge.js',
+            },
+          ],
+          sections: [
+            {
+              title: 'Custom Diagnostics',
+              collapsed: false,
+              items: [
+                {
+                  panel: 'diag-gauge',
+                  label: 'Engine Gauge (panel)',
+                  options: { max: 4000 },
+                  variables: panelVars,
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    });
+  });
+  await page.route('**/panels/test-key/panels/diag-gauge.js*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: `
+        if (!customElements.get('diag-gauge')) {
+          customElements.define('diag-gauge', class extends HTMLElement {
+            connectedCallback() {
+              const names = (this.variables || []).map((v) => v.peer + '.' + v.name).join(', ');
+              this.textContent = 'Panel mounted: ' + names;
+            }
+          });
+        }
+      `,
+    });
+  });
+
+  // 1. Before run starts: no false warning on the panel frame
+  await openVariables(page, target);
+  await startRun(page, target, 'forever.yaml');
+
+  const panel = page.locator('[data-panel="diag-gauge"]');
+  await expect(panel).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(panel.getByTestId('panel-problem')).toHaveCount(0);
+
+  // 2. Once run variables are finalized (ready), panel frame shows the full misspelled variable name
+  const warning = panel.getByTestId('panel-missing-variables');
+  await expect(warning).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(warning).toContainText('Engine.engine.spee');
+  await expect(warning).not.toContainText('Engine.engine.speed');
+
+  const shotPath = process.env['VEHICLE_SIL_PANEL_TYPO_SHOT'];
+  if (shotPath) {
+    await page.screenshot({ path: shotPath, fullPage: false });
+  }
+
+  // 3. Fix the typo in the dashboard spec and click Reload -> warning disappears
+  fixedTypo = true;
+  await page.getByTestId('dashboard-reload').click();
+  await expect(warning).toHaveCount(0, { timeout: RUN_TIMEOUT });
+  await expect(panel).toContainText('Engine.engine.speed');
+});

@@ -14,6 +14,8 @@ import {
   WatchValues,
   WriteOptions,
   isRunActive,
+  missingVariables,
+  pendingVariablePeers,
 } from '@vehicle-sil/gui-client';
 import { GUI_CLIENT, GUI_FRONT, readableSignal } from './gui-client';
 import { RunCommands } from './run-commands';
@@ -190,6 +192,21 @@ export class EcuVariables {
   /** その participant が、いま Control Server とつながっているか。 */
   peerConnected(peer: string): boolean {
     return this.connectedPeers().has(peer);
+  }
+
+  /**
+   * 現在の実行の確定済み変数一覧に存在しない変数参照（`Peer.name` 形式・重複除去）を返す。
+   * 接続待ち・実行切替中・別構成ファイル表示中・一覧省略時は空配列を返し、誤警告を防ぐ。
+   */
+  missingRunVariables(refs: readonly VariableRef[]): readonly string[] {
+    if (refs.length === 0) return [];
+    if (this.isShowingOtherConfig() || this.runCommands?.starting()) return [];
+    const state = this.current();
+    const session = this.server.session();
+    if (session && state.session !== null && session.id !== state.session) return [];
+    const pendingPeers =
+      session && state.session === session.id ? pendingVariablePeers(session) : undefined;
+    return missingVariables(refs, state, pendingPeers ? { pendingPeers } : undefined);
   }
 
   /** Returns the staged Step-0 value for `ref`, if staged. */

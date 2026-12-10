@@ -77,6 +77,7 @@ export interface CanPageQuerySyncRuntime {
   readonly requestFocusTimeScroll: () => void;
   readonly clearScrollIntent: () => void;
   readonly isProbingCurrentReplay: () => boolean;
+  readonly isFocusAutoSelected?: () => boolean;
 }
 
 /**
@@ -846,7 +847,7 @@ export class CanPageQuerySyncController {
       }
       if (sig === this.lastJ1939DetailSyncSig) return;
       this.lastJ1939DetailSyncSig = sig;
-      if (this.deps.isReplay()) {
+      if (this.deps.isReplay() && !(this.runtime?.isFocusAutoSelected?.() ?? false)) {
         this.deps.replayCursorAtMs.set(Number.isFinite(latest.at_ms) ? latest.at_ms : null);
       }
       untracked(() => {
@@ -1286,6 +1287,51 @@ export class CanPageQuerySyncController {
     if (runId !== null && untracked(() => this.deps.viewKind() === 'trace')) {
       this.syncLastJ1939QueryKey(runId);
     }
+  }
+
+  /**
+   * Raw インスペクターから再構成済み J1939 タブへ切り替える際、サーバーリプレイ・ライブ／終了済みリングの
+   * いずれでも対象フレームの仮想時刻へ直接ジャンプし、後続の J1939 自動照会による末尾上書きを防ぐ。
+   */
+  jumpJ1939ForSwitch(atMs: number): boolean {
+    if (!Number.isFinite(atMs) || atMs < 0) return false;
+    if (!this.useReconstructedJ1939() || this.deps.isJ1939FilterUnsatisfiable()) {
+      return false;
+    }
+    const target = untracked(() => this.queryTarget());
+    if (target.kind === 'none') return false;
+    this.clearJ1939FilterTimer();
+    if (this.deps.isLiveRunning() && !this.deps.pausedFollow()) {
+      this.deps.monitor.pauseFollow(
+        this.deps.externalMonitor() !== null ? null : this.deps.simTime.simMs(),
+      );
+    }
+    if (this.deps.queryController.state().runId !== target.runId) {
+      this.deps.queryController.setRun(target.runId);
+    }
+    const params = untracked(() => this.deps.j1939FilterParams());
+    const predicate = untracked(() => this.deps.clientJ1939Predicate());
+    void this.deps.queryController.jumpJ1939ToTime(atMs, {
+      filter: params,
+      predicate,
+      contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
+    });
+    if (!this.deps.queryController.state().j1939Loading) {
+      return false;
+    }
+    this.syncLastJ1939QueryKey(target.runId);
+    if (target.kind === 'live') {
+      this.deps.queryController.setJ1939LiveFollow({
+        enabled: false,
+        timelineReady: untracked(() => Boolean(this.deps.server.session()?.timelineUrl)),
+        filter: params,
+        predicate,
+        queryKey: this.lastJ1939QueryKey ?? '',
+      });
+    } else {
+      this.deps.queryController.setJ1939LiveFollow(null);
+    }
+    return true;
   }
 
   refreshJ1939ServerReplayLatest(runId: string | null): void {

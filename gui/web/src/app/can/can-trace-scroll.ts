@@ -67,6 +67,7 @@ export class CanTraceScrollController {
   private scrollRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly traceRangeTick = signal(0);
   private readonly scrollIntentTick = signal(0);
+  private readonly pendingRawJump = signal(false);
 
   constructor(private readonly deps: CanTraceScrollDeps) {}
 
@@ -110,6 +111,11 @@ export class CanTraceScrollController {
         this.deps.focusRequestSeq();
       }
       if (this.scrollIntent.kind === 'raw-seq' && (isJ1939 || (!qs.loading && rowCount === 0))) {
+        this.clearScrollIntent();
+      } else if (
+        this.scrollIntent.kind === 'j1939-seq' &&
+        (!isJ1939 || (!qs.j1939Loading && rowCount === 0))
+      ) {
         this.clearScrollIntent();
       } else if (this.scrollIntent.kind === 'focus-time' && !replay) {
         this.clearScrollIntent();
@@ -168,24 +174,35 @@ export class CanTraceScrollController {
   }
 
   hasPendingRawJump(): boolean {
-    return this.scrollIntent.kind === 'raw-seq';
+    return this.pendingRawJump();
   }
 
   requestFocusTimeScroll(): void {
     this.clearScrollRetryTimer();
-    this.scrollIntent = { kind: 'focus-time', retries: 0 };
+    this.setScrollIntent({ kind: 'focus-time', retries: 0 });
     untracked(() => this.scrollIntentTick.update((v) => v + 1));
   }
 
   requestRawSeqScroll(seq: number): void {
     this.clearScrollRetryTimer();
-    this.scrollIntent = { kind: 'raw-seq', seq, retries: 0 };
+    this.setScrollIntent({ kind: 'raw-seq', seq, retries: 0 });
+    untracked(() => this.scrollIntentTick.update((v) => v + 1));
+  }
+
+  requestJ1939SeqScroll(seq: number): void {
+    this.clearScrollRetryTimer();
+    this.setScrollIntent({ kind: 'j1939-seq', seq, retries: 0 });
     untracked(() => this.scrollIntentTick.update((v) => v + 1));
   }
 
   clearScrollIntent(): void {
     this.clearScrollRetryTimer();
-    this.scrollIntent = { kind: 'none' };
+    this.setScrollIntent({ kind: 'none' });
+  }
+
+  private setScrollIntent(next: TraceScrollIntent): void {
+    this.scrollIntent = next;
+    this.pendingRawJump.set(next.kind === 'raw-seq');
   }
 
   dispose(): void {
@@ -248,6 +265,30 @@ export class CanTraceScrollController {
         if (settled) {
           const matched = rows[targetIdx];
           if (matched) this.deps.selection.set({ kind: 'trace-frame', frame: matched });
+          this.clearScrollIntent();
+        }
+        return;
+      }
+
+      case 'j1939-seq': {
+        if (!isJ1939) {
+          this.clearScrollIntent();
+          this.applyLiveTailScroll(viewport, isJ1939, rowCount, replay);
+          return;
+        }
+        if (qs.j1939Loading) {
+          this.syncTraceHeaderOffset();
+          return;
+        }
+        const rows = this.deps.renderedJ1939Messages();
+        const targetIdx = rows.findIndex((m) => m.seq === intent.seq);
+        if (targetIdx < 0) {
+          this.clearScrollIntent();
+          this.syncTraceHeaderOffset();
+          return;
+        }
+        const settled = this.scrollViewportToRowIndex(viewport, vpSize, rows.length, targetIdx);
+        if (settled) {
           this.clearScrollIntent();
         }
         return;

@@ -97,6 +97,11 @@ p,
   color: var(--mat-sys-on-tertiary-container);
 }
 
+.focus-no-match {
+  background: var(--pw-warn-soft, var(--mat-sys-error-container));
+  color: var(--pw-warn-ink, var(--mat-sys-on-error-container));
+}
+
 .sub,
 .banner {
   overflow-wrap: anywhere;

@@ -11,12 +11,14 @@ import {
   buildCanServerQueryPlan,
   buildSearchCriteriaKey,
   filterReconstructedJ1939Messages,
+  findJ1939MessageIndexForSwitch,
   findNearestJ1939MessageMatch,
   hasActiveCanFilters,
   matchesDataOrText,
   matchesJ1939MessageDataOrText,
   matchesJ1939Pgn,
   matchesRawCanId,
+  resolveJ1939MessageForSwitch,
 } from './can-search';
 
 function baseCriteria(overrides: Partial<CanSearchCriteria> = {}): CanSearchCriteria {
@@ -487,6 +489,449 @@ describe('can-search', () => {
         findNearestJ1939MessageMatch(messages, 11.5, { hasOlder: true, hasNewer: true })
           ?.primaryIndex,
       ).toBe(1);
+      // Proximity guard: distant target beyond maxDistanceMs returns null instead of jumping to start/end
+      expect(
+        findNearestJ1939MessageMatch(messages, 800, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        }),
+      ).toBeNull();
+      expect(
+        findNearestJ1939MessageMatch(messages, 200, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        })?.primaryIndex,
+      ).toBe(3);
+    });
+
+    it('matches same-bus J1939 message on switch without picking another bus at identical timestamp', () => {
+      const otherBus = makeJ1939Message({
+        seq: 1,
+        first_seq: 1,
+        last_seq: 1,
+        at_ms: 800,
+        network: 'CAN_OTHER',
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x00,
+      });
+      const targetBus = makeJ1939Message({
+        seq: 2,
+        first_seq: 2,
+        last_seq: 2,
+        at_ms: 800,
+        network: 'J1939_CAN',
+        pgn: 0xfeee,
+        pgn_hex: '0xFEEE',
+        sa: 0x00,
+      });
+      const sameBusOtherPgn = makeJ1939Message({
+        seq: 3,
+        first_seq: 3,
+        last_seq: 3,
+        at_ms: 800,
+        network: 'J1939_CAN',
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x10,
+      });
+
+      // Exact seq + network match beats earlier CAN_OTHER at same timestamp
+      expect(
+        findJ1939MessageIndexForSwitch([otherBus, targetBus, sameBusOtherPgn], 800, {
+          network: 'J1939_CAN',
+          seq: 2,
+          pgn: 0xfeee,
+          sa: 0x00,
+        }),
+      ).toBe(1);
+
+      // Known seq mismatch on same bus/timestamp/PGN/SA must NOT fall back to a different observation
+      expect(
+        findJ1939MessageIndexForSwitch([otherBus, sameBusOtherPgn, targetBus], 800, {
+          network: 'J1939_CAN',
+          seq: 99,
+          pgn: 0xfeee,
+          sa: 0x00,
+        }),
+      ).toBeNull();
+
+      // Never falls back to another bus when target bus has no matching J1939 message
+      expect(
+        findJ1939MessageIndexForSwitch(
+          [otherBus],
+          800,
+          { network: 'J1939_CAN', seq: 2, pgn: 0xfeee, sa: 0x00 },
+          { maxDistanceMs: 250 },
+        ),
+      ).toBeNull();
+
+      // Multi-packet TP constituent frame matches reassembled TP message on same bus
+      const tpMsg = makeJ1939Message({
+        seq: 14,
+        first_seq: 10,
+        last_seq: 14,
+        started_at_ms: 800,
+        at_ms: 825,
+        network: 'J1939_CAN',
+        transport: 'bam',
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        sa: 0x10,
+      });
+      expect(
+        findJ1939MessageIndexForSwitch([otherBus, tpMsg], 800, {
+          network: 'J1939_CAN',
+          seq: 11,
+          pgn: 0xeb00,
+          sa: 0x10,
+          isTpFrame: true,
+        }),
+      ).toBe(1);
+    });
+
+    it('disambiguates concurrent opposite-direction RTS/CTS transfers by constituent frame seq without SA/DA guessing', () => {
+      // Transfer A: 0x10 -> 0x21, PGN 0xFECE, constituent frames [1, 3, 5, 7, 9]
+      const transferA = makeJ1939Message({
+        seq: 1,
+        first_seq: 1,
+        last_seq: 9,
+        started_at_ns: 10_000_000,
+        started_at_ms: 10,
+        at_ns: 16_000_000,
+        at_ms: 16,
+        ack_at_ns: 18_000_000,
+        ack_at_ms: 18,
+        network: 'CAN1',
+        transport: 'rts_cts',
+        pgn: 0xfece,
+        pgn_hex: '0xFECE',
+        sa: 0x10,
+        sa_hex: '0x10',
+        da: 0x21,
+        da_hex: '0x21',
+        da_kind: 'specific',
+        length: 14,
+        expected_length: 14,
+        packets_expected: 2,
+        packets_received: 2,
+        frame_count: 5,
+      });
+      // Transfer B: 0x21 -> 0x10, PGN 0xFED0, constituent frames [2, 4, 6, 8, 10]
+      const transferB = makeJ1939Message({
+        seq: 2,
+        first_seq: 2,
+        last_seq: 10,
+        started_at_ns: 11_000_000,
+        started_at_ms: 11,
+        at_ns: 17_000_000,
+        at_ms: 17,
+        ack_at_ns: 19_000_000,
+        ack_at_ms: 19,
+        network: 'CAN1',
+        transport: 'rts_cts',
+        pgn: 0xfed0,
+        pgn_hex: '0xFED0',
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: 0x10,
+        da_hex: '0x10',
+        da_kind: 'specific',
+        length: 14,
+        expected_length: 14,
+        packets_expected: 2,
+        packets_received: 2,
+        frame_count: 5,
+      });
+      const messages = [transferA, transferB];
+      const details = new Map<number, ReadonlySet<number>>([
+        [1, new Set([1, 3, 5, 7, 9])],
+        [2, new Set([2, 4, 6, 8, 10])],
+      ]);
+
+      const rawFrames = [
+        { seq: 1, atMs: 10, pgn: 0xec00, sa: 0x10, da: 0x21, expected: 0, direct: true },
+        { seq: 2, atMs: 11, pgn: 0xec00, sa: 0x21, da: 0x10, expected: 1, direct: true },
+        { seq: 3, atMs: 12, pgn: 0xec00, sa: 0x21, da: 0x10, expected: 0, direct: false }, // A CTS (reversed SA/DA)
+        { seq: 4, atMs: 13, pgn: 0xec00, sa: 0x10, da: 0x21, expected: 1, direct: false }, // B CTS (reversed SA/DA)
+        { seq: 5, atMs: 14, pgn: 0xeb00, sa: 0x10, da: 0x21, expected: 0, direct: false },
+        { seq: 6, atMs: 15, pgn: 0xeb00, sa: 0x21, da: 0x10, expected: 1, direct: false },
+        { seq: 7, atMs: 16, pgn: 0xeb00, sa: 0x10, da: 0x21, expected: 0, direct: false },
+        { seq: 8, atMs: 17, pgn: 0xeb00, sa: 0x21, da: 0x10, expected: 1, direct: false },
+        { seq: 9, atMs: 18, pgn: 0xec00, sa: 0x21, da: 0x10, expected: 0, direct: true }, // A EOMA (reversed SA/DA)
+        { seq: 10, atMs: 19, pgn: 0xec00, sa: 0x10, da: 0x21, expected: 1, direct: true }, // B EOMA (reversed SA/DA)
+      ];
+
+      for (const rf of rawFrames) {
+        const pref = {
+          network: 'CAN1',
+          seq: rf.seq,
+          pgn: rf.pgn,
+          sa: rf.sa,
+          da: rf.da,
+          isTpFrame: true,
+        };
+        const resolution = resolveJ1939MessageForSwitch(messages, rf.atMs, pref, {
+          maxDistanceMs: 250,
+        });
+        if (rf.direct) {
+          expect(resolution).toEqual({ kind: 'matched', index: rf.expected });
+          expect(findJ1939MessageIndexForSwitch(messages, rf.atMs, pref)).toBe(rf.expected);
+        } else {
+          expect(resolution).toEqual({ kind: 'ambiguous', candidateIndices: [0, 1] });
+          // Without constituent frame details, never guess by SA/DA
+          expect(findJ1939MessageIndexForSwitch(messages, rf.atMs, pref)).toBeNull();
+        }
+        expect(findJ1939MessageIndexForSwitch(messages, rf.atMs, pref, undefined, details)).toBe(
+          rf.expected,
+        );
+      }
+
+      // Unresolvable ownership (evicted/missing constituent frames or conflicting claims) -> null
+      const emptyDetails = new Map<number, ReadonlySet<number>>([
+        [1, new Set()],
+        [2, new Set()],
+      ]);
+      expect(
+        findJ1939MessageIndexForSwitch(
+          messages,
+          12,
+          { network: 'CAN1', seq: 3, pgn: 0xec00, sa: 0x21, da: 0x10, isTpFrame: true },
+          undefined,
+          emptyDetails,
+        ),
+      ).toBeNull();
+
+      // Filtered view with only Transfer A present: B's CTS (#4) and B's EOMA (#10) must never select A
+      const detailAOnly = new Map<number, ReadonlySet<number>>([[1, new Set([1, 3, 5, 7, 9])]]);
+      expect(
+        findJ1939MessageIndexForSwitch(
+          [transferA],
+          13,
+          { network: 'CAN1', seq: 4, pgn: 0xec00, sa: 0x10, da: 0x21, isTpFrame: true },
+          { maxDistanceMs: 250 },
+          detailAOnly,
+        ),
+      ).toBeNull();
+      expect(
+        resolveJ1939MessageForSwitch(
+          [transferA],
+          19,
+          { network: 'CAN1', seq: 10, pgn: 0xec00, sa: 0x10, da: 0x21, isTpFrame: true },
+          { maxDistanceMs: 250 },
+        ),
+      ).toEqual({ kind: 'none' });
+
+      // Non-TP single-frame message interleaved inside Transfer A [1..9]
+      const interleavedSingle = makeJ1939Message({
+        seq: 4,
+        first_seq: 4,
+        last_seq: 4,
+        at_ns: 13_000_000,
+        at_ms: 13,
+        started_at_ns: 13_000_000,
+        started_at_ms: 13,
+        network: 'CAN1',
+        transport: 'single',
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x00,
+        sa_hex: '0x00',
+        da: null,
+        da_hex: null,
+        da_kind: 'none',
+      });
+      const nonTpPref = {
+        network: 'CAN1',
+        seq: 4,
+        pgn: 0xf004,
+        sa: 0x00,
+        da: null,
+        isTpFrame: false,
+      };
+      // Unfiltered: matches the single-frame message directly without needing detail disambiguation
+      expect(
+        resolveJ1939MessageForSwitch([transferA, interleavedSingle], 13, nonTpPref, {
+          maxDistanceMs: 250,
+        }),
+      ).toEqual({ kind: 'matched', index: 1 });
+      // Filtered to Transfer A only: non-TP frame must NEVER match multi-packet Transfer A
+      expect(
+        resolveJ1939MessageForSwitch([transferA], 13, nonTpPref, { maxDistanceMs: 250 }),
+      ).toEqual({ kind: 'none' });
+      expect(
+        findJ1939MessageIndexForSwitch([transferA], 13, nonTpPref, { maxDistanceMs: 250 }),
+      ).toBeNull();
+    });
+
+    it('never falls back to #1 when switching from same-timestamp single-frame #301 outside loaded page 1 (#1..#250)', () => {
+      const page1: CanJ1939MessageItem[] = Array.from({ length: 250 }, (_, idx) => {
+        const seq = idx + 1;
+        return makeJ1939Message({
+          seq,
+          first_seq: seq,
+          last_seq: seq,
+          at_ns: 100_000_000,
+          at_ms: 100,
+          started_at_ns: 100_000_000,
+          started_at_ms: 100,
+          network: 'CAN1',
+          transport: 'single',
+          pgn: 0xfeee,
+          pgn_hex: '0xFEEE',
+          sa: 0x10,
+          sa_hex: '0x10',
+        });
+      });
+      const msg301 = makeJ1939Message({
+        seq: 301,
+        first_seq: 301,
+        last_seq: 301,
+        at_ns: 100_000_000,
+        at_ms: 100,
+        started_at_ns: 100_000_000,
+        started_at_ms: 100,
+        network: 'CAN1',
+        transport: 'single',
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        sa: 0x21,
+        sa_hex: '0x21',
+      });
+      const pref301 = {
+        network: 'CAN1',
+        seq: 301,
+        pgn: 0xfeca,
+        sa: 0x21,
+        da: null,
+        isTpFrame: false,
+      };
+
+      // Page 1 (#1..#250, hasNewer=true) does not contain #301 -> must return none / null (not #1)
+      expect(
+        resolveJ1939MessageForSwitch(page1, 100, pref301, {
+          hasOlder: false,
+          hasNewer: true,
+          maxDistanceMs: 250,
+        }),
+      ).toEqual({ kind: 'none' });
+      expect(
+        findJ1939MessageIndexForSwitch(page1, 100, pref301, {
+          hasOlder: false,
+          hasNewer: true,
+          maxDistanceMs: 250,
+        }),
+      ).toBeNull();
+
+      // Page containing #301 -> selects #301
+      const pageWith301 = [...page1.slice(240), msg301];
+      expect(
+        resolveJ1939MessageForSwitch(pageWith301, 100, pref301, {
+          hasOlder: true,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        }),
+      ).toEqual({ kind: 'matched', index: pageWith301.length - 1 });
+      expect(
+        findJ1939MessageIndexForSwitch(pageWith301, 100, pref301, {
+          hasOlder: true,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        }),
+      ).toBe(pageWith301.length - 1);
+
+      // Same bus, timestamp, PGN, and SA as #301 but different seq (#302) -> must NOT match #301
+      const msg302SameFields = makeJ1939Message({
+        ...msg301,
+        seq: 302,
+        first_seq: 302,
+        last_seq: 302,
+      });
+      expect(
+        resolveJ1939MessageForSwitch([msg302SameFields], 100, pref301, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        }),
+      ).toEqual({ kind: 'none' });
+      expect(
+        findJ1939MessageIndexForSwitch([msg302SameFields], 100, pref301, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        }),
+      ).toBeNull();
+    });
+
+    it('preserves time-based nearby matching when seq is omitted, undefined, or null', () => {
+      const otherBus = makeJ1939Message({
+        seq: 1,
+        first_seq: 1,
+        last_seq: 1,
+        at_ms: 100,
+        network: 'CAN_OTHER',
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        sa: 0x21,
+      });
+      const wrongPgn = makeJ1939Message({
+        seq: 2,
+        first_seq: 2,
+        last_seq: 2,
+        at_ms: 100,
+        network: 'CAN1',
+        pgn: 0xfeee,
+        pgn_hex: '0xFEEE',
+        sa: 0x10,
+      });
+      const bestPgnSa = makeJ1939Message({
+        seq: 3,
+        first_seq: 3,
+        last_seq: 3,
+        at_ms: 100,
+        network: 'CAN1',
+        pgn: 0xfeca,
+        pgn_hex: '0xFECA',
+        sa: 0x21,
+      });
+
+      expect(
+        resolveJ1939MessageForSwitch([otherBus, wrongPgn, bestPgnSa], 100, {
+          network: 'CAN1',
+          pgn: 0xfeca,
+          sa: 0x21,
+          isTpFrame: false,
+        }),
+      ).toEqual({ kind: 'matched', index: 2 });
+      expect(
+        findJ1939MessageIndexForSwitch([otherBus, wrongPgn, bestPgnSa], 100, {
+          network: 'CAN1',
+          seq: undefined,
+          pgn: 0xfeca,
+          sa: 0x21,
+          isTpFrame: false,
+        }),
+      ).toBe(2);
+      expect(
+        resolveJ1939MessageForSwitch([otherBus, wrongPgn, bestPgnSa], 100, {
+          network: 'CAN1',
+          seq: null,
+          pgn: 0xfeca,
+          sa: 0x21,
+          isTpFrame: false,
+        }),
+      ).toEqual({ kind: 'matched', index: 2 });
+      expect(
+        findJ1939MessageIndexForSwitch([otherBus, wrongPgn, bestPgnSa], 100, {
+          network: 'CAN1',
+          seq: null,
+          pgn: 0xfeca,
+          sa: 0x21,
+          isTpFrame: false,
+        }),
+      ).toBe(2);
     });
   });
 });

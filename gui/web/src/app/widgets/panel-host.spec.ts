@@ -2,9 +2,10 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { Injectable } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { definePanel } from '@vehicle-sil/gui-client';
+import { BATCH_MS, definePanel } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { GUI_CLIENT, GUI_FRONT, SOCKET_FACTORY } from '../core/session/gui-client';
+import { engineProtocol, variable } from '../testing/widget-test-harness';
 import { DashboardPanel } from './dashboard-spec';
 import { PanelHost, PanelModules } from './panel-host';
 
@@ -81,13 +82,15 @@ class FakeModules extends PanelModules {
 
 describe('PanelHost', () => {
   let modules: FakeModules;
+  let sockets: FakeWebSockets;
 
   beforeEach(() => {
+    sockets = new FakeWebSockets();
     TestBed.configureTestingModule({
       providers: [
         provideHttpClient(),
         provideHttpClientTesting(),
-        { provide: SOCKET_FACTORY, useValue: new FakeWebSockets().factory },
+        { provide: SOCKET_FACTORY, useValue: sockets.factory },
         { provide: PanelModules, useClass: FakeModules },
       ],
     });
@@ -279,5 +282,290 @@ describe('PanelHost', () => {
     const reloadFailures = await modules.reload(crossOrigin);
     expect(reloadFailures).toHaveLength(2);
     expect(modules.imported).toHaveLength(countBefore);
+  });
+
+  it('warns on the panel frame for misspelled variables only after the run catalog is ready, never for availability=unknown, and clears on typo fix or run switch', async () => {
+    sessionStorage.setItem('vehicle-sil-gui-token', 'token');
+    try {
+      const pumpSchema = [
+        variable('pump.actual_output', {
+          role: 'output',
+          writable: false,
+          unit: '%',
+          availability: 'unknown',
+        }),
+      ];
+      const { hello } = engineProtocol(pumpSchema);
+      const pumpVars = (state: string, peers: object[]) => ({
+        state,
+        reason: null,
+        peers,
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      });
+
+      TestBed.inject(GUI_CLIENT).connect();
+      const ws = sockets.last();
+      ws.open();
+      let streamSeq = 1;
+      const send = async (msg: Record<string, unknown>) => {
+        ws.send({ ...msg, stream_seq: streamSeq++ });
+        await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 10));
+      };
+
+      const { fixture, host } = await render(
+        {
+          panel: 'test-good-panel',
+          label: 'Pump Gauge',
+          options: { max: 100 },
+          variables: [
+            { peer: 'Pump', name: 'pump.actual_outpu' },
+            { peer: 'Pump', name: 'pump.actual_output' },
+          ],
+        },
+        ['panels/good.js'],
+      );
+
+      // 1. Before catalog is finalized (connecting): NO warning on panel frame
+      const baseHello = hello('connecting', 'run-1');
+      await send({
+        ...baseHello,
+        session: {
+          ...baseHello.session,
+          variables: pumpVars('connecting', []),
+        },
+      });
+      fixture.detectChanges();
+      expect(host.querySelector('[data-testid="panel-missing-variables"]')).toBeNull();
+      expect(host.querySelector('[data-testid="panel-problem"]')).toBeNull();
+
+      // 2. Run catalog finalized (ready) with pump.actual_output having availability='unknown':
+      //    warns ONLY for the misspelled Pump.pump.actual_outpu, NOT for Pump.pump.actual_output
+      await send({
+        type: 'variables',
+        run_id: 'run-1',
+        variables: pumpVars('ready', [{ name: 'Pump', connected: true, variables: pumpSchema }]),
+      });
+      fixture.detectChanges();
+      const warning = host.querySelector('[data-testid="panel-missing-variables"]');
+      expect(warning).not.toBeNull();
+      expect(warning!.textContent).toContain('Pump.pump.actual_outpu');
+      expect(warning!.textContent).not.toContain('Pump.pump.actual_output');
+      expect(host.querySelector('[data-testid="panel-problem"]')).toBeNull();
+      expect(host.querySelector('test-good-panel')).not.toBeNull();
+
+      // 3. Switching to a new run resets variables status to unknown -> warning suppressed until finalized
+      await send({
+        type: 'session',
+        session: {
+          ...baseHello.session,
+          id: 'run-2',
+          state: 'starting',
+          variables: pumpVars('connecting', []),
+        },
+      });
+      fixture.detectChanges();
+      expect(host.querySelector('[data-testid="panel-missing-variables"]')).toBeNull();
+
+      // 4. New run becomes ready -> warning reappears for typo
+      await send({
+        type: 'variables',
+        run_id: 'run-2',
+        variables: pumpVars('ready', [{ name: 'Pump', connected: true, variables: pumpSchema }]),
+      });
+      fixture.detectChanges();
+      expect(host.querySelector('[data-testid="panel-missing-variables"]')?.textContent).toContain(
+        'Pump.pump.actual_outpu',
+      );
+
+      // 5. Fixing the typo and reloading dashboard spec clears the warning even while availability is still 'unknown'
+      fixture.componentRef.setInput('panel', {
+        panel: 'test-good-panel',
+        label: 'Pump Gauge',
+        options: { max: 100 },
+        variables: [{ peer: 'Pump', name: 'pump.actual_output' }],
+      });
+      fixture.detectChanges();
+      await fixture.whenStable();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      fixture.detectChanges();
+      expect(host.querySelector('[data-testid="panel-missing-variables"]')).toBeNull();
+    } finally {
+      sessionStorage.clear();
+    }
+  });
+
+  it('does not falsely warn on a late-connecting ECU in a 2-ECU config while still flagging connected-ECU typos and unknown peers', async () => {
+    sessionStorage.setItem('vehicle-sil-gui-token', 'token');
+    try {
+      const engineSchema = [
+        variable('speed', {
+          role: 'output',
+          writable: false,
+          unit: 'rpm',
+        }),
+      ];
+      const pumpSchema = [
+        variable('speed', {
+          role: 'output',
+          writable: false,
+          unit: 'rpm',
+        }),
+      ];
+      const { hello } = engineProtocol(engineSchema);
+      const makeVars = (state: string, peers: object[]) => ({
+        state,
+        reason: null,
+        peers,
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      });
+
+      TestBed.inject(GUI_CLIENT).connect();
+      const ws = sockets.last();
+      ws.open();
+      let streamSeq = 1;
+      const send = async (msg: Record<string, unknown>) => {
+        ws.send({ ...msg, stream_seq: streamSeq++ });
+        await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 10));
+      };
+
+      const { fixture, host } = await render(
+        {
+          panel: 'test-good-panel',
+          label: 'Dual ECU Gauge',
+          options: { max: 4000 },
+          variables: [
+            { peer: 'Engine', name: 'speed' },
+            { peer: 'Engine', name: 'spee' },
+            { peer: 'Pump', name: 'speed' },
+            { peer: 'Unknown', name: 'foo' },
+          ],
+        },
+        ['panels/good.js'],
+      );
+
+      // 1. 2-ECU config starts; Engine connects first -> server emits status='ready',
+      //    peers_omitted=0, variables_omitted=0 with ONLY Engine in variables.peers while Pump is still starting.
+      const baseHello = hello('ready', 'run-2ecu');
+      await send({
+        ...baseHello,
+        session: {
+          ...baseHello.session,
+          check: {
+            vehicle_sil_check: 2,
+            file: 'dual.yaml',
+            result: 'passed',
+            errors: 0,
+            warnings: 0,
+            notes: 0,
+            stop_at_ms: null,
+            findings: [],
+            scenario: null,
+            networks: [],
+            participants: [
+              {
+                name: 'Engine',
+                line: 2,
+                required: true,
+                enabled: true,
+                manual: false,
+                step_ms: 10,
+                status: 'described',
+                variables: [
+                  {
+                    name: 'speed',
+                    type: 'real',
+                    causality: 'output',
+                    unit: 'rpm',
+                    min: null,
+                    max: null,
+                    builtin: false,
+                  },
+                ],
+                control: { transport: 'silkit', wire_version: 1, wire_revision: 0 },
+              },
+              {
+                name: 'Pump',
+                line: 5,
+                required: true,
+                enabled: true,
+                manual: false,
+                step_ms: 10,
+                status: 'described',
+                variables: [
+                  {
+                    name: 'speed',
+                    type: 'real',
+                    causality: 'output',
+                    unit: 'rpm',
+                    min: null,
+                    max: null,
+                    builtin: false,
+                  },
+                ],
+                control: { transport: 'silkit', wire_version: 1, wire_revision: 0 },
+              },
+            ],
+          },
+          participants: [
+            { name: 'Engine', state: 'joined' },
+            { name: 'Pump', state: 'started' },
+          ],
+          variables: makeVars('ready', [
+            { name: 'Engine', connected: true, variables: engineSchema },
+          ]),
+        },
+      });
+      fixture.detectChanges();
+
+      // Engine.spee (connected ECU typo) and Unknown.foo (unconfigured peer) MUST warn;
+      // Pump.speed (configured late-connecting ECU) MUST NOT falsely warn!
+      const warningBeforePump = host.querySelector('[data-testid="panel-missing-variables"]');
+      expect(warningBeforePump).not.toBeNull();
+      expect(warningBeforePump!.textContent).toContain('Engine.spee');
+      expect(warningBeforePump!.textContent).toContain('Unknown.foo');
+      expect(warningBeforePump!.textContent).not.toContain('Engine.speed');
+      expect(warningBeforePump!.textContent).not.toContain('Pump.speed');
+
+      // 2. Switch panel to test Pump.spee (genuine typo) + Pump.speed (valid) once Pump connects
+      fixture.componentRef.setInput('panel', {
+        panel: 'test-good-panel',
+        label: 'Pump Gauge',
+        options: { max: 4000 },
+        variables: [
+          { peer: 'Pump', name: 'spee' },
+          { peer: 'Pump', name: 'speed' },
+        ],
+      });
+      fixture.detectChanges();
+      await fixture.whenStable();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      fixture.detectChanges();
+
+      // Still waiting for Pump -> no false warning yet
+      expect(host.querySelector('[data-testid="panel-missing-variables"]')).toBeNull();
+
+      // 3. Pump connects and reports its live variable catalog -> genuine typo Pump.spee warns, Pump.speed does not
+      await send({
+        type: 'variables',
+        run_id: 'run-2ecu',
+        variables: makeVars('ready', [
+          { name: 'Engine', connected: true, variables: engineSchema },
+          { name: 'Pump', connected: true, variables: pumpSchema },
+        ]),
+      });
+      fixture.detectChanges();
+      const warningAfterPump = host.querySelector('[data-testid="panel-missing-variables"]');
+      expect(warningAfterPump).not.toBeNull();
+      expect(warningAfterPump!.textContent).toContain('Pump.spee');
+      expect(warningAfterPump!.textContent).not.toContain('Pump.speed');
+    } finally {
+      sessionStorage.clear();
+    }
   });
 });
