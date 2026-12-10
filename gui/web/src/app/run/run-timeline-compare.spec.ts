@@ -391,6 +391,8 @@ describe('RunTimelineCompare', () => {
       kind: 'expect',
       beforeKind: 'expect',
       text: null,
+      beforeText: null,
+      afterText: null,
       beforeStatus: 'failed',
       afterStatus: 'failed',
       beforeAtMs: null,

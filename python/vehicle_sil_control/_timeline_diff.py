@@ -301,6 +301,43 @@ class _DiffReasons:
     steps: dict[int, _StepDiffReasons] = dataclasses.field(default_factory=dict)
 
 
+def _last_observed_in_range(
+    series: Any,
+    common_end_ms: float,
+) -> tuple[Any, float | None]:
+    """Return ``(value, at_ms)`` of the last observed sample/write in ``[0, common_end_ms]``.
+
+    Distinguishes the last observed value and its timestamp from whether a value is known
+    at ``common_end_ms`` (``hold_index(common_end_ms)``):
+    - Never returns points or ``last_ms`` after ``common_end_ms``.
+    - For ``sampled`` series with ``last_ms <= common_end_ms``, uses ``hold_index(last_ms)``
+      so value-changes compression preserves the sample timestamp at ``last_ms`` unless a
+      ``limits.dropped`` gap invalidates holding across to ``last_ms``, in which case it
+      falls back to the last explicitly retained point at or before ``min(common_end_ms, last_ms)``.
+    - Returns ``(None, None)`` when no applied point exists in ``[0, min(common_end_ms, last_ms)]``.
+    """
+    if series is None or series.applied_len == 0 or common_end_ms < 0.0:
+        return None, None
+    bound_ms = common_end_ms
+    if series.source == "sampled" and series.last_ms is not None:
+        if series.last_ms < 0.0:
+            return None, None
+        bound_ms = min(common_end_ms, series.last_ms)
+        if series.last_ms <= common_end_ms:
+            idx = series.hold_index(series.last_ms)
+            if idx >= 0:
+                t_obs = 0.0 if series.last_ms == 0.0 else series.last_ms
+                return series.values[idx], t_obs
+    hi = bisect.bisect_right(series.times, bound_ms, 0, series.applied_len)
+    if hi <= 0:
+        return None, None
+    idx = hi - 1
+    t_obs = series.times[idx]
+    if t_obs < 0.0:
+        return None, None
+    return series.values[idx], (0.0 if t_obs == 0.0 else t_obs)
+
+
 def _step_failure_write_info(step: Mapping[str, Any] | None) -> tuple[int | None, str | None]:
     if not isinstance(step, Mapping):
         return None, None
@@ -796,12 +833,15 @@ def _diff_timeline_pair_with_reasons(
         sb = steps_b.get(idx)
         if sa is None:
             fw_b, fw_var_b = _step_failure_write_info(sb)
+            text_b = sb.get("text") if sb is not None and isinstance(sb.get("text"), str) else None
             step_diffs.append({
                 "index": idx,
                 "change": "added",
                 "kind": sb.get("kind") if sb else None,
                 "before_kind": None,
-                "text": sb.get("text") if sb else None,
+                "text": text_b,
+                "before_text": None,
+                "after_text": text_b,
                 "before_status": None,
                 "after_status": sb.get("status") if sb else None,
                 "before_at_ms": None,
@@ -818,12 +858,15 @@ def _diff_timeline_pair_with_reasons(
             })
         elif sb is None:
             fw_a, fw_var_a = _step_failure_write_info(sa)
+            text_a = sa.get("text") if isinstance(sa.get("text"), str) else None
             step_diffs.append({
                 "index": idx,
                 "change": "removed",
                 "kind": sa.get("kind"),
                 "before_kind": sa.get("kind"),
-                "text": sa.get("text"),
+                "text": text_a,
+                "before_text": text_a,
+                "after_text": None,
                 "before_status": sa.get("status"),
                 "after_status": None,
                 "before_at_ms": sa.get("at_ms"),
@@ -842,6 +885,8 @@ def _diff_timeline_pair_with_reasons(
             at_a = sa.get("at_ms")
             at_b = sb.get("at_ms")
             at_same, _, _ = _values_close(at_a, at_b, atol=atol, rtol=rtol)
+            text_a = sa.get("text") if isinstance(sa.get("text"), str) else None
+            text_b = sb.get("text") if isinstance(sb.get("text"), str) else None
             s_fields: set[str] = set()
             if sa.get("status") != sb.get("status"):
                 s_fields.add("status")
@@ -851,6 +896,8 @@ def _diff_timeline_pair_with_reasons(
                 s_fields.add("at_ms")
             if sa.get("kind") != sb.get("kind"):
                 s_fields.add("kind")
+            if text_a != text_b:
+                s_fields.add("text")
             fw_a, fw_var_a = _step_failure_write_info(sa)
             fw_b, fw_var_b = _step_failure_write_info(sb)
             if fw_a != fw_b:
@@ -873,7 +920,9 @@ def _diff_timeline_pair_with_reasons(
                     "change": "changed",
                     "kind": sb.get("kind"),
                     "before_kind": sa.get("kind"),
-                    "text": sb.get("text"),
+                    "text": text_b,
+                    "before_text": text_a,
+                    "after_text": text_b,
                     "before_status": sa.get("status"),
                     "after_status": sb.get("status"),
                     "before_at_ms": at_a,
@@ -1016,6 +1065,8 @@ def _diff_timeline_pair_with_reasons(
                 end_idx_b = series_b.hold_index(common_end_ms) if series_b is not None else -1
                 final_before = series_a.values[end_idx_a] if end_idx_a >= 0 and series_a is not None else None
                 final_after = series_b.values[end_idx_b] if end_idx_b >= 0 and series_b is not None else None
+                last_before, last_before_ms = _last_observed_in_range(series_a, common_end_ms)
+                last_after, last_after_ms = _last_observed_in_range(series_b, common_end_ms)
                 diverged.append({
                     "variable": var_name,
                     "source": source_label,
@@ -1026,6 +1077,10 @@ def _diff_timeline_pair_with_reasons(
                     "max_diff_ms": max_diff_ms,
                     "final_before": final_before,
                     "final_after": final_after,
+                    "last_before": last_before,
+                    "last_before_ms": last_before_ms,
+                    "last_after": last_after,
+                    "last_after_ms": last_after_ms,
                 })
 
     diverged.sort(key=lambda d: (d["first_divergence_ms"], d["variable"], d["source"]))

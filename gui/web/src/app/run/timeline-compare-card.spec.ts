@@ -751,4 +751,194 @@ describe('TimelineCompareCard', () => {
     expect(condJump).not.toBeNull();
     expect(condJump!.textContent).toContain('45 ms');
   });
+
+  it('renders last observed values when unknown at comparison end and paired before/after text for changed steps (single-sided for added/removed)', async () => {
+    const rxVar = {
+      name: 'Pump.can.Hydraulics_CAN.rx_count',
+      participant: 'Pump',
+      type: 'integer',
+      causality: 'output',
+      unit: '',
+      written: false,
+      watched: false,
+      recorded: true,
+    };
+    const before = baseDoc({
+      recorded_to_ms: 6000,
+      variables: [rxVar],
+      steps: [
+        {
+          index: 2,
+          kind: 'set',
+          status: 'passed',
+          at_ms: 4000,
+          text: 'set Aux.valve = false',
+        },
+        {
+          index: 3,
+          kind: 'set',
+          status: 'passed',
+          at_ms: 5000,
+          text: 'set Operator.operator.lever_demand = 0',
+        },
+      ],
+      series: [
+        {
+          variable: 'Pump.can.Hydraulics_CAN.rx_count',
+          source: 'sampled',
+          last_ms: 5980,
+          points: [
+            [0, 0],
+            [2500, 100],
+            [5980, 150],
+          ],
+        },
+      ],
+    });
+    const after = baseDoc({
+      recorded_to_ms: 6000,
+      variables: [rxVar],
+      steps: [
+        {
+          index: 3,
+          kind: 'set',
+          status: 'passed',
+          at_ms: 2500,
+          text: 'set Pump.ecu.bus.Hydraulics_CAN.rx = false',
+        },
+        {
+          index: 4,
+          kind: 'expect',
+          status: 'passed',
+          at_ms: 5500,
+          text: 'expect Pump.pressure ge 50',
+        },
+      ],
+      series: [
+        {
+          variable: 'Pump.can.Hydraulics_CAN.rx_count',
+          source: 'sampled',
+          last_ms: 5980,
+          points: [
+            [0, 0],
+            [2500, 100],
+            [5980, 125],
+          ],
+        },
+      ],
+    });
+
+    setPair(before, after);
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    // Example A: variable unknown at 6000 ms displays last observed values at 5980 ms
+    const lastSpan = root().querySelector('[data-testid="compare-var-last"]');
+    expect(lastSpan).not.toBeNull();
+    expect(lastSpan!.textContent).toContain('last: 150@5980 ms → 125@5980 ms');
+    expect(lastSpan!.textContent).not.toContain('6000');
+
+    // Example B: changed step #3 shows paired Before and After rows with timestamps and action text
+    const step3 = root().querySelector(
+      '[data-testid="compare-step-diff-item"][data-step-index="3"]',
+    );
+    expect(step3).not.toBeNull();
+    expect(step3!.querySelector('[data-testid="compare-step-before"]')?.textContent).toContain(
+      'Before (5000 ms):',
+    );
+    expect(step3!.querySelector('[data-testid="compare-step-before"]')?.textContent).toContain(
+      'set Operator.operator.lever_demand = 0',
+    );
+    expect(step3!.querySelector('[data-testid="compare-step-after"]')?.textContent).toContain(
+      'After (2500 ms):',
+    );
+    expect(step3!.querySelector('[data-testid="compare-step-after"]')?.textContent).toContain(
+      'set Pump.ecu.bus.Hydraulics_CAN.rx = false',
+    );
+    // Head must not attach only After's text with detached timestamps
+    const step3Head = step3!.querySelector('.step-diff-head')!.textContent!;
+    expect(step3Head).not.toContain('Hydraulics_CAN.rx');
+    expect(step3Head).not.toContain('5000 ms → 2500 ms');
+
+    // Single-sided display for removed (#2) and added (#4) steps
+    const step2 = root().querySelector(
+      '[data-testid="compare-step-diff-item"][data-step-index="2"]',
+    );
+    expect(step2).not.toBeNull();
+    expect(step2!.textContent).toContain('removed');
+    expect(step2!.textContent).toContain('4000 ms');
+    expect(step2!.textContent).toContain('set Aux.valve = false');
+    expect(step2!.textContent).not.toContain('→');
+    expect(step2!.querySelector('[data-testid="compare-step-before"]')).toBeNull();
+
+    const step4 = root().querySelector(
+      '[data-testid="compare-step-diff-item"][data-step-index="4"]',
+    );
+    expect(step4).not.toBeNull();
+    expect(step4!.textContent).toContain('added');
+    expect(step4!.textContent).toContain('5500 ms');
+    expect(step4!.textContent).toContain('expect Pump.pressure ge 50');
+    expect(step4!.textContent).not.toContain('→');
+    expect(step4!.querySelector('[data-testid="compare-step-after"]')).toBeNull();
+  });
+
+  it('displays actual before/after timestamps beside changed action text even when at_ms difference is within atol', async () => {
+    const before = baseDoc({
+      recorded_to_ms: 100,
+      steps: [
+        {
+          index: 1,
+          kind: 'set',
+          status: 'passed',
+          at_ms: 10,
+          text: 'set Ecu.x = 1',
+        },
+      ],
+      series: [],
+    });
+    const after = baseDoc({
+      recorded_to_ms: 100,
+      steps: [
+        {
+          index: 1,
+          kind: 'set',
+          status: 'passed',
+          at_ms: 12,
+          text: 'set Ecu.y = 2',
+        },
+      ],
+      series: [],
+    });
+
+    const d = diffTimelines(before, after, { atol: 2 });
+    fixture.componentInstance.beforeDoc.set(before);
+    fixture.componentInstance.afterDoc.set(after);
+    fixture.componentInstance.diff.set(d);
+    fixture.componentInstance.divergenceAt.set(earliestDivergenceMs(d, { atol: 2 }));
+    fixture.detectChanges();
+
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(timelineEl()).not.toBeNull();
+    });
+
+    const step1 = root().querySelector(
+      '[data-testid="compare-step-diff-item"][data-step-index="1"]',
+    );
+    expect(step1).not.toBeNull();
+    expect(step1!.querySelector('[data-testid="compare-step-before"]')?.textContent).toContain(
+      'Before (10 ms):',
+    );
+    expect(step1!.querySelector('[data-testid="compare-step-before"]')?.textContent).toContain(
+      'set Ecu.x = 1',
+    );
+    expect(step1!.querySelector('[data-testid="compare-step-after"]')?.textContent).toContain(
+      'After (12 ms):',
+    );
+    expect(step1!.querySelector('[data-testid="compare-step-after"]')?.textContent).toContain(
+      'set Ecu.y = 2',
+    );
+  });
 });

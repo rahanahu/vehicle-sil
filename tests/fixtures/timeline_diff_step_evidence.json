@@ -346,6 +346,8 @@
             "kind": "expect",
             "before_kind": "expect",
             "text": "expect Ecu.x",
+            "before_text": "expect Ecu.x",
+            "after_text": "expect Ecu.x",
             "before_status": "failed",
             "after_status": "failed",
             "before_at_ms": 100.0,
@@ -427,6 +429,8 @@
             "kind": "expect",
             "before_kind": "expect",
             "text": "expect Ecu.x",
+            "before_text": "expect Ecu.x",
+            "after_text": "expect Ecu.x",
             "before_status": "failed",
             "after_status": "failed",
             "before_at_ms": 100.0,
@@ -499,6 +503,8 @@
             "kind": "set",
             "before_kind": "set",
             "text": "set Body.mode; Body.level",
+            "before_text": "set Body.mode; Body.level",
+            "after_text": "set Body.mode; Body.level",
             "before_status": "failed",
             "after_status": "failed",
             "before_at_ms": 40.0,
@@ -548,6 +554,8 @@
             "kind": "expect_can",
             "before_kind": "expect_can",
             "text": "expect_can",
+            "before_text": "expect_can",
+            "after_text": "expect_can",
             "before_status": "passed",
             "after_status": "passed",
             "before_at_ms": 260.0,
@@ -617,6 +625,8 @@
             "kind": "expect_can",
             "before_kind": "expect_can",
             "text": "expect_can",
+            "before_text": "expect_can",
+            "after_text": "expect_can",
             "before_status": "passed",
             "after_status": "passed",
             "before_at_ms": 260.0,
@@ -877,6 +887,8 @@
             "kind": "expect",
             "before_kind": "expect",
             "text": "expect Ecu.x",
+            "before_text": "expect Ecu.x",
+            "after_text": "expect Ecu.x",
             "before_status": "failed",
             "after_status": "failed",
             "before_at_ms": 100.0,
@@ -939,7 +951,7 @@
         "steps[0].can_evidence.signals": [
           {
             "name": "EngineSpeed",
-            "expected": "near 1800 ± 50",
+            "expected": "near 1800 \u00b1 50",
             "actual": "1800 rpm",
             "state": "valid",
             "matched": true
@@ -1132,6 +1144,8 @@
             "kind": "expect",
             "before_kind": "expect",
             "text": "expect Engine.peer.speed",
+            "before_text": "expect Engine.peer.speed",
+            "after_text": "expect Engine.peer.speed",
             "before_status": "failed",
             "after_status": "failed",
             "before_at_ms": 100.0,
@@ -1222,6 +1236,8 @@
             "kind": "expect",
             "before_kind": "expect",
             "text": "expect Ecu.x",
+            "before_text": "expect Ecu.x",
+            "after_text": "expect Ecu.x",
             "before_status": "failed",
             "after_status": "failed",
             "before_at_ms": 100.0,
@@ -1458,6 +1474,8 @@
             "kind": "expect",
             "before_kind": "expect",
             "text": "expect Ecu.x",
+            "before_text": "expect Ecu.x",
+            "after_text": "expect Ecu.x",
             "before_status": "failed",
             "after_status": "failed",
             "before_at_ms": 100.0,
@@ -1534,7 +1552,7 @@
         "steps[0].can_evidence.signals": [
           {
             "name": "EngineSpeed",
-            "expected": "near 1800 ± 50",
+            "expected": "near 1800 \u00b1 50",
             "actual": "1800 rpm",
             "state": "valid",
             "matched": true
@@ -1556,6 +1574,8 @@
             "kind": "expect_can",
             "before_kind": "expect_can",
             "text": "expect_can",
+            "before_text": "expect_can",
+            "after_text": "expect_can",
             "before_status": "passed",
             "after_status": "passed",
             "before_at_ms": 260.0,
@@ -1600,8 +1620,8 @@
                 {
                   "name": "EngineSpeed",
                   "change": "changed",
-                  "before_expected": "near 1800 ± 50",
-                  "after_expected": "near 1800 ± 50",
+                  "before_expected": "near 1800 \u00b1 50",
+                  "after_expected": "near 1800 \u00b1 50",
                   "before_actual": "1800 rpm",
                   "after_actual": "1650 rpm",
                   "before_state": "valid",
@@ -1667,7 +1687,7 @@
               "signals": [
                 {
                   "name": "EngineSpeed",
-                  "expected": "near 1800 ± 50",
+                  "expected": "near 1800 \u00b1 50",
                   "actual": "1800 rpm",
                   "state": "valid",
                   "matched": true
@@ -1771,6 +1791,8 @@
             "kind": "expect",
             "before_kind": "expect",
             "text": "expect Ecu.x",
+            "before_text": "expect Ecu.x",
+            "after_text": "expect Ecu.x",
             "before_status": "passed",
             "after_status": "failed",
             "before_at_ms": 100.0,
@@ -1822,6 +1844,8 @@
             "kind": "expect_can",
             "before_kind": "expect_can",
             "text": "expect_can",
+            "before_text": "expect_can",
+            "after_text": "expect_can",
             "before_status": "passed",
             "after_status": "not_run",
             "before_at_ms": 100.0,
@@ -1866,7 +1890,7 @@
                 {
                   "name": "EngineSpeed",
                   "change": "removed",
-                  "before_expected": "near 1800 ± 50",
+                  "before_expected": "near 1800 \u00b1 50",
                   "after_expected": null,
                   "before_actual": "1800 rpm",
                   "after_actual": null,
@@ -1929,6 +1953,8 @@
             "kind": "set",
             "before_kind": "set",
             "text": "set Body.mode; Body.level",
+            "before_text": "set Body.mode; Body.level",
+            "after_text": "set Body.mode; Body.level",
             "before_status": "failed",
             "after_status": "failed",
             "before_at_ms": 40.0,
@@ -1994,6 +2020,8 @@
             "kind": "set",
             "before_kind": "set",
             "text": "set Body.mode; Body.level",
+            "before_text": "set Body.mode; Body.level",
+            "after_text": null,
             "before_status": "failed",
             "after_status": null,
             "before_at_ms": 40.0,
@@ -2014,6 +2042,8 @@
             "kind": "set",
             "before_kind": null,
             "text": "set Body.mode; Body.level",
+            "before_text": null,
+            "after_text": "set Body.mode; Body.level",
             "before_status": null,
             "after_status": "failed",
             "before_at_ms": null,
@@ -2098,6 +2128,8 @@
             "kind": "expect_can",
             "before_kind": "expect_can",
             "text": "expect_can",
+            "before_text": "expect_can",
+            "after_text": "expect_can",
             "before_status": "passed",
             "after_status": "passed",
             "before_at_ms": 260.0,
@@ -2140,6 +2172,1020 @@
               "after_matched_count": 2,
               "signal_diffs": []
             }
+          }
+        ]
+      }
+    },
+    {
+      "id": "rc1_ex_a_last_observed_before_common_end",
+      "description": "Example A: both runs end at 6000 ms, last sample at 5980 ms (150 vs 125) -> final is null at 6000 ms, last_before/last_after report 150/125 at 5980 ms.",
+      "before": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 3,
+            "first_ms": 0.0,
+            "last_ms": 5980.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                2500.0,
+                100
+              ],
+              [
+                5980.0,
+                150
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "after": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 3,
+            "first_ms": 0.0,
+            "last_ms": 5980.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                2500.0,
+                100
+              ],
+              [
+                5980.0,
+                125
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "expected": {
+        "identical": false,
+        "variables_total": 1,
+        "variables_items": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "first_divergence_ms": 5980.0,
+            "before_at_first": 150,
+            "after_at_first": 125,
+            "max_abs_diff": 25.0,
+            "max_diff_ms": 5980.0,
+            "final_before": null,
+            "final_after": null,
+            "last_before": 150,
+            "last_before_ms": 5980.0,
+            "last_after": 125,
+            "last_after_ms": 5980.0
+          }
+        ],
+        "scenario_failure_diff": null,
+        "step_diffs": []
+      }
+    },
+    {
+      "id": "rc1_ex_a_changes_encoding_held_to_last_ms",
+      "description": "Example A with changes encoding: value last changed at 2500 ms and held unchanged until last_ms=5980 ms (< recorded_to_ms=6000 ms).",
+      "before": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 2,
+            "first_ms": 0.0,
+            "last_ms": 5980.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                2500.0,
+                150
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "after": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 2,
+            "first_ms": 0.0,
+            "last_ms": 5980.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                2500.0,
+                125
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "expected": {
+        "identical": false,
+        "variables_total": 1,
+        "variables_items": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "first_divergence_ms": 2500.0,
+            "before_at_first": 150,
+            "after_at_first": 125,
+            "max_abs_diff": 25.0,
+            "max_diff_ms": 2500.0,
+            "final_before": null,
+            "final_after": null,
+            "last_before": 150,
+            "last_before_ms": 5980.0,
+            "last_after": 125,
+            "last_after_ms": 5980.0
+          }
+        ],
+        "scenario_failure_diff": null,
+        "step_diffs": []
+      }
+    },
+    {
+      "id": "rc1_ex_a_sample_on_one_side_only",
+      "description": "Edge case: sample exists in [0, common_end_ms] on Before only; After has empty points.",
+      "before": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 2,
+            "first_ms": 0.0,
+            "last_ms": 5980.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                5980.0,
+                150
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "after": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 0,
+            "first_ms": null,
+            "last_ms": null,
+            "points": []
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "expected": {
+        "identical": false,
+        "variables_total": 1,
+        "variables_items": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "first_divergence_ms": 0.0,
+            "before_at_first": 0,
+            "after_at_first": null,
+            "max_abs_diff": null,
+            "max_diff_ms": null,
+            "final_before": null,
+            "final_after": null,
+            "last_before": 150,
+            "last_before_ms": 5980.0,
+            "last_after": null,
+            "last_after_ms": null
+          }
+        ],
+        "scenario_failure_diff": null,
+        "step_diffs": []
+      }
+    },
+    {
+      "id": "rc1_ex_a_dropped_gap_blocks_last_ms_hold",
+      "description": "Edge case: dropped gap after 3000 ms blocks holding [2500, 150] across to last_ms=5980 ms, so last_before falls back to 2500 ms rather than claiming 5980 ms.",
+      "before": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 2,
+            "first_ms": 0.0,
+            "last_ms": 5980.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                2500.0,
+                150
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": [
+            {
+              "variable": "Pump.can.Hydraulics_CAN.rx_count",
+              "source": "sampled",
+              "dropped": 4,
+              "dropped_from_ms": 3000.0,
+              "dropped_before_ms": null
+            }
+          ]
+        }
+      },
+      "after": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 2,
+            "first_ms": 0.0,
+            "last_ms": 6000.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                2500.0,
+                125
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "expected": {
+        "identical": false,
+        "variables_total": 1,
+        "variables_items": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "first_divergence_ms": 2500.0,
+            "before_at_first": 150,
+            "after_at_first": 125,
+            "max_abs_diff": 25.0,
+            "max_diff_ms": 2500.0,
+            "final_before": null,
+            "final_after": 125,
+            "last_before": 150,
+            "last_before_ms": 2500.0,
+            "last_after": 125,
+            "last_after_ms": 6000.0
+          }
+        ],
+        "scenario_failure_diff": null,
+        "step_diffs": []
+      }
+    },
+    {
+      "id": "rc1_ex_a_samples_after_common_end_excluded",
+      "description": "Edge case: After continues to 10000 ms with points at 7000 and 9980 ms; within common_end_ms=6000 ms, After is known at 6000 ms (125) and last observed point is 5980 ms (never leaking 7000/9980 ms).",
+      "before": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 2,
+            "first_ms": 0.0,
+            "last_ms": 5980.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                5980.0,
+                150
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "after": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 10000.0,
+          "end_ms": 10000.0
+        },
+        "recorded_to_ms": 10000.0,
+        "variables": [
+          {
+            "name": "Pump.can.Hydraulics_CAN.rx_count",
+            "participant": "Pump",
+            "type": "integer",
+            "recorded": true,
+            "written": false,
+            "watched": false
+          }
+        ],
+        "steps": [],
+        "series": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": [
+              "at_ms",
+              "value"
+            ],
+            "samples": 4,
+            "first_ms": 0.0,
+            "last_ms": 9980.0,
+            "points": [
+              [
+                0.0,
+                0
+              ],
+              [
+                5980.0,
+                125
+              ],
+              [
+                7000.0,
+                200
+              ],
+              [
+                9980.0,
+                300
+              ]
+            ]
+          }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "expected": {
+        "identical": false,
+        "variables_total": 1,
+        "variables_items": [
+          {
+            "variable": "Pump.can.Hydraulics_CAN.rx_count",
+            "source": "sampled",
+            "first_divergence_ms": 5980.0,
+            "before_at_first": 150,
+            "after_at_first": 125,
+            "max_abs_diff": 25.0,
+            "max_diff_ms": 5980.0,
+            "final_before": null,
+            "final_after": 125,
+            "last_before": 150,
+            "last_before_ms": 5980.0,
+            "last_after": 125,
+            "last_after_ms": 5980.0
+          }
+        ],
+        "scenario_failure_diff": null,
+        "step_diffs": []
+      }
+    },
+    {
+      "id": "rc1_ex_b_changed_step_text_and_timestamps",
+      "description": "Example B: same-index step has different action text and timestamps in Before vs After; both before_text/after_text and before_at_ms/after_at_ms are preserved.",
+      "before": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [],
+        "steps": [
+          {
+            "index": 3,
+            "kind": "set",
+            "text": "set Operator.operator.lever_demand = 0",
+            "status": "passed",
+            "start_ms": 5000.0,
+            "at_ms": 5000.0,
+            "end_ms": 5000.0,
+            "code": null,
+            "failure": null
+          }
+        ],
+        "series": [],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "after": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [],
+        "steps": [
+          {
+            "index": 3,
+            "kind": "set",
+            "text": "set Pump.ecu.bus.Hydraulics_CAN.rx = false",
+            "status": "passed",
+            "start_ms": 2500.0,
+            "at_ms": 2500.0,
+            "end_ms": 2500.0,
+            "code": null,
+            "failure": null
+          }
+        ],
+        "series": [],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "expected": {
+        "identical": false,
+        "variables_total": 0,
+        "scenario_failure_diff": null,
+        "step_diffs": [
+          {
+            "index": 3,
+            "change": "changed",
+            "kind": "set",
+            "before_kind": "set",
+            "text": "set Pump.ecu.bus.Hydraulics_CAN.rx = false",
+            "before_text": "set Operator.operator.lever_demand = 0",
+            "after_text": "set Pump.ecu.bus.Hydraulics_CAN.rx = false",
+            "before_status": "passed",
+            "after_status": "passed",
+            "before_at_ms": 5000.0,
+            "after_at_ms": 2500.0,
+            "before_code": null,
+            "after_code": null,
+            "before_failure_write": null,
+            "after_failure_write": null,
+            "before_failure_write_variable": null,
+            "after_failure_write_variable": null,
+            "condition_diffs": [],
+            "write_diffs": [],
+            "can_evidence_diff": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "rc1_ex_b_text_only_change_and_added_removed_steps",
+      "description": "Same-timestamp action text change is detected as changed, while added and removed steps populate single-sided before_text/after_text.",
+      "before": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [],
+        "steps": [
+          {
+            "index": 1,
+            "kind": "set",
+            "text": "set Operator.operator.lever_demand = 0",
+            "status": "passed",
+            "start_ms": 2500.0,
+            "at_ms": 2500.0,
+            "end_ms": 2500.0,
+            "code": null,
+            "failure": null
+          },
+          {
+            "index": 2,
+            "kind": "set",
+            "text": "set Aux.valve = false",
+            "status": "passed",
+            "start_ms": 4000.0,
+            "at_ms": 4000.0,
+            "end_ms": 4000.0,
+            "code": null,
+            "failure": null
+          }
+        ],
+        "series": [],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "after": {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.12.0",
+        "file": "simulation.yaml",
+        "variant": null,
+        "params": [],
+        "time_step_ms": 20,
+        "scenario": {
+          "file": "scenario.yaml",
+          "name": "diff_case",
+          "status": "passed",
+          "over_at_ms": 6000.0,
+          "end_ms": 6000.0
+        },
+        "recorded_to_ms": 6000.0,
+        "variables": [],
+        "steps": [
+          {
+            "index": 1,
+            "kind": "set",
+            "text": "set Pump.ecu.bus.Hydraulics_CAN.rx = false",
+            "status": "passed",
+            "start_ms": 2500.0,
+            "at_ms": 2500.0,
+            "end_ms": 2500.0,
+            "code": null,
+            "failure": null
+          },
+          {
+            "index": 3,
+            "kind": "expect",
+            "text": "expect Pump.pressure ge 50",
+            "status": "passed",
+            "start_ms": 5000.0,
+            "at_ms": 5000.0,
+            "end_ms": 5000.0,
+            "code": null,
+            "failure": null
+          }
+        ],
+        "series": [],
+        "lines": [],
+        "findings": [],
+        "limits": {
+          "points_per_series": 100000,
+          "points_total": 1000000,
+          "dropped": []
+        }
+      },
+      "expected": {
+        "identical": false,
+        "variables_total": 0,
+        "scenario_failure_diff": null,
+        "step_diffs": [
+          {
+            "index": 1,
+            "change": "changed",
+            "kind": "set",
+            "before_kind": "set",
+            "text": "set Pump.ecu.bus.Hydraulics_CAN.rx = false",
+            "before_text": "set Operator.operator.lever_demand = 0",
+            "after_text": "set Pump.ecu.bus.Hydraulics_CAN.rx = false",
+            "before_status": "passed",
+            "after_status": "passed",
+            "before_at_ms": 2500.0,
+            "after_at_ms": 2500.0,
+            "before_code": null,
+            "after_code": null,
+            "before_failure_write": null,
+            "after_failure_write": null,
+            "before_failure_write_variable": null,
+            "after_failure_write_variable": null,
+            "condition_diffs": [],
+            "write_diffs": [],
+            "can_evidence_diff": null
+          },
+          {
+            "index": 2,
+            "change": "removed",
+            "kind": "set",
+            "before_kind": "set",
+            "text": "set Aux.valve = false",
+            "before_text": "set Aux.valve = false",
+            "after_text": null,
+            "before_status": "passed",
+            "after_status": null,
+            "before_at_ms": 4000.0,
+            "after_at_ms": null,
+            "before_code": null,
+            "after_code": null,
+            "before_failure_write": null,
+            "after_failure_write": null,
+            "before_failure_write_variable": null,
+            "after_failure_write_variable": null,
+            "condition_diffs": [],
+            "write_diffs": [],
+            "can_evidence_diff": null
+          },
+          {
+            "index": 3,
+            "change": "added",
+            "kind": "expect",
+            "before_kind": null,
+            "text": "expect Pump.pressure ge 50",
+            "before_text": null,
+            "after_text": "expect Pump.pressure ge 50",
+            "before_status": null,
+            "after_status": "passed",
+            "before_at_ms": null,
+            "after_at_ms": 5000.0,
+            "before_code": null,
+            "after_code": null,
+            "before_failure_write": null,
+            "after_failure_write": null,
+            "before_failure_write_variable": null,
+            "after_failure_write_variable": null,
+            "condition_diffs": [],
+            "write_diffs": [],
+            "can_evidence_diff": null
           }
         ]
       }
