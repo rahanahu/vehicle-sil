@@ -97,7 +97,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 | `once` | `within_ms` つきの `expect`、`wait_until`、`expect_can` | `from_ms` の値と、その後のサンプル（`expect_can` では `[from_ms, to_ms]` に観測された CAN/J1939 メッセージ。`watch.conditions` は空で、デコード済み信号の期待値は `can_evidence` に入る）。成り立った時刻は手順の `at_ms` | 待つ上限 |
 | `during` | `ramp` と `wave` の横の `expect` | 時刻が `from_ms` から `to_ms` までのサンプルだけ | 終わりの値が ECU に入るステップ（手順の `end_ms` より後のことがある。[scenario.md](scenario.md) の「動かしている間ずっと確認する」） |
 
-- `watch.conditions[]` は変数ごとで、`variable` と `compare[]`（`op` は `eq`、`ne`、`ge`、`le`、`gt`、`lt`、`near`。`value`（変数間比較のときは `value: null` と `"variable": "<participant>.<名前>"`）。`near` には `tolerance`。ほかの `op` では `tolerance` は `null`）です。
+- `watch.conditions[]` は変数ごとで、`variable`、`compare[]`（`op` は `eq`、`ne`、`ge`、`le`、`gt`、`lt`、`near`。`value`（変数間比較のときは `value: null` と `"variable": "<participant>.<名前>"`）。`near` には `tolerance`。ほかの `op` では `tolerance` は `null`。状態単独条件では空配列 `[]`）、および任意の `availability`（`"active" | "inactive" | "unknown"`。条件が `availability` を指定しているときのみ出力）です。
 - シナリオが届かなかった手順（`not_run`）の `from_ms` と `to_ms` は `null` です。
 
 失敗した手順の `failure` は、`run --json` の `steps[].failure` と揃えた形で失敗の中身を持ちます（ほかの手順では `null`。人向けの文は `message`）。
@@ -126,7 +126,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 }
 ```
 
-- `conditions[]` は、成り立たなかった条件の全部です。`condition` は `watch.conditions[]` の添字（0 から）、`variable` は読んだ変数、`expected` は期待比較の配列（`watch.conditions[].compare[]` と同じ形）、`actual` と `sample_ms` は、そのときの値と、その値のサンプルの時刻です。値がまだなかった条件、非有限値だった条件、`during` の区間にサンプルが 1 つもなかった条件では、`actual` と `sample_ms` はどちらも `null` です。その条件の変数間比較が失敗したときは、`compared` に右辺の変数（`{ "variable", "value", "sample_ms" }`。右辺のサンプルが未着・非有限・`during` 区間内で未着のときは `value` と `sample_ms` が `null`）を並べます。
+- `conditions[]` は、成り立たなかった条件の全部です。`condition` は `watch.conditions[]` の添字（0 から）、`variable` は読んだ変数、`expected` は期待比較の配列（`watch.conditions[].compare[]` と同じ形。状態単独条件では空配列 `[]`）、`actual` と `sample_ms` は、そのときの値と、その値のサンプルの時刻です。値がまだなかった条件、非有限値だった条件、`during` の区間にサンプルが 1 つもなかった条件では、`actual` と `sample_ms` はどちらも `null` です。その条件の変数間比較が失敗したときは、`compared` に右辺の変数（`{ "variable", "value", "sample_ms" }`。右辺のサンプルが未着・非有限・`during` 区間内で未着のときは `value` と `sample_ms` が `null`）を並べます。条件が `availability` を指定しているときは、5 つの追加フィールドが一括出力されます（指定のない条件では省略）：`expected_availability`（`"active" | "inactive" | "unknown"`）、`actual_availability`（`"active" | "inactive" | "unknown" | null`）、`availability_ms`（`number | null`、最後に完全な状態報告を受信した時刻）、`availability_since_ms`（`number | null`、`actual_availability` への遷移を観測した時刻）、`availability_reason`（`"mismatch" | "not_reported" | "no_sample_yet" | "no_sample_in_window" | "no_value_since_availability" | "disconnected" | null`。`null` は左辺の利用状態と同時観測の両方が成立し値比較のみが不成立だった場合に限ります）。
 - `writes[]` と `write` は、失敗した書き込みです（下）。書き込みの失敗でない手順では、`writes[]` は空で、`write` は `null` です。
 
 書き込みで失敗した手順では、`writes[]` に、シナリオがその時刻に一緒に送った書き込みが全部入ります。次の例では、1 つの `set` が participant `Body` の 2 つの変数を書き、2 つ目を ECU の setter が断りました。
@@ -272,6 +272,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 - 点は 1 行に 1 つです。時刻は戻りません。同じ時刻の点が続くことがあり（`ramp` の終わりと次の `set`）、順は送った順です。
 - 値は、bool が `true` と `false`、enum が項目の値（名前は `variables[].items`）、数にならない real が `null` です。
 - サンプルは「ステップの終わりの値、時刻はステップの始まり」です（[scenario.md](scenario.md) の「値の見え方」）。`sampled` の値は、点から次の点まで（最後の点は `last_ms` まで）続くものとして読みます。
+- **I/O 利用状態の列（`series[].availability`）**: スキップされない `availability` 条件で 1 回以上参照された変数の `source: "sampled"` 系列にのみ出力されます（シナリオが `availability` を使わない場合は省略）。要素は `{ "at_ms": <数値>, "state": "active" | "inactive" | "unknown" | null }` の `at_ms` 昇順配列（連続する同一状態は重複除去）で、`[0, recorded_to_ms]` における区分的定数の有効状態を表します。`"unknown"` は ECU が明示的に `Availability::Unknown` を報告した区間であり、`null` は観測不能区間—初回報告前（`t < availability[0].at_ms` または空配列 `[]`）、Control Peer 切断後（`{ "at_ms": t_disc, "state": null }`、`--record-after-fail-ms` 中の切断を含む）、および `limits.availability_dropped` で古い遷移を捨てた区間—を表します。有効状態は `series.last_ms` で切れず、各要素の `at_ms` から次の要素または `recorded_to_ms` まで持続します。
 - `changes` の「変わった」は、書いた文字が違うことです（`0` と `-0` は別、`null` が続けば同じ）。
 - `written` の系列の `not_applied_from` が `null` でなければ、その添字（0 から）の点から後ろは、送ったが、ECU に入ったことがわかっていません。値が変わったように描かないでください。次の 2 つです。
   - 失敗した手順の書き込みのうち、`applied` が `false` か `null` のものの点（`failed.writes[]` のその要素の `point`）と、その後ろ。エージェントがすぐ断ったときも、ECU がステップで断ったときも付きます。同じ `set`（または同じ時刻の `dither` の書き込み）の中で ECU に入った書き込み（`applied: true`）には付きません。
@@ -515,6 +516,15 @@ Run に 1 件以上の CAN 選択通信障害ルールが宣言されている�
   | `dropped_before_ms` | 捨てる対象の点（`sampled` は全部、`written` は `ramp` と `wave` の点）のうち、残ったいちばん古いものの時刻 |
 
 - **`dropped_from_ms` から `dropped_before_ms` の手前までは、値が欠けています。** 描く道具は、この区間をまたいで点をつながないでください。`written` の系列では、`set` の点がこの区間の中や前に残ります（その時刻に送った値としては正しい）が、その点から `dropped_before_ms` までの間の `ramp` と `wave` の値はありません。
+- シナリオが `availability` 条件を使うとき、`limits` には `availability_per_series`（100,000）、`availability_total`（1,000,000）、`availability_dropped[]`（破棄がなければ空）も入ります（値の点数上限とは独立です）。全体の状態遷移上限を超えたときは、保持件数の多い系列から古い遷移を捨てます。
+
+  | `availability_dropped[]` のキー | 値 |
+  |---|---|
+  | `variable` | 状態遷移を捨てた変数 |
+  | `dropped` | 古い側から捨てた状態遷移の数 |
+  | `dropped_from_ms` | 捨てた遷移のうち最も古い仮想時刻（`dropped` が 0 のときは `null`） |
+  | `dropped_before_ms` | 残った遷移のうち最も古い仮想時刻（残りが 0 件のときは `null`、`[dropped_from_ms, recorded_to_ms]` 全域が観測不能であることを表す） |
+
 - `--record-events` / `"record_events"` が有効なとき、`limits` には `events_per_participant`（2,000）、`events_total`（5,000）、`events_dropped[]`（破棄がなければ空）も入ります。イベントの全体上限を超えたときは、保持件数の多い participant から古いイベントを捨てます。
 
   | `events_dropped[]` のキー | 値 |

@@ -51,6 +51,8 @@ void ScenarioEngine::finish_failing_tail(SimTime to)
     phase_ = Phase::Over;
     samples_.clear();
     samples_.resize(scenario_.participants.size());
+    availabilities_.clear();
+    availabilities_.resize(scenario_.participants.size());
     disconnects_.clear();
     disconnects_.resize(scenario_.participants.size());
     extra_samples_.clear();
@@ -59,6 +61,8 @@ void ScenarioEngine::finish_failing_tail(SimTime to)
     can_watches_.clear();
     left_.clear();
     extra_left_.clear();
+    avail_left_.clear();
+    disconnect_left_.clear();
     if (record_ != nullptr && !record_closed_)
     {
         record_closed_ = true;
@@ -140,9 +144,100 @@ void ScenarioEngine::close_record()
             }
             detail::record_extra_participant_sample(extra_variables_, *record_, ep, sample->time, *sample);
         }
+        if (uses_availability_ && (!avail_left_.empty() || !disconnect_left_.empty()))
+        {
+            struct LeftAvailEvent
+            {
+                SimTime time{};
+                bool is_disconnect = false;
+                std::size_t participant = 0;
+                std::shared_ptr<const control::AvailabilitySnapshot> snapshot{};
+            };
+            std::vector<LeftAvailEvent> events;
+            events.reserve(avail_left_.size() + disconnect_left_.size());
+            for (const auto& [participant, snap] : avail_left_)
+            {
+                if (snap && snap->time <= to && snap->time < now_)
+                {
+                    events.push_back(LeftAvailEvent{snap->time, false, participant, snap});
+                }
+            }
+            for (const auto& [participant, t_disc] : disconnect_left_)
+            {
+                if (t_disc <= to && t_disc < now_)
+                {
+                    events.push_back(LeftAvailEvent{t_disc, true, participant, {}});
+                }
+            }
+            std::stable_sort(events.begin(), events.end(), [](const LeftAvailEvent& a, const LeftAvailEvent& b) {
+                if (a.time != b.time)
+                {
+                    return a.time < b.time;
+                }
+                if (a.is_disconnect != b.is_disconnect)
+                {
+                    return !a.is_disconnect && b.is_disconnect;
+                }
+                return a.participant < b.participant;
+            });
+            for (const LeftAvailEvent& ev : events)
+            {
+                if (ev.is_disconnect)
+                {
+                    for (std::size_t v = 0; v < variables_.size(); ++v)
+                    {
+                        Variable& variable = variables_[v];
+                        if (scenario_.variables[v].participant != ev.participant)
+                        {
+                            continue;
+                        }
+                        const bool clearValue = !variable.value_time || *variable.value_time <= ev.time;
+                        const bool clearAvail = !variable.availability_time || *variable.availability_time <= ev.time;
+                        if (clearValue && clearAvail)
+                        {
+                            variable.value.reset();
+                            variable.value_time.reset();
+                            if (variable.observed_availability.has_value())
+                            {
+                                variable.observed_availability.reset();
+                                record_->availability(v, ev.time, std::nullopt);
+                            }
+                            variable.availability_time.reset();
+                            variable.availability_since_time.reset();
+                            if (!variable.disconnected_at || ev.time > *variable.disconnected_at)
+                            {
+                                variable.disconnected_at = ev.time;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (std::size_t v = 0; v < variables_.size(); ++v)
+                    {
+                        Variable& variable = variables_[v];
+                        if (scenario_.variables[v].participant == ev.participant &&
+                            variable.availability_supported && variable.index &&
+                            *variable.index < ev.snapshot->states.size())
+                        {
+                            if (!variable.disconnected_at || ev.time > *variable.disconnected_at)
+                            {
+                                variable.disconnected_at.reset();
+                                const control::Availability st = ev.snapshot->states[*variable.index];
+                                variable.observed_availability = st;
+                                variable.availability_time = ev.time;
+                                record_->availability(v, ev.time, st);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     left_.clear();
     extra_left_.clear();
+    avail_left_.clear();
+    disconnect_left_.clear();
     record_->close(to);
 }
 
@@ -169,12 +264,20 @@ void ScenarioEngine::record_tail_sample(std::size_t participant, bool extra_only
 
 void ScenarioEngine::observe_tail(std::optional<SimTime> before_exclusive, SimTime max_inclusive)
 {
+    enum class TailKind : std::uint8_t
+    {
+        Sample = 0,
+        ExtraSample = 1,
+        Availability = 2,
+        Disconnect = 3,
+    };
     struct Taken
     {
         SimTime time;
-        bool extra_only;
+        TailKind kind;
         std::size_t participant;
-        std::shared_ptr<const control::Snapshot> sample;
+        std::shared_ptr<const control::Snapshot> sample{};
+        std::shared_ptr<const control::AvailabilitySnapshot> availability{};
     };
     const auto eligible = [before_exclusive](SimTime t) { return !before_exclusive || t < *before_exclusive; };
     std::vector<Taken> batch;
@@ -182,7 +285,7 @@ void ScenarioEngine::observe_tail(std::optional<SimTime> before_exclusive, SimTi
     {
         while (!samples_[i].empty() && eligible(samples_[i].front()->time))
         {
-            batch.push_back(Taken{samples_[i].front()->time, false, i, std::move(samples_[i].front())});
+            batch.push_back(Taken{samples_[i].front()->time, TailKind::Sample, i, std::move(samples_[i].front()), {}});
             samples_[i].pop_front();
         }
     }
@@ -190,8 +293,29 @@ void ScenarioEngine::observe_tail(std::optional<SimTime> before_exclusive, SimTi
     {
         while (!extra_samples_[i].empty() && eligible(extra_samples_[i].front()->time))
         {
-            batch.push_back(Taken{extra_samples_[i].front()->time, true, i, std::move(extra_samples_[i].front())});
+            batch.push_back(Taken{extra_samples_[i].front()->time, TailKind::ExtraSample, i,
+                                  std::move(extra_samples_[i].front()), {}});
             extra_samples_[i].pop_front();
+        }
+    }
+    if (uses_availability_)
+    {
+        for (std::size_t i = 0; i < availabilities_.size(); ++i)
+        {
+            while (!availabilities_[i].empty() && eligible(availabilities_[i].front()->time))
+            {
+                batch.push_back(Taken{availabilities_[i].front()->time, TailKind::Availability, i, {},
+                                      std::move(availabilities_[i].front())});
+                availabilities_[i].pop_front();
+            }
+        }
+        for (std::size_t i = 0; i < disconnects_.size(); ++i)
+        {
+            while (!disconnects_[i].empty() && eligible(disconnects_[i].front()))
+            {
+                batch.push_back(Taken{disconnects_[i].front(), TailKind::Disconnect, i, {}, {}});
+                disconnects_[i].pop_front();
+            }
         }
     }
     if (record_ == nullptr || batch.empty())
@@ -203,15 +327,93 @@ void ScenarioEngine::observe_tail(std::optional<SimTime> before_exclusive, SimTi
         {
             return a.time < b.time;
         }
-        if (a.extra_only != b.extra_only)
+        if (a.kind != b.kind)
         {
-            return !a.extra_only && b.extra_only;
+            return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
         }
         return a.participant < b.participant;
     });
     for (const Taken& taken : batch)
     {
-        record_tail_sample(taken.participant, taken.extra_only, *taken.sample, max_inclusive);
+        if (taken.kind == TailKind::Sample)
+        {
+            record_tail_sample(taken.participant, false, *taken.sample, max_inclusive);
+        }
+        else if (taken.kind == TailKind::ExtraSample)
+        {
+            record_tail_sample(taken.participant, true, *taken.sample, max_inclusive);
+        }
+        else if (taken.kind == TailKind::Availability)
+        {
+            if (taken.time > max_inclusive)
+            {
+                continue;
+            }
+            const control::AvailabilitySnapshot& snap = *taken.availability;
+            bool recordedAny = false;
+            for (std::size_t v = 0; v < variables_.size(); ++v)
+            {
+                Variable& variable = variables_[v];
+                if (scenario_.variables[v].participant == taken.participant && variable.availability_supported &&
+                    variable.index && *variable.index < snap.states.size())
+                {
+                    if (!variable.disconnected_at || taken.time > *variable.disconnected_at)
+                    {
+                        variable.disconnected_at.reset();
+                        const control::Availability st = snap.states[*variable.index];
+                        variable.observed_availability = st;
+                        variable.availability_time = taken.time;
+                        record_->availability(v, taken.time, st);
+                        recordedAny = true;
+                    }
+                }
+            }
+            if (recordedAny)
+            {
+                tail_last_seen_ = tail_last_seen_ ? std::max(*tail_last_seen_, taken.time) : taken.time;
+                last_seen_ = last_seen_ ? std::max(*last_seen_, taken.time) : taken.time;
+            }
+        }
+        else if (taken.kind == TailKind::Disconnect)
+        {
+            if (taken.time > max_inclusive)
+            {
+                continue;
+            }
+            bool recordedAny = false;
+            for (std::size_t v = 0; v < variables_.size(); ++v)
+            {
+                Variable& variable = variables_[v];
+                if (scenario_.variables[v].participant != taken.participant)
+                {
+                    continue;
+                }
+                const bool clearValue = !variable.value_time || *variable.value_time <= taken.time;
+                const bool clearAvail = !variable.availability_time || *variable.availability_time <= taken.time;
+                if (clearValue && clearAvail)
+                {
+                    variable.value.reset();
+                    variable.value_time.reset();
+                    if (variable.observed_availability.has_value())
+                    {
+                        variable.observed_availability.reset();
+                        record_->availability(v, taken.time, std::nullopt);
+                        recordedAny = true;
+                    }
+                    variable.availability_time.reset();
+                    variable.availability_since_time.reset();
+                    if (!variable.disconnected_at || taken.time > *variable.disconnected_at)
+                    {
+                        variable.disconnected_at = taken.time;
+                    }
+                }
+            }
+            if (recordedAny)
+            {
+                tail_last_seen_ = tail_last_seen_ ? std::max(*tail_last_seen_, taken.time) : taken.time;
+                last_seen_ = last_seen_ ? std::max(*last_seen_, taken.time) : taken.time;
+            }
+        }
     }
 }
 

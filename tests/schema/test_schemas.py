@@ -1110,6 +1110,35 @@ SCENARIO_SAMPLES = [
      S + "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF01 }, match: first }\n", "check only"),
     ("expect_can unknown network",
      S + "  - within_ms: 50\n    expect_can: { network: MissingCAN, j1939: { pgn: 0xEF00 }, match: first }\n", "check only"),
+    ("availability pure, compound, and parameterized on absent variable",
+     "vehicle_sil_scenario: 2\nparams: { expected_avail: active }\nsteps:\n" + SET +
+     "  - expect: { Engine.engine.turbo: { availability: active } }\n"
+     "  - expect: { Engine.engine.turbo: { availability: inactive, near: 0.8, tolerance: 0.05 } }\n"
+     "  - expect: { Engine.engine.turbo: { availability: unknown, ge: 0, le: 1 } }\n"
+     "  - wait_until: { Engine.engine.turbo: { availability: \"${expected_avail}\" } }\n    timeout_ms: 100\n"
+     "  - expect: { Engine.engine.turbo: { eq: { variable: Engine.engine.speed }, availability: active } }\n",
+     "valid"),
+    ("availability on non-reporting variable",
+     S + "  - expect: { Engine.engine.speed: { availability: active } }\n", "check only"),
+    ("availability on built-in variable",
+     S + "  - expect: { Engine.ecu.connected: { availability: active } }\n", "check only"),
+    ("availability parameter expanding to invalid word",
+     "vehicle_sil_scenario: 2\nparams: { expected_avail: ready }\nsteps:\n" + SET +
+     "  - expect: { Engine.engine.speed: { availability: \"${expected_avail}\" } }\n", "check only"),
+    ("availability with invalid word",
+     S + "  - expect: { Engine.engine.speed: { availability: ready } }\n", "invalid"),
+    ("availability with YAML 1.1 boolean word",
+     S + "  - expect: { Engine.engine.speed: { availability: on } }\n", "invalid"),
+    ("availability with boolean",
+     S + "  - expect: { Engine.engine.speed: { availability: true } }\n", "invalid"),
+    ("availability with number",
+     S + "  - expect: { Engine.engine.speed: { availability: 1 } }\n", "invalid"),
+    ("availability mixed with direct variable shorthand",
+     S + "  - expect: { Dashboard.dashboard.engine_speed: { variable: Engine.engine.speed, availability: active } }\n", "invalid"),
+    ("availability with near without tolerance",
+     S + "  - expect: { Engine.engine.speed: { availability: active, near: 5 } }\n", "invalid"),
+    ("availability with tolerance without near",
+     S + "  - expect: { Engine.engine.speed: { availability: active, tolerance: 1 } }\n", "invalid"),
 ]
 
 T = "vehicle_sil_scenario_template: 2\n"
@@ -1177,6 +1206,11 @@ TEMPLATE_SAMPLES = [
      "valid"),
     ("top-level codecs not allowed in template",
      T + "codecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n" + SET, "invalid"),
+    ("availability condition in template",
+     T + "parameters:\n  avail: { type: string, default: active }\nsteps:\n" + SET +
+     "  - expect: { Engine.engine.turbo: { availability: \"${avail}\", near: 0.5, tolerance: 0.1 } }\n", "valid"),
+    ("availability with invalid word in template",
+     T + "steps:\n  - expect: { Engine.engine.speed: { availability: bogus } }\n", "invalid"),
 ]
 
 

@@ -235,6 +235,10 @@ void write_watch(JsonWriter& w, const scenario::Scenario& scenario, const scenar
         w.begin_array("compare");
         write_compare_items(w, scenario, condition);
         w.end_array();
+        if (condition.availability)
+        {
+            w.string("availability", scenario::availability_name(*condition.availability));
+        }
         w.end_object();
     }
     w.end_array();
@@ -282,6 +286,28 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
                     w.end_object();
                 }
                 w.end_array();
+            }
+            if (c.expected_availability)
+            {
+                w.string("expected_availability", scenario::availability_name(*c.expected_availability));
+                if (c.actual_availability)
+                {
+                    w.string("actual_availability", scenario::availability_name(*c.actual_availability));
+                }
+                else
+                {
+                    w.null("actual_availability");
+                }
+                write_ms(w, "availability_ms", c.availability_ms);
+                write_ms(w, "availability_since_ms", c.availability_since_ms);
+                if (c.availability_reason)
+                {
+                    w.string("availability_reason", scenario::availability_reason_name(*c.availability_reason));
+                }
+                else
+                {
+                    w.null("availability_reason");
+                }
             }
             w.end_object();
         }
@@ -342,6 +368,28 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
                     w.end_object();
                 }
                 w.end_array();
+            }
+            if (c.expected_availability)
+            {
+                w.string("expected_availability", scenario::availability_name(*c.expected_availability));
+                if (c.actual_availability)
+                {
+                    w.string("actual_availability", scenario::availability_name(*c.actual_availability));
+                }
+                else
+                {
+                    w.null("actual_availability");
+                }
+                write_ms(w, "availability_ms", c.availability_ms);
+                write_ms(w, "availability_since_ms", c.availability_since_ms);
+                if (c.availability_reason)
+                {
+                    w.string("availability_reason", scenario::availability_reason_name(*c.availability_reason));
+                }
+                else
+                {
+                    w.null("availability_reason");
+                }
             }
             w.end_object();
         }
@@ -498,6 +546,25 @@ void write_series(JsonWriter& w, const TimelineInput& input)
                 }
             }
             w.end_array();
+            if (series.sampled && series.availability_watched)
+            {
+                w.begin_array("availability");
+                for (const scenario::TimelineRecord::AvailabilityPoint& pt : series.availability)
+                {
+                    w.begin_object();
+                    write_ms(w, "at_ms", pt.at);
+                    if (pt.state)
+                    {
+                        w.string("state", scenario::availability_name(*pt.state));
+                    }
+                    else
+                    {
+                        w.null("state");
+                    }
+                    w.end_object();
+                }
+                w.end_array();
+            }
             w.end_object();
         }
     }
@@ -1103,7 +1170,8 @@ void extract_gate_faults_from_series(const TimelineInput& input, const scenario:
     }
 }
 
-void write_limits(JsonWriter& w, const TimelineInput& input, bool include_events, bool include_can)
+void write_limits(JsonWriter& w, const TimelineInput& input, bool include_events, bool include_can,
+                  bool include_availability)
 {
     const scenario::TimelineLimits limits = input.record != nullptr ? input.record->limits() : scenario::TimelineLimits{};
     w.begin_object("limits");
@@ -1127,6 +1195,28 @@ void write_limits(JsonWriter& w, const TimelineInput& input, bool include_events
         }
     }
     w.end_array();
+    if (include_availability)
+    {
+        w.integer("availability_per_series", static_cast<std::int64_t>(limits.availability_per_series));
+        w.integer("availability_total", static_cast<std::int64_t>(limits.availability_total));
+        w.begin_array("availability_dropped");
+        if (input.record != nullptr)
+        {
+            for (const scenario::TimelineRecord::Series& series : input.record->series())
+            {
+                if (series.availability_dropped > 0)
+                {
+                    w.begin_object();
+                    w.string("variable", variable_text(input, series.variable));
+                    w.integer("dropped", static_cast<std::int64_t>(series.availability_dropped));
+                    write_ms(w, "dropped_from_ms", series.availability_dropped_from);
+                    write_ms(w, "dropped_before_ms", series.availability_dropped_before);
+                    w.end_object();
+                }
+            }
+        }
+        w.end_array();
+    }
     if (include_events)
     {
         w.integer("events_per_participant", static_cast<std::int64_t>(limits.events_per_participant));
@@ -1328,6 +1418,8 @@ std::string format_timeline_json(const TimelineInput& input)
     w.end_array();
     const bool include_events = input.record_events || (input.record != nullptr && input.record->events_enabled());
     const bool include_can = input.record_can || (input.record != nullptr && input.record->can_enabled());
+    const bool include_availability = (input.scenario != nullptr && input.scenario->uses_availability()) ||
+                                      (input.record != nullptr && input.record->uses_availability());
     write_series(w, input);
     write_lines(w, input);
     if (include_events)
@@ -1384,7 +1476,7 @@ std::string format_timeline_json(const TimelineInput& input)
         w.end_object();
     }
     w.end_array();
-    write_limits(w, input, include_events, include_can);
+    write_limits(w, input, include_events, include_can, include_availability);
     if (include_can && input.can_log != nullptr)
     {
         const can_log::CanSummaryResult summary = input.can_log->summary();

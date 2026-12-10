@@ -17,6 +17,21 @@ RunSamples::~RunSamples()
     untap();
 }
 
+void RunSamples::switch_incarnation_locked(Kept& kept, const std::string& incarnation)
+{
+    if (kept.incarnation != incarnation)
+    {
+        // Another process: its counters and histories begin again.
+        kept.incarnation = incarnation;
+        ++kept.incarnations;
+        kept.latest.clear();
+        kept.prev.reset();
+        kept.curr.reset();
+        kept.avail_history.clear();
+        kept.last_step_time = SimTime{};
+    }
+}
+
 void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_events)
 {
     hub_ = &hub;
@@ -35,14 +50,10 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         const SimTime controller = now_();
         const std::lock_guard lock(mutex_);
         Kept& kept = kept_[i];
-        if (kept.incarnation != incarnation)
+        switch_incarnation_locked(kept, incarnation);
+        if (sample)
         {
-            // Another process: its counters began again.
-            kept.incarnation = incarnation;
-            ++kept.incarnations;
-            kept.latest.clear();
-            kept.prev.reset();
-            kept.curr.reset();
+            kept.last_step_time = std::max(kept.last_step_time, sample->time);
         }
         kept.latest.put(sample, controller, step_);
         if (keep_history_ && sample)
@@ -66,6 +77,51 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             recorder_queue_.emplace_back(i, sample);
         }
     });
+    hub.set_availability_tap([this](const std::string& participant, const std::string& incarnation,
+                                    const std::shared_ptr<const control::AvailabilitySnapshot>& snapshot) {
+        const auto name = std::find(names_.begin(), names_.end(), participant);
+        if (name == names_.end() || !snapshot)
+        {
+            return;
+        }
+        const auto i = static_cast<std::size_t>(name - names_.begin());
+        const SimTime controller = now_();
+        const std::lock_guard lock(mutex_);
+        Kept& kept = kept_[i];
+        switch_incarnation_locked(kept, incarnation);
+        kept.last_step_time = std::max(kept.last_step_time, snapshot->time);
+        if (keep_history_)
+        {
+            if (!kept.avail_history.empty() && kept.avail_history.back()->time == snapshot->time)
+            {
+                kept.avail_history.back() = snapshot;
+            }
+            else if (kept.avail_history.empty() || snapshot->time > kept.avail_history.back()->time)
+            {
+                kept.avail_history.push_back(snapshot);
+            }
+            const SimTime prune_cutoff = controller - step_;
+            while (kept.avail_history.size() >= 2 && kept.avail_history[1]->time < prune_cutoff)
+            {
+                kept.avail_history.pop_front();
+            }
+            // Bound ahead elements (time >= controller) to TrafficLatest::kMaxAhead while protecting
+            // the latest < controller seed so paused asynchronous peers cannot grow memory unboundedly.
+            std::size_t first_ahead = 0;
+            while (first_ahead < kept.avail_history.size() && kept.avail_history[first_ahead]->time < controller)
+            {
+                ++first_ahead;
+            }
+            while (kept.avail_history.size() - first_ahead > TrafficLatest::kMaxAhead)
+            {
+                kept.avail_history.erase(kept.avail_history.begin() + static_cast<std::ptrdiff_t>(first_ahead));
+            }
+        }
+        if (scenario_availability_ && !scenario_.empty() && !scenario_[i].empty() && scenario_[i] == incarnation)
+        {
+            availability_queue_.emplace_back(i, snapshot);
+        }
+    });
     hub.set_disconnect_tap([this](const std::string& participant, const std::string& incarnation) {
         const auto name = std::find(names_.begin(), names_.end(), participant);
         if (name == names_.end())
@@ -75,16 +131,37 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         const auto i = static_cast<std::size_t>(name - names_.begin());
         // Stamp with controller virtual time (lock-free atomic read) before acquiring mutex_;
         // preserves Hub::mutex_ -> RunSamples::mutex_ lock ordering without calling back into Hub.
-        const SimTime at = now_();
+        const SimTime controller_now = now_();
         const std::lock_guard lock(mutex_);
-        if (keep_history_ && kept_[i].incarnation == incarnation)
+        SimTime at = controller_now;
+        if (kept_[i].incarnation == incarnation)
         {
-            kept_[i].prev.reset();
-            kept_[i].curr.reset();
+            at = std::max(controller_now, kept_[i].last_step_time);
+            if (keep_history_)
+            {
+                kept_[i].prev.reset();
+                kept_[i].curr.reset();
+                kept_[i].avail_history.clear();
+            }
         }
         if (!scenario_.empty() && !scenario_[i].empty() && scenario_[i] == incarnation)
         {
             disconnect_queue_.push_back(DisconnectEvent{i, at});
+        }
+    });
+    hub.set_reconnect_tap([this](const std::string& participant, const std::string& incarnation) {
+        const auto name = std::find(names_.begin(), names_.end(), participant);
+        if (name == names_.end())
+        {
+            return;
+        }
+        const auto i = static_cast<std::size_t>(name - names_.begin());
+        const std::lock_guard lock(mutex_);
+        if (kept_[i].incarnation == incarnation && keep_history_)
+        {
+            kept_[i].prev.reset();
+            kept_[i].curr.reset();
+            kept_[i].avail_history.clear();
         }
     });
     if (tap_events)
@@ -112,7 +189,9 @@ void RunSamples::untap()
     {
         tapped_ = false;
         hub_->set_values_tap({});
+        hub_->set_availability_tap({});
         hub_->set_disconnect_tap({});
+        hub_->set_reconnect_tap({});
     }
     if (events_tapped_)
     {
@@ -121,23 +200,32 @@ void RunSamples::untap()
     }
 }
 
-void RunSamples::scenario_begins(std::vector<std::string> incarnations)
+void RunSamples::scenario_begins(std::vector<std::string> incarnations, bool capture_availability)
 {
     incarnations.resize(names_.size());
     const std::lock_guard lock(mutex_);
     scenario_ = std::move(incarnations);
+    scenario_availability_ = capture_availability;
     scenario_queue_.clear();
+    availability_queue_.clear();
     disconnect_queue_.clear();
 }
 
 std::vector<std::shared_ptr<const control::Snapshot>> RunSamples::dynamic_scenario_begins(
-    std::vector<std::string> incarnations, SimTime p)
+    std::vector<std::string> incarnations, SimTime p,
+    std::vector<std::shared_ptr<const control::AvailabilitySnapshot>>* availability_seeds)
 {
     incarnations.resize(names_.size());
     std::vector<std::shared_ptr<const control::Snapshot>> seeds(names_.size());
+    if (availability_seeds != nullptr)
+    {
+        availability_seeds->assign(names_.size(), {});
+    }
     const std::lock_guard lock(mutex_);
     scenario_ = std::move(incarnations);
+    scenario_availability_ = availability_seeds != nullptr;
     scenario_queue_.clear();
+    availability_queue_.clear();
     disconnect_queue_.clear();
     for (std::size_t i = 0; i < names_.size(); ++i)
     {
@@ -165,6 +253,24 @@ std::vector<std::shared_ptr<const control::Snapshot>> RunSamples::dynamic_scenar
                 }
             }
         }
+        if (availability_seeds != nullptr)
+        {
+            for (const auto& snap : kept.avail_history)
+            {
+                if (!snap)
+                {
+                    continue;
+                }
+                if (snap->time < p)
+                {
+                    (*availability_seeds)[i] = snap;
+                }
+                else
+                {
+                    availability_queue_.emplace_back(i, snap);
+                }
+            }
+        }
     }
     return seeds;
 }
@@ -173,7 +279,9 @@ void RunSamples::scenario_ends()
 {
     const std::lock_guard lock(mutex_);
     scenario_.clear();
+    scenario_availability_ = false;
     scenario_queue_.clear();
+    availability_queue_.clear();
     disconnect_queue_.clear();
 }
 
@@ -214,11 +322,29 @@ std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> Ru
     return taken;
 }
 
+std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> RunSamples::take_availability()
+{
+    std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> taken;
+    const std::lock_guard lock(mutex_);
+    taken.swap(availability_queue_);
+    return taken;
+}
+
 std::vector<RunSamples::DisconnectEvent> RunSamples::take_disconnects()
 {
     std::vector<DisconnectEvent> taken;
     const std::lock_guard lock(mutex_);
     taken.swap(disconnect_queue_);
+    return taken;
+}
+
+RunSamples::ScenarioEvents RunSamples::take_scenario_events()
+{
+    ScenarioEvents taken;
+    const std::lock_guard lock(mutex_);
+    taken.samples.swap(scenario_queue_);
+    taken.availability.swap(availability_queue_);
+    taken.disconnects.swap(disconnect_queue_);
     return taken;
 }
 

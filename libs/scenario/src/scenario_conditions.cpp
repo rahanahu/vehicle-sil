@@ -164,7 +164,7 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
             {
                 tolPart = &part;
             }
-            else if (compare_of(key).has_value())
+            else if (compare_of(key).has_value() || key == "availability")
             {
                 opKeys.push_back(key);
             }
@@ -194,9 +194,11 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
         {
             if (emit_errors)
             {
+                const std::string exampleTail =
+                    opKeys.size() == 1 && opKeys[0] == "availability" ? "availability: active" : "...";
                 error_at("value", entry_node,
                          lhs_name + ": variable cannot be combined with " + config::detail::join(opKeys) +
-                             " in the same mapping: write { eq: { variable: " + shownVar + " }, ... }");
+                             " in the same mapping: write { eq: { variable: " + shownVar + " }, " + exampleTail + " }");
             }
             entry.valid = false;
         }
@@ -245,6 +247,13 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
             entry.tolerance_line = part.location.line;
             continue;
         }
+        if (key == "availability")
+        {
+            entry.value_nodes.push_back(&part);
+            entry.availability_node = &part;
+            entry.availability_line = part.location.line;
+            continue;
+        }
         if (!op)
         {
             entry.value_nodes.push_back(&part);
@@ -256,11 +265,11 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
                              lhs_name + ": unknown key '" + key +
                                  "': did you mean 'variable'? (write { variable: <participant>.<variable> }, or use "
                                  "one of the keys here: " +
-                                 config::detail::join(kCompareKeys) + ")");
+                                 config::detail::join(kConditionMapKeys) + ")");
                 }
                 else
                 {
-                    unknown_key(partEntry, lhs_name + ": ", kCompareKeys);
+                    unknown_key(partEntry, lhs_name + ": ", kConditionMapKeys);
                 }
             }
             entry.valid = false;
@@ -304,12 +313,12 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
         }
         entry.valid = false;
     }
-    if (entry.valid && entry.comparisons.empty())
+    if (entry.valid && entry.comparisons.empty() && entry.availability_node == nullptr)
     {
         if (emit_errors)
         {
             error_at("value", entry_node,
-                     lhs_name + ": nothing to compare with: give one of " + config::detail::join(kCompareKeys) +
+                     lhs_name + ": nothing to compare with: give one of " + config::detail::join(kConditionMapKeys) +
                          ", or the value itself");
         }
         entry.valid = false;
@@ -490,6 +499,83 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
             }
         }
 
+        if (parsed.availability_node != nullptr)
+        {
+            const YamlNode& availNode = *parsed.availability_node;
+            record_direct_param_usage(availNode, ParamType::String);
+            if (has_contract_error_at(availNode))
+            {
+                good = false;
+            }
+            else
+            {
+                std::string availText;
+                const bool isStr = plain_string(availNode, availText);
+                if (isStr && availText == "active")
+                {
+                    condition.availability = control::Availability::Active;
+                }
+                else if (isStr && availText == "inactive")
+                {
+                    condition.availability = control::Availability::Inactive;
+                }
+                else if (isStr && availText == "unknown")
+                {
+                    condition.availability = control::Availability::Unknown;
+                }
+                else
+                {
+                    static const std::vector<std::string> kAvailabilityValues = {"active", "inactive", "unknown"};
+                    const std::string guess = isStr ? config::detail::closest(availText, kAvailabilityValues) : std::string{};
+                    error_at("scenario-value", availNode,
+                             "availability of " + lhsText + " must be active, inactive, or unknown, not " +
+                                 shown_value(availNode) +
+                                 (guess.empty() ? std::string{} : ": did you mean '" + guess + "'?"));
+                    good = false;
+                }
+            }
+            if (condition.availability.has_value() && is_bound())
+            {
+                const CatalogParticipant* cp =
+                    *v < variables_.catalog_participants.size() ? variables_.catalog_participants[*v] : nullptr;
+                const control::VariableInfo* info = info_of(*v);
+                if (cp != nullptr && info != nullptr)
+                {
+                    const bool isBuiltin = *v < variables_.is_builtin.size() && variables_.is_builtin[*v];
+                    if (isBuiltin)
+                    {
+                        error_at("scenario-availability-unsupported", availNode,
+                                 lhsText + " is a built-in variable and does not report availability", cp->name);
+                        good = false;
+                    }
+                    else if (cp->wire_revision == 0)
+                    {
+                        error_at("scenario-availability-unsupported", availNode,
+                                 lhsText + ": participant '" + cp->name +
+                                     "' speaks control wire revision 0, which does not carry availability reports "
+                                     "(rebuild the executable with a newer vehicle-sil)",
+                                 cp->name);
+                        good = false;
+                    }
+                    else if (cp->describe_availability && !(info->reports_availability || info->availability.has_value()))
+                    {
+                        error_at("scenario-availability-unsupported", availNode,
+                                 lhsText + " does not report availability (VariableOptions::availability is not set)",
+                                 cp->name);
+                        good = false;
+                    }
+                    else if (!cp->describe_availability && !(info->reports_availability || info->availability.has_value()))
+                    {
+                        add(config::Severity::Note, "scenario-availability-unverified", availNode.location.line,
+                            lhsText + ": participant '" + cp->name +
+                                "' does not advertise \"describe-availability\" in --describe, so whether this "
+                                "variable reports availability will be checked at run time",
+                            cp->name, {}, availNode.location.column, availNode.path);
+                    }
+                }
+            }
+        }
+
         for (const UnboundComparison& cmp : parsed.comparisons)
         {
             const bool ordered = cmp.op != Compare::Eq && cmp.op != Compare::Ne;
@@ -590,6 +676,10 @@ std::string condition_text(const ScenarioVariable& var, const ScenarioCondition&
         out += std::string(first ? " " : ", ") + compare_name(c.op) + " " + rhs +
                (c.op == Compare::Near ? " (tolerance " + number_text(c.tolerance) + ")" : "");
         first = false;
+    }
+    if (condition.availability)
+    {
+        out += std::string(first ? " availability " : " with availability ") + availability_name(*condition.availability);
     }
     return out;
 }
