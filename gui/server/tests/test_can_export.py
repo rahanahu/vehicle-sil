@@ -11,7 +11,6 @@ from typing import Any
 
 import aiohttp
 import pytest
-from conftest import scaled, until_async
 from fake_runtime import FakeRuntime, in_process_gui
 from vehicle_sil_control.can_log import CAN_LOG_FORMAT_VERSION
 
@@ -630,7 +629,7 @@ def test_can_export_cancellation_closes_reader_off_loop_and_leaves_no_orphan(
 
         reader.close = tracked_close  # type: ignore[method-assign]
         started_ev.set()
-        assert release_ev.wait(timeout=scaled(5.0)), "test timed out waiting to release export worker"
+        assert release_ev.wait(timeout=5.0), "test timed out waiting to release export worker"
         return orig_export(reader, req, output_path)
 
     monkeypatch.setattr(run_manager_mod, "export_saved_can_log", slow_export)
@@ -643,29 +642,36 @@ def test_can_export_cancellation_closes_reader_off_loop_and_leaves_no_orphan(
                 "run-cancel",
                 frames=[(1_000_000, 0, 0x100, 0, b"\x01\x02")],
             )
+            cleanup_done = threading.Event()
+            orig_discard = env.server.runs.can_exports.discard_path
+
+            def tracked_discard(path: Path) -> None:
+                try:
+                    orig_discard(path)
+                finally:
+                    cleanup_done.set()
+
+            monkeypatch.setattr(env.server.runs.can_exports, "discard_path", tracked_discard)
             task = asyncio.create_task(
                 env.server.runs.create_can_export("run-cancel", CanExportCreateRequest())
             )
-            await asyncio.to_thread(started_ev.wait, scaled(5.0))
+            await asyncio.to_thread(started_ev.wait, 5.0)
             assert started_ev.is_set()
 
             # Cancel while worker is still blocked inside slow_export: event loop must unwind immediately
             # without waiting on reader.close().
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=scaled(1.0))
+                await asyncio.wait_for(task, timeout=1.0)
             assert close_thread_ids == []
 
-            # Let the worker finish writing staged_path; it must close reader on the worker thread
-            # and unlink staged_path rather than registering or leaving an orphan on disk.
+            # Let the worker finish writing staged_path; wait until discard_path() has actually returned
+            # on the worker thread before asserting the staging directory is empty.
             release_ev.set()
-            assert await asyncio.to_thread(worker_done_ev.wait, scaled(5.0))
-
-            async def _staged_unlinked() -> bool:
-                export_dir = env.server.runs.can_exports.directory
-                return export_dir is None or list(export_dir.iterdir()) == []
-
-            assert await until_async(_staged_unlinked)
+            assert await asyncio.to_thread(worker_done_ev.wait, 5.0)
+            assert await asyncio.to_thread(cleanup_done.wait, 5.0), (
+                "cancelled export worker did not call discard_path"
+            )
 
             assert close_thread_ids and close_thread_ids[0] != loop_thread_id
             export_dir = env.server.runs.can_exports.directory
