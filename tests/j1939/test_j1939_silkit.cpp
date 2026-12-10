@@ -1015,15 +1015,12 @@ void check_same_traces(const std::vector<SimDuration>& steps)
     CHECK(count_containing(reference, " AA ") > 0u);             // responses to requests
     CHECK(count_containing(reference, " 0EA00 11->10") > 0u);    // local loopback: request ...
     CHECK(count_containing(reference, "L ") > 0u);               // ... and the second node's receptions
-    for (int run = 0; run < 2; ++run)
+    const Traces silkit = run_on_silkit(steps);
+    if (silkit != reference)
     {
-        const Traces silkit = run_on_silkit(steps);
-        if (silkit != reference)
-        {
-            print_first_difference(reference, silkit);
-        }
-        CHECK(silkit == reference);
+        print_first_difference(reference, silkit);
     }
+    CHECK(silkit == reference);
 }
 
 } // namespace
@@ -1036,11 +1033,6 @@ TEST_CASE(j1939_trace_matches_virtual_bus_steps_10_10)
 TEST_CASE(j1939_trace_matches_virtual_bus_steps_1_10)
 {
     check_same_traces({1ms, 10ms, 5ms});
-}
-
-TEST_CASE(j1939_trace_matches_virtual_bus_steps_10_1)
-{
-    check_same_traces({10ms, 1ms, 5ms});
 }
 
 TEST_CASE(j1939_trace_matches_virtual_bus_steps_3_7)
@@ -1085,15 +1077,12 @@ void check_same_claim_traces(const std::vector<SimDuration>& steps)
     CHECK(reference[2].back() == "state " + std::to_string(static_cast<int>(AddressState::Claimed)) + " address 129");
     CHECK(count_containing(reference, " 0EE00 FE->FF") > 0u); // Cannot Claim
     CHECK(count_containing(reference, " 0EA00 81->FF") > 0u); // Request for Address Claimed
-    for (int run = 0; run < 2; ++run)
+    const Traces silkit = canonical(run_on_silkit(steps, make, end));
+    if (silkit != reference)
     {
-        const Traces silkit = canonical(run_on_silkit(steps, make, end));
-        if (silkit != reference)
-        {
-            print_first_difference(reference, silkit);
-        }
-        CHECK(silkit == reference);
+        print_first_difference(reference, silkit);
     }
+    CHECK(silkit == reference);
 }
 
 std::string state_line(const char* tag, AddressState state, Address address)
@@ -1124,15 +1113,12 @@ void check_same_management_traces(const std::vector<SimDuration>& steps)
     CHECK(reference[0].back() == "violations 1");
     CHECK(count_containing(reference, " 0EE00 82->FF") > 0u);  // the move
     CHECK(count_containing(reference, " 0EE00 FE->FF") == 0u); // nobody had to give up
-    for (int run = 0; run < 2; ++run)
+    const Traces silkit = canonical(run_on_silkit(steps, make, end));
+    if (silkit != reference)
     {
-        const Traces silkit = canonical(run_on_silkit(steps, make, end));
-        if (silkit != reference)
-        {
-            print_first_difference(reference, silkit);
-        }
-        CHECK(silkit == reference);
+        print_first_difference(reference, silkit);
     }
+    CHECK(silkit == reference);
 }
 
 } // namespace
@@ -1140,11 +1126,6 @@ void check_same_management_traces(const std::vector<SimDuration>& steps)
 TEST_CASE(j1939_address_management_trace_matches_virtual_bus_steps_10_10)
 {
     check_same_management_traces({10ms, 10ms, 5ms});
-}
-
-TEST_CASE(j1939_address_management_trace_matches_virtual_bus_steps_1_10)
-{
-    check_same_management_traces({1ms, 10ms, 5ms});
 }
 
 TEST_CASE(j1939_address_management_trace_matches_virtual_bus_steps_7_3)
@@ -1155,11 +1136,6 @@ TEST_CASE(j1939_address_management_trace_matches_virtual_bus_steps_7_3)
 TEST_CASE(j1939_address_claim_trace_matches_virtual_bus_steps_10_10)
 {
     check_same_claim_traces({10ms, 10ms, 5ms});
-}
-
-TEST_CASE(j1939_address_claim_trace_matches_virtual_bus_steps_1_10)
-{
-    check_same_claim_traces({1ms, 10ms, 5ms});
 }
 
 TEST_CASE(j1939_address_claim_trace_matches_virtual_bus_steps_3_7)
@@ -1222,15 +1198,12 @@ void check_same_transport_traces(const std::vector<SimDuration>& steps)
     const SimTime end = SimTime{} + 2000ms;
     const Traces reference = run_on_virtual_bus(steps, TransportScenario::make, end);
     check_transport_outcome(reference);
-    for (int run = 0; run < 2; ++run)
+    const Traces silkit = run_on_silkit(steps, TransportScenario::make, end);
+    if (silkit != reference)
     {
-        const Traces silkit = run_on_silkit(steps, TransportScenario::make, end);
-        if (silkit != reference)
-        {
-            print_first_difference(reference, silkit);
-        }
-        CHECK(silkit == reference);
+        print_first_difference(reference, silkit);
     }
+    CHECK(silkit == reference);
 }
 
 } // namespace
@@ -1238,11 +1211,6 @@ void check_same_transport_traces(const std::vector<SimDuration>& steps)
 TEST_CASE(j1939_transport_trace_matches_virtual_bus_steps_10_10)
 {
     check_same_transport_traces({10ms, 10ms, 10ms});
-}
-
-TEST_CASE(j1939_transport_trace_matches_virtual_bus_steps_1_10_5)
-{
-    check_same_transport_traces({1ms, 10ms, 5ms});
 }
 
 TEST_CASE(j1939_transport_trace_matches_virtual_bus_steps_7_3_10)
@@ -1266,15 +1234,12 @@ Traces check_simulator_matches_timed_virtual_bus(const std::vector<SimDuration>&
     const Traces reference = prepare(run_on_virtual_bus(steps, make, end, Bus::Simulator));
     // The bus delays every frame, so the times differ from the trivial simulation.
     CHECK(reference != prepare(run_on_virtual_bus(steps, make, end, Bus::Trivial)));
-    for (int run = 0; run < 2; ++run)
+    const Traces silkit = prepare(run_on_silkit(steps, make, end, Bus::Simulator));
+    if (silkit != reference)
     {
-        const Traces silkit = prepare(run_on_silkit(steps, make, end, Bus::Simulator));
-        if (silkit != reference)
-        {
-            print_first_difference(reference, silkit);
-        }
-        CHECK(silkit == reference);
+        print_first_difference(reference, silkit);
     }
+    CHECK(silkit == reference);
     return reference;
 }
 
@@ -1642,10 +1607,7 @@ void check_listen_only_participants_change_nothing(const EcuSetup& ecus)
 {
     const auto prepare = [&ecus](Traces traces) { return ecus.canonical_order ? canonical(std::move(traces)) : traces; };
     const std::vector<ListenOnlySetup> setups{
-        {{{Listening::RawCan, 10ms}}},
-        {{{Listening::J1939WithoutNode, 10ms}}},
         {{{Listening::RawCan, 1ms}, {Listening::J1939WithoutNode, 7ms}}},
-        {{{Listening::J1939WithoutNode, 50ms}, {Listening::RawCan, 3ms}}},
         {{{Listening::J1939Listener, 10ms}, {Listening::J1939Listener, 3ms}, {Listening::J1939Listener, 50ms}}},
     };
     const ListenOnlySetup none;

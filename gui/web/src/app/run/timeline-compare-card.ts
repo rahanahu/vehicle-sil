@@ -333,17 +333,97 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                             <code lang="en">{{
                               cd.afterVariable ?? cd.beforeVariable ?? '?'
                             }}</code>
-                            @if (formatExpected(cd.afterExpected ?? cd.beforeExpected); as exp) {
-                              <span class="mono" lang="en">({{ exp }})</span>
+                            @let exp = formatExpected(cd.afterExpected ?? cd.beforeExpected);
+                            @let expAv =
+                              cd.afterExpectedAvailability ?? cd.beforeExpectedAvailability;
+                            @if (exp || expAv) {
+                              <span class="mono" lang="en"
+                                >({{
+                                  exp && expAv
+                                    ? exp + ', availability ' + expAv
+                                    : exp
+                                      ? exp
+                                      : 'availability ' + expAv
+                                }})</span
+                              >
                             }
-                            <span class="mono">
-                              {{ formatScalar(cd.beforeActual) }} →
-                              {{ formatScalar(cd.afterActual) }}
-                            </span>
+                            @if (
+                              exp ||
+                              cd.beforeActual !== null ||
+                              cd.afterActual !== null ||
+                              cd.beforeSampleMs !== null ||
+                              cd.afterSampleMs !== null
+                            ) {
+                              <span class="mono">
+                                {{ formatScalar(cd.beforeActual) }} →
+                                {{ formatScalar(cd.afterActual) }}
+                              </span>
+                            }
                             @if (cd.beforeSampleMs !== null || cd.afterSampleMs !== null) {
                               <span class="mono">
                                 [{{ formatMs(cd.beforeSampleMs) }} →
                                 {{ formatMs(cd.afterSampleMs) }}]
+                              </span>
+                            }
+                            @if (
+                              cd.beforeExpectedAvailability !== null ||
+                              cd.afterExpectedAvailability !== null ||
+                              cd.beforeActualAvailability !== null ||
+                              cd.afterActualAvailability !== null ||
+                              cd.beforeAvailabilityMs !== null ||
+                              cd.afterAvailabilityMs !== null ||
+                              cd.beforeAvailabilitySinceMs !== null ||
+                              cd.afterAvailabilitySinceMs !== null ||
+                              cd.beforeAvailabilityReason !== null ||
+                              cd.afterAvailabilityReason !== null
+                            ) {
+                              <span
+                                class="mono"
+                                data-testid="compare-condition-availability"
+                                lang="en"
+                              >
+                                {{
+                                  'availability: ' +
+                                    (cd.beforeActualAvailability ?? '—') +
+                                    ' → ' +
+                                    (cd.afterActualAvailability ?? '—')
+                                }}
+                                @if (
+                                  cd.beforeAvailabilityMs !== null ||
+                                  cd.afterAvailabilityMs !== null
+                                ) {
+                                  {{
+                                    '[' +
+                                      formatMs(cd.beforeAvailabilityMs) +
+                                      ' → ' +
+                                      formatMs(cd.afterAvailabilityMs) +
+                                      ']'
+                                  }}
+                                }
+                                @if (
+                                  cd.beforeAvailabilitySinceMs !== null ||
+                                  cd.afterAvailabilitySinceMs !== null
+                                ) {
+                                  {{
+                                    '(since ' +
+                                      formatMs(cd.beforeAvailabilitySinceMs) +
+                                      ' → ' +
+                                      formatMs(cd.afterAvailabilitySinceMs) +
+                                      ')'
+                                  }}
+                                }
+                                @if (
+                                  cd.beforeAvailabilityReason !== null ||
+                                  cd.afterAvailabilityReason !== null
+                                ) {
+                                  {{
+                                    '(' +
+                                      (cd.beforeAvailabilityReason ?? '—') +
+                                      ' → ' +
+                                      (cd.afterAvailabilityReason ?? '—') +
+                                      ')'
+                                  }}
+                                }
                               </span>
                             }
                             @if (formatCompared(cd.beforeCompared); as bc) {
@@ -352,7 +432,11 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                             @if (formatCompared(cd.afterCompared); as ac) {
                               <span class="mono muted" lang="en">{{ 'After: ' + ac }}</span>
                             }
-                            @let sampleAt = cd.afterSampleMs ?? cd.beforeSampleMs;
+                            @let sampleAt =
+                              cd.afterSampleMs ??
+                              cd.beforeSampleMs ??
+                              cd.afterAvailabilityMs ??
+                              cd.beforeAvailabilityMs;
                             @if (sampleAt !== null) {
                               <button
                                 type="button"
@@ -498,6 +582,44 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                       <p class="var-membership" data-testid="compare-removed-variables">
                         <span i18n>Before のみ:</span>&ngsp;
                         <code lang="en">{{ d.removedVariables.join(', ') }}</code>
+                      </p>
+                    }
+                  </div>
+                }
+
+                @if (hasAvailabilityDiffs()) {
+                  <div class="diff-category" data-testid="compare-availability-diffs">
+                    <h3 class="category-title" i18n>
+                      利用状態が乖離した信号（{{ d.availability.total }} 件）
+                    </h3>
+                    <div class="var-list">
+                      @for (ad of d.availability.items; track ad.variable) {
+                        <button
+                          type="button"
+                          class="var-jump-btn"
+                          data-testid="compare-availability-jump"
+                          [attr.data-variable]="ad.variable"
+                          (click)="revealVariable(ad.variable, ad.firstDivergenceMs)"
+                        >
+                          <code lang="en">{{ ad.variable }}</code>
+                          <span class="mono">{{
+                            ad.firstDivergenceMs +
+                              ' ms: ' +
+                              (ad.beforeAtFirst ?? 'null') +
+                              ' → ' +
+                              (ad.afterAtFirst ?? 'null')
+                          }}</span>
+                          <span class="mono muted" i18n>
+                            遷移 {{ ad.transitionsBefore }} → {{ ad.transitionsAfter }}
+                          </span>
+                        </button>
+                      }
+                    </div>
+                    @if (d.availability.truncated) {
+                      <p class="truncated-hint" i18n>
+                        ほかに
+                        {{ d.availability.total - d.availability.items.length }}
+                        件の利用状態差分があります。
                       </p>
                     }
                   </div>
@@ -840,6 +962,11 @@ export class TimelineCompareCard {
     return (
       d.variables.items.length > 0 || d.addedVariables.length > 0 || d.removedVariables.length > 0
     );
+  });
+
+  protected readonly hasAvailabilityDiffs = computed(() => {
+    const d = this.diff();
+    return Boolean(d && (d.availability?.total ?? 0) > 0);
   });
 
   protected readonly hasOtherDiffs = computed(() => {

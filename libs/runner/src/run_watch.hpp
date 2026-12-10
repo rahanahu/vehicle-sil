@@ -5,6 +5,9 @@
 // Internal.
 #pragma once
 
+#include <chrono>
+#include <functional>
+
 #include "run_context.hpp"
 #include "run_faults.hpp"
 #include "run_notes.hpp"
@@ -62,9 +65,11 @@ class RunWatch
 public:
     RunWatch(const RunContext& ctx, RunOutput& out, RunNotes& notes, RunSamples& samples, RunScenario& scenario,
              RunRecorder& recorder, RunCanRecorder& can_recorder, const RunStart& start, RunParticipants& participants,
-             RunFaultSimulator& fault_sim, RunOutcome& outcome) :
+             RunFaultSimulator& fault_sim, RunOutcome& outcome,
+             std::function<std::chrono::steady_clock::time_point()> now = {}) :
       ctx_(ctx), out_(out), notes_(notes), samples_(samples), scenario_(scenario), recorder_(recorder),
-      can_recorder_(can_recorder), start_(start), participants_(participants), fault_sim_(fault_sim), outcome_(outcome)
+      can_recorder_(can_recorder), start_(start), participants_(participants), fault_sim_(fault_sim), outcome_(outcome),
+      now_(now ? std::move(now) : [] { return std::chrono::steady_clock::now(); })
     {
     }
 
@@ -106,6 +111,7 @@ private:
     RunParticipants& participants_;
     RunFaultSimulator& fault_sim_;
     RunOutcome& outcome_; ///< the main thread's
+    std::function<std::chrono::steady_clock::time_point()> now_;
     StandStill stand_still_;
 };
 

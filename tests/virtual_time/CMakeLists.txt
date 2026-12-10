@@ -24,10 +24,7 @@ vehicle_sil_add_scenario_tests(vehicle_sil_vt_launcher
   PREFIX virtual_time LABELS integration virtual_time TIMEOUT 300 RUN_SERIAL
   WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}
   SCENARIOS
-    fast
-    paced-fast
-    paced-slow
-    slow-tick
+    speeds
   ARGS ${_vt_common_args})
 
 # peer-failure only checks that the controller aborts within 30 s (no wall-clock pacing bound).

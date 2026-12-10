@@ -126,6 +126,8 @@ export function stepDiffJumpMs(sd: TimelineStepDiff): number | null {
   for (const cd of sd.conditionDiffs) {
     if (isFiniteNonNegative(cd.afterSampleMs)) candidates.push(cd.afterSampleMs);
     if (isFiniteNonNegative(cd.beforeSampleMs)) candidates.push(cd.beforeSampleMs);
+    if (isFiniteNonNegative(cd.afterAvailabilityMs)) candidates.push(cd.afterAvailabilityMs);
+    if (isFiniteNonNegative(cd.beforeAvailabilityMs)) candidates.push(cd.beforeAvailabilityMs);
   }
   for (const wd of sd.writeDiffs) {
     if (isFiniteNonNegative(wd.afterAtMs)) candidates.push(wd.afterAtMs);
@@ -152,6 +154,9 @@ export function nonTimedDiffReasons(diff: TimelineDiffResult): string[] {
     reasons.push(
       $localize`追加・削除された信号のみ相違（+${diff.addedVariables.length}:added: / -${diff.removedVariables.length}:removed:）`,
     );
+  }
+  if ((diff.availability?.total ?? 0) > 0) {
+    reasons.push($localize`I/O 利用状態の履歴が相違（${diff.availability.total}:count: 件）`);
   }
   if (diff.can.requestedEvictedBefore || diff.can.requestedEvictedAfter) {
     reasons.push($localize`CAN リング欠落により完全一致判定不可`);

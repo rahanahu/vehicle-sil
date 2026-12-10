@@ -1024,6 +1024,7 @@ def test_a_command_exits_even_when_an_escaped_child_keeps_its_output_open(
 
     if force_exit_protocol:
         monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", True)
+    monkeypatch.setattr(process, "OUTPUT_GRACE_S", 0.2)
 
     pid_file = tmp_path / "escaped-pid"
     tmp = tmp_path / "escaped-pid.tmp"
@@ -1059,6 +1060,7 @@ def test_shutdown_wait_observes_exit_and_hurry(monkeypatch, force_exit_protocol:
 
     if force_exit_protocol:
         monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", True)
+    monkeypatch.setattr(process, "OUTPUT_GRACE_S", 0.2)
 
     async def main() -> None:
         # Real child exiting on stdin EOF: wait_exit_or_hurry wakes on exit and returns True.
@@ -1130,6 +1132,7 @@ def test_process_waits_observe_exit_without_polling(monkeypatch, force_exit_prot
 
     if force_exit_protocol:
         monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", True)
+    monkeypatch.setattr(process, "OUTPUT_GRACE_S", 0.2)
 
     async def main() -> None:
         code, out, _ = await process.run_to_end([sys.executable, "-c", "print('done')"], cwd=None, timeout_s=scaled(5))
@@ -1160,6 +1163,7 @@ def test_process_concurrent_exit_and_hurry_waits(monkeypatch, force_exit_protoco
 
     if force_exit_protocol:
         monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", True)
+    monkeypatch.setattr(process, "OUTPUT_GRACE_S", 0.2)
 
     async def main() -> None:
         # Both wait_exit and wait_exit_or_hurry observe exit together (mirrors _follow_resident + _close_resident).
@@ -1194,6 +1198,7 @@ def test_process_wait_timeout_and_cancellation_cleanup(monkeypatch, force_exit_p
 
     if force_exit_protocol:
         monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", True)
+    monkeypatch.setattr(process, "OUTPUT_GRACE_S", 0.2)
 
     async def main() -> None:
         proc = await process.start([sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=None)
@@ -1234,6 +1239,7 @@ def test_process_wait_exit_abnormal_termination(monkeypatch, force_exit_protocol
 
     if force_exit_protocol:
         monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", True)
+    monkeypatch.setattr(process, "OUTPUT_GRACE_S", 0.2)
 
     async def main() -> None:
         # Non-zero exit code.
@@ -1309,7 +1315,7 @@ def test_a_command_that_does_not_end_is_killed_with_its_children(tmp_path: Path)
         from conftest import scaled
         # Python has to start both processes and write their IDs before the time limit ends them: scaled.
         with pytest.raises(TimeoutError):
-            await process.run_to_end([sys.executable, "-c", code], cwd=None, timeout_s=scaled(2))
+            await process.run_to_end([sys.executable, "-c", code], cwd=None, timeout_s=scaled(0.5))
 
     asyncio.run(main())
     from conftest import alive, wait_until

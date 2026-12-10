@@ -43,6 +43,22 @@ export function compareText(
     .join(tr('compare.and'));
 }
 
+/** Formats a condition's value comparisons and optional availability expectation together. */
+export function conditionText(
+  compare: unknown,
+  availability: string | null | undefined,
+  info?: RawVariable | null,
+  tr: Translator = t,
+): string {
+  const parts: string[] = [];
+  const valText = compareText(compare, info, tr);
+  if (valText) parts.push(valText);
+  if (typeof availability === 'string' && availability !== '') {
+    parts.push(tr('compare.availability', { state: availability }));
+  }
+  return parts.join(tr('compare.and'));
+}
+
 export function stepFile(step: unknown, scenarioFile?: string | null): string | null {
   return (isObject(step) && nonEmptyString(step['file'])) || nonEmptyString(scenarioFile) || null;
 }

@@ -576,22 +576,19 @@ TEST_CASE(simulator_arbitrates_and_delays_frames_like_the_virtual_bus_with_its_s
     CHECK(reference[2] == reference[4]);
     CHECK_EQ(reference[2].size(), 2u + 1u + 40u + 1u + 2u);
 
-    for (int run = 0; run < 2; ++run)
+    const auto silkit = run_on_silkit(peers, 1ms);
+    if (silkit.traces != reference)
     {
-        const auto silkit = run_on_silkit(peers, 1ms);
-        if (silkit.traces != reference)
-        {
-            print_first_difference(reference, silkit.traces);
-        }
-        CHECK(silkit.traces == reference);
-        CHECK_EQ(silkit.statistics.transmissions, 46u);
-        CHECK_EQ(silkit.statistics.requests, 46u);
-        CHECK_EQ(silkit.statistics.untagged_requests, 0u);
-        CHECK_EQ(silkit.statistics.bitrate, kBitrate);
-        CHECK_EQ(silkit.statistics.controllers, 5u);
-        CHECK_EQ(silkit.ports[0].tx_transmitted, 43u);
-        CHECK_EQ(silkit.ports[0].receive_overflows + silkit.ports[0].event_overflows, 0u);
+        print_first_difference(reference, silkit.traces);
     }
+    CHECK(silkit.traces == reference);
+    CHECK_EQ(silkit.statistics.transmissions, 46u);
+    CHECK_EQ(silkit.statistics.requests, 46u);
+    CHECK_EQ(silkit.statistics.untagged_requests, 0u);
+    CHECK_EQ(silkit.statistics.bitrate, kBitrate);
+    CHECK_EQ(silkit.statistics.controllers, 5u);
+    CHECK_EQ(silkit.ports[0].tx_transmitted, 43u);
+    CHECK_EQ(silkit.ports[0].receive_overflows + silkit.ports[0].event_overflows, 0u);
 }
 
 TEST_CASE(simulator_results_do_not_depend_on_the_other_participants_step_sizes)

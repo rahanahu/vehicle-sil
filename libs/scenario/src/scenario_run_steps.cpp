@@ -160,6 +160,43 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
                     if (usesVar)
                     {
                         TimelineFailedCondition fc{c, std::nullopt, std::nullopt};
+                        if (cond.availability.has_value())
+                        {
+                            const Variable& lhs = variables_[cond.variable];
+                            fc.expected_availability = cond.availability;
+                            if (lhs.peer_disconnected_at_bind)
+                            {
+                                fc.availability_reason = AvailabilityReason::Disconnected;
+                            }
+                            else if (!lhs.problem.empty() || !lhs.availability_supported)
+                            {
+                                fc.availability_reason = AvailabilityReason::NotReported;
+                            }
+                            else if (lhs.disconnected_at)
+                            {
+                                fc.availability_reason = AvailabilityReason::Disconnected;
+                            }
+                            else if (!lhs.observed_availability)
+                            {
+                                fc.availability_reason = AvailabilityReason::NoSampleYet;
+                            }
+                            else
+                            {
+                                fc.actual_availability = lhs.observed_availability;
+                                fc.availability_ms = lhs.availability_time;
+                                fc.availability_since_ms = lhs.availability_since_time;
+                                if (*lhs.observed_availability != *cond.availability)
+                                {
+                                    fc.availability_reason = AvailabilityReason::Mismatch;
+                                }
+                                else if (!cond.all.empty() &&
+                                         (!lhs.value.has_value() || !lhs.value_time || !lhs.availability_since_time ||
+                                          *lhs.value_time < *lhs.availability_since_time))
+                                {
+                                    fc.availability_reason = AvailabilityReason::NoValueSinceAvailability;
+                                }
+                            }
+                        }
                         for (const ScenarioComparison& comp : cond.all)
                         {
                             if (comp.rhs_variable &&
@@ -459,9 +496,28 @@ void ScenarioEngine::finish(ScenarioStatus status)
                 extra_left_.emplace_back(i, std::move(sample));
             }
         }
+        if (uses_availability_)
+        {
+            for (std::size_t i = 0; i < availabilities_.size(); ++i)
+            {
+                for (auto& avail : availabilities_[i])
+                {
+                    avail_left_.emplace_back(i, std::move(avail));
+                }
+            }
+            for (std::size_t i = 0; i < disconnects_.size(); ++i)
+            {
+                for (const SimTime t_disc : disconnects_[i])
+                {
+                    disconnect_left_.emplace_back(i, t_disc);
+                }
+            }
+        }
     }
     samples_.clear();
     samples_.resize(scenario_.participants.size());
+    availabilities_.clear();
+    availabilities_.resize(scenario_.participants.size());
     disconnects_.clear();
     disconnects_.resize(scenario_.participants.size());
     extra_samples_.clear();

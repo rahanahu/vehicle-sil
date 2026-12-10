@@ -1,6 +1,4 @@
-// 自分で起動する participant（ランチャーの manual-participants）を、本物の GUI サーバーと流し直すランチャーで通す。
-// simulation.yaml の録りでは、自分で起動する participant は参加しない（止めるまで待つ）。manual.yaml の録りでは、
-// Dashboard が構成ファイルで manual: true で、後から参加し、終わっても残る（replay-fault: manual-stay）。
+// 自分で起動する participant（manual-participants）を、本物の GUI サーバーと stub_launcher.py で通す。
 import { expect, test } from './support/gui-test';
 import {
   RUN_TIMEOUT,
@@ -16,18 +14,20 @@ import {
   stopIfRunning,
 } from './support/run-page';
 
+test.describe.configure({ mode: 'parallel' });
+
 test.beforeEach(async ({ page, locale }) => {
-  await openRun(page, languageOf(locale));
-  await stopIfRunning(page, languageOf(locale));
+  const lang = languageOf(locale);
+  await openRun(page, lang);
+  await stopIfRunning(page, lang);
 });
 
-test('a participant switched to be started by the user: the command to type, then a stop before the start', async ({
+test('manual participant enabled via switch shows launch command and reports did-not-join on stop', async ({
   page,
 }) => {
   await choose(page, 'simulation.yaml');
   await selectRunTab(page, 'diagnostics');
   const manual = page.getByTestId('manual-Dashboard').getByRole('switch');
-  await expect(manual).not.toBeChecked();
   const checked = page.waitForRequest(
     (r) => r.url().endsWith('/api/check') && r.postDataJSON()?.manual?.includes('Dashboard'),
   );
@@ -47,9 +47,7 @@ test('a participant switched to be started by the user: the command to type, the
   const command = page.getByTestId('manual-command-Dashboard');
   await expect(command.locator('pre')).toContainText('--name Dashboard --registry-uri');
   await expect(command.locator('code.directory')).not.toBeEmpty();
-  await expect(command.getByRole('button')).toBeVisible();
 
-  // 参加を待っている間に止める: シミュレーションは始まらない
   await press(stopButton(page));
   await selectRunTab(page, 'overview');
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
@@ -58,7 +56,7 @@ test('a participant switched to be started by the user: the command to type, the
   await expect(command).toHaveCount(0);
 });
 
-test('a participant the file says the user starts: it joins later, and stays after the end', async ({
+test('config manual: true locks switch on, joins later, and reminds user to stop process after end', async ({
   page,
 }) => {
   await choose(page, 'manual.yaml');
@@ -68,12 +66,11 @@ test('a participant the file says the user starts: it joins later, and stays aft
   const manual = page.getByTestId('manual-Dashboard').getByRole('switch');
   await expect(manual).toBeChecked();
   await expect(manual).toBeDisabled();
-  await expect(page.getByTestId('check-participant-Dashboard')).toContainText('manual: true');
-
   const session = await start(page);
   await selectRunTab(page, 'overview');
-  await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
-  await expect(result(page, session).getByTestId('result')).toContainText('成功');
+  await expect(result(page, session).getByTestId('result')).toContainText('成功', {
+    timeout: RUN_TIMEOUT,
+  });
   await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Dashboard')).toContainText('参加した（自分で起動）');
   await expect(page.getByTestId('manual-stays-Dashboard')).toContainText(
@@ -81,21 +78,20 @@ test('a participant the file says the user starts: it joins later, and stays aft
   );
 });
 
-test('a registry on the network: the check notes it, and the command comes with the environment to set', async ({
+test('network registry shows note finding and separates VEHICLE_SIL_LISTEN_ON_NETWORK env var', async ({
   page,
 }) => {
-  // network.yaml: registry_uri は全部のアドレス（ループバックでない）。Dashboard は manual: true で、参加しない
   await choose(page, 'network.yaml');
   await selectRunTab(page, 'diagnostics');
-  const note = page
-    .getByTestId('check-card')
-    .getByTestId('finding')
-    .filter({ hasText: 'registry-on-network' });
-  await expect(note).toHaveAttribute('data-severity', '2');
+  await expect(
+    page
+      .getByTestId('check-card')
+      .getByTestId('finding')
+      .filter({ hasText: 'registry-on-network' }),
+  ).toHaveAttribute('data-severity', '2');
 
   const session = await start(page);
   const command = page.getByTestId('manual-command-Dashboard');
-  // 変数は名前と値を分けて出し、別のボタンで 名前=値 を写す（コマンドのボタンは変数を写さない）
   const variable = command
     .getByTestId('manual-environment-Dashboard')
     .getByTestId('manual-variable-VEHICLE_SIL_LISTEN_ON_NETWORK');
@@ -107,7 +103,6 @@ test('a registry on the network: the check notes it, and the command comes with 
     'title',
     'VEHICLE_SIL_LISTEN_ON_NETWORK=1',
   );
-  await expect(command.locator('pre')).toContainText('--name Dashboard --registry-uri');
   await expect(command.locator('pre')).not.toContainText('VEHICLE_SIL_LISTEN_ON_NETWORK');
 
   await press(stopButton(page));

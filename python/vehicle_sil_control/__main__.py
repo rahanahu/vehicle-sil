@@ -276,11 +276,39 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
                 if isinstance(frame, dict):
                     print(f"  called from: {_format_call_frame(frame)}")
         for cond in fail.get("conditions", []):
-            actual_str = _fmt_scalar(cond.get("actual"), cond.get("actual_text"))
-            print(
-                f"  condition: {cond.get('variable')} expected {cond.get('expected_text')}, "
-                f"actual {actual_str} (sample {_fmt_num_ms(cond.get('sample_ms'))})"
-            )
+            exp_av = cond.get("expected_availability")
+            has_val_cmp = bool(cond.get("expected"))
+            if exp_av is not None:
+                act_av = cond.get("actual_availability")
+                av_ms = cond.get("availability_ms")
+                av_since = cond.get("availability_since_ms")
+                av_reason = cond.get("availability_reason")
+                av_time_parts: list[str] = []
+                if av_since is not None:
+                    av_time_parts.append(f"since {_fmt_num_ms(av_since)}")
+                if av_ms is not None:
+                    av_time_parts.append(f"seen {_fmt_num_ms(av_ms)}")
+                av_time_s = f" ({', '.join(av_time_parts)})" if av_time_parts else ""
+                av_reason_s = f" [{av_reason}]" if av_reason is not None else ""
+                av_detail = f"{act_av if act_av is not None else '-'}{av_time_s}{av_reason_s}"
+                if not has_val_cmp:
+                    print(
+                        f"  condition: {cond.get('variable')} expected {cond.get('expected_text')}, "
+                        f"actual availability {av_detail}"
+                    )
+                else:
+                    actual_str = _fmt_scalar(cond.get("actual"), cond.get("actual_text"))
+                    print(
+                        f"  condition: {cond.get('variable')} expected {cond.get('expected_text')}, "
+                        f"actual {actual_str} (sample {_fmt_num_ms(cond.get('sample_ms'))}), "
+                        f"availability {av_detail}"
+                    )
+            else:
+                actual_str = _fmt_scalar(cond.get("actual"), cond.get("actual_text"))
+                print(
+                    f"  condition: {cond.get('variable')} expected {cond.get('expected_text')}, "
+                    f"actual {actual_str} (sample {_fmt_num_ms(cond.get('sample_ms'))})"
+                )
             for rhs in cond.get("compared", []):
                 rhs_str = _fmt_scalar(rhs.get("value"), rhs.get("value_text"))
                 print(
@@ -424,6 +452,19 @@ def _print_timeline_window(data: dict[str, Any]) -> None:
             base_s = f" base={_fmt_scalar(pt['base'])}" if "base" in pt else ""
             app_s = f" applied={pt['applied']}" if "applied" in pt else ""
             print(f"    {_fmt_num_ms(pt['at_ms'])}\t{_fmt_scalar(pt['value'])}{base_s}{app_s}")
+        if "availability" in s:
+            av_init = s.get("initial_availability") or "-"
+            av_items = s.get("availability") or []
+            av_tot = s.get("availability_total", len(av_items))
+            av_trunc = (
+                f" (showing {len(av_items)}/{av_tot})"
+                if s.get("availability_truncated")
+                else f" ({av_tot} transitions)"
+            )
+            print(f"    availability: initial={av_init}{av_trunc}")
+            for av in av_items:
+                st_s = av["state"] if av.get("state") is not None else "null"
+                print(f"      {_fmt_num_ms(av['at_ms'])}\t{st_s}")
     ev_block = data.get("events")
     if ev_block is not None and ev_block.get("total", 0) > 0:
         trunc = f" (showing {len(ev_block['items'])}/{ev_block['total']})" if ev_block.get("truncated") else ""
@@ -604,20 +645,63 @@ def _print_step_condition_diffs(
             side = "after" if change == "added" else "before"
             var_s = cd.get(f"{side}_variable") or "-"
             exp = cd.get(f"{side}_expected")
-            exp_s = f" ({_fmt_diff_expected(exp)})" if exp is not None else ""
-            act_s = f" actual={_fmt_scalar(cd.get(f'{side}_actual'))}"
-            sms = cd.get(f"{side}_sample_ms")
-            at_s = f" at {_fmt_num_ms(sms)}" if sms is not None else ""
+            exp_av = cd.get(f"{side}_expected_availability")
+            exp_chunks: list[str] = []
+            if exp:
+                exp_chunks.append(_fmt_diff_expected(exp))
+            if exp_av is not None:
+                exp_chunks.append(f"availability {exp_av}")
+            if exp_chunks:
+                exp_s = f" ({', '.join(exp_chunks)})"
+            elif exp is not None:
+                exp_s = f" ({_fmt_diff_expected(exp)})"
+            else:
+                exp_s = ""
+            detail_parts: list[str] = []
+            if exp or exp_av is None or cd.get(f"{side}_actual") is not None:
+                detail_parts.append(f"actual={_fmt_scalar(cd.get(f'{side}_actual'))}")
+                sms = cd.get(f"{side}_sample_ms")
+                if sms is not None:
+                    detail_parts.append(f"at {_fmt_num_ms(sms)}")
+            if (
+                exp_av is not None
+                or cd.get(f"{side}_actual_availability") is not None
+                or cd.get(f"{side}_availability_reason") is not None
+            ):
+                act_av = cd.get(f"{side}_actual_availability")
+                detail_parts.append(f"availability={act_av if act_av is not None else '-'}")
+                av_ms = cd.get(f"{side}_availability_ms")
+                if av_ms is not None:
+                    detail_parts.append(f"availability_ms={_fmt_num_ms(av_ms)}")
+                av_since = cd.get(f"{side}_availability_since_ms")
+                if av_since is not None:
+                    detail_parts.append(f"availability_since_ms={_fmt_num_ms(av_since)}")
+                av_reason = cd.get(f"{side}_availability_reason")
+                if av_reason is not None:
+                    detail_parts.append(f"availability_reason={av_reason}")
             cmps = cd.get(f"{side}_compared")
-            cmp_s = f" compared=[{_fmt_diff_compared(cmps)}]" if cmps else ""
-            print(f"    cond[{cid}] ({change}): {var_s}{exp_s}{act_s}{at_s}{cmp_s}")
+            if cmps:
+                detail_parts.append(f"compared=[{_fmt_diff_compared(cmps)}]")
+            detail_s = f" {' '.join(detail_parts)}" if detail_parts else ""
+            print(f"    cond[{cid}] ({change}): {var_s}{exp_s}{detail_s}")
             continue
         if cond_reasons is not None:
             cr = cond_reasons.get(cid, frozenset())
         else:
             cr = frozenset(
                 f
-                for f in ("variable", "expected", "actual", "sample_ms", "compared")
+                for f in (
+                    "variable",
+                    "expected",
+                    "actual",
+                    "sample_ms",
+                    "expected_availability",
+                    "actual_availability",
+                    "availability_ms",
+                    "availability_since_ms",
+                    "availability_reason",
+                    "compared",
+                )
                 if _diff_field_changed_fallback(cd.get(f"before_{f}"), cd.get(f"after_{f}"))
             )
         var_part = (
@@ -625,16 +709,27 @@ def _print_step_condition_diffs(
             if "variable" in cr
             else (cd.get("after_variable") or "-")
         )
-        exp_ctx = (
-            f" ({_fmt_diff_expected(cd.get('after_expected'))})"
-            if ("expected" not in cr and cd.get("after_expected") is not None)
-            else ""
-        )
+        exp_ctx_chunks: list[str] = []
+        if "expected" not in cr and cd.get("after_expected"):
+            exp_ctx_chunks.append(_fmt_diff_expected(cd.get("after_expected")))
+        if "expected_availability" not in cr and cd.get("after_expected_availability") is not None:
+            exp_ctx_chunks.append(f"availability {cd.get('after_expected_availability')}")
+        if exp_ctx_chunks:
+            exp_ctx = f" ({', '.join(exp_ctx_chunks)})"
+        elif "expected" not in cr and cd.get("after_expected") is not None and cd.get("after_expected_availability") is None:
+            exp_ctx = f" ({_fmt_diff_expected(cd.get('after_expected'))})"
+        else:
+            exp_ctx = ""
         parts: list[str] = []
         if "expected" in cr:
             parts.append(
                 f"expected [{_fmt_diff_expected(cd.get('before_expected'))}] -> "
                 f"[{_fmt_diff_expected(cd.get('after_expected'))}]"
+            )
+        if "expected_availability" in cr:
+            parts.append(
+                f"expected_availability {cd.get('before_expected_availability') or '-'} -> "
+                f"{cd.get('after_expected_availability') or '-'}"
             )
         if "actual" in cr:
             parts.append(
@@ -643,6 +738,26 @@ def _print_step_condition_diffs(
         if "sample_ms" in cr:
             parts.append(
                 f"sample_ms {_fmt_num_ms(cd.get('before_sample_ms'))} -> {_fmt_num_ms(cd.get('after_sample_ms'))}"
+            )
+        if "actual_availability" in cr:
+            parts.append(
+                f"actual_availability {cd.get('before_actual_availability') or '-'} -> "
+                f"{cd.get('after_actual_availability') or '-'}"
+            )
+        if "availability_ms" in cr:
+            parts.append(
+                f"availability_ms {_fmt_num_ms(cd.get('before_availability_ms'))} -> "
+                f"{_fmt_num_ms(cd.get('after_availability_ms'))}"
+            )
+        if "availability_since_ms" in cr:
+            parts.append(
+                f"availability_since_ms {_fmt_num_ms(cd.get('before_availability_since_ms'))} -> "
+                f"{_fmt_num_ms(cd.get('after_availability_since_ms'))}"
+            )
+        if "availability_reason" in cr:
+            parts.append(
+                f"availability_reason {cd.get('before_availability_reason') or 'none'} -> "
+                f"{cd.get('after_availability_reason') or 'none'}"
             )
         if "compared" in cr:
             parts.append(
@@ -923,6 +1038,21 @@ def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
                 f"  {dv['variable']} [{dv['source']}]\tfirst={_fmt_num_ms(dv['first_divergence_ms'])} "
                 f"({_fmt_scalar(dv['before_at_first'])} -> {_fmt_scalar(dv['after_at_first'])}){md} "
                 f"final=({_fmt_scalar(dv['final_before'])} -> {_fmt_scalar(dv['final_after'])})"
+            )
+    ablock = data.get("availability", {})
+    if ablock.get("total", 0) > 0:
+        trunc = f" (showing {len(ablock['items'])}/{ablock['total']})" if ablock.get("truncated") else ""
+        print(f"availability_diffs ({ablock['total']}){trunc}:")
+        for da in ablock["items"]:
+            b_first = da["before_at_first"] if da.get("before_at_first") is not None else "null"
+            a_first = da["after_at_first"] if da.get("after_at_first") is not None else "null"
+            b_fin = da["final_before"] if da.get("final_before") is not None else "null"
+            a_fin = da["final_after"] if da.get("final_after") is not None else "null"
+            print(
+                f"  {da['variable']}\tfirst={_fmt_num_ms(da['first_divergence_ms'])} "
+                f"({b_first} -> {a_first}) "
+                f"final=({b_fin} -> {a_fin}) "
+                f"transitions={da['transitions_before']} -> {da['transitions_after']}"
             )
     eblock = data.get("events", {})
     if eblock.get("total", 0) > 0:

@@ -277,9 +277,8 @@ void RunScenario::populate_can_preview(std::optional<scenario::CanCutoff> cutoff
     }
 }
 
-void RunScenario::drain_disconnects(std::optional<SimTime> before)
+void RunScenario::drain_disconnects(std::vector<RunSamples::DisconnectEvent> taken, std::optional<SimTime> before)
 {
-    auto taken = samples_.take_disconnects();
     pending_disconnects_.insert(pending_disconnects_.end(), taken.begin(), taken.end());
     const auto deliver = [this](const RunSamples::DisconnectEvent& ev) {
         if (ev.participant < places_.size() && places_[ev.participant])
@@ -314,9 +313,9 @@ void RunScenario::drain_disconnects(std::optional<SimTime> before)
 void RunScenario::drain(std::optional<SimTime> before)
 {
     trace::Span traceDrain("scenario.drain");
-    auto taken = samples_.take();
-    traceDrain.set_arg(taken.size());
-    for (auto& [participant, sample] : taken)
+    RunSamples::ScenarioEvents events = samples_.take_scenario_events();
+    traceDrain.set_arg(events.samples.size());
+    for (auto& [participant, sample] : events.samples)
     {
         // RunSamples gives only the samples of the control agents begin() named.
         if (places_[participant])
@@ -328,7 +327,17 @@ void RunScenario::drain(std::optional<SimTime> before)
             engine_->extra_sample(*extra_places_[participant], std::move(sample));
         }
     }
-    drain_disconnects(before);
+    if (uses_availability_)
+    {
+        for (auto& [participant, snapshot] : events.availability)
+        {
+            if (participant < places_.size() && places_[participant])
+            {
+                engine_->availability(*places_[participant], std::move(snapshot));
+            }
+        }
+    }
+    drain_disconnects(std::move(events.disconnects), before);
     drain_events(before);
     if (can_bridge_ && before && !engine_->in_failing_tail())
     {
@@ -471,7 +480,8 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
     }
     // From here on the scenario gets the samples and disconnects of these agents, and none that came before.
     pending_disconnects_.clear();
-    samples_.scenario_begins(incarnations);
+    uses_availability_ = ctx_.scenario->uses_availability();
+    samples_.scenario_begins(incarnations, uses_availability_);
     if (ctx_.scenario->uses_can_assertions())
     {
         can_recorder_.scenario_begins(/*gated=*/true);
@@ -789,8 +799,10 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         }
 
         pending_disconnects_.clear();
+        uses_availability_ = sc.uses_availability();
+        std::vector<std::shared_ptr<const control::AvailabilitySnapshot>> raw_avail_seeds;
         std::vector<std::shared_ptr<const control::Snapshot>> raw_seeds =
-            samples_.dynamic_scenario_begins(incarnations, p);
+            samples_.dynamic_scenario_begins(incarnations, p, uses_availability_ ? &raw_avail_seeds : nullptr);
         if (sc.uses_can_assertions())
         {
             if (can_recorder_.ring_recording())
@@ -804,15 +816,20 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             dynamic_tp_seeded_to_.reset();
         }
         std::vector<std::shared_ptr<const control::Snapshot>> seed_samples(sc.participants.size());
+        std::vector<std::shared_ptr<const control::AvailabilitySnapshot>> seed_availability(sc.participants.size());
         for (std::size_t place = 0; place < places_.size(); ++place)
         {
             if (places_[place] && place < raw_seeds.size())
             {
                 seed_samples[*places_[place]] = std::move(raw_seeds[place]);
             }
+            if (uses_availability_ && places_[place] && place < raw_avail_seeds.size())
+            {
+                seed_availability[*places_[place]] = std::move(raw_avail_seeds[place]);
+            }
         }
         // Close the window between query_peers() and dynamic_scenario_begins(): if a peer
-        // disconnected in between, bind it as disconnected and discard any seed snapshot.
+        // disconnected in between, bind it as disconnected and discard any seed snapshots.
         {
             const std::vector<control::PeerInfo> current_peers = control_.hub().peers();
             for (std::size_t place = 0; place < places_.size(); ++place)
@@ -831,6 +848,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 {
                     found[idx].connected = false;
                     seed_samples[idx].reset();
+                    seed_availability[idx].reset();
                 }
             }
         }
@@ -846,7 +864,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 : std::nullopt,
             /*record_after_fail=*/std::chrono::milliseconds(0),
             /*origin=*/origin);
-        engine_->begin_at(p, found, seed_samples);
+        engine_->begin_at(p, found, seed_samples, seed_availability);
         if (engine_->over())
         {
             scenario::ScenarioRun run = engine_->run();
@@ -906,6 +924,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
 void RunScenario::finish_dynamic_job(SimulationController& controller, DynamicScenarioResult res)
 {
     samples_.scenario_ends();
+    uses_availability_ = false;
     can_recorder_.scenario_ends();
     can_recorder_.release_ring_gating(/*flush_staged=*/true);
     can_bridge_.reset();
@@ -1298,6 +1317,7 @@ void RunScenario::end()
         thread_.join();
     }
     samples_.scenario_ends();
+    uses_availability_ = false;
     can_recorder_.scenario_ends();
     can_bridge_.reset();
     if (record_ != nullptr)

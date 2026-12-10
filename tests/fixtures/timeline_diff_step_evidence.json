@@ -380,6 +380,16 @@
                 "after_actual": 2,
                 "before_sample_ms": 100.0,
                 "after_sample_ms": 100.0,
+                "before_expected_availability": null,
+                "after_expected_availability": null,
+                "before_actual_availability": null,
+                "after_actual_availability": null,
+                "before_availability_ms": null,
+                "after_availability_ms": null,
+                "before_availability_since_ms": null,
+                "after_availability_since_ms": null,
+                "before_availability_reason": null,
+                "after_availability_reason": null,
                 "before_compared": null,
                 "after_compared": null
               }
@@ -451,6 +461,16 @@
                 "after_actual": 9.2,
                 "before_sample_ms": 100.0,
                 "after_sample_ms": 100.0,
+                "before_expected_availability": null,
+                "after_expected_availability": null,
+                "before_actual_availability": null,
+                "after_actual_availability": null,
+                "before_availability_ms": null,
+                "after_availability_ms": null,
+                "before_availability_since_ms": null,
+                "after_availability_since_ms": null,
+                "before_availability_reason": null,
+                "after_availability_reason": null,
                 "before_compared": null,
                 "after_compared": null
               }
@@ -891,6 +911,16 @@
                 "after_actual": 9.005,
                 "before_sample_ms": 100.0,
                 "after_sample_ms": 100.0,
+                "before_expected_availability": null,
+                "after_expected_availability": null,
+                "before_actual_availability": null,
+                "after_actual_availability": null,
+                "before_availability_ms": null,
+                "after_availability_ms": null,
+                "before_availability_since_ms": null,
+                "after_availability_since_ms": null,
+                "before_availability_reason": null,
+                "after_availability_reason": null,
                 "before_compared": null,
                 "after_compared": null
               }
@@ -909,7 +939,7 @@
         "steps[0].can_evidence.signals": [
           {
             "name": "EngineSpeed",
-            "expected": "near 1800 \u00b1 50",
+            "expected": "near 1800 ± 50",
             "actual": "1800 rpm",
             "state": "valid",
             "matched": true
@@ -1136,6 +1166,16 @@
                 "after_actual": 0.2,
                 "before_sample_ms": 100.0,
                 "after_sample_ms": 100.0,
+                "before_expected_availability": null,
+                "after_expected_availability": null,
+                "before_actual_availability": null,
+                "after_actual_availability": null,
+                "before_availability_ms": null,
+                "after_availability_ms": null,
+                "before_availability_since_ms": null,
+                "after_availability_since_ms": null,
+                "before_availability_reason": null,
+                "after_availability_reason": null,
                 "before_compared": null,
                 "after_compared": null
               }
@@ -1216,6 +1256,16 @@
                 "after_actual": 0,
                 "before_sample_ms": 100.0,
                 "after_sample_ms": 100.0,
+                "before_expected_availability": null,
+                "after_expected_availability": null,
+                "before_actual_availability": null,
+                "after_actual_availability": null,
+                "before_availability_ms": null,
+                "after_availability_ms": null,
+                "before_availability_since_ms": null,
+                "after_availability_since_ms": null,
+                "before_availability_reason": null,
+                "after_availability_reason": null,
                 "before_compared": null,
                 "after_compared": null
               }
@@ -1444,6 +1494,16 @@
                 "after_actual": 5,
                 "before_sample_ms": 100.0,
                 "after_sample_ms": 100.0,
+                "before_expected_availability": null,
+                "after_expected_availability": null,
+                "before_actual_availability": null,
+                "after_actual_availability": null,
+                "before_availability_ms": null,
+                "after_availability_ms": null,
+                "before_availability_since_ms": null,
+                "after_availability_since_ms": null,
+                "before_availability_reason": null,
+                "after_availability_reason": null,
                 "before_compared": [
                   {
                     "variable": "Ecu.target",
@@ -1474,7 +1534,7 @@
         "steps[0].can_evidence.signals": [
           {
             "name": "EngineSpeed",
-            "expected": "near 1800 \u00b1 50",
+            "expected": "near 1800 ± 50",
             "actual": "1800 rpm",
             "state": "valid",
             "matched": true
@@ -1540,8 +1600,8 @@
                 {
                   "name": "EngineSpeed",
                   "change": "changed",
-                  "before_expected": "near 1800 \u00b1 50",
-                  "after_expected": "near 1800 \u00b1 50",
+                  "before_expected": "near 1800 ± 50",
+                  "after_expected": "near 1800 ± 50",
                   "before_actual": "1800 rpm",
                   "after_actual": "1650 rpm",
                   "before_state": "valid",
@@ -1607,7 +1667,7 @@
               "signals": [
                 {
                   "name": "EngineSpeed",
-                  "expected": "near 1800 \u00b1 50",
+                  "expected": "near 1800 ± 50",
                   "actual": "1800 rpm",
                   "state": "valid",
                   "matched": true
@@ -1739,6 +1799,16 @@
                 "after_actual": 4,
                 "before_sample_ms": null,
                 "after_sample_ms": 100.0,
+                "before_expected_availability": null,
+                "after_expected_availability": null,
+                "before_actual_availability": null,
+                "after_actual_availability": null,
+                "before_availability_ms": null,
+                "after_availability_ms": null,
+                "before_availability_since_ms": null,
+                "after_availability_since_ms": null,
+                "before_availability_reason": null,
+                "after_availability_reason": null,
                 "before_compared": null,
                 "after_compared": null
               }
@@ -1796,7 +1866,7 @@
                 {
                   "name": "EngineSpeed",
                   "change": "removed",
-                  "before_expected": "near 1800 \u00b1 50",
+                  "before_expected": "near 1800 ± 50",
                   "after_expected": null,
                   "before_actual": "1800 rpm",
                   "after_actual": null,

@@ -278,8 +278,3 @@ def stream_problems(
     if complete and current is not None:
         problems.append(f"Run {current} has no result (the stream ended inside its window)")
     return problems
-
-
-def run_window(events: Sequence[Mapping], run: str, run_key: str = "run") -> List[Mapping]:
-    """The lines of one Run (its run_start to its result, the lines that carry it)."""
-    return [e for e in events if e.get(run_key) == run]

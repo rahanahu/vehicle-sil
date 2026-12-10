@@ -56,7 +56,7 @@ ECU の変数の読み書きは、サーバーの API とクライアントの�
   - **完全一致時**: 共通記録終端時刻付きの緑色一致バッジを表示します。
   - **時刻付き乖離あり（`divergenceAt !== null`）**: **最初の乖離: `<t> ms`** ピル、**乖離箇所へズーム**、および **Before** / **After** 双方の **`<t> ms` の CAN を開く** ボタン（サーバー保持実行と `local:*` ファイルの両方で有効）を表示します。
   - **非時刻差分のみ（`divergenceAt === null`）**: 記録終端の相違・追加/削除信号・CAN リング欠落・結果/メタデータ差分などの理由を明示し、壊れた時刻表示を出さずに時刻指定なしの Before / After CAN 遷移ボタンを有効化します。
-  - **ステップ判定根拠・信号・Fault/イベント/CAN の内訳**: `scenarioFailureDiff` および `stepDiffs[]`（`conditionDiffs`、`writeDiffs`、`beforeFailureWrite` / `afterFailureWrite`、デコード済み `signalDiffs` を含む `canEvidenceDiff`）、乖離した信号一覧（クリックすると検索・プリセット・participant・非表示の絞り込みを解除して `firstDivergenceMs` 周辺へズーム＆カーソル固定）、および Fault・イベント・インライン CAN の差分と先頭時刻ジャンプを表示します。
+  - **ステップ判定根拠・信号・利用状態・Fault/イベント/CAN の内訳**: `scenarioFailureDiff` および `stepDiffs[]`（I/O 利用状態項目を含む `conditionDiffs`、`writeDiffs`、`beforeFailureWrite` / `afterFailureWrite`、デコード済み `signalDiffs` を含む `canEvidenceDiff`）、乖離した信号および I/O 利用状態履歴一覧（`availability.items[]`。クリックすると検索・プリセット・participant・非表示の絞り込みを解除して `firstDivergenceMs` 周辺へズーム＆カーソル固定）、および Fault・イベント・インライン CAN の差分と先頭時刻ジャンプを表示します。
 - **基準波形のゴースト重畳**: `<vehicle-sil-timeline>` は数値レーンに **Before** 基準波形を破線ゴーストとして重畳し（`written` / `sampled` 各系列独立）、離散レーンには基準ストリップを追加して、カーソル読み取りに `<before> → <after> (Δ <diff>)` を表示します。メモリ上のドキュメントを直接渡すためタイムラインの二重取得は発生しません。
 
 ## participant を自分で起動する

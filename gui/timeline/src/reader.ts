@@ -3,6 +3,9 @@ import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { FORMAT, KNOWN, SUPPORTED_FORMATS, isNum, isObject, knows } from './types.ts';
 import type {
+  AvailabilityGap,
+  RawAvailabilityDropped,
+  RawAvailabilityEntry,
   RawCanEvidence,
   RawCanEvidenceSignal,
   RawComparison,
@@ -19,6 +22,7 @@ import type {
   ScalarValue,
   SeriesGap,
   SeriesModel,
+  TimelineAvailabilityState,
   TimelineNetworkKind,
   VehicleSilTimelineFault,
 } from './types.ts';
@@ -28,6 +32,15 @@ export type ReadTimelineResult =
 
 const SUPPORTED_FORMAT_LABEL = SUPPORTED_FORMATS.join(' / ');
 const VALID_NETWORK_KINDS = new Set<string>(['can', 'lin', 'ethernet']);
+const VALID_AVAILABILITY_STATES = new Set<string>(['active', 'inactive', 'unknown']);
+const VALID_AVAILABILITY_REASONS = new Set<string>([
+  'mismatch',
+  'not_reported',
+  'no_sample_yet',
+  'no_sample_in_window',
+  'no_value_since_availability',
+  'disconnected',
+]);
 const CAN_EVIDENCE_TIME_KEYS = ['at_ms', 'started_at_ms', 'observable_at_ms', 'ack_at_ms'] as const;
 const CAN_EVIDENCE_INT_BOUNDS: readonly (readonly [string, number])[] = [
   ['can_id', 0x1fffffff],
@@ -297,6 +310,45 @@ function normalizeFailureObject(
         fc['sample_ms'] = sampleMs;
       }
 
+      if (hasOwn(fc, 'expected_availability') && fc['expected_availability'] !== undefined) {
+        const expAv = fc['expected_availability'];
+        if (typeof expAv !== 'string' || !VALID_AVAILABILITY_STATES.has(expAv)) {
+          return { errorField: fieldPath(fcPath, 'expected_availability') };
+        }
+      } else if (wc && typeof wc.availability === 'string') {
+        fc['expected_availability'] = wc.availability;
+      }
+
+      if (
+        hasOwn(fc, 'actual_availability') &&
+        fc['actual_availability'] !== null &&
+        fc['actual_availability'] !== undefined
+      ) {
+        const actAv = fc['actual_availability'];
+        if (typeof actAv !== 'string' || !VALID_AVAILABILITY_STATES.has(actAv)) {
+          return { errorField: fieldPath(fcPath, 'actual_availability') };
+        }
+      }
+
+      for (const avTKey of ['availability_ms', 'availability_since_ms'] as const) {
+        if (hasOwn(fc, avTKey) && fc[avTKey] !== null && fc[avTKey] !== undefined) {
+          const avTVal = validateNonNegFiniteNumber(fc[avTKey]);
+          if (avTVal === null) return { errorField: fieldPath(fcPath, avTKey) };
+          fc[avTKey] = avTVal;
+        }
+      }
+
+      if (
+        hasOwn(fc, 'availability_reason') &&
+        fc['availability_reason'] !== null &&
+        fc['availability_reason'] !== undefined
+      ) {
+        const avReason = fc['availability_reason'];
+        if (typeof avReason !== 'string' || !VALID_AVAILABILITY_REASONS.has(avReason)) {
+          return { errorField: fieldPath(fcPath, 'availability_reason') };
+        }
+      }
+
       if (hasOwn(fc, 'compared')) {
         const rawCmp = fc['compared'];
         const cmpPath = fieldPath(fcPath, 'compared');
@@ -467,14 +519,21 @@ function normalizeTimelineDocument(
         const normWConds: unknown[] = [];
         for (let wci = 0; wci < rawWConds.length; wci++) {
           const wc = rawWConds[wci];
-          if (isObject(wc) && Array.isArray(wc['compare'])) {
-            const cmpPrefix = fieldPath(
-              `${fieldPath(stepPath, 'watch', 'conditions')}[${wci}]`,
-              'compare',
-            );
-            const cmpRes = normalizeComparisons(wc['compare'], cmpPrefix);
-            if (cmpRes.errorField !== undefined) return cmpRes;
-            normWConds.push({ ...wc, compare: cmpRes.value });
+          if (isObject(wc)) {
+            const wcPath = `${fieldPath(stepPath, 'watch', 'conditions')}[${wci}]`;
+            const wcCopy: Record<string, unknown> = { ...wc };
+            if (Array.isArray(wcCopy['compare'])) {
+              const cmpRes = normalizeComparisons(wcCopy['compare'], fieldPath(wcPath, 'compare'));
+              if (cmpRes.errorField !== undefined) return cmpRes;
+              wcCopy['compare'] = cmpRes.value;
+            }
+            if (hasOwn(wcCopy, 'availability') && wcCopy['availability'] !== undefined) {
+              const wcAv = wcCopy['availability'];
+              if (typeof wcAv !== 'string' || !VALID_AVAILABILITY_STATES.has(wcAv)) {
+                return { errorField: fieldPath(wcPath, 'availability') };
+              }
+            }
+            normWConds.push(wcCopy);
           } else {
             normWConds.push(wc);
           }
@@ -530,15 +589,116 @@ function normalizeTimelineDocument(
     normalizedSteps.push(copy as unknown as RawStep);
   }
 
-  return {
-    value: {
-      ...(raw as unknown as RawTimeline),
-      vehicle_sil_timeline: FORMAT,
-      recorded_to_ms: normalizedRecTo,
-      scenario: normalizedScenario,
-      steps: normalizedSteps,
-    },
+  const rawSeriesList = raw['series'] as Record<string, unknown>[];
+  const normalizedSeries: RawSeries[] = [];
+  for (let sidx = 0; sidx < rawSeriesList.length; sidx++) {
+    const rs = rawSeriesList[sidx];
+    const sPath = `series[${sidx}]`;
+    if (hasOwn(rs, 'availability') && rs['availability'] !== undefined) {
+      const rawAvail = rs['availability'];
+      const avPath = fieldPath(sPath, 'availability');
+      if (!Array.isArray(rawAvail)) return { errorField: avPath };
+      const normAvail: RawAvailabilityEntry[] = [];
+      let prevAt: number | null = null;
+      for (let aidx = 0; aidx < rawAvail.length; aidx++) {
+        const entry = rawAvail[aidx];
+        const ePath = `${avPath}[${aidx}]`;
+        if (!isObject(entry)) return { errorField: ePath };
+        if (!hasOwn(entry, 'at_ms')) return { errorField: fieldPath(ePath, 'at_ms') };
+        if (!hasOwn(entry, 'state')) return { errorField: fieldPath(ePath, 'state') };
+        const atVal = validateNonNegFiniteNumber(entry['at_ms']);
+        if (atVal === null) return { errorField: fieldPath(ePath, 'at_ms') };
+        if (prevAt !== null && atVal < prevAt) {
+          return { errorField: fieldPath(ePath, 'at_ms') };
+        }
+        prevAt = atVal;
+        const stVal = entry['state'];
+        if (
+          stVal !== null &&
+          (typeof stVal !== 'string' || !VALID_AVAILABILITY_STATES.has(stVal))
+        ) {
+          return { errorField: fieldPath(ePath, 'state') };
+        }
+        normAvail.push({ at_ms: atVal, state: stVal as TimelineAvailabilityState | null });
+      }
+      normalizedSeries.push({ ...(rs as unknown as RawSeries), availability: normAvail });
+    } else {
+      normalizedSeries.push({ ...(rs as unknown as RawSeries) });
+    }
+  }
+
+  let normalizedLimits: RawLimits | undefined = raw['limits'] as RawLimits | undefined;
+  if (hasOwn(raw, 'limits') && raw['limits'] !== null && raw['limits'] !== undefined) {
+    if (!isObject(raw['limits'])) return { errorField: 'limits' };
+    const limCopy: Record<string, unknown> = { ...raw['limits'] };
+    for (const intKey of ['availability_per_series', 'availability_total'] as const) {
+      if (hasOwn(limCopy, intKey) && limCopy[intKey] !== undefined) {
+        const v = limCopy[intKey];
+        if (!isStrictInt(v) || v < 0) return { errorField: fieldPath('limits', intKey) };
+        if (v === 0) limCopy[intKey] = 0;
+      }
+    }
+    if (hasOwn(limCopy, 'availability_dropped') && limCopy['availability_dropped'] !== undefined) {
+      const rawAvDrop = limCopy['availability_dropped'];
+      const adPath = fieldPath('limits', 'availability_dropped');
+      if (!Array.isArray(rawAvDrop)) return { errorField: adPath };
+      const normAvDrop: RawAvailabilityDropped[] = [];
+      for (let didx = 0; didx < rawAvDrop.length; didx++) {
+        const d = rawAvDrop[didx];
+        const dPath = `${adPath}[${didx}]`;
+        if (!isObject(d)) return { errorField: dPath };
+        if (typeof d['variable'] !== 'string' || d['variable'] === '') {
+          return { errorField: fieldPath(dPath, 'variable') };
+        }
+        if (!hasOwn(d, 'dropped') || !isStrictInt(d['dropped']) || d['dropped'] < 0) {
+          return { errorField: fieldPath(dPath, 'dropped') };
+        }
+        let fromMs: number | null = null;
+        if (
+          hasOwn(d, 'dropped_from_ms') &&
+          d['dropped_from_ms'] !== null &&
+          d['dropped_from_ms'] !== undefined
+        ) {
+          fromMs = validateNonNegFiniteNumber(d['dropped_from_ms']);
+          if (fromMs === null) return { errorField: fieldPath(dPath, 'dropped_from_ms') };
+        }
+        let beforeMs: number | null = null;
+        if (
+          hasOwn(d, 'dropped_before_ms') &&
+          d['dropped_before_ms'] !== null &&
+          d['dropped_before_ms'] !== undefined
+        ) {
+          beforeMs = validateNonNegFiniteNumber(d['dropped_before_ms']);
+          if (beforeMs === null) return { errorField: fieldPath(dPath, 'dropped_before_ms') };
+        }
+        if (fromMs !== null && beforeMs !== null && beforeMs < fromMs) {
+          return { errorField: fieldPath(dPath, 'dropped_before_ms') };
+        }
+        normAvDrop.push({
+          ...d,
+          variable: d['variable'],
+          dropped: d['dropped'] === 0 ? 0 : d['dropped'],
+          dropped_from_ms: fromMs,
+          dropped_before_ms: beforeMs,
+        });
+      }
+      limCopy['availability_dropped'] = normAvDrop;
+    }
+    normalizedLimits = limCopy as RawLimits;
+  }
+
+  const normalizedDoc: RawTimeline = {
+    ...(raw as unknown as RawTimeline),
+    vehicle_sil_timeline: FORMAT,
+    recorded_to_ms: normalizedRecTo,
+    scenario: normalizedScenario,
+    steps: normalizedSteps,
+    series: normalizedSeries,
   };
+  if (normalizedLimits !== undefined) {
+    normalizedDoc.limits = normalizedLimits;
+  }
+  return { value: normalizedDoc };
 }
 
 /**
@@ -695,6 +855,7 @@ export function readSeries(s: RawSeries, type: string, tr: Translator = t): Read
       firstMs: isNum(s.first_ms) ? s.first_ms : null,
       lastMs: isNum(s.last_ms) ? s.last_ms : null,
       samples: Number.isInteger(s.samples) ? (s.samples as number) : null,
+      availability: Array.isArray(s.availability) ? s.availability : null,
     },
   };
 }
@@ -716,6 +877,79 @@ export function gapOf(
   );
   if (!d || !isNum(d.dropped_from_ms) || !isNum(d.dropped_before_ms)) return null;
   return { from: d.dropped_from_ms, before: d.dropped_before_ms, dropped: d.dropped };
+}
+
+/**
+ * Returns eviction gaps for a variable's availability transitions from `limits.availability_dropped`.
+ * Preserves open-ended `before: null` (when 0 surviving transitions remain).
+ */
+export function availabilityGapsOf(
+  limits: RawLimits | undefined,
+  variable: string,
+): AvailabilityGap[] {
+  if (!isObject(limits) || !Array.isArray(limits.availability_dropped)) return [];
+  const gaps: AvailabilityGap[] = [];
+  for (const d of limits.availability_dropped) {
+    if (!isObject(d) || d.variable !== variable) continue;
+    if (!isStrictInt(d.dropped) || d.dropped <= 0) continue;
+    if (!isNum(d.dropped_from_ms) || d.dropped_from_ms < 0) continue;
+    const before =
+      isNum(d.dropped_before_ms) && d.dropped_before_ms >= 0 ? d.dropped_before_ms : null;
+    gaps.push({
+      from: d.dropped_from_ms === 0 ? 0 : d.dropped_from_ms,
+      before: before === 0 ? 0 : before,
+      dropped: d.dropped,
+    });
+  }
+  gaps.sort((a, b) => a.from - b.from);
+  return gaps;
+}
+
+/**
+ * Evaluates piecewise-constant effective I/O availability and its transition timestamp at `atMs`.
+ * Completely independent of `series.lastMs`.
+ */
+export function availabilitySinceAt(
+  entries: readonly RawAvailabilityEntry[] | null | undefined,
+  atMs: number,
+  recordedTo: number | null,
+  gaps?: readonly AvailabilityGap[] | null,
+): { state: TimelineAvailabilityState | null; atMs: number } | null {
+  if (!isNum(atMs) || atMs < 0) return null;
+  if (isNum(recordedTo) && atMs > recordedTo) return null;
+  if (Array.isArray(gaps)) {
+    for (const g of gaps) {
+      if (g.dropped > 0 && atMs >= g.from && (g.before === null || atMs < g.before)) {
+        return null;
+      }
+    }
+  }
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  if (atMs < entries[0].at_ms) return null;
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entries[mid].at_ms <= atMs) lo = mid + 1;
+    else hi = mid;
+  }
+  const idx = lo - 1;
+  if (idx < 0) return null;
+  return { state: entries[idx].state, atMs: entries[idx].at_ms };
+}
+
+/**
+ * Evaluates piecewise-constant effective I/O availability state at `atMs`.
+ * Completely independent of `series.lastMs`.
+ */
+export function availabilityAt(
+  entries: readonly RawAvailabilityEntry[] | null | undefined,
+  atMs: number,
+  recordedTo: number | null,
+  gaps?: readonly AvailabilityGap[] | null,
+): TimelineAvailabilityState | null {
+  const obs = availabilitySinceAt(entries, atMs, recordedTo, gaps);
+  return obs ? obs.state : null;
 }
 
 /**

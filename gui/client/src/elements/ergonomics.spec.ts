@@ -1,9 +1,8 @@
+import { settle } from '../testing/elements-harness';
 import { definePanel, setUiText as setUiTextFromMain } from '../index';
 import type { DashboardPanelProps, Outside } from '../index';
 import { fakeFront, refused, viewOf } from './fake-front';
 import { pageIntent, setReasonText, setUiText } from './index';
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function mount<K extends keyof HTMLElementTagNameMap>(
   tag: K,

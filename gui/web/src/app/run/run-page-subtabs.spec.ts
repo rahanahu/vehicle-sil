@@ -1,35 +1,17 @@
 import { TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
-import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
 import { LanguageChoice, PAGE_RELOAD } from '../core/i18n/language-choice';
-import { createRunPageHarness } from './run-page-test-harness';
+import { useRunPageHarness } from './run-page-test-harness';
 
 describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', () => {
-  const harness = createRunPageHarness(() => new FakeWebSockets(), {
-    useFakeTimers: () => vi.useFakeTimers(),
-    useRealTimers: () => vi.useRealTimers(),
-    advanceTimersByTimeAsync: (ms) => vi.advanceTimersByTimeAsync(ms),
-  });
-  const { response, server, advance, settle, checkRequest, openWithFiles } = harness;
-
-  beforeAll(async () => {
-    harness.setExamples(await protocolExamples());
-  });
-
-  beforeEach(async () => {
-    await harness.setup();
-  });
-
-  afterEach(() => {
-    localStorage.removeItem('vehicle-sil-gui-language');
-    harness.teardown();
-  });
+  const harness = useRunPageHarness();
+  const { response, server, advance, settle, feed, passCheck, checkRequest, openWithFiles } =
+    harness;
 
   it('defaults to Overview / Scenario tab and switches tabs via clicks and arrow/Home/End keys', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
 
     const root = fixture.nativeElement as HTMLElement;
     const overviewBtn = harness.button(fixture, 'run-subtab-overview');
@@ -85,8 +67,7 @@ describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', (
 
   it('shows warning/error badges on Logs and Check & Status tabs for problems, check failures, and lateness', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-failed'));
-    await settle();
+    await passCheck(response('check-failed'));
 
     const root = fixture.nativeElement as HTMLElement;
     const diagBadge = root.querySelector<HTMLElement>(
@@ -118,14 +99,11 @@ describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', (
     // Clear check warning and feed ws-launcher-crash for Logs error badge
     page.selectFile('simulation.yaml');
     await settle();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     expect(root.querySelector('[data-testid="run-subtab-diagnostics-badge"]')).toBeNull();
     expect(root.querySelector('[data-testid="run-subtab-logs-badge"]')).toBeNull();
 
-    for (const msg of server('ws-launcher-crash').slice(2)) {
-      harness.fake.last().send(msg);
-    }
+    await feed(server('ws-launcher-crash').slice(2));
     await settle();
     expect(harness.text(fixture, 'run-subtab-logs-badge')).toContain('2');
     expect(
@@ -135,8 +113,7 @@ describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', (
 
   it('adds a Check & Status warning badge when simulation falls behind real time', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
 
     const wsTime = server('ws-time');
     const pausedTimeMsg = wsTime.find(
@@ -186,12 +163,9 @@ describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', (
 
   it('auto-switches sub-tabs and focuses target headings on jumps, show helpers, and URL fragments', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
 
-    for (const msg of server('ws-launcher-crash').slice(2)) {
-      harness.fake.last().send(msg);
-    }
+    await feed(server('ws-launcher-crash').slice(2));
     await settle();
 
     const root = fixture.nativeElement as HTMLElement;
@@ -248,8 +222,7 @@ describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', (
 
   it('keeps Advanced Options collapsed by default, auto-opens on non-default values, and resets on file switch', async () => {
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
 
     const root = fixture.nativeElement as HTMLElement;
     const details = root.querySelector<HTMLDetailsElement>('[data-testid="advanced-options"]')!;
@@ -301,15 +274,13 @@ describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', (
 
     page.selectFile('forever.yaml');
     await settle();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     expect(page.activeAdvancedCount()).toBe(0);
     expect(details.open).toBe(false);
 
     page.selectFile('simulation.yaml');
     await settle();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
     expect(page.activeAdvancedCount()).toBe(1);
     expect(details.open).toBe(true);
   });
@@ -317,8 +288,7 @@ describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', (
   it('preserves the active sub-tab across language switch remounts', async () => {
     await harness.reconfigure([{ provide: PAGE_RELOAD, useValue: vi.fn() }]);
     const fixture = await openWithFiles();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
+    await passCheck();
 
     harness.button(fixture, 'run-subtab-logs').click();
     TestBed.tick();

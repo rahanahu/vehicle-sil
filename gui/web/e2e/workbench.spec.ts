@@ -3,7 +3,14 @@ import { copyFileSync, cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { CONFIGS, launchGuiServer, REPLAY_LAUNCHER, REPOSITORY } from './support/gui-server';
+import {
+  CONFIGS,
+  type GuiServer,
+  launchGuiServer,
+  REPLAY_LAUNCHER,
+  REPOSITORY,
+} from './support/gui-server';
+import { stopRun } from './support/variables-page';
 import { expectHandoverPausedSession, protocolExample, RUN_TIMEOUT } from './support/run-page';
 
 test.describe.configure({ mode: 'parallel' });
@@ -727,19 +734,38 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
   });
 }
 
-test('workbench shows the active stop time and restores the next run input', async ({ page }) => {
-  test.skip(
-    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
-  );
-  const server = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    config: join(CONFIGS, 'forever.yaml'),
-    env: { REPLAY_FEATURES: features },
-    port: 0,
-    web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
+test.describe('workbench replay UI (forever.yaml)', () => {
+  test.describe.configure({ mode: 'serial' });
+  let server: GuiServer;
+
+  test.beforeAll(async () => {
+    test.skip(
+      process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
+      'run with verify-web.py --workbench',
+    );
+    server = await launchGuiServer({
+      launcher: REPLAY_LAUNCHER,
+      root: CONFIGS,
+      config: join(CONFIGS, 'forever.yaml'),
+      env: { REPLAY_TICK_MS: '50', REPLAY_FEATURES: features, REPLAY_VARIABLES: 'more' },
+      port: 0,
+      web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
+    });
   });
-  try {
+
+  test.afterEach(async ({ page }) => {
+    if (server) {
+      await stopRun(page, { base: new URL('/', server.url).href, token: server.token }).catch(
+        () => undefined,
+      );
+    }
+  });
+
+  test.afterAll(async () => {
+    await server?.stop();
+  });
+
+  test('workbench shows the active stop time and restores the next run input', async ({ page }) => {
     let socket: WebSocketRoute | undefined;
     await page.routeWebSocket(/\/ws$/, (ws) => {
       ws.connectToServer();
@@ -771,24 +797,9 @@ test('workbench shows the active stop time and restores the next run input', asy
 
     send({ ...running, id: '2' });
     await expect(page.getByText('Stop at (ms): No limit', { exact: true })).toBeVisible();
-  } finally {
-    await server.stop();
-  }
-});
-
-test('workbench shows the overall failure when the scenario passed', async ({ page }) => {
-  test.skip(
-    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
-  );
-  const server = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    config: join(CONFIGS, 'forever.yaml'),
-    env: { REPLAY_FEATURES: features },
-    port: 0,
-    web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
   });
-  try {
+
+  test('workbench shows the overall failure when the scenario passed', async ({ page }) => {
     let socket: WebSocketRoute | undefined;
     await page.routeWebSocket(/\/ws$/, (ws) => {
       ws.connectToServer();
@@ -824,402 +835,11 @@ test('workbench shows the overall failure when the scenario passed', async ({ pa
     await expect(page.getByRole('heading', { name: 'simulation.yaml · failed' })).toBeVisible();
     await expect(page.getByText(/Run #\d+/)).toHaveCount(0);
     await expect(page.getByText('Scenario: passed', { exact: true })).toBeVisible();
-  } finally {
-    await server.stop();
-  }
-});
-
-test('workbench preserves waveform history when another trace is added or removed', async ({
-  page,
-}) => {
-  test.skip(
-    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
-    'run with verify-web.py --workbench',
-  );
-  const server = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    config: join(CONFIGS, 'forever.yaml'),
-    env: { REPLAY_TICK_MS: '50', REPLAY_FEATURES: features, REPLAY_VARIABLES: 'more' },
-    port: 0,
-    web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
   });
-  try {
-    await page.goto(server.url);
-    await page.getByRole('button', { name: 'Start', exact: true }).click();
-    await page.locator('app-io-row').filter({ hasText: 'engine.demand' }).hover();
-    await page.getByRole('button', { name: 'Add engine.demand to waveforms' }).click();
-    const showWaveforms = page.getByRole('button', { name: 'Waveforms', exact: true });
-    await showWaveforms.click();
-    const demand = page.getByRole('img', { name: 'engine.demand waveform' }).locator('path.trace');
-    await expect(demand).toHaveAttribute('d', /L /, { timeout: RUN_TIMEOUT });
 
-    // Freeze sampling so new data cannot replace the original history during either assertion.
-    await page.getByRole('button', { name: 'Stop', exact: true }).click();
-    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
-      timeout: RUN_TIMEOUT,
-    });
-    await page.getByRole('button', { name: 'ECU I/O', exact: true }).click();
-    await page.locator('app-io-row').filter({ hasText: 'engine.enabled' }).hover();
-    await page.getByRole('button', { name: 'Add engine.enabled to waveforms' }).click();
-    await showWaveforms.click();
-    const enabled = page.getByRole('img', { name: 'engine.enabled waveform' });
-    await expect(enabled).toBeVisible();
-    await expect(demand).toHaveAttribute('d', /L /);
-    await enabled.locator('..').getByRole('button', { name: 'Remove' }).click();
-    await expect(enabled).toHaveCount(0);
-    await expect(demand).toHaveAttribute('d', /L /);
-  } finally {
-    await server.stop();
-  }
-});
-
-test('workbench writes an ECU input, detaches the ECU, and loads the recorded YAML', async ({
-  page,
-}) => {
-  test.skip(
-    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
-    'run with verify-web.py --workbench',
-  );
-  test.setTimeout(120_000);
-  const server = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    config: join(CONFIGS, 'forever.yaml'),
-    env: { REPLAY_TICK_MS: '50', REPLAY_FEATURES: features, REPLAY_VARIABLES: 'more' },
-    port: 0,
-    web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
-  });
-  try {
-    const errors: string[] = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    await page.clock.install();
-    await page.clock.resume();
-    await page.goto(server.url);
-    await expect(page.getByRole('button', { name: 'Record & start' })).toBeEnabled();
-    const network = page.getByRole('combobox', { name: 'Network', exact: true });
-    const scenario = page.getByRole('combobox', { name: 'Scenario', exact: true });
-    await expect(network).toHaveValue('forever.yaml');
-    await expect(network.locator('option[value="scenarios/throttle.yaml"]')).toHaveCount(0);
-    await expect(scenario.locator('option[value="scenarios/throttle.yaml"]')).toHaveCount(1);
-    await page.getByRole('button', { name: 'Network Designer', exact: true }).click();
-    await expect(page.getByRole('textbox', { name: 'Network YAML' })).toHaveValue(
-      /vehicle_sil_simulation/,
-    );
-    await page.getByRole('button', { name: 'Settings', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Scenario folder' })).toBeVisible();
-    const folder = mkdtempSync(join(tmpdir(), 'vehicle-sil-scenarios-'));
-    try {
-      copyFileSync(join(CONFIGS, 'forever.yaml'), join(folder, 'network.yaml'));
-      copyFileSync(join(CONFIGS, 'scenarios', 'throttle.yaml'), join(folder, 'throttle.yaml'));
-      await page.locator('input[webkitdirectory]').setInputFiles(folder);
-      await page.getByRole('button', { name: 'Scenario', exact: true }).click();
-      const folderFiles = page.getByRole('combobox', { name: 'Scenario folder files' });
-      await expect(folderFiles.getByRole('option')).toHaveText(['Folder files', 'throttle.yaml']);
-      await folderFiles.selectOption('throttle.yaml');
-      await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
-        /vehicle_sil_scenario/,
-      );
-    } finally {
-      rmSync(folder, { recursive: true, force: true });
-    }
-    await page.getByRole('button', { name: 'ECU I/O', exact: true }).click();
-    await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('max');
-    const observer = await page.context().newPage();
-    await observer.goto(server.url);
-    await observer
-      .getByRole('combobox', { name: 'Network', exact: true })
-      .selectOption('simulation.yaml');
-    await expect(
-      observer
-        .getByRole('combobox', { name: 'Scenario', exact: true })
-        .locator('option[value="scenarios/throttle.yaml"]'),
-    ).toHaveCount(1);
-    await observer
-      .getByRole('combobox', { name: 'Scenario', exact: true })
-      .selectOption('scenarios/throttle.yaml');
-    // The session can arrive over the socket before the start response. Delay that response
-    // beyond the old five-second limit: its session ID must still identify this recording.
-    let releaseStart!: () => void;
-    const holdStart = new Promise<void>((resolve) => {
-      releaseStart = resolve;
-    });
-    let markStartFetched!: () => void;
-    const startFetched = new Promise<void>((resolve) => {
-      markStartFetched = resolve;
-    });
-    await page.route(
-      '**/api/run',
-      async (route) => {
-        const response = await route.fetch();
-        markStartFetched();
-        await holdStart;
-        await route.fulfill({ response });
-      },
-      { times: 1 },
-    );
-    const start = page.waitForRequest(
-      (request) => request.url().endsWith('/api/run') && request.method() === 'POST',
-    );
-    const started = page.waitForResponse(
-      (response) => response.url().endsWith('/api/run') && response.request().method() === 'POST',
-    );
-    try {
-      await page.getByRole('button', { name: 'Record & start' }).click();
-      expect((await start).postDataJSON()).not.toHaveProperty('stop_at_ms');
-      await startFetched;
-      await expect(page.getByText('Starting recording…')).toBeVisible();
-      await expect(page.getByText('Network: forever.yaml', { exact: true })).toBeVisible();
-      await expect(observer.getByText('Network: forever.yaml', { exact: true })).toBeVisible();
-      await expect(observer.getByText('Scenario: Free run', { exact: true })).toBeVisible();
-      await page.clock.fastForward(5_500);
-    } finally {
-      releaseStart();
-    }
-    await started;
-    await expect(page.getByText('Recording', { exact: false }).first()).toBeVisible();
-    const demand = page.getByRole('spinbutton', { name: 'engine.demand', exact: true });
-    await expect(demand).toBeEnabled({ timeout: RUN_TIMEOUT });
-    expect(
-      (await page.getByRole('slider', { name: 'Adjust engine.demand' }).boundingBox())?.width,
-    ).toBeGreaterThanOrEqual(84);
-    await demand.fill('70');
-    await demand.press('Enter');
-    await expect(
-      page
-        .locator('app-io-row')
-        .filter({ hasText: 'engine.warning' })
-        .getByRole('img', { name: 'ON', exact: true }),
-    ).toBeVisible();
-
-    const enabled = page.getByRole('switch', { name: 'engine.enabled', exact: true });
-    await expect(enabled).toBeEnabled();
-    await expect(enabled).not.toBeChecked();
-    let forwardWrite!: () => void;
-    const holdWrite = new Promise<void>((resolve) => {
-      forwardWrite = resolve;
-    });
-    await page.route(
-      '**/api/write',
-      async (route) => {
-        await holdWrite;
-        await route.continue();
-      },
-      { times: 1 },
-    );
-    try {
-      await enabled.click();
-      await expect(enabled).toHaveAttribute('aria-busy', 'true');
-      await expect(enabled).not.toBeChecked();
-    } finally {
-      forwardWrite();
-    }
-    await expect(enabled).toBeChecked();
-    await expect(enabled).toBeEnabled();
-
-    const [ecu] = await Promise.all([
-      page.context().waitForEvent('page'),
-      page.getByRole('button', { name: 'Open ECU in new tab' }).click(),
-    ]);
-    await expect(ecu.getByRole('combobox', { name: 'ECU', exact: true })).toHaveValue('Engine');
-    await expect(ecu.getByRole('spinbutton', { name: 'engine.demand', exact: true })).toHaveValue(
-      '70',
-    );
-    await ecu.bringToFront();
-    const detachedDemand = ecu.getByRole('spinbutton', { name: 'engine.demand', exact: true });
-    await detachedDemand.fill('60');
-    await detachedDemand.press('Enter');
-    await expect(demand).toHaveValue('60', { timeout: RUN_TIMEOUT });
-    await page.bringToFront();
-    await page.locator('app-io-row').filter({ hasText: 'engine.demand' }).hover();
-    await page.getByRole('button', { name: 'Add engine.demand to waveforms' }).click();
-    await page.getByRole('button', { name: 'Waveforms', exact: true }).click();
-    const [wave] = await Promise.all([
-      page.context().waitForEvent('page'),
-      page.getByRole('button', { name: 'Open waveforms in new tab' }).click(),
-    ]);
-    await wave.bringToFront();
-    const trace = wave.getByRole('img', { name: 'engine.demand waveform' });
-    await expect(trace.locator('path.trace')).toHaveCount(1, { timeout: RUN_TIMEOUT });
-    await ecu.bringToFront();
-    await detachedDemand.fill('80');
-    await detachedDemand.press('Enter');
-    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
-    await wave.bringToFront();
-    await expect(trace.locator('path.trace')).toHaveAttribute('d', /[MLH]/);
-    await wave.close();
-    await ecu.close();
-    await page.bringToFront();
-
-    // Mid-run Load recording omits end_ms and shows mid-run notice
-    await page.getByRole('button', { name: 'Scenario', exact: true }).click();
-    await page.getByRole('button', { name: 'Load recording' }).click();
-    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
-      /engine\.demand.*70/,
-    );
-    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).not.toHaveValue(/^end_ms:/m);
-    await expect(page.getByTestId('workbench-recording-meta')).toContainText(
-      'mid-run: end_ms omitted until run ends',
-    );
-
-    await page.getByRole('button', { name: 'Stop', exact: true }).click();
-    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
-      timeout: RUN_TIMEOUT,
-    });
-    await expect(observer.getByRole('combobox', { name: 'Network', exact: true })).toHaveValue(
-      'simulation.yaml',
-    );
-    await expect(observer.getByRole('combobox', { name: 'Scenario', exact: true })).toHaveValue(
-      'scenarios/throttle.yaml',
-    );
-    await observer.close();
-    // After Stop, Load recording carries finalized end_ms
-    await page.getByRole('button', { name: 'Load recording' }).click();
-    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
-      /engine\.demand.*70/,
-    );
-    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(/end_ms: \d+/);
-    await expect(page.getByTestId('workbench-recording-meta')).toContainText(/end_ms: \d+ ms/);
-    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).not.toHaveValue(
-      /# {3}- expect:/,
-    );
-    // A refused next start did not create a session and must leave the previous recording available.
-    await page.route(
-      '**/api/run',
-      (route) => route.fulfill({ status: 409, json: { error: 'refused' } }),
-      { times: 1 },
-    );
-    const rejected = page.waitForResponse(
-      (response) => response.url().endsWith('/api/run') && response.status() === 409,
-    );
-    await page.getByRole('button', { name: 'Start', exact: true }).click();
-    await rejected;
-    await expect(page.getByRole('button', { name: 'Load recording' })).toBeVisible();
-    await page.getByRole('button', { name: 'Load recording' }).click();
-    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
-      /engine\.demand.*70/,
-    );
-    // Starting a second, unrecorded run must not attribute the first run's recording to it.
-    await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('1');
-    await page.getByRole('button', { name: 'Start', exact: true }).click();
-    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible({
-      timeout: RUN_TIMEOUT,
-    });
-    await page.getByRole('button', { name: 'Stop', exact: true }).click();
-    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
-      timeout: RUN_TIMEOUT,
-    });
-    await expect(page.getByRole('button', { name: 'Load recording' })).toHaveCount(0);
-    await page.getByRole('button', { name: 'ECU I/O', exact: true }).click();
-    await page.getByRole('checkbox', { name: 'Start paused' }).check();
-    await page.getByRole('button', { name: 'Start', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeEnabled({
-      timeout: RUN_TIMEOUT,
-    });
-    const pausedDemand = page.getByRole('spinbutton', { name: 'engine.demand', exact: true });
-    await pausedDemand.fill('40');
-    await pausedDemand.press('Enter');
-    const row = page.locator('app-io-row').filter({ hasText: 'engine.demand' });
-    await expect(row.getByText('Write pending')).toBeVisible();
-    await page.clock.fastForward(11_000);
-    await expect(row.getByText('Write pending')).toBeVisible();
-    await expect(row.getByText('Write failed')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Resume', exact: true }).click();
-    await expect(row.getByText('Write pending')).toHaveCount(0, { timeout: RUN_TIMEOUT });
-    await page.getByRole('button', { name: 'Stop', exact: true }).click();
-    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
-      timeout: RUN_TIMEOUT,
-    });
-    expect(errors).toEqual([]);
-  } finally {
-    await server.stop();
-  }
-});
-
-test('workbench handover option disables Stop at (ms) and omits stop_at_ms from check and run', async ({
-  page,
-}) => {
-  test.skip(
-    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
-  );
-  const server = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    config: join(CONFIGS, 'simulation.yaml'),
-    env: { REPLAY_FEATURES: features },
-    port: 0,
-    web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
-  });
-  try {
-    await page.goto(server.url);
-    await expect(page.getByRole('status').filter({ hasText: /^Ready$/ })).toBeVisible();
-    const stopInput = page.getByRole('textbox', { name: 'Stop at (ms)' });
-    await stopInput.fill('4321');
-    const scenario = page.getByRole('combobox', { name: 'Scenario', exact: true });
-    await expect(scenario.locator('option[value="scenarios/throttle.yaml"]')).toHaveCount(1);
-    await scenario.selectOption('scenarios/throttle.yaml');
-
-    const after = page.getByRole('combobox', { name: 'After scenario', exact: true });
-    await expect(after).toBeVisible();
-    await after.selectOption('pause');
-    await expect(stopInput).toBeDisabled();
-    await expect(stopInput).toHaveValue('');
-
-    const checkReqPromise = page.waitForRequest(
-      (r) => r.url().endsWith('/api/check') && r.method() === 'POST',
-    );
-    await page.getByRole('button', { name: 'Scenario', exact: true }).click();
-    await page.getByRole('button', { name: 'Check run settings', exact: true }).click();
-    const checkBody = (await checkReqPromise).postDataJSON() as Record<string, unknown>;
-    expect(checkBody['scenario']).toBe('scenarios/throttle.yaml');
-    expect(checkBody['after_scenario']).toBe('pause');
-    expect(checkBody['stop_at_ms']).toBeUndefined();
-
-    // Start also sends after_scenario: 'pause' and omits stop_at_ms
-    await page.getByRole('button', { name: 'ECU I/O', exact: true }).click();
-    await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('max');
-    const runReqPromise = page.waitForRequest(
-      (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
-    );
-    await page.getByRole('button', { name: 'Start', exact: true }).click();
-    const runBody = (await runReqPromise).postDataJSON() as Record<string, unknown>;
-    expect(runBody['scenario']).toBe('scenarios/throttle.yaml');
-    expect(runBody['after_scenario']).toBe('pause');
-    expect(runBody['stop_at_ms']).toBeUndefined();
-    await expect(page.getByTestId('handover-notice')).toContainText('1000 ms', {
-      timeout: RUN_TIMEOUT,
-    });
-    await page.getByRole('button', { name: 'Stop', exact: true }).click();
-    await expect(page.getByTestId('handover-notice')).toHaveCount(0);
-    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
-      timeout: RUN_TIMEOUT,
-    });
-    await expect(page.getByTestId('handover-notice')).toHaveCount(0);
-
-    // Switching back to 'stop' restores Stop at (ms) draft
-    await after.selectOption('stop');
-    await expect(stopInput).toBeEnabled();
-    await expect(stopInput).toHaveValue('4321');
-  } finally {
-    await server.stop();
-  }
-});
-
-test('workbench displays replay write lock, handover notice on pause, and hides handover on non-handover outcomes', async ({
-  page,
-}) => {
-  test.skip(
-    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
-  );
-  const server = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    config: join(CONFIGS, 'forever.yaml'),
-    env: { REPLAY_FEATURES: features },
-    port: 0,
-    web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
-  });
-  try {
+  test('workbench displays replay write lock, handover notice on pause, and hides handover on non-handover outcomes', async ({
+    page,
+  }) => {
     let socket: WebSocketRoute | undefined;
     await page.routeWebSocket(/\/ws$/, (ws) => {
       ws.connectToServer();
@@ -1466,28 +1086,373 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
     }
     await expect(page.getByTestId('handover-notice')).toHaveCount(0);
     await expect(page.getByTestId('scenario-write-lock')).toHaveCount(0);
-  } finally {
-    await server.stop();
-  }
+  });
+
+  test('workbench preserves waveform history when another trace is added or removed', async ({
+    page,
+  }) => {
+    await page.goto(server.url);
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await page.locator('app-io-row').filter({ hasText: 'engine.demand' }).hover();
+    await page.getByRole('button', { name: 'Add engine.demand to waveforms' }).click();
+    const showWaveforms = page.getByRole('button', { name: 'Waveforms', exact: true });
+    await showWaveforms.click();
+    const demand = page.getByRole('img', { name: 'engine.demand waveform' }).locator('path.trace');
+    await expect(demand).toHaveAttribute('d', /L /, { timeout: RUN_TIMEOUT });
+
+    // Freeze sampling so new data cannot replace the original history during either assertion.
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+    await page.getByRole('button', { name: 'ECU I/O', exact: true }).click();
+    await page.locator('app-io-row').filter({ hasText: 'engine.enabled' }).hover();
+    await page.getByRole('button', { name: 'Add engine.enabled to waveforms' }).click();
+    await showWaveforms.click();
+    const enabled = page.getByRole('img', { name: 'engine.enabled waveform' });
+    await expect(enabled).toBeVisible();
+    await expect(demand).toHaveAttribute('d', /L /);
+    await enabled.locator('..').getByRole('button', { name: 'Remove' }).click();
+    await expect(enabled).toHaveCount(0);
+    await expect(demand).toHaveAttribute('d', /L /);
+  });
+
+  test('workbench writes an ECU input, detaches the ECU, and loads the recorded YAML', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.clock.install();
+    await page.clock.resume();
+    await page.goto(server.url);
+    await expect(page.getByRole('button', { name: 'Record & start' })).toBeEnabled();
+    const network = page.getByRole('combobox', { name: 'Network', exact: true });
+    const scenario = page.getByRole('combobox', { name: 'Scenario', exact: true });
+    await expect(network).toHaveValue('forever.yaml');
+    await expect(network.locator('option[value="scenarios/throttle.yaml"]')).toHaveCount(0);
+    await expect(scenario.locator('option[value="scenarios/throttle.yaml"]')).toHaveCount(1);
+    await page.getByRole('button', { name: 'Network Designer', exact: true }).click();
+    await expect(page.getByRole('textbox', { name: 'Network YAML' })).toHaveValue(
+      /vehicle_sil_simulation/,
+    );
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Scenario folder' })).toBeVisible();
+    const folder = mkdtempSync(join(tmpdir(), 'vehicle-sil-scenarios-'));
+    try {
+      copyFileSync(join(CONFIGS, 'forever.yaml'), join(folder, 'network.yaml'));
+      copyFileSync(join(CONFIGS, 'scenarios', 'throttle.yaml'), join(folder, 'throttle.yaml'));
+      await page.locator('input[webkitdirectory]').setInputFiles(folder);
+      await page.getByRole('button', { name: 'Scenario', exact: true }).click();
+      const folderFiles = page.getByRole('combobox', { name: 'Scenario folder files' });
+      await expect(folderFiles.getByRole('option')).toHaveText(['Folder files', 'throttle.yaml']);
+      await folderFiles.selectOption('throttle.yaml');
+      await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
+        /vehicle_sil_scenario/,
+      );
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+    await page.getByRole('button', { name: 'ECU I/O', exact: true }).click();
+    await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('max');
+    const observer = await page.context().newPage();
+    await observer.goto(server.url);
+    await observer
+      .getByRole('combobox', { name: 'Network', exact: true })
+      .selectOption('simulation.yaml');
+    await expect(
+      observer
+        .getByRole('combobox', { name: 'Scenario', exact: true })
+        .locator('option[value="scenarios/throttle.yaml"]'),
+    ).toHaveCount(1);
+    await observer
+      .getByRole('combobox', { name: 'Scenario', exact: true })
+      .selectOption('scenarios/throttle.yaml');
+    // The session can arrive over the socket before the start response. Delay that response
+    // beyond the old five-second limit: its session ID must still identify this recording.
+    let releaseStart!: () => void;
+    const holdStart = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+    let markStartFetched!: () => void;
+    const startFetched = new Promise<void>((resolve) => {
+      markStartFetched = resolve;
+    });
+    await page.route(
+      '**/api/run',
+      async (route) => {
+        const response = await route.fetch();
+        markStartFetched();
+        await holdStart;
+        await route.fulfill({ response });
+      },
+      { times: 1 },
+    );
+    const start = page.waitForRequest(
+      (request) => request.url().endsWith('/api/run') && request.method() === 'POST',
+    );
+    const started = page.waitForResponse(
+      (response) => response.url().endsWith('/api/run') && response.request().method() === 'POST',
+    );
+    try {
+      await page.getByRole('button', { name: 'Record & start' }).click();
+      expect((await start).postDataJSON()).not.toHaveProperty('stop_at_ms');
+      await startFetched;
+      await expect(page.getByText('Starting recording…')).toBeVisible();
+      await expect(page.getByText('Network: forever.yaml', { exact: true })).toBeVisible();
+      await expect(observer.getByText('Network: forever.yaml', { exact: true })).toBeVisible();
+      await expect(observer.getByText('Scenario: Free run', { exact: true })).toBeVisible();
+      await page.clock.fastForward(5_500);
+    } finally {
+      releaseStart();
+    }
+    await started;
+    await expect(page.getByText('Recording', { exact: false }).first()).toBeVisible();
+    const demand = page.getByRole('spinbutton', { name: 'engine.demand', exact: true });
+    await expect(demand).toBeEnabled({ timeout: RUN_TIMEOUT });
+    expect(
+      (await page.getByRole('slider', { name: 'Adjust engine.demand' }).boundingBox())?.width,
+    ).toBeGreaterThanOrEqual(84);
+    await demand.fill('70');
+    await demand.press('Enter');
+    await expect(
+      page
+        .locator('app-io-row')
+        .filter({ hasText: 'engine.warning' })
+        .getByRole('img', { name: 'ON', exact: true }),
+    ).toBeVisible();
+
+    const enabled = page.getByRole('switch', { name: 'engine.enabled', exact: true });
+    await expect(enabled).toBeEnabled();
+    await expect(enabled).not.toBeChecked();
+    let forwardWrite!: () => void;
+    const holdWrite = new Promise<void>((resolve) => {
+      forwardWrite = resolve;
+    });
+    await page.route(
+      '**/api/write',
+      async (route) => {
+        await holdWrite;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    try {
+      await enabled.click();
+      await expect(enabled).toHaveAttribute('aria-busy', 'true');
+      await expect(enabled).not.toBeChecked();
+    } finally {
+      forwardWrite();
+    }
+    await expect(enabled).toBeChecked();
+    await expect(enabled).toBeEnabled();
+
+    const [ecu] = await Promise.all([
+      page.context().waitForEvent('page'),
+      page.getByRole('button', { name: 'Open ECU in new tab' }).click(),
+    ]);
+    await expect(ecu.getByRole('combobox', { name: 'ECU', exact: true })).toHaveValue('Engine');
+    await expect(ecu.getByRole('spinbutton', { name: 'engine.demand', exact: true })).toHaveValue(
+      '70',
+    );
+    await ecu.bringToFront();
+    const detachedDemand = ecu.getByRole('spinbutton', { name: 'engine.demand', exact: true });
+    await detachedDemand.fill('60');
+    await detachedDemand.press('Enter');
+    await expect(demand).toHaveValue('60', { timeout: RUN_TIMEOUT });
+    await page.bringToFront();
+    await page.locator('app-io-row').filter({ hasText: 'engine.demand' }).hover();
+    await page.getByRole('button', { name: 'Add engine.demand to waveforms' }).click();
+    await page.getByRole('button', { name: 'Waveforms', exact: true }).click();
+    const [wave] = await Promise.all([
+      page.context().waitForEvent('page'),
+      page.getByRole('button', { name: 'Open waveforms in new tab' }).click(),
+    ]);
+    await wave.bringToFront();
+    const trace = wave.getByRole('img', { name: 'engine.demand waveform' });
+    await expect(trace.locator('path.trace')).toHaveCount(1, { timeout: RUN_TIMEOUT });
+    await ecu.bringToFront();
+    await detachedDemand.fill('80');
+    await detachedDemand.press('Enter');
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
+    await wave.bringToFront();
+    await expect(trace.locator('path.trace')).toHaveAttribute('d', /[MLH]/);
+    await wave.close();
+    await ecu.close();
+    await page.bringToFront();
+
+    // Mid-run Load recording omits end_ms and shows mid-run notice
+    await page.getByRole('button', { name: 'Scenario', exact: true }).click();
+    await page.getByRole('button', { name: 'Load recording' }).click();
+    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
+      /engine\.demand.*70/,
+    );
+    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).not.toHaveValue(/^end_ms:/m);
+    await expect(page.getByTestId('workbench-recording-meta')).toContainText(
+      'mid-run: end_ms omitted until run ends',
+    );
+
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(observer.getByRole('combobox', { name: 'Network', exact: true })).toHaveValue(
+      'simulation.yaml',
+    );
+    await expect(observer.getByRole('combobox', { name: 'Scenario', exact: true })).toHaveValue(
+      'scenarios/throttle.yaml',
+    );
+    await observer.close();
+    // After Stop, Load recording carries finalized end_ms
+    await page.getByRole('button', { name: 'Load recording' }).click();
+    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
+      /engine\.demand.*70/,
+    );
+    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(/end_ms: \d+/);
+    await expect(page.getByTestId('workbench-recording-meta')).toContainText(/end_ms: \d+ ms/);
+    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).not.toHaveValue(
+      /# {3}- expect:/,
+    );
+    // A refused next start did not create a session and must leave the previous recording available.
+    await page.route(
+      '**/api/run',
+      (route) => route.fulfill({ status: 409, json: { error: 'refused' } }),
+      { times: 1 },
+    );
+    const rejected = page.waitForResponse(
+      (response) => response.url().endsWith('/api/run') && response.status() === 409,
+    );
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await rejected;
+    await expect(page.getByRole('button', { name: 'Load recording' })).toBeVisible();
+    await page.getByRole('button', { name: 'Load recording' }).click();
+    await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
+      /engine\.demand.*70/,
+    );
+    // Starting a second, unrecorded run must not attribute the first run's recording to it.
+    await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('1');
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(page.getByRole('button', { name: 'Load recording' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'ECU I/O', exact: true }).click();
+    await page.getByRole('checkbox', { name: 'Start paused' }).check();
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeEnabled({
+      timeout: RUN_TIMEOUT,
+    });
+    const pausedDemand = page.getByRole('spinbutton', { name: 'engine.demand', exact: true });
+    await pausedDemand.fill('40');
+    await pausedDemand.press('Enter');
+    const row = page.locator('app-io-row').filter({ hasText: 'engine.demand' });
+    await expect(row.getByText('Write pending')).toBeVisible();
+    await page.clock.fastForward(11_000);
+    await expect(row.getByText('Write pending')).toBeVisible();
+    await expect(row.getByText('Write failed')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Resume', exact: true }).click();
+    await expect(row.getByText('Write pending')).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+    expect(errors).toEqual([]);
+  });
 });
 
-test('workbench runs scenario handover at max speed, unlocks writes, and steps on the same run', async ({
-  page,
-}) => {
-  test.skip(
-    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
-    'run with verify-web.py --workbench',
-  );
-  test.setTimeout(120_000);
-  const server = await launchGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    config: join(CONFIGS, 'simulation.yaml'),
-    env: { REPLAY_TICK_MS: '25', REPLAY_FEATURES: features, REPLAY_VARIABLES: 'more' },
-    port: 0,
-    web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
+test.describe('workbench handover (simulation.yaml)', () => {
+  test.describe.configure({ mode: 'serial' });
+  let server: GuiServer;
+
+  test.beforeAll(async () => {
+    test.skip(
+      process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
+      'run with verify-web.py --workbench',
+    );
+    server = await launchGuiServer({
+      launcher: REPLAY_LAUNCHER,
+      root: CONFIGS,
+      config: join(CONFIGS, 'simulation.yaml'),
+      env: { REPLAY_TICK_MS: '25', REPLAY_FEATURES: features, REPLAY_VARIABLES: 'more' },
+      port: 0,
+      web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
+    });
   });
-  try {
+
+  test.afterEach(async ({ page }) => {
+    if (server) {
+      await stopRun(page, { base: new URL('/', server.url).href, token: server.token }).catch(
+        () => undefined,
+      );
+    }
+  });
+
+  test.afterAll(async () => {
+    await server?.stop();
+  });
+
+  test('workbench handover option disables Stop at (ms) and omits stop_at_ms from check and run', async ({
+    page,
+  }) => {
+    await page.goto(server.url);
+    await expect(page.getByRole('status').filter({ hasText: /^Ready$/ })).toBeVisible();
+    const stopInput = page.getByRole('textbox', { name: 'Stop at (ms)' });
+    await stopInput.fill('4321');
+    const scenario = page.getByRole('combobox', { name: 'Scenario', exact: true });
+    await expect(scenario.locator('option[value="scenarios/throttle.yaml"]')).toHaveCount(1);
+    await scenario.selectOption('scenarios/throttle.yaml');
+
+    const after = page.getByRole('combobox', { name: 'After scenario', exact: true });
+    await expect(after).toBeVisible();
+    await after.selectOption('pause');
+    await expect(stopInput).toBeDisabled();
+    await expect(stopInput).toHaveValue('');
+
+    const checkReqPromise = page.waitForRequest(
+      (r) => r.url().endsWith('/api/check') && r.method() === 'POST',
+    );
+    await page.getByRole('button', { name: 'Scenario', exact: true }).click();
+    await page.getByRole('button', { name: 'Check run settings', exact: true }).click();
+    const checkBody = (await checkReqPromise).postDataJSON() as Record<string, unknown>;
+    expect(checkBody['scenario']).toBe('scenarios/throttle.yaml');
+    expect(checkBody['after_scenario']).toBe('pause');
+    expect(checkBody['stop_at_ms']).toBeUndefined();
+
+    // Start also sends after_scenario: 'pause' and omits stop_at_ms
+    await page.getByRole('button', { name: 'ECU I/O', exact: true }).click();
+    await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('max');
+    const runReqPromise = page.waitForRequest(
+      (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
+    );
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    const runBody = (await runReqPromise).postDataJSON() as Record<string, unknown>;
+    expect(runBody['scenario']).toBe('scenarios/throttle.yaml');
+    expect(runBody['after_scenario']).toBe('pause');
+    expect(runBody['stop_at_ms']).toBeUndefined();
+    await expect(page.getByTestId('handover-notice')).toContainText('1000 ms', {
+      timeout: RUN_TIMEOUT,
+    });
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(page.getByTestId('handover-notice')).toHaveCount(0);
+    await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(page.getByTestId('handover-notice')).toHaveCount(0);
+
+    // Switching back to 'stop' restores Stop at (ms) draft
+    await after.selectOption('stop');
+    await expect(stopInput).toBeEnabled();
+    await expect(stopInput).toHaveValue('4321');
+  });
+
+  test('workbench runs scenario handover at max speed, unlocks writes, and steps on the same run', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
     await page.goto(server.url);
     const scenario = page.getByRole('combobox', { name: 'Scenario', exact: true });
     await expect(scenario.locator('option[value="scenarios/throttle.yaml"]')).toHaveCount(1);
@@ -1532,9 +1497,7 @@ test('workbench runs scenario handover at max speed, unlocks writes, and steps o
     await expect(page.getByTestId('handover-notice')).toHaveCount(0);
     await page.getByRole('button', { name: 'Results', exact: true }).click();
     await expect(page.getByText('Scenario: failed', { exact: true })).toBeVisible();
-  } finally {
-    await server.stop();
-  }
+  });
 });
 
 test('workbench selects variant (calling prepare with variant), case, and typed parameters', async ({

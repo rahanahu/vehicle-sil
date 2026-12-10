@@ -298,7 +298,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 |---|---|
 | GUI サーバーが配る画面（`--web`、カスタムパネル） | サーバーの `timeline/vehicle-sil-timeline.js`（画面のファイルと同じく、トークンなしで配ります） |
 | ビルド済みのツール | `client/vehicle-sil-timeline.js`。型は `client/vehicle-sil-timeline.d.ts` |
-| クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。DOM がある環境で `<vehicle-sil-timeline>` を定義し、ヘッドレス解析関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`diffTimelines`、`earliestDivergenceMs`、`isWallClockVariable`、`WALL_CLOCK_VARIABLES`、`TIMELINE_MESSAGES` と要素・イベント・モデル型を export します） |
+| クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。DOM がある環境で `<vehicle-sil-timeline>` を定義し、ヘッドレス解析関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`availabilityAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`diffTimelines`、`earliestDivergenceMs`、`isWallClockVariable`、`WALL_CLOCK_VARIABLES`、`TIMELINE_MESSAGES` と要素・イベント・モデル型を export します） |
 | リポジトリ | `build/gui-timeline/vehicle-sil-timeline.js` と `.d.ts`（`npm --prefix gui/web run bundle:timeline` で生成）。最小のページは `build/gui-timeline/example.html` |
 
 - GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timelineUrl` / `session.timelineUrl`）で、`await front.timeline()` で JSON を直接取得することもできます。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が認証付きクライアント（`client.timeline()`）でタイムライン JSON を取得して内部の `<vehicle-sil-timeline>` の `data`（と `hidden`）に設定し、`client.timelineUrl` が `null` になると進行中の取得を中断して `data = null` で解放します。`<vehicle-sil-timeline>` が未定義のときは `data-timeline="missing-element"` を付けて 1 回だけコンソール警告を出します（定義されると `shown` へ自動更新）。ほかの属性は自分で決められます。
