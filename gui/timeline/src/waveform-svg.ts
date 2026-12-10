@@ -1920,7 +1920,7 @@ function expectedForConditionMark(
       fConds.find(
         (fc) =>
           fc.variable === v.name &&
-          (fc.sampleMs ?? m?.failure?.at) === at &&
+          (fc.sampleMs ?? fc.availabilityMs ?? m?.failure?.at) === at &&
           fc.value === value &&
           fc.compare,
       ) ?? fConds.find((fc) => fc.variable === v.name && fc.compare);

@@ -308,15 +308,49 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
 
   const failure = failureOf(tl, byName, tr);
   if (failure) {
-    for (const c of failure.conditions) {
+    const stepFail = stepFailureOf(failure.step);
+    const rawFailed =
+      stepFail && Array.isArray(stepFail.conditions)
+        ? stepFail.conditions.filter((fc): fc is RawFailedCondition => isObject(fc))
+        : [];
+    const watchConds =
+      isObject(failure.step?.watch) && Array.isArray(failure.step.watch.conditions)
+        ? failure.step.watch.conditions
+        : [];
+    failure.conditions.forEach((c, idx) => {
       if (typeof c.variable === 'string') {
         const v = varOf(c.variable);
         v.failing = true;
+        const fc = rawFailed[idx];
+        const wc =
+          isObject(fc) && typeof fc.condition === 'number' ? watchConds[fc.condition] : null;
+        const compareItems =
+          isObject(fc) && Array.isArray(fc.expected)
+            ? fc.expected
+            : isObject(wc) && Array.isArray(wc.compare)
+              ? wc.compare
+              : [];
+        let markText = c.valueText;
+        if (typeof c.expectedAvailability === 'string') {
+          const avText = tr('readout.availability', {
+            state: c.actualAvailability ?? tr('readout.availabilityNone'),
+          });
+          if (compareItems.length === 0) {
+            markText = avText;
+          } else {
+            const valPart = c.valueText ?? tr('mark.noValue');
+            const sep = tr('conditions.comparedSep');
+            markText =
+              c.availabilityReason !== null && c.availabilityReason !== undefined
+                ? `${avText}${sep}${valPart}`
+                : `${valPart}${sep}${avText}`;
+          }
+        }
         v.marks.push({
           kind: 'condition',
           at: c.sampleMs ?? c.availabilityMs ?? failure.at,
           value: c.value,
-          text: c.valueText,
+          text: markText,
         });
       }
       if (Array.isArray(c.compared)) {
@@ -344,7 +378,7 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
           }
         }
       }
-    }
+    });
     for (const w of failure.writes) {
       if (typeof w.variable !== 'string') continue;
       const v = varOf(w.variable);

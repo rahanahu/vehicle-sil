@@ -1710,6 +1710,8 @@ class Timeline:
         for s in self._series_map.values():
             if s.times:
                 end = max(end, s.times[-1])
+            if s.availability_times:
+                end = max(end, s.availability_times[-1])
         for ev in self._events:
             end = max(end, ev["at_ms"])
         for fr in self._can_frames:

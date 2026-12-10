@@ -317,6 +317,43 @@ test('T7b: compound failure banner explains availability mismatch and expectedAt
     assert.ok(condText.includes('availability was active'), condText);
     assert.equal(condText.includes('it had no value yet'), false);
 
+    // On-chart NG badge and condition-mark tooltip include actual availability before value (EN).
+    const chart = el._shadow.getElementById('chart');
+    chart.clientWidth = 1400;
+    el.resetView();
+    const ngBadgesEn = el._shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadgesEn.length, 1);
+    assert.equal(
+      ngBadgesEn[0].textContent,
+      'NG · Expected near 0.8 ± 0.05 and availability inactive / Actual availability active, 0.8',
+    );
+    const markTitlesEn = findNodes(
+      el._shadow,
+      (n) => typeof n.attrs?.class === 'string' && n.attrs.class.includes('mark bad'),
+    ).map((mNode) => findNodes(mNode, (ch) => ch.tagName === 'title')[0]?.textContent ?? '');
+    assert.equal(markTitlesEn.length, 1);
+    assert.ok(markTitlesEn[0].includes('availability active, 0.8'), markTitlesEn[0]);
+
+    // Switch to Japanese and verify NG badge + mark tooltip.
+    el.setAttribute('lang', 'ja');
+    el.attributeChangedCallback('lang', null, 'ja');
+    await flush();
+    const ngBadgesJa = el._shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadgesJa.length, 1);
+    assert.equal(
+      ngBadgesJa[0].textContent,
+      'NG · 期待 near 0.8 ± 0.05 かつ 利用状態 inactive / 実測 利用状態 active、0.8',
+    );
+    const markTitlesJa = findNodes(
+      el._shadow,
+      (n) => typeof n.attrs?.class === 'string' && n.attrs.class.includes('mark bad'),
+    ).map((mNode) => findNodes(mNode, (ch) => ch.tagName === 'title')[0]?.textContent ?? '');
+    assert.equal(markTitlesJa.length, 1);
+    assert.ok(markTitlesJa[0].includes('利用状態 active、0.8'), markTitlesJa[0]);
+    el.setAttribute('lang', 'en');
+    el.attributeChangedCallback('lang', null, 'en');
+    await flush();
+
     // Cursor readout at 200 ms shows availability and NG expectation (never OK).
     el.pinCursor(200);
     const readouts = findNodes(
@@ -451,6 +488,22 @@ test('pure availability failure never says "it had no value yet" and step detail
     const stepDetails = el._shadow.getElementById('step-details');
     assert.ok(stepDetails !== null);
     assert.ok(stepDetails.textContent.includes('availability active'), stepDetails.textContent);
+
+    const chart = el._shadow.getElementById('chart');
+    chart.clientWidth = 1400;
+    el.resetView();
+    const ngBadgesEn = el._shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadgesEn.length, 1);
+    assert.equal(
+      ngBadgesEn[0].textContent,
+      'NG · Expected availability active / Actual availability unobserved',
+    );
+    el.setAttribute('lang', 'ja');
+    el.attributeChangedCallback('lang', null, 'ja');
+    await flush();
+    const ngBadgesJa = el._shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadgesJa.length, 1);
+    assert.equal(ngBadgesJa[0].textContent, 'NG · 期待 利用状態 active / 実測 利用状態 未観測');
   });
 });
 
@@ -542,4 +595,213 @@ test('earliestDivergenceMs considers conditionDiffs availabilityMs when sampleMs
   assert.equal(diff.stepDiffs[0].conditionDiffs[0].beforeAvailabilityMs, 35);
   assert.equal(diff.stepDiffs[0].conditionDiffs[0].afterAvailabilityMs, 45);
   assert.equal(earliestDivergenceMs(diff), 35);
+});
+
+test('pure availability mismatch renders availability NG badge and mark tooltip without "No value" (EN and JA)', async () => {
+  const doc = makeAvailabilityTimeline({
+    recorded_to_ms: 50,
+    scenario: {
+      file: 'scenario.yaml',
+      name: 'pure_avail_mismatch',
+      status: 'failed',
+      over_at_ms: 50,
+      end_ms: null,
+      failed_at_ms: 50,
+    },
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        text: 'expect AuxEcu.aux.lever_pos availability inactive',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 50,
+        end_ms: 50,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'always',
+          from_ms: 0,
+          to_ms: 50,
+          conditions: [
+            {
+              variable: 'AuxEcu.aux.lever_pos',
+              compare: [],
+              availability: 'inactive',
+            },
+          ],
+        },
+        failure: {
+          at_ms: 50,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'AuxEcu.aux.lever_pos',
+              expected: [],
+              actual: null,
+              sample_ms: null,
+              expected_availability: 'inactive',
+              actual_availability: 'active',
+              availability_ms: 30,
+              availability_since_ms: 10,
+              availability_reason: 'mismatch',
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      },
+    ],
+    series: [
+      {
+        variable: 'AuxEcu.aux.lever_pos',
+        source: 'sampled',
+        encoding: 'changes',
+        columns: ['at_ms', 'value'],
+        samples: 0,
+        first_ms: null,
+        last_ms: null,
+        not_applied_from: null,
+        points: [],
+        availability: [
+          { at_ms: 0, state: 'unknown' },
+          { at_ms: 10, state: 'active' },
+          { at_ms: 30, state: 'active' },
+        ],
+      },
+    ],
+  });
+
+  await withMockDom(async ({ Element }) => {
+    const flush = () => new Promise((r) => Promise.resolve().then(r));
+    const el = new Element();
+    el.data = doc;
+    el.connectedCallback();
+    await flush();
+
+    const chart = el._shadow.getElementById('chart');
+    chart.clientWidth = 1400;
+    el.resetView();
+
+    const ngBadgesEn = el._shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadgesEn.length, 1);
+    assert.equal(
+      ngBadgesEn[0].textContent,
+      'NG · Expected availability inactive / Actual availability active',
+    );
+    const markTitlesEn = findNodes(
+      el._shadow,
+      (n) => typeof n.attrs?.class === 'string' && n.attrs.class.includes('mark bad'),
+    ).map((mNode) => findNodes(mNode, (ch) => ch.tagName === 'title')[0]?.textContent ?? '');
+    assert.equal(markTitlesEn.length, 1);
+    assert.ok(markTitlesEn[0].includes('availability active'), markTitlesEn[0]);
+    assert.ok(markTitlesEn[0].includes('30 ms'), markTitlesEn[0]);
+    assert.equal(markTitlesEn[0].includes('No value at'), false);
+
+    el.setAttribute('lang', 'ja');
+    el.attributeChangedCallback('lang', null, 'ja');
+    await flush();
+
+    const ngBadgesJa = el._shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadgesJa.length, 1);
+    assert.equal(ngBadgesJa[0].textContent, 'NG · 期待 利用状態 inactive / 実測 利用状態 active');
+    const markTitlesJa = findNodes(
+      el._shadow,
+      (n) => typeof n.attrs?.class === 'string' && n.attrs.class.includes('mark bad'),
+    ).map((mNode) => findNodes(mNode, (ch) => ch.tagName === 'title')[0]?.textContent ?? '');
+    assert.equal(markTitlesJa.length, 1);
+    assert.ok(markTitlesJa[0].includes('利用状態 active'), markTitlesJa[0]);
+    assert.ok(markTitlesJa[0].includes('30 ms'), markTitlesJa[0]);
+    assert.equal(markTitlesJa[0].includes('値がない'), false);
+  });
+
+  // Compound value failure where availability matched (availability_reason: null) puts value first.
+  const valFailDoc = makeAvailabilityTimeline({
+    recorded_to_ms: 50,
+    scenario: {
+      file: 'scenario.yaml',
+      name: 'compound_val_fail',
+      status: 'failed',
+      over_at_ms: 50,
+      end_ms: null,
+      failed_at_ms: 50,
+    },
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        text: 'expect AuxEcu.aux.lever_pos near 0.8 +/- 0.05 and availability active',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 50,
+        end_ms: 50,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'always',
+          from_ms: 0,
+          to_ms: 50,
+          conditions: [
+            {
+              variable: 'AuxEcu.aux.lever_pos',
+              compare: [{ op: 'near', value: 0.8, tolerance: 0.05 }],
+              availability: 'active',
+            },
+          ],
+        },
+        failure: {
+          at_ms: 50,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'AuxEcu.aux.lever_pos',
+              expected: [{ op: 'near', value: 0.8, tolerance: 0.05 }],
+              actual: 0.3,
+              sample_ms: 50,
+              expected_availability: 'active',
+              actual_availability: 'active',
+              availability_ms: 50,
+              availability_since_ms: 20,
+              availability_reason: null,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      },
+    ],
+    series: [
+      {
+        variable: 'AuxEcu.aux.lever_pos',
+        source: 'sampled',
+        encoding: 'changes',
+        columns: ['at_ms', 'value'],
+        samples: 1,
+        first_ms: 50,
+        last_ms: 50,
+        not_applied_from: null,
+        points: [[50, 0.3]],
+        availability: [
+          { at_ms: 0, state: 'unknown' },
+          { at_ms: 20, state: 'active' },
+        ],
+      },
+    ],
+  });
+  await withMockDom(async ({ Element }) => {
+    const flush = () => new Promise((r) => Promise.resolve().then(r));
+    const el = new Element();
+    el.data = valFailDoc;
+    el.connectedCallback();
+    await flush();
+    const chart = el._shadow.getElementById('chart');
+    chart.clientWidth = 1400;
+    el.resetView();
+    const ngBadges = el._shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadges.length, 1);
+    assert.equal(
+      ngBadges[0].textContent,
+      'NG · Expected near 0.8 ± 0.05 and availability active / Actual 0.3, availability active',
+    );
+  });
 });

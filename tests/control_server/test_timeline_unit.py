@@ -2896,6 +2896,44 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
                 with self.assertRaises(TimelineError):
                     Timeline.from_dict(broken)
 
+    def test_end_ms_includes_availability_when_recorded_to_ms_is_none(self) -> None:
+        base_a = _minimal_timeline(
+            recorded_to_ms=None,
+            variables=[{"name": "AuxEcu.x", "participant": "AuxEcu", "type": "real", "recorded": True}],
+            series=[
+                {
+                    "variable": "AuxEcu.x",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 1,
+                    "first_ms": 0.0,
+                    "last_ms": 0.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 0.0]],
+                    "availability": [
+                        {"at_ms": 0.0, "state": "unknown"},
+                        {"at_ms": 20.0, "state": "active"},
+                    ],
+                }
+            ],
+        )
+        base_b = copy.deepcopy(base_a)
+        base_b["series"][0]["availability"] = [
+            {"at_ms": 0.0, "state": "unknown"},
+            {"at_ms": 40.0, "state": "active"},
+        ]
+        tl_a = Timeline.from_dict(base_a)
+        tl_b = Timeline.from_dict(base_b)
+        self.assertEqual(tl_a.end_ms, 20.0)
+        self.assertEqual(tl_b.end_ms, 40.0)
+        diff = diff_timelines(tl_a, tl_b)
+        self.assertFalse(diff["identical"])
+        self.assertEqual(diff["common_end_ms"], 20.0)
+        self.assertEqual(diff["end_time_diff_ms"], 20.0)
+        self.assertEqual(diff["availability"]["total"], 1)
+        self.assertEqual(diff["availability"]["items"][0]["first_divergence_ms"], 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()

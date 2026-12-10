@@ -533,6 +533,12 @@ function endMsOf(
       const lastPt = s.times[s.times.length - 1];
       if (lastPt > end) end = lastPt;
     }
+    if (s.availability !== null && s.availability.length > 0) {
+      const lastAv = s.availability[s.availability.length - 1];
+      if (isObject(lastAv) && isNum(lastAv.at_ms) && lastAv.at_ms > end) {
+        end = lastAv.at_ms;
+      }
+    }
   }
   for (const ev of events) {
     if (ev.atMs > end) end = ev.atMs;
