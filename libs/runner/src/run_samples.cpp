@@ -149,6 +149,21 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             disconnect_queue_.push_back(DisconnectEvent{i, at});
         }
     });
+    hub.set_reconnect_tap([this](const std::string& participant, const std::string& incarnation) {
+        const auto name = std::find(names_.begin(), names_.end(), participant);
+        if (name == names_.end())
+        {
+            return;
+        }
+        const auto i = static_cast<std::size_t>(name - names_.begin());
+        const std::lock_guard lock(mutex_);
+        if (kept_[i].incarnation == incarnation && keep_history_)
+        {
+            kept_[i].prev.reset();
+            kept_[i].curr.reset();
+            kept_[i].avail_history.clear();
+        }
+    });
     if (tap_events)
     {
         events_tapped_ = true;
@@ -176,6 +191,7 @@ void RunSamples::untap()
         hub_->set_values_tap({});
         hub_->set_availability_tap({});
         hub_->set_disconnect_tap({});
+        hub_->set_reconnect_tap({});
     }
     if (events_tapped_)
     {
@@ -319,6 +335,16 @@ std::vector<RunSamples::DisconnectEvent> RunSamples::take_disconnects()
     std::vector<DisconnectEvent> taken;
     const std::lock_guard lock(mutex_);
     taken.swap(disconnect_queue_);
+    return taken;
+}
+
+RunSamples::ScenarioEvents RunSamples::take_scenario_events()
+{
+    ScenarioEvents taken;
+    const std::lock_guard lock(mutex_);
+    taken.samples.swap(scenario_queue_);
+    taken.availability.swap(availability_queue_);
+    taken.disconnects.swap(disconnect_queue_);
     return taken;
 }
 

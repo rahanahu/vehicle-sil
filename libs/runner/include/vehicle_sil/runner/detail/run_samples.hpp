@@ -68,6 +68,15 @@ public:
         SimTime at{};                ///< controller virtual time when the disconnect was observed
     };
 
+    /// Samples, availability snapshots, and peer disconnect events drained atomically under one
+    /// mutex_ acquisition so a disconnect can never be observed ahead of an earlier snapshot.
+    struct ScenarioEvents
+    {
+        std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> samples{};
+        std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> availability{};
+        std::vector<DisconnectEvent> disconnects{};
+    };
+
     /// `names`: the participants in the order of the configuration (the places the samples are
     /// given under). `plan`: who is counted where. `keep_history`: keep a 2-slot `(prev, curr)`
     /// snapshot cache per participant for dynamic scenario seeding (`allow_scenarios`).
@@ -121,6 +130,9 @@ public:
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> take_availability();
     /// Peer disconnect events observed for the active scenario since the last call, in arrival order.
     [[nodiscard]] std::vector<DisconnectEvent> take_disconnects();
+    /// Atomically drains scenario samples, availability snapshots, and peer disconnect events under
+    /// a single lock acquisition.
+    [[nodiscard]] ScenarioEvents take_scenario_events();
     /// The manual timeline recorder's samples since the last call.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded();
     /// Atomically returns all remaining queued recorder samples and stops queueing new ones.

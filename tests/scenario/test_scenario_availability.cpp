@@ -1248,3 +1248,365 @@ TEST_CASE(scenario_availability_grammar_boundaries_unusable_and_eviction)
         }
     }
 }
+
+TEST_CASE(scenario_availability_disconnect_stale_and_timeline_monotonic)
+{
+    const ScenarioCatalog cat = make_aux_catalog();
+    const std::vector<EnginePeer> peers = make_aux_peers();
+    const EnginePeer aux_peer = peers[0];
+
+    const auto find_avail_series = [](const TimelineRecord& rec) -> const TimelineRecord::Series* {
+        for (const auto& ser : rec.series())
+        {
+            if (ser.sampled && ser.availability_watched)
+            {
+                return &ser;
+            }
+        }
+        return nullptr;
+    };
+
+    // Stale post-disconnect Availability(t == t_disc) and Availability(t < t_disc)
+    // in observe() must neither erase {50ms: null} nor append non-monotonic {40ms: active}.
+    for (const auto stale_t : {50ms, 40ms})
+    {
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
+                                "samples: as_sent\n"
+                                "steps:\n"
+                                "  - at_ms: 100\n"
+                                "    expect: { AuxEcu.aux.lever_pos: { availability: active } }\n",
+                                cat);
+        AcceptingPort port;
+        TimelineRecord rec(s);
+        ScenarioEngine engine(s, 10ms, port, {}, &rec);
+        engine.begin({aux_peer});
+        engine.availability(0, make_avail(0ms, 1,
+                                          {Availability::Unknown, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {0ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.peer_disconnected(0, at(50ms));
+        engine.tick(at(60ms));
+        // Deliver stale availability after disconnect was already processed at 50 ms.
+        engine.availability(0, make_avail(stale_t, 2,
+                                          {Availability::Active, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {stale_t, 0ms, std::nullopt, 0ms, std::nullopt}));
+        for (int ms = 70; ms <= 120 && !engine.over(); ms += 10)
+        {
+            engine.tick(at(std::chrono::milliseconds(ms)));
+        }
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].failure->conditions[0].availability_reason == std::optional(AvailabilityReason::Disconnected));
+
+        const TimelineRecord::Series* ser = find_avail_series(rec);
+        CHECK(ser != nullptr);
+        CHECK_EQ(ser->availability.size(), std::size_t{2});
+        CHECK(ser->availability[0].at == at(0ms));
+        CHECK(ser->availability[0].state == std::optional(Availability::Unknown));
+        CHECK(ser->availability[1].at == at(50ms));
+        CHECK(!ser->availability[1].state.has_value());
+    }
+
+    // FailingTail observe_tail() must not let stale post-disconnect Availability overwrite {50ms: null}.
+    {
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
+                                "samples: as_sent\n"
+                                "steps:\n"
+                                "  - at_ms: 20\n"
+                                "    expect: { AuxEcu.aux.lever_pos: { availability: active } }\n",
+                                cat);
+        AcceptingPort port;
+        TimelineRecord rec(s);
+        ScenarioEngine engine(s, 10ms, port, {}, &rec, std::nullopt, /*record_after_fail=*/40ms);
+        engine.begin({aux_peer});
+        engine.availability(0, make_avail(0ms, 1,
+                                          {Availability::Unknown, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {0ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.tick(at(30ms));
+        CHECK(engine.in_failing_tail());
+        engine.peer_disconnected(0, at(50ms));
+        engine.tick(at(60ms));
+        // Stale post-disconnect snapshots during FailingTail (at 50 ms and 40 ms).
+        engine.availability(0, make_avail(50ms, 2,
+                                          {Availability::Active, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {50ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.availability(0, make_avail(40ms, 3,
+                                          {Availability::Inactive, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {40ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.tick(at(70ms));
+        CHECK(engine.over());
+
+        const TimelineRecord::Series* ser = find_avail_series(rec);
+        CHECK(ser != nullptr);
+        CHECK_EQ(ser->availability.size(), std::size_t{2});
+        CHECK(ser->availability[0].at == at(0ms));
+        CHECK(ser->availability[0].state == std::optional(Availability::Unknown));
+        CHECK(ser->availability[1].at == at(50ms));
+        CHECK(!ser->availability[1].state.has_value());
+    }
+
+    // Stale post-disconnect Availability sitting in avail_left_ when close_record()
+    // replays leftover events up to failure time (e.g. write failure in judge() before observe())
+    // must not overwrite {40ms: null}.
+    {
+        struct DeferredRejectPort final : ScenarioPort
+        {
+            std::uint64_t next = 0;
+            bool reject_now = false;
+            std::map<std::uint64_t, std::string> peers;
+            std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime) override
+            {
+                const std::uint64_t ticket = ++next;
+                peers[ticket] = writes[0].peer;
+                return ticket;
+            }
+            void settle() override {}
+            std::optional<control::OperationResult> result(std::uint64_t ticket) override
+            {
+                const auto it = peers.find(ticket);
+                if (it == peers.end())
+                {
+                    return std::nullopt;
+                }
+                control::OperationResult op;
+                op.seq = ticket;
+                op.targets.push_back(control::TargetResult{
+                    it->second,
+                    reject_now ? control::TargetStatus::Rejected : control::TargetStatus::Queued,
+                    std::nullopt, false, reject_now ? "rejected" : ""});
+                return op;
+            }
+            std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+        };
+
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
+                                "samples: as_sent\n"
+                                "steps:\n"
+                                "  - at_ms: 50\n"
+                                "    set: { AuxEcu.aux.lever_pos: 0.5 }\n"
+                                "  - at_ms: 100\n"
+                                "    expect: { AuxEcu.aux.lever_pos: { availability: active } }\n",
+                                cat);
+        DeferredRejectPort port;
+        TimelineRecord rec(s);
+        ScenarioEngine engine(s, 10ms, port, {}, &rec);
+        engine.begin({aux_peer});
+        engine.availability(0, make_avail(0ms, 1,
+                                          {Availability::Unknown, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {0ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.peer_disconnected(0, at(40ms));
+        // Tick up to 50 ms: Availability(0ms) and Disconnect(40ms) are observed; write(50ms) stays Queued.
+        for (int ms = 0; ms <= 50; ms += 10)
+        {
+            engine.tick(at(std::chrono::milliseconds(ms)));
+        }
+        CHECK(!engine.over());
+        // Queue a stale Availability(40 ms) before tick(60 ms) and flip write(50 ms) to Rejected;
+        // judge(60 ms) fails before observe(60 ms), moving Availability(40 ms) into avail_left_ for close_record().
+        port.reject_now = true;
+        engine.availability(0, make_avail(40ms, 2,
+                                          {Availability::Active, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {40ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.tick(at(60ms));
+        CHECK(engine.over());
+        CHECK(engine.run().status == ScenarioStatus::Failed);
+        const TimelineRecord::Series* ser = find_avail_series(rec);
+        CHECK(ser != nullptr);
+        CHECK_EQ(ser->availability.size(), std::size_t{2});
+        CHECK(ser->availability[0].at == at(0ms));
+        CHECK(ser->availability[0].state == std::optional(Availability::Unknown));
+        CHECK(ser->availability[1].at == at(40ms));
+        CHECK(!ser->availability[1].state.has_value());
+    }
+
+    // TimelineRecord::availability() rejects out-of-order timestamps so close(45ms)
+    // can never retain an entry past recorded_to_ms.
+    {
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
+                                "steps:\n"
+                                "  - at_ms: 0\n"
+                                "    expect: { AuxEcu.aux.lever_pos: { availability: active } }\n",
+                                cat);
+        TimelineRecord rec(s);
+        rec.availability(0, at(0ms), Availability::Unknown);
+        rec.availability(0, at(50ms), std::nullopt);
+        rec.availability(0, at(40ms), Availability::Active); // earlier than 50 ms: ignored
+        rec.close(at(45ms));
+
+        const TimelineRecord::Series* ser = find_avail_series(rec);
+        CHECK(ser != nullptr);
+        CHECK_EQ(ser->availability.size(), std::size_t{1});
+        CHECK(ser->availability[0].at == at(0ms));
+        CHECK(ser->availability[0].state == std::optional(Availability::Unknown));
+    }
+
+    // Stale Disconnect(40ms) with newer value_time=50ms must NOT wipe observed_availability
+    // or record {40ms: null}; expect at 60 ms must pass.
+    {
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
+                                "samples: as_sent\n"
+                                "steps:\n"
+                                "  - at_ms: 60\n"
+                                "    expect: { AuxEcu.aux.lever_pos: { eq: 1.0, availability: active } }\n",
+                                cat);
+        AcceptingPort port;
+        TimelineRecord rec(s);
+        ScenarioEngine engine(s, 10ms, port, {}, &rec);
+        engine.begin({aux_peer});
+        engine.availability(0, make_avail(0ms, 1,
+                                          {Availability::Active, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {0ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.sample(0, make_snap(50ms, 1, {1.0, 0.0, 0.0, std::int64_t{0}, true}));
+        engine.tick(at(60ms));
+        // Stale disconnect at 40 ms arrives after value_time = 50 ms was already observed.
+        engine.peer_disconnected(0, at(40ms));
+        engine.tick(at(70ms));
+        CHECK(engine.over());
+        CHECK(engine.run().status == ScenarioStatus::Passed);
+
+        const TimelineRecord::Series* ser = find_avail_series(rec);
+        CHECK(ser != nullptr);
+        CHECK_EQ(ser->availability.size(), std::size_t{1});
+        CHECK(ser->availability[0].at == at(0ms));
+        CHECK(ser->availability[0].state == std::optional(Availability::Active));
+    }
+
+    // Symmetric stale Disconnect(40ms) with newer availability_time=50ms and value_time=0ms
+    // must NOT wipe value or record {40ms: null}; expect at 60 ms passes (since=0ms <= value_time=0ms).
+    {
+        const Scenario s = read("vehicle_sil_scenario: 2\n"
+                                "samples: as_sent\n"
+                                "steps:\n"
+                                "  - at_ms: 60\n"
+                                "    expect: { AuxEcu.aux.lever_pos: { eq: 1.0, availability: active } }\n",
+                                cat);
+        AcceptingPort port;
+        TimelineRecord rec(s);
+        ScenarioEngine engine(s, 10ms, port, {}, &rec);
+        engine.begin({aux_peer});
+        engine.sample(0, make_snap(0ms, 1, {1.0, 0.0, 0.0, std::int64_t{0}, true}));
+        engine.availability(0, make_avail(50ms, 1,
+                                          {Availability::Active, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {0ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.tick(at(60ms));
+        engine.peer_disconnected(0, at(40ms));
+        engine.tick(at(70ms));
+        CHECK(engine.over());
+        CHECK(engine.run().status == ScenarioStatus::Passed);
+
+        const TimelineRecord::Series* ser = find_avail_series(rec);
+        CHECK(ser != nullptr);
+        CHECK_EQ(ser->availability.size(), std::size_t{1});
+        CHECK(ser->availability[0].at == at(50ms));
+        CHECK(ser->availability[0].state == std::optional(Availability::Active));
+    }
+}
+
+TEST_CASE(scenario_availability_beside_rhs_disconnect_before_lhs_step)
+{
+    const ScenarioCatalog cat = make_aux_catalog();
+    const std::vector<EnginePeer> peers = make_aux_peers();
+    const Scenario s = read("vehicle_sil_scenario: 2\n"
+                            "samples: as_sent\n"
+                            "steps:\n"
+                            "  - at_ms: 100\n"
+                            "    ramp: { AuxEcu.aux.lever_pos: { from: 0.0, to: 1.0, over_ms: 200 } }\n"
+                            "    expect: { AuxEcu.aux.lever_pos: { eq: { variable: Other.y }, availability: active } }\n",
+                            cat);
+
+    // (a) LHS has pre-window Inactive at 0 ms; RHS Other disconnects at 120 ms before LHS's first step in [100, 300].
+    {
+        AcceptingPort port;
+        ScenarioEngine engine(s, 10ms, port);
+        engine.begin(peers);
+        engine.availability(0, make_avail(0ms, 0,
+                                          {Availability::Inactive, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {0ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.peer_disconnected(1, at(120ms));
+        for (int ms = 0; ms <= 150 && !engine.over(); ms += 10)
+        {
+            engine.tick(at(std::chrono::milliseconds(ms)));
+        }
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].at == std::optional(at(120ms)));
+        CHECK(run.steps[0].message.find("while Other.y was unavailable (participant 'Other' disconnected at 120 ms)") !=
+              std::string::npos);
+        CHECK(run.steps[0].message.find("availability was inactive") == std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        const auto& fc = run.steps[0].failure->conditions[0];
+        CHECK(fc.expected_availability == std::optional(Availability::Active));
+        CHECK(!fc.actual_availability.has_value());
+        CHECK(!fc.availability_ms.has_value());
+        CHECK(!fc.availability_since_ms.has_value());
+        CHECK(!fc.availability_reason.has_value());
+        CHECK_EQ(fc.compared.size(), std::size_t{1});
+        CHECK(fc.compared[0].variable == "Other.y");
+    }
+
+    // (b) LHS has no availability report at all yet; RHS Other disconnects at 120 ms before LHS steps in [100, 300].
+    {
+        AcceptingPort port;
+        ScenarioEngine engine(s, 10ms, port);
+        engine.begin(peers);
+        engine.peer_disconnected(1, at(120ms));
+        for (int ms = 0; ms <= 150 && !engine.over(); ms += 10)
+        {
+            engine.tick(at(std::chrono::milliseconds(ms)));
+        }
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].at == std::optional(at(120ms)));
+        CHECK(run.steps[0].message.find("while Other.y was unavailable (participant 'Other' disconnected at 120 ms)") !=
+              std::string::npos);
+        CHECK(run.steps[0].message.find("no availability report had arrived yet") == std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        const auto& fc = run.steps[0].failure->conditions[0];
+        CHECK(fc.expected_availability == std::optional(Availability::Active));
+        CHECK(!fc.actual_availability.has_value());
+        CHECK(!fc.availability_ms.has_value());
+        CHECK(!fc.availability_since_ms.has_value());
+        CHECK(!fc.availability_reason.has_value());
+        CHECK_EQ(fc.compared.size(), std::size_t{1});
+        CHECK(fc.compared[0].variable == "Other.y");
+    }
+
+    // (c) LHS reported Active at 110 ms in window (no value sample yet since 110 ms), then RHS Other disconnects at 120 ms.
+    {
+        AcceptingPort port;
+        ScenarioEngine engine(s, 10ms, port);
+        engine.begin(peers);
+        engine.availability(0, make_avail(110ms, 1,
+                                          {Availability::Active, Availability::Unknown, Availability::Active,
+                                           Availability::Unknown, Availability::Active},
+                                          {110ms, 0ms, std::nullopt, 0ms, std::nullopt}));
+        engine.peer_disconnected(1, at(120ms));
+        for (int ms = 0; ms <= 150 && !engine.over(); ms += 10)
+        {
+            engine.tick(at(std::chrono::milliseconds(ms)));
+        }
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].at == std::optional(at(120ms)));
+        CHECK(run.steps[0].message.find("while Other.y was unavailable (participant 'Other' disconnected at 120 ms)") !=
+              std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        const auto& fc = run.steps[0].failure->conditions[0];
+        CHECK(fc.expected_availability == std::optional(Availability::Active));
+        CHECK(fc.actual_availability == std::optional(Availability::Active));
+        CHECK(fc.availability_ms == std::optional(at(110ms)));
+        CHECK(fc.availability_since_ms == std::optional(at(110ms)));
+        CHECK(!fc.availability_reason.has_value());
+        CHECK_EQ(fc.compared.size(), std::size_t{1});
+        CHECK(fc.compared[0].variable == "Other.y");
+    }
+}

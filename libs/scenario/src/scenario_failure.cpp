@@ -149,11 +149,9 @@ struct AvailabilityEval
 };
 
 /// Evaluates the availability clause (and simultaneous observation for compound conditions).
-/// When `for_failure_evidence` is true, always reports the LHS's current simultaneous-observation
-/// status (used when a compound condition failed due to an RHS variable in a beside watch).
 template <class Var>
 AvailabilityEval evaluate_availability(const ScenarioCondition& condition, const Var& lhs,
-                                       const std::optional<SimTime>& since, bool for_failure_evidence = false) noexcept
+                                       const std::optional<SimTime>& since) noexcept
 {
     AvailabilityEval ev;
     if (!condition.availability.has_value())
@@ -176,7 +174,7 @@ AvailabilityEval evaluate_availability(const ScenarioCondition& condition, const
         ev.reason = AvailabilityReason::Disconnected;
         return ev;
     }
-    if (!for_failure_evidence && since && !step_seen_since(lhs, since))
+    if (since && !step_seen_since(lhs, since))
     {
         ev.ok = true;
         ev.judged = false;
@@ -203,10 +201,10 @@ AvailabilityEval evaluate_availability(const ScenarioCondition& condition, const
     {
         const bool simOk = lhs.value.has_value() && lhs.value_time && lhs.availability_since_time &&
                            *lhs.value_time >= *lhs.availability_since_time;
-        // For non-beside watches, or failure evidence, or beside watches once a window value sample arrived,
-        // simultaneous observation must hold. In beside evaluate() before any window value sample arrives,
+        // For non-beside watches, or beside watches once a window value sample arrived,
+        // simultaneous observation must hold. In beside watches before any window value sample arrives,
         // defer to later samples or close(watch, U).
-        if (!since || for_failure_evidence || has_sample_since(lhs, since))
+        if (!since || has_sample_since(lhs, since))
         {
             if (!simOk)
             {
@@ -367,7 +365,7 @@ TimelineFailure ScenarioEngine::unmet_values(const ScenarioStep& step, std::opti
             };
             if (condition.availability.has_value())
             {
-                const AvailabilityEval av = evaluate_availability(condition, lhs, since, /*for_failure_evidence=*/true);
+                const AvailabilityEval av = evaluate_availability(condition, lhs, since);
                 failed.expected_availability = av.expected;
                 failed.actual_availability = av.actual;
                 failed.availability_ms = av.availability_ms;
@@ -453,7 +451,7 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
         const std::string clauseLoc =
             distinctClauseLines && condition.line > 0 ? " (line " + std::to_string(condition.line) + ")" : std::string{};
         const std::string& lhsPeer = scenario_.participants[v.participant].name;
-        const AvailabilityEval av = evaluate_availability(condition, lhs, since, /*for_failure_evidence=*/true);
+        const AvailabilityEval av = evaluate_availability(condition, lhs, since);
         const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, since);
         std::string entry;
         if (av.has_requirement && av.reason.has_value())

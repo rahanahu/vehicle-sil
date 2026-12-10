@@ -448,13 +448,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                         }
                         const bool clearValue = !variable.value_time || *variable.value_time <= t;
                         const bool clearAvail = !variable.availability_time || *variable.availability_time <= t;
-                        if (clearValue)
+                        if (clearValue && clearAvail)
                         {
                             variable.value.reset();
                             variable.value_time.reset();
-                        }
-                        if (clearAvail)
-                        {
                             if (uses_availability_ && variable.observed_availability.has_value() && record_ != nullptr)
                             {
                                 record_->availability(v, t, std::nullopt);
@@ -463,9 +460,6 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                             variable.observed_availability.reset();
                             variable.availability_time.reset();
                             variable.availability_since_time.reset();
-                        }
-                        if (clearValue && clearAvail)
-                        {
                             if (!variable.disconnected_at || t > *variable.disconnected_at)
                             {
                                 variable.disconnected_at = t;
@@ -500,10 +494,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                                 variable.observed_availability = state;
                                 variable.availability_time = t;
                                 variable.availability_since_time = since;
-                            }
-                            if (record_ != nullptr)
-                            {
-                                record_->availability(v, t, state);
+                                if (record_ != nullptr)
+                                {
+                                    record_->availability(v, t, state);
+                                }
                             }
                         }
                     }

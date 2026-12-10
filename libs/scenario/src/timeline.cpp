@@ -293,6 +293,10 @@ void TimelineRecord::availability(std::size_t variable, SimTime at, std::optiona
     }
     if (!series.availability.empty())
     {
+        if (at < series.availability.back().at)
+        {
+            return;
+        }
         if (series.availability.back().at == at)
         {
             if (series.availability.size() >= 2 &&

@@ -277,9 +277,8 @@ void RunScenario::populate_can_preview(std::optional<scenario::CanCutoff> cutoff
     }
 }
 
-void RunScenario::drain_disconnects(std::optional<SimTime> before)
+void RunScenario::drain_disconnects(std::vector<RunSamples::DisconnectEvent> taken, std::optional<SimTime> before)
 {
-    auto taken = samples_.take_disconnects();
     pending_disconnects_.insert(pending_disconnects_.end(), taken.begin(), taken.end());
     const auto deliver = [this](const RunSamples::DisconnectEvent& ev) {
         if (ev.participant < places_.size() && places_[ev.participant])
@@ -314,9 +313,9 @@ void RunScenario::drain_disconnects(std::optional<SimTime> before)
 void RunScenario::drain(std::optional<SimTime> before)
 {
     trace::Span traceDrain("scenario.drain");
-    auto taken = samples_.take();
-    traceDrain.set_arg(taken.size());
-    for (auto& [participant, sample] : taken)
+    RunSamples::ScenarioEvents events = samples_.take_scenario_events();
+    traceDrain.set_arg(events.samples.size());
+    for (auto& [participant, sample] : events.samples)
     {
         // RunSamples gives only the samples of the control agents begin() named.
         if (places_[participant])
@@ -330,8 +329,7 @@ void RunScenario::drain(std::optional<SimTime> before)
     }
     if (uses_availability_)
     {
-        auto avail_taken = samples_.take_availability();
-        for (auto& [participant, snapshot] : avail_taken)
+        for (auto& [participant, snapshot] : events.availability)
         {
             if (participant < places_.size() && places_[participant])
             {
@@ -339,7 +337,7 @@ void RunScenario::drain(std::optional<SimTime> before)
             }
         }
     }
-    drain_disconnects(before);
+    drain_disconnects(std::move(events.disconnects), before);
     drain_events(before);
     if (can_bridge_ && before && !engine_->in_failing_tail())
     {

@@ -186,11 +186,28 @@ void ScenarioEngine::close_record()
                 {
                     for (std::size_t v = 0; v < variables_.size(); ++v)
                     {
-                        if (scenario_.variables[v].participant == ev.participant &&
-                            variables_[v].observed_availability.has_value())
+                        Variable& variable = variables_[v];
+                        if (scenario_.variables[v].participant != ev.participant)
                         {
-                            variables_[v].observed_availability.reset();
-                            record_->availability(v, ev.time, std::nullopt);
+                            continue;
+                        }
+                        const bool clearValue = !variable.value_time || *variable.value_time <= ev.time;
+                        const bool clearAvail = !variable.availability_time || *variable.availability_time <= ev.time;
+                        if (clearValue && clearAvail)
+                        {
+                            variable.value.reset();
+                            variable.value_time.reset();
+                            if (variable.observed_availability.has_value())
+                            {
+                                variable.observed_availability.reset();
+                                record_->availability(v, ev.time, std::nullopt);
+                            }
+                            variable.availability_time.reset();
+                            variable.availability_since_time.reset();
+                            if (!variable.disconnected_at || ev.time > *variable.disconnected_at)
+                            {
+                                variable.disconnected_at = ev.time;
+                            }
                         }
                     }
                 }
@@ -198,13 +215,19 @@ void ScenarioEngine::close_record()
                 {
                     for (std::size_t v = 0; v < variables_.size(); ++v)
                     {
+                        Variable& variable = variables_[v];
                         if (scenario_.variables[v].participant == ev.participant &&
-                            variables_[v].availability_supported && variables_[v].index &&
-                            *variables_[v].index < ev.snapshot->states.size())
+                            variable.availability_supported && variable.index &&
+                            *variable.index < ev.snapshot->states.size())
                         {
-                            const control::Availability st = ev.snapshot->states[*variables_[v].index];
-                            variables_[v].observed_availability = st;
-                            record_->availability(v, ev.time, st);
+                            if (!variable.disconnected_at || ev.time > *variable.disconnected_at)
+                            {
+                                variable.disconnected_at.reset();
+                                const control::Availability st = ev.snapshot->states[*variable.index];
+                                variable.observed_availability = st;
+                                variable.availability_time = ev.time;
+                                record_->availability(v, ev.time, st);
+                            }
                         }
                     }
                 }
@@ -330,13 +353,19 @@ void ScenarioEngine::observe_tail(std::optional<SimTime> before_exclusive, SimTi
             bool recordedAny = false;
             for (std::size_t v = 0; v < variables_.size(); ++v)
             {
-                if (scenario_.variables[v].participant == taken.participant && variables_[v].availability_supported &&
-                    variables_[v].index && *variables_[v].index < snap.states.size())
+                Variable& variable = variables_[v];
+                if (scenario_.variables[v].participant == taken.participant && variable.availability_supported &&
+                    variable.index && *variable.index < snap.states.size())
                 {
-                    const control::Availability st = snap.states[*variables_[v].index];
-                    variables_[v].observed_availability = st;
-                    record_->availability(v, taken.time, st);
-                    recordedAny = true;
+                    if (!variable.disconnected_at || taken.time > *variable.disconnected_at)
+                    {
+                        variable.disconnected_at.reset();
+                        const control::Availability st = snap.states[*variable.index];
+                        variable.observed_availability = st;
+                        variable.availability_time = taken.time;
+                        record_->availability(v, taken.time, st);
+                        recordedAny = true;
+                    }
                 }
             }
             if (recordedAny)
@@ -354,12 +383,29 @@ void ScenarioEngine::observe_tail(std::optional<SimTime> before_exclusive, SimTi
             bool recordedAny = false;
             for (std::size_t v = 0; v < variables_.size(); ++v)
             {
-                if (scenario_.variables[v].participant == taken.participant &&
-                    variables_[v].observed_availability.has_value())
+                Variable& variable = variables_[v];
+                if (scenario_.variables[v].participant != taken.participant)
                 {
-                    variables_[v].observed_availability.reset();
-                    record_->availability(v, taken.time, std::nullopt);
-                    recordedAny = true;
+                    continue;
+                }
+                const bool clearValue = !variable.value_time || *variable.value_time <= taken.time;
+                const bool clearAvail = !variable.availability_time || *variable.availability_time <= taken.time;
+                if (clearValue && clearAvail)
+                {
+                    variable.value.reset();
+                    variable.value_time.reset();
+                    if (variable.observed_availability.has_value())
+                    {
+                        variable.observed_availability.reset();
+                        record_->availability(v, taken.time, std::nullopt);
+                        recordedAny = true;
+                    }
+                    variable.availability_time.reset();
+                    variable.availability_since_time.reset();
+                    if (!variable.disconnected_at || taken.time > *variable.disconnected_at)
+                    {
+                        variable.disconnected_at = taken.time;
+                    }
                 }
             }
             if (recordedAny)
