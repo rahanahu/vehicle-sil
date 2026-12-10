@@ -209,7 +209,7 @@ TEST_CASE(virtual_time_waits_for_the_slowest_peer)
     // Physics needs 3 ms of wall time per 2 ms step, so the whole simulation (including the
     // fast peers) runs at no more than 2/3 of real-time speed.
     const std::vector<PeerSpec> peers{{"Physics", 2ms, 3000us}, {"J1939Ecu", 10ms}, {"LinMaster", 5ms}};
-    constexpr SimDuration kStopAt = 300ms;
+    constexpr SimDuration kStopAt = 100ms;
     StepLog log;
     std::map<std::string, PeerResult> results;
     const auto wall = run_simulation(peers, kStopAt, log, results);
@@ -233,7 +233,7 @@ TEST_CASE(virtual_time_pacing_runs_at_the_requested_speed)
         double factor;
         SimDuration stop_at;
     };
-    for (const Case c : {Case{4.0, 2s}, Case{0.5, 400ms}})
+    for (const Case c : {Case{4.0, 800ms}, Case{0.5, 150ms}})
     {
         // Only one participant is paced; the others follow because they wait for it.
         const std::vector<PeerSpec> peers{{"Paced", 10ms, 0us, c.factor}, {"Free", 5ms}};
@@ -399,32 +399,20 @@ BesideADynamicStepDriver run_beside_a_dynamic_step_driver(const std::string& ecu
 
 TEST_CASE(virtual_time_keeps_its_step_when_another_participant_asks_for_dynamic_steps)
 {
-    // The default configuration opts out: the steps stay on the participant's own grid.
-    const auto result = run_beside_a_dynamic_step_driver("");
-    CHECK(result.state == std::optional(orch::ParticipantState::Shutdown));
-    CHECK(result.step_error.empty());
-    CHECK(result.driver_steps >= 20u); // 60 ms in steps of 3 ms: the driver did run beside it
-    CHECK(result.steps.size() >= 6u);
-    for (std::size_t i = 0; i < result.steps.size(); ++i)
+    // Both the default configuration and a caller-supplied configuration that omits the key opt
+    // out: the steps stay on the participant's own grid rather than shrinking to the driver's 3 ms.
+    for (const char* cfg : {"", "Middleware:\n  ConnectAttempts: 3\n"})
     {
-        CHECK_EQ(result.steps[i].first.count(), (10ms * static_cast<long long>(i)).count() * 1'000'000);
-        CHECK_EQ(result.steps[i].second.count(), SimDuration(10ms).count());
-    }
-}
-
-TEST_CASE(virtual_time_keeps_its_step_with_a_configuration_of_its_own)
-{
-    // A configuration of the caller's that leaves the key out gets the opt-out as well: without it,
-    // SIL Kit would cut the step of 10 ms down to the driver's 3 ms.
-    const auto result = run_beside_a_dynamic_step_driver("Middleware:\n  ConnectAttempts: 3\n");
-    CHECK(result.state == std::optional(orch::ParticipantState::Shutdown));
-    CHECK(result.step_error.empty());
-    CHECK(result.driver_steps >= 20u);
-    CHECK(result.steps.size() >= 6u);
-    for (std::size_t i = 0; i < result.steps.size(); ++i)
-    {
-        CHECK_EQ(result.steps[i].first.count(), (10ms * static_cast<long long>(i)).count() * 1'000'000);
-        CHECK_EQ(result.steps[i].second.count(), SimDuration(10ms).count());
+        const auto result = run_beside_a_dynamic_step_driver(cfg);
+        CHECK(result.state == std::optional(orch::ParticipantState::Shutdown));
+        CHECK(result.step_error.empty());
+        CHECK(result.driver_steps >= 20u); // 60 ms in steps of 3 ms: the driver did run beside it
+        CHECK(result.steps.size() >= 6u);
+        for (std::size_t i = 0; i < result.steps.size(); ++i)
+        {
+            CHECK_EQ(result.steps[i].first.count(), (10ms * static_cast<long long>(i)).count() * 1'000'000);
+            CHECK_EQ(result.steps[i].second.count(), SimDuration(10ms).count());
+        }
     }
 }
 
@@ -788,7 +776,7 @@ TEST_CASE(participant_runtime_waits_while_the_registry_still_has_the_name)
     auto earlier = std::make_unique<ParticipantRuntime>(options);
     const auto began = std::chrono::steady_clock::now();
     std::thread ender([&] {
-        std::this_thread::sleep_for(300ms);
+        std::this_thread::sleep_for(100ms);
         earlier.reset();
     });
     std::unique_ptr<ParticipantRuntime> again;
@@ -804,7 +792,7 @@ TEST_CASE(participant_runtime_waits_while_the_registry_still_has_the_name)
     ender.join();
     CHECK(again != nullptr);
     // It was refused at first (the earlier one still had the name).
-    CHECK(std::chrono::steady_clock::now() - began >= 250ms);
+    CHECK(std::chrono::steady_clock::now() - began >= 70ms);
 }
 
 TEST_CASE(a_refused_name_leaves_the_registry_able_to_relay_to_the_participant_that_has_it)
@@ -850,7 +838,7 @@ TEST_CASE(participant_runtime_says_how_long_the_name_was_refused)
     options.participant_name = "Twice";
     options.registry_uri = registry.uri;
     ParticipantRuntime first(options);
-    options.name_in_use_wait = 300ms;
+    options.name_in_use_wait = 100ms;
     const auto began = std::chrono::steady_clock::now();
     std::string message;
     try
@@ -861,9 +849,9 @@ TEST_CASE(participant_runtime_says_how_long_the_name_was_refused)
     {
         message = e.what();
     }
-    CHECK(std::chrono::steady_clock::now() - began >= 300ms);
+    CHECK(std::chrono::steady_clock::now() - began >= 100ms);
     CHECK(message.find("A participant with the same name 'Twice' already exists") != std::string::npos);
-    CHECK(message.find("(the registry refused the name \"Twice\" for 300 ms: another participant of this simulation "
+    CHECK(message.find("(the registry refused the name \"Twice\" for 100 ms: another participant of this simulation "
                        "uses it, or the registry has not yet seen the end of an earlier participant with this name; ") !=
           std::string::npos);
     // Without waiting: refused at once; a negative wait is a mistake.

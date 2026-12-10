@@ -85,7 +85,7 @@ TEST_CASE(kills_a_process_that_takes_too_long_and_keeps_what_it_wrote)
 {
     // The helper must have written its lines before the time limit ends it: on a slow machine
     // its start takes a while, so the limit is scaled.
-    const auto limit = scaled_timeout(300ms);
+    const auto limit = scaled_timeout(200ms);
     const auto start = std::chrono::steady_clock::now();
     const Captured run =
         run_captured(kHelper, {"--out", "started\n", "--err", "waiting\n", "--sleep-ms", "60000"}, CaptureOptions{limit});
@@ -107,7 +107,7 @@ TEST_CASE(keeps_waiting_for_the_exit_status_after_both_outputs_close)
 
 TEST_CASE(times_out_a_process_that_stays_alive_after_both_outputs_close)
 {
-    const auto limit = scaled_timeout(300ms);
+    const auto limit = scaled_timeout(200ms);
     const auto start = std::chrono::steady_clock::now();
     const Captured run = run_captured(kHelper, {"--err", "closed\n", "--close-output", "--sleep-ms", "60000"},
                                       CaptureOptions{limit});
@@ -142,7 +142,7 @@ TEST_CASE(keeps_the_beginning_of_stdout_and_the_end_of_stderr)
 TEST_CASE(stops_a_process_that_writes_without_end)
 {
     const auto start = std::chrono::steady_clock::now();
-    const Captured run = run_captured(kHelper, {"--flood"}, CaptureOptions{300ms, 1000});
+    const Captured run = run_captured(kHelper, {"--flood"}, CaptureOptions{100ms, 1000});
     CHECK(!run.exit_code.has_value());
     CHECK(std::chrono::steady_clock::now() - start < scaled_timeout(20s));
     CHECK(run.output_truncated);

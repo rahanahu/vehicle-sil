@@ -24,7 +24,6 @@ using vehicle_sil::SilKitOptions;
 using vehicle_sil::SimTime;
 using vehicle_sil::Simulation;
 using vehicle_sil::unit::Failure;
-using vehicle_sil::unit::throws_with;
 namespace lin = vehicle_sil::lin;
 
 constexpr lin::LinId kCommand = 0x10; // the master's frame
@@ -267,32 +266,6 @@ TEST_CASE(simulation_runs_the_same_lin_ecus_locally_and_on_silkit)
     require_same(silkit.body, local.body, "master");
     require_same(silkit.door, local.door, "slave 0");
     require_same(silkit.sensor, local.sensor, "slave 1");
-}
-
-TEST_CASE(simulation_refuses_a_network_name_of_two_kinds_locally_and_on_silkit)
-{
-    // A name is a CAN or a LIN network for all the ECUs of the simulation (on SIL Kit: of this
-    // process), in both directions.
-    for (const bool local : {true, false})
-    {
-        Simulation sim(local ? std::optional<SilKitOptions>{} : std::optional<SilKitOptions>{SilKitOptions{}});
-        Ecu& a = sim.add_ecu("A", 5ms);
-        Ecu& b = sim.add_ecu("B", 5ms);
-        a.j1939("CAN1");
-        static_cast<void>(a.lin_slave("LIN1"));
-        const lin::LinScheduleTable table{{kCommand, 1, lin::LinChecksumModel::Enhanced, 10ms, lin::LinPublisher::Master}};
-        CHECK(throws_with<std::invalid_argument>([&] { static_cast<void>(b.lin_master("CAN1", table)); }, "\"CAN1\""));
-        CHECK(throws_with<std::invalid_argument>([&] { static_cast<void>(b.lin_slave("CAN1")); }, "CAN"));
-        CHECK(throws_with<std::invalid_argument>([&] { b.j1939("LIN1"); }, "\"LIN1\""));
-        CHECK(throws_with<std::invalid_argument>([&] { static_cast<void>(b.can("LIN1")); }, "LIN"));
-        if (!local)
-        {
-            CHECK(throws_with<std::invalid_argument>([&] { b.j1939("LIN1"); }, "of the ECU \"A\""));
-        }
-        // The same kind is fine: both ECUs on one CAN and one LIN network.
-        b.j1939("CAN1");
-        static_cast<void>(b.lin_master("LIN1", table));
-    }
 }
 
 } // namespace

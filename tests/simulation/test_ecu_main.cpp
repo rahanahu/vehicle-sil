@@ -616,10 +616,10 @@ TEST_CASE(ecu_main_says_only_the_name_when_the_registry_refuses_it)
     taken.registry_uri = registry.uri;
     const vehicle_sil::ParticipantRuntime first(taken);
     Probe probe;
-    const Result r = call({"--registry-uri", registry.uri, "--start-timeout-ms", "300"}, probe);
+    const Result r = call({"--registry-uri", registry.uri, "--start-timeout-ms", "60"}, probe);
     require(r.code == 3, "exit 3", r);
     require(lines(r.err) == 1, "one line", r);
-    require(contains(r.err, "(the registry refused the name \"Engine\" for 300 ms: another participant of this simulation "
+    require(contains(r.err, "(the registry refused the name \"Engine\" for 60 ms: another participant of this simulation "
                             "uses it"),
             "the name, and how long (no longer than --start-timeout-ms)", r);
     require(!contains(r.err, "(check that"), "nothing of a registry that cannot be reached", r);
@@ -891,7 +891,7 @@ TEST_CASE(ecu_main_gives_the_silkit_configuration_to_its_participant)
     const std::string log_name = (files.directory / "engine_log").generic_string();
     files.write("logging.silkit.yaml", "Logging:\n  Sinks:\n    - Type: File\n      Level: Debug\n      LogName: '" + log_name + "'\n");
     const std::string file = files.write("engine.silkit.yaml", "Includes:\n  Files: [logging.silkit.yaml]\nMiddleware:\n  ConnectAttempts: 2\n");
-    const Result r = call_with({"--registry-uri", registry.registry_uri(), "--start-timeout-ms", "300", "--silkit-config", file},
+    const Result r = call_with({"--registry-uri", registry.registry_uri(), "--start-timeout-ms", "50", "--silkit-config", file},
                                [](Ecu& ecu) { node_only(ecu); });
     require(r.code == 3 && r.err.rfind("error: Engine: the simulation did not start: ", 0) == 0, "it joined and gave up", r);
     std::size_t logs = 0;
@@ -1008,12 +1008,12 @@ TEST_CASE(ecu_main_start_timeout_and_start_failure)
     vehicle_sil::Simulation registry(vehicle_sil::SilKitOptions{});
     const std::string uri = registry.registry_uri();
     const auto started = std::chrono::steady_clock::now();
-    const Result timeout = call_with({"--registry-uri", uri, "--start-timeout-ms", "300", "--name", "Late"},
+    const Result timeout = call_with({"--registry-uri", uri, "--start-timeout-ms", "60", "--name", "Late"},
                                      [](Ecu& ecu) { node_only(ecu); });
     require(timeout.code == 3, "exit 3", timeout);
-    require(std::chrono::steady_clock::now() - started < vehicle_sil::test::scaled_timeout(20s), "it waited about 300 ms (and the shutdown)", timeout);
+    require(std::chrono::steady_clock::now() - started < vehicle_sil::test::scaled_timeout(20s), "it waited about 60 ms (and the shutdown)", timeout);
     require(timeout.err.rfind("error: Late: the simulation did not start: ", 0) == 0, "the start", timeout);
-    require(contains(timeout.err, "within 300 ms"), "the timeout given", timeout);
+    require(contains(timeout.err, "within 60 ms"), "the timeout given", timeout);
     require(contains(timeout.err, "To wait longer: --start-timeout-ms)\n"), "the hint", timeout);
 
     // A start that fails for another reason (a variable registered on the agent that clashes
@@ -1165,13 +1165,13 @@ TEST_CASE(ecu_main_map_network_renames_the_networks_of_the_run)
              {"--map-network", "VehicleCAN=CAN", "--map-network", "BodyLIN=BODY_LIN"},
              {"--map-network", "CAN=CAN"}})
     {
-        std::vector<std::string> args{"--registry-uri", uri, "--start-timeout-ms", "300"};
+        std::vector<std::string> args{"--registry-uri", uri, "--start-timeout-ms", "50"};
         args.insert(args.end(), maps.begin(), maps.end());
         const Result r = call_with(args, two_networks);
         require(r.code == 3 && r.err.rfind("error: Engine: the simulation did not start: ", 0) == 0, "it joined and gave up", r);
     }
     {
-        const Result r = call_with({"--registry-uri", uri, "--start-timeout-ms", "300", "--map-network", "Vehicle=CAN=A=B"},
+        const Result r = call_with({"--registry-uri", uri, "--start-timeout-ms", "50", "--map-network", "Vehicle=CAN=A=B"},
                                    [](Ecu& ecu) { ecu.j1939("CAN=A=B"); });
         require(r.code == 3 && r.err.rfind("error: Engine: the simulation did not start: ", 0) == 0,
                 "split at the first '='", r);
@@ -1198,7 +1198,7 @@ TEST_CASE(ecu_main_map_network_renames_the_networks_of_the_run)
             ecu.agent().input(name, &x);
         };
     };
-    const Result clash = call_with({"--registry-uri", uri, "--start-timeout-ms", "300", "--map-network", "VehicleCAN=CAN"},
+    const Result clash = call_with({"--registry-uri", uri, "--start-timeout-ms", "50", "--map-network", "VehicleCAN=CAN"},
                                    with_variable("j1939.VehicleCAN.bus_state"));
     require(clash.code == 3 &&
                 contains(clash.err, "the ECU declares a variable 'j1939.VehicleCAN.bus_state', the name of a monitoring "
@@ -1206,7 +1206,7 @@ TEST_CASE(ecu_main_map_network_renames_the_networks_of_the_run)
                 contains(clash.err, "the monitoring outputs of the network \"CAN\" have its name in the simulation, "
                                     "\"VehicleCAN\" (network_names, --map-network)"),
             "the monitoring outputs have the simulation's name", clash);
-    const Result free = call_with({"--registry-uri", uri, "--start-timeout-ms", "300", "--map-network", "VehicleCAN=CAN"},
+    const Result free = call_with({"--registry-uri", uri, "--start-timeout-ms", "50", "--map-network", "VehicleCAN=CAN"},
                                   with_variable("j1939.CAN.bus_state"));
     require(free.code == 3 && free.err.rfind("error: Engine: the simulation did not start: ", 0) == 0,
             "the code's name is free", free);
@@ -1259,7 +1259,7 @@ TEST_CASE(ecu_main_j1939_node_changes_the_nodes_of_the_run)
              // The simulation's name of a renamed network.
              {{"--map-network", "VehicleCAN=CAN", "--j1939-node", "VehicleCAN=address:0x12"}, 0x12, 1}})
     {
-        std::vector<std::string> args{"--registry-uri", uri, "--start-timeout-ms", "300"};
+        std::vector<std::string> args{"--registry-uri", uri, "--start-timeout-ms", "50"};
         args.insert(args.end(), p.args.begin(), p.args.end());
         made = {};
         const Result r = call_with(args, one_node);
@@ -1270,7 +1270,7 @@ TEST_CASE(ecu_main_j1939_node_changes_the_nodes_of_the_run)
     {
         // The lines are for the ECU under its participant name (--name).
         made = {};
-        const Result r = call_with({"--registry-uri", uri, "--start-timeout-ms", "300", "--name", "Engine2", "--j1939-node",
+        const Result r = call_with({"--registry-uri", uri, "--start-timeout-ms", "50", "--name", "Engine2", "--j1939-node",
                                     "CAN=address:0x11,identity_number:2"},
                                    one_node);
         require(r.code == 3 && r.err.rfind("error: Engine2: the simulation did not start: ", 0) == 0,
@@ -1282,7 +1282,7 @@ TEST_CASE(ecu_main_j1939_node_changes_the_nodes_of_the_run)
     // shows. Exit code 3, one line, before the ECU joins.
     const auto refused = [&uri](const std::vector<std::string>& extra, const std::function<void(Ecu&)>& set_up,
                                 const std::string& error) {
-        std::vector<std::string> args{"--registry-uri", uri, "--start-timeout-ms", "300"};
+        std::vector<std::string> args{"--registry-uri", uri, "--start-timeout-ms", "50"};
         args.insert(args.end(), extra.begin(), extra.end());
         const Result r = call_with(args, set_up);
         require(r.code == 3 && r.err == "error: Engine: " + error + "\n", "exit 3 and the line " + error, r);
