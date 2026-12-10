@@ -43,7 +43,7 @@ jobs:
   #   tests (gui-server) and the timeline element's test (gui) when a file is in `gui_doc_reads`, and the client
   #   library package check (`npm run pack:client` in gui) when a file is in `pack_reads`.
   # - Only the browser GUI changed (gui/web, gui/client, gui/timeline, examples/gui_client,
-  #   examples/gui_starter): gui, gui-server and python (skipping C++ and Windows).
+  #   examples/gui_starter): gui, gui-e2e, gui-server and python (skipping C++ and Windows).
   #   When gui/server or gui/protocol/dashboard.schema.json changes without C++-tested docs, linux-gcc-control runs
   #   scoped to `^schema\.` plus the real-launcher GUI tests, skipping linux-gcc-debug.
   # - Only non-GUI scripts (the `non_gui_scripts` allowlist) changed: python plus Windows scoped to
@@ -59,9 +59,9 @@ jobs:
   # - Only a push to main (or workflow_dispatch) adds linux-clang-asan (the address sanitizer). A leg that builds
   #   linux-gcc-release (a push to main, or a pull request that changes how things are built) also runs the test that
   #   builds the ECU project template with FetchContent.
-  # - The gui jobs (gui and gui-server) are left out when every changed file is in the `not_gui` list below and none is
-  #   in `gui_reads`, `gui_doc_reads` or `pack_reads`. Rule for the lists: a path outside gui/ that a test of the gui
-  #   or gui-server job reads belongs in `gui_reads`, `gui_doc_reads` or `pack_reads`, never only in `not_gui`.
+  # - The gui jobs (gui, gui-e2e and gui-server) are left out when every changed file is in the `not_gui` list below and none is
+  #   in `gui_reads`, `gui_doc_reads` or `pack_reads`. Rule for the lists: a path outside gui/ that a test of the gui,
+  #   gui-e2e or gui-server job reads belongs in `gui_reads`, `gui_doc_reads` or `pack_reads`, never only in `not_gui`.
   # The job `all checks` at the end is the one required check of main's branch protection: keep its name. The
   # names of the other jobs may change.
   changes:
@@ -971,7 +971,7 @@ jobs:
   gui:
     needs: changes
     if: needs.changes.outputs.gui == 'true'
-    name: gui (screen, examples, workbench)
+    name: gui (checks, examples, workbench)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -985,6 +985,7 @@ jobs:
         with:
           node-version-file: gui/web/.nvmrc
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: needs.changes.outputs.docs_only != 'true'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: web-node-modules
         with:
@@ -1065,11 +1066,24 @@ jobs:
             sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
           fi
           npx playwright install --only-shell chromium
-      # The server's tests and cross-layer protocol contract check run in gui-server at the same time (reusing the
-      # server run's protocol example export instead of re-running test_protocol_examples.py here).
-      - name: Screen and examples
+      - name: Web checks, unit tests, package and consumers
         if: needs.changes.outputs.docs_only != 'true'
-        run: python3 scripts/verify-gui.py --skip-server --skip-contract --skip-install --no-wait --tag ci
+        run: python3 scripts/verify-web.py --only format,lint,test,client,timeline,i18n,package,consumers --no-wait --tag ci-web
+      - name: Sync Python environment
+        if: needs.changes.outputs.docs_only != 'true'
+        run: uv sync --locked
+      - name: Example clients
+        if: needs.changes.outputs.docs_only != 'true'
+        env:
+          NO_COLOR: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+          VEHICLE_SIL_GUI_REQUIRE_CONTROL: "1"
+          VEHICLE_SIL_GUI_UV_NO_SYNC: "1"
+        run: |
+          mkdir -p build/logs
+          unset VIRTUAL_ENV
+          set -o pipefail
+          uv run --no-sync pytest gui/server/tests/test_example_client.py -q -rs --durations=10 -n "$(nproc)" --junitxml=build/logs/ci-example.junit.xml 2>&1 | tee build/logs/ci-example.log
       # The Workbench example (gui/web/workbench) has its own packages and build, and its browser tests skip
       # themselves unless VEHICLE_SIL_VERIFY_WORKBENCH is set (verify-web.py --workbench sets it).
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1095,16 +1109,16 @@ jobs:
       - name: Client library package check of the changed READMEs
         if: needs.changes.outputs.docs_only == 'true' && needs.changes.outputs.gui_pack_docs == 'true'
         run: npm --prefix gui/web run pack:client
-      - name: End-to-end test timing summary
+      - name: Workbench test timing summary
         if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
         run: |
-          if [ -f build/logs/ci-web-e2e.junit.xml ]; then
-            python3 scripts/verify-web.py --summarize-junit build/logs/ci-web-e2e.junit.xml --top 20 || true
+          if [ -f build/logs/ci-workbench-e2e.junit.xml ]; then
+            python3 scripts/verify-web.py --summarize-junit build/logs/ci-workbench-e2e.junit.xml --top 20 || true
           fi
       - if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: junit-gui-web
+          name: junit-gui
           path: build/logs/*.junit.xml
           retention-days: 14
           if-no-files-found: ignore
@@ -1117,9 +1131,114 @@ jobs:
             gui/web/test-results
           retention-days: 14
 
+  gui-e2e:
+    needs: changes
+    if: needs.changes.outputs.gui == 'true' && needs.changes.outputs.docs_only != 'true'
+    name: gui (screen e2e)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VEHICLE_SIL_LOG_ARTIFACT: logs-gui-e2e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        id: setup-node
+        with:
+          node-version-file: gui/web/.nvmrc
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: web-node-modules
+        with:
+          path: gui/web/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-node.outputs.node-version }}-${{ hashFiles('gui/web/package-lock.json') }}
+      - name: Install the packages
+        if: steps.web-node-modules.outputs.cache-hit != 'true'
+        working-directory: gui/web
+        run: npm ci
+      - name: Runner image version
+        id: runner-img
+        run: |
+          echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+          lscpu | awk -F: '/^Model name:/{gsub(/^[ \t]+/, "", $2); m=$2} /^CPU\(s\):/{gsub(/^[ \t]+/, "", $2); c=$2} END{printf "runner-cpu: %s (%s vCPU)\n", m, c}' || true
+      - name: Playwright version
+        id: pw-ver
+        run: |
+          ver=$(node -p "require('./gui/web/package-lock.json').packages['node_modules/playwright-core'].version")
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: apt-pw
+        with:
+          path: ~/.cache/apt-debs/playwright
+          key: apt-pw-ubuntu2404-${{ steps.runner-img.outputs.version }}-${{ steps.pw-ver.outputs.version }}
+      - name: Install the browser of the end-to-end tests
+        working-directory: gui/web
+        run: |
+          deb_dir="$HOME/.cache/apt-debs/playwright"
+          mkdir -p "$deb_dir"
+          ok=false
+          if [ "${{ steps.apt-pw.outputs.cache-hit }}" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
+            if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers --auto-deconfigure "$deb_dir"/*.deb &&
+               sudo ldconfig &&
+               (! command -v fc-cache > /dev/null 2>&1 || sudo fc-cache) &&
+               npx playwright install-deps --dry-run chromium > /dev/null 2>&1; then
+              ok=true
+            else
+              sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get update -q -o Acquire::Languages=none
+              sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -f -y -q
+            fi
+          fi
+          if [ "$ok" != "true" ]; then
+            rm -f "$deb_dir"/*.deb
+            sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
+            mkdir -p "$deb_dir/partial"
+            trap 'sudo rm -f /etc/apt/apt.conf.d/99keep-debs' EXIT
+            printf 'Dir::Cache::archives "%s";\nAPT::Keep-Downloaded-Packages "true";\nBinary::apt::APT::Keep-Downloaded-Packages "true";\n' "$deb_dir" \
+              | sudo tee /etc/apt/apt.conf.d/99keep-debs > /dev/null
+            npx playwright install-deps chromium
+            sudo rm -f /etc/apt/apt.conf.d/99keep-debs
+            trap - EXIT
+            sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
+            sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
+          fi
+          npx playwright install --only-shell chromium
+      - name: Build standalone CAN log C ABI
+        run: |
+          cmake -S libs/can_log -B build/can-log-c -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/can-log-c --parallel
+      - name: Sync Python environment
+        run: uv sync --locked
+      - name: Screen end-to-end tests
+        env:
+          VEHICLE_SIL_GUI_UV_NO_SYNC: "1"
+        run: python3 scripts/verify-web.py --only build,bundle,e2e --no-wait --tag ci-web
+      - name: End-to-end test timing summary
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f build/logs/ci-web-e2e.junit.xml ]; then
+            python3 scripts/verify-web.py --summarize-junit build/logs/ci-web-e2e.junit.xml --top 20 || true
+          fi
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-gui-e2e
+          path: build/logs/*.junit.xml
+          retention-days: 14
+          if-no-files-found: ignore
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-gui-e2e
+          path: |
+            build/logs
+            gui/web/test-results
+          retention-days: 14
+
   # The GUI server's tests against the stand-in launcher (no C++ build), plus the cross-layer protocol contract check
-  # on non-docs-only runs so the server step's protocol example export is reused once instead of re-running in `gui`.
-  # Apart from the job `gui` so the two run in parallel; on docs-only PRs that touch `gui_doc_reads`, runs server tests only (no Node).
+  # on non-docs-only runs so the server step's protocol example export is reused once instead of re-running in `gui` / `gui-e2e`.
+  # Apart from the jobs `gui` and `gui-e2e` so they run in parallel; on docs-only PRs that touch `gui_doc_reads`, runs server tests only (no Node).
   gui-server:
     needs: changes
     if: needs.changes.outputs.gui_server == 'true'
@@ -1244,7 +1363,7 @@ jobs:
   # required check counts as passed.
   all-checks:
     name: all checks
-    needs: [changes, linux, linux-oldest-cmake, windows, gui, gui-server, python]
+    needs: [changes, linux, linux-oldest-cmake, windows, gui, gui-e2e, gui-server, python]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1257,6 +1376,7 @@ jobs:
             linux-oldest-cmake ${{ needs.linux-oldest-cmake.result }}
             windows ${{ needs.windows.result }}
             gui ${{ needs.gui.result }}
+            gui-e2e ${{ needs.gui-e2e.result }}
             gui-server ${{ needs.gui-server.result }}
             python ${{ needs.python.result }}
         run: |

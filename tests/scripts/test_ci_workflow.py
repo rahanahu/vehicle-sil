@@ -8,6 +8,7 @@ action SHA pinning, cross-file allowlist/include-closure guards, release CI gate
 from __future__ import annotations
 
 import concurrent.futures
+import importlib.util
 import itertools
 import json
 import os
@@ -139,9 +140,82 @@ class WorkflowInvariants(unittest.TestCase):
                         )
 
     def test_cross_job_wiring_and_permissions(self):
-        # gui skips contract while gui-server runs --with-contract after building standalone can-log-c.
-        gui_screen = next(s for s in JOBS["gui"]["steps"] if s.get("name") == "Screen and examples")
-        self.assertIn("--skip-contract", gui_screen["run"])
+        # gui and gui-e2e split gui (checks/examples/workbench) and gui (screen e2e) in parallel,
+        # while gui-server runs --with-contract after building standalone can-log-c.
+        self.assertEqual(JOBS["gui"]["needs"], "changes")
+        self.assertEqual(JOBS["gui-e2e"]["needs"], "changes")
+        self.assertEqual(JOBS["gui"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(JOBS["gui-e2e"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(JOBS["gui"]["if"], "needs.changes.outputs.gui == 'true'")
+        self.assertEqual(
+            JOBS["gui-e2e"]["if"],
+            "needs.changes.outputs.gui == 'true' && needs.changes.outputs.docs_only != 'true'",
+        )
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        spec = importlib.util.spec_from_file_location("verify_web", ROOT / "scripts" / "verify-web.py")
+        verify_web_mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        sys.modules[spec.name] = verify_web_mod
+        spec.loader.exec_module(verify_web_mod)
+
+        gui_steps = JOBS["gui"]["steps"]
+        e2e_steps = JOBS["gui-e2e"]["steps"]
+        gui_web_step = next(s for s in gui_steps if s.get("name") == "Web checks, unit tests, package and consumers")
+        e2e_web_step = next(s for s in e2e_steps if s.get("name") == "Screen end-to-end tests")
+        m_gui = re.search(r"scripts/verify-web\.py\b.*?--only\s+([a-z0-9,_-]+)", gui_web_step["run"])
+        m_e2e = re.search(r"scripts/verify-web\.py\b.*?--only\s+([a-z0-9,_-]+)", e2e_web_step["run"])
+        self.assertIsNotNone(m_gui)
+        self.assertIsNotNone(m_e2e)
+        gui_only = set(m_gui.group(1).split(","))
+        e2e_only = set(m_e2e.group(1).split(","))
+        self.assertTrue(gui_only.isdisjoint(e2e_only), f"overlapping verify-web steps: {gui_only & e2e_only}")
+        self.assertEqual(gui_only | e2e_only, set(verify_web_mod.ALL_STEPS) - {"install", "e2e-dev"})
+        self.assertEqual(e2e_only, {"build", "bundle", "e2e"})
+
+        for job_name in ("gui", "gui-e2e"):
+            all_runs = "\n".join(str(s.get("run", "")) for s in JOBS[job_name]["steps"])
+            self.assertNotIn("--with-contract", all_runs, job_name)
+            self.assertNotIn("test:protocol-contract", all_runs, job_name)
+
+        e2e_c_abi = next(s for s in e2e_steps if s.get("name") == "Build standalone CAN log C ABI")
+        self.assertLess(e2e_steps.index(e2e_c_abi), e2e_steps.index(e2e_web_step))
+        self.assertNotIn(
+            "Build standalone CAN log C ABI",
+            [s.get("name") for s in gui_steps],
+        )
+
+        example_step = next(s for s in gui_steps if s.get("name") == "Example clients")
+        self.assertIn("gui/server/tests/test_example_client.py", example_step["run"])
+        self.assertEqual(example_step["env"]["VEHICLE_SIL_GUI_REQUIRE_CONTROL"], "1")
+        self.assertIn("--junitxml=build/logs/ci-example.junit.xml", example_step["run"])
+        workbench_step = next(s for s in gui_steps if s.get("name") == "Workbench (build and browser tests)")
+        self.assertIn("scripts/verify-web.py --skip-install --workbench", workbench_step["run"])
+        gui_all_runs = "\n".join(str(s.get("run", "")) for s in gui_steps)
+        for doc_cmd in ("npm run format:check", "npm --prefix gui/web run test:timeline", "npm --prefix gui/web run pack:client"):
+            self.assertIn(doc_cmd, gui_all_runs)
+
+        self.assertEqual(JOBS["gui"]["env"]["VEHICLE_SIL_LOG_ARTIFACT"], "logs-gui")
+        self.assertEqual(JOBS["gui-e2e"]["env"]["VEHICLE_SIL_LOG_ARTIFACT"], "logs-gui-e2e")
+        gui_artifacts = {
+            (s.get("with") or {}).get("name"): s
+            for s in gui_steps
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        }
+        e2e_artifacts = {
+            (s.get("with") or {}).get("name"): s
+            for s in e2e_steps
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        }
+        self.assertEqual(set(gui_artifacts), {"junit-gui", "logs-gui"})
+        self.assertEqual(set(e2e_artifacts), {"junit-gui-e2e", "logs-gui-e2e"})
+        self.assertEqual(gui_artifacts["logs-gui"].get("if"), "failure()")
+        self.assertEqual(e2e_artifacts["logs-gui-e2e"].get("if"), "failure()")
+        gui_summary = next(s for s in gui_steps if s.get("name") == "Workbench test timing summary")
+        self.assertIn("build/logs/ci-workbench-e2e.junit.xml", gui_summary["run"])
+        e2e_summary = next(s for s in e2e_steps if s.get("name") == "End-to-end test timing summary")
+        self.assertIn("build/logs/ci-web-e2e.junit.xml", e2e_summary["run"])
+
         srv_steps = JOBS["gui-server"]["steps"]
         srv_step = next(s for s in srv_steps if s.get("name") == "Server")
         c_abi_step = next(s for s in srv_steps if s.get("name") == "Build standalone CAN log C ABI")
