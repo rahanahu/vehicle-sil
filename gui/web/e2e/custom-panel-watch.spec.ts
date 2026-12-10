@@ -2,13 +2,25 @@
 // 1. Official `examples/ecu_main/panels/rpm-bar.js` + writable `definePanel` hot-reloaded mid-Run via `↻`:
 //    verifies `<style data-vsil-panel-style>` survives, DOM nodes do not duplicate, WebSocket watch
 //    subscriptions do not leak/duplicate, and button clicks send a single `POST api/write`.
-// 2. Custom `--web` screen using `watchVariables` + `front.status`:
-//    verifies distinct states ("waiting for first sample", "paused", "final value of ended run", "next run"),
-//    full non-truncated Run IDs across consecutive runs, and `/timeline/` availability under `--web`.
-import { expect, test } from '@playwright/test';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+// 2. Published Recipe 5 (`watchVariables` + `client.status.subscribe`) extracted directly from
+//    `gui/client/README.md` and `gui/client/README.ja.md` and executed under `--web`:
+//    verifies waiting for first sample, live, ECU disconnect cached value shown as stale (not live),
+//    paused, final value of ended run, next-run starting (while snapshot is unchanged -> does NOT
+//    leak previous Run's final value), ended with no sample, full non-truncated Run IDs, EN/JA
+//    parity, and `/timeline/` availability under `--web`.
+import { expect, test, type WebSocketRoute } from '@playwright/test';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import ts from 'typescript';
 import {
   CONFIGS,
   GuiServer,
@@ -244,258 +256,472 @@ sections:
   });
 });
 
-test.describe('custom --web screen watchVariables states, full Run ID, and /timeline/', () => {
-  let screenDir: string;
-  let server: GuiServer;
-  let target: Target;
+function extractPublishedRecipe5Module(readmeFile: 'README.md' | 'README.ja.md'): string {
+  const readmePath = join(REPOSITORY, 'gui', 'client', readmeFile);
+  const text = readFileSync(readmePath, 'utf8');
+  const heading = /^### 5\./m.exec(text);
+  if (!heading) {
+    throw new Error(`gui/client/${readmeFile} has no "### 5." Recipe 5 section`);
+  }
+  const match = /```ts\n([\s\S]*?)```/.exec(text.slice(heading.index));
+  if (!match) {
+    throw new Error(`gui/client/${readmeFile} Recipe 5 has no \`\`\`ts block`);
+  }
+  const transpiled = ts.transpileModule(match[1], {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+    },
+  });
+  // Only adapt the module path (for `--web` /vsil/ serving) and the fake launcher's variable name
+  // (`engine.throttle` -> `engine.demand`, matching `starter.spec.ts`); execute Recipe 5's exact logic verbatim.
+  return transpiled.outputText
+    .replaceAll("'@vehicle-sil/gui-client'", "'/vsil/vehicle-sil-gui-client.mjs'")
+    .replaceAll('"@vehicle-sil/gui-client"', '"/vsil/vehicle-sil-gui-client.mjs"')
+    .replaceAll("'Engine.engine.throttle'", "'Engine.engine.demand'")
+    .replaceAll('"Engine.engine.throttle"', '"Engine.engine.demand"');
+}
 
-  test.beforeAll(async () => {
-    test.skip(test.info().project.name !== 'static', 'runs against static server build');
-    ensureClientBundlesBuilt();
-    screenDir = mkdtempSync(join(tmpdir(), 'vehicle-sil-watch-vars-'));
-    writeFileSync(
-      join(screenDir, 'index.html'),
-      `<!doctype html>
+function recipe5Html(title: string, scriptSrc: string): string {
+  return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>watchVariables state check</title>
+    <title>${title}</title>
     <link rel="stylesheet" href="/vsil/vehicle-sil-elements.css" />
     <script type="module" src="/vsil/vehicle-sil-gui-elements.mjs"></script>
-    <script type="module" src="app.js"></script>
+    <script type="module" src="${scriptSrc}"></script>
   </head>
   <body>
     <vsil-status></vsil-status>
     <vsil-run-controls></vsil-run-controls>
     <vsil-time-controls speeds="1 max"></vsil-time-controls>
-    <p>Run ID: <code id="run-id">—</code></p>
-    <p>State: <span id="sample-state">no run</span></p>
-    <p>Speed: <output id="speed-value">—</output></p>
-    <p>Transitions: <output id="seen-states"></output></p>
   </body>
 </html>
-`,
-    );
-    writeFileSync(
-      join(screenDir, 'app.js'),
-      `import { connect, watchVariables } from '/vsil/vehicle-sil-gui-client.mjs';
-
-const front = await connect();
-const runIdEl = document.getElementById('run-id');
-const stateEl = document.getElementById('sample-state');
-const speedEl = document.getElementById('speed-value');
-const seenEl = document.getElementById('seen-states');
-
-const seenRuns = [];
-const seenStates = [];
-
-function describeState(status, snap, isNextRun) {
-  const speedView = snap.views.speed;
-  const kind = speedView.condition.kind;
-  if (status.run === 'starting' || status.run === 'waiting') {
-    return isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
-  }
-  if (status.run === 'ended' || status.run === 'crashed' || kind === 'ended') {
-    if (!speedView.text) {
-      return status.run === 'crashed' ? 'crashed (no sample)' : 'ended (no sample)';
-    }
-    return status.run === 'crashed' ? 'last value before crash' : 'final value of ended run';
-  }
-  if (kind === 'waiting') {
-    return isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
-  }
-  if (kind === 'paused' || snap.paused) return 'paused';
-  if (kind === 'live') return isNextRun ? 'live (next run)' : 'live';
-  if (kind === 'stale') return 'stale';
-  return status.run === 'none' ? 'no run' : status.run;
+`;
 }
 
-let latestSnap = null;
-
-function render() {
-  if (!latestSnap) return;
-  const status = front.status.get();
-  if (status.run_id && seenRuns.at(-1) !== status.run_id) {
-    seenRuns.push(status.run_id);
-  }
-  const isNextRun =
-    seenRuns.length > 1 ||
-    (seenRuns.length >= 1 && status.run === 'starting' && status.run_id === null);
-  const label = describeState(status, latestSnap, isNextRun);
-  if (seenStates.at(-1) !== label) seenStates.push(label);
-
-  runIdEl.textContent = status.run_id ?? '—';
-  stateEl.textContent = label;
-  const v = latestSnap.views.speed;
-  const waitingForSample =
-    status.run === 'starting' ||
-    status.run === 'waiting' ||
-    v.condition.kind === 'waiting';
-  speedEl.textContent =
-    !waitingForSample && v.text ? (v.unit ? v.text + ' ' + v.unit : v.text) : '—';
-  seenEl.textContent = seenStates.join(' -> ');
+interface VariablesPacket {
+  type: 'variables';
+  run_id: string;
+  variables: {
+    peers: { name: string; connected: boolean; [key: string]: unknown }[];
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
 }
 
-front.status.subscribe(render);
-watchVariables(
-  front,
-  { speed: 'Engine.engine.speed', demand: 'Engine.engine.demand' },
-  (snap) => {
-    latestSnap = snap;
-    render();
+interface LocaleSpec {
+  locale: 'en' | 'ja';
+  readmeFile: 'README.md' | 'README.ja.md';
+  pagePath: string;
+  scriptName: string;
+  noRun: RegExp;
+  waiting: RegExp;
+  nextRunPrefix: string;
+  live: RegExp;
+  live42: (runId: string) => RegExp;
+  stalePeer42: (runId: string) => RegExp;
+  liveWord: RegExp;
+  paused: (runId: string) => RegExp;
+  endedFinal: (runId: string) => RegExp;
+  endedFinalWord: string;
+  nextRunStarting: RegExp;
+  liveNextRun: RegExp;
+  endedNoSample: RegExp;
+}
+
+const LOCALE_SPECS: readonly LocaleSpec[] = [
+  {
+    locale: 'en',
+    readmeFile: 'README.md',
+    pagePath: '',
+    scriptName: 'recipe5-en.js',
+    noRun: /^\[no-run\] no run: —$/,
+    waiting: /^\[[^\]]+\] waiting for first sample: —$/,
+    nextRunPrefix: 'next run',
+    live: /^\[([^\]]+)\] live at \d+ ms: \d+ rpm \(throttle=.*\)$/,
+    live42: (runId) =>
+      new RegExp(`^\\[${escapeRegExp(runId)}\\] live at \\d+ ms: 42 rpm \\(throttle=10\\)$`),
+    stalePeer42: (runId) =>
+      new RegExp(`^\\[${escapeRegExp(runId)}\\] stale \\(peer\\) at \\d+ ms: 42 rpm$`),
+    liveWord: /\blive\b/,
+    paused: (runId) => new RegExp(`^\\[${escapeRegExp(runId)}\\] paused at \\d+ ms: \\d+ rpm$`),
+    endedFinal: (runId) =>
+      new RegExp(`^\\[${escapeRegExp(runId)}\\] final value of ended run: \\d+ rpm$`),
+    endedFinalWord: 'final value of ended run',
+    nextRunStarting: /^\[no-run\] next run: waiting for first sample: —$/,
+    liveNextRun: /^\[([^\]]+)\] live \(next run\) at \d+ ms: \d+ rpm \(throttle=.*\)$/,
+    endedNoSample: /^\[([^\]]+)\] ended \(no sample\): —$/,
   },
-  { periodMs: 20 },
-);
-`,
-    );
+  {
+    locale: 'ja',
+    readmeFile: 'README.ja.md',
+    pagePath: 'ja.html',
+    scriptName: 'recipe5-ja.js',
+    noRun: /^\[no-run\] 未実行: —$/,
+    waiting: /^\[[^\]]+\] 初回サンプル待ち: —$/,
+    nextRunPrefix: '次の Run',
+    live: /^\[([^\]]+)\] 実行中 \(\d+ ms\): \d+ rpm \(throttle=.*\)$/,
+    live42: (runId) =>
+      new RegExp(`^\\[${escapeRegExp(runId)}\\] 実行中 \\(\\d+ ms\\): 42 rpm \\(throttle=10\\)$`),
+    stalePeer42: (runId) =>
+      new RegExp(`^\\[${escapeRegExp(runId)}\\] 古い値 \\(peer\\) \\(\\d+ ms\\): 42 rpm$`),
+    liveWord: /実行中/,
+    paused: (runId) =>
+      new RegExp(`^\\[${escapeRegExp(runId)}\\] 一時停止中 \\(\\d+ ms\\): \\d+ rpm$`),
+    endedFinal: (runId) =>
+      new RegExp(`^\\[${escapeRegExp(runId)}\\] 終了済み Run の最終値: \\d+ rpm$`),
+    endedFinalWord: '終了済み Run の最終値',
+    nextRunStarting: /^\[no-run\] 次の Run: 初回サンプル待ち: —$/,
+    liveNextRun: /^\[([^\]]+)\] 実行中（次の Run） \(\d+ ms\): \d+ rpm \(throttle=.*\)$/,
+    endedNoSample: /^\[([^\]]+)\] 終了（サンプルなし）: —$/,
+  },
+];
 
-    server = await launchGuiServer({
-      launcher: REPLAY_LAUNCHER,
-      root: CONFIGS,
-      config: join(CONFIGS, 'forever.yaml'),
-      env: { REPLAY_TICK_MS: '20', REPLAY_FEATURES: CONTROL_FEATURES, REPLAY_VARIABLES: 'more' },
-      port: 0,
-      web: screenDir,
-    });
-    target = { base: new URL('/', server.url).href, token: server.token };
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+test.describe('published Recipe 5 (gui/client/README.md + README.ja.md) under --web', () => {
+  let screenDir: string;
+
+  test.beforeAll(() => {
+    test.skip(test.info().project.name !== 'static', 'runs against static server build');
+    ensureClientBundlesBuilt();
+    screenDir = mkdtempSync(join(tmpdir(), 'vehicle-sil-watch-vars-'));
+    for (const spec of LOCALE_SPECS) {
+      writeFileSync(
+        join(screenDir, spec.scriptName),
+        extractPublishedRecipe5Module(spec.readmeFile),
+      );
+      const htmlFile = spec.pagePath || 'index.html';
+      writeFileSync(
+        join(screenDir, htmlFile),
+        recipe5Html(`Recipe 5 (${spec.locale})`, spec.scriptName),
+      );
+    }
   });
 
-  test.afterEach(async ({ page }) => {
-    if (target) await stopRun(page, target);
-  });
-
-  test.afterAll(async () => {
-    await server?.stop();
+  test.afterAll(() => {
     if (screenDir) rmSync(screenDir, { recursive: true, force: true });
   });
 
-  test('distinguishes waiting, paused, ended final value, and next run with full Run IDs, and serves /timeline/ under --web', async ({
-    page,
-  }) => {
-    test.setTimeout(scaled(120_000));
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') errors.push(msg.text());
-    });
-
-    await page.goto(server.url);
-    await expect(page.locator('vsil-status')).toHaveAttribute('data-link', 'online');
-    await expect(page.locator('#sample-state')).toHaveText('no run');
-
-    const btn = (name: string) => page.getByRole('button', { name, exact: true });
-
-    // Run 1: Start -> observes waiting for first sample -> live (never "next run")
-    await btn('Start').click();
-    await expect(page.locator('#sample-state')).toHaveText('live', { timeout: RUN_TIMEOUT });
-    await expect(page.locator('#seen-states')).toContainText('waiting for first sample');
-    await expect(page.locator('#seen-states')).not.toContainText('next run');
-    await expect(page.locator('#speed-value')).toHaveText(/^\d+ rpm$/, { timeout: RUN_TIMEOUT });
-    const run1Id = (await page.locator('#run-id').textContent())?.trim() ?? '';
-    expect(run1Id.length).toBeGreaterThan(0);
-    expect(run1Id).not.toBe('—');
-
-    // Pause -> distinct paused state
-    await btn('Pause').click();
-    await expect(page.locator('#sample-state')).toHaveText('paused', { timeout: RUN_TIMEOUT });
-    const pausedSpeed = (await page.locator('#speed-value').textContent())?.trim() ?? '';
-    expect(pausedSpeed).toMatch(/^\d+ rpm$/);
-
-    // Stop -> final value of ended run preserved with full Run 1 ID (still never "next run")
-    await btn('Stop').click();
-    await expect(page.locator('#sample-state')).toHaveText('final value of ended run', {
-      timeout: RUN_TIMEOUT,
-    });
-    await expect(page.locator('#speed-value')).toHaveText(/^\d+ rpm$/);
-    await expect(page.locator('#run-id')).toHaveText(run1Id);
-    await expect(page.locator('#seen-states')).not.toContainText('next run');
-
-    // Run 2 (next run): hold POST /api/run in flight to confirm next-run starting clears
-    // Run 1's final speed value ('—') instead of leaking it before Run 2 samples arrive.
-    let releaseRun2: (() => void) | null = null;
-    const run2Gate = new Promise<void>((resolve) => {
-      releaseRun2 = resolve;
-    });
-    const run2Hit = new Promise<void>((resolve) => {
-      void page.route(
-        '**/api/run',
-        async (route) => {
-          if (route.request().method() !== 'POST') {
-            await route.continue();
-            return;
-          }
-          resolve();
-          await run2Gate;
-          await route.continue();
+  for (const spec of LOCALE_SPECS) {
+    test(`executes published Recipe 5 (${spec.readmeFile}): stale on ECU disconnect, next-run starting reset, ended states, full Run IDs, and /timeline/`, async ({
+      page,
+    }) => {
+      test.setTimeout(scaled(120_000));
+      const server = await launchGuiServer({
+        launcher: REPLAY_LAUNCHER,
+        root: CONFIGS,
+        config: join(CONFIGS, 'forever.yaml'),
+        env: {
+          REPLAY_TICK_MS: '20',
+          REPLAY_FEATURES: CONTROL_FEATURES,
+          REPLAY_VARIABLES: 'more',
         },
-        { times: 1 },
-      );
+        port: 0,
+        web: screenDir,
+      });
+      const target: Target = { base: new URL('/', server.url).href, token: server.token };
+
+      try {
+        const errors: string[] = [];
+        const logs: string[] = [];
+        page.on('pageerror', (err) => errors.push(err.message));
+        page.on('console', (msg) => {
+          if (msg.type() === 'error') errors.push(msg.text());
+          else if (msg.type() === 'log') logs.push(msg.text());
+        });
+
+        let clientSocket: WebSocketRoute | undefined;
+        let lastStreamSeq = 0;
+        let seqOffset = 0;
+        let maxSimMs = 0;
+        let suppressUpstream = false;
+        let latestVariables: VariablesPacket | undefined;
+        const speedWatchIds = new Set<number>();
+
+        const sendSyntheticSequenced = (packet: Record<string, unknown>) => {
+          seqOffset += 1;
+          lastStreamSeq += 1;
+          clientSocket!.send(JSON.stringify({ ...packet, stream_seq: lastStreamSeq }));
+        };
+
+        await page.routeWebSocket(/\/ws$/, (client) => {
+          clientSocket = client;
+          lastStreamSeq = 0;
+          seqOffset = 0;
+          speedWatchIds.clear();
+          const upstream = client.connectToServer();
+
+          client.onMessage((message) => {
+            if (typeof message === 'string') {
+              try {
+                const msg = JSON.parse(message) as {
+                  type?: string;
+                  id?: number;
+                  variables?: unknown;
+                };
+                if (msg.type === 'watch' && typeof msg.id === 'number') {
+                  if (
+                    msg.variables === 'all' ||
+                    (Array.isArray(msg.variables) &&
+                      msg.variables.some(
+                        (v: unknown) =>
+                          typeof v === 'object' &&
+                          v !== null &&
+                          (v as { peer?: string; name?: string }).peer === 'Engine' &&
+                          (v as { peer?: string; name?: string }).name === 'engine.speed',
+                      ))
+                  ) {
+                    speedWatchIds.add(msg.id);
+                  }
+                } else if (msg.type === 'unwatch' && typeof msg.id === 'number') {
+                  speedWatchIds.delete(msg.id);
+                }
+              } catch {
+                // ignore non-JSON frames
+              }
+            }
+            upstream.send(message);
+          });
+
+          upstream.onMessage((message) => {
+            if (typeof message === 'string') {
+              const packet = JSON.parse(message) as Record<string, unknown>;
+              if (
+                packet['type'] === 'variables' &&
+                Array.isArray((packet['variables'] as { peers?: unknown[] } | undefined)?.peers) &&
+                (packet['variables'] as { peers: { name: string }[] }).peers.some(
+                  (p) => p.name === 'Engine',
+                )
+              ) {
+                latestVariables = packet as unknown as VariablesPacket;
+              }
+              if (packet['type'] === 'values' && typeof packet['sim_ms'] === 'number') {
+                maxSimMs = Math.max(maxSimMs, packet['sim_ms']);
+              }
+              if (
+                suppressUpstream &&
+                (packet['type'] === 'variables' || packet['type'] === 'values')
+              ) {
+                return;
+              }
+              if (typeof packet['stream_seq'] === 'number') {
+                if (packet['type'] === 'hello') {
+                  seqOffset = 0;
+                  lastStreamSeq = packet['stream_seq'];
+                } else if (seqOffset > 0) {
+                  const mappedSeq = packet['stream_seq'] + seqOffset;
+                  lastStreamSeq = Math.max(lastStreamSeq, mappedSeq);
+                  client.send(JSON.stringify({ ...packet, stream_seq: mappedSeq }));
+                  return;
+                } else {
+                  lastStreamSeq = Math.max(lastStreamSeq, packet['stream_seq']);
+                }
+              }
+            }
+            client.send(message);
+          });
+        });
+
+        const openUrl = new URL(spec.pagePath || '/', server.url);
+        openUrl.hash = new URL(server.url).hash;
+        await page.goto(openUrl.href);
+        await expect(page.locator('vsil-status')).toHaveAttribute('data-link', 'online');
+        await expect.poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT }).toMatch(spec.noRun);
+
+        const btn = (name: string) => page.getByRole('button', { name, exact: true });
+
+        // 1. Run 1: Start -> observes waiting for first sample -> live (never "next run")
+        await btn('Start').click();
+        await expect.poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT }).toMatch(spec.live);
+        expect(logs.some((line) => spec.waiting.test(line))).toBe(true);
+        expect(logs.some((line) => line.includes(spec.nextRunPrefix))).toBe(false);
+
+        const liveMatch = spec.live.exec(logs.at(-1) ?? '');
+        const run1Id = liveMatch?.[1] ?? '';
+        expect(run1Id.length).toBeGreaterThan(0);
+        expect(run1Id).not.toBe('no-run');
+
+        // Confirm Recipe 5 logged the exact full opaque Run ID from the server (no truncation).
+        const sessionResp = await page.request.get(new URL('api/session', target.base).href, {
+          headers: { authorization: `Bearer ${target.token}` },
+        });
+        expect(sessionResp.status()).toBe(200);
+        const sessionJson = (await sessionResp.json()) as { session?: { id?: string } };
+        expect(run1Id).toBe(sessionJson.session?.id);
+
+        // 2. ECU disconnect: pin deterministic cached 42 rpm, then disconnect Engine peer.
+        // Published Recipe 5 must report the cached 42 rpm as stale (peer), NOT live!
+        await expect
+          .poll(
+            () =>
+              Boolean(clientSocket && latestVariables?.run_id === run1Id && speedWatchIds.size > 0),
+            { timeout: RUN_TIMEOUT },
+          )
+          .toBe(true);
+        suppressUpstream = true;
+        try {
+          const sampleMs = Math.max(maxSimMs + 20, 1000);
+          maxSimMs = sampleMs;
+          for (const watchId of speedWatchIds) {
+            clientSocket!.send(
+              JSON.stringify({
+                type: 'values',
+                watch_id: watchId,
+                run_id: run1Id,
+                sim_ms: sampleMs,
+                paused: false,
+                peers: {
+                  Engine: {
+                    sample_ms: sampleMs,
+                    values: { 'engine.speed': 42, 'engine.demand': 10 },
+                  },
+                },
+              }),
+            );
+          }
+          await expect
+            .poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT })
+            .toMatch(spec.live42(run1Id));
+
+          const logsBeforeDisconnect = logs.length;
+          sendSyntheticSequenced({
+            type: 'variables',
+            run_id: run1Id,
+            variables: {
+              ...latestVariables!.variables,
+              peers: latestVariables!.variables.peers.map((p) =>
+                p.name === 'Engine' ? { ...p, connected: false } : p,
+              ),
+            },
+          });
+          await expect
+            .poll(() => logs.length, { timeout: RUN_TIMEOUT })
+            .toBeGreaterThan(logsBeforeDisconnect);
+          const disconnectLine = logs.at(-1) ?? '';
+          expect(disconnectLine).toMatch(spec.stalePeer42(run1Id));
+          expect(disconnectLine).not.toMatch(spec.liveWord);
+
+          // Reconnect Engine peer and resume normal live updates.
+          sendSyntheticSequenced({
+            type: 'variables',
+            run_id: run1Id,
+            variables: {
+              ...latestVariables!.variables,
+              peers: latestVariables!.variables.peers.map((p) =>
+                p.name === 'Engine' ? { ...p, connected: true } : p,
+              ),
+            },
+          });
+        } finally {
+          suppressUpstream = false;
+        }
+        await expect.poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT }).toMatch(spec.live);
+
+        // 3. Pause -> distinct paused state
+        await btn('Pause').click();
+        await expect
+          .poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT })
+          .toMatch(spec.paused(run1Id));
+
+        // 4. Stop -> final value of ended run preserved with full Run 1 ID (still never "next run")
+        await btn('Stop').click();
+        await expect
+          .poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT })
+          .toMatch(spec.endedFinal(run1Id));
+        expect(logs.some((line) => line.includes(spec.nextRunPrefix))).toBe(false);
+
+        // 5. Run 2 (next run): hold POST /api/run in flight so status transitions ended -> starting
+        // while the variable snapshot is STILL unchanged. Published Recipe 5 must fire immediately
+        // via client.status.subscribe and clear Run 1's final value ('—') instead of keeping it!
+        let releaseRun2: (() => void) | null = null;
+        const run2Gate = new Promise<void>((resolve) => {
+          releaseRun2 = resolve;
+        });
+        const run2Hit = new Promise<void>((resolve) => {
+          void page.route(
+            '**/api/run',
+            async (route) => {
+              if (route.request().method() !== 'POST') {
+                await route.continue();
+                return;
+              }
+              resolve();
+              await run2Gate;
+              await route.continue();
+            },
+            { times: 1 },
+          );
+        });
+
+        const logsBeforeRun2 = logs.length;
+        await btn('Start').click();
+        await run2Hit;
+        await expect
+          .poll(() => logs.length, { timeout: RUN_TIMEOUT })
+          .toBeGreaterThan(logsBeforeRun2);
+        const startingLine = logs.at(-1) ?? '';
+        expect(startingLine).toMatch(spec.nextRunStarting);
+        expect(startingLine).not.toMatch(/\d+ rpm/);
+        expect(startingLine).not.toContain(spec.endedFinalWord);
+
+        const run2Response = page.waitForResponse(
+          (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/run',
+          { timeout: RUN_TIMEOUT },
+        );
+        releaseRun2!();
+        expect((await run2Response).status()).toBe(200);
+
+        await expect
+          .poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT })
+          .toMatch(spec.liveNextRun);
+        const run2Match = spec.liveNextRun.exec(logs.at(-1) ?? '');
+        const run2Id = run2Match?.[1] ?? '';
+        expect(run2Id.length).toBeGreaterThan(0);
+        expect(run2Id).not.toBe('no-run');
+        expect(run2Id).not.toBe(run1Id);
+
+        const session2Resp = await page.request.get(new URL('api/session', target.base).href, {
+          headers: { authorization: `Bearer ${target.token}` },
+        });
+        expect(session2Resp.status()).toBe(200);
+        const session2Json = (await session2Resp.json()) as { session?: { id?: string } };
+        expect(run2Id).toBe(session2Json.session?.id);
+
+        // Stop Run 2 before starting Run 3 paused.
+        await btn('Stop').click();
+        await expect
+          .poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT })
+          .toMatch(spec.endedFinal(run2Id));
+
+        // 6. Ended with no sample: start paused (holding before step 0) so no samples arrive, then Stop.
+        const logsBeforeRun3 = logs.length;
+        await startRun(page, target, 'forever.yaml', true);
+        await expect
+          .poll(() => logs.slice(logsBeforeRun3).at(-1) ?? '', { timeout: RUN_TIMEOUT })
+          .toContain(spec.nextRunPrefix);
+        await btn('Stop').click();
+        await expect
+          .poll(() => logs.at(-1) ?? '', { timeout: RUN_TIMEOUT })
+          .toMatch(spec.endedNoSample);
+        expect(logs.at(-1) ?? '').not.toMatch(/\d+ rpm/);
+
+        // 7. Verify /timeline/ built-in route remains reachable under --web without a token.
+        if (spec.locale === 'en') {
+          const timelineResp = await page.request.get(new URL('timeline/', target.base).href);
+          expect(timelineResp.status()).toBe(200);
+          expect(await timelineResp.text()).toContain('vehicle-sil-timeline.js');
+        }
+
+        expect(errors).toEqual([]);
+      } finally {
+        await stopRun(page, target).catch(() => undefined);
+        await server.stop();
+      }
     });
-
-    await btn('Start').click();
-    await run2Hit;
-    await expect(page.locator('#sample-state')).toHaveText('next run: waiting for first sample', {
-      timeout: RUN_TIMEOUT,
-    });
-    await expect(page.locator('#speed-value')).toHaveText('—');
-    await expect(page.locator('#run-id')).toHaveText('—');
-    const run2Response = page.waitForResponse(
-      (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/run',
-      { timeout: RUN_TIMEOUT },
-    );
-    releaseRun2!();
-    expect((await run2Response).status()).toBe(200);
-
-    await expect(page.locator('#sample-state')).toHaveText('live (next run)', {
-      timeout: RUN_TIMEOUT,
-    });
-    await expect(page.locator('#speed-value')).toHaveText(/^\d+ rpm$/, { timeout: RUN_TIMEOUT });
-    const seenHistory = (await page.locator('#seen-states').textContent()) ?? '';
-    expect(seenHistory).toContain('waiting for first sample');
-    expect(seenHistory).toContain('paused');
-    expect(seenHistory).toContain('final value of ended run');
-    expect(seenHistory).toContain('next run: waiting for first sample');
-    expect(seenHistory).toContain('live (next run)');
-    const run2Id = (await page.locator('#run-id').textContent())?.trim() ?? '';
-    expect(run2Id.length).toBeGreaterThan(0);
-    expect(run2Id).not.toBe('—');
-    expect(run2Id).not.toBe(run1Id);
-
-    // Verify /timeline/ built-in route remains reachable under --web without a token.
-    const timelineResp = await page.request.get(new URL('timeline/', target.base).href);
-    expect(timelineResp.status()).toBe(200);
-    expect(await timelineResp.text()).toContain('vehicle-sil-timeline.js');
-
-    expect(errors).toEqual([]);
-  });
-
-  test('reports ended (no sample) rather than waiting when a run stops before receiving samples', async ({
-    page,
-  }) => {
-    test.setTimeout(scaled(120_000));
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') errors.push(msg.text());
-    });
-
-    await page.goto(server.url);
-    await expect(page.locator('vsil-status')).toHaveAttribute('data-link', 'online');
-
-    // Start paused (holding before step 0) so no variable samples are produced, then Stop.
-    // Note: this shared server may already hold a prior ended run from the previous test, so
-    // the waiting label may carry the "next run: " prefix before Stop transitions it to ended.
-    await startRun(page, target, 'forever.yaml', true);
-    await expect(page.locator('#sample-state')).toHaveText(/waiting for first sample$/, {
-      timeout: RUN_TIMEOUT,
-    });
-    await expect(page.locator('#speed-value')).toHaveText('—');
-
-    await page.getByRole('button', { name: 'Stop', exact: true }).click();
-    await expect(page.locator('#sample-state')).toHaveText('ended (no sample)', {
-      timeout: RUN_TIMEOUT,
-    });
-    await expect(page.locator('#speed-value')).toHaveText('—');
-    expect(errors).toEqual([]);
-  });
+  }
 });

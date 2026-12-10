@@ -314,62 +314,94 @@ try {
 
 ### 5. ライブポーリング周期の調整と複数変数の同期購読（`watchVariables`、`periodMs`、`batchMs`）
 
-既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。`batchMs` を省略した接続（`--web` 画面での `await connect()` を含む）では、より短い周期（`{ periodMs: 20 }`）の watch を開くと WebSocket バッチ間隔も自動で短縮し、watch を閉じると 100 ms に戻ります。複数変数を 1 フレーム 1 スナップショットでティアリングなく受け取りつつ、**初回サンプル待ち**・**一時停止中**・**終了済み Run の最終値**・**次の Run** を区別するには、`watchVariables()` と `client.status` を組み合わせます（`status.run_id` は内部形式を仮定しない不透明な文字列として扱い、連続する Run で先頭部分が一致し得るため先頭だけを切り詰めずフル ID で比較・表示してください）:
+既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。`batchMs` を省略した接続（`--web` 画面での `await connect()` を含む）では、より短い周期（`{ periodMs: 20 }`）の watch を開くと WebSocket バッチ間隔も自動で短縮し、watch を閉じると 100 ms に戻ります。複数変数を 1 フレーム 1 スナップショットでティアリングなく受け取りつつ、変数スナップショットが変わる前の Run 状態遷移（`ended` -> 次の Run の `starting` 等）でも即座に表示を切り替えるには、**`watchVariables()` と `client.status.subscribe()` の両方**を購読して、**初回サンプル待ち**・**実行中（live）**・**一時停止中（paused）**・**古い値（stale: ECU 切断時などのキャッシュ値）**・**終了済み Run の最終値**・**サンプルなし終了**・**次の Run** を区別します（`status.run_id` は内部形式を仮定しない不透明な文字列として扱い、連続する Run で先頭部分が一致し得るため先頭だけを切り詰めずフル ID で比較・表示してください）:
 
 ```ts
-import { connect, watchVariables } from '@vehicle-sil/gui-client';
+import { connect, watchVariables, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // batchMs を省略すると、下の watch が有効な間だけ自動で 20 ms バッチへ短縮される
 const client = await connect();
 
-let seenRunId: string | null = null;
-const stop = watchVariables(
-  client,
-  {
-    speed: 'Engine.engine.speed',
-    throttle: 'Engine.engine.throttle',
-  },
-  ({ sim_ms, paused, values, views }) => {
-    const status = client.status.get();
-    const runId = status.run_id;
-    const isNextRun = runId !== null && seenRunId !== null && runId !== seenRunId;
-    if (runId !== null) seenRunId = runId;
+const SIGNALS = {
+  speed: 'Engine.engine.speed',
+  throttle: 'Engine.engine.throttle',
+} as const;
 
-    const speedView = views.speed;
-    const runLabel = runId ?? 'no-run'; // 不透明な run_id をそのまま表示する（先頭切り詰め不可）
-    if (isNextRun) {
-      console.log(`[next run ${runLabel}] 新しい Run の表示へ切り替え (${status.run})`);
+let latestSnap: VariableGroupSnapshot<typeof SIGNALS> | null = null;
+const seenRuns: string[] = [];
+let lastLine = '';
+
+function render(): void {
+  if (!latestSnap) return;
+  const status = client.status.get();
+  const runId = status.run_id;
+  if (runId !== null && seenRuns.at(-1) !== runId) {
+    seenRuns.push(runId);
+  }
+  const isNextRun =
+    seenRuns.length > 1 || (seenRuns.length >= 1 && status.run === 'starting' && runId === null);
+
+  const { sim_ms, paused, values, views } = latestSnap;
+  const speedView = views.speed;
+  const condition = speedView.condition;
+  const runLabel = runId ?? 'no-run'; // 不透明な run_id をそのまま表示する（先頭切り詰め不可）
+  const speedText = speedView.text
+    ? speedView.unit
+      ? `${speedView.text} ${speedView.unit}`
+      : speedView.text
+    : '—';
+
+  let line: string;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    const label = isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (status.run === 'ended' || status.run === 'crashed' || condition.kind === 'ended') {
+    if (speedView.text) {
+      const label = status.run === 'crashed' ? 'クラッシュ直前の値' : '終了済み Run の最終値';
+      line = `[${runLabel}] ${label}: ${speedText}`;
+    } else {
+      const label =
+        status.run === 'crashed' ? 'クラッシュ（サンプルなし）' : '終了（サンプルなし）';
+      line = `[${runLabel}] ${label}: —`;
     }
-    if (status.run === 'starting' || status.run === 'waiting') {
-      console.log(`[${runLabel}] 初回サンプル待ち`);
-    } else if (
-      status.run === 'ended' ||
-      status.run === 'crashed' ||
-      speedView.condition.kind === 'ended'
-    ) {
-      if (speedView.text) {
-        console.log(`[${runLabel}] 終了済み Run の最終値:`, speedView.text, speedView.unit);
-      } else {
-        console.log(
-          `[${runLabel}] ${status.run === 'crashed' ? 'クラッシュ' : '終了'}（サンプルなし）`,
-        );
-      }
-    } else if (speedView.condition.kind === 'waiting') {
-      console.log(`[${runLabel}] 初回サンプル待ち`);
-    } else if (speedView.condition.kind === 'paused' || paused) {
-      console.log(`[${runLabel}] 一時停止中 (${sim_ms} ms):`, speedView.text, speedView.unit);
-    } else if (values.speed !== null) {
-      console.log(
-        `[${runLabel}] 実行中 (${sim_ms} ms):`,
-        speedView.text,
-        speedView.unit,
-        values.throttle,
-      );
-    }
+  } else if (condition.kind === 'waiting') {
+    const label = isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (condition.kind === 'stale') {
+    line = `[${runLabel}] 古い値 (${condition.why}) (${sim_ms ?? '—'} ms): ${speedText}`;
+  } else if (condition.kind === 'paused' || (paused && Boolean(speedView.text))) {
+    line = `[${runLabel}] 一時停止中 (${sim_ms ?? '—'} ms): ${speedText}`;
+  } else if (condition.kind === 'live') {
+    const label = isNextRun ? '実行中（次の Run）' : '実行中';
+    line = `[${runLabel}] ${label} (${sim_ms ?? '—'} ms): ${speedText} (throttle=${String(values.throttle)})`;
+  } else if (status.run === 'none') {
+    line = `[${runLabel}] 未実行: —`;
+  } else {
+    line = `[${runLabel}] ${status.run} (${condition.kind}): —`;
+  }
+
+  if (line === lastLine) return;
+  lastLine = line;
+  console.log(line);
+}
+
+// watchVariables と client.status の両方を購読する（ended -> 次の Run の starting では
+// 変数スナップショットが変わる前に client.status が先行して変化するため）
+const stopWatch = watchVariables(
+  client,
+  SIGNALS,
+  (snap) => {
+    latestSnap = snap;
+    render();
   },
   { periodMs: 20 },
 );
-// stop() を呼ぶと購読が解除され、既定の 100 ms バッチへ自動的に戻る
+const stopStatus = client.status.subscribe(render);
+const stop = (): void => {
+  stopStatus();
+  stopWatch();
+};
+// stop() を呼ぶと両方の購読が解除され、既定の 100 ms バッチへ自動的に戻る
 ```
 
 ### 6. モーメンタリ UI ボタン（`true -> false`）と `paused` / `running` 状態の扱い
@@ -712,7 +744,8 @@ function describeSampleState(
   isNextRun: boolean,
 ): string {
   const speedView = snap?.views.speed;
-  const kind = speedView?.condition.kind;
+  const condition = speedView?.condition;
+  const kind = condition?.kind;
   if (status.run === 'starting' || status.run === 'waiting') {
     return isNextRun ? '次の Run を開始中（初回サンプル待ち）' : '初回サンプル待ち';
   }
@@ -725,9 +758,9 @@ function describeSampleState(
   if (kind === 'waiting') {
     return isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
   }
-  if (kind === 'paused' || snap?.paused) return '一時停止中';
+  if (condition?.kind === 'stale') return `古い値 (${condition.why})`;
+  if (kind === 'paused' || (Boolean(snap?.paused) && Boolean(speedView?.text))) return '一時停止中';
   if (kind === 'live') return isNextRun ? '実行中（次の Run）' : '実行中';
-  if (kind === 'stale') return '古い値';
   return status.run === 'none' ? '未実行' : status.run;
 }
 

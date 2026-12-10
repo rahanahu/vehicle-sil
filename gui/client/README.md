@@ -314,62 +314,94 @@ try {
 
 ### 5. Tune live polling cadence and watch variable groups (`watchVariables`, `periodMs`, `batchMs`)
 
-The default 100 ms polling and 100 ms batching keep background overhead low. When `batchMs` is omitted (including `await connect()` in `--web` screens), opening a shorter watch (`{ periodMs: 20 }`) automatically shrinks WebSocket batching to match and restores 100 ms when the watch closes. Use `watchVariables()` together with `client.status` to observe multiple variables in one aligned snapshot per frame without tearing, while clearly distinguishing **waiting for first sample**, **paused**, **final value of ended run**, and **next run** (treat `status.run_id` as an opaque string and compare/display it in full rather than truncating to a leading prefix, since consecutive runs can share the same prefix):
+The default 100 ms polling and 100 ms batching keep background overhead low. When `batchMs` is omitted (including `await connect()` in `--web` screens), opening a shorter watch (`{ periodMs: 20 }`) automatically shrinks WebSocket batching to match and restores 100 ms when the watch closes. Subscribe to **both** `watchVariables()` and `client.status.subscribe()` so the display updates on variable snapshots as well as run-status transitions that occur before the variable snapshot changes (such as `ended` -> next run `starting`), while clearly distinguishing **waiting for first sample**, **live**, **paused**, **stale** (e.g., ECU disconnected with a cached value), **final value of ended run**, **ended (no sample)**, and **next run** (treat `status.run_id` as an opaque string and compare/display it in full rather than truncating to a leading prefix, since consecutive runs can share the same prefix):
 
 ```ts
-import { connect, watchVariables } from '@vehicle-sil/gui-client';
+import { connect, watchVariables, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // Omitting batchMs automatically shrinks batching to 20 ms while the watch below is active
 const client = await connect();
 
-let seenRunId: string | null = null;
-const stop = watchVariables(
-  client,
-  {
-    speed: 'Engine.engine.speed',
-    throttle: 'Engine.engine.throttle',
-  },
-  ({ sim_ms, paused, values, views }) => {
-    const status = client.status.get();
-    const runId = status.run_id;
-    const isNextRun = runId !== null && seenRunId !== null && runId !== seenRunId;
-    if (runId !== null) seenRunId = runId;
+const SIGNALS = {
+  speed: 'Engine.engine.speed',
+  throttle: 'Engine.engine.throttle',
+} as const;
 
-    const speedView = views.speed;
-    const runLabel = runId ?? 'no-run'; // Display full opaque run_id; do not prefix-truncate.
-    if (isNextRun) {
-      console.log(`[next run ${runLabel}] reset display for new run (${status.run})`);
+let latestSnap: VariableGroupSnapshot<typeof SIGNALS> | null = null;
+const seenRuns: string[] = [];
+let lastLine = '';
+
+function render(): void {
+  if (!latestSnap) return;
+  const status = client.status.get();
+  const runId = status.run_id;
+  if (runId !== null && seenRuns.at(-1) !== runId) {
+    seenRuns.push(runId);
+  }
+  const isNextRun =
+    seenRuns.length > 1 || (seenRuns.length >= 1 && status.run === 'starting' && runId === null);
+
+  const { sim_ms, paused, values, views } = latestSnap;
+  const speedView = views.speed;
+  const condition = speedView.condition;
+  const runLabel = runId ?? 'no-run'; // Display full opaque run_id; do not prefix-truncate.
+  const speedText = speedView.text
+    ? speedView.unit
+      ? `${speedView.text} ${speedView.unit}`
+      : speedView.text
+    : '—';
+
+  let line: string;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    const label = isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (status.run === 'ended' || status.run === 'crashed' || condition.kind === 'ended') {
+    if (speedView.text) {
+      const label =
+        status.run === 'crashed' ? 'last value before crash' : 'final value of ended run';
+      line = `[${runLabel}] ${label}: ${speedText}`;
+    } else {
+      const label = status.run === 'crashed' ? 'crashed (no sample)' : 'ended (no sample)';
+      line = `[${runLabel}] ${label}: —`;
     }
-    if (status.run === 'starting' || status.run === 'waiting') {
-      console.log(`[${runLabel}] waiting for first sample`);
-    } else if (
-      status.run === 'ended' ||
-      status.run === 'crashed' ||
-      speedView.condition.kind === 'ended'
-    ) {
-      if (speedView.text) {
-        console.log(`[${runLabel}] final value of ended run:`, speedView.text, speedView.unit);
-      } else {
-        console.log(
-          `[${runLabel}] ${status.run === 'crashed' ? 'crashed' : 'ended'} without samples`,
-        );
-      }
-    } else if (speedView.condition.kind === 'waiting') {
-      console.log(`[${runLabel}] waiting for first sample`);
-    } else if (speedView.condition.kind === 'paused' || paused) {
-      console.log(`[${runLabel}] paused at ${sim_ms} ms:`, speedView.text, speedView.unit);
-    } else if (values.speed !== null) {
-      console.log(
-        `[${runLabel}] live at ${sim_ms} ms:`,
-        speedView.text,
-        speedView.unit,
-        values.throttle,
-      );
-    }
+  } else if (condition.kind === 'waiting') {
+    const label = isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (condition.kind === 'stale') {
+    line = `[${runLabel}] stale (${condition.why}) at ${sim_ms ?? '—'} ms: ${speedText}`;
+  } else if (condition.kind === 'paused' || (paused && Boolean(speedView.text))) {
+    line = `[${runLabel}] paused at ${sim_ms ?? '—'} ms: ${speedText}`;
+  } else if (condition.kind === 'live') {
+    const label = isNextRun ? 'live (next run)' : 'live';
+    line = `[${runLabel}] ${label} at ${sim_ms ?? '—'} ms: ${speedText} (throttle=${String(values.throttle)})`;
+  } else if (status.run === 'none') {
+    line = `[${runLabel}] no run: —`;
+  } else {
+    line = `[${runLabel}] ${status.run} (${condition.kind}): —`;
+  }
+
+  if (line === lastLine) return;
+  lastLine = line;
+  console.log(line);
+}
+
+// Subscribe to BOTH watchVariables and client.status: transitions such as ended -> next run starting
+// update client.status immediately even while the variable snapshot has not changed yet.
+const stopWatch = watchVariables(
+  client,
+  SIGNALS,
+  (snap) => {
+    latestSnap = snap;
+    render();
   },
   { periodMs: 20 },
 );
-// Calling stop() unsubscribes and restores the default 100 ms batching automatically
+const stopStatus = client.status.subscribe(render);
+const stop = (): void => {
+  stopStatus();
+  stopWatch();
+};
+// Calling stop() unsubscribes both listeners and restores the default 100 ms batching automatically
 ```
 
 ### 6. Momentary UI buttons (`true -> false`) and `paused` vs `running`
@@ -712,7 +744,8 @@ function describeSampleState(
   isNextRun: boolean,
 ): string {
   const speedView = snap?.views.speed;
-  const kind = speedView?.condition.kind;
+  const condition = speedView?.condition;
+  const kind = condition?.kind;
   if (status.run === 'starting' || status.run === 'waiting') {
     return isNextRun ? 'next run starting (waiting for first sample)' : 'waiting for first sample';
   }
@@ -725,9 +758,9 @@ function describeSampleState(
   if (kind === 'waiting') {
     return isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
   }
-  if (kind === 'paused' || snap?.paused) return 'paused';
+  if (condition?.kind === 'stale') return `stale (${condition.why})`;
+  if (kind === 'paused' || (Boolean(snap?.paused) && Boolean(speedView?.text))) return 'paused';
   if (kind === 'live') return isNextRun ? 'live (next run)' : 'live';
-  if (kind === 'stale') return 'stale';
   return status.run === 'none' ? 'no run' : status.run;
 }
 
