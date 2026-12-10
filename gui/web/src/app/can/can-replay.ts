@@ -592,7 +592,8 @@ export function parseCanReplayTimeline(
   const recordingState: CanReplayRecordingState =
     !hasCanFramesProp && canLog === null
       ? 'not-recorded'
-      : frames.length === 0 && (canLog === null || canLog.retainedFrames === 0)
+      : frames.length === 0 &&
+          (canLog === null || (canLog.totalFrames === 0 && canLog.retainedFrames === 0))
         ? 'empty'
         : 'recorded';
 

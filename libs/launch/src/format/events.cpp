@@ -1263,8 +1263,12 @@ void EventStream::fault(const runner::FaultRun& f)
              w.real("effective_end_ms", f.effective_end_ms);
              w.string("end_reason", runner::fault_end_reason_name(f.end_reason));
              w.begin_object("drop_counts");
-             w.unsigned_integer("tx_canceled", f.drop_counts.tx_canceled);
-             w.unsigned_integer("rx_suppressed", f.drop_counts.rx_suppressed);
+             w.unsigned_integer("tx_canceled", f.drop_counts.tx_canceled.value_or(0));
+             w.unsigned_integer("rx_suppressed", f.drop_counts.rx_suppressed.value_or(0));
+             if (!f.drop_counts.measured())
+             {
+                 w.boolean("measured", false);
+             }
              w.end_object();
              w.unsigned_integer("matched_controllers", f.matched_controllers);
          }));

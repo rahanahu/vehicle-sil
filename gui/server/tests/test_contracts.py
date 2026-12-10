@@ -1727,8 +1727,15 @@ def test_fault_event_v4_passthrough_and_ws_contract() -> None:
     omitted_end = {k: v for k, v in nullable.items() if k != "requested_end_ms"}
     omitted_end["seq"] = 12
     omitted_end["index"] = 2
+    fallback_unmeasured = {
+        **nullable,
+        "seq": 13,
+        "index": 3,
+        "end_reason": "aborted",
+        "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0, "measured": False},
+    }
 
-    for stream_seq, ev in enumerate((populated, nullable, omitted_end), start=1):
+    for stream_seq, ev in enumerate((populated, nullable, omitted_end, fallback_unmeasured), start=1):
         assert C.validate_launcher_event(ev) is None, ev
         ws_msg = {"type": "event", "stream_seq": stream_seq, "run_id": "1", "event": ev}
         validated = C.WS_SERVER_MESSAGE_ADAPTER.validate_python(ws_msg)

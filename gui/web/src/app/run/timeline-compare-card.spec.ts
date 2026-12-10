@@ -108,7 +108,9 @@ function makeLoadDetail(): VehicleSilTimelineLoadDetail {
     recordedTo: 200,
     stepCount: 1,
     eventCount: 0,
+    eventsRecording: 'unknown',
     canFrameCount: 2,
+    canLog: null,
     failure: null,
     variables: [
       variable('ADAS.aeb.active', {

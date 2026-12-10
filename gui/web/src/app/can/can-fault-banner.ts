@@ -114,8 +114,8 @@ function formatTimeMs(value: number | null): string {
               }}</span>
               <span class="pw-mono" data-testid="can-fault-window">{{ windowText(fault) }}</span>
               <span class="pw-mono drops" data-testid="can-fault-drops" i18n="@@canFaultDropCounts"
-                >TX キャンセル: {{ fault.dropCounts.txCanceled }} / RX 抑止:
-                {{ fault.dropCounts.rxSuppressed }}</span
+                >TX キャンセル: {{ dropCountText(fault.dropCounts.txCanceled) }} / RX 抑止:
+                {{ dropCountText(fault.dropCounts.rxSuppressed) }}</span
               >
             </li>
           }
@@ -352,6 +352,10 @@ export class CanFaultBanner {
       default:
         return direction || '—';
     }
+  }
+
+  protected dropCountText(value: number | null): string {
+    return value === null ? $localize`:@@canFaultDropUnmeasured:未計測` : String(value);
   }
 
   protected targetText(fault: CanReplayFault): string {

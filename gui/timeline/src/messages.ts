@@ -457,6 +457,11 @@ const en: MessageDictionary = {
   'events.droppedTimelineNoRange': ({ participant, count }) => `${participant}: ${count} dropped`,
   'events.droppedAgent': ({ participant, count }) =>
     `${participant}: ${count} dropped in ECU queue`,
+  'events.enabledEmpty': 'ECU events (0): recording was enabled, and 0 ECU events were emitted.',
+  'events.recordingDisabled':
+    'ECU events: recording disabled (run with --record-events to capture ECU events).',
+  'events.recordingUnknown':
+    'ECU events: not included (recording state cannot be determined for this legacy timeline).',
 
   // --- virtual-time CAN frames
   'can.count': ({ shown, total }) =>
@@ -507,6 +512,12 @@ const en: MessageDictionary = {
   'can.droppedTimelineNoRange': ({ network, count }) => `${network}: ${count} dropped`,
   'can.droppedUntimed': ({ network, count }) =>
     `${network}: ${count} untimed frame${count === 1 ? '' : 's'} dropped (no virtual timestamp)`,
+  'can.externalLogPreviewEmpty': ({ total, retained }) =>
+    `Inline preview is empty: this timeline declares ${total} CAN frames (${retained} retained) in an external .canlog file, with 0 inline preview frames in this JSON. Standalone browser view cannot inspect sibling files; use a server-hosted replay or CLI (vehicle_sil_control timeline can) to read the .canlog.`,
+  'can.externalLogPreviewPartial': ({ inline, total, retained }) =>
+    `Inline preview only: showing ${inline} inline frames from this JSON out of ${total} CAN frames declared in external .canlog (${retained} retained). Standalone browser view cannot inspect sibling files; use a server-hosted replay or CLI (vehicle_sil_control timeline can) for full .canlog queries.`,
+  'can.externalLogPreviewComplete': ({ inline, total, retained }) =>
+    `Inline preview (${inline} frames): this timeline also declares an external .canlog (${total} total, ${retained} retained). Standalone browser view displays inline JSON frames only and cannot inspect sibling .canlog files.`,
 
   // --- selective communication faults
   'faults.stripLabel': 'Faults',
@@ -529,6 +540,9 @@ const en: MessageDictionary = {
   'faults.openEnded': ({ start }) => `${start} to ∞`,
   'faults.window': ({ start, end }) => `${start} to ${end}`,
   'faults.drops': ({ tx, rx }) => `TX ${tx} / RX ${rx}`,
+  'faults.dropsUnmeasured': 'Unmeasured',
+  'faults.dropsUnmeasuredShort': 'unmeasured',
+  'faults.dropsReadoutUnmeasured': 'Drops: unmeasured',
   'faults.matched': ({ count }) => `matched ${count}`,
   'faults.barAriaLabel': ({
     index,
@@ -1006,6 +1020,12 @@ const ja: MessageDictionary = {
   'events.droppedTimelineNoRange': ({ participant, count }) => `${participant}: ${count} 件欠落`,
   'events.droppedAgent': ({ participant, count }) =>
     `${participant}: ECU 側キューで ${count} 件欠落`,
+  'events.enabledEmpty':
+    'ECU イベント（0 件）: イベント記録は有効でしたが、記録された ECU イベントは 0 件です。',
+  'events.recordingDisabled':
+    'ECU イベント: 記録無効（取得するには --record-events を指定して実行してください）。',
+  'events.recordingUnknown':
+    'ECU イベント: 未収録（このレガシータイムラインでは記録の有効／無効を判別できません）。',
 
   // --- 仮想時刻付き CAN フレーム
   'can.count': ({ shown, total }) =>
@@ -1056,6 +1076,12 @@ const ja: MessageDictionary = {
     `${network}: ${count} 件欠落（${from}〜${to}）`,
   'can.droppedTimelineNoRange': ({ network, count }) => `${network}: ${count} 件欠落`,
   'can.droppedUntimed': ({ network, count }) => `${network}: 仮想時刻なしの ${count} 件を除外`,
+  'can.externalLogPreviewEmpty': ({ total, retained }) =>
+    `インラインプレビューは 0 件です: このタイムラインは外部 .canlog に全 ${total} 件（保持 ${retained} 件）の CAN フレームを宣言していますが、この JSON 内にインラインプレビューはありません。ブラウザ単体表示では隣接ファイルの有無や内容を参照できないため、サーバー経由または CLI（vehicle_sil_control timeline can）で確認してください。`,
+  'can.externalLogPreviewPartial': ({ inline, total, retained }) =>
+    `インラインプレビュー表示: 外部 .canlog に宣言された全 ${total} 件（保持 ${retained} 件）のうち、この JSON 内のインライン収録分 ${inline} 件のみを表示しています。ブラウザ単体表示では隣接ファイルの有無や内容を参照できないため、全件確認はサーバー経由または CLI（vehicle_sil_control timeline can）を使用してください。`,
+  'can.externalLogPreviewComplete': ({ inline, total, retained }) =>
+    `インラインプレビュー表示（${inline} 件）: このタイムラインは外部 .canlog（全 ${total} 件、保持 ${retained} 件）を宣言しています。ブラウザ単体表示では JSON 内のインライン収録分のみを表示し、隣接 .canlog ファイルの有無や内容は参照しません。`,
 
   // --- 選択的通信フォールト
   'faults.stripLabel': 'フォールト',
@@ -1078,6 +1104,9 @@ const ja: MessageDictionary = {
   'faults.openEnded': ({ start }) => `${start} 〜 ∞`,
   'faults.window': ({ start, end }) => `${start} 〜 ${end}`,
   'faults.drops': ({ tx, rx }) => `TX ${tx} / RX ${rx}`,
+  'faults.dropsUnmeasured': '未計測',
+  'faults.dropsUnmeasuredShort': '未計測',
+  'faults.dropsReadoutUnmeasured': 'ドロップ: 未計測',
   'faults.matched': ({ count }) => `一致 ${count}`,
   'faults.barAriaLabel': ({
     index,

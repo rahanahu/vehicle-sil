@@ -25,6 +25,7 @@ import {
   compareReadoutText,
   failureJumpView,
   faultDirectionClass,
+  faultDropsReadoutText,
   faultEffectiveText,
   faultPlacementClass,
   faultReadoutText,
@@ -1001,10 +1002,7 @@ export function showFaultTooltip(
   const sig = `${fault.index}:${c.language}`;
   if (tip.hidden || tip.dataset['fault'] !== sig) {
     const target = faultTargetLabel(fault);
-    const dropsText = c.t('faults.drops', {
-      tx: fault.dropCounts.txCanceled,
-      rx: fault.dropCounts.rxSuppressed,
-    });
+    const dropsText = faultDropsReadoutText(fault, c.t);
     const matchedText = c.t('faults.matched', { count: fault.matchedControllers });
     const kindBadge = faultNetworkKindBadge(fault.networkKind);
     const headChildren: HTMLElement[] = [

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { diffTimelines } from '../src/diff.ts';
 import {
   FAULT_BAND_MIN_WIDTH_PX,
   FAULT_BAR_MIN_WIDTH_PX,
@@ -175,7 +176,7 @@ test('readFaults & buildModel parse can_bus_simulator, ecu_gate, open-ended requ
     effectiveStartMs: 300,
     effectiveEndMs: 1000,
     endReason: 'run_ended',
-    dropCounts: { txCanceled: 0, rxSuppressed: 0 },
+    dropCounts: { txCanceled: null, rxSuppressed: null },
     matchedControllers: 1,
     applied: true,
   });
@@ -851,5 +852,141 @@ test('multibus network_kind renders CAN/LIN/ETH badges and restricts Open CAN & 
     assert.equal(el.cursor, 820);
     assert.equal(openEvents.length, 2);
     assert.equal(openEvents[1].fault.networkKind, null);
+  });
+});
+
+test('drop_counts measured vs unmeasured semantics (legacy ecu_gate, measured:false, measured:true, can_bus_simulator) in reader, display, and diff', async () => {
+  const baseFault = {
+    index: 0,
+    placement: 'ecu_gate',
+    network: 'CAN0',
+    network_kind: 'can',
+    participant: 'Pump',
+    direction: 'rx',
+    requested_start_ms: 2500,
+    requested_end_ms: 3500,
+    effective_start_ms: 2500,
+    effective_end_ms: 3500,
+    end_reason: 'cleared',
+    matched_controllers: 1,
+  };
+  const doc = {
+    ...reference('waits'),
+    recorded_to_ms: 4000,
+    faults: [
+      // (c1) Explicit measured: false on ecu_gate -> unmeasured
+      {
+        ...baseFault,
+        index: 0,
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0, measured: false },
+      },
+      // (a) Legacy ecu_gate with 0/0 and no measured flag -> unmeasured
+      {
+        ...baseFault,
+        index: 1,
+        requested_start_ms: 1000,
+        requested_end_ms: 1200,
+        effective_start_ms: 1000,
+        effective_end_ms: 1200,
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+      },
+      // (b1) can_bus_simulator measured 0/0 -> measured 0
+      {
+        ...baseFault,
+        index: 2,
+        placement: 'can_bus_simulator',
+        requested_start_ms: 100,
+        requested_end_ms: 200,
+        effective_start_ms: 100,
+        effective_end_ms: 200,
+        end_reason: 'scheduled_end',
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+      },
+      // (b2) Explicit measured: true on ecu_gate 0/0 -> measured 0
+      {
+        ...baseFault,
+        index: 3,
+        requested_start_ms: 400,
+        requested_end_ms: 500,
+        effective_start_ms: 400,
+        effective_end_ms: 500,
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0, measured: true },
+      },
+      // (c2) Explicit measured: false on fallback can_bus_simulator -> unmeasured
+      {
+        ...baseFault,
+        index: 4,
+        placement: 'can_bus_simulator',
+        requested_start_ms: 600,
+        requested_end_ms: 700,
+        effective_start_ms: null,
+        effective_end_ms: null,
+        end_reason: 'aborted',
+        matched_controllers: 0,
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0, measured: false },
+      },
+    ],
+  };
+
+  const parsed = readFaults(doc.faults);
+  assert.deepEqual(parsed[0].dropCounts, { txCanceled: null, rxSuppressed: null });
+  assert.deepEqual(parsed[1].dropCounts, { txCanceled: null, rxSuppressed: null });
+  assert.deepEqual(parsed[2].dropCounts, { txCanceled: 0, rxSuppressed: 0 });
+  assert.deepEqual(parsed[3].dropCounts, { txCanceled: 0, rxSuppressed: 0 });
+  assert.deepEqual(parsed[4].dropCounts, { txCanceled: null, rxSuppressed: null });
+
+  // Diff: legacy ecu_gate 0/0 == explicit measured:false ecu_gate, while measured:true 0/0 != unmeasured
+  const docLegacy = {
+    ...reference('waits'),
+    recorded_to_ms: 4000,
+    faults: [{ ...baseFault, drop_counts: { tx_canceled: 0, rx_suppressed: 0 } }],
+  };
+  const docUnmeasured = {
+    ...reference('waits'),
+    recorded_to_ms: 4000,
+    faults: [{ ...baseFault, drop_counts: { tx_canceled: 0, rx_suppressed: 0, measured: false } }],
+  };
+  const docMeasuredZero = {
+    ...reference('waits'),
+    recorded_to_ms: 4000,
+    faults: [{ ...baseFault, drop_counts: { tx_canceled: 0, rx_suppressed: 0, measured: true } }],
+  };
+  assert.equal(diffTimelines(docLegacy, docUnmeasured).identical, true);
+  const measuredVsUnmeasured = diffTimelines(docMeasuredZero, docUnmeasured);
+  assert.equal(measuredVsUnmeasured.identical, false);
+  assert.equal(measuredVsUnmeasured.faults.totalBefore, 1);
+  assert.equal(measuredVsUnmeasured.faults.totalAfter, 1);
+  assert.deepEqual(measuredVsUnmeasured.faults.onlyBefore[0].dropCounts, {
+    txCanceled: 0,
+    rxSuppressed: 0,
+  });
+  assert.deepEqual(measuredVsUnmeasured.faults.onlyAfter[0].dropCounts, {
+    txCanceled: null,
+    rxSuppressed: null,
+  });
+
+  await withMockDom(async ({ Element }) => {
+    const el = await mount(Element, doc);
+    const rows = el._shadow.querySelectorAll('[data-testid=fault-row]');
+    assert.equal(rows.length, 5);
+    assert.match(rows[0].textContent, /Unmeasured/);
+    assert.doesNotMatch(rows[0].textContent, /TX 0 \/ RX 0/);
+    assert.match(rows[1].textContent, /Unmeasured/);
+    assert.doesNotMatch(rows[1].textContent, /TX 0 \/ RX 0/);
+    assert.match(rows[2].textContent, /TX 0 \/ RX 0/);
+    assert.match(rows[3].textContent, /TX 0 \/ RX 0/);
+    assert.match(rows[4].textContent, /Unmeasured/);
+    assert.doesNotMatch(rows[4].textContent, /TX 0 \/ RX 0/);
+
+    const elJa = new Element();
+    elJa.setAttribute('lang', 'ja');
+    elJa.data = doc;
+    elJa.connectedCallback();
+    await flush();
+    const rowsJa = elJa._shadow.querySelectorAll('[data-testid=fault-row]');
+    assert.match(rowsJa[0].textContent, /未計測/);
+    assert.doesNotMatch(rowsJa[0].textContent, /TX 0 \/ RX 0/);
+    assert.match(rowsJa[2].textContent, /TX 0 \/ RX 0/);
+    assert.match(rowsJa[3].textContent, /TX 0 \/ RX 0/);
   });
 });

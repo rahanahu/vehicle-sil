@@ -2949,6 +2949,292 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
         self.assertEqual(diff["availability"]["total"], 1)
         self.assertEqual(diff["availability"]["items"][0]["first_divergence_ms"], 20.0)
 
+    def test_ecu_gate_unmeasured_drop_counts_and_measured_zero_semantics(self) -> None:
+        ecu_gate_unmeasured = {
+            "index": 0,
+            "placement": "ecu_gate",
+            "network": "CAN0",
+            "network_kind": "can",
+            "participant": "Pump",
+            "direction": "rx",
+            "requested_start_ms": 2500,
+            "requested_end_ms": 3500,
+            "effective_start_ms": 2500.0,
+            "effective_end_ms": 3500.0,
+            "end_reason": "cleared",
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0, "measured": False},
+            "matched_controllers": 1,
+        }
+        ecu_gate_legacy = {
+            **ecu_gate_unmeasured,
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0},
+        }
+        ecu_gate_measured_zero = {
+            **ecu_gate_unmeasured,
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0, "measured": True},
+        }
+        sim_zero = {
+            "index": 0,
+            "placement": "can_bus_simulator",
+            "network": "CAN0",
+            "network_kind": "can",
+            "participant": "Pump",
+            "direction": "rx",
+            "requested_start_ms": 100,
+            "requested_end_ms": 200,
+            "effective_start_ms": 100.0,
+            "effective_end_ms": 200.0,
+            "end_reason": "scheduled_end",
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0},
+            "matched_controllers": 1,
+        }
+        sim_fallback_unmeasured = {
+            **sim_zero,
+            "effective_start_ms": None,
+            "effective_end_ms": None,
+            "end_reason": "aborted",
+            "matched_controllers": 0,
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0, "measured": False},
+        }
+        sim_nonzero = {**sim_zero, "drop_counts": {"tx_canceled": 0, "rx_suppressed": 5}}
+
+        # 1. Case (a) legacy ecu_gate 0/0 (no measured flag) and Case (c) explicit measured=False
+        #    (both ecu_gate and fallback can_bus_simulator) normalize to unmeasured (None, None),
+        #    serialize back with integer 0/0 + measured=False (v0.11.0-safe), and round-trip cleanly.
+        tl_new = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_unmeasured]))
+        tl_legacy = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_legacy]))
+        tl_sim_unmeasured = Timeline.from_dict(
+            _minimal_timeline(recorded_to_ms=4000, faults=[sim_fallback_unmeasured])
+        )
+        for label, tl in (
+            ("explicit_unmeasured_gate", tl_new),
+            ("legacy_gate_zero", tl_legacy),
+            ("explicit_unmeasured_sim", tl_sim_unmeasured),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(tl.faults[0]["drop_counts"], {"tx_canceled": None, "rx_suppressed": None})
+                s = tl.summary()["faults"]
+                self.assertIsNone(s["tx_canceled"])
+                self.assertIsNone(s["rx_suppressed"])
+                self.assertEqual(s["tx_canceled_unmeasured"], 1)
+                self.assertEqual(s["rx_suppressed_unmeasured"], 1)
+                self.assertEqual(s["unmeasured_drop_counts"], 1)
+                # to_dict emits format-3 integer drop_counts with measured=False and round-trips cleanly
+                dumped = tl.to_dict()
+                self.assertEqual(
+                    dumped["faults"][0]["drop_counts"],
+                    {"tx_canceled": 0, "rx_suppressed": 0, "measured": False},
+                )
+                rt = Timeline.from_dict(dumped)
+                self.assertEqual(rt.faults[0]["drop_counts"], {"tx_canceled": None, "rx_suppressed": None})
+
+        # Legacy ecu_gate 0/0 vs new measured=False ecu_gate diffs as identical
+        self.assertTrue(diff_timelines(tl_legacy, tl_new)["identical"])
+
+        # 2. Case (b) Explicitly measured 0/0 (can_bus_simulator AND ecu_gate with measured=True)
+        #    stays integer 0 (never None) and preserves measured 0 across Timeline.from_dict(t.to_dict()).
+        tl_sim0 = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[sim_zero]))
+        tl_gate0 = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_measured_zero]))
+        for label, tl, expected_wire in (
+            ("sim_measured_zero", tl_sim0, {"tx_canceled": 0, "rx_suppressed": 0}),
+            ("gate_measured_zero", tl_gate0, {"tx_canceled": 0, "rx_suppressed": 0, "measured": True}),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(tl.faults[0]["drop_counts"], {"tx_canceled": 0, "rx_suppressed": 0})
+                s0 = tl.summary()["faults"]
+                self.assertEqual(s0["tx_canceled"], 0)
+                self.assertEqual(s0["rx_suppressed"], 0)
+                self.assertEqual(s0["tx_canceled_unmeasured"], 0)
+                self.assertEqual(s0["rx_suppressed_unmeasured"], 0)
+                self.assertEqual(s0["unmeasured_drop_counts"], 0)
+                dumped = tl.to_dict()
+                self.assertEqual(dumped["faults"][0]["drop_counts"], expected_wire)
+                rt = Timeline.from_dict(dumped)
+                self.assertEqual(rt.faults[0]["drop_counts"], {"tx_canceled": 0, "rx_suppressed": 0})
+
+        # Diff MUST distinguish measured 0/0 from unmeasured (same placement/window)
+        diff_measured_vs_unmeasured = diff_timelines(tl_gate0, tl_new)
+        self.assertFalse(diff_measured_vs_unmeasured["identical"])
+        self.assertEqual(diff_measured_vs_unmeasured["faults"]["total_before"], 1)
+        self.assertEqual(diff_measured_vs_unmeasured["faults"]["total_after"], 1)
+        self.assertEqual(
+            diff_measured_vs_unmeasured["faults"]["only_before"][0]["drop_counts"],
+            {"tx_canceled": 0, "rx_suppressed": 0},
+        )
+        self.assertEqual(
+            diff_measured_vs_unmeasured["faults"]["only_after"][0]["drop_counts"],
+            {"tx_canceled": None, "rx_suppressed": None},
+        )
+
+        # Invalid drop_counts shapes (nulls or non-boolean measured) are rejected strictly per format 3
+        for bad_label, bad_dc in (
+            ("null_object", None),
+            ("null_tx", {"tx_canceled": None, "rx_suppressed": 0}),
+            ("null_rx", {"tx_canceled": 0, "rx_suppressed": None}),
+            ("non_bool_measured", {"tx_canceled": 0, "rx_suppressed": 0, "measured": "false"}),
+        ):
+            with self.subTest(bad=bad_label):
+                with self.assertRaises(TimelineError):
+                    Timeline.from_dict(
+                        _minimal_timeline(
+                            recorded_to_ms=4000,
+                            faults=[{**ecu_gate_unmeasured, "drop_counts": bad_dc}],
+                        )
+                    )
+
+        # 3. Mixed measurable (can_bus_simulator) + unmeasured (ecu_gate)
+        tl_mixed = Timeline.from_dict(
+            _minimal_timeline(recorded_to_ms=4000, faults=[sim_nonzero, {**ecu_gate_unmeasured, "index": 1}])
+        )
+        sm = tl_mixed.summary()["faults"]
+        self.assertEqual(sm["tx_canceled"], 0)
+        self.assertEqual(sm["rx_suppressed"], 5)
+        self.assertEqual(sm["tx_canceled_unmeasured"], 1)
+        self.assertEqual(sm["rx_suppressed_unmeasured"], 1)
+        self.assertEqual(sm["unmeasured_drop_counts"], 1)
+
+        # 4. CLI summary text never displays unmeasured as 0, and preserves measured 0
+        def _cli(*args: str) -> subprocess.CompletedProcess[str]:
+            env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+            return subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_gate = pathlib.Path(tmp) / "gate.timeline.json"
+            p_sim0 = pathlib.Path(tmp) / "sim0.timeline.json"
+            p_mix = pathlib.Path(tmp) / "mix.timeline.json"
+            p_gate.write_text(
+                json.dumps(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_unmeasured])),
+                encoding="utf-8",
+            )
+            p_sim0.write_text(json.dumps(_minimal_timeline(recorded_to_ms=4000, faults=[sim_zero])), encoding="utf-8")
+            p_mix.write_text(
+                json.dumps(
+                    _minimal_timeline(recorded_to_ms=4000, faults=[sim_nonzero, {**ecu_gate_unmeasured, "index": 1}])
+                ),
+                encoding="utf-8",
+            )
+
+            r_gate = _cli("timeline", "summary", str(p_gate))
+            self.assertEqual(r_gate.returncode, 0, r_gate.stderr)
+            self.assertIn("tx_canceled=unmeasured, rx_suppressed=unmeasured", r_gate.stdout)
+            self.assertIn("tx=unmeasured rx=unmeasured", r_gate.stdout)
+            self.assertNotIn("tx=0", r_gate.stdout)
+            self.assertNotIn("rx=0", r_gate.stdout)
+
+            r_sim0 = _cli("timeline", "summary", str(p_sim0))
+            self.assertEqual(r_sim0.returncode, 0, r_sim0.stderr)
+            self.assertIn("tx_canceled=0, rx_suppressed=0", r_sim0.stdout)
+            self.assertIn("tx=0 rx=0", r_sim0.stdout)
+
+            r_mix = _cli("timeline", "summary", str(p_mix))
+            self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
+            self.assertIn("tx_canceled=0 (+1 unmeasured), rx_suppressed=5 (+1 unmeasured)", r_mix.stdout)
+
+    def test_ecu_events_recording_disabled_vs_enabled_empty_vs_legacy_unknown(self) -> None:
+        doc_disabled = _minimal_timeline(recorded_to_ms=100, recording={"events": False})
+        doc_enabled_empty = _minimal_timeline(
+            recorded_to_ms=100,
+            recording={"events": True},
+            events=[],
+            limits={
+                "points_per_series": 1000,
+                "points_total": 10000,
+                "dropped": [],
+                "events_per_participant": 2000,
+                "events_total": 5000,
+                "events_dropped": [],
+            },
+        )
+        doc_legacy_unknown = _minimal_timeline(recorded_to_ms=100)
+        doc_legacy_enabled_empty = _minimal_timeline(recorded_to_ms=100, events=[])
+
+        tl_dis = Timeline.from_dict(doc_disabled)
+        tl_en0 = Timeline.from_dict(doc_enabled_empty)
+        tl_unk = Timeline.from_dict(doc_legacy_unknown)
+        tl_leg_en0 = Timeline.from_dict(doc_legacy_enabled_empty)
+
+        self.assertEqual(tl_dis.events_recording, "disabled")
+        self.assertEqual(tl_en0.events_recording, "enabled")
+        self.assertEqual(tl_unk.events_recording, "unknown")
+        self.assertEqual(tl_leg_en0.events_recording, "enabled")
+
+        self.assertEqual(tl_dis.summary()["events"]["recording"], "disabled")
+        self.assertEqual(tl_en0.summary()["events"]["recording"], "enabled")
+        self.assertEqual(tl_unk.summary()["events"]["recording"], "unknown")
+        self.assertEqual(tl_dis.events()["recording"], "disabled")
+        self.assertEqual(tl_en0.events()["recording"], "enabled")
+        self.assertEqual(tl_unk.events()["recording"], "unknown")
+        self.assertEqual(tl_dis.window(from_ms=0, to_ms=100)["events"]["recording"], "disabled")
+        self.assertEqual(tl_en0.window(from_ms=0, to_ms=100)["events"]["recording"], "enabled")
+
+        # Round-trip preserves recording state
+        self.assertEqual(Timeline.from_dict(tl_dis.to_dict()).events_recording, "disabled")
+        self.assertEqual(Timeline.from_dict(tl_en0.to_dict()).events_recording, "enabled")
+        self.assertEqual(Timeline.from_dict(tl_unk.to_dict()).events_recording, "unknown")
+
+        # Invalid recording payloads are rejected strictly
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, recording="bad"))
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(_minimal_timeline(recorded_to_ms=100, recording={"events": "yes"}))
+
+        def _cli(*args: str) -> subprocess.CompletedProcess[str]:
+            env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+            return subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_dis = pathlib.Path(tmp) / "dis.timeline.json"
+            p_en0 = pathlib.Path(tmp) / "en0.timeline.json"
+            p_unk = pathlib.Path(tmp) / "unk.timeline.json"
+            p_dis.write_text(json.dumps(doc_disabled), encoding="utf-8")
+            p_en0.write_text(json.dumps(doc_enabled_empty), encoding="utf-8")
+            p_unk.write_text(json.dumps(doc_legacy_unknown), encoding="utf-8")
+
+            s_dis = _cli("timeline", "summary", str(p_dis))
+            s_en0 = _cli("timeline", "summary", str(p_en0))
+            s_unk = _cli("timeline", "summary", str(p_unk))
+            self.assertEqual(s_dis.returncode, 0, s_dis.stderr)
+            self.assertEqual(s_en0.returncode, 0, s_en0.stderr)
+            self.assertEqual(s_unk.returncode, 0, s_unk.stderr)
+            self.assertIn("events: recording disabled", s_dis.stdout)
+            self.assertIn("events: 0 (recording enabled)", s_en0.stdout)
+            self.assertIn("events: unknown", s_unk.stdout)
+
+            e_dis = _cli("timeline", "events", str(p_dis))
+            e_en0 = _cli("timeline", "events", str(p_en0))
+            e_unk = _cli("timeline", "events", str(p_unk))
+            self.assertEqual(e_dis.returncode, 0, e_dis.stderr)
+            self.assertEqual(e_en0.returncode, 0, e_en0.stderr)
+            self.assertEqual(e_unk.returncode, 0, e_unk.stderr)
+            self.assertIn("recording disabled", e_dis.stdout)
+            self.assertIn("0, recording enabled", e_en0.stdout)
+            self.assertIn("recording state unknown", e_unk.stdout)
+
+            w_dis = _cli("timeline", "window", str(p_dis), "--from-ms", "0", "--to-ms", "100")
+            w_en0 = _cli("timeline", "window", str(p_en0), "--from-ms", "0", "--to-ms", "100")
+            w_unk = _cli("timeline", "window", str(p_unk), "--from-ms", "0", "--to-ms", "100")
+            w_no_ev = _cli("timeline", "window", str(p_dis), "--from-ms", "0", "--to-ms", "100", "--no-events")
+            self.assertEqual(w_dis.returncode, 0, w_dis.stderr)
+            self.assertEqual(w_en0.returncode, 0, w_en0.stderr)
+            self.assertEqual(w_unk.returncode, 0, w_unk.stderr)
+            self.assertEqual(w_no_ev.returncode, 0, w_no_ev.stderr)
+            self.assertIn("events: recording disabled", w_dis.stdout)
+            self.assertIn("events (0, recording enabled):", w_en0.stdout)
+            self.assertIn("events (0, recording state unknown):", w_unk.stdout)
+            self.assertNotIn("events", w_no_ev.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

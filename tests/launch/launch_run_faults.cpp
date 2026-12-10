@@ -876,6 +876,9 @@ void scenario_acceptance(const Options& o)
         const ryml::id_type drops = find_key(t, f0, "drop_counts");
         require(i64_val(t, find_key(t, drops, "tx_canceled")) == 0, "ecu_gate tx_canceled == 0");
         require(i64_val(t, find_key(t, drops, "rx_suppressed")) == 0, "ecu_gate rx_suppressed == 0");
+        const ryml::id_type measuredKey = find_key(t, drops, "measured");
+        require(measuredKey != ryml::NONE && str_val(t, measuredKey) == "false",
+                "ecu_gate drop_counts.measured == false (unmeasured)");
         require(i64_val(t, find_key(t, f0, "matched_controllers")) == 1, "ecu_gate matched_controllers == 1");
 
         // Bus observer still sees Engine transmitting on J1939_CAN during Dashboard's RX-only gate window.

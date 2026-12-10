@@ -141,7 +141,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `requested_start_ms`、`requested_end_ms` | 要求された半開障害区間（仮想ミリ秒。`requested_end_ms` は nullable） |
 | `effective_start_ms`、`effective_end_ms` | 実際に適用された仮想時刻ステップ境界（ms。未適用・未一致時は `null`） |
 | `end_reason` | `"scheduled_end"`、`"cleared"`、`"run_ended"`、または `"aborted"` |
-| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数> }` |
+| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数> }`（シミュレータ報告なしのフォールバック時は `"measured": false` を付与） |
 | `matched_controllers` | 一致した SIL Kit CAN コントローラー数（未一致時は `0`） |
 
 各欄の詳細と Tap 配置の非対称性については [CAN 選択通信障害（`faults[]`）](timeline.md#can-選択通信障害faults) を参照してください。

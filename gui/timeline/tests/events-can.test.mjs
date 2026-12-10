@@ -41,12 +41,57 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     const meta = modelMetadata(m, 'ecu_events.timeline.json');
     assert.equal(meta.eventCount, 5);
 
-    // Legacy v1 timeline without events has 0 events, no events lane, and hidden #ecu-events
-    const legacyTl = reference('waits');
-    assert.equal(modelMetadata(model(legacyTl), 'waits.timeline.json').eventCount, 0);
+    // Timeline with recording.events=false shows disabled status banner, 0 events, and no events lane
+    const disabledTl = reference('waits');
+    const disabledMeta = modelMetadata(model(disabledTl), 'waits.timeline.json');
+    assert.equal(disabledMeta.eventCount, 0);
+    assert.equal(disabledMeta.eventsRecording, 'disabled');
     const Element = MockElement;
-    const elLegacy = await mount(Element, legacyTl);
-    assert.equal(elLegacy._shadow.getElementById('ecu-events').hidden, true);
+    const elDisabled = await mount(Element, disabledTl);
+    assert.equal(elDisabled._shadow.getElementById('ecu-events').hidden, false);
+    const disabledBanner = elDisabled._shadow.querySelectorAll(
+      '[data-testid=events-status-banner]',
+    )[0];
+    assert.ok(disabledBanner, 'recording disabled should render status banner');
+    assert.equal(disabledBanner.attrs['data-events-recording'], 'disabled');
+    assert.match(disabledBanner.textContent, /recording disabled/i);
+    assert.equal(elDisabled._shadow.querySelectorAll('[data-testid=ecu-event-tick]').length, 0);
+
+    // Enabled with 0 events is distinguished from disabled and legacy unknown
+    const enabledEmptyTl = {
+      ...JSON.parse(JSON.stringify(disabledTl)),
+      recording: { events: true },
+      events: [],
+      limits: {
+        ...disabledTl.limits,
+        events_per_participant: 2000,
+        events_total: 5000,
+        events_dropped: [],
+      },
+    };
+    const elEnabledEmpty = await mount(Element, enabledEmptyTl);
+    const enabledBanner = elEnabledEmpty._shadow.querySelectorAll(
+      '[data-testid=events-status-banner]',
+    )[0];
+    assert.ok(enabledBanner, 'recording enabled with 0 events should render status banner');
+    assert.equal(enabledBanner.attrs['data-events-recording'], 'enabled');
+    assert.match(enabledBanner.textContent, /recording was enabled/i);
+    assert.equal(elEnabledEmpty._shadow.querySelectorAll('[data-testid=ecu-event-tick]').length, 0);
+
+    // Legacy timeline without recording metadata and without events preserves uncertainty (unknown)
+    const legacyUnknownTl = JSON.parse(JSON.stringify(disabledTl));
+    delete legacyUnknownTl.recording;
+    const elLegacy = await mount(Element, legacyUnknownTl);
+    assert.equal(
+      modelMetadata(model(legacyUnknownTl), 'legacy.timeline.json').eventsRecording,
+      'unknown',
+    );
+    const unknownBanner = elLegacy._shadow.querySelectorAll(
+      '[data-testid=events-status-banner]',
+    )[0];
+    assert.ok(unknownBanner, 'legacy timeline should render unknown recording status banner');
+    assert.equal(unknownBanner.attrs['data-events-recording'], 'unknown');
+    assert.match(unknownBanner.textContent, /cannot be determined/i);
     assert.equal(elLegacy._shadow.querySelectorAll('[data-testid=ecu-event-tick]').length, 0);
 
     // Render ecu_events fixture even with hide="header summary help tables toolbar" (embedded mode)
@@ -316,12 +361,72 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: '00000EA00' }).length, 0);
     assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: 'ZZ' }).length, 0);
 
-    // 3. Legacy v1 timeline without can_frames remains unchanged (0 frames, hidden #can-frames)
+    // 3. Legacy timeline without can_frames or can_log remains unchanged (0 frames, hidden #can-frames)
     const legacyTl = reference('waits');
     assert.equal(modelMetadata(model(legacyTl), 'waits.timeline.json').canFrameCount, 0);
+    assert.equal(modelMetadata(model(legacyTl), 'waits.timeline.json').canLog, null);
     const Element = MockElement;
     const elLegacy = await mount(Element, legacyTl);
     assert.equal(elLegacy._shadow.getElementById('can-frames').hidden, true);
+
+    // 3b. Standalone JSON declaring external .canlog explicitly shows inline preview notice (never claims "missing")
+    const canLogMeta = {
+      format: 1,
+      max_bytes: 67108864,
+      total_frames: 500,
+      retained_frames: 500,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 500,
+      oldest_ms: 10,
+      latest_ms: 500,
+    };
+    const elPartialPreview = await mount(Element, {
+      ...JSON.parse(JSON.stringify(tl)),
+      can_log: canLogMeta,
+    });
+    assert.equal(elPartialPreview._shadow.getElementById('can-frames').hidden, false);
+    const partialBanner = elPartialPreview._shadow.querySelectorAll(
+      '[data-testid=can-log-preview-banner]',
+    )[0];
+    assert.ok(partialBanner, 'partial inline preview with can_log should show preview banner');
+    assert.match(partialBanner.textContent, /Inline preview only/i);
+    assert.match(partialBanner.textContent, /500/);
+    assert.match(partialBanner.textContent, /cannot inspect sibling/i);
+    assert.doesNotMatch(partialBanner.textContent, /\bmissing\b/i);
+
+    const elEmptyPreview = await mount(Element, {
+      ...JSON.parse(JSON.stringify(legacyTl)),
+      can_frames: [],
+      can_log: canLogMeta,
+    });
+    assert.equal(elEmptyPreview._shadow.getElementById('can-frames').hidden, false);
+    const emptyBanner = elEmptyPreview._shadow.querySelectorAll(
+      '[data-testid=can-log-preview-banner]',
+    )[0];
+    assert.ok(emptyBanner, 'empty inline preview with can_log should still show preview banner');
+    assert.match(emptyBanner.textContent, /Inline preview is empty/i);
+    assert.match(emptyBanner.textContent, /500/);
+    assert.doesNotMatch(emptyBanner.textContent, /\bmissing\b/i);
+
+    const elCompletePreview = await mount(Element, {
+      ...JSON.parse(JSON.stringify(tl)),
+      can_log: {
+        ...canLogMeta,
+        total_frames: tl.can_frames.length,
+        retained_frames: tl.can_frames.length,
+      },
+    });
+    const completeBanner = elCompletePreview._shadow.querySelectorAll(
+      '[data-testid=can-log-preview-banner]',
+    )[0];
+    assert.ok(
+      completeBanner,
+      'complete inline preview with can_log should still indicate inline preview',
+    );
+    assert.match(completeBanner.textContent, /Inline preview/i);
+    assert.doesNotMatch(completeBanner.textContent, /\bmissing\b/i);
 
     // 4. Embedded drawer rendering (even with hide="tables"), zero CAN SVG elements on chart, click-to-pin, Δt, nearest highlight
     const el = new Element();

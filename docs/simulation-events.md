@@ -141,7 +141,7 @@ The phases advance in this order and never go back. A phase can be skipped: if t
 | `requested_start_ms`, `requested_end_ms` | Requested half-open fault window in virtual ms (`requested_end_ms` is nullable) |
 | `effective_start_ms`, `effective_end_ms` | Virtual-time step boundaries (ms) where the fault actually applied (`null` if never active or unmatched) |
 | `end_reason` | `"scheduled_end"`, `"cleared"`, `"run_ended"`, or `"aborted"` |
-| `drop_counts` | `{ "tx_canceled": <int>, "rx_suppressed": <int> }` |
+| `drop_counts` | `{ "tx_canceled": <int>, "rx_suppressed": <int> }` (adds `"measured": false` when a fallback entry has no simulator drop-count report) |
 | `matched_controllers` | Number of SIL Kit CAN controllers matched (`0` when unmatched) |
 
 For field semantics and Tap placement asymmetry, see [Selective CAN faults (`faults[]`)](timeline.md#selective-can-faults-faults).

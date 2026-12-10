@@ -44,7 +44,9 @@ function makeLoadDetail(
     recordedTo: 640,
     stepCount: 10,
     eventCount: 0,
+    eventsRecording: 'unknown',
     canFrameCount: 0,
+    canLog: null,
     failure: {
       step: 10,
       at: 640,

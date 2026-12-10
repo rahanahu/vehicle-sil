@@ -342,6 +342,7 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
         )
 
     ev_block = data.get("events", {})
+    ev_recording = ev_block.get("recording", "unknown")
     if ev_block.get("total", 0) > 0:
         levels = ", ".join(f"{k}={v}" for k, v in sorted(ev_block.get("by_level", {}).items()))
         print(f"events: {ev_block['total']} ({levels})")
@@ -350,6 +351,12 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
             print(f"  [{_fmt_num_ms(ev.get('at_ms'))}] {ev.get('participant')} {ev.get('level')}: {ev.get('text')}")
         if hl.get("truncated"):
             print(f"  ... ({hl['total'] - len(hl['items'])} more warning/error events)")
+    elif ev_recording == "enabled":
+        print("events: 0 (recording enabled)")
+    elif ev_recording == "disabled":
+        print("events: recording disabled")
+    else:
+        print("events: unknown (recording state not recorded in legacy timeline)")
 
     can_block = data.get("can", {})
     if can_block.get("total", 0) > 0:
@@ -393,10 +400,28 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
 
     faults_block = data.get("faults", {})
     if faults_block.get("total", 0) > 0:
+        def _fmt_drop_total(val: Any, unmeasured: int) -> str:
+            if val is None:
+                return "unmeasured"
+            if unmeasured > 0:
+                return f"{val} (+{unmeasured} unmeasured)"
+            return str(val)
+
+        def _fmt_drop_item(val: Any) -> str:
+            return "unmeasured" if val is None else str(val)
+
+        tx_total_s = _fmt_drop_total(
+            faults_block.get("tx_canceled"),
+            int(faults_block.get("tx_canceled_unmeasured") or 0),
+        )
+        rx_total_s = _fmt_drop_total(
+            faults_block.get("rx_suppressed"),
+            int(faults_block.get("rx_suppressed_unmeasured") or 0),
+        )
         print(
             f"faults: {faults_block['total']} "
             f"(applied={faults_block.get('applied', 0)}, unapplied={faults_block.get('unapplied', 0)}, "
-            f"tx_canceled={faults_block.get('tx_canceled', 0)}, rx_suppressed={faults_block.get('rx_suppressed', 0)})"
+            f"tx_canceled={tx_total_s}, rx_suppressed={rx_total_s})"
         )
         for f in faults_block.get("items", []):
             target = f"{f['participant']}/{f['controller']}" if f.get("controller") else f.get("participant", "")
@@ -409,7 +434,8 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
             print(
                 f"  #{f.get('index')} [{f.get('placement')}] {f.get('network')} {target} "
                 f"dir={f.get('direction')} {win} reason={f.get('end_reason')} "
-                f"tx={dc.get('tx_canceled', 0)} rx={dc.get('rx_suppressed', 0)} matched={f.get('matched_controllers', 0)}"
+                f"tx={_fmt_drop_item(dc.get('tx_canceled'))} rx={_fmt_drop_item(dc.get('rx_suppressed'))} "
+                f"matched={f.get('matched_controllers', 0)}"
             )
         if faults_block.get("truncated"):
             rem = faults_block.get("total", 0) - len(faults_block.get("items", []))
@@ -466,11 +492,20 @@ def _print_timeline_window(data: dict[str, Any]) -> None:
                 st_s = av["state"] if av.get("state") is not None else "null"
                 print(f"      {_fmt_num_ms(av['at_ms'])}\t{st_s}")
     ev_block = data.get("events")
-    if ev_block is not None and ev_block.get("total", 0) > 0:
-        trunc = f" (showing {len(ev_block['items'])}/{ev_block['total']})" if ev_block.get("truncated") else ""
-        print(f"  events ({ev_block['total']}){trunc}:")
-        for ev in ev_block["items"]:
-            print(f"    {_fmt_num_ms(ev['at_ms'])}\t{ev['participant']}\t{ev['level']}\t{ev['text']}")
+    if ev_block is not None:
+        if ev_block.get("total", 0) > 0:
+            trunc = f" (showing {len(ev_block['items'])}/{ev_block['total']})" if ev_block.get("truncated") else ""
+            print(f"  events ({ev_block['total']}){trunc}:")
+            for ev in ev_block["items"]:
+                print(f"    {_fmt_num_ms(ev['at_ms'])}\t{ev['participant']}\t{ev['level']}\t{ev['text']}")
+        else:
+            ev_recording = ev_block.get("recording", "unknown")
+            if ev_recording == "disabled":
+                print("  events: recording disabled (0; run with --record-events to capture ECU events)")
+            elif ev_recording == "enabled":
+                print("  events (0, recording enabled):")
+            else:
+                print("  events (0, recording state unknown):")
     can_block = data.get("can_frames")
     if can_block is not None:
         can_items = can_block.get("items", [])
@@ -522,7 +557,16 @@ def _print_timeline_stats(data: dict[str, Any]) -> None:
 
 def _print_timeline_events(data: dict[str, Any]) -> None:
     trunc = f" (showing {len(data['items'])}/{data['total']})" if data.get("truncated") else ""
-    print(f"events ({data['total']}){trunc}:")
+    ev_recording = data.get("recording", "unknown")
+    if data["total"] == 0:
+        if ev_recording == "disabled":
+            print("events: recording disabled (0; run with --record-events to capture ECU events)")
+        elif ev_recording == "enabled":
+            print("events (0, recording enabled):")
+        else:
+            print("events (0, recording state unknown):")
+    else:
+        print(f"events ({data['total']}){trunc}:")
     for ev in data.get("items", []):
         print(f"  {_fmt_num_ms(ev['at_ms'])}\t{ev['participant']}\t{ev['level']}\t{ev['text']}")
 
