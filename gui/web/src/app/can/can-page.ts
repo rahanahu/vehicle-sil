@@ -119,6 +119,7 @@ import {
   matchesJ1939MessageDataOrText,
   matchesJ1939Pgn,
   matchesRawCanId,
+  resolveJ1939MessageForSwitch,
 } from './can-search';
 import { CanTraceScrollController } from './can-trace-scroll';
 
@@ -402,6 +403,10 @@ export class CanPage {
     source: this.activeSourceKey,
     computation: () => null,
   });
+
+  /** 並行 TP 等で複数候補が重なった際の構成フレーム詳細照合の世代管理・中断制御。 */
+  private j1939SwitchResolveGen = 0;
+  private j1939SwitchResolveAbort: AbortController | null = null;
 
   /** 選択中の Raw / 最新値フレームの射影（`CanInspector`・表の選択表示用）。 */
   protected readonly selectedFrame = computed<CanFrame | null>(() => {
@@ -1114,6 +1119,7 @@ export class CanPage {
     });
 
     this.destroyRef.onDestroy(() => {
+      this.abortJ1939SwitchResolve();
       this.replaySync.dispose();
       this.querySync.stopSubscription();
       this.rowDecode.dispose();
@@ -1139,6 +1145,16 @@ export class CanPage {
     // 16–17: URL queryParamMap 復元 / ?at= 最寄り行自動選択
     this.replaySync.registerEffects();
 
+    // 17a: Run・リプレイ・フォーカス・検索条件・モード・ビュー切替時は進行中の J1939 候補詳細照合を即時中断し遅延応答の上書きを防ぐ
+    effect(() => {
+      this.activeSourceKey();
+      this.replaySync.focusRequestSeq();
+      this.searchCriteriaKey();
+      this.mode();
+      this.viewKind();
+      untracked(() => this.abortJ1939SwitchResolve());
+    });
+
     // 17b: Raw -> 再構成 J1939 インスペクター切替時の対象メッセージ自動選択
     effect(() => {
       const pending = this.pendingJ1939Switch();
@@ -1150,31 +1166,50 @@ export class CanPage {
           this.queryState().j1939Unsupported
         ) {
           untracked(() => {
-            this.pendingJ1939Switch.set(null);
+            this.cancelPendingJ1939Switch();
             if (this.selection() === null) {
               this.selection.set({ kind: 'trace-frame', frame: pending.frame });
             }
           });
         } else {
-          untracked(() => this.pendingJ1939Switch.set(null));
+          untracked(() => this.cancelPendingJ1939Switch());
         }
         return;
       }
       const qs = this.queryState();
       if (qs.j1939Loading || this.j1939SearchPending()) return;
       const msgs = this.renderedJ1939Messages();
-      const matchedIdx = findJ1939MessageIndexForSwitch(msgs, pending.atMs, pending.preference, {
+      const bounds = {
         hasOlder: this.hasServerOlder(),
         hasNewer: this.hasServerNewer(),
         maxDistanceMs: FOCUS_NEAREST_MAX_DISTANCE_MS,
-      });
+      };
+      const resolution = resolveJ1939MessageForSwitch(
+        msgs,
+        pending.atMs,
+        pending.preference,
+        bounds,
+      );
       untracked(() => {
-        this.pendingJ1939Switch.set(null);
-        if (matchedIdx !== null) {
-          const matched = msgs[matchedIdx];
+        if (resolution.kind === 'matched') {
+          this.cancelPendingJ1939Switch();
+          const matched = msgs[resolution.index];
           this.selectJ1939Message(matched);
           this.traceScroll.requestJ1939SeqScroll(matched.seq);
+          return;
         }
+        if (resolution.kind === 'ambiguous') {
+          this.pendingJ1939Switch.set(null);
+          const candidates = resolution.candidateIndices.map((idx) => msgs[idx]);
+          void this.resolveAmbiguousJ1939Switch(
+            qs.runId,
+            pending.atMs,
+            pending.preference,
+            candidates,
+          );
+          return;
+        }
+        this.cancelPendingJ1939Switch();
       });
     });
 
@@ -1184,7 +1219,7 @@ export class CanPage {
 
   protected setViewKind(next: CanViewKind): void {
     if (next !== 'trace') {
-      this.pendingJ1939Switch.set(null);
+      this.cancelPendingJ1939Switch();
       if (this.traceScroll.hasPendingRawJump()) {
         this.traceScroll.clearScrollIntent();
       }
@@ -1200,7 +1235,7 @@ export class CanPage {
   }
 
   protected setMode(next: CanTraceMode): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     if (this.mode() !== next && this.traceScroll.hasPendingRawJump()) {
       this.traceScroll.clearScrollIntent();
     }
@@ -1239,7 +1274,7 @@ export class CanPage {
         },
       });
       if (!this.querySync.jumpJ1939ForSwitch(atMs)) {
-        this.pendingJ1939Switch.set(null);
+        this.cancelPendingJ1939Switch();
       }
       return;
     }
@@ -1261,12 +1296,12 @@ export class CanPage {
   }
 
   protected focusAtFailure(): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     this.replaySync.focusAtFailure();
   }
 
   protected focusAtFault(fault: CanReplayFault): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     this.replaySync.focusAtFault(fault);
   }
 
@@ -1335,7 +1370,7 @@ export class CanPage {
   }
 
   protected resumeFollow(): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     this.querySync.resumeFollow();
   }
 
@@ -1344,16 +1379,17 @@ export class CanPage {
   }
 
   protected returnToLiveTail(): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     this.querySync.returnToLiveTail();
   }
 
   protected clearBuffer(): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     this.querySync.clearBuffer();
   }
 
   protected clearFilters(): void {
+    this.cancelPendingJ1939Switch();
     this.busFilter.set('');
     this.dataFilter.set('');
     this.formatFilter.set('all');
@@ -1365,15 +1401,17 @@ export class CanPage {
   }
 
   protected loadEarlier(): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.loadEarlier(this.hiddenEarlierCount());
   }
 
   protected loadNewer(): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.loadNewer();
   }
 
   protected jumpToBucketMs(targetMs: number): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     this.querySync.jumpToBucketMs(targetMs);
   }
 
@@ -1394,7 +1432,7 @@ export class CanPage {
   }
 
   protected selectFrame(frame: CanFrame): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     this.querySync.clearJ1939Detail();
     this.selection.set({ kind: 'trace-frame', frame });
     if (this.isReplay()) {
@@ -1406,7 +1444,7 @@ export class CanPage {
   }
 
   protected selectLatestRow(row: CanLatestRow): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     this.querySync.clearJ1939Detail();
     this.selection.set({
       kind: 'latest-row',
@@ -1433,7 +1471,7 @@ export class CanPage {
     options: { fromFocus?: boolean } = {},
   ): void {
     if (!options.fromFocus) {
-      this.pendingJ1939Switch.set(null);
+      this.cancelPendingJ1939Switch();
     }
     this.querySync.recordSelectedJ1939Detail(msg);
     this.selection.set({ kind: 'j1939-message', message: msg });
@@ -1445,7 +1483,7 @@ export class CanPage {
   }
 
   protected jumpToRawConstituentFrame(cf: CanJ1939ConstituentFrame): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     const raw = cf.frame;
     const rawFrame = queryItemToCanFrame(raw);
     const commitBuckets = this.querySync.beginRawConstituentJump();
@@ -1484,12 +1522,116 @@ export class CanPage {
   }
 
   protected closeInspector(): void {
-    this.pendingJ1939Switch.set(null);
+    this.cancelPendingJ1939Switch();
     if (this.isReplay()) {
       this.replaySync.retireCurrentFocus();
     }
     this.selection.set(null);
     this.querySync.clearJ1939Detail();
+  }
+
+  private abortJ1939SwitchResolve(): void {
+    this.j1939SwitchResolveGen += 1;
+    if (this.j1939SwitchResolveAbort !== null) {
+      this.j1939SwitchResolveAbort.abort();
+      this.j1939SwitchResolveAbort = null;
+    }
+  }
+
+  private cancelPendingJ1939Switch(): void {
+    this.abortJ1939SwitchResolve();
+    this.pendingJ1939Switch.set(null);
+  }
+
+  /**
+   * 複数の並行 J1939 TP 転送（または単一 TP 転送の中間 `seq`）が候補になった際、
+   * 既存の J1939 詳細 API の構成フレーム `seq` 列から所属転送を一意に確定する。
+   * 待機中に行選択・モード切替・Run/リプレイ切替が起きた場合は遅延応答を破棄する。
+   */
+  private async resolveAmbiguousJ1939Switch(
+    runId: string | null,
+    atMs: number,
+    preference: CanJ1939SwitchPreference,
+    candidates: readonly CanJ1939MessageItem[],
+  ): Promise<void> {
+    this.abortJ1939SwitchResolve();
+    const rawSeq = preference.seq;
+    if (
+      runId === null ||
+      rawSeq === undefined ||
+      !Number.isFinite(rawSeq) ||
+      candidates.length === 0 ||
+      typeof this.guiClient.getCanJ1939MessageDetail !== 'function'
+    ) {
+      return;
+    }
+
+    const gen = this.j1939SwitchResolveGen;
+    const expectedSourceKey = untracked(() => this.activeSourceKey());
+    const expectedFocusReqSeq = untracked(() => this.replaySync.focusRequestSeq());
+    const expectedCriteriaKey = untracked(() => this.searchCriteriaKey());
+    const ac = new AbortController();
+    this.j1939SwitchResolveAbort = ac;
+
+    const isStillCurrent = (): boolean =>
+      !ac.signal.aborted &&
+      this.j1939SwitchResolveGen === gen &&
+      untracked(() => this.activeSourceKey()) === expectedSourceKey &&
+      untracked(() => this.replaySync.focusRequestSeq()) === expectedFocusReqSeq &&
+      untracked(() => this.searchCriteriaKey()) === expectedCriteriaKey &&
+      untracked(() => this.queryState().runId) === runId &&
+      untracked(() => this.useReconstructedJ1939()) &&
+      untracked(() => this.mode()) === 'j1939' &&
+      untracked(() => this.viewKind()) === 'trace' &&
+      untracked(() => !this.queryState().j1939Loading && !this.j1939SearchPending()) &&
+      untracked(() => this.selection()) === null;
+
+    const constituentSeqsByMessageSeq = new Map<number, ReadonlySet<number>>();
+    const batchSize = 8;
+    try {
+      for (let start = 0; start < candidates.length; start += batchSize) {
+        if (!isStillCurrent()) return;
+        const batch = candidates.slice(start, start + batchSize);
+        const settled = await Promise.allSettled(
+          batch.map((cand) =>
+            this.guiClient.getCanJ1939MessageDetail(runId, cand.seq, { signal: ac.signal }),
+          ),
+        );
+        if (!isStillCurrent()) return;
+        for (let i = 0; i < batch.length; i++) {
+          const result = settled[i];
+          if (result.status === 'fulfilled' && result.value.found) {
+            constituentSeqsByMessageSeq.set(
+              batch[i].seq,
+              new Set(result.value.frames.map((cf) => cf.frame.seq)),
+            );
+          }
+        }
+      }
+
+      if (!isStillCurrent()) return;
+      const currentMsgs = untracked(() => this.renderedJ1939Messages());
+      const matchedIdx = findJ1939MessageIndexForSwitch(
+        currentMsgs,
+        atMs,
+        preference,
+        {
+          hasOlder: untracked(() => this.hasServerOlder()),
+          hasNewer: untracked(() => this.hasServerNewer()),
+          maxDistanceMs: FOCUS_NEAREST_MAX_DISTANCE_MS,
+        },
+        constituentSeqsByMessageSeq,
+      );
+      if (matchedIdx === null) return;
+      const matched = currentMsgs[matchedIdx];
+      this.j1939SwitchResolveAbort = null;
+      this.selectJ1939Message(matched);
+      this.traceScroll.requestJ1939SeqScroll(matched.seq);
+    } finally {
+      if (this.j1939SwitchResolveAbort === ac) {
+        this.j1939SwitchResolveAbort = null;
+      }
+    }
   }
 
   protected onRowKeydown(event: KeyboardEvent, frame: CanFrame): void {

@@ -75,6 +75,12 @@ export interface CanJ1939SwitchPreference {
   readonly isTpFrame?: boolean;
 }
 
+/** Raw CAN インスペクターから再構成済み J1939 タブへ切り替えた際の候補解決結果。 */
+export type CanJ1939SwitchResolution =
+  | { readonly kind: 'matched'; readonly index: number }
+  | { readonly kind: 'ambiguous'; readonly candidateIndices: readonly number[] }
+  | { readonly kind: 'none' };
+
 const HEX_DIGITS_RE = /^(?:0[xX])?([0-9a-fA-F]+)$/;
 
 function normalizeHexQuery(input: string): string | null {
@@ -452,14 +458,20 @@ export function findNearestJ1939MessageMatch(
 
 /**
  * Raw CAN インスペクターから再構成済み J1939 タブへ切り替えた際に、元の 29-bit フレームに
- * 対応する再構成済み J1939 メッセージのインデックスを求める。
+ * 対応する再構成済み J1939 メッセージ候補を解決する。
  *
- * 1. 同一バス上で `first_seq <= seq <= last_seq` を満たす構成フレーム一致を最優先する
- *    （単一フレーム・マルチパケット TP の双方を時刻タイや複数バス混在でも一意に特定）。
- * 2. 一致しない場合（モックや seq 体系差など）は同一バス内の `targetMs` 最寄り行から
- *    PGN・SA・DA・TP 時間範囲の一致度でタイブレークする。別バスへは誤フォールバックしない。
+ * 1. 同一バス上で `first_seq <= seq <= last_seq` を満たす候補を集める。
+ *    - `first_seq === seq` または `last_seq === seq` が 1 件に一意一致すれば即確定する
+ *      （単一フレーム・RTS/BAM 開始・EOMA/最終 DT など）。
+ *    - 複数転送が重複する区間やマルチパケットの中間 `seq` は `ambiguous` を返し、
+ *      呼び出し元が詳細 API の構成フレーム `seq` で所属転送を確定できるようにする
+ *      （CTS/EndOfMsgACK は SA/DA が反転するため、Raw SA/DA スコアで推測しない）。
+ * 2. TP フレームで `seq` がどの候補の `[first_seq, last_seq]` にも入らない場合は
+ *    別転送への誤選択を防ぐため `none` を返す。
+ * 3. 非 TP フレームで `seq` 一致がない場合（モックや seq 体系差など）は同一バス内の
+ *    `targetMs` 最寄り行から PGN・SA・DA の一致度でタイブレークする。別バスへは誤フォールバックしない。
  */
-export function findJ1939MessageIndexForSwitch(
+export function resolveJ1939MessageForSwitch(
   messages: readonly CanJ1939MessageItem[],
   targetMs: number | null,
   preference: CanJ1939SwitchPreference,
@@ -468,59 +480,44 @@ export function findJ1939MessageIndexForSwitch(
     readonly hasNewer?: boolean;
     readonly maxDistanceMs?: number;
   },
-): number | null {
-  if (messages.length === 0) return null;
-
-  const scoreMessage = (msg: CanJ1939MessageItem): number => {
-    let score = 0;
-    if (preference.seq !== undefined && msg.seq === preference.seq) score += 8;
-    if (preference.isTpFrame) {
-      if (msg.transport !== 'single') score += 4;
-      if (
-        targetMs !== null &&
-        Number.isFinite(targetMs) &&
-        Number.isFinite(msg.started_at_ms) &&
-        Number.isFinite(msg.at_ms) &&
-        msg.started_at_ms <= targetMs + 1e-9 &&
-        targetMs <= msg.at_ms + 1e-9
-      ) {
-        score += 4;
-      }
-    } else if (preference.pgn != null && msg.pgn === preference.pgn) {
-      score += 4;
-    }
-    if (preference.sa != null && msg.sa === preference.sa) score += 2;
-    if (preference.da != null && msg.da === preference.da) score += 1;
-    return score;
-  };
+): CanJ1939SwitchResolution {
+  if (messages.length === 0) return { kind: 'none' };
 
   if (preference.seq !== undefined && Number.isFinite(preference.seq)) {
-    let bestSeqIdx = -1;
-    let bestSeqScore = -1;
-    let bestSeqDiff = Number.POSITIVE_INFINITY;
+    const rawSeq = preference.seq;
+    const seqCandidates: number[] = [];
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
       if (msg.network !== preference.network) continue;
-      if (preference.seq < msg.first_seq || preference.seq > msg.last_seq) continue;
-      const score = scoreMessage(msg);
-      const diff =
-        targetMs !== null && Number.isFinite(targetMs) && Number.isFinite(msg.at_ms)
-          ? Math.abs(msg.at_ms - targetMs)
-          : 0;
+      if (rawSeq < msg.first_seq || rawSeq > msg.last_seq) continue;
       if (
-        bestSeqIdx < 0 ||
-        score > bestSeqScore ||
-        (score === bestSeqScore && diff < bestSeqDiff - 1e-9)
+        preference.isTpFrame === false &&
+        msg.transport !== 'single' &&
+        msg.first_seq < rawSeq &&
+        rawSeq < msg.last_seq
       ) {
-        bestSeqIdx = i;
-        bestSeqScore = score;
-        bestSeqDiff = diff;
+        continue;
       }
+      seqCandidates.push(i);
     }
-    if (bestSeqIdx >= 0) return bestSeqIdx;
+    if (seqCandidates.length > 0) {
+      const endpointMatches = seqCandidates.filter(
+        (i) => messages[i].first_seq === rawSeq || messages[i].last_seq === rawSeq,
+      );
+      if (endpointMatches.length === 1) {
+        return { kind: 'matched', index: endpointMatches[0] };
+      }
+      if (endpointMatches.length > 1) {
+        return { kind: 'ambiguous', candidateIndices: endpointMatches };
+      }
+      return { kind: 'ambiguous', candidateIndices: seqCandidates };
+    }
+    if (preference.isTpFrame === true) {
+      return { kind: 'none' };
+    }
   }
 
-  if (targetMs === null || !Number.isFinite(targetMs)) return null;
+  if (targetMs === null || !Number.isFinite(targetMs)) return { kind: 'none' };
   if (bounds?.hasOlder || bounds?.hasNewer) {
     let firstAtMs: number | null = null;
     let lastAtMs: number | null = null;
@@ -537,12 +534,33 @@ export function findJ1939MessageIndexForSwitch(
       }
     }
     if (bounds.hasOlder && firstAtMs !== null && targetMs < firstAtMs - 1e-9) {
-      return null;
+      return { kind: 'none' };
     }
     if (bounds.hasNewer && lastAtMs !== null && targetMs > lastAtMs + 1e-9) {
-      return null;
+      return { kind: 'none' };
     }
   }
+
+  const scoreMessage = (msg: CanJ1939MessageItem): number => {
+    let score = 0;
+    if (preference.seq !== undefined && msg.seq === preference.seq) score += 8;
+    if (preference.isTpFrame) {
+      if (msg.transport !== 'single') score += 4;
+      if (
+        Number.isFinite(msg.started_at_ms) &&
+        Number.isFinite(msg.at_ms) &&
+        msg.started_at_ms <= targetMs + 1e-9 &&
+        targetMs <= msg.at_ms + 1e-9
+      ) {
+        score += 4;
+      }
+    } else if (preference.pgn != null && msg.pgn === preference.pgn) {
+      score += 4;
+    }
+    if (preference.sa != null && msg.sa === preference.sa) score += 2;
+    if (preference.da != null && msg.da === preference.da) score += 1;
+    return score;
+  };
 
   let bestIdx = -1;
   let bestDiff = Number.POSITIVE_INFINITY;
@@ -550,6 +568,7 @@ export function findJ1939MessageIndexForSwitch(
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (msg.network !== preference.network) continue;
+    if (preference.isTpFrame === false && msg.transport !== 'single') continue;
     const at = msg.at_ms;
     if (!Number.isFinite(at)) continue;
     const diff =
@@ -566,13 +585,47 @@ export function findJ1939MessageIndexForSwitch(
       bestIdx = i;
     }
   }
-  if (bestIdx < 0) return null;
+  if (bestIdx < 0) return { kind: 'none' };
   if (
     bounds?.maxDistanceMs !== undefined &&
     Number.isFinite(bounds.maxDistanceMs) &&
     bestDiff > bounds.maxDistanceMs + 1e-9
   ) {
-    return null;
+    return { kind: 'none' };
   }
-  return bestIdx;
+  return { kind: 'matched', index: bestIdx };
+}
+
+/**
+ * Raw CAN インスペクターから再構成済み J1939 タブへ切り替えた際に、元の 29-bit フレームに
+ * 対応する再構成済み J1939 メッセージのインデックスを求める。
+ *
+ * 複数転送の `[first_seq, last_seq]` が重複する場合は `constituentSeqsByMessageSeq`（詳細 API の
+ * 構成フレーム `seq` 集合）で一意に所属するメッセージのみを返し、確定できない場合は `null` を返す。
+ */
+export function findJ1939MessageIndexForSwitch(
+  messages: readonly CanJ1939MessageItem[],
+  targetMs: number | null,
+  preference: CanJ1939SwitchPreference,
+  bounds?: {
+    readonly hasOlder?: boolean;
+    readonly hasNewer?: boolean;
+    readonly maxDistanceMs?: number;
+  },
+  constituentSeqsByMessageSeq?: ReadonlyMap<number, ReadonlySet<number>>,
+): number | null {
+  const resolution = resolveJ1939MessageForSwitch(messages, targetMs, preference, bounds);
+  if (resolution.kind === 'matched') return resolution.index;
+  if (resolution.kind === 'none') return null;
+
+  const rawSeq = preference.seq;
+  if (constituentSeqsByMessageSeq !== undefined) {
+    if (rawSeq === undefined || !Number.isFinite(rawSeq)) return null;
+    const owners = resolution.candidateIndices.filter(
+      (idx) => constituentSeqsByMessageSeq.get(messages[idx].seq)?.has(rawSeq) === true,
+    );
+    return owners.length === 1 ? owners[0] : null;
+  }
+
+  return resolution.candidateIndices.length === 1 ? resolution.candidateIndices[0] : null;
 }

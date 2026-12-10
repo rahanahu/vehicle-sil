@@ -18,6 +18,7 @@ import {
   matchesJ1939MessageDataOrText,
   matchesJ1939Pgn,
   matchesRawCanId,
+  resolveJ1939MessageForSwitch,
 } from './can-search';
 
 function baseCriteria(overrides: Partial<CanSearchCriteria> = {}): CanSearchCriteria {
@@ -589,6 +590,180 @@ describe('can-search', () => {
           isTpFrame: true,
         }),
       ).toBe(1);
+    });
+
+    it('disambiguates concurrent opposite-direction RTS/CTS transfers by constituent frame seq without SA/DA guessing', () => {
+      // Transfer A: 0x10 -> 0x21, PGN 0xFECE, constituent frames [1, 3, 5, 7, 9]
+      const transferA = makeJ1939Message({
+        seq: 1,
+        first_seq: 1,
+        last_seq: 9,
+        started_at_ns: 10_000_000,
+        started_at_ms: 10,
+        at_ns: 16_000_000,
+        at_ms: 16,
+        ack_at_ns: 18_000_000,
+        ack_at_ms: 18,
+        network: 'CAN1',
+        transport: 'rts_cts',
+        pgn: 0xfece,
+        pgn_hex: '0xFECE',
+        sa: 0x10,
+        sa_hex: '0x10',
+        da: 0x21,
+        da_hex: '0x21',
+        da_kind: 'specific',
+        length: 14,
+        expected_length: 14,
+        packets_expected: 2,
+        packets_received: 2,
+        frame_count: 5,
+      });
+      // Transfer B: 0x21 -> 0x10, PGN 0xFED0, constituent frames [2, 4, 6, 8, 10]
+      const transferB = makeJ1939Message({
+        seq: 2,
+        first_seq: 2,
+        last_seq: 10,
+        started_at_ns: 11_000_000,
+        started_at_ms: 11,
+        at_ns: 17_000_000,
+        at_ms: 17,
+        ack_at_ns: 19_000_000,
+        ack_at_ms: 19,
+        network: 'CAN1',
+        transport: 'rts_cts',
+        pgn: 0xfed0,
+        pgn_hex: '0xFED0',
+        sa: 0x21,
+        sa_hex: '0x21',
+        da: 0x10,
+        da_hex: '0x10',
+        da_kind: 'specific',
+        length: 14,
+        expected_length: 14,
+        packets_expected: 2,
+        packets_received: 2,
+        frame_count: 5,
+      });
+      const messages = [transferA, transferB];
+      const details = new Map<number, ReadonlySet<number>>([
+        [1, new Set([1, 3, 5, 7, 9])],
+        [2, new Set([2, 4, 6, 8, 10])],
+      ]);
+
+      const rawFrames = [
+        { seq: 1, atMs: 10, pgn: 0xec00, sa: 0x10, da: 0x21, expected: 0, direct: true },
+        { seq: 2, atMs: 11, pgn: 0xec00, sa: 0x21, da: 0x10, expected: 1, direct: true },
+        { seq: 3, atMs: 12, pgn: 0xec00, sa: 0x21, da: 0x10, expected: 0, direct: false }, // A CTS (reversed SA/DA)
+        { seq: 4, atMs: 13, pgn: 0xec00, sa: 0x10, da: 0x21, expected: 1, direct: false }, // B CTS (reversed SA/DA)
+        { seq: 5, atMs: 14, pgn: 0xeb00, sa: 0x10, da: 0x21, expected: 0, direct: false },
+        { seq: 6, atMs: 15, pgn: 0xeb00, sa: 0x21, da: 0x10, expected: 1, direct: false },
+        { seq: 7, atMs: 16, pgn: 0xeb00, sa: 0x10, da: 0x21, expected: 0, direct: false },
+        { seq: 8, atMs: 17, pgn: 0xeb00, sa: 0x21, da: 0x10, expected: 1, direct: false },
+        { seq: 9, atMs: 18, pgn: 0xec00, sa: 0x21, da: 0x10, expected: 0, direct: true }, // A EOMA (reversed SA/DA)
+        { seq: 10, atMs: 19, pgn: 0xec00, sa: 0x10, da: 0x21, expected: 1, direct: true }, // B EOMA (reversed SA/DA)
+      ];
+
+      for (const rf of rawFrames) {
+        const pref = {
+          network: 'CAN1',
+          seq: rf.seq,
+          pgn: rf.pgn,
+          sa: rf.sa,
+          da: rf.da,
+          isTpFrame: true,
+        };
+        const resolution = resolveJ1939MessageForSwitch(messages, rf.atMs, pref, {
+          maxDistanceMs: 250,
+        });
+        if (rf.direct) {
+          expect(resolution).toEqual({ kind: 'matched', index: rf.expected });
+          expect(findJ1939MessageIndexForSwitch(messages, rf.atMs, pref)).toBe(rf.expected);
+        } else {
+          expect(resolution).toEqual({ kind: 'ambiguous', candidateIndices: [0, 1] });
+          // Without constituent frame details, never guess by SA/DA
+          expect(findJ1939MessageIndexForSwitch(messages, rf.atMs, pref)).toBeNull();
+        }
+        expect(findJ1939MessageIndexForSwitch(messages, rf.atMs, pref, undefined, details)).toBe(
+          rf.expected,
+        );
+      }
+
+      // Unresolvable ownership (evicted/missing constituent frames or conflicting claims) -> null
+      const emptyDetails = new Map<number, ReadonlySet<number>>([
+        [1, new Set()],
+        [2, new Set()],
+      ]);
+      expect(
+        findJ1939MessageIndexForSwitch(
+          messages,
+          12,
+          { network: 'CAN1', seq: 3, pgn: 0xec00, sa: 0x21, da: 0x10, isTpFrame: true },
+          undefined,
+          emptyDetails,
+        ),
+      ).toBeNull();
+
+      // Filtered view with only Transfer A present: B's CTS (#4) and B's EOMA (#10) must never select A
+      const detailAOnly = new Map<number, ReadonlySet<number>>([[1, new Set([1, 3, 5, 7, 9])]]);
+      expect(
+        findJ1939MessageIndexForSwitch(
+          [transferA],
+          13,
+          { network: 'CAN1', seq: 4, pgn: 0xec00, sa: 0x10, da: 0x21, isTpFrame: true },
+          { maxDistanceMs: 250 },
+          detailAOnly,
+        ),
+      ).toBeNull();
+      expect(
+        resolveJ1939MessageForSwitch(
+          [transferA],
+          19,
+          { network: 'CAN1', seq: 10, pgn: 0xec00, sa: 0x10, da: 0x21, isTpFrame: true },
+          { maxDistanceMs: 250 },
+        ),
+      ).toEqual({ kind: 'none' });
+
+      // Non-TP single-frame message interleaved inside Transfer A [1..9]
+      const interleavedSingle = makeJ1939Message({
+        seq: 4,
+        first_seq: 4,
+        last_seq: 4,
+        at_ns: 13_000_000,
+        at_ms: 13,
+        started_at_ns: 13_000_000,
+        started_at_ms: 13,
+        network: 'CAN1',
+        transport: 'single',
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0x00,
+        sa_hex: '0x00',
+        da: null,
+        da_hex: null,
+        da_kind: 'none',
+      });
+      const nonTpPref = {
+        network: 'CAN1',
+        seq: 4,
+        pgn: 0xf004,
+        sa: 0x00,
+        da: null,
+        isTpFrame: false,
+      };
+      // Unfiltered: matches the single-frame message directly without needing detail disambiguation
+      expect(
+        resolveJ1939MessageForSwitch([transferA, interleavedSingle], 13, nonTpPref, {
+          maxDistanceMs: 250,
+        }),
+      ).toEqual({ kind: 'matched', index: 1 });
+      // Filtered to Transfer A only: non-TP frame must NEVER match multi-packet Transfer A
+      expect(
+        resolveJ1939MessageForSwitch([transferA], 13, nonTpPref, { maxDistanceMs: 250 }),
+      ).toEqual({ kind: 'none' });
+      expect(
+        findJ1939MessageIndexForSwitch([transferA], 13, nonTpPref, { maxDistanceMs: 250 }),
+      ).toBeNull();
     });
   });
 });
