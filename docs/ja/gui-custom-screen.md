@@ -48,6 +48,8 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | ライブラリの型にない、ランチャーの結果のキーを読む | 「[ランチャーの結果を読む](#ランチャーの結果を読む)」 |
 | ライブラリが代行しないルール | 「[画面を作るときのルール](#画面を作るときのルール)」 |
 | 画面なしで API を使う方法 | 「[画面のないツールから使う](#画面のないツールから使う)」 |
+| 既存のローカルタイムラインファイルをブラウザで開く | 起動中の GUI サーバーの `/timeline/`（`--web` 時も利用可）を開き、**ファイルを開く** で読み込む（「[自分の画面に時間の軸を置く](#自分の画面に時間の軸を置く)」） |
+| SDK からライブまたは保持済み CAN・J1939 履歴を照会する | `createCanQueryController()` および `front.low.queryCanFrames()`・`queryCanJ1939Messages()`（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollerfrontlowquerycanframes)） |
 | 操作の `reason.code`・`caution.code` と `--time-policy` | 「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」 |
 
 ### ライブラリを入手する
@@ -100,7 +102,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 
 - ページの読み込みかどうかは、`Sec-Fetch-Mode: navigate`、それを送らないブラウザでは `Accept` に `text/html` があるかで判定します。
 - 拡張子のないファイルは、あっても配信しません。
-- ルートの直下の `api/`、`ws`、`panels/`、`timeline/`、`vsil/` はサーバー自身のものなので、画面のパスに使えません。
+- ルートの直下の `api/`、`ws`、`panels/`、`timeline/`、`vsil/`、`can-exports/` はサーバー自身の組み込みルートなので、画面のパスに使えません（これらの組み込みルートは `--web` で独自画面を配信するときも利用でき、`/timeline/` から既存のローカル `.timeline.json` を開くこともできます）。
 
 **キャッシュと Service Worker**: 画面のファイルには `Cache-Control: no-cache` を付けます（ブラウザは毎回確認するので、ビルドし直したらページを読み込み直せば新しいものが表示されます）。Service Worker は登録できません（`Service-Worker: script` の付いたリクエストは 404）。登録した Service Worker は、後で同じポートで起動したサーバーでも古い画面を表示し、その画面が新しいトークンを受け取ってしまうためです。
 
@@ -167,7 +169,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 画面を作っている間は、自分の開発サーバー（Vite など。保存すると画面が更新される）で画面を配信し、API（`api/` と `ws`）だけを GUI サーバーへ転送します。GUI サーバーは `--dev-origin` で、開発サーバーからのリクエスト（開発サーバーの `Host` と `Origin`）も受け付けます。開発サーバーは `127.0.0.1` で待ち受けさせます（`--dev-origin` は `http://127.0.0.1:<port>` の形だけです）。
 
 ```js
-// vite.config.js
+// vite.config.js（'@vehicle-sil/gui-client/vite' の `vehicleSilViteProxy()` を使うこともできます）
 const gui = 'http://127.0.0.1:8765'; // GUI サーバーの --port
 export default {
   server: {
@@ -177,6 +179,9 @@ export default {
     proxy: {
       '/api/': { target: gui },
       '/vsil/': { target: gui }, // only for a screen that loads the library and the parts from the server
+      '/timeline/': { target: gui },
+      '/panels/': { target: gui },
+      '/can-exports/': { target: gui },
       '^/ws$': { target: gui, ws: true },
     },
   },
@@ -301,6 +306,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 | クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。DOM がある環境で `<vehicle-sil-timeline>` を定義し、ヘッドレス解析関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`availabilityAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`diffTimelines`、`earliestDivergenceMs`、`isWallClockVariable`、`WALL_CLOCK_VARIABLES`、`TIMELINE_MESSAGES` と要素・イベント・モデル型を export します） |
 | リポジトリ | `build/gui-timeline/vehicle-sil-timeline.js` と `.d.ts`（`npm --prefix gui/web run bundle:timeline` で生成）。最小のページは `build/gui-timeline/example.html` |
 
+- **既存のローカルタイムラインファイルを開く**: `vehicle-sil-gui` が起動中であれば（`--web` 配信時も含む）、ブラウザで `http://127.0.0.1:<port>/timeline/` を直接開き、**ファイルを開く**（またはドラッグ＆ドロップ、**基準と比較…**）で保存済みの `.timeline.json` をトークンなしで閲覧できます。
 - GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timelineUrl` / `session.timelineUrl`）で、`await front.timeline()` で JSON を直接取得することもできます。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が認証付きクライアント（`client.timeline()`）でタイムライン JSON を取得して内部の `<vehicle-sil-timeline>` の `data`（と `hidden`）に設定し、`client.timelineUrl` が `null` になると進行中の取得を中断して `data = null` で解放します。`<vehicle-sil-timeline>` が未定義のときは `data-timeline="missing-element"` を付けて 1 回だけコンソール警告を出します（定義されると `shown` へ自動更新）。ほかの属性は自分で決められます。
 - トークン: 要素は、プロパティの `token`、なければ GUI の画面がタブに持つトークン（ライブラリの `takeToken` がそこに置きます）を、`Authorization: Bearer` で送ります。トークンがないとサーバーは 401 を返し、要素がそう言います。
 - `src` は、ページと同じサーバー（同じ出どころ）を指す必要があります。要素は転送をたどりません（トークンとヘッダーを別のアドレスへ送らないため）。転送されたときは、そう言います。ほかの所のファイルは、自分で取得して `data` に渡します。
@@ -567,7 +573,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 | [gui.md](gui.md) | GUI サーバーの起動と設定、起動引数、セキュリティ、時間の操作、シナリオ、ECU の変数 |
 | [gui-screens.md](gui-screens.md) | サンプルの画面（「実行」「変数」「ネットワークの設計」「CAN」）、ダッシュボードのファイル、カスタムパネル |
 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) | 画面のテンプレートから、変数を 1 つ表示する画面を作る手順 |
-| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、17 部品、5 フレームワーク） |
+| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、18 部品、5 フレームワーク） |
 | [gui-client-low-level.md](gui-client-low-level.md) | 低水準 `createClient()` API、公開エクスポート全一覧、`variables.bind()`、ライフサイクル |
 | [gui/protocol/README.md](../../gui/protocol/README.ja.md) | サーバーの HTTP と WebSocket の API |
 | [examples/gui_starter/README.md](../../examples/gui_starter/README.ja.md) | 画面のテンプレートの使い方 |

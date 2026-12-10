@@ -43,7 +43,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 
 時間の軸のページは、時間の軸のファイルを図にします。ブラウザの GUI から始めたシナリオの実行なら、「シナリオ」のカードのリンク「時間の軸」で開きます。GUI サーバーが実行の時間の軸を記録し、ページを GUI と同じ言語で配ります（[gui.md](gui.md#シナリオの実行の時間の軸) の「シナリオの実行の時間の軸」）。
 
-`--timeline` で自分で書いたファイルには、vehicle-sil のリポジトリの `build/gui-timeline/timeline.html`（`npm --prefix gui/web run bundle:timeline` または `npm --prefix gui/web run build` で生成）、またはビルド済みの道具の圧縮ファイルの `python/vehicle_sil_gui/timeline/timeline.html` を使います。ブラウザで開き（ローカルのファイルとして開いてかまいません。隣に `vehicle-sil-timeline.js` と `page.js` が要ります）、時間の軸のファイルをページに落とすか、**Open a file**（日本語では **ファイルを開く**。ボタンなので、キーボードでも押せます）で選びます。ページはファイルをブラウザの中で読み、どこにも送りません。
+`--timeline` で書き出した既存の `.timeline.json` を見るには、`vehicle-sil-gui` がすでに起動していれば（サンプルの画面でも `--web` の独自画面でも）、ブラウザで `http://127.0.0.1:<port>/timeline/` を直接開き（ローカルファイルの読み込みにはトークン不要）、ファイルをページに落とすか **ファイルを開く**（英語では **Open a file**。基準比較には **基準と比較…**）で選べます。`vehicle-sil-gui` を起動していないときは、vehicle-sil のリポジトリの `build/gui-timeline/timeline.html`（`npm --prefix gui/web run bundle:timeline` または `npm --prefix gui/web run build` で生成）、またはビルド済みの道具の圧縮ファイルの `python/vehicle_sil_gui/timeline/timeline.html` をローカルファイルとしてブラウザで開き（隣に `vehicle-sil-timeline.js` と `page.js` が要ります）、同様にドロップまたは **ファイルを開く**（ボタンなのでキーボードでも押せます）で選びます。ページはファイルをブラウザの中で読み、どこにも送りません。
 
 - シナリオが失敗していれば、ページは失敗の所を開きます。失敗した手順とその時刻、ランチャーの文、成り立たなかった条件とそのとき見た値、書き込みの失敗なら、その時刻の書き込みのうち ECU に入ったもの、入らなかったもの、入ったかどうかを言う結果がないもの（不明）を出します。
 - 図には、手順の段と、変数ごとの段があります。入力（送った値と、条件が読む入力なら見た値）、その後にほかの変数です。帯は、条件が許す値の範囲です（緑は成り立った、赤は成り立たなかった、灰はその条件では決まらなかった手順）。送った値のうち、ECU に入らなかったものは赤の破線、入ったかどうか不明なものはオレンジの点線で描き、どちらも変数がとった値としては描きません。図の上をドラッグすると拡大し、ダブルクリックで実行の全体に戻ります。

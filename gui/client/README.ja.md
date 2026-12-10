@@ -314,28 +314,94 @@ try {
 
 ### 5. ライブポーリング周期の調整と複数変数の同期購読（`watchVariables`、`periodMs`、`batchMs`）
 
-既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。`batchMs` を省略した接続（`--web` 画面での `await connect()` を含む）では、より短い周期（`{ periodMs: 20 }`）の watch を開くと WebSocket バッチ間隔も自動で短縮し、watch を閉じると 100 ms に戻ります。複数変数を 1 フレーム 1 スナップショットでティアリングなく受け取るには `watchVariables()` を使います:
+既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。`batchMs` を省略した接続（`--web` 画面での `await connect()` を含む）では、より短い周期（`{ periodMs: 20 }`）の watch を開くと WebSocket バッチ間隔も自動で短縮し、watch を閉じると 100 ms に戻ります。複数変数を 1 フレーム 1 スナップショットでティアリングなく受け取りつつ、変数スナップショットが変わる前の Run 状態遷移（`ended` -> 次の Run の `starting` 等）でも即座に表示を切り替えるには、**`watchVariables()` と `client.status.subscribe()` の両方**を購読して、**初回サンプル待ち**・**実行中（live）**・**一時停止中（paused）**・**古い値（stale: ECU 切断時などのキャッシュ値）**・**終了済み Run の最終値**・**サンプルなし終了**・**次の Run** を区別します（`status.run_id` は内部形式を仮定しない不透明な文字列として扱い、連続する Run で先頭部分が一致し得るため先頭だけを切り詰めずフル ID で比較・表示してください）:
 
 ```ts
-import { connect, watchVariables } from '@vehicle-sil/gui-client';
+import { connect, watchVariables, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // batchMs を省略すると、下の watch が有効な間だけ自動で 20 ms バッチへ短縮される
 const client = await connect();
 
-const stop = watchVariables(
-  client,
-  {
-    speed: 'Engine.engine.speed',
-    throttle: 'Engine.engine.throttle',
-  },
-  ({ sim_ms, paused, values, views }) => {
-    if (values.speed !== null) {
-      console.log(sim_ms, paused, views.speed.text, views.speed.unit, values.throttle);
+const SIGNALS = {
+  speed: 'Engine.engine.speed',
+  throttle: 'Engine.engine.throttle',
+} as const;
+
+let latestSnap: VariableGroupSnapshot<typeof SIGNALS> | null = null;
+const seenRuns: string[] = [];
+let lastLine = '';
+
+function render(): void {
+  if (!latestSnap) return;
+  const status = client.status.get();
+  const runId = status.run_id;
+  if (runId !== null && seenRuns.at(-1) !== runId) {
+    seenRuns.push(runId);
+  }
+  const isNextRun =
+    seenRuns.length > 1 || (seenRuns.length >= 1 && status.run === 'starting' && runId === null);
+
+  const { sim_ms, paused, values, views } = latestSnap;
+  const speedView = views.speed;
+  const condition = speedView.condition;
+  const runLabel = runId ?? 'no-run'; // 不透明な run_id をそのまま表示する（先頭切り詰め不可）
+  const speedText = speedView.text
+    ? speedView.unit
+      ? `${speedView.text} ${speedView.unit}`
+      : speedView.text
+    : '—';
+
+  let line: string;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    const label = isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (status.run === 'ended' || status.run === 'crashed' || condition.kind === 'ended') {
+    if (speedView.text) {
+      const label = status.run === 'crashed' ? 'クラッシュ直前の値' : '終了済み Run の最終値';
+      line = `[${runLabel}] ${label}: ${speedText}`;
+    } else {
+      const label =
+        status.run === 'crashed' ? 'クラッシュ（サンプルなし）' : '終了（サンプルなし）';
+      line = `[${runLabel}] ${label}: —`;
     }
+  } else if (condition.kind === 'waiting') {
+    const label = isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (condition.kind === 'stale') {
+    line = `[${runLabel}] 古い値 (${condition.why}) (${sim_ms ?? '—'} ms): ${speedText}`;
+  } else if (condition.kind === 'paused' || (paused && Boolean(speedView.text))) {
+    line = `[${runLabel}] 一時停止中 (${sim_ms ?? '—'} ms): ${speedText}`;
+  } else if (condition.kind === 'live') {
+    const label = isNextRun ? '実行中（次の Run）' : '実行中';
+    line = `[${runLabel}] ${label} (${sim_ms ?? '—'} ms): ${speedText} (throttle=${String(values.throttle)})`;
+  } else if (status.run === 'none') {
+    line = `[${runLabel}] 未実行: —`;
+  } else {
+    line = `[${runLabel}] ${status.run} (${condition.kind}): —`;
+  }
+
+  if (line === lastLine) return;
+  lastLine = line;
+  console.log(line);
+}
+
+// watchVariables と client.status の両方を購読する（ended -> 次の Run の starting では
+// 変数スナップショットが変わる前に client.status が先行して変化するため）
+const stopWatch = watchVariables(
+  client,
+  SIGNALS,
+  (snap) => {
+    latestSnap = snap;
+    render();
   },
   { periodMs: 20 },
 );
-// stop() を呼ぶと購読が解除され、既定の 100 ms バッチへ自動的に戻る
+const stopStatus = client.status.subscribe(render);
+const stop = (): void => {
+  stopStatus();
+  stopWatch();
+};
+// stop() を呼ぶと両方の購読が解除され、既定の 100 ms バッチへ自動的に戻る
 ```
 
 ### 6. モーメンタリ UI ボタン（`true -> false`）と `paused` / `running` 状態の扱い
@@ -375,6 +441,44 @@ async function pulseWhilePaused(stepMs: number): Promise<void> {
   await off.applied();
 }
 ```
+
+### 7. ライブおよび保持済み CAN・J1939 履歴の照会（`createCanQueryController`、`front.low.queryCanFrames`）
+
+CAN 記録を有効にした実行（`record_can: true`。実行中は C++ `CanRingLog`、終了後は併設 `.canlog` サイドカーに保持）では、`front.low` から生 CAN フレーム・ID 別最新値・バケット・再構成済み J1939 メッセージを直接照会できるほか、`createCanQueryController()` でライブ表示とスクロールバックをまとめて管理できます:
+
+```ts
+import { connect, createCanQueryController } from '@vehicle-sil/gui-client';
+
+const front = await connect();
+const runId = front.status.get().run_id;
+if (runId) {
+  // ライブ CanRingLog または保持済み .canlog に対する単発 REST 履歴照会
+  const summary = await front.low.getCanSummary(runId);
+  const page = await front.low.queryCanFrames(runId, { limit: 100 });
+  const j1939 = await front.low.queryCanJ1939Messages(runId, { limit: 50 });
+  const latest = await front.low.getCanLatest(runId);
+  console.log(
+    summary.retention.retained_frames,
+    page.items.length,
+    j1939.items.length,
+    latest.entries.length,
+  );
+
+  // ライブ＋スクロールバック状態管理コントローラー（/can と同じモデル）
+  const canQuery = createCanQueryController(front.low, { liveFeed: front.low.can });
+  canQuery.setRun(runId);
+  await canQuery.refreshSummary();
+  await canQuery.queryLatest({}, { pageSize: 200 });
+  const stop = canQuery.subscribe((state) => {
+    console.log(state.mode, state.frames.length, state.j1939Mode);
+  });
+  // アンマウント時に解放: stop(); canQuery.dispose();
+  stop();
+  canQuery.dispose();
+}
+```
+
+インライン行デコードとライブ一括デコードをリビジョン管理付き LRU キャッシュで統一する場合は `createCanRowDecodeCache()` を併用します（`front.low.getCanBuckets(runId, params?)` および `front.low.getCanJ1939MessageDetail(runId, seq)` も上の API 概要を参照してください）。
 
 ## 部品（custom element）
 
@@ -618,6 +722,7 @@ import {
   createFront,
   watchVariables,
   type Front,
+  type FrontStatus,
   type VariableGroupSnapshot,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/react';
@@ -633,6 +738,32 @@ const LABELS: Record<string, string> = {
   [SIGNALS.throttle]: 'スロットル',
 };
 
+function describeSampleState(
+  status: FrontStatus,
+  snap: VariableGroupSnapshot<typeof SIGNALS> | null,
+  isNextRun: boolean,
+): string {
+  const speedView = snap?.views.speed;
+  const condition = speedView?.condition;
+  const kind = condition?.kind;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    return isNextRun ? '次の Run を開始中（初回サンプル待ち）' : '初回サンプル待ち';
+  }
+  if (status.run === 'ended' || status.run === 'crashed' || kind === 'ended') {
+    if (!speedView?.text) {
+      return status.run === 'crashed' ? 'クラッシュ（サンプルなし）' : '終了（サンプルなし）';
+    }
+    return status.run === 'crashed' ? 'クラッシュ直前の値' : '終了済み Run の最終値';
+  }
+  if (kind === 'waiting') {
+    return isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
+  }
+  if (condition?.kind === 'stale') return `古い値 (${condition.why})`;
+  if (kind === 'paused' || (Boolean(snap?.paused) && Boolean(speedView?.text))) return '一時停止中';
+  if (kind === 'live') return isNextRun ? '実行中（次の Run）' : '実行中';
+  return status.run === 'none' ? '未実行' : status.run;
+}
+
 // vehicle-sil-gui が配信するブラウザ画面では createFront() が baseUrl と takeToken(window) を自動補完する。
 export function LiveAndTimelineBench() {
   const [front] = useState<Front>(() => createFront({ watchPeriodMs: 20 }));
@@ -640,6 +771,7 @@ export function LiveAndTimelineBench() {
   const timelineUrl = useSyncExternalStore(front.timelineUrl.subscribe, front.timelineUrl.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
   const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+  const [runHistory, setRunHistory] = useState<string[]>([]);
 
   useEffect(() => {
     front.low.connect();
@@ -650,6 +782,12 @@ export function LiveAndTimelineBench() {
       front.close();
     };
   }, [front]);
+
+  useEffect(() => {
+    const id = status.run_id;
+    if (!id) return;
+    setRunHistory((prev) => (prev.at(-1) === id ? prev : [...prev, id]));
+  }, [status.run_id]);
 
   useEffect(() => {
     if (!timelineUrl) {
@@ -664,16 +802,31 @@ export function LiveAndTimelineBench() {
     return () => ac.abort();
   }, [front, timelineUrl]);
 
+  const isNextRun =
+    runHistory.length > 1 ||
+    (runHistory.length >= 1 &&
+      (status.run_id === null ? status.run === 'starting' : status.run_id !== runHistory[0]));
+  const speedView = snap?.views.speed;
+  const waitingForSample =
+    status.run === 'starting' ||
+    status.run === 'waiting' ||
+    speedView?.condition.kind === 'waiting';
+  const speedText =
+    !waitingForSample && speedView?.text
+      ? `${speedView.text}${speedView.unit ? ` ${speedView.unit}` : ''}`
+      : '—';
+  const sampleState = describeSampleState(status, snap, isNextRun);
   const throttleStatus = snap?.views.throttle.write_status;
   const queuedThrottle = throttleStatus?.kind === 'queued' ? throttleStatus.value : null;
 
   return (
     <section>
       <p>
-        Run {status.run_id ?? '—'} ({status.run}) · 回転数: {snap?.views.speed.text ?? '—'}{' '}
-        {snap?.views.speed.unit}
+        {/* 不透明な status.run_id は先頭切り詰めせずそのまま表示する。 */}
+        Run <code>{status.run_id ?? '—'}</code>（{sampleState}） · 回転数: {speedText}
         {queuedThrottle !== null ? ` · キュー待ちスロットル: ${String(queuedThrottle)}` : ''}
       </p>
+      {!waitingForSample && speedView?.note && <p>{speedView.note}</p>}
       <button
         type="button"
         disabled={!snap?.views.throttle.can_write}

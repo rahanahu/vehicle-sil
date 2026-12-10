@@ -55,10 +55,21 @@ test('the example dashboard file: its layout, and its panel shows the engine spe
     await expect(widget(page, 'Dashboard', 'dashboard.engine_speed')).toContainText(
       'Speed on the dashboard',
     );
-    // 持ち込みのパネル: 渡された client で回転数を watch して出す（スロットル 20 % で 1200 rpm）
+    // 持ち込みのパネル: definePanel 経由で回転数を購読して出す（スロットル 20 % で 1200 rpm）
     const panel = page.locator('[data-panel="rpm-bar"]');
     await expect(panel).toContainText('Engine speed (panel)');
     await expect(panel.getByTestId('panel-problem')).toHaveCount(0);
+    await expect(panel.getByTestId('rpm-bar-value')).toHaveText('1200 / 4000', {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(panel.locator('rpm-bar > style[data-vsil-panel-style]')).toHaveCount(1);
+    // Run 中に ↻ で再読み込みしてもエラー・DOM 重複なく表示が継続する
+    await panel.getByTestId('panel-reload').click();
+    await expect(panel.getByTestId('panel-reload')).toBeEnabled({ timeout: RUN_TIMEOUT });
+    await expect(panel.getByTestId('panel-problem')).toHaveCount(0);
+    await expect(panel.locator('rpm-bar > style[data-vsil-panel-style]')).toHaveCount(1);
+    await expect(panel.locator('rpm-bar meter')).toHaveCount(1);
+    await expect(panel.locator('rpm-bar output')).toHaveCount(1);
     await expect(panel.getByTestId('rpm-bar-value')).toHaveText('1200 / 4000', {
       timeout: RUN_TIMEOUT,
     });

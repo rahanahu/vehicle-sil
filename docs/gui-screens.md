@@ -117,6 +117,7 @@ Open **CAN monitor** from the navigation bar (or click **Open CAN monitor** on t
 ### Latest values (`Latest Values`)
 
 - **Authoritative per-ID rows and explicit scope**: aggregates frames by `(network, extended, id)` in first-seen order, keeping every row at a stable position even when multiple buses share CAN IDs. On `CanRingLog`-backed live runs (`ring_log_backed: true`), completed runs, and server-hosted timeline replays (`?timeline=api/timeline/<run_id>`), **Latest Values** queries `GET api/runs/<run_id>/can/latest` across the entire retained C++ `CanRingLog` / `.canlog` sidecar rather than only the 4,000-frame live WebSocket tail, and displays an explicit scope badge (`Scope: Full retained ring`, `Scope: Retained ring window (evicted)`, `Scope: Live stream tail (max 4,000 frames)` for external attach or non-ring fallback, or `Scope: Inline timeline frames only` for browser-loaded `.timeline.json` files without `.canlog`).
+- **SDK entry for custom screens and scripts**: to query live `CanRingLog` or retained `.canlog` CAN/J1939 history from your own UI or script without hand-writing REST pagination, use `createCanQueryController()` (plus `createCanRowDecodeCache()`) or `front.low.getCanSummary()`, `queryCanFrames()`, `getCanBuckets()`, `getCanLatest()`, `queryCanJ1939Messages()`, and `getCanJ1939MessageDetail()` (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-frontlowquerycanframes)).
 - **Change highlights, rates, and virtual-time stale status**: highlights bytes whose value changed since the previous frame (or were added by DLC / CAN FD payload growth) and marks DLC changes (`prev_dlc`), alongside RX `Count`, recent `Interval (ms)`, `Last time (ms)`, and status (`Changed`, `Active`, `Stale`). Staleness compares elapsed virtual time against `max(lastIntervalMs * 3, 500 ms)` and freezes while simulation time or UI follow is paused so healthy IDs never falsely appear stale while paused. Clicking a row opens the inspector with previous payload hex, changed-byte count, DLC-changed status, RX count, and latest interval.
 
 ### Signal decoding (`Signal definitions`)
@@ -462,7 +463,7 @@ Each item has exactly one of `variable`, `panel` and `auto`. Unknown keys, value
 
 A feature of the sample screens (used from dashboard files).
 
-You can place widgets that you wrote yourself on the dashboard. A panel is an ES module that defines a custom element. Put it in `panels/` next to the configuration file and list it under `panels:` in the dashboard file (only listed modules are loaded). For an example, see [examples/ecu_main/panels/rpm-bar.js](../examples/ecu_main/panels/rpm-bar.js) (plain JavaScript; shows the engine speed as a bar).
+You can place widgets that you wrote yourself on the dashboard. A panel is an ES module that defines a custom element. Put it in `panels/` next to the configuration file and list it under `panels:` in the dashboard file (only listed modules are loaded). For a working example using `definePanel`, see [examples/ecu_main/panels/rpm-bar.js](../examples/ecu_main/panels/rpm-bar.js) (zero-build JavaScript showing engine speed as a bar).
 
 The screen loads all the modules in `panels:`, then creates an element with the name in `panel:`, sets the following properties, and inserts it into the page (they are usable in `connectedCallback`).
 
@@ -474,9 +475,57 @@ The screen loads all the modules in `panels:`, then creates an element with the 
 | `variables` | The item's `variables` (`[{peer, name}]`) |
 
 - **Hot-reload-safe registration (`definePanel` / `mountPanel`) and `↻` button**: register custom panels with `definePanel(tag, impl)` from `@vehicle-sil/gui-client/panel` (or `/vsil/vehicle-sil-gui-client.mjs`; standalone type definitions are served at `/vsil/panel.d.ts`). Clicking the **`↻`** button in a panel's header re-imports its module(s) from the same origin with a cache-busting query (`/panels/<key>/<path>?v=<n>`, preserving CSP `script-src 'self'`), tears down the old instance, and mounts the updated panel. `definePanel` also passes enriched `PanelVariableHandle` handles (`enumLabel`, `items`, `lastWriteProblem`, and Promise-returning `write()`). If a legacy panel uses raw `customElements.define(tag, ...)` and throws `NotSupportedError` on reload, the panel frame catches it cleanly without breaking sibling widgets and shows an actionable message recommending `definePanel`.
-- TypeScript custom panels can import `type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'` (or reference `/vsil/panel.d.ts`) to type `{ client, front, options, variables }`.
-- The panel can use `front` (for example `front.variable(ref)`) or `client` (`client.variables.watch(...)`, `client.variables.write(...)`) without importing anything itself.
-- When the element leaves the page (the screen changed, the section was collapsed, the filter hid it), `close()` the watch in `disconnectedCallback`.
+- **Safe DOM handling with `styles` and minimal working example**: when you pass `styles` to `definePanel` / `mountPanel`, the SDK prepends `<style data-vsil-panel-style>` into `ctx.host`. Always append a dedicated container (`ctx.host.append(root)`) and update children inside `root` (`root.replaceChildren(...)`) instead of calling `ctx.host.replaceChildren(...)`, which would wipe the injected stylesheet. Bind DOM event listeners with `{ signal: ctx.signal }` and subscribe through `PanelVariableHandle` so hot-reloading never duplicates listeners, subscriptions, or writes:
+
+  ```js
+  /**
+   * @typedef {import('/vsil/panel.d.ts').PanelContext<{ step?: number }>} StepPanelContext
+   * @typedef {import('/vsil/panel.d.ts').PanelVariableSnapshot} PanelVariableSnapshot
+   */
+  import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+
+  definePanel('step-panel', {
+    styles: 'step-panel .body { display: flex; gap: 0.5rem; align-items: center; }',
+    /** @param {StepPanelContext} ctx */
+    mount(ctx) {
+      const handle = ctx.variable(0);
+      const root = document.createElement('div');
+      root.className = 'body';
+      ctx.host.append(root); // Keep <style data-vsil-panel-style> intact on ctx.host.
+      if (!handle) {
+        root.textContent = 'No variable bound';
+        return;
+      }
+      const valueEl = document.createElement('output');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '+10';
+      root.replaceChildren(valueEl, button);
+
+      /** @param {PanelVariableSnapshot} snap */
+      const render = (snap) => {
+        // snap.view.availability is narrowed to 'unknown' | 'active' | 'inactive'.
+        root.dataset.availability = snap.view.availability;
+        valueEl.textContent = snap.text ? `${snap.text} ${snap.unit}`.trim() : '—';
+        button.disabled = !snap.canWrite || snap.writing;
+      };
+      render(handle.get());
+      handle.subscribe(render, { periodMs: 100 }); // Auto-cleaned on unmount/reload.
+      button.addEventListener(
+        'click',
+        () => {
+          const next = (typeof handle.value === 'number' ? handle.value : 0) + (ctx.options.step ?? 10);
+          void handle.write(next).catch(() => undefined);
+        },
+        { signal: ctx.signal },
+      );
+    },
+  });
+  ```
+
+- TypeScript custom panels can import `type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'`. Zero-build JavaScript panels can run local `tsc --noEmit --checkJs` against `/vsil/panel.d.ts` by mapping both `/vsil/panel.d.ts` and `/vsil/vehicle-sil-gui-client.mjs` to `./tools/current/client/panel.d.ts` in `tsconfig.json` (see the ready-to-use `tsconfig.json` example at the top of `panel.d.ts`).
+- The panel can also use `front` (for example `front.variable(ref)`) or `client` (`client.variables.watch(...)`, `client.variables.write(...)`) directly without importing anything.
+- When using `definePanel` / `mountPanel`, `PanelVariableHandle.subscribe()` and `ctx.signal` are cleaned up automatically when the element leaves the page or reloads; raw custom elements using `client.variables.watch(...)` directly must `close()` the watch in `disconnectedCallback`.
 - If a module cannot be loaded, no element named in `panel:` is defined, or the element cannot be created, the reason appears in that place (the other widgets are drawn).
 - If a panel of the same name from another configuration file was loaded earlier, this file's module fails to define it, and the earlier definition is used. A notice appears in that place in that case too (reload the page to draw it with this file's modules).
 - Errors inside a panel appear in the console of the browser's developer tools.

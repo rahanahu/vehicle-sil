@@ -162,3 +162,15 @@ def test_exception_handler_suppresses_disconnect_tracebacks_to_debug_and_delegat
         assert len(seen_other) == 3
     finally:
         loop.close()
+
+
+def test_web_help_documents_builtin_routes_and_custom_screen_guide(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "docs/gui-custom-screen.md" in help_text
+    for route in ("/api/", "/ws", "/vsil/", "/timeline/", "/panels/", "/can-exports/"):
+        assert route in help_text, f"expected {route} in --help output"
