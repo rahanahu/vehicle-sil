@@ -1,3 +1,4 @@
+import { settle } from '../testing/elements-harness';
 import type { VehicleSilTimelineContract } from '../../../timeline/vehicle-sil-timeline';
 import { fakeFront, viewOf } from './fake-front';
 import './index';
@@ -7,8 +8,6 @@ import type {
   WriteOutcome,
   WriteQueuedInfo,
 } from './index';
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const toCamel = (attr: string): string =>
   attr.replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());

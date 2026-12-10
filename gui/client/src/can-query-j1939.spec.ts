@@ -1,7 +1,7 @@
 import { CanFrame, CanSnapshot } from './can';
 import { createCanRowDecodeCache } from './can-decode-cache';
 import { CanQueryClient, createCanQueryController } from './can-query';
-import { makeQueryItem, makeRetention } from './can-query-test-helpers';
+import { makeJ1939MessagesResp, makeQueryItem, makeRetention } from './can-query-test-helpers';
 import { createClient } from './client';
 import { HttpError, HttpRequest, HttpTransport } from './http';
 import {
@@ -81,20 +81,10 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       ...overrides,
     });
 
-    const sampleMessagesResp: CanJ1939MessagesResponse = {
-      retention: makeRetention(),
-      networks: ['CAN1'],
-      items: [makeJ1939Msg(10, 40)],
-      has_more: false,
-      scan_limited: false,
-      cursor_at_ns: null,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-      skipped_non_j1939_frames: 2,
-    };
+    const sampleMessagesResp: CanJ1939MessagesResponse = makeJ1939MessagesResp(
+      [makeJ1939Msg(10, 40)],
+      { skipped_non_j1939_frames: 2 },
+    );
     const sampleDetailResp: CanJ1939MessageDetailResponse = {
       retention: makeRetention(),
       networks: ['CAN1'],
@@ -194,37 +184,23 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
           if (scanLimitedOnce && params.before_at_ns === undefined) {
             scanLimitedOnce = false;
             // Hop 1 returns 1 item + scan_limited cursor at (50ms, seq 20)
-            return {
-              retention: makeRetention(),
-              networks: ['CAN1'],
-              items: [allMsgs[4]],
+            return makeJ1939MessagesResp([allMsgs[4]], {
               has_more: true,
               scan_limited: true,
               cursor_at_ns: allMsgs[4].at_ns,
               cursor_seq: allMsgs[4].seq,
-              scanned_chunks: 1,
-              skipped_chunks: 0,
               total_chunks_in_range: 3,
-              requested_evicted: false,
               skipped_non_j1939_frames: 1,
-            };
+            });
           }
           const slice = eligible.slice(-limit);
           const hasMore = eligible.length > slice.length;
-          return {
-            retention: makeRetention(),
-            networks: ['CAN1'],
-            items: slice,
+          return makeJ1939MessagesResp(slice, {
             has_more: hasMore,
-            scan_limited: false,
             cursor_at_ns: hasMore && slice.length > 0 ? slice[0].at_ns : null,
             cursor_seq: hasMore && slice.length > 0 ? slice[0].seq : null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
             total_chunks_in_range: 3,
-            requested_evicted: false,
-            skipped_non_j1939_frames: 0,
-          };
+          });
         }
         const eligible = allMsgs.filter((m) => {
           if (params.from_ms !== undefined && m.at_ms < params.from_ms) return false;
@@ -238,20 +214,12 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
         });
         const slice = eligible.slice(0, limit);
         const hasMore = eligible.length > slice.length;
-        return {
-          retention: makeRetention(),
-          networks: ['CAN1'],
-          items: slice,
+        return makeJ1939MessagesResp(slice, {
           has_more: hasMore,
-          scan_limited: false,
           cursor_at_ns: hasMore && slice.length > 0 ? slice[slice.length - 1].at_ns : null,
           cursor_seq: hasMore && slice.length > 0 ? slice[slice.length - 1].seq : null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
           total_chunks_in_range: 3,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 0,
-        };
+        });
       },
       async getCanJ1939MessageDetail(_runId, seq) {
         return { ...sampleDetailResp, message: makeJ1939Msg(seq, 30) };
@@ -611,20 +579,12 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
           );
           const slice = eligible.slice(-limit);
           const hasMore = eligible.length > slice.length;
-          return {
-            retention: makeRetention(),
-            networks: ['CAN1'],
-            items: slice,
+          return makeJ1939MessagesResp(slice, {
             has_more: hasMore,
-            scan_limited: false,
             cursor_at_ns: hasMore && slice.length > 0 ? slice[0].at_ns : null,
             cursor_seq: hasMore && slice.length > 0 ? slice[0].seq : null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
             total_chunks_in_range: 2,
-            requested_evicted: false,
-            skipped_non_j1939_frames: 0,
-          };
+          });
         }
         const eligible = allMsgs.filter((m) =>
           params.after_at_ns !== undefined && params.after_seq !== undefined
@@ -634,20 +594,12 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
         );
         const slice = eligible.slice(0, limit);
         const hasMore = eligible.length > slice.length;
-        return {
-          retention: makeRetention(),
-          networks: ['CAN1'],
-          items: slice,
+        return makeJ1939MessagesResp(slice, {
           has_more: hasMore,
-          scan_limited: false,
           cursor_at_ns: hasMore && slice.length > 0 ? slice[slice.length - 1].at_ns : null,
           cursor_seq: hasMore && slice.length > 0 ? slice[slice.length - 1].seq : null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
           total_chunks_in_range: 2,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 0,
-        };
+        });
       },
     };
 
@@ -710,20 +662,13 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       async queryCanJ1939Messages() {
         stalledCalls += 1;
         // Hop 1 returns (20ms, 8); hop 2 returns (20ms, 8) (stalled) -> loop must break on hop 2
-        return {
-          retention: makeRetention(),
-          networks: ['CAN1'],
-          items: stalledCalls === 1 ? [makeSameTsMsg(8, 20)] : [],
+        return makeJ1939MessagesResp(stalledCalls === 1 ? [makeSameTsMsg(8, 20)] : [], {
           has_more: true,
           scan_limited: true,
           cursor_at_ns: 20_000_000,
           cursor_seq: stalledCalls === 1 ? 8 : 9,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
           total_chunks_in_range: 4,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 0,
-        };
+        });
       },
     };
     const guarded = createCanQueryController(stalledClient, { pageSize: 5, maxScanHops: 10 });
@@ -1261,53 +1206,47 @@ describe('CanQueryController effectiveTotalFrames, setJ1939LiveFollow (B-B2), an
         resolve: (v: CanJ1939MessagesResponse) => void;
         reject: (e: unknown) => void;
       }[] = [];
-      const makeResp = (seq: number): CanJ1939MessagesResponse => ({
-        retention: makeRetention({ total_frames: 10, retained_frames: 10, latest_seq: 10 }),
-        networks: ['J1939_CAN'],
-        items: [
+      const makeResp = (seq: number): CanJ1939MessagesResponse =>
+        makeJ1939MessagesResp(
+          [
+            {
+              seq,
+              first_seq: seq,
+              last_seq: seq,
+              at_ns: seq * 1_000_000,
+              at_ms: seq,
+              started_at_ns: seq * 1_000_000,
+              started_at_ms: seq,
+              ack_at_ns: null,
+              ack_at_ms: null,
+              network: 'J1939_CAN',
+              transport: 'single',
+              status: 'complete',
+              abort_reason: 0,
+              priority: 3,
+              pgn: 0xf004,
+              pgn_hex: '0xF004',
+              pdu1: false,
+              sa: 0,
+              sa_hex: '0x00',
+              da: null,
+              da_hex: null,
+              da_kind: 'none',
+              length: 8,
+              expected_length: 8,
+              packets_expected: 1,
+              packets_received: 1,
+              frame_count: 1,
+              retransmit_count: 0,
+              conflicting_packets: 0,
+              data: '0102030405060708',
+            },
+          ],
           {
-            seq,
-            first_seq: seq,
-            last_seq: seq,
-            at_ns: seq * 1_000_000,
-            at_ms: seq,
-            started_at_ns: seq * 1_000_000,
-            started_at_ms: seq,
-            ack_at_ns: null,
-            ack_at_ms: null,
-            network: 'J1939_CAN',
-            transport: 'single',
-            status: 'complete',
-            abort_reason: 0,
-            priority: 3,
-            pgn: 0xf004,
-            pgn_hex: '0xF004',
-            pdu1: false,
-            sa: 0,
-            sa_hex: '0x00',
-            da: null,
-            da_hex: null,
-            da_kind: 'none',
-            length: 8,
-            expected_length: 8,
-            packets_expected: 1,
-            packets_received: 1,
-            frame_count: 1,
-            retransmit_count: 0,
-            conflicting_packets: 0,
-            data: '0102030405060708',
+            retention: makeRetention({ total_frames: 10, retained_frames: 10, latest_seq: 10 }),
+            networks: ['J1939_CAN'],
           },
-        ],
-        has_more: false,
-        scan_limited: false,
-        cursor_at_ns: null,
-        cursor_seq: null,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 1,
-        requested_evicted: false,
-        skipped_non_j1939_frames: 0,
-      });
+        );
 
       const mockClient: CanQueryClient = {
         async getCanSummary() {

@@ -1,103 +1,32 @@
-import { BATCH_MS } from './connection';
 import { bindMomentary, createFront, createMomentary, type Front } from './index';
 import { fakeFront } from './elements/fake-front';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
-  alreadyRunning,
-  defaultRuntime,
-  launcherAllowed,
-  serverAllowed,
-} from './testing/front-harness';
+  RUNNING_STATE,
+  createStreamDeliver,
+  makeStateEventMsg,
+  makeSynced,
+  makeVarDef,
+  makeVarHello,
+  makeVarSession,
+  makeVariablesSummary,
+} from './testing/variables-harness';
 
-const SCHEMA = [
-  {
-    name: 'cab.horn',
-    type: 'bool',
-    role: 'input',
-    writable: true,
-    builtin: false,
-    availability: 'active',
-    unit: '',
-    min: null,
-    max: null,
-    step: null,
-    description: '',
-    enum: null,
-  },
-];
-
-const runningState = {
-  seq: 5,
-  rev: 5,
-  phase: 'running',
-  paused: false,
-  paused_at_ms: null,
-  holding: false,
-  speed: 1,
-  pacing: 'on-time',
-  stop: { requests: 0, by: null },
-  scenario: false,
-  allowed: launcherAllowed(),
-  outside: [],
-};
-
-const pausedState = {
-  ...runningState,
-  seq: 6,
-  rev: 6,
-  paused: true,
-  paused_at_ms: 100,
-};
-
-const hello = (runId = 1, launcherState: object = runningState) => ({
-  type: 'hello',
-  vehicle_sil_gui: 5,
-  version: '0.1.0',
-  instance: 'browser-test',
-  runtime: defaultRuntime,
-  allowed: serverAllowed(runId, alreadyRunning),
-  session: {
-    id: String(runId),
-    state: 'running',
-    launcher: {
-      mode: 'cold',
-      pid: runId,
-      running: true,
-      process_alive: true,
-      exit_code: null,
-      signal: null,
-      silent_s: null,
-    },
-    stop: 'none',
-    allowed: serverAllowed(runId, alreadyRunning),
-    timeline_url: null,
-    intent: {},
-    launcher_state: launcherState,
-    result: null,
-    variables: {
-      state: 'ready',
-      reason: null,
-      peers: [{ name: 'Cab', connected: true, variables: SCHEMA }],
-      peers_omitted: 0,
-      variables_omitted: 0,
-      operations: [],
-      operations_from_seq: 0,
-    },
-  },
-  replay: null,
-});
-
-const synced = (runId = 1) => ({ type: 'synced', run_id: String(runId), last_seq: null });
-
-const stateEvent = (launcherState: object, runId = 1) => ({
-  type: 'event',
-  run_id: String(runId),
-  event: {
-    event: 'state',
-    ...launcherState,
-  },
-});
+const SCHEMA = [makeVarDef('cab.horn', { type: 'bool' })];
+const runningState = RUNNING_STATE;
+const pausedState = { ...runningState, seq: 6, rev: 6, paused: true, paused_at_ms: 100 };
+const hello = (runId = 1, launcherState: object = runningState) =>
+  makeVarHello(
+    makeVarSession(runId, {
+      launcher_state: launcherState,
+      result: null,
+      variables: makeVariablesSummary([{ name: 'Cab', connected: true, variables: SCHEMA }]),
+    }),
+    { instance: 'browser-test' },
+  );
+const synced = (runId = 1) => makeSynced(runId);
+const stateEvent = (launcherState: object, runId = 1) => makeStateEventMsg(launcherState, runId);
 
 const flushMicrotasks = async () => {
   await Promise.resolve();
@@ -108,11 +37,10 @@ describe('bindMomentary (Chromium real DOM)', () => {
   let http: FakeHttp;
   let sockets: FakeWebSockets;
   let front: Front;
-  let nextStreamSeq = 1;
+  let deliver: (...messages: Record<string, unknown>[]) => Promise<void>;
 
   beforeEach(() => {
     vi.useFakeTimers();
-    nextStreamSeq = 1;
     http = new FakeHttp();
     sockets = new FakeWebSockets();
     front = createFront({
@@ -125,6 +53,7 @@ describe('bindMomentary (Chromium real DOM)', () => {
     });
     front.low.connect();
     sockets.last().open();
+    deliver = createStreamDeliver(() => sockets.last());
   });
 
   afterEach(() => {
@@ -133,18 +62,6 @@ describe('bindMomentary (Chromium real DOM)', () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
-
-  const deliver = async (...messages: Record<string, unknown>[]) => {
-    for (const message of messages) {
-      const t = message['type'];
-      if (t === 'hello' || t === 'synced' || t === 'event') {
-        sockets.last().send({ ...message, stream_seq: nextStreamSeq++ });
-      } else {
-        sockets.last().send(message);
-      }
-    }
-    await vi.advanceTimersByTimeAsync(BATCH_MS);
-  };
 
   it('handles PointerEvent left vs right/middle click, pointer capture, lostpointercapture, pointercancel, and contextmenu', async () => {
     await deliver(hello(1), synced(1));
