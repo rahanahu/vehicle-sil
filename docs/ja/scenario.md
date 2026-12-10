@@ -289,6 +289,7 @@ steps:
   - **4 状態の厳密な区別**: シナリオは (1) ECU が明示報告した `unknown`（`{ availability: unknown }` が合格）、(2) 報告機能なし（`VariableOptions::availability` 未設定、`ecu.connected` や `ecu.bus.<net>.*` などの組み込み変数、Wire v2 revision 0。`--describe` に `describe-availability` があれば照合時に `scenario-availability-unsupported` で拒否、なければ実行時に `not_reported` で即時失敗）、(3) 報告対応だが初回ステップ報告前（`Hello` の宣言初期値のみ到着。合格せず `no_sample_yet` で失敗）、(4) Control Peer 切断（`disconnected`。右辺の比較先変数だけが切断した場合は左辺の観測済み利用状態は保持）を厳密に区別します。
   - **書き込みと enum との非干渉**: `inactive` の変数にも `set`・`ramp`・`wave`・`dither`・`inputs` で通常どおり書き込めるため、利用状態の報告と入力への実挙動を独立した手順で検証できます。`active`（や `inactive`・`unknown`）という項目名を持つ `enum` 変数では、スカラー値や値演算子の右辺は enum 項目として解決され、`availability` キーだけが ECU の I/O 利用状態を判定します。
   - **`ramp`・`wave` の横の `expect`**: 窓 `[from_ms, to_ms]` 内で最初のステップ（値サンプルまたは状態報告）を観測した瞬間から直ちに `availability` を検査し、`no_sample_yet` や `mismatch` があれば即座に失敗させます。窓内にどちらも届かなかった場合は窓終端で `no_sample_in_window` により失敗します。
+  - **復旧直後の最初の `active` サンプルの確認**: `wait_until` 直後の `expect` や `within_ms` 付きの `expect` では、最初の `active` サイクルそのものに新しい値が出ていることは保証できません（[待つ手順と復旧直後（最初の active サンプル）の検査](#待つ手順と復旧直後最初の-active-サンプルの検査) および [examples/first_cycle_recovery](../../examples/first_cycle_recovery) を参照）。
 
 ### スキーマ
 
@@ -352,6 +353,39 @@ steps:
 ```
 
 controller のタイムステップは、設定ファイルに `time_step_ms` を書いたときはその値です。省略したときは、有効な ECU の周期と、指定されていれば停止時刻からランチャーが決めます。結果の `timing.time_step_ms` に表示し、速度やシナリオの有無では変わりません。計算方法とその制限は [simulation-run.md](simulation-run.md#タイムステップと-ecu-のステップ) の「タイムステップと ECU のステップ」を見てください。
+
+### 待つ手順と復旧直後（最初の active サンプル）の検査
+
+待つ手順（`wait_until`、`within_ms` つきの `expect`、`expect_can`）では、**条件成立時刻（`at_ms`）** と **次の手順の開始時刻（`end_ms`）** は別の時刻です。
+
+- `at_ms` は、条件が最初に成り立ったサンプル（または `observable_at` の CAN メッセージ）の仮想時刻 `t` です。
+- `end_ms` は `P + time_step_ms`（`P` は `t` より後の最初の controller ステップ）です。次の手順は `end_ms` から始まるため、待つ手順の直後に `expect` を書くと、`t` ではなく `P + time_step_ms` の時点を検査します。
+- `t` と `end_ms` の差（観測上の `+20 ms` など）を一般仕様として固定値扱いしないでください。`P + time_step_ms - t` は `time_step_ms` と controller ステップとの整合によって変わります（たとえば `time_step_ms: 10` で `t` がステップ境界上のときは `+20 ms`、上の `throttle_step.yaml` の `time_step_ms: 5` では `+10 ms` です）。
+
+通信途絶からの復旧（`inactive -> active`）で、**最初の** `active` サイクル `t` の時点から値が更新されていることを確かめたい場合、この差が重要になります。
+
+- **`wait_until` + 直後の `expect` は初回サイクルの古い値を見逃す**: `wait_until: { Receiver.receiver.oil_temp: { availability: active } }` は `t`（例: `810 ms`）で成立しますが、次の `expect` は `P + time_step_ms`（例: `830 ms`）で評価されるため、`810 ms` に古い値のまま `active` になり `820 ms` に遅れて更新された ECU でも合格します。
+- **`within_ms` の複合条件も見逃す**: `within_ms` つきの `expect: { Receiver.receiver.oil_temp: { availability: active, eq: 40 } }` は区間内の「どこかの 1 サンプル」で両方が成り立てば合格するため、`810 ms`（`active` だが古い `90`）を飛ばして `820 ms`（`active` かつ `40`）で合格します。
+
+目的に応じて、[examples/first_cycle_recovery](../../examples/first_cycle_recovery) に示す 2 つのパターンのどちらかを使います。
+
+1. **復旧時刻が既知の場合（固定の `at_ms`）**: 復旧フレームの到着時刻と ECU 周期から初回 `active` サイクルが決まる場合は、`wait_until` を使わず `within_ms` なしの固定時刻 `expect` で `availability` と値を同時に確認します。
+
+```yaml
+steps:
+  - at_ms: 800
+    set: { Sender.ecu.connected: true }
+  - at_ms: 810
+    expect: { Receiver.receiver.oil_temp: { availability: active, eq: 40 } }
+```
+
+2. **復旧時刻が可変の場合（保存した `--timeline`）**: `wait_until: { Receiver.receiver.oil_temp: { availability: active } }` を含むシナリオを `--timeline <file>` 付きで実行し、保存されたタイムラインの `series[].availability` から `inactive -> active` 遷移時刻 `t_active` を特定して、その同じ時刻の `Timeline.value_at()` を検査します（復旧未発生や値証明不能の場合は失敗させます）。
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario scenarios/variable_recovery_wait.yaml --timeline run.timeline.json
+PYTHONPATH=python python3 -S examples/first_cycle_recovery/check_first_active_sample.py \
+  run.timeline.json --var Receiver.receiver.oil_temp --expected 40
+```
 
 ### 終了時刻（`end_ms`）
 

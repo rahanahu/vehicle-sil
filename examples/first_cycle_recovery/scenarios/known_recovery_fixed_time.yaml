@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=../../../schema/scenario.schema.json
+# Pattern 1 (known recovery time): assert availability and value together at the exact
+# virtual timestamp of the first active cycle after recovery (810 ms), with no within_ms.
+vehicle_sil_scenario: 2
+name: first cycle after recovery (known time)
+params:
+  buggy_first_cycle: false
+steps:
+  - at_ms: 0
+    set:
+      Receiver.receiver.buggy_first_cycle: "${buggy_first_cycle}"
+      Sender.sender.oil_temp: 90
+  - at_ms: 100
+    expect: { Receiver.receiver.oil_temp: { availability: active, eq: 90 } }
+  - at_ms: 200
+    set: { Sender.ecu.connected: false }
+  - at_ms: 400
+    expect: { Receiver.receiver.oil_temp: { availability: inactive } }
+  - at_ms: 790
+    set: { Sender.sender.oil_temp: 40 }
+  - at_ms: 800
+    set: { Sender.ecu.connected: true }
+  - at_ms: 810
+    expect: { Receiver.receiver.oil_temp: { availability: active, eq: 40 } }

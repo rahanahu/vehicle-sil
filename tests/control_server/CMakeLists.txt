@@ -102,6 +102,12 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
     set_tests_properties(control_server.sim_time_unit PROPERTIES
       LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
       ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python")
+    add_test(NAME control_server.first_cycle_recovery_unit
+             COMMAND "${_control_python}" -S -m unittest -v test_first_cycle_recovery_unit
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(control_server.first_cycle_recovery_unit PROPERTIES
+      LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
+      ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python")
     add_test(NAME control_server.serve_unit
              COMMAND "${_control_python}" -m unittest -v test_serve_unit
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
