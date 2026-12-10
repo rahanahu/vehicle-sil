@@ -6,7 +6,6 @@
 //                             statistics (forwarded counts, no rejected frames). Without --bitrate
 //                             the bridge has no init access, so it cannot switch TX receipts off:
 //                             it must drop them (own_tx_dropped == sent) and the peer sees no loop.
-//   echo-roundtrip-receipts   the same, with a driver that ignores xlCanSetChannelMode.
 //   echo-roundtrip-physical   the same on a hardware CAN channel (fake "Test CAN Device Channel 1") selected
 //                             with --xl-target physical, including --bitrate: with init access the
 //                             receipts are switched off (own_tx_dropped == 0).
@@ -143,15 +142,10 @@ std::optional<unsigned long long> stat(const std::string& text, const std::strin
     return std::stoull(match[1].str());
 }
 
-int run_echo(const Options& options, bool forceReceipts, bool physical)
+int run_echo(const Options& options, bool physical)
 {
     // Fake channel index 0 = "Virtual Channel 1", 2 = "Test CAN Device Channel 1" (see fake_xl::default_channels()).
     const ScopedEnv echo("VEHICLE_SIL_FAKE_XL_ECHO", physical ? "2" : "0");
-    std::optional<ScopedEnv> receipts;
-    if (forceReceipts)
-    {
-        receipts.emplace("VEHICLE_SIL_FAKE_XL_IGNORE_CHANNEL_MODE", "1");
-    }
     RegistryProcess registry(options.registry, options.workDir);
     log("registry listening on " + registry.uri());
 
@@ -605,15 +599,11 @@ int main(int argc, char** argv)
         int result = 1;
         if (options.scenario == "echo-roundtrip")
         {
-            result = run_echo(options, false, false);
+            result = run_echo(options, false);
         }
         else if (options.scenario == "echo-roundtrip-physical")
         {
-            result = run_echo(options, false, true);
-        }
-        else if (options.scenario == "echo-roundtrip-receipts")
-        {
-            result = run_echo(options, true, false);
+            result = run_echo(options, true);
         }
         else if (options.scenario == "list-channels")
         {

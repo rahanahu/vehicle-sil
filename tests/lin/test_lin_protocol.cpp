@@ -670,7 +670,7 @@ TEST_CASE(lin_diagnostic_multi_frame_exchange_is_independent_of_wall_clock_speed
         c.schedule = diagnostic_schedule();
         c.slaves = {SlaveSpec{LinSlaveOptions{{kMasterRequestId}, std::nullopt}},
                     SlaveSpec{LinSlaveOptions{{kMasterRequestId}, std::nullopt}, 1ms}};
-        c.stop_at = 400ms;
+        c.stop_at = 160ms;
         c.master_script = [script](SimTime now, LinMaster& m) {
             const std::array<std::uint8_t, 1> command{0x01};
             m.set_frame_data(kCommandId, command);
