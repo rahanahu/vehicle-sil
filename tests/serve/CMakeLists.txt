@@ -55,7 +55,7 @@ set(_serve_common_env
 # Pure unit tests for tests/serve helpers were removed (serve_digest/serve_support are test-only).
 _vehicle_sil_scaled_ctest_timeout(_serve_long_timeout 600)
 
-# #1 (50 Run 1-ECU and 20 Run 10-ECU vt=0), #2 (Cold equivalence, protocols, faults, binary swap),
+# #1 (1-ECU and 10-ECU vt=0 repetitions), #2 (Cold equivalence, protocols, faults, binary swap),
 # #10 (fixed registry refusal, manual refusal, LIN repetitions), #11 (prepare/status/stop/force).
 # Split across 4 parallel CTest entries with isolated scratch directories; only the 10-ECU
 # repetition run reserves 2 slots under TSan.
@@ -117,6 +117,7 @@ set_tests_properties(serve.isolation_events PROPERTIES
 add_test(NAME serve.isolation_resources
          COMMAND "${_serve_python}" -m unittest -v
            test_serve_isolation.ServeIsolationAcceptanceTest.test_09_trace_refused_and_bounded_resources
+           test_serve_isolation.ServeIsolationAcceptanceTest.test_09b_fd_swap_same_count_rejected
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(serve.isolation_resources PROPERTIES
   LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 12

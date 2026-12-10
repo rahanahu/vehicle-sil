@@ -11,8 +11,10 @@ import signal
 import subprocess
 import time
 import unittest
+import unittest.mock
 
 import serve_fixtures as fx
+import serve_support
 from serve_digest import deterministic, differences, digest, first_time_ms, stream_problems
 from serve_support import (
     EXIT_CONTAMINATED,
@@ -416,6 +418,45 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                 f"fd swap {context}: {format_resources(after)} vs {format_resources(before)}\n"
                 f"{format_fd_diff(before, after, before_label=before_label, after_label=after_label)}",
             )
+
+    def test_09b_fd_swap_same_count_rejected(self) -> None:
+        """Guards #728: equal FD counts must still fail when fd_map targets or numbers swap."""
+        baseline = {
+            "fds": 3,
+            "threads": 4,
+            "descendants": 0,
+            "listen": 0,
+            "fd_map": {0: "pipe:[1]", 1: "pipe:[2]", 3: "socket:[100]"},
+        }
+        rebound = {**baseline, "fd_map": {0: "pipe:[1]", 1: "pipe:[2]", 3: "socket:[200]"}}
+        swapped_fd = {**baseline, "fd_map": {0: "pipe:[1]", 1: "pipe:[2]", 4: "socket:[200]"}}
+
+        with self.assertRaises(AssertionError) as cm_rebound:
+            self._assert_fds_match(baseline, rebound, context="at run 1", before_label="baseline", after_label="run_1")
+        self.assertIn("fd swap", str(cm_rebound.exception))
+        self.assertIn("rebound:", str(cm_rebound.exception))
+        self.assertIn("socket:[100] -> socket:[200]", str(cm_rebound.exception))
+
+        with self.assertRaises(AssertionError) as cm_swap:
+            self._assert_fds_match(baseline, swapped_fd, context="at run 2", before_label="baseline", after_label="run_2")
+        self.assertIn("fd swap", str(cm_swap.exception))
+        self.assertIn("added:", str(cm_swap.exception))
+        self.assertIn("removed:", str(cm_swap.exception))
+
+        # stable_resources and settled_resources must also check fd_map identity, not only fds count.
+        with unittest.mock.patch.object(
+            serve_support, "resources", side_effect=[baseline, rebound, swapped_fd, swapped_fd]
+        ) as mock_res:
+            stable = stable_resources(12345, timeout=1.0, poll_interval=0.0)
+        self.assertIsNotNone(stable)
+        self.assertTrue(stable.get("stable"))
+        self.assertEqual(stable["fd_map"], swapped_fd["fd_map"])
+        self.assertEqual(mock_res.call_count, 4)
+
+        with unittest.mock.patch.object(serve_support, "resources", side_effect=[rebound, baseline]) as mock_res:
+            settled = settled_resources(12345, baseline, timeout=1.0)
+        self.assertEqual(settled["fd_map"], baseline["fd_map"])
+        self.assertEqual(mock_res.call_count, 2)
 
     def test_09_trace_refused_and_bounded_resources(self) -> None:
         scratch = Scratch("iso_trace_res")
