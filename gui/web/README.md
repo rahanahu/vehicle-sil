@@ -191,7 +191,6 @@ The code in this directory uses only the wrapper's public API (the same way you 
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `app.spec.ts`                                    | Serving and routing                                                                                                                                     |
 | `run.spec.ts`                                    | The Run screen                                                                                                                                          |
-| `before-start.spec.ts`                           | Before the first step                                                                                                                                   |
 | `manual.spec.ts`                                 | Participants you start yourself                                                                                                                         |
 | `connect.spec.ts`                                | Connecting a network outside                                                                                                                            |
 | `scenario.spec.ts`                               | Scenarios                                                                                                                                               |
@@ -200,7 +199,7 @@ The code in this directory uses only the wrapper's public API (the same way you 
 | `layout.spec.ts`, `support/layout.ts`            | Layout                                                                                                                                                  |
 | `support/gui-server.ts`                          | Starting the GUI server                                                                                                                                 |
 | `support/run-page.ts`                            | Actions on the Run screen                                                                                                                               |
-| `variables.spec.ts`, `support/variables-page.ts` | The Variables screen                                                                                                                                    |
+| `variables.spec.ts`, `support/variables-page.ts` | The Variables screen (including before the first step)                                                                                                  |
 | `shots.spec.ts`                                  | Screenshots                                                                                                                                             |
 | `real/`                                          | Tests that run with the real launcher (`playwright.real.config.ts`)                                                                                     |
 |                                                  | `real/design.spec.ts` runs the Network design screen with the real launcher and an ECU that only answers `--describe` (`support/describe-only-ecu.mjs`) |
