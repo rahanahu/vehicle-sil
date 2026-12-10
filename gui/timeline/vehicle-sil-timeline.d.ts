@@ -679,10 +679,11 @@ export interface TimelineDocumentCanFrame {
   fd?: boolean;
 }
 
-/** Serialized drop counts inside a timeline fault entry (`null` when unmeasured). */
+/** Serialized drop counts inside a timeline fault entry (`measured: false` when unmeasured). */
 export interface TimelineDocumentFaultDropCounts {
-  tx_canceled?: number | null;
-  rx_suppressed?: number | null;
+  tx_canceled?: number;
+  rx_suppressed?: number;
+  measured?: boolean;
 }
 
 /** Serialized selective communication fault telemetry entry in a timeline document. */
@@ -699,7 +700,7 @@ export interface TimelineDocumentFault {
   effective_start_ms?: number | null;
   effective_end_ms?: number | null;
   end_reason?: string;
-  drop_counts?: TimelineDocumentFaultDropCounts | null;
+  drop_counts?: TimelineDocumentFaultDropCounts;
   matched_controllers?: number;
   [key: string]: unknown;
 }

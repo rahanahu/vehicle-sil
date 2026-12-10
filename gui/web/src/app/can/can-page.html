@@ -348,7 +348,9 @@
         <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-empty-recorded" i18n>
           CAN 記録は有効でしたが、記録された CAN フレームは 0 件です。
         </p>
-      } @else if (localSidecarUnread(); as sidecar) {
+      }
+
+      @if (localSidecarUnread(); as sidecar) {
         <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-local-sidecar">
           @if (sidecar.kind === 'empty') {
             <ng-container i18n="@@canBannerLocalSidecarEmpty">

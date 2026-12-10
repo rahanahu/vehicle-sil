@@ -2950,7 +2950,7 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
         self.assertEqual(diff["availability"]["items"][0]["first_divergence_ms"], 20.0)
 
     def test_ecu_gate_unmeasured_drop_counts_and_measured_zero_semantics(self) -> None:
-        ecu_gate_null = {
+        ecu_gate_unmeasured = {
             "index": 0,
             "placement": "ecu_gate",
             "network": "CAN0",
@@ -2962,11 +2962,17 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             "effective_start_ms": 2500.0,
             "effective_end_ms": 3500.0,
             "end_reason": "cleared",
-            "drop_counts": {"tx_canceled": None, "rx_suppressed": None},
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0, "measured": False},
             "matched_controllers": 1,
         }
-        ecu_gate_legacy = {**ecu_gate_null, "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0}}
-        ecu_gate_null_obj = {**ecu_gate_null, "drop_counts": None}
+        ecu_gate_legacy = {
+            **ecu_gate_unmeasured,
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0},
+        }
+        ecu_gate_measured_zero = {
+            **ecu_gate_unmeasured,
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0, "measured": True},
+        }
         sim_zero = {
             "index": 0,
             "placement": "can_bus_simulator",
@@ -2982,13 +2988,29 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0},
             "matched_controllers": 1,
         }
+        sim_fallback_unmeasured = {
+            **sim_zero,
+            "effective_start_ms": None,
+            "effective_end_ms": None,
+            "end_reason": "aborted",
+            "matched_controllers": 0,
+            "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0, "measured": False},
+        }
         sim_nonzero = {**sim_zero, "drop_counts": {"tx_canceled": 0, "rx_suppressed": 5}}
 
-        # 1. Explicit null, null drop_counts object, and legacy rc.1 {0, 0} ecu_gate all normalize to None
-        tl_new = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_null]))
+        # 1. Case (a) legacy ecu_gate 0/0 (no measured flag) and Case (c) explicit measured=False
+        #    (both ecu_gate and fallback can_bus_simulator) normalize to unmeasured (None, None),
+        #    serialize back with integer 0/0 + measured=False (v0.11.0-safe), and round-trip cleanly.
+        tl_new = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_unmeasured]))
         tl_legacy = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_legacy]))
-        tl_null_obj = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_null_obj]))
-        for label, tl in (("new", tl_new), ("legacy", tl_legacy), ("null_obj", tl_null_obj)):
+        tl_sim_unmeasured = Timeline.from_dict(
+            _minimal_timeline(recorded_to_ms=4000, faults=[sim_fallback_unmeasured])
+        )
+        for label, tl in (
+            ("explicit_unmeasured_gate", tl_new),
+            ("legacy_gate_zero", tl_legacy),
+            ("explicit_unmeasured_sim", tl_sim_unmeasured),
+        ):
             with self.subTest(case=label):
                 self.assertEqual(tl.faults[0]["drop_counts"], {"tx_canceled": None, "rx_suppressed": None})
                 s = tl.summary()["faults"]
@@ -2997,26 +3019,72 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
                 self.assertEqual(s["tx_canceled_unmeasured"], 1)
                 self.assertEqual(s["rx_suppressed_unmeasured"], 1)
                 self.assertEqual(s["unmeasured_drop_counts"], 1)
-                # Round-trip via to_dict preserves None
-                rt = Timeline.from_dict(tl.to_dict())
+                # to_dict emits format-3 integer drop_counts with measured=False and round-trips cleanly
+                dumped = tl.to_dict()
+                self.assertEqual(
+                    dumped["faults"][0]["drop_counts"],
+                    {"tx_canceled": 0, "rx_suppressed": 0, "measured": False},
+                )
+                rt = Timeline.from_dict(dumped)
                 self.assertEqual(rt.faults[0]["drop_counts"], {"tx_canceled": None, "rx_suppressed": None})
 
-        # Legacy rc.1 ecu_gate vs new null ecu_gate diffs as identical
+        # Legacy ecu_gate 0/0 vs new measured=False ecu_gate diffs as identical
         self.assertTrue(diff_timelines(tl_legacy, tl_new)["identical"])
 
-        # 2. Measured 0 for can_bus_simulator stays integer 0 (never None)
+        # 2. Case (b) Explicitly measured 0/0 (can_bus_simulator AND ecu_gate with measured=True)
+        #    stays integer 0 (never None) and preserves measured 0 across Timeline.from_dict(t.to_dict()).
         tl_sim0 = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[sim_zero]))
-        self.assertEqual(tl_sim0.faults[0]["drop_counts"], {"tx_canceled": 0, "rx_suppressed": 0})
-        s0 = tl_sim0.summary()["faults"]
-        self.assertEqual(s0["tx_canceled"], 0)
-        self.assertEqual(s0["rx_suppressed"], 0)
-        self.assertEqual(s0["tx_canceled_unmeasured"], 0)
-        self.assertEqual(s0["rx_suppressed_unmeasured"], 0)
-        self.assertEqual(s0["unmeasured_drop_counts"], 0)
+        tl_gate0 = Timeline.from_dict(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_measured_zero]))
+        for label, tl, expected_wire in (
+            ("sim_measured_zero", tl_sim0, {"tx_canceled": 0, "rx_suppressed": 0}),
+            ("gate_measured_zero", tl_gate0, {"tx_canceled": 0, "rx_suppressed": 0, "measured": True}),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(tl.faults[0]["drop_counts"], {"tx_canceled": 0, "rx_suppressed": 0})
+                s0 = tl.summary()["faults"]
+                self.assertEqual(s0["tx_canceled"], 0)
+                self.assertEqual(s0["rx_suppressed"], 0)
+                self.assertEqual(s0["tx_canceled_unmeasured"], 0)
+                self.assertEqual(s0["rx_suppressed_unmeasured"], 0)
+                self.assertEqual(s0["unmeasured_drop_counts"], 0)
+                dumped = tl.to_dict()
+                self.assertEqual(dumped["faults"][0]["drop_counts"], expected_wire)
+                rt = Timeline.from_dict(dumped)
+                self.assertEqual(rt.faults[0]["drop_counts"], {"tx_canceled": 0, "rx_suppressed": 0})
+
+        # Diff MUST distinguish measured 0/0 from unmeasured (same placement/window)
+        diff_measured_vs_unmeasured = diff_timelines(tl_gate0, tl_new)
+        self.assertFalse(diff_measured_vs_unmeasured["identical"])
+        self.assertEqual(diff_measured_vs_unmeasured["faults"]["total_before"], 1)
+        self.assertEqual(diff_measured_vs_unmeasured["faults"]["total_after"], 1)
+        self.assertEqual(
+            diff_measured_vs_unmeasured["faults"]["only_before"][0]["drop_counts"],
+            {"tx_canceled": 0, "rx_suppressed": 0},
+        )
+        self.assertEqual(
+            diff_measured_vs_unmeasured["faults"]["only_after"][0]["drop_counts"],
+            {"tx_canceled": None, "rx_suppressed": None},
+        )
+
+        # Invalid drop_counts shapes (nulls or non-boolean measured) are rejected strictly per format 3
+        for bad_label, bad_dc in (
+            ("null_object", None),
+            ("null_tx", {"tx_canceled": None, "rx_suppressed": 0}),
+            ("null_rx", {"tx_canceled": 0, "rx_suppressed": None}),
+            ("non_bool_measured", {"tx_canceled": 0, "rx_suppressed": 0, "measured": "false"}),
+        ):
+            with self.subTest(bad=bad_label):
+                with self.assertRaises(TimelineError):
+                    Timeline.from_dict(
+                        _minimal_timeline(
+                            recorded_to_ms=4000,
+                            faults=[{**ecu_gate_unmeasured, "drop_counts": bad_dc}],
+                        )
+                    )
 
         # 3. Mixed measurable (can_bus_simulator) + unmeasured (ecu_gate)
         tl_mixed = Timeline.from_dict(
-            _minimal_timeline(recorded_to_ms=4000, faults=[sim_nonzero, {**ecu_gate_null, "index": 1}])
+            _minimal_timeline(recorded_to_ms=4000, faults=[sim_nonzero, {**ecu_gate_unmeasured, "index": 1}])
         )
         sm = tl_mixed.summary()["faults"]
         self.assertEqual(sm["tx_canceled"], 0)
@@ -3040,10 +3108,15 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             p_gate = pathlib.Path(tmp) / "gate.timeline.json"
             p_sim0 = pathlib.Path(tmp) / "sim0.timeline.json"
             p_mix = pathlib.Path(tmp) / "mix.timeline.json"
-            p_gate.write_text(json.dumps(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_legacy])), encoding="utf-8")
+            p_gate.write_text(
+                json.dumps(_minimal_timeline(recorded_to_ms=4000, faults=[ecu_gate_unmeasured])),
+                encoding="utf-8",
+            )
             p_sim0.write_text(json.dumps(_minimal_timeline(recorded_to_ms=4000, faults=[sim_zero])), encoding="utf-8")
             p_mix.write_text(
-                json.dumps(_minimal_timeline(recorded_to_ms=4000, faults=[sim_nonzero, {**ecu_gate_null, "index": 1}])),
+                json.dumps(
+                    _minimal_timeline(recorded_to_ms=4000, faults=[sim_nonzero, {**ecu_gate_unmeasured, "index": 1}])
+                ),
                 encoding="utf-8",
             )
 

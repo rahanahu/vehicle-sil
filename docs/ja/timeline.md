@@ -496,7 +496,7 @@ Run に 1 件以上の CAN 選択通信障害ルールが宣言されている�
 | `effective_start_ms` | 障害が実際に適用された最初の仮想時刻ステップ境界（ms）。一度も適用されなかった場合や `matched_controllers` が `0` の場合は `null` |
 | `effective_end_ms` | 障害の適用が終わった仮想時刻境界（ms。予定終了・解除時刻・Run 終了時刻）。一度も適用されなかった場合は `null` |
 | `end_reason` | 障害の終了理由: `"scheduled_end"`（`"can_bus_simulator"` のみ）、`"cleared"`、`"run_ended"`、または `"aborted"` |
-| `drop_counts` | `{ "tx_canceled": <整数|null>, "rx_suppressed": <整数|null> }`（または `null`）。計測可能な配置（`"can_bus_simulator"`）ではキャンセルした送信要求数と抑止した受信配送数（実測 `0` を含む）を記録し、件数を計測できない `"ecu_gate"` では `{ "tx_canceled": null, "rx_suppressed": null }` として出力します（CLI・GUI では `0` ではなく未計測として表示） |
+| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数>, "measured"?: <真偽値> }`。format 3 の後方互換のため `tx_canceled` / `rx_suppressed` は常に 0 以上の整数を保持し、件数を計測できない配置（`"ecu_gate"` やシミュレータ報告欠落時のフォールバック）では `{ "tx_canceled": 0, "rx_suppressed": 0, "measured": false }` を出力します（CLI・GUI では `0` ではなく未計測として扱い、`measured` なしの旧 `"ecu_gate"` `0/0` も未計測と解釈します。`"can_bus_simulator"` の実測 `0/0` では `measured` を省略するか `true` にします） |
 | `matched_controllers` | 一致したコントローラー数（`"can_bus_simulator"` の `0` は未一致を示し、`"ecu_gate"` では `1`） |
 
 - **バス別 ECU ゲート区間（`placement: "ecu_gate"`）**: `<participant>.ecu.bus.<net>.{connected,tx,rx}` で記録された `false` 区間（`true` → `false` で開始）ごとに `"ecu_gate"` エントリが生成されます。Run 中に `false` → `true` へ戻った場合は `end_reason: "cleared"` で終了し、Run 終了まで `false` のまま残った場合は `requested_end_ms: null`、`effective_end_ms: recorded_to_ms`、`end_reason: "run_ended"` または `"aborted"` として記録されます。ゲートが一度も `false` にならなかった正常 Run では `"ecu_gate"` エントリは追加されず、`faults` 自体が省略されます。

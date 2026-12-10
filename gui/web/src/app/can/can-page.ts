@@ -628,7 +628,9 @@ export class CanPage {
       return null;
     }
     const model = this.replayModel();
-    if (!model || model.canLog === null) return null;
+    if (!model || model.canLog === null || this.replayRecordingState() !== 'recorded') {
+      return null;
+    }
     const inlineFrames = model.frames.length;
     const totalFrames = model.canLog.totalFrames;
     const retainedFrames = model.canLog.retainedFrames;

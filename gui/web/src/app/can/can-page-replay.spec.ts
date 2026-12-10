@@ -570,7 +570,7 @@ describe('CanPage replay & cross-navigation', () => {
               effective_start_ms: 100,
               effective_end_ms: 200,
               end_reason: 'cleared',
-              drop_counts: { tx_canceled: null, rx_suppressed: null },
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0, measured: false },
               matched_controllers: 1,
             },
             {
@@ -588,6 +588,36 @@ describe('CanPage replay & cross-navigation', () => {
               drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
               matched_controllers: 1,
             },
+            {
+              index: 2,
+              placement: 'ecu_gate',
+              network: 'CAN0',
+              network_kind: 'can',
+              participant: 'Brake',
+              direction: 'rx',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'cleared',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0, measured: true },
+              matched_controllers: 1,
+            },
+            {
+              index: 3,
+              placement: 'ecu_gate',
+              network: 'CAN0',
+              network_kind: 'can',
+              participant: 'Legacy',
+              direction: 'rx',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'cleared',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+              matched_controllers: 1,
+            },
           ],
         }),
       ),
@@ -597,12 +627,16 @@ describe('CanPage replay & cross-navigation', () => {
     const dropCells = [
       ...el().querySelectorAll<HTMLElement>('[data-testid="can-fault-drops"]'),
     ].map((node) => node.textContent?.trim() ?? '');
-    expect(dropCells).toHaveLength(2);
+    expect(dropCells).toHaveLength(4);
     expect(dropCells[0]).toContain('TX キャンセル: 未計測');
     expect(dropCells[0]).toContain('RX 抑止: 未計測');
     expect(dropCells[0]).not.toContain(': 0');
     expect(dropCells[1]).toContain('TX キャンセル: 0');
     expect(dropCells[1]).toContain('RX 抑止: 0');
+    expect(dropCells[2]).toContain('TX キャンセル: 0');
+    expect(dropCells[2]).toContain('RX 抑止: 0');
+    expect(dropCells[3]).toContain('TX キャンセル: 未計測');
+    expect(dropCells[3]).toContain('RX 抑止: 未計測');
   });
 
   it('hides CanFaultBanner in live external monitor mode and preserves it in Replay after monitor ends', async () => {
@@ -2221,6 +2255,25 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
     await loadLocalFile(canTimelineDoc({ can_frames: [] }), 'empty_inline.timeline.json');
     expect(byId('can-banner-local-sidecar')).toBeNull();
     expect(byId('can-banner-empty-recorded')).not.toBeNull();
+
+    // 4. Control: local timeline with empty can_log (total_frames == 0, retained_frames == 0) shows only can-banner-empty-recorded
+    await loadLocalFile(
+      canTimelineDoc({
+        recorded_to_ms: 100,
+        can_log: {
+          format: 1,
+          max_bytes: 1024,
+          total_frames: 0,
+          retained_frames: 0,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+        },
+        can_frames: [],
+      }),
+      'empty_sidecar.timeline.json',
+    );
+    expect(byId('can-banner-empty-recorded')).not.toBeNull();
+    expect(byId('can-banner-local-sidecar')).toBeNull();
   });
 
   it('does not auto-select an off-window Raw row when focusAtMs is outside the loaded page, and selects the target once its page loads', async () => {

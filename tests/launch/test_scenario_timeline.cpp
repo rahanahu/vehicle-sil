@@ -3244,8 +3244,18 @@ TEST_CASE(timeline_faults_format_and_runner_fault_helpers)
         CHECK(!fb[0].effective_end_ms.has_value());
         CHECK(!fb[0].drop_counts.tx_canceled.has_value());
         CHECK(!fb[0].drop_counts.rx_suppressed.has_value());
+        CHECK(!fb[0].drop_counts.measured());
         CHECK_EQ(fb[0].matched_controllers, std::uint64_t{0});
         CHECK(!fb[0].from_report);
+
+        // Fallback fault in Timeline JSON keeps integer 0/0 with measured=false for v0.11 format-3 compatibility.
+        TimelineInput fbTimeline;
+        fbTimeline.file = "simulation.yaml";
+        fbTimeline.time_step_ms = 5;
+        fbTimeline.faults = fb;
+        const std::string fbJson = format_timeline_json(fbTimeline);
+        CHECK(fbJson.find("\"tx_canceled\": 0,\n        \"rx_suppressed\": 0,\n        \"measured\": false") !=
+              std::string::npos);
 
         // assess_run produces fault-unmatched warning when from_report && matched_controllers == 0.
         runner::RunOutcome outcome;
@@ -3420,8 +3430,10 @@ TEST_CASE(timeline_synthesizes_ecu_gate_faults_from_series)
         CHECK(json.find("\"direction\": \"tx\",") != std::string::npos);
         CHECK(json.find("\"direction\": \"both\",") != std::string::npos);
         CHECK(json.find("\"end_reason\": \"cleared\",") != std::string::npos);
-        CHECK(json.find("\"tx_canceled\": null,") != std::string::npos);
-        CHECK(json.find("\"rx_suppressed\": null") != std::string::npos);
+        CHECK(json.find("\"tx_canceled\": 0,\n        \"rx_suppressed\": 0,\n        \"measured\": false") !=
+              std::string::npos);
+        CHECK(json.find("\"tx_canceled\": null") == std::string::npos);
+        CHECK(json.find("\"rx_suppressed\": null") == std::string::npos);
         CHECK(json.find("\"matched_controllers\": 1") != std::string::npos);
         CHECK(json.find("\"recording\": {\n    \"events\": false\n  }") != std::string::npos);
     }

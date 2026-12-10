@@ -1620,37 +1620,36 @@ class Timeline:
                 )
 
             raw_dc = raw_f["drop_counts"]
-            if raw_dc is None:
+            if not isinstance(raw_dc, Mapping):
+                raise TimelineError(f"timeline 'faults[{idx}].drop_counts' must be an object")
+            for dc_key in ("tx_canceled", "rx_suppressed"):
+                if dc_key not in raw_dc:
+                    raise TimelineError(
+                        f"timeline 'faults[{idx}].drop_counts' missing required key {dc_key!r}"
+                    )
+            tx_int = _validate_non_negative_int(
+                raw_dc["tx_canceled"], f"faults[{idx}].drop_counts.tx_canceled"
+            )
+            rx_int = _validate_non_negative_int(
+                raw_dc["rx_suppressed"], f"faults[{idx}].drop_counts.rx_suppressed"
+            )
+            raw_measured = raw_dc.get("measured")
+            if "measured" in raw_dc and not isinstance(raw_measured, bool):
+                raise TimelineError(
+                    f"timeline 'faults[{idx}].drop_counts.measured' must be a boolean"
+                )
+            if raw_measured is False:
                 tx_canceled: int | None = None
                 rx_suppressed: int | None = None
+            elif raw_measured is True:
+                tx_canceled = tx_int
+                rx_suppressed = rx_int
+            elif raw_f["placement"] == "ecu_gate" and tx_int == 0 and rx_int == 0:
+                tx_canceled = None
+                rx_suppressed = None
             else:
-                if not isinstance(raw_dc, Mapping):
-                    raise TimelineError(f"timeline 'faults[{idx}].drop_counts' must be an object or null")
-                for dc_key in ("tx_canceled", "rx_suppressed"):
-                    if dc_key not in raw_dc:
-                        raise TimelineError(
-                            f"timeline 'faults[{idx}].drop_counts' missing required key {dc_key!r}"
-                        )
-                raw_tx = raw_dc["tx_canceled"]
-                raw_rx = raw_dc["rx_suppressed"]
-                tx_canceled = (
-                    None
-                    if raw_tx is None
-                    else _validate_non_negative_int(raw_tx, f"faults[{idx}].drop_counts.tx_canceled")
-                )
-                rx_suppressed = (
-                    None
-                    if raw_rx is None
-                    else _validate_non_negative_int(raw_rx, f"faults[{idx}].drop_counts.rx_suppressed")
-                )
-                if (
-                    raw_f["placement"] == "ecu_gate"
-                    and tx_canceled == 0
-                    and rx_suppressed == 0
-                    and raw_f.get("drop_counts_measured") is not True
-                ):
-                    tx_canceled = None
-                    rx_suppressed = None
+                tx_canceled = tx_int
+                rx_suppressed = rx_int
             matched_ctrl = _validate_non_negative_int(
                 raw_f["matched_controllers"], f"faults[{idx}].matched_controllers"
             )
@@ -1893,6 +1892,26 @@ class Timeline:
         if self._faults or "faults" in self._present_optional_keys:
             faults_out: list[dict[str, Any]] = []
             for f in self._faults:
+                dc = f["drop_counts"]
+                tx_val = dc["tx_canceled"]
+                rx_val = dc["rx_suppressed"]
+                if tx_val is None or rx_val is None:
+                    dc_out: dict[str, Any] = {
+                        "tx_canceled": 0 if tx_val is None else tx_val,
+                        "rx_suppressed": 0 if rx_val is None else rx_val,
+                        "measured": False,
+                    }
+                elif f["placement"] == "ecu_gate" and tx_val == 0 and rx_val == 0:
+                    dc_out = {
+                        "tx_canceled": 0,
+                        "rx_suppressed": 0,
+                        "measured": True,
+                    }
+                else:
+                    dc_out = {
+                        "tx_canceled": tx_val,
+                        "rx_suppressed": rx_val,
+                    }
                 fdict: dict[str, Any] = {
                     "index": f["index"],
                     "placement": f["placement"],
@@ -1904,7 +1923,7 @@ class Timeline:
                     "effective_start_ms": f["effective_start_ms"],
                     "effective_end_ms": f["effective_end_ms"],
                     "end_reason": f["end_reason"],
-                    "drop_counts": dict(f["drop_counts"]),
+                    "drop_counts": dc_out,
                     "matched_controllers": f["matched_controllers"],
                 }
                 if f.get("network_kind") is not None:

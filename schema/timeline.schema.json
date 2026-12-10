@@ -1296,31 +1296,26 @@
             "description": "Why the fault interval ended: \"scheduled_end\" (can_bus_simulator), \"cleared\", \"run_ended\", or \"aborted\"."
           },
           "drop_counts": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "Counts of frame deliveries canceled or suppressed by this rule (integer >= 0 when measured, e.g., by can_bus_simulator; null values or null object when unmeasured, e.g., synthesized placement \"ecu_gate\").",
+            "type": "object",
+            "description": "Counts of frame deliveries canceled or suppressed by this rule. Integer fields tx_canceled and rx_suppressed remain non-negative integers for format-3 compatibility; measured=false marks placements or fallback runs whose drop counts were not measured (e.g., ecu_gate or missing simulator report).",
             "required": [
               "tx_canceled",
               "rx_suppressed"
             ],
             "properties": {
               "tx_canceled": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
+                "type": "integer",
                 "minimum": 0,
-                "description": "Number of transmit requests canceled for controllers matched by this rule, or null when unmeasured."
+                "description": "Number of transmit requests canceled for controllers matched by this rule (0 when measured is false)."
               },
               "rx_suppressed": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
+                "type": "integer",
                 "minimum": 0,
-                "description": "Number of incoming frame deliveries suppressed for controllers matched by this rule, or null when unmeasured."
+                "description": "Number of incoming frame deliveries suppressed for controllers matched by this rule (0 when measured is false)."
+              },
+              "measured": {
+                "type": "boolean",
+                "description": "Optional explicit flag indicating whether tx_canceled and rx_suppressed were measured. Emitted as false when unmeasured (e.g., ecu_gate or fallback fault runs); omitted or true when measured. Legacy ecu_gate entries with 0/0 and no measured flag are interpreted as unmeasured."
               }
             }
           },

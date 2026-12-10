@@ -1001,22 +1001,31 @@ export function readFaults(raw: unknown): VehicleSilTimelineFault[] {
       effectiveStartMs !== null && effectiveEndMs !== null && effectiveEndMs >= effectiveStartMs;
     const placement = typeof item['placement'] === 'string' ? item['placement'] : '';
     const rawDrop = isObject(item['drop_counts']) ? item['drop_counts'] : null;
-    let txCanceled: number | null =
-      rawDrop && isNum(rawDrop['tx_canceled']) && rawDrop['tx_canceled'] >= 0
-        ? Math.trunc(rawDrop['tx_canceled'])
-        : null;
-    let rxSuppressed: number | null =
-      rawDrop && isNum(rawDrop['rx_suppressed']) && rawDrop['rx_suppressed'] >= 0
-        ? Math.trunc(rawDrop['rx_suppressed'])
-        : null;
-    if (
-      placement === 'ecu_gate' &&
-      txCanceled === 0 &&
-      rxSuppressed === 0 &&
-      item['drop_counts_measured'] !== true
-    ) {
+    const rawMeasured =
+      rawDrop && typeof rawDrop['measured'] === 'boolean' ? rawDrop['measured'] : null;
+    let txCanceled: number | null;
+    let rxSuppressed: number | null;
+    if (rawMeasured === false) {
       txCanceled = null;
       rxSuppressed = null;
+    } else {
+      txCanceled =
+        rawDrop && isNum(rawDrop['tx_canceled']) && rawDrop['tx_canceled'] >= 0
+          ? Math.trunc(rawDrop['tx_canceled'])
+          : null;
+      rxSuppressed =
+        rawDrop && isNum(rawDrop['rx_suppressed']) && rawDrop['rx_suppressed'] >= 0
+          ? Math.trunc(rawDrop['rx_suppressed'])
+          : null;
+      if (
+        rawMeasured === null &&
+        placement === 'ecu_gate' &&
+        txCanceled === 0 &&
+        rxSuppressed === 0
+      ) {
+        txCanceled = null;
+        rxSuppressed = null;
+      }
     }
     const matchedControllers =
       isNum(item['matched_controllers']) && item['matched_controllers'] >= 0

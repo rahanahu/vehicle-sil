@@ -399,8 +399,9 @@ export interface RawCanFrame {
 }
 
 export interface RawFaultDropCounts {
-  tx_canceled?: number | null;
-  rx_suppressed?: number | null;
+  tx_canceled?: number;
+  rx_suppressed?: number;
+  measured?: boolean;
 }
 
 export interface RawFault {
@@ -415,7 +416,7 @@ export interface RawFault {
   effective_start_ms?: number | null;
   effective_end_ms?: number | null;
   end_reason?: string;
-  drop_counts?: RawFaultDropCounts | null;
+  drop_counts?: RawFaultDropCounts;
   matched_controllers?: number;
   [key: string]: unknown;
 }

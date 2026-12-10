@@ -2514,6 +2514,29 @@ TEST_CASE(event_stream_formats_fault_events_within_run_window)
     openEnded.matched_controllers = 0;
     win->fault(openEnded);
 
+    FaultRun fallback;
+    fallback.index = 2;
+    fallback.placement = "can_bus_simulator";
+    fallback.network = "J1939_CAN";
+    fallback.participant = "Brake";
+    fallback.direction = config::CanFaultDirection::Rx;
+    fallback.requested_start_ms = 600;
+    fallback.requested_end_ms = 900;
+    fallback.effective_start_ms = std::nullopt;
+    fallback.effective_end_ms = std::nullopt;
+    fallback.end_reason = FaultEndReason::Aborted;
+    fallback.drop_counts = FaultDropCounts{std::nullopt, std::nullopt};
+    fallback.matched_controllers = 0;
+    win->fault(fallback);
+
+    RunReport reportWithFallback;
+    reportWithFallback.run.emplace();
+    reportWithFallback.run->faults = {scheduled, fallback};
+    const std::string runJson = format_run_json(reportWithFallback);
+    CHECK(runJson.find("\"tx_canceled\": 4,\n        \"rx_suppressed\": 0\n      },") != std::string::npos);
+    CHECK(runJson.find("\"tx_canceled\": 0,\n        \"rx_suppressed\": 0,\n        \"measured\": false\n      },") !=
+          std::string::npos);
+
     CHECK(win->result(format_result_event(RunReport{}, true), {}, true));
     // Emitting after result() closes the window must be silently dropped.
     win->fault(scheduled);
@@ -2527,12 +2550,15 @@ TEST_CASE(event_stream_formats_fault_events_within_run_window)
             faultLines.push_back(line);
         }
     }
-    CHECK_EQ(faultLines.size(), std::size_t{2});
+    CHECK_EQ(faultLines.size(), std::size_t{3});
     CHECK(faultLines[0].find(
               R"("run":"fault-run-1","index":0,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Engine","controller":"J1939_CAN","direction":"tx","requested_start_ms":300,"requested_end_ms":700,"effective_start_ms":300,"effective_end_ms":700,"end_reason":"scheduled_end","drop_counts":{"tx_canceled":4,"rx_suppressed":0},"matched_controllers":1})") !=
           std::string::npos);
     CHECK(faultLines[1].find(
               R"("run":"fault-run-1","index":1,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Dashboard","direction":"both","requested_start_ms":500,"requested_end_ms":null,"effective_start_ms":null,"effective_end_ms":null,"end_reason":"run_ended","drop_counts":{"tx_canceled":0,"rx_suppressed":0},"matched_controllers":0})") !=
+          std::string::npos);
+    CHECK(faultLines[2].find(
+              R"("run":"fault-run-1","index":2,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Brake","direction":"rx","requested_start_ms":600,"requested_end_ms":900,"effective_start_ms":null,"effective_end_ms":null,"end_reason":"aborted","drop_counts":{"tx_canceled":0,"rx_suppressed":0,"measured":false},"matched_controllers":0})") !=
           std::string::npos);
 }
 
