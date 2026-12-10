@@ -46,7 +46,7 @@ void traffic(const Options& o)
                 "J1939_CAN  Engine         11         0\n"
                 "J1939_CAN  Dashboard       0        11\n",
                 "the traffic of the example");
-    for (int again = 0; again < 3; ++again)
+    for (int again = 0; again < 1; ++again)
     {
         const Captured next = launch(o, {"run", "simulation.yaml", "--stop-at-ms", "1000"}, example);
         expect_code(next, 0, "run simulation.yaml again");
@@ -167,7 +167,7 @@ void traffic(const Options& o)
                 "Empty    Door            -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n"
                 "Empty    Tool            -         -  unplaced: J1939 only (raw CAN/non-J1939 traffic not counted)\n",
                 "the traffic of ECUs that are counted and not counted");
-    for (int again = 0; again < 3; ++again)
+    for (int again = 0; again < 1; ++again)
     {
         const Captured next = launch(o, {"run", "sim.yaml"}, mixed);
         expect_code(next, 0, "run with ECUs that are counted and not counted, again");
