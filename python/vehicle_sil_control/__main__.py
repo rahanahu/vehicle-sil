@@ -928,6 +928,12 @@ def _print_step_can_evidence_diff(
         print(f"      signal {sname}: {' | '.join(sparts)}")
 
 
+def _fmt_observed_sample(val: Any, at_ms: Any) -> str:
+    if at_ms is None:
+        return "-"
+    return f"{_fmt_scalar(val)}@{_fmt_num_ms(at_ms)}"
+
+
 def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
     state = "identical" if data["identical"] else "different"
     print(
@@ -963,40 +969,73 @@ def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
         for sd in data["step_diffs"]:
             idx = sd["index"]
             change = sd["change"]
+            has_split_text = "before_text" in sd or "after_text" in sd
+            before_text = (
+                sd.get("before_text")
+                if has_split_text
+                else (sd.get("text") if change == "removed" else None)
+            )
+            after_text = (
+                sd.get("after_text")
+                if has_split_text
+                else (sd.get("text") if change in ("added", "changed") else None)
+            )
             step_r = reasons.steps.get(idx) if reasons is not None else None
-            if step_r is not None:
-                s_fields = step_r.step_fields
-            elif change == "changed":
-                s_fields = frozenset(
-                    f
-                    for f, bv, av in (
+            if change in ("added", "removed"):
+                side_status = sd.get("after_status") if change == "added" else sd.get("before_status")
+                side_at = sd.get("after_at_ms") if change == "added" else sd.get("before_at_ms")
+                side_code = sd.get("after_code") if change == "added" else sd.get("before_code")
+                side_text = after_text if change == "added" else before_text
+                side_extras: list[str] = []
+                if side_code:
+                    side_extras.append(f"code: {side_code}")
+                if side_text:
+                    side_extras.append(side_text)
+                side_extra_s = f" | {' | '.join(side_extras)}" if side_extras else ""
+                print(
+                    f"  step {idx} ({change}): "
+                    f"{side_status}@{_fmt_num_ms(side_at)}{side_extra_s}"
+                )
+                s_fields: frozenset[str] = frozenset()
+            else:
+                if step_r is not None:
+                    s_fields = step_r.step_fields
+                else:
+                    raw_checks: list[tuple[str, Any, Any]] = [
                         ("status", sd.get("before_status"), sd.get("after_status")),
                         ("at_ms", sd.get("before_at_ms"), sd.get("after_at_ms")),
                         ("code", sd.get("before_code"), sd.get("after_code")),
                         ("kind", sd.get("before_kind"), sd.get("kind")),
                         ("failure_write", sd.get("before_failure_write"), sd.get("after_failure_write")),
+                    ]
+                    if has_split_text:
+                        raw_checks.append(("text", before_text, after_text))
+                    s_fields = frozenset(
+                        f for f, bv, av in raw_checks if _diff_field_changed_fallback(bv, av)
                     )
-                    if _diff_field_changed_fallback(bv, av)
+                before_at_disp = sd.get("before_at_ms")
+                after_at_disp = (
+                    before_at_disp
+                    if "at_ms" not in s_fields
+                    else sd.get("after_at_ms")
                 )
-            else:
-                s_fields = frozenset()
-            before_at_disp = sd.get("before_at_ms")
-            after_at_disp = (
-                before_at_disp
-                if (change == "changed" and "at_ms" not in s_fields)
-                else sd.get("after_at_ms")
-            )
-            extras: list[str] = []
-            if "code" in s_fields:
-                extras.append(f"code: {sd.get('before_code') or 'none'} -> {sd.get('after_code') or 'none'}")
-            if "kind" in s_fields:
-                extras.append(f"kind: {sd.get('before_kind') or 'none'} -> {sd.get('kind') or 'none'}")
-            extra_s = f" | {' | '.join(extras)}" if extras else ""
-            print(
-                f"  step {idx} ({change}): "
-                f"{sd['before_status']}@{_fmt_num_ms(before_at_disp)} -> "
-                f"{sd['after_status']}@{_fmt_num_ms(after_at_disp)}{extra_s}"
-            )
+                extras: list[str] = []
+                if "code" in s_fields:
+                    extras.append(f"code: {sd.get('before_code') or 'none'} -> {sd.get('after_code') or 'none'}")
+                if "kind" in s_fields:
+                    extras.append(f"kind: {sd.get('before_kind') or 'none'} -> {sd.get('kind') or 'none'}")
+                text_changed = "text" in s_fields or (has_split_text and before_text != after_text)
+                if not text_changed and after_text:
+                    extras.append(after_text)
+                extra_s = f" | {' | '.join(extras)}" if extras else ""
+                print(
+                    f"  step {idx} ({change}): "
+                    f"{sd['before_status']}@{_fmt_num_ms(before_at_disp)} -> "
+                    f"{sd['after_status']}@{_fmt_num_ms(after_at_disp)}{extra_s}"
+                )
+                if text_changed:
+                    print(f"    before ({_fmt_num_ms(before_at_disp)}): {before_text if before_text is not None else '-'}")
+                    print(f"    after  ({_fmt_num_ms(after_at_disp)}): {after_text if after_text is not None else '-'}")
             if sd.get("condition_diffs"):
                 _print_step_condition_diffs(
                     sd["condition_diffs"],
@@ -1034,10 +1073,18 @@ def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
                 if dv.get("max_abs_diff") is not None
                 else ""
             )
+            last_s = ""
+            if (dv.get("final_before") is None or dv.get("final_after") is None) and (
+                dv.get("last_before_ms") is not None or dv.get("last_after_ms") is not None
+            ):
+                last_s = (
+                    f" last=({_fmt_observed_sample(dv.get('last_before'), dv.get('last_before_ms'))} -> "
+                    f"{_fmt_observed_sample(dv.get('last_after'), dv.get('last_after_ms'))})"
+                )
             print(
                 f"  {dv['variable']} [{dv['source']}]\tfirst={_fmt_num_ms(dv['first_divergence_ms'])} "
                 f"({_fmt_scalar(dv['before_at_first'])} -> {_fmt_scalar(dv['after_at_first'])}){md} "
-                f"final=({_fmt_scalar(dv['final_before'])} -> {_fmt_scalar(dv['final_after'])})"
+                f"final=({_fmt_scalar(dv['final_before'])} -> {_fmt_scalar(dv['final_after'])}){last_s}"
             )
     ablock = data.get("availability", {})
     if ablock.get("total", 0) > 0:

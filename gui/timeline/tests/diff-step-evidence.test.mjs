@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { diffTimelines } from '../src/diff.ts';
+import { diffTimelines, earliestDivergenceMs } from '../src/diff.ts';
 import { text as i18nText } from '../src/i18n.ts';
 import { readTimeline } from '../src/reader.ts';
 import { REPO_ROOT } from './support.mjs';
@@ -164,6 +164,10 @@ test('shared fixture diff_cases: exact Python<->TS parity on identical, scenario
 
     assert.equal(result.identical, tc.expected.identical, `${tc.id}: identical`);
     assert.equal(result.variables.total, tc.expected.variables_total, `${tc.id}: variables.total`);
+    if (Object.hasOwn(tc.expected, 'variables_items')) {
+      const expectedVarItems = convertDiffPayloadToCamel(tc.expected.variables_items);
+      assert.deepEqual(result.variables.items, expectedVarItems, `${tc.id}: variables.items`);
+    }
     assert.deepEqual(
       result.scenarioFailureDiff,
       expectedScenarioFailureDiff,
@@ -518,4 +522,14 @@ test('diffTimelines structural comparison is independent of expected[] / compare
   const diff = diffTimelines(before, after);
   assert.equal(diff.identical, true);
   assert.deepEqual(diff.stepDiffs, []);
+});
+
+test('earliestDivergenceMs considers step at_ms when only step text changed', () => {
+  const tc = SHARED_FIXTURE.diff_cases.find(
+    (c) => c.id === 'rc1_ex_b_text_only_change_and_added_removed_steps',
+  );
+  assert.ok(tc);
+  const diff = diffTimelines(tc.before, tc.after);
+  assert.equal(diff.identical, false);
+  assert.equal(earliestDivergenceMs(diff), 2500);
 });

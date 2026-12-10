@@ -11,6 +11,7 @@ import type {
   TimelineScalarValue,
   TimelineStepCanEvidenceDiff,
   TimelineStepDiff,
+  TimelineVariableDiff,
 } from '@vehicle-sil/gui-client/timeline';
 import { CanCompareRole } from '../can/can-replay';
 import { TimelineSourceToken } from '../core/timeline-compare-store';
@@ -289,30 +290,80 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                             (click)="jumpToStepDiff(sd)"
                           >
                             #{{ sd.index }}
-                            @if (sd.kind ?? sd.beforeKind; as k) {
+                            @if (
+                              sd.change === 'changed' &&
+                              sd.beforeKind &&
+                              sd.kind &&
+                              sd.beforeKind !== sd.kind
+                            ) {
+                              <span lang="en">{{ sd.beforeKind }} → {{ sd.kind }}</span>
+                            } @else if (sd.kind ?? sd.beforeKind; as k) {
                               <span lang="en">{{ k }}</span>
                             }
                           </button>
                           <span class="change-tag" lang="en">{{ sd.change }}</span>
-                          @if (sd.beforeStatus !== sd.afterStatus) {
-                            <code lang="en">
-                              {{ sd.beforeStatus ?? '—' }} → {{ sd.afterStatus ?? '—' }}
-                            </code>
-                          }
-                          @if (sd.beforeAtMs !== sd.afterAtMs) {
-                            <span class="mono">
-                              {{ formatMs(sd.beforeAtMs) }} → {{ formatMs(sd.afterAtMs) }}
-                            </span>
-                          }
-                          @if (sd.beforeCode !== sd.afterCode) {
-                            <code class="err-code" lang="en">
-                              {{ sd.beforeCode ?? '—' }} → {{ sd.afterCode ?? '—' }}
-                            </code>
-                          }
-                          @if (sd.text) {
-                            <span class="step-text" lang="en">{{ sd.text }}</span>
+                          @if (sd.change === 'added') {
+                            @if (sd.afterStatus) {
+                              <code lang="en">{{ sd.afterStatus }}</code>
+                            }
+                            @if (sd.afterAtMs !== null) {
+                              <span class="mono">{{ formatMs(sd.afterAtMs) }}</span>
+                            }
+                            @if (sd.afterCode) {
+                              <code class="err-code" lang="en">{{ sd.afterCode }}</code>
+                            }
+                            @if (sd.afterText ?? sd.text; as txt) {
+                              <span class="step-text" lang="en">{{ txt }}</span>
+                            }
+                          } @else if (sd.change === 'removed') {
+                            @if (sd.beforeStatus) {
+                              <code lang="en">{{ sd.beforeStatus }}</code>
+                            }
+                            @if (sd.beforeAtMs !== null) {
+                              <span class="mono">{{ formatMs(sd.beforeAtMs) }}</span>
+                            }
+                            @if (sd.beforeCode) {
+                              <code class="err-code" lang="en">{{ sd.beforeCode }}</code>
+                            }
+                            @if (sd.beforeText ?? sd.text; as txt) {
+                              <span class="step-text" lang="en">{{ txt }}</span>
+                            }
+                          } @else {
+                            @if (sd.beforeStatus !== sd.afterStatus) {
+                              <code lang="en">
+                                {{ sd.beforeStatus ?? '—' }} → {{ sd.afterStatus ?? '—' }}
+                              </code>
+                            }
+                            @if (sd.beforeText === sd.afterText && sd.beforeAtMs !== sd.afterAtMs) {
+                              <span class="mono">
+                                {{ formatMs(sd.beforeAtMs) }} → {{ formatMs(sd.afterAtMs) }}
+                              </span>
+                            }
+                            @if (sd.beforeCode !== sd.afterCode) {
+                              <code class="err-code" lang="en">
+                                {{ sd.beforeCode ?? '—' }} → {{ sd.afterCode ?? '—' }}
+                              </code>
+                            }
+                            @if (sd.beforeText === sd.afterText && (sd.afterText ?? sd.text)) {
+                              <span class="step-text" lang="en">{{ sd.afterText ?? sd.text }}</span>
+                            }
                           }
                         </div>
+
+                        @if (sd.change === 'changed' && sd.beforeText !== sd.afterText) {
+                          <div class="evidence-row" data-testid="compare-step-before" lang="en">
+                            <span class="evidence-label">{{
+                              'Before (' + formatMs(sd.beforeAtMs) + '):'
+                            }}</span>
+                            <span class="step-text">{{ sd.beforeText ?? '—' }}</span>
+                          </div>
+                          <div class="evidence-row" data-testid="compare-step-after" lang="en">
+                            <span class="evidence-label">{{
+                              'After (' + formatMs(sd.afterAtMs) + '):'
+                            }}</span>
+                            <span class="step-text">{{ sd.afterText ?? '—' }}</span>
+                          </div>
+                        }
 
                         @if (
                           sd.beforeFailureWrite !== sd.afterFailureWrite ||
@@ -562,6 +613,14 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
                             <span class="mono muted" i18n>
                               最大差 {{ formatScalar(vd.maxAbsDiff) }}
                             </span>
+                          }
+                          @if (
+                            (vd.finalBefore === null || vd.finalAfter === null) &&
+                            (vd.lastBeforeMs !== null || vd.lastAfterMs !== null)
+                          ) {
+                            <span class="mono muted" data-testid="compare-var-last" lang="en">{{
+                              formatVarLast(vd)
+                            }}</span>
                           }
                         </button>
                       }
@@ -1055,6 +1114,12 @@ export class TimelineCompareCard {
 
   protected formatScalar(v: TimelineScalarValue): string {
     return formatDiffScalar(v);
+  }
+
+  protected formatVarLast(vd: TimelineVariableDiff): string {
+    const fmt = (val: TimelineScalarValue, atMs: number | null) =>
+      atMs === null ? '—' : `${formatDiffScalar(val)}@${this.formatMs(atMs)}`;
+    return `last: ${fmt(vd.lastBefore, vd.lastBeforeMs)} → ${fmt(vd.lastAfter, vd.lastAfterMs)}`;
   }
 
   protected formatExpected(

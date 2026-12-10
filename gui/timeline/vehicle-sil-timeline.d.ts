@@ -1149,6 +1149,8 @@ export interface TimelineStepDiff {
   readonly kind: string | null;
   readonly beforeKind: string | null;
   readonly text: string | null;
+  readonly beforeText: string | null;
+  readonly afterText: string | null;
   readonly beforeStatus: string | null;
   readonly afterStatus: string | null;
   readonly beforeAtMs: number | null;
@@ -1175,6 +1177,10 @@ export interface TimelineVariableDiff {
   readonly maxDiffMs: number | null;
   readonly finalBefore: TimelineScalarValue;
   readonly finalAfter: TimelineScalarValue;
+  readonly lastBefore: TimelineScalarValue;
+  readonly lastBeforeMs: number | null;
+  readonly lastAfter: TimelineScalarValue;
+  readonly lastAfterMs: number | null;
 }
 
 /** I/O availability history divergence reported by `diffTimelines()`. */

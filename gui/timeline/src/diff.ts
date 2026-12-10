@@ -168,6 +168,8 @@ export interface TimelineStepDiff {
   readonly kind: string | null;
   readonly beforeKind: string | null;
   readonly text: string | null;
+  readonly beforeText: string | null;
+  readonly afterText: string | null;
   readonly beforeStatus: string | null;
   readonly afterStatus: string | null;
   readonly beforeAtMs: number | null;
@@ -193,6 +195,10 @@ export interface TimelineVariableDiff {
   readonly maxDiffMs: number | null;
   readonly finalBefore: ScalarValue;
   readonly finalAfter: ScalarValue;
+  readonly lastBefore: ScalarValue;
+  readonly lastBeforeMs: number | null;
+  readonly lastAfter: ScalarValue;
+  readonly lastAfterMs: number | null;
 }
 
 export interface TimelineAvailabilityDiff {
@@ -401,12 +407,51 @@ function holdIndex(series: DiffSeries, atMs: number): number {
   const idx = upperBound(series.times, atMs, series.appliedLen) - 1;
   if (idx < 0) return -1;
   const prevMs = series.times[idx];
+  if (prevMs === atMs) return idx;
   for (const g of series.droppedGaps) {
     if (g.fromMs <= atMs && (g.beforeMs === null || g.beforeMs > prevMs)) {
       return -1;
     }
   }
   return idx;
+}
+
+function lastObservedInRange(
+  series: DiffSeries | undefined,
+  commonEndMs: number,
+): { value: ScalarValue; atMs: number | null } {
+  if (!series || series.appliedLen === 0 || commonEndMs < 0) {
+    return { value: null, atMs: null };
+  }
+  let boundMs = commonEndMs;
+  if (series.source === 'sampled' && series.lastMs !== null) {
+    if (series.lastMs < 0) {
+      return { value: null, atMs: null };
+    }
+    boundMs = Math.min(commonEndMs, series.lastMs);
+    if (series.lastMs <= commonEndMs) {
+      const idx = holdIndex(series, series.lastMs);
+      if (idx >= 0) {
+        return {
+          value: series.values[idx],
+          atMs: series.lastMs === 0 ? 0 : series.lastMs,
+        };
+      }
+    }
+  }
+  const hi = upperBound(series.times, boundMs, series.appliedLen);
+  if (hi <= 0) {
+    return { value: null, atMs: null };
+  }
+  const idx = hi - 1;
+  const tObs = series.times[idx];
+  if (tObs < 0) {
+    return { value: null, atMs: null };
+  }
+  return {
+    value: series.values[idx],
+    atMs: tObs === 0 ? 0 : tObs,
+  };
 }
 
 function parseDiffSeries(doc: RawTimeline): Map<string, DiffSeries> {
@@ -1327,12 +1372,15 @@ export function diffTimelines(
     const sb = stepsB.get(idx);
     if (!sa && sb) {
       const fwB = stepFailureWriteInfo(sb);
+      const textB = typeof sb.text === 'string' ? sb.text : null;
       stepDiffs.push({
         index: idx,
         change: 'added',
         kind: typeof sb.kind === 'string' ? sb.kind : null,
         beforeKind: null,
-        text: typeof sb.text === 'string' ? sb.text : null,
+        text: textB,
+        beforeText: null,
+        afterText: textB,
         beforeStatus: null,
         afterStatus: typeof sb.status === 'string' ? sb.status : null,
         beforeAtMs: null,
@@ -1350,12 +1398,15 @@ export function diffTimelines(
     } else if (sa && !sb) {
       const fwA = stepFailureWriteInfo(sa);
       const kindA = typeof sa.kind === 'string' ? sa.kind : null;
+      const textA = typeof sa.text === 'string' ? sa.text : null;
       stepDiffs.push({
         index: idx,
         change: 'removed',
         kind: kindA,
         beforeKind: kindA,
-        text: typeof sa.text === 'string' ? sa.text : null,
+        text: textA,
+        beforeText: textA,
+        afterText: null,
         beforeStatus: typeof sa.status === 'string' ? sa.status : null,
         afterStatus: null,
         beforeAtMs: isNum(sa.at_ms) ? sa.at_ms : null,
@@ -1380,6 +1431,8 @@ export function diffTimelines(
       const codeB = typeof sb.code === 'string' ? sb.code : null;
       const kindA = typeof sa.kind === 'string' ? sa.kind : null;
       const kindB = typeof sb.kind === 'string' ? sb.kind : null;
+      const textA = typeof sa.text === 'string' ? sa.text : null;
+      const textB = typeof sb.text === 'string' ? sb.text : null;
       const fwA = stepFailureWriteInfo(sa);
       const fwB = stepFailureWriteInfo(sb);
       const conditionDiffs = diffStepConditions(sa, sb, atol, rtol);
@@ -1390,6 +1443,7 @@ export function diffTimelines(
         codeA !== codeB ||
         !atSame ||
         kindA !== kindB ||
+        textA !== textB ||
         fwA.write !== fwB.write ||
         conditionDiffs.length > 0 ||
         writeDiffs.length > 0 ||
@@ -1400,7 +1454,9 @@ export function diffTimelines(
           change: 'changed',
           kind: kindB,
           beforeKind: kindA,
-          text: typeof sb.text === 'string' ? sb.text : null,
+          text: textB,
+          beforeText: textA,
+          afterText: textB,
           beforeStatus: statusA,
           afterStatus: statusB,
           beforeAtMs: atA,
@@ -1526,6 +1582,8 @@ export function diffTimelines(
       if (firstDivMs !== null) {
         const endIdxA = sa ? holdIndex(sa, commonEndMs) : -1;
         const endIdxB = sb ? holdIndex(sb, commonEndMs) : -1;
+        const lastA = lastObservedInRange(sa, commonEndMs);
+        const lastB = lastObservedInRange(sb, commonEndMs);
         diverged.push({
           variable: varName,
           source: sourceLabel,
@@ -1536,6 +1594,10 @@ export function diffTimelines(
           maxDiffMs,
           finalBefore: endIdxA >= 0 && sa ? sa.values[endIdxA] : null,
           finalAfter: endIdxB >= 0 && sb ? sb.values[endIdxB] : null,
+          lastBefore: lastA.value,
+          lastBeforeMs: lastA.atMs,
+          lastAfter: lastB.value,
+          lastAfterMs: lastB.atMs,
         });
       }
     }
@@ -1871,6 +1933,7 @@ export function earliestDivergenceMs(
       sd.beforeStatus !== sd.afterStatus ||
       sd.beforeCode !== sd.afterCode ||
       sd.beforeKind !== sd.kind ||
+      sd.beforeText !== sd.afterText ||
       sd.beforeFailureWrite !== sd.afterFailureWrite ||
       !valuesClose(sd.beforeAtMs, sd.afterAtMs, atol, rtol).isClose
     ) {

@@ -160,6 +160,8 @@ class SharedStepEvidenceFixtureTest(unittest.TestCase):
                 exp = case["expected"]
                 self.assertEqual(result["identical"], exp["identical"])
                 self.assertEqual(result["variables"]["total"], exp["variables_total"])
+                if "variables_items" in exp:
+                    self.assertEqual(result["variables"]["items"], exp["variables_items"])
                 self.assertEqual(result["scenario_failure_diff"], exp["scenario_failure_diff"])
                 self.assertEqual(result["step_diffs"], exp["step_diffs"])
 
@@ -734,6 +736,106 @@ class TimelineDiffCliFormattingTest(unittest.TestCase):
         text = _capture_print_diff(data, reasons)
         self.assertIn("actual_availability unknown -> inactive", text)
         self.assertNotIn("30.005", text)
+
+    def test_example_a_last_observed_and_edge_cases_cli(self) -> None:
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        c_ex_a = self.cases["rc1_ex_a_last_observed_before_common_end"]
+        c_one_sided = self.cases["rc1_ex_a_sample_on_one_side_only"]
+        c_gap = self.cases["rc1_ex_a_dropped_gap_blocks_last_ms_hold"]
+        c_after_end = self.cases["rc1_ex_a_samples_after_common_end_excluded"]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "ex_a_before.timeline.json"
+            pa = tmp_path / "ex_a_after.timeline.json"
+            pb.write_text(json.dumps(c_ex_a["before"]), encoding="utf-8")
+            pa.write_text(json.dumps(c_ex_a["after"]), encoding="utf-8")
+
+            proc_txt = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+            self.assertIn("final=(- -> -) last=(150@5980 ms -> 125@5980 ms)", proc_txt.stdout)
+
+            proc_json = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            v0 = json.loads(proc_json.stdout)["variables"]["items"][0]
+            self.assertIsNone(v0["final_before"])
+            self.assertIsNone(v0["final_after"])
+            self.assertEqual(v0["last_before"], 150)
+            self.assertEqual(v0["last_before_ms"], 5980.0)
+            self.assertEqual(v0["last_after"], 125)
+            self.assertEqual(v0["last_after_ms"], 5980.0)
+
+        for cid, expected_snippet in (
+            ("rc1_ex_a_sample_on_one_side_only", "final=(- -> -) last=(150@5980 ms -> -)"),
+            ("rc1_ex_a_dropped_gap_blocks_last_ms_hold", "final=(- -> 125) last=(150@2500 ms -> 125@6000 ms)"),
+            ("rc1_ex_a_samples_after_common_end_excluded", "final=(- -> 125) last=(150@5980 ms -> 125@5980 ms)"),
+        ):
+            with self.subTest(case=cid):
+                c = self.cases[cid]
+                data, reasons = _diff_timelines_with_reasons(c["before"], c["after"])
+                text = _capture_print_diff(data, reasons)
+                self.assertIn(expected_snippet, text)
+                # Standalone (reasons=None) produces identical output.
+                self.assertEqual(_capture_print_diff(data), text)
+
+    def test_example_b_step_text_and_single_sided_added_removed_cli(self) -> None:
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        c_ex_b = self.cases["rc1_ex_b_changed_step_text_and_timestamps"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "ex_b_before.timeline.json"
+            pa = tmp_path / "ex_b_after.timeline.json"
+            pb.write_text(json.dumps(c_ex_b["before"]), encoding="utf-8")
+            pa.write_text(json.dumps(c_ex_b["after"]), encoding="utf-8")
+
+            proc_txt = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+            self.assertIn("step 3 (changed): passed@5000 ms -> passed@2500 ms", proc_txt.stdout)
+            self.assertIn("before (5000 ms): set Operator.operator.lever_demand = 0", proc_txt.stdout)
+            self.assertIn("after  (2500 ms): set Pump.ecu.bus.Hydraulics_CAN.rx = false", proc_txt.stdout)
+
+            proc_json = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            sd = json.loads(proc_json.stdout)["step_diffs"][0]
+            self.assertEqual(sd["before_text"], "set Operator.operator.lever_demand = 0")
+            self.assertEqual(sd["after_text"], "set Pump.ecu.bus.Hydraulics_CAN.rx = false")
+            self.assertEqual(sd["before_at_ms"], 5000.0)
+            self.assertEqual(sd["after_at_ms"], 2500.0)
+
+        # Same-timestamp text-only change + single-sided added/removed steps
+        c_mix = self.cases["rc1_ex_b_text_only_change_and_added_removed_steps"]
+        data, reasons = _diff_timelines_with_reasons(c_mix["before"], c_mix["after"])
+        text = _capture_print_diff(data, reasons)
+        self.assertIn("before (2500 ms): set Operator.operator.lever_demand = 0", text)
+        self.assertIn("after  (2500 ms): set Pump.ecu.bus.Hydraulics_CAN.rx = false", text)
+        self.assertIn("step 2 (removed): passed@4000 ms | set Aux.valve = false", text)
+        self.assertIn("step 3 (added): passed@5000 ms | expect Pump.pressure ge 50", text)
+        self.assertNotIn("None@-", text)
+        self.assertEqual(_capture_print_diff(data), text)
 
 
 if __name__ == "__main__":

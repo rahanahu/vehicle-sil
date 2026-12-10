@@ -545,6 +545,22 @@ if (parsed.timeline) {
   const firstDiv: number | null = earliestDivergenceMs(diffRes, divOpts);
   const scFailDiff: TimelineScenarioFailureDiff | null = diffRes.scenarioFailureDiff;
   const firstStepDiff: TimelineStepDiff | undefined = diffRes.stepDiffs[0];
+  const stepTexts: [string | null | undefined, string | null | undefined] = [
+    firstStepDiff?.beforeText,
+    firstStepDiff?.afterText,
+  ];
+  const firstVarDiff = diffRes.variables.items[0];
+  const lastObs: [
+    number | boolean | null | undefined,
+    number | null | undefined,
+    number | boolean | null | undefined,
+    number | null | undefined,
+  ] = [
+    firstVarDiff?.lastBefore,
+    firstVarDiff?.lastBeforeMs,
+    firstVarDiff?.lastAfter,
+    firstVarDiff?.lastAfterMs,
+  ];
   const condDiff: TimelineStepConditionDiff | undefined = firstStepDiff?.conditionDiffs[0];
   const writeDiff: TimelineStepWriteDiff | undefined = firstStepDiff?.writeDiffs[0];
   const canEvDiff: TimelineStepCanEvidenceDiff | null | undefined = firstStepDiff?.canEvidenceDiff;
@@ -554,7 +570,7 @@ if (parsed.timeline) {
   const wallVars: readonly ['peer.speed', 'peer.app_time_max_us'] = WALL_CLOCK_VARIABLES;
   const isWall: boolean = isWallClockVariable('Engine.peer.speed');
 
-  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, faultActive, metaFaults, faultPart, scFailDiff, condDiff, writeDiff, canSigDiff, canSigDoc, wallVars, isWall, cmpSrcStr, cmpFileStr, loadedMain, loadedCmp, firstDiv];
+  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, faultActive, metaFaults, faultPart, scFailDiff, stepTexts, lastObs, condDiff, writeDiff, canSigDiff, canSigDoc, wallVars, isWall, cmpSrcStr, cmpFileStr, loadedMain, loadedCmp, firstDiv];
 }
 `,
     );
