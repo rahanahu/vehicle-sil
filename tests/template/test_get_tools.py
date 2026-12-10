@@ -21,7 +21,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
 GET_TOOLS = ROOT / "template" / "get_tools.py"
@@ -186,16 +186,16 @@ def _check_path_lines(tmp: Path) -> None:
          ],
          ["Command Prompt:", "PowerShell:"]),
         ("windows-x86_64", WINDOWS, windows, without,
-         lambda py: (
-             lambda win_py: [
-                 "with the line of your shell:",
-                 "Command Prompt:     set \"PATH=",
-                 "PowerShell:         $env:PATH = \"",
-                 "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
-                 f'Command Prompt:     if defined PYTHONPATH (set "PYTHONPATH={win_py};%PYTHONPATH%") else (set "PYTHONPATH={win_py}")',
-                 f'PowerShell:         $env:PYTHONPATH = if ($env:PYTHONPATH) {{ "{win_py};$env:PYTHONPATH" }} else {{ "{win_py}" }}',
-             ]
-         )(str(py).replace("/", "\\") if sys.platform == "win32" else str(py)),
+         # In-process get_tools() shares the outer interpreter's Path/os.sep even when MSYSTEM is
+         # popped from os.environ (unlike a subprocess on MSYS2 Python).
+         lambda py: [
+             "with the line of your shell:",
+             "Command Prompt:     set \"PATH=",
+             "PowerShell:         $env:PATH = \"",
+             "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
+             f'Command Prompt:     if defined PYTHONPATH (set "PYTHONPATH={py};%PYTHONPATH%") else (set "PYTHONPATH={py}")',
+             f'PowerShell:         $env:PYTHONPATH = if ($env:PYTHONPATH) {{ "{py};$env:PYTHONPATH" }} else {{ "{py}" }}',
+         ],
          ["MSYS2", "cygpath", "export"]),
         ("linux-x86_64", LINUX, linux, msys,
          lambda py: [
@@ -217,6 +217,38 @@ def _check_path_lines(tmp: Path) -> None:
             check(p.returncode == 0 and run in p.stdout, f"{what}: exit code 0 ({p.returncode}: {p.stderr})")
             check(all(w in p.stdout for w in want) and not any(u in p.stdout for u in unwanted),
                   f"{what}: prints {want} and none of {unwanted} ({p.stdout})")
+
+    # Verify Windows backslash Path formatting (native CPython / MSYSTEM-unset subprocess) under mocked os.name == "nt".
+    from unittest import mock
+
+    mod = _load_get_tools_module(GET_TOOLS)
+    win_target = PureWindowsPath(f"D:\\tools\\{WINDOWS}")
+    win_current = PureWindowsPath("D:\\tools\\current")
+    win_py_str = str(win_current / "python")
+    out = io.StringIO()
+    with (
+        mock.patch.object(mod.os, "name", "nt"),
+        mock.patch.dict(mod.os.environ, without, clear=True),
+        contextlib.redirect_stdout(out),
+    ):
+        mod.report(win_target, "windows-x86_64", "unpacked", current=win_current, current_is_link=True)
+    win_out = out.getvalue()
+    check(f'set "PATH={win_current / "bin"};%PATH%"' in win_out
+          and f'set "PYTHONPATH={win_py_str};%PYTHONPATH%"' in win_out
+          and f'"{win_py_str};$env:PYTHONPATH"' in win_out,
+          f"Windows native backslash report under os.name=nt, MSYSTEM unset: {win_out}")
+
+    out_msys = io.StringIO()
+    with (
+        mock.patch.object(mod.os, "name", "nt"),
+        mock.patch.dict(mod.os.environ, msys, clear=True),
+        contextlib.redirect_stdout(out_msys),
+    ):
+        mod.report(win_target, "windows-x86_64", "unpacked", current=win_current, current_is_link=True)
+    msys_out = out_msys.getvalue()
+    check('export PYTHONPATH="D:/tools/current/python${PYTHONPATH:+;$PYTHONPATH}"' in msys_out
+          and "cygpath -u 'D:\\tools\\current\\bin'" in msys_out,
+          f"Windows MSYS2 report under os.name=nt, MSYSTEM=UCRT64: {msys_out}")
 
 
 def _check_broken(tmp: Path) -> None:

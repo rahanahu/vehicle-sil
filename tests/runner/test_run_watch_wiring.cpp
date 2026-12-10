@@ -210,25 +210,27 @@ TEST_CASE(run_watch_emits_stand_still_and_recovery_lines_via_run_output)
     RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
                    outcome, clean_now);
 
-    // Block Member inside its very first step handler so virtual time stays at t=0 ms (not paused)
-    // until StandStill's line is observed, then release the step handler so virtual time advances
+    // Start paused with blocking disarmed so start_together() never deadlocks in step 0; arm
+    // blocking once started, then resume so Member blocks at its next step (virtual time stands
+    // still while not paused) until StandStill's line is observed, then release so time advances
     // and StandStill emits the "virtual time advances again" line.
     std::mutex step_mu;
     std::condition_variable step_cv;
     bool in_step = false;
+    std::atomic<bool> arm_block{false};
     std::atomic<bool> release_step{false};
 
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
     options.registry_uri = registry.uri;
     options.required_participants = {"Member"};
-    options.time_control = TimeControlOptions{.step = 10ms, .start_paused = false};
+    options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
     options.stop_at = 30ms;
     SimulationController controller(options);
     auto peer = std::make_unique<ParticipantRuntime>(
         vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
     peer->set_step_handler([&](SimTime, SimDuration) {
-        if (release_step.load(std::memory_order_acquire))
+        if (!arm_block.load(std::memory_order_acquire) || release_step.load(std::memory_order_acquire))
         {
             return;
         }
@@ -241,7 +243,9 @@ TEST_CASE(run_watch_emits_stand_still_and_recovery_lines_via_run_output)
                              [&] { return release_step.load(std::memory_order_relaxed); });
         }
     });
-    vehicle_sil::unit::start_together(controller, {peer.get()}, 30s);
+    vehicle_sil::unit::start_together(controller, {peer.get()}, vehicle_sil::test::scaled_timeout(30s));
+    arm_block.store(true, std::memory_order_release);
+    controller.resume();
 
     {
         std::unique_lock lock(step_mu);
