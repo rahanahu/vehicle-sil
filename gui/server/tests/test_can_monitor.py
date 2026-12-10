@@ -6,7 +6,7 @@ import asyncio
 import json
 
 import pytest
-from conftest import CONFIGS, scaled, until_async
+from conftest import CONFIGS
 from fake_runtime import DEFAULT_FEATURES, in_process_gui
 
 from vehicle_sil_gui.can_monitor import MAX_STDERR_BYTES
@@ -290,16 +290,21 @@ def test_can_monitor_bounded_storage_and_shutdown_escalation(monkeypatch: pytest
         monkeypatch.setenv("REPLAY_MONITOR_FLOOD", "250")
         small_limits = CanLimits(max_frames=40, max_frames_per_network=30, max_bytes=1024 * 1024)
         async with in_process_gui(CONFIGS, can_limits=small_limits) as env:
+            flood_done = asyncio.Event()
+            orig_handle_flood = env.server.can_monitor._handle_event
+
+            def track_flood(mon, ev) -> None:
+                orig_handle_flood(mon, ev)
+                if mon.store.summary()["total_frames"] >= 250:
+                    flood_done.set()
+
+            monkeypatch.setattr(env.server.can_monitor, "_handle_event", track_flood)
             st, _ = await env.client.post(
                 "api/can-monitor",
                 {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1", "CAN2"]},
             )
             assert st == 200
-            async def _flood_reached() -> bool:
-                _, s = await env.client.get("api/can-monitor")
-                return s["monitor"]["can"]["total_frames"] >= 250
-
-            assert await until_async(_flood_reached)
+            await asyncio.wait_for(flood_done.wait(), timeout=5.0)
             _, snap = await env.client.get("api/can-monitor")
             can = snap["monitor"]["can"]
             assert can["total_frames"] == 250
@@ -345,17 +350,26 @@ def test_can_monitor_start_stop_race_and_premature_exit_hardening(monkeypatch: p
                 spawned.append(proc)
                 return proc
 
+            orig_wait_start = env.server.can_monitor._wait_in_flight_start
+            stop_armed = asyncio.Event()
+
+            async def track_wait_start(*, cancel: bool) -> None:
+                asyncio.get_running_loop().call_soon(stop_armed.set)
+                return await orig_wait_start(cancel=cancel)
+
             monkeypatch.setattr(cm_mod.process, "start", slow_start)
+            monkeypatch.setattr(env.server.can_monitor, "_wait_in_flight_start", track_wait_start)
             start_task = asyncio.create_task(
                 env.client.post(
                     "api/can-monitor",
                     {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]},
                 )
             )
-            await asyncio.wait_for(entered.wait(), timeout=scaled(5.0))
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
             assert env.server.can_monitor.is_active() is True
             stop_task = asyncio.create_task(env.client.post("api/can-monitor/stop", {}))
-            assert await until_async(lambda: asyncio.sleep(0, env.server.can_monitor._cancel_starting))
+            await asyncio.wait_for(stop_armed.wait(), timeout=5.0)
+            assert env.server.can_monitor._cancel_starting is True
             release.set()
 
             st_start, start_body = await start_task
@@ -400,7 +414,7 @@ def test_can_monitor_start_stop_race_and_premature_exit_hardening(monkeypatch: p
                     CanMonitorStartRequest(registry_uri="silkit://127.0.0.1:8500", networks=["CAN1"])
                 )
             )
-            await asyncio.wait_for(wait_entered.wait(), timeout=scaled(5.0))
+            await asyncio.wait_for(wait_entered.wait(), timeout=5.0)
             assert env.server.can_monitor._starting_proc is spawned_b1[0]
             start_task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -448,7 +462,7 @@ def test_can_monitor_start_stop_race_and_premature_exit_hardening(monkeypatch: p
 
             monkeypatch.setattr(env.server.runs, "ensure_usable", slow_ensure)
             prep_task = asyncio.create_task(env.client.post("api/prepare", {"file": "simulation.yaml"}))
-            await asyncio.wait_for(prep_entered.wait(), timeout=scaled(5.0))
+            await asyncio.wait_for(prep_entered.wait(), timeout=5.0)
             st_mon_race, mon_race_body = await env.client.post(
                 "api/can-monitor",
                 {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]},
@@ -464,19 +478,22 @@ def test_can_monitor_start_stop_race_and_premature_exit_hardening(monkeypatch: p
         # 2. Premature can_status("ended") while process still alive keeps is_active() True (409)
         monkeypatch.setenv("REPLAY_MONITOR_FAULT", "premature-ended")
         async with in_process_gui(CONFIGS) as env:
+            premature_ended = asyncio.Event()
+            orig_handle_end = env.server.can_monitor._handle_event
+
+            def track_premature_end(mon, ev) -> None:
+                orig_handle_end(mon, ev)
+                if ev.get("event") == "can_status" and ev.get("state") == "ended":
+                    premature_ended.set()
+
+            monkeypatch.setattr(env.server.can_monitor, "_handle_event", track_premature_end)
             st, _ = await env.client.post(
                 "api/can-monitor",
                 {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]},
             )
             assert st == 200
-            snap: dict = {}
-
-            async def _premature_ended_seen() -> bool:
-                nonlocal snap
-                _, snap = await env.client.get("api/can-monitor")
-                return ((snap.get("monitor") or {}).get("can") or {}).get("state") == "ended"
-
-            assert await until_async(_premature_ended_seen)
+            await asyncio.wait_for(premature_ended.wait(), timeout=5.0)
+            _, snap = await env.client.get("api/can-monitor")
             assert snap["monitor"]["can"]["state"] == "ended"
             assert snap["monitor"]["state"] == "recording"
             assert env.server.can_monitor.is_active() is True
