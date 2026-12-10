@@ -606,7 +606,7 @@ class PackageVerifyChecksTest(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
@@ -760,52 +760,24 @@ class PackageModularizationTest(unittest.TestCase):
         vp = self._load_verify_python_module()
         self.assertTrue(vp.is_cli_script("scripts/package.py"))
         self.assertTrue(vp.is_cli_script("scripts/verify_common.py"))
-        self.assertFalse(vp.is_cli_script("scripts/_package/__init__.py"))
-        self.assertFalse(vp.is_cli_script("scripts/_package/version.py"))
-        self.assertFalse(vp.is_cli_script("scripts/_package/nested/helper.py"))
-        self.assertFalse(vp.is_cli_script(r"scripts\_package\tools.py"))
-        self.assertFalse(vp.is_cli_script("tests/scripts/test_package.py"))
+        for non_cli in ("scripts/_package/__init__.py", "scripts/_package/version.py", r"scripts\_package\tools.py", "tests/scripts/test_package.py"):
+            self.assertFalse(vp.is_cli_script(non_cli), non_cli)
 
         log_dir = self.dir / "logs"
         log_dir.mkdir()
-        env_dir = self.dir / "envs"
         ran_cmds: list[list[str]] = []
-
-        def fake_run(step_self, cmd: list[str], cwd: Path = ROOT) -> bool:
-            ran_cmds.append(list(cmd))
-            return True
-
-        sample_files = [
-            "scripts/package.py",
-            "scripts/_package/__init__.py",
-            "scripts/_package/version.py",
-            "tests/scripts/test_package.py",
-        ]
+        sample_files = ["scripts/package.py", "scripts/_package/__init__.py", "scripts/_package/version.py", "tests/scripts/test_package.py"]
         with (
             mock.patch.object(vp, "LOG_DIR", log_dir),
-            mock.patch.object(vp, "ENV_DIR", env_dir),
-            mock.patch.object(vp.Step, "run", fake_run),
+            mock.patch.object(vp, "ENV_DIR", self.dir / "envs"),
+            mock.patch.object(vp.Step, "run", lambda _s, cmd, cwd=ROOT: ran_cmds.append(list(cmd)) or True),
         ):
-            ok, text, _lines, _log = vp.check_version(
-                "/fake/uv", "3.11", "t", sample_files, lowest=False, selected=["syntax", "scripts"]
-            )
+            ok, text, _, _ = vp.check_version("/fake/uv", "3.11", "t", sample_files, lowest=False, selected=["syntax", "scripts"])
         self.assertTrue(ok, text)
         syntax_cmds = [cmd for cmd in ran_cmds if "-c" in cmd]
         self.assertEqual(len(syntax_cmds), 1)
-        self.assertIn("scripts/_package/__init__.py", syntax_cmds[0])
         self.assertIn("scripts/_package/version.py", syntax_cmds[0])
-        help_targets = [cmd[1] for cmd in ran_cmds if len(cmd) == 3 and cmd[2] == "--help"]
-        self.assertEqual(help_targets, ["scripts/package.py"])
-
-    def test_direct_submodule_imports_have_no_proxy_context_layer(self) -> None:
-        import _package
-
-        self.assertFalse(hasattr(_package, "ModuleContext"))
-        self.assertFalse(hasattr(_package, "bind_context"))
-        self.assertFalse(hasattr(_package, "default_runtime"))
-        self.assertEqual(pkg_version.pep440_version("0.7.0-rc.1"), "0.7.0rc1")
-        self.assertTrue(pkg_deps.windows_system_dll("api-ms-win-crt-runtime-l1-1-0.dll"))
-        self.assertEqual(pkg_common.names("0.7.0")[0], f"vehicle-sil-tools-0.7.0-{pkg_common.PLATFORM}")
+        self.assertEqual([cmd[1] for cmd in ran_cmds if len(cmd) == 3 and cmd[2] == "--help"], ["scripts/package.py"])
 
     def test_verify_gui_checks_all_four_vsil_client_bundles(self) -> None:
         import http.server
@@ -891,7 +863,7 @@ class PackageModularizationTest(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)

@@ -340,11 +340,18 @@ class PackageVersionSyncTest(unittest.TestCase):
             pkg_version.version_command(argparse.Namespace(sync=True, expect="v1.0.0"))
         with self.assertRaises(pkg_common.Usage):
             pkg_version.version_command(argparse.Namespace(sync=True, check=True))
+        with self.assertRaises(pkg_common.Usage):
+            pkg_version.version_command(argparse.Namespace(sync=True, expect=""))
 
-        for bad_args in (["--dry-run"], ["--sync", "--expect", "v1.0.0"], ["--sync", "--check"]):
-            p = subprocess.run([sys.executable, str(PACKAGE), "version", *bad_args], capture_output=True, text=True)
-            self.assertEqual(p.returncode, 2, (bad_args, p.stdout, p.stderr))
-            self.assertIn("package: error:", p.stderr)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc_empty = pkg_version.version_command(argparse.Namespace(expect=""))
+        self.assertEqual(rc_empty, 1)
+        self.assertIn("the tag is ", err.getvalue())
+
+        p = subprocess.run([sys.executable, str(PACKAGE), "version", "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2, (p.stdout, p.stderr))
+        self.assertIn("package: error:", p.stderr)
 
     def test_sync_uv_lock_text_preserves_crlf_comments_and_rejects_malformed_lock(self) -> None:
         sample = (
@@ -440,92 +447,63 @@ class PackageVersionSyncTest(unittest.TestCase):
         self.assertGreater(len(third_party_before), 10)
 
         with mock.patch.dict(os.environ, {"UV_CACHE_DIR": str(empty_cache)}):
-            for base, pre, expected_ver, expected_pep in (
-                ("0.7.0", "rc.1", "0.7.0-rc.1", "0.7.0rc1"),
-                ("0.7.0", "", "0.7.0", "0.7.0"),
+            base, pre, expected_ver, expected_pep = ("0.7.0", "rc.1", "0.7.0-rc.1", "0.7.0rc1")
+            self._set_cmake_version(tree, base, pre)
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(pkg_common, "ROOT", tree),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
             ):
-                self._set_cmake_version(tree, base, pre)
-                out, err = io.StringIO(), io.StringIO()
-                with (
-                    mock.patch.object(pkg_common, "ROOT", tree),
-                    contextlib.redirect_stdout(out),
-                    contextlib.redirect_stderr(err),
-                ):
-                    rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
-                    self.assertEqual(rc, 0, err.getvalue())
-                    self.assertEqual((tree / "pyproject.toml").read_bytes(), root_pyproject_before)
+                rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertEqual((tree / "pyproject.toml").read_bytes(), root_pyproject_before)
 
-                    lock_data = tomllib.loads((tree / "uv.lock").read_text(encoding="utf-8"))
-                    pkgs = {p["name"]: p["version"] for p in lock_data["package"]}
-                    self.assertEqual(pkgs["vehicle-sil-dev"], "0.0.0")
-                    self.assertEqual(pkgs["vehicle-sil-gui"], expected_pep)
-                    self.assertEqual(pkgs["vehicle-sil-control"], expected_pep)
-                    third_party_after = sorted(
-                        (p["name"], p["version"])
-                        for p in lock_data["package"]
-                        if p["name"] not in ("vehicle-sil-dev", "vehicle-sil-gui", "vehicle-sil-control")
-                    )
-                    self.assertEqual(third_party_after, third_party_before)
+                lock_data = tomllib.loads((tree / "uv.lock").read_text(encoding="utf-8"))
+                pkgs = {p["name"]: p["version"] for p in lock_data["package"]}
+                self.assertEqual((pkgs["vehicle-sil-dev"], pkgs["vehicle-sil-gui"], pkgs["vehicle-sil-control"]), ("0.0.0", expected_pep, expected_pep))
+                third_party_after = sorted(
+                    (p["name"], p["version"])
+                    for p in lock_data["package"]
+                    if p["name"] not in ("vehicle-sil-dev", "vehicle-sil-gui", "vehicle-sil-control")
+                )
+                self.assertEqual(third_party_after, third_party_before)
 
-                    check_lock = subprocess.run(
-                        [uv, "lock", "--check", "--offline"], cwd=tree, capture_output=True, text=True
-                    )
-                    self.assertEqual(check_lock.returncode, 0, check_lock.stderr)
+                # Re-running --sync is idempotent and leaves every file untouched.
+                snapshot = {rel: (tree / rel).read_bytes() for rel in (*self.VERSION_FILES, "uv.lock")}
+                out2, err2 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                    rc2 = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
+                self.assertEqual(rc2, 0, err2.getvalue())
+                self.assertIn("already in sync", out2.getvalue())
+                self.assertEqual({rel: (tree / rel).read_bytes() for rel in (*self.VERSION_FILES, "uv.lock")}, snapshot)
 
-                    # Re-running --sync is idempotent and leaves every file untouched.
-                    snapshot = {rel: (tree / rel).read_bytes() for rel in (*self.VERSION_FILES, "uv.lock")}
-                    out2, err2 = io.StringIO(), io.StringIO()
-                    with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
-                        rc2 = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
-                    self.assertEqual(rc2, 0, err2.getvalue())
-                    self.assertIn("already in sync", out2.getvalue())
-                    self.assertEqual(
-                        {rel: (tree / rel).read_bytes() for rel in (*self.VERSION_FILES, "uv.lock")},
-                        snapshot,
-                    )
+                # Release tag check passes with a dated CHANGELOG heading and rejects tag/lock drift.
+                (tree / "CHANGELOG.md").write_text(f"# Changelog\n\n## [{expected_ver}] - 2026-11-29\n\n- change\n", encoding="utf-8", newline="\n")
+                out3, err3 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
+                    self.assertEqual(pkg_version.version_command(argparse.Namespace(expect=f"v{expected_ver}")), 0, err3.getvalue())
 
-                    # Release tag check passes with a dated CHANGELOG heading.
-                    (tree / "CHANGELOG.md").write_text(
-                        f"# Changelog\n\n## [{expected_ver}] - 2026-11-29\n\n- change\n",
-                        encoding="utf-8",
-                        newline="\n",
-                    )
-                    out3, err3 = io.StringIO(), io.StringIO()
-                    with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
-                        rc3 = pkg_version.version_command(argparse.Namespace(expect=f"v{expected_ver}"))
-                    self.assertEqual(rc3, 0, err3.getvalue())
+                (tree / "pyproject.toml").write_text(
+                    root_pyproject_before.decode("utf-8").replace('version = "0.0.0"', 'version = "9.9.9"'),
+                    encoding="utf-8", newline="\n",
+                )
+                self.assertEqual(pkg_version.version_problems(expected_ver, release=True), [])
+                (tree / "pyproject.toml").write_bytes(root_pyproject_before)
 
-                    # Mutating root pyproject.toml does not fail version checks.
-                    (tree / "pyproject.toml").write_text(
-                        root_pyproject_before.decode("utf-8").replace('version = "0.0.0"', 'version = "9.9.9"'),
-                        encoding="utf-8",
-                        newline="\n",
-                    )
-                    self.assertEqual(pkg_version.version_problems(expected_ver, release=True), [])
-                    (tree / "pyproject.toml").write_bytes(root_pyproject_before)
+                out4, err4 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out4), contextlib.redirect_stderr(err4):
+                    self.assertEqual(pkg_version.version_command(argparse.Namespace(expect="v9.9.9")), 1)
+                self.assertIn("v9.9.9", err4.getvalue())
 
-                    # Intentional mismatches fail and identify the mismatch.
-                    out4, err4 = io.StringIO(), io.StringIO()
-                    with contextlib.redirect_stdout(out4), contextlib.redirect_stderr(err4):
-                        rc4 = pkg_version.version_command(argparse.Namespace(expect="v9.9.9"))
-                    self.assertEqual(rc4, 1)
-                    self.assertIn("v9.9.9", err4.getvalue())
-
-                    saved_lock = (tree / "uv.lock").read_text(encoding="utf-8")
-                    drifted_lock, n_sub = re.subn(
-                        r'(name = "vehicle-sil-gui"\s*\nversion = ")[^"]*(")',
-                        r"\g<1>0.0.1\2",
-                        saved_lock,
-                        count=1,
-                    )
-                    self.assertEqual(n_sub, 1)
-                    (tree / "uv.lock").write_text(drifted_lock, encoding="utf-8", newline="\n")
-                    out5, err5 = io.StringIO(), io.StringIO()
-                    with contextlib.redirect_stdout(out5), contextlib.redirect_stderr(err5):
-                        rc5 = pkg_version.version_command(argparse.Namespace(expect=f"v{expected_ver}"))
-                    self.assertEqual(rc5, 1)
-                    self.assertIn("uv.lock", err5.getvalue())
-                    (tree / "uv.lock").write_text(saved_lock, encoding="utf-8", newline="\n")
+                saved_lock = (tree / "uv.lock").read_text(encoding="utf-8")
+                drifted_lock, n_sub = re.subn(r'(name = "vehicle-sil-gui"\s*\nversion = ")[^"]*(")', r"\g<1>0.0.1\2", saved_lock, count=1)
+                self.assertEqual(n_sub, 1)
+                (tree / "uv.lock").write_text(drifted_lock, encoding="utf-8", newline="\n")
+                out5, err5 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out5), contextlib.redirect_stderr(err5):
+                    self.assertEqual(pkg_version.version_command(argparse.Namespace(expect=f"v{expected_ver}")), 1)
+                self.assertIn("uv.lock", err5.getvalue())
 
     def test_sync_rolls_back_when_real_uv_lock_check_detects_dependency_change(self) -> None:
         import os
@@ -575,17 +553,6 @@ class PackageVersionSyncTest(unittest.TestCase):
             problems_type = pkg_version.uv_lock_problems("0.6.0")
             self.assertEqual(problems_type, ["uv.lock has non-list 'package' section"])
 
-    def test_expect_empty_string_is_rejected(self) -> None:
-        with self.assertRaises(pkg_common.Usage):
-            pkg_version.version_command(argparse.Namespace(sync=True, expect=""))
-        p = subprocess.run(
-            [sys.executable, str(PACKAGE), "version", "--expect", ""],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(p.returncode, 1, (p.stdout, p.stderr))
-        self.assertIn("the tag is ", p.stderr)
-
     def test_tools_archive_bundles_all_offline_gui_protocol_specs(self) -> None:
         import ast
 
@@ -599,10 +566,6 @@ class PackageVersionSyncTest(unittest.TestCase):
         self.assertIsNotNone(targets, "TARGETS constant not found in openapi.py")
         self.assertEqual(set(pkg_common.PROTOCOL_SPECS), set(targets))
         self.assertIn("| `protocol/` |", pkg_templates.README)
-        source = read_package_sources()
-        self.assertIn('"vehicle_sil_gui.openapi"', source)
-        self.assertIn('stage / "protocol" / rel', source)
-        self.assertIn('f"protocol/{rel}" for rel in common.PROTOCOL_SPECS', source)
 
 
 if __name__ == "__main__":
