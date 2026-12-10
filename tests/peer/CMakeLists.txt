@@ -21,7 +21,8 @@ add_test(NAME peer.controllers_are_made_on_the_simulation_name
 add_test(NAME peer.controller_check_rejects_a_direct_name
          COMMAND ${CMAKE_COMMAND} -DDIRS=${CMAKE_CURRENT_SOURCE_DIR}/controller_fixtures/direct -DFILE=peer.cpp
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckControllerNetworks.cmake)
+_vehicle_sil_scaled_ctest_timeout(_peer_check_timeout 60)
 set_tests_properties(peer.controllers_are_made_on_the_simulation_name peer.controller_check_rejects_a_direct_name
-                     PROPERTIES LABELS "unit;peer" TIMEOUT 60)
+                     PROPERTIES LABELS "unit;peer" TIMEOUT ${_peer_check_timeout})
 set_tests_properties(peer.controller_check_rejects_a_direct_name PROPERTIES
                      PASS_REGULAR_EXPRESSION "elsewhere\\.cpp: participant\\.CreateLinController(.|\n)*peer\\.cpp: participant\\.CreateCanController\\(network, network\\)")

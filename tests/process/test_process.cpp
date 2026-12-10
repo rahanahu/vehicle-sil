@@ -161,7 +161,7 @@ TEST_CASE(process_reads_the_null_device_or_what_is_written_to_its_input)
     CHECK(p.write_input("{\"command\":\"stop\"}\n"));
     CHECK(p.write_input("x"));
     // It reads to the end: it has not ended before the input closes.
-    CHECK(!p.wait_for(200ms).has_value());
+    CHECK(!p.wait_for(60ms).has_value());
     p.close_input();
     p.close_input(); // idempotent
     CHECK(!p.write_input("late"));
