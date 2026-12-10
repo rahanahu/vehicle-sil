@@ -1050,15 +1050,26 @@ def test_serve_check_failed_keeps_resident_ready_without_advancing_session_id(tm
 
 def test_serve_check_timeout_aborts_hung_launcher_and_recovers(tmp_path: Path) -> None:
     async def run() -> None:
-        async with _serve_gui(tmp_path, variables=False, stop_timeout_s=0.1, check_timeout_s=0.2,
+        async with _serve_gui(tmp_path, variables=False,
                               env={"FAKE_SERVE_BEHAVIOR": "check-hang"}) as (server, c, _):
             rt = server.runs.runtime
             assert isinstance(rt, ServeRuntime)
             sock = await c.ws()
             await sock.until(lambda m: m["type"] == "synced")
 
-            st, err = await c.post("api/run", {"file": "a.yaml"})
+            # Scope the short fault-triggering timeout strictly to the hung staged-check call so neither
+            # file-only inspection nor the subsequent recovery run shares a 0.2 s deadline.
+            orig_check_timeout = server.runs._check_timeout_s
+            orig_stop_timeout = server.runs._stop_timeout_s
+            server.runs._check_timeout_s = 0.2
+            server.runs._stop_timeout_s = 0.1
+            try:
+                st, err = await c.post("api/run", {"file": "a.yaml"})
+            finally:
+                server.runs._check_timeout_s = orig_check_timeout
+                server.runs._stop_timeout_s = orig_stop_timeout
             assert st == 504 and err["error"]["code"] == "check-timeout", err
+            assert rt.resident_starts == 1
             assert not server.runs._runs
             st_sess, cur = await c.get("api/session")
             assert st_sess == 200 and cur["session"] is None
