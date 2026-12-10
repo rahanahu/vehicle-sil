@@ -430,11 +430,9 @@ void scenario_autonomous_pre_start(const SuiteOptions& o)
     const fs::path writer_summary = o.work_dir / "writer_summary.json";
     const fs::path reader_summary = o.work_dir / "reader_summary.json";
 
-    std::string dead_uri;
     {
         RegistryProcess reg(o.registry, o.work_dir);
         const std::string uri = reg.uri();
-        dead_uri = uri;
 
         ManagedProcess reader(
             o.peer,
@@ -533,6 +531,13 @@ void scenario_autonomous_pre_start(const SuiteOptions& o)
 
         reg.stop();
     }
+
+    // Use privileged port 1 (outside ip_local_port_range and free_port()) rather than the stopped
+    // ephemeral `reg.uri()` port: under parallel CTest load, another participant acceptor (or
+    // monitor's own `tcp://127.0.0.1:0` acceptor) can reuse the freed ephemeral port, reply with
+    // ParticipantAnnouncementReply without KnownParticipants, and deadlock SIL Kit's
+    // ConnectKnownParticipants forever.
+    const std::string dead_uri = "silkit://127.0.0.1:1";
 
     // Unreachable registry fails cleanly with exit code 3 and clear stderr diagnostic.
     ManagedProcess unreachable(
