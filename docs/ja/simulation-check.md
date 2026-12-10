@@ -511,7 +511,7 @@ failed: 3 errors, 1 warning, 0 notes
 
 **`reported`**: キーは `vehicle_sil`、`name`、`step_ns`、`networks` です（`--describe` の JSON と同じ形で、報告された場合は省略可能な `controller` と LIN master の `min_slot_ns` を含みます）。ネットワークの名前は実行ファイルの名前のままで、`network_names` を当てる前です。ノードのアドレスと NAME も、実行ファイルのコードの値のままで、`j1939_nodes` を当てる前です。変数は、次の `variables` にあります。
 
-**`variables`**: 設定ファイルの `variables`（対応表）を反映した後の名前、型、範囲、単位です。シナリオと Control API が見るものと同じです。対応表がなければ、ECU が出力したままです。要素の形は `--describe` の JSON の `variables[]` と同じです（`name`、`type`、`causality`、`unit`、`min`、`max`、`step`、`description`、`initial`、`items`、`builtin`。[ecu-executable.md](ecu-executable.md) の「JSON の形式」）。`initial` は ECU の宣言が終わった時点（最初のステップより前）の値で、対応表の倍率とオフセットを反映します。ECU が開始処理で別の値を設定すると 0 ms の値は違うことがあり、読めなかったときは `null` です。実行の前に、どの ECU にどの変数があるかを見るのに使います。
+**`variables`**: 設定ファイルの `variables`（対応表）を反映した後の名前、型、範囲、単位です。シナリオと Control API が見るものと同じです。対応表がなければ、ECU が出力したままです。要素の形は `--describe` の JSON の `variables[]` と同じです（`name`、`type`、`causality`、`unit`、`min`、`max`、`step`、`description`、`initial`、`items`、`builtin`、省略可能な `reports_availability`。[ecu-executable.md](ecu-executable.md) の「JSON の形式」）。`initial` は ECU の宣言が終わった時点（最初のステップより前）の値で、対応表の倍率とオフセットを反映します。ECU が開始処理で別の値を設定すると 0 ms の値は違うことがあり、読めなかったときは `null` です。実行の前に、どの ECU にどの変数があるかを見るのに使います。
 
 | `variables` の値 | 意味 |
 |---|---|

@@ -6,7 +6,8 @@
 //                 reports it (the test ECU's "availability"): a scenario writes an input that it
 //                 reported Inactive and expects the output of it, and passes. The same ECU without
 //                 the report ("availability-silent") gives the same scenario result and the same
-//                 timeline, and the same --describe: the availability is information only.
+//                 timeline (the availability is information only for writes/reads), while
+//                 --describe reports "reports_availability": true only on reporting variables.
 #include "launch_run_support.hpp"
 
 #include <array>
@@ -50,10 +51,27 @@ void availability(const Options& o)
     const auto reported = run("availability");
     require(contains(reported[1], "\"variable\": \"Nvm.io.in1\""), "the timeline has the input:\n" + reported[1]);
     require(contains(reported[2], "\"name\": \"io.in1\""), "--describe has the input:\n" + reported[2]);
+    require(contains(reported[2], "\"describe-availability\""), "--describe has describe-availability feature:\n" + reported[2]);
+    require(contains(reported[2], "\"reports_availability\": true"),
+            "--describe reports_availability on reporting variables:\n" + reported[2]);
+    require(!contains(reported[2], "\"unknown\""), "--describe does not emit initial availability state:\n" + reported[2]);
     log("CHECK a scenario that writes an Inactive input and expects its output passes -> ok");
     const auto silent = run("availability-silent");
     expect_text(silent[0], reported[0], "the scenario of the ECU that does not report its availability");
     expect_text(silent[1], reported[1], "the timeline of the ECU that does not report its availability");
-    expect_text(silent[2], reported[2], "--describe of the ECU that does not report its availability");
-    log("CHECK the same scenario result, timeline and --describe without the availability -> ok");
+    require(contains(silent[2], "\"describe-availability\""),
+            "silent --describe also has describe-availability feature:\n" + silent[2]);
+    require(!contains(silent[2], "reports_availability"),
+            "silent --describe omits reports_availability:\n" + silent[2]);
+    std::string reported_without_flag = reported[2];
+    const std::string flag = ",\n      \"reports_availability\": true";
+    std::size_t count = 0;
+    for (std::size_t pos = 0; (pos = reported_without_flag.find(flag, pos)) != std::string::npos;)
+    {
+        reported_without_flag.erase(pos, flag.size());
+        ++count;
+    }
+    require(count == 4, "exactly 4 io.* variables report availability, got " + std::to_string(count));
+    expect_text(silent[2], reported_without_flag, "--describe without reports_availability matches silent");
+    log("CHECK the same scenario result and timeline, and --describe differs only by reports_availability -> ok");
 }

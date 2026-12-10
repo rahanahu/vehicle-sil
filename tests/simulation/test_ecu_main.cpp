@@ -166,7 +166,7 @@ vehicle_sil::EcuDescription offered(vehicle_sil::EcuDescription description)
     description.control = vehicle_sil::ControlOffer{"silkit", vehicle_sil::control::wire::kVersion,
                                                      vehicle_sil::control::wire::kRevision,
                                                      vehicle_sil::control::AgentOptions{}.sample_period};
-    description.features = {"map-network", "j1939-node", "sample-every-step"};
+    description.features = {"map-network", "j1939-node", "sample-every-step", "describe-availability"};
     return description;
 }
 
@@ -496,10 +496,12 @@ TEST_CASE(ecu_main_describe_writes_the_json_of_the_ecu)
     CHECK_EQ(probe.made, 1);
     CHECK_EQ(probe.steps, 0); // nothing ran
     require(contains(r.out, "\"name\": \"Engine\",\n  \"step_ns\": 10000000,\n"), "name and step", r);
-    // The executable says that it takes --map-network, --j1939-node and --sample-every-step, last
-    // and whatever else is given.
+    // The executable says that it takes --map-network, --j1939-node, --sample-every-step and
+    // reports availability capability in --describe, last and whatever else is given.
+    CHECK(vehicle_sil::ecu_executable::kFeatureDescribeAvailability == "describe-availability");
     const std::string features =
-        "  \"features\": [\n    \"map-network\",\n    \"j1939-node\",\n    \"sample-every-step\"\n  ]\n}\n";
+        "  \"features\": [\n    \"map-network\",\n    \"j1939-node\",\n    \"sample-every-step\",\n"
+        "    \"describe-availability\"\n  ]\n}\n";
     require(r.out.size() > features.size() && r.out.compare(r.out.size() - features.size(), features.size(), features) == 0,
             "the features", r);
     const Result quiet = call({"--describe", "--no-control", "--name", "Other"});
@@ -1125,6 +1127,26 @@ TEST_CASE(ecu_main_offers_its_variables_to_the_simulation_unless_no_control)
     const Result help = call({"--help"});
     require(contains(help.out, "[--no-control]") && contains(help.out, "  --no-control            with --registry-uri: do not offer"),
             "the usage has --no-control", help);
+}
+
+TEST_CASE(ecu_main_describe_reports_availability_capability_without_initial_state)
+{
+    double lever = 0.0;
+    double plain = 0.0;
+    const Result avail = call_with({"--describe"}, [&lever, &plain](Ecu& ecu) {
+        ecu.input("aux.lever", &lever, {.availability = vehicle_sil::control::Availability::Unknown});
+        ecu.output("aux.plain", &plain);
+    });
+    require(avail.code == 0, "avail --describe", avail);
+    require(contains(avail.out, "\"name\": \"aux.lever\"") &&
+                contains(avail.out, "\"builtin\": false,\n      \"reports_availability\": true\n") &&
+                !contains(avail.out, "\"unknown\"") && !contains(avail.out, "\"availability\""),
+            "aux.lever reports availability statically", avail);
+    const auto plain_at = avail.out.find("\"name\": \"aux.plain\"");
+    const auto bus_at = avail.out.find("  ],\n  \"control\":");
+    require(plain_at != std::string::npos && bus_at != std::string::npos &&
+                avail.out.substr(plain_at, bus_at - plain_at).find("reports_availability") == std::string::npos,
+            "aux.plain omits reports_availability", avail);
 }
 
 TEST_CASE(ecu_main_map_network_renames_the_networks_of_the_run)

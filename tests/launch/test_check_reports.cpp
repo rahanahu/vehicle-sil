@@ -811,6 +811,22 @@ TEST_CASE(the_json_report_shows_the_seen_variables_and_the_map_of_an_entry_that_
     // An entry without variables has no "variable_map" (the key says that the entry has a map).
     r.config->participants[0].variables.clear();
     CHECK(format_json(r).find("variable_map") == std::string::npos);
+
+    // Mapped reporting variables preserve "reports_availability": true in check --json;
+    // non-reporting variables omit it.
+    r.participants[0].ecu->description.variables[0].reports_availability = true;
+    r.config->participants[0].variables = {speed};
+    r.config->participants[0].variable_lines = {7};
+    const std::string mapped_json = format_json(r);
+    const auto mapped_from = mapped_json.find("      \"variables\": [");
+    const auto mapped_to = mapped_json.find("      \"variable_map\":", mapped_from);
+    CHECK(mapped_from != std::string::npos && mapped_to != std::string::npos);
+    const std::string mapped_vars = mapped_json.substr(mapped_from, mapped_to - mapped_from);
+    CHECK(mapped_vars.find("\"name\": \"engine.speed\"") != std::string::npos);
+    CHECK(mapped_vars.find("\"builtin\": false,\n          \"reports_availability\": true\n") != std::string::npos);
+    const auto gear_at = mapped_vars.find("\"name\": \"gear_raw\"");
+    CHECK(gear_at != std::string::npos);
+    CHECK(mapped_vars.substr(gear_at).find("reports_availability") == std::string::npos);
 }
 
 TEST_CASE(the_json_report_says_whether_the_commands_are_the_same)
