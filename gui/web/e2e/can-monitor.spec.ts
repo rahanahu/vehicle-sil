@@ -29,11 +29,6 @@ async function startRunWithCan(
   return body.run_id;
 }
 
-test.beforeEach(async ({ page, locale }) => {
-  await openRun(page, languageOf(locale));
-  await stopIfRunning(page, languageOf(locale));
-});
-
 test.afterEach(async ({ page }) => {
   await stopOnServer(page).catch(() => undefined);
 });
@@ -60,87 +55,98 @@ test('idle /can CTA enables CAN recording on /run and unrecorded run shows not-r
   );
 });
 
-test('live /can streams Raw/J1939/Latest trace with /run chip count and stays layout-clean', async ({
-  page,
-}) => {
-  await choose(page, 'forever.yaml');
-  await openAdvancedOptions(page);
-  await page.getByTestId('record-can').getByRole('checkbox').check();
-  await expect(page.getByTestId('run-can-chip')).toBeVisible();
-  await start(page);
-  await expect(page.getByTestId('run-can-count')).toContainText('CAN 記録中', {
-    timeout: RUN_TIMEOUT,
+test.describe('from /run', () => {
+  test.beforeEach(async ({ page, locale }) => {
+    await openRun(page, languageOf(locale));
+    await stopIfRunning(page, languageOf(locale));
   });
 
-  await page.getByTestId('open-can-monitor').click();
-  await expect(page).toHaveURL(/\/can$/);
-  await expect(page.getByTestId('can-observation-note')).toBeVisible();
-  await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'raw');
-  await expect(page.getByTestId('can-row')).toHaveCount(3);
-  await expect(page.getByTestId('can-row').nth(1)).toContainText('0x0CF00400');
+  test('live /can streams Raw/J1939/Latest trace with /run chip count and stays layout-clean', async ({
+    page,
+  }) => {
+    await choose(page, 'forever.yaml');
+    await openAdvancedOptions(page);
+    await page.getByTestId('record-can').getByRole('checkbox').check();
+    await expect(page.getByTestId('run-can-chip')).toBeVisible();
+    await start(page);
+    await expect(page.getByTestId('run-can-count')).toContainText('CAN 記録中', {
+      timeout: RUN_TIMEOUT,
+    });
 
-  await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
-  await expect(page.getByTestId('run-can-count')).toContainText('CAN: 3 フレーム');
-  await page.getByTestId('open-can-monitor').click();
+    await page.getByTestId('open-can-monitor').click();
+    await expect(page).toHaveURL(/\/can$/);
+    await expect(page.getByTestId('can-observation-note')).toBeVisible();
+    await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'raw');
+    await expect(page.getByTestId('can-row')).toHaveCount(3);
+    await expect(page.getByTestId('can-row').nth(1)).toContainText('0x0CF00400');
 
-  await page.getByTestId('mode-j1939').click();
-  await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'j1939');
-  await expect(page.getByTestId('can-j1939-excluded')).toContainText('11-bit 標準フレーム 1 件');
-  await page.getByTestId('can-row').first().click();
-  await expect(page.getByTestId('can-inspector')).toBeVisible();
-  await page.getByTestId('can-pause-follow').click();
-  await expect(page.getByTestId('can-paused-banner')).toBeVisible();
-  await page.getByTestId('can-resume-follow').click();
-  await expect(page.getByTestId('can-paused-banner')).toHaveCount(0);
-  await page.getByTestId('view-latest').click();
-  await expect(page.getByTestId('can-latest-table')).toBeVisible();
+    await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
+    await expect(page.getByTestId('run-can-count')).toContainText('CAN: 3 フレーム');
+    await page.getByTestId('open-can-monitor').click();
 
-  for (const viewport of VIEWPORTS.filter((v) => [360, 1200].includes(v.width))) {
-    await page.setViewportSize({ width: viewport.width, height: viewport.height });
-    await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
-    await expect.poll(() => findLayoutProblems(page)).toEqual([]);
-  }
-});
+    await page.getByTestId('mode-j1939').click();
+    await expect(page.getByTestId('can-trace-table')).toHaveAttribute('data-mode', 'j1939');
+    await expect(page.getByTestId('can-j1939-excluded')).toContainText('11-bit 標準フレーム 1 件');
+    await page.getByTestId('can-row').first().click();
+    await expect(page.getByTestId('can-inspector')).toBeVisible();
+    await page.getByTestId('can-pause-follow').click();
+    await expect(page.getByTestId('can-paused-banner')).toBeVisible();
+    await page.getByTestId('can-resume-follow').click();
+    await expect(page.getByTestId('can-paused-banner')).toHaveCount(0);
+    await page.getByTestId('view-latest').click();
+    await expect(page.getByTestId('can-latest-table')).toBeVisible();
 
-test('post-run Replay and bidirectional Timeline <-> /can roundtrip', async ({ page }) => {
-  const runId = await startRunWithCan(page, 'simulation.yaml', {
-    scenario: 'scenarios/fails.yaml',
-    record_can: true,
+    for (const viewport of VIEWPORTS.filter((v) => [360, 1200].includes(v.width))) {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
+      await expect.poll(() => findLayoutProblems(page)).toEqual([]);
+    }
   });
 
-  const card = page.getByTestId('scenario-card');
-  await expect(card.getByTestId('scenario-outcome')).toHaveText(/シナリオは失敗しました/, {
-    timeout: RUN_TIMEOUT,
+  test('post-run Replay and bidirectional Timeline <-> /can roundtrip', async ({ page }) => {
+    const runId = await startRunWithCan(page, 'simulation.yaml', {
+      scenario: 'scenarios/fails.yaml',
+      record_can: true,
+    });
+
+    const card = page.getByTestId('scenario-card');
+    await expect(card.getByTestId('scenario-outcome')).toHaveText(/シナリオは失敗しました/, {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(card.getByTestId('timeline-open-can-failure')).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+
+    await card.getByTestId('timeline-open-can-failure').click();
+    await expect(page).toHaveURL(new RegExp(`/can\\?timeline=.*${runId}.*&at=`));
+    await expect(page.getByTestId('can-replay-banner')).toBeVisible({ timeout: RUN_TIMEOUT });
+    await expect(page.locator('[data-testid="can-row"][data-focus-nearest="true"]')).toHaveCount(1);
+    await expect(page.getByTestId('can-inspector')).toBeVisible();
+
+    await page.getByTestId('can-row').nth(1).click();
+    await expect(page.getByTestId('inspector-time')).toHaveText('20.000');
+    await expect(page.getByTestId('can-open-timeline-tab')).toHaveAttribute(
+      'href',
+      new RegExp(`^timeline/\\?src=%2Fapi%2Ftimeline%2F${runId}&at=20&lang=ja$`),
+    );
+    await page.getByTestId('can-open-timeline-at').click();
+    await expect(page).toHaveURL(/\/\?at=20$/);
+    await expect(page.getByTestId('scenario-card').getByTestId('timeline-readout')).toContainText(
+      'カーソル: 20.0 ms',
+      { timeout: RUN_TIMEOUT },
+    );
+    await page.getByTestId('timeline-open-can').click();
+    await expect(page).toHaveURL(/\/can\?timeline=.*&at=20$/);
+    await expect(page.getByTestId('can-focus-badge')).toContainText('20.000');
   });
-  await expect(card.getByTestId('timeline-open-can-failure')).toBeVisible({ timeout: RUN_TIMEOUT });
-
-  await card.getByTestId('timeline-open-can-failure').click();
-  await expect(page).toHaveURL(new RegExp(`/can\\?timeline=.*${runId}.*&at=`));
-  await expect(page.getByTestId('can-replay-banner')).toBeVisible({ timeout: RUN_TIMEOUT });
-  await expect(page.locator('[data-testid="can-row"][data-focus-nearest="true"]')).toHaveCount(1);
-  await expect(page.getByTestId('can-inspector')).toBeVisible();
-
-  await page.getByTestId('can-row').nth(1).click();
-  await expect(page.getByTestId('inspector-time')).toHaveText('20.000');
-  await expect(page.getByTestId('can-open-timeline-tab')).toHaveAttribute(
-    'href',
-    new RegExp(`^timeline/\\?src=%2Fapi%2Ftimeline%2F${runId}&at=20&lang=ja$`),
-  );
-  await page.getByTestId('can-open-timeline-at').click();
-  await expect(page).toHaveURL(/\/\?at=20$/);
-  await expect(page.getByTestId('scenario-card').getByTestId('timeline-readout')).toContainText(
-    'カーソル: 20.0 ms',
-    { timeout: RUN_TIMEOUT },
-  );
-  await page.getByTestId('timeline-open-can').click();
-  await expect(page).toHaveURL(/\/can\?timeline=.*&at=20$/);
-  await expect(page.getByTestId('can-focus-badge')).toContainText('20.000');
 });
 
 test('local .timeline.json upload decodes J1939 DA kinds and cross-origin ?timeline= is rejected', async ({
   page,
 }) => {
-  await page.goto(`/can?timeline=${encodeURIComponent('https://evil.example/api/timeline/1')}`);
+  await page.goto(
+    `/can?timeline=${encodeURIComponent('https://evil.example/api/timeline/1')}#token=${guiToken()}`,
+  );
   await expect(page.getByTestId('can-replay-error')).toBeVisible();
   await expect(page.getByTestId('can-replay-banner')).toHaveCount(0);
 

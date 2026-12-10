@@ -1,14 +1,14 @@
 // Worker-scoped GUI server fixture for Playwright static mode (workers > 1).
-// Reuses a clean worker server across read-only tests, and stops a dirty server (plus refreshes
-// the worker's isolated config root if modified) after a test that changed runs, runtime, CAN
-// monitor, CAN codecs/revision, recordings, or files so state never leaks into the next test.
+// Reuses a clean worker server across read-only tests, and retires a dirty server asynchronously
+// (plus refreshes the worker's isolated config root if modified) while pre-warming the next standby
+// server on dirty workers so state never leaks without serializing shutdown/startup on the hot path.
 import { rmSync } from 'node:fs';
 import { test as base, expect } from '@playwright/test';
 import { GuiServer, REPLAY_LAUNCHER, copyConfigsRoot, launchGuiServer } from './gui-server';
 import {
   ServerBaseline,
   captureServerBaseline,
-  isServerDirty,
+  checkServerDirty,
   snapshotConfigsDir,
 } from './server-dirty';
 
@@ -21,6 +21,14 @@ interface WorkerFixtures {
   workerServer: WorkerServerHandle | null;
 }
 
+interface LaunchedServer {
+  server: GuiServer;
+  baseline: ServerBaseline | null;
+  root: string;
+}
+
+type StandbyResult = ({ ok: true } & LaunchedServer) | { ok: false; error: unknown; root: string };
+
 export const test = base.extend<Record<never, never>, WorkerFixtures>({
   workerServer: [
     // eslint-disable-next-line no-empty-pattern
@@ -31,30 +39,101 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
       }
       let current: GuiServer | null = null;
       let workerRoot: string | null = null;
+      let workerRootDigest: string | null = null;
       let baseline: ServerBaseline | null = null;
+      let standby: Promise<StandbyResult> | null = null;
+      const pendingStops = new Set<Promise<void>>();
+      const stopErrors: Error[] = [];
 
-      const dropWorkerRoot = () => {
-        if (workerRoot) {
-          const staleRoot = workerRoot;
-          workerRoot = null;
-          rmSync(staleRoot, { recursive: true, force: true });
+      const allocateRoot = () => {
+        const root = copyConfigsRoot('vehicle-sil-gui-worker-');
+        workerRoot = root;
+        workerRootDigest = snapshotConfigsDir(root);
+        return { root, rootDigest: workerRootDigest };
+      };
+
+      const ensureRoot = () => {
+        if (workerRoot && workerRootDigest) {
+          return { root: workerRoot, rootDigest: workerRootDigest };
         }
+        return allocateRoot();
+      };
+
+      const launchCleanServer = async (
+        root: string,
+        rootDigest: string,
+      ): Promise<LaunchedServer> => {
+        const server = await launchGuiServer({
+          launcher: REPLAY_LAUNCHER,
+          root,
+          env: { REPLAY_TICK_MS: '10' },
+          port: 0,
+        });
+        try {
+          const baseUrl = new URL('/', server.url).href;
+          const captured = await captureServerBaseline(baseUrl, server.token, root, rootDigest);
+          return { server, baseline: captured, root };
+        } catch (error) {
+          await server.stop().catch(() => undefined);
+          throw error;
+        }
+      };
+
+      const startStandby = () => {
+        if (standby) return;
+        const { root, rootDigest } = ensureRoot();
+        standby = launchCleanServer(root, rootDigest).then(
+          (launched): StandbyResult => ({ ok: true, ...launched }),
+          (error: unknown): StandbyResult => ({ ok: false, error, root }),
+        );
+      };
+
+      const trackStop = (work: () => Promise<void>): Promise<void> => {
+        const p = (async () => {
+          try {
+            await work();
+          } catch (error) {
+            stopErrors.push(error instanceof Error ? error : new Error(String(error)));
+          } finally {
+            pendingStops.delete(p);
+          }
+        })();
+        pendingStops.add(p);
+        return p;
+      };
+
+      const consumeStandby = async (expectedRoot: string): Promise<LaunchedServer | null> => {
+        const pending = standby;
+        if (!pending) return null;
+        standby = null;
+        const result = await pending;
+        if (!result.ok) {
+          if (result.root === expectedRoot) throw result.error;
+          return null;
+        }
+        if (result.root !== expectedRoot) {
+          trackStop(() => result.server.stop());
+          return null;
+        }
+        return { server: result.server, baseline: result.baseline, root: result.root };
       };
 
       const handle: WorkerServerHandle = {
         ensureStarted: async () => {
-          if (!workerRoot) {
-            workerRoot = copyConfigsRoot('vehicle-sil-gui-worker-');
-          }
+          if (stopErrors.length > 0) throw stopErrors.shift()!;
+          const { root, rootDigest } = ensureRoot();
           if (!current) {
-            current = await launchGuiServer({
-              launcher: REPLAY_LAUNCHER,
-              root: workerRoot,
-              env: { REPLAY_TICK_MS: '20' },
-              port: 0,
-            });
-            const baseUrl = new URL('/', current.url).href;
-            baseline = await captureServerBaseline(baseUrl, current.token, workerRoot);
+            const promoted = await consumeStandby(root);
+            if (promoted) {
+              current = promoted.server;
+              baseline = promoted.baseline;
+              // This worker has run dirty tests: pre-warm the next server while the test executes.
+              startStandby();
+            } else {
+              const launched = await launchCleanServer(root, rootDigest);
+              current = launched.server;
+              baseline = launched.baseline;
+            }
           }
           process.env['VEHICLE_SIL_GUI_E2E_TOKEN'] = current.token;
           return new URL('/', current.url).href;
@@ -62,37 +141,85 @@ export const test = base.extend<Record<never, never>, WorkerFixtures>({
         resetIfDirty: async () => {
           if (!current) return;
           const baseUrl = new URL('/', current.url).href;
-          if (!(await isServerDirty(baseUrl, current.token, baseline, workerRoot))) return;
+          const { dirty, rootChanged } = await checkServerDirty(
+            baseUrl,
+            current.token,
+            baseline,
+            workerRoot,
+          );
+          if (!dirty) return;
+
           const stale = current;
-          const staleBaseline = baseline;
           current = null;
           baseline = null;
           delete process.env['VEHICLE_SIL_GUI_E2E_TOKEN'];
-          await stale.stop();
-          if (workerRoot) {
-            let rootChanged = !staleBaseline;
-            if (!rootChanged) {
-              try {
-                rootChanged = snapshotConfigsDir(workerRoot) !== staleBaseline!.rootDigest;
-              } catch {
-                rootChanged = true;
+
+          const retireJobs: Promise<void>[] = [stale.stop()];
+          let staleRoot: string | null = null;
+          if (rootChanged && workerRoot) {
+            staleRoot = workerRoot;
+            workerRoot = null;
+            workerRootDigest = null;
+            if (standby) {
+              const discarded = standby;
+              standby = null;
+              retireJobs.push(discarded.then((res) => (res.ok ? res.server.stop() : undefined)));
+            }
+            allocateRoot();
+          }
+
+          trackStop(async () => {
+            try {
+              const results = await Promise.allSettled(retireJobs);
+              for (const r of results) {
+                if (r.status === 'rejected') {
+                  stopErrors.push(
+                    r.reason instanceof Error ? r.reason : new Error(String(r.reason)),
+                  );
+                }
+              }
+            } finally {
+              if (staleRoot) {
+                rmSync(staleRoot, { recursive: true, force: true });
               }
             }
-            if (rootChanged) dropWorkerRoot();
+          });
+
+          if (pendingStops.size >= 3) {
+            const oldest = pendingStops.values().next().value;
+            if (oldest) await oldest;
           }
+          startStandby();
         },
       };
       try {
         await use(handle);
       } finally {
+        if (standby) {
+          const pending = standby;
+          standby = null;
+          const res = await pending;
+          if (res.ok) {
+            trackStop(() => res.server.stop());
+          }
+        }
         if (current) {
           const remaining = current;
           current = null;
           baseline = null;
           delete process.env['VEHICLE_SIL_GUI_E2E_TOKEN'];
-          await remaining.stop();
+          trackStop(() => remaining.stop());
         }
-        dropWorkerRoot();
+        await Promise.allSettled([...pendingStops]);
+        if (workerRoot) {
+          const remainingRoot = workerRoot;
+          workerRoot = null;
+          workerRootDigest = null;
+          rmSync(remainingRoot, { recursive: true, force: true });
+        }
+      }
+      if (stopErrors.length > 0) {
+        throw stopErrors[0];
       }
     },
     { scope: 'worker' },

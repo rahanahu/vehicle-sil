@@ -10,6 +10,7 @@ import {
   RUN_TIMEOUT,
   WORDS,
   choose,
+  inSync,
   openAdvancedOptions,
   openRun,
   press,
@@ -79,6 +80,12 @@ test.describe('operational resilience on shared GUI server', () => {
 
     await expect(force).toHaveCount(0);
     await expect(page.getByTestId('outcome')).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
+  });
+});
+
+test.describe('operational resilience with WS route before initial load', () => {
+  test.afterEach(async ({ page }) => {
+    await stopOnServer(page).catch(() => undefined);
   });
 
   test('chains 1-click Disconnect external monitor & Start cleanly without double-starting', async ({
@@ -166,11 +173,11 @@ test.describe('operational resilience on shared GUI server', () => {
       await route.continue();
     });
 
-    await page.reload();
-    await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
+    await openRun(page, 'ja');
+    await inSync(page, 'ja');
     await choose(page, 'simulation.yaml');
     await openAdvancedOptions(page);
-    await page.getByTestId('stop-at-ms').fill('1000');
+    await page.getByTestId('stop-at-ms').fill('100');
 
     const headerBtn = page.getByTestId('disconnect-monitor-and-start');
     await expect(headerBtn).toContainText('外部モニターを切断して開始');
@@ -204,7 +211,7 @@ test.describe('Step-0 parameter staging (shared control server)', () => {
       launcher: REPLAY_LAUNCHER,
       root: CONFIGS,
       env: {
-        REPLAY_TICK_MS: '20',
+        REPLAY_TICK_MS: '10',
         REPLAY_FEATURES: CONTROL_FEATURES,
         REPLAY_VARIABLES: 'more',
       },

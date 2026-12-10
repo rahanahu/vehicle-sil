@@ -47,6 +47,7 @@ export async function captureServerBaseline(
   baseUrl: string,
   token: string,
   workerRoot: string,
+  knownRootDigest?: string,
 ): Promise<ServerBaseline | null> {
   const headers = { Authorization: `Bearer ${token}` };
   try {
@@ -83,29 +84,35 @@ export async function captureServerBaseline(
       runtimeJson: JSON.stringify(sessionBody.runtime ?? null),
       allowedJson: JSON.stringify(sessionBody.allowed ?? null),
       codecRevision: typeof codecsBody.codec_revision === 'number' ? codecsBody.codec_revision : 0,
-      rootDigest: snapshotConfigsDir(workerRoot),
+      rootDigest: knownRootDigest ?? snapshotConfigsDir(workerRoot),
     };
   } catch {
     return null;
   }
 }
 
+export interface ServerDirtyResult {
+  dirty: boolean;
+  rootChanged: boolean;
+}
+
 /**
- * Returns true if the worker server has accumulated any run, runtime, CAN monitor, CAN codec
- * (including codec_revision increments after unregister/dismissal or sync_warnings), recording,
- * or filesystem config/scenario mutation relative to its clean baseline.
+ * Checks whether the worker server or its config root has mutated relative to its clean baseline.
+ * Computes `snapshotConfigsDir(workerRoot)` at most once and avoids HTTP checks when the tree already changed.
  */
-export async function isServerDirty(
+export async function checkServerDirty(
   baseUrl: string,
   token: string,
   baseline: ServerBaseline | null,
   workerRoot: string | null,
-): Promise<boolean> {
-  if (!baseline || !workerRoot) return true;
+): Promise<ServerDirtyResult> {
+  if (!baseline || !workerRoot) return { dirty: true, rootChanged: true };
   try {
-    if (snapshotConfigsDir(workerRoot) !== baseline.rootDigest) return true;
+    if (snapshotConfigsDir(workerRoot) !== baseline.rootDigest) {
+      return { dirty: true, rootChanged: true };
+    }
   } catch {
-    return true;
+    return { dirty: true, rootChanged: true };
   }
 
   const headers = { Authorization: `Bearer ${token}` };
@@ -116,7 +123,9 @@ export async function isServerDirty(
       fetch(new URL('/api/can-codecs', baseUrl), { headers }),
       fetch(new URL('/api/recording', baseUrl), { headers }),
     ]);
-    if (!sessionRes.ok || !monitorRes.ok || !codecsRes.ok || !recordingRes.ok) return true;
+    if (!sessionRes.ok || !monitorRes.ok || !codecsRes.ok || !recordingRes.ok) {
+      return { dirty: true, rootChanged: false };
+    }
 
     const sessionBody = (await sessionRes.json()) as {
       session: unknown;
@@ -139,7 +148,7 @@ export async function isServerDirty(
       codecsBody.networks !== null &&
       Object.keys(codecsBody.networks).length > 0;
 
-    return (
+    const dirty =
       sessionBody.session !== null ||
       JSON.stringify(sessionBody.runtime ?? null) !== baseline.runtimeJson ||
       JSON.stringify(sessionBody.allowed ?? null) !== baseline.allowedJson ||
@@ -149,9 +158,23 @@ export async function isServerDirty(
       codecRevision > 0 ||
       (Array.isArray(codecsBody.items) && codecsBody.items.length > 0) ||
       (Array.isArray(codecsBody.sync_warnings) && codecsBody.sync_warnings.length > 0) ||
-      hasNetworkCodecs
-    );
+      hasNetworkCodecs;
+    return { dirty, rootChanged: false };
   } catch {
-    return true;
+    return { dirty: true, rootChanged: false };
   }
+}
+
+/**
+ * Returns true if the worker server has accumulated any run, runtime, CAN monitor, CAN codec
+ * (including codec_revision increments after unregister/dismissal or sync_warnings), recording,
+ * or filesystem config/scenario mutation relative to its clean baseline.
+ */
+export async function isServerDirty(
+  baseUrl: string,
+  token: string,
+  baseline: ServerBaseline | null,
+  workerRoot: string | null,
+): Promise<boolean> {
+  return (await checkServerDirty(baseUrl, token, baseline, workerRoot)).dirty;
 }

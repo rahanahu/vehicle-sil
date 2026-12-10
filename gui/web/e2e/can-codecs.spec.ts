@@ -2,7 +2,7 @@
 // Q3/Q4/Q8/503/64-bit 文字列・再デコード競合・劣化モードの網羅は gui/web/src/app/can/can-{codec-panel,page-codecs-export,inspector,decode-cell}.spec.ts と e2e/real/can-monitor.spec.ts で担保する。
 import { Page, expect, test } from './support/gui-test';
 import { guiToken } from './support/gui-server';
-import { languageOf, openRun, stopIfRunning, stopOnServer } from './support/run-page';
+import { stopOnServer } from './support/run-page';
 
 interface MockCodecInfo {
   id: string;
@@ -306,11 +306,6 @@ async function installCompactCodecMocks(page: Page) {
 
   return { registerBodies };
 }
-
-test.beforeEach(async ({ page, locale }) => {
-  await openRun(page, languageOf(locale));
-  await stopIfRunning(page, languageOf(locale));
-});
 
 test.afterEach(async ({ page }) => {
   await stopOnServer(page).catch(() => undefined);

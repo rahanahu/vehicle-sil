@@ -29,7 +29,7 @@ test.beforeAll(async () => {
     launcher: REPLAY_LAUNCHER,
     root: CONFIGS,
     env: {
-      REPLAY_TICK_MS: '20',
+      REPLAY_TICK_MS: '10',
       REPLAY_FEATURES: CONTROL_FEATURES,
       REPLAY_VARIABLES: 'more',
       REPLAY_AVAILABILITY: '1',
@@ -264,13 +264,13 @@ test('started paused with a control server: Run page waits before step 0 and res
   await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
   await choose(page, 'simulation.yaml');
   await openAdvancedOptions(page);
-  await page.getByTestId('stop-at-ms').fill('1000');
+  await page.getByTestId('stop-at-ms').fill('100');
   await page.getByTestId('start-paused').getByRole('checkbox').check();
   const request = page.waitForRequest((r) => r.url().endsWith('/api/run') && r.method() === 'POST');
   const session = await start(page);
   expect((await request).postDataJSON()).toMatchObject({
     speed: 1,
-    stop_at_ms: 1000,
+    stop_at_ms: 100,
     start_paused: true,
   });
 
