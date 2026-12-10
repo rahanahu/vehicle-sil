@@ -340,16 +340,24 @@ const stop = watchVariables(
     if (isNextRun) {
       console.log(`[next run ${runLabel}] reset display for new run (${status.run})`);
     }
-    if (
-      status.run === 'starting' ||
-      status.run === 'waiting' ||
-      speedView.condition.kind === 'waiting'
+    if (status.run === 'starting' || status.run === 'waiting') {
+      console.log(`[${runLabel}] waiting for first sample`);
+    } else if (
+      status.run === 'ended' ||
+      status.run === 'crashed' ||
+      speedView.condition.kind === 'ended'
     ) {
+      if (speedView.text) {
+        console.log(`[${runLabel}] final value of ended run:`, speedView.text, speedView.unit);
+      } else {
+        console.log(
+          `[${runLabel}] ${status.run === 'crashed' ? 'crashed' : 'ended'} without samples`,
+        );
+      }
+    } else if (speedView.condition.kind === 'waiting') {
       console.log(`[${runLabel}] waiting for first sample`);
     } else if (speedView.condition.kind === 'paused' || paused) {
       console.log(`[${runLabel}] paused at ${sim_ms} ms:`, speedView.text, speedView.unit);
-    } else if (speedView.condition.kind === 'ended' || status.run === 'ended') {
-      console.log(`[${runLabel}] final value of ended run:`, speedView.text, speedView.unit);
     } else if (values.speed !== null) {
       console.log(
         `[${runLabel}] live at ${sim_ms} ms:`,
@@ -703,15 +711,21 @@ function describeSampleState(
   snap: VariableGroupSnapshot<typeof SIGNALS> | null,
   isNextRun: boolean,
 ): string {
-  const kind = snap?.views.speed.condition.kind;
+  const speedView = snap?.views.speed;
+  const kind = speedView?.condition.kind;
   if (status.run === 'starting' || status.run === 'waiting') {
     return isNextRun ? 'next run starting (waiting for first sample)' : 'waiting for first sample';
+  }
+  if (status.run === 'ended' || status.run === 'crashed' || kind === 'ended') {
+    if (!speedView?.text) {
+      return status.run === 'crashed' ? 'crashed (no sample)' : 'ended (no sample)';
+    }
+    return status.run === 'crashed' ? 'last value before crash' : 'final value of ended run';
   }
   if (kind === 'waiting') {
     return isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
   }
   if (kind === 'paused' || snap?.paused) return 'paused';
-  if (kind === 'ended' || status.run === 'ended') return 'final value of ended run';
   if (kind === 'live') return isNextRun ? 'live (next run)' : 'live';
   if (kind === 'stale') return 'stale';
   return status.run === 'none' ? 'no run' : status.run;
@@ -755,11 +769,19 @@ export function LiveAndTimelineBench() {
     return () => ac.abort();
   }, [front, timelineUrl]);
 
-  const isNextRun = runHistory.length > 1 || (runHistory.length >= 1 && status.run === 'starting');
+  const isNextRun =
+    runHistory.length > 1 ||
+    (runHistory.length >= 1 &&
+      (status.run_id === null ? status.run === 'starting' : status.run_id !== runHistory[0]));
   const speedView = snap?.views.speed;
-  const speedText = speedView?.text
-    ? `${speedView.text}${speedView.unit ? ` ${speedView.unit}` : ''}`
-    : '—';
+  const waitingForSample =
+    status.run === 'starting' ||
+    status.run === 'waiting' ||
+    speedView?.condition.kind === 'waiting';
+  const speedText =
+    !waitingForSample && speedView?.text
+      ? `${speedView.text}${speedView.unit ? ` ${speedView.unit}` : ''}`
+      : '—';
   const sampleState = describeSampleState(status, snap, isNextRun);
   const throttleStatus = snap?.views.throttle.write_status;
   const queuedThrottle = throttleStatus?.kind === 'queued' ? throttleStatus.value : null;
@@ -771,7 +793,7 @@ export function LiveAndTimelineBench() {
         Run <code>{status.run_id ?? '—'}</code> ({sampleState}) · Speed: {speedText}
         {queuedThrottle !== null ? ` · Queued throttle: ${String(queuedThrottle)}` : ''}
       </p>
-      {speedView?.note && <p>{speedView.note}</p>}
+      {!waitingForSample && speedView?.note && <p>{speedView.note}</p>}
       <button
         type="button"
         disabled={!snap?.views.throttle.can_write}

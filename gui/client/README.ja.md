@@ -340,16 +340,24 @@ const stop = watchVariables(
     if (isNextRun) {
       console.log(`[next run ${runLabel}] 新しい Run の表示へ切り替え (${status.run})`);
     }
-    if (
-      status.run === 'starting' ||
-      status.run === 'waiting' ||
-      speedView.condition.kind === 'waiting'
+    if (status.run === 'starting' || status.run === 'waiting') {
+      console.log(`[${runLabel}] 初回サンプル待ち`);
+    } else if (
+      status.run === 'ended' ||
+      status.run === 'crashed' ||
+      speedView.condition.kind === 'ended'
     ) {
+      if (speedView.text) {
+        console.log(`[${runLabel}] 終了済み Run の最終値:`, speedView.text, speedView.unit);
+      } else {
+        console.log(
+          `[${runLabel}] ${status.run === 'crashed' ? 'クラッシュ' : '終了'}（サンプルなし）`,
+        );
+      }
+    } else if (speedView.condition.kind === 'waiting') {
       console.log(`[${runLabel}] 初回サンプル待ち`);
     } else if (speedView.condition.kind === 'paused' || paused) {
       console.log(`[${runLabel}] 一時停止中 (${sim_ms} ms):`, speedView.text, speedView.unit);
-    } else if (speedView.condition.kind === 'ended' || status.run === 'ended') {
-      console.log(`[${runLabel}] 終了済み Run の最終値:`, speedView.text, speedView.unit);
     } else if (values.speed !== null) {
       console.log(
         `[${runLabel}] 実行中 (${sim_ms} ms):`,
@@ -703,15 +711,21 @@ function describeSampleState(
   snap: VariableGroupSnapshot<typeof SIGNALS> | null,
   isNextRun: boolean,
 ): string {
-  const kind = snap?.views.speed.condition.kind;
+  const speedView = snap?.views.speed;
+  const kind = speedView?.condition.kind;
   if (status.run === 'starting' || status.run === 'waiting') {
     return isNextRun ? '次の Run を開始中（初回サンプル待ち）' : '初回サンプル待ち';
+  }
+  if (status.run === 'ended' || status.run === 'crashed' || kind === 'ended') {
+    if (!speedView?.text) {
+      return status.run === 'crashed' ? 'クラッシュ（サンプルなし）' : '終了（サンプルなし）';
+    }
+    return status.run === 'crashed' ? 'クラッシュ直前の値' : '終了済み Run の最終値';
   }
   if (kind === 'waiting') {
     return isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
   }
   if (kind === 'paused' || snap?.paused) return '一時停止中';
-  if (kind === 'ended' || status.run === 'ended') return '終了済み Run の最終値';
   if (kind === 'live') return isNextRun ? '実行中（次の Run）' : '実行中';
   if (kind === 'stale') return '古い値';
   return status.run === 'none' ? '未実行' : status.run;
@@ -755,11 +769,19 @@ export function LiveAndTimelineBench() {
     return () => ac.abort();
   }, [front, timelineUrl]);
 
-  const isNextRun = runHistory.length > 1 || (runHistory.length >= 1 && status.run === 'starting');
+  const isNextRun =
+    runHistory.length > 1 ||
+    (runHistory.length >= 1 &&
+      (status.run_id === null ? status.run === 'starting' : status.run_id !== runHistory[0]));
   const speedView = snap?.views.speed;
-  const speedText = speedView?.text
-    ? `${speedView.text}${speedView.unit ? ` ${speedView.unit}` : ''}`
-    : '—';
+  const waitingForSample =
+    status.run === 'starting' ||
+    status.run === 'waiting' ||
+    speedView?.condition.kind === 'waiting';
+  const speedText =
+    !waitingForSample && speedView?.text
+      ? `${speedView.text}${speedView.unit ? ` ${speedView.unit}` : ''}`
+      : '—';
   const sampleState = describeSampleState(status, snap, isNextRun);
   const throttleStatus = snap?.views.throttle.write_status;
   const queuedThrottle = throttleStatus?.kind === 'queued' ? throttleStatus.value : null;
@@ -771,7 +793,7 @@ export function LiveAndTimelineBench() {
         Run <code>{status.run_id ?? '—'}</code>（{sampleState}） · 回転数: {speedText}
         {queuedThrottle !== null ? ` · キュー待ちスロットル: ${String(queuedThrottle)}` : ''}
       </p>
-      {speedView?.note && <p>{speedView.note}</p>}
+      {!waitingForSample && speedView?.note && <p>{speedView.note}</p>}
       <button
         type="button"
         disabled={!snap?.views.throttle.can_write}

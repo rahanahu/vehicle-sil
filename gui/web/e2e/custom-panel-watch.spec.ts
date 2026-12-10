@@ -290,35 +290,59 @@ const seenRuns = [];
 const seenStates = [];
 
 function describeState(status, snap, isNextRun) {
-  const kind = snap.views.speed.condition.kind;
-  if (status.run === 'starting' || status.run === 'waiting' || kind === 'waiting') {
+  const speedView = snap.views.speed;
+  const kind = speedView.condition.kind;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    return isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
+  }
+  if (status.run === 'ended' || status.run === 'crashed' || kind === 'ended') {
+    if (!speedView.text) {
+      return status.run === 'crashed' ? 'crashed (no sample)' : 'ended (no sample)';
+    }
+    return status.run === 'crashed' ? 'last value before crash' : 'final value of ended run';
+  }
+  if (kind === 'waiting') {
     return isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
   }
   if (kind === 'paused' || snap.paused) return 'paused';
-  if (kind === 'ended' || status.run === 'ended') return 'final value of ended run';
   if (kind === 'live') return isNextRun ? 'live (next run)' : 'live';
   if (kind === 'stale') return 'stale';
   return status.run === 'none' ? 'no run' : status.run;
 }
 
+let latestSnap = null;
+
+function render() {
+  if (!latestSnap) return;
+  const status = front.status.get();
+  if (status.run_id && seenRuns.at(-1) !== status.run_id) {
+    seenRuns.push(status.run_id);
+  }
+  const isNextRun =
+    seenRuns.length > 1 ||
+    (seenRuns.length >= 1 && status.run === 'starting' && status.run_id === null);
+  const label = describeState(status, latestSnap, isNextRun);
+  if (seenStates.at(-1) !== label) seenStates.push(label);
+
+  runIdEl.textContent = status.run_id ?? '—';
+  stateEl.textContent = label;
+  const v = latestSnap.views.speed;
+  const waitingForSample =
+    status.run === 'starting' ||
+    status.run === 'waiting' ||
+    v.condition.kind === 'waiting';
+  speedEl.textContent =
+    !waitingForSample && v.text ? (v.unit ? v.text + ' ' + v.unit : v.text) : '—';
+  seenEl.textContent = seenStates.join(' -> ');
+}
+
+front.status.subscribe(render);
 watchVariables(
   front,
   { speed: 'Engine.engine.speed', demand: 'Engine.engine.demand' },
   (snap) => {
-    const status = front.status.get();
-    if (status.run_id && seenRuns.at(-1) !== status.run_id) {
-      seenRuns.push(status.run_id);
-    }
-    const isNextRun =
-      seenRuns.length > 1 || (seenRuns.length >= 1 && status.run === 'starting');
-    const label = describeState(status, snap, isNextRun);
-    if (seenStates.at(-1) !== label) seenStates.push(label);
-
-    runIdEl.textContent = status.run_id ?? '—';
-    stateEl.textContent = label;
-    const v = snap.views.speed;
-    speedEl.textContent = v.text ? (v.unit ? v.text + ' ' + v.unit : v.text) : '—';
-    seenEl.textContent = seenStates.join(' -> ');
+    latestSnap = snap;
+    render();
   },
   { periodMs: 20 },
 );
@@ -361,10 +385,11 @@ watchVariables(
 
     const btn = (name: string) => page.getByRole('button', { name, exact: true });
 
-    // Run 1: Start -> observes waiting for first sample -> live
+    // Run 1: Start -> observes waiting for first sample -> live (never "next run")
     await btn('Start').click();
     await expect(page.locator('#sample-state')).toHaveText('live', { timeout: RUN_TIMEOUT });
     await expect(page.locator('#seen-states')).toContainText('waiting for first sample');
+    await expect(page.locator('#seen-states')).not.toContainText('next run');
     await expect(page.locator('#speed-value')).toHaveText(/^\d+ rpm$/, { timeout: RUN_TIMEOUT });
     const run1Id = (await page.locator('#run-id').textContent())?.trim() ?? '';
     expect(run1Id.length).toBeGreaterThan(0);
@@ -376,23 +401,60 @@ watchVariables(
     const pausedSpeed = (await page.locator('#speed-value').textContent())?.trim() ?? '';
     expect(pausedSpeed).toMatch(/^\d+ rpm$/);
 
-    // Stop -> final value of ended run preserved with full Run 1 ID
+    // Stop -> final value of ended run preserved with full Run 1 ID (still never "next run")
     await btn('Stop').click();
     await expect(page.locator('#sample-state')).toHaveText('final value of ended run', {
       timeout: RUN_TIMEOUT,
     });
     await expect(page.locator('#speed-value')).toHaveText(/^\d+ rpm$/);
     await expect(page.locator('#run-id')).toHaveText(run1Id);
+    await expect(page.locator('#seen-states')).not.toContainText('next run');
 
-    // Run 2 (next run): Start -> distinct full Run ID and next-run state transitions
+    // Run 2 (next run): hold POST /api/run in flight to confirm next-run starting clears
+    // Run 1's final speed value ('—') instead of leaking it before Run 2 samples arrive.
+    let releaseRun2: (() => void) | null = null;
+    const run2Gate = new Promise<void>((resolve) => {
+      releaseRun2 = resolve;
+    });
+    const run2Hit = new Promise<void>((resolve) => {
+      void page.route(
+        '**/api/run',
+        async (route) => {
+          if (route.request().method() !== 'POST') {
+            await route.continue();
+            return;
+          }
+          resolve();
+          await run2Gate;
+          await route.continue();
+        },
+        { times: 1 },
+      );
+    });
+
     await btn('Start').click();
+    await run2Hit;
+    await expect(page.locator('#sample-state')).toHaveText('next run: waiting for first sample', {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(page.locator('#speed-value')).toHaveText('—');
+    await expect(page.locator('#run-id')).toHaveText('—');
+    const run2Response = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/run',
+      { timeout: RUN_TIMEOUT },
+    );
+    releaseRun2!();
+    expect((await run2Response).status()).toBe(200);
+
     await expect(page.locator('#sample-state')).toHaveText('live (next run)', {
       timeout: RUN_TIMEOUT,
     });
+    await expect(page.locator('#speed-value')).toHaveText(/^\d+ rpm$/, { timeout: RUN_TIMEOUT });
     const seenHistory = (await page.locator('#seen-states').textContent()) ?? '';
     expect(seenHistory).toContain('waiting for first sample');
     expect(seenHistory).toContain('paused');
     expect(seenHistory).toContain('final value of ended run');
+    expect(seenHistory).toContain('next run: waiting for first sample');
     expect(seenHistory).toContain('live (next run)');
     const run2Id = (await page.locator('#run-id').textContent())?.trim() ?? '';
     expect(run2Id.length).toBeGreaterThan(0);
@@ -404,6 +466,36 @@ watchVariables(
     expect(timelineResp.status()).toBe(200);
     expect(await timelineResp.text()).toContain('vehicle-sil-timeline.js');
 
+    expect(errors).toEqual([]);
+  });
+
+  test('reports ended (no sample) rather than waiting when a run stops before receiving samples', async ({
+    page,
+  }) => {
+    test.setTimeout(scaled(120_000));
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+
+    await page.goto(server.url);
+    await expect(page.locator('vsil-status')).toHaveAttribute('data-link', 'online');
+
+    // Start paused (holding before step 0) so no variable samples are produced, then Stop.
+    // Note: this shared server may already hold a prior ended run from the previous test, so
+    // the waiting label may carry the "next run: " prefix before Stop transitions it to ended.
+    await startRun(page, target, 'forever.yaml', true);
+    await expect(page.locator('#sample-state')).toHaveText(/waiting for first sample$/, {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(page.locator('#speed-value')).toHaveText('—');
+
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(page.locator('#sample-state')).toHaveText('ended (no sample)', {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(page.locator('#speed-value')).toHaveText('—');
     expect(errors).toEqual([]);
   });
 });
