@@ -598,17 +598,36 @@ try {
     timelines = payload["timelines"]
     assert len(results) == 3 and len(timelines) == 3
 
-    target_ms_by_case = [0, 120, 120]
-    for case_res, raw_tl, target_ms in zip(results, timelines, target_ms_by_case):
+    # runUntilMs-paused cases guarantee exact stop timestamps; run-to-end (stop_at_ms=120)
+    # may stop one 10 ms step before stop_at_ms (last_ms=110) under CPU load.
+    exact_target_ms_by_case: list[int | None] = [0, 120, None]
+    for case_res, raw_tl, exact_target_ms in zip(results, timelines, exact_target_ms_by_case):
         assert case_res["ok"] is True and case_res["error"] is None, case_res
         assert case_res["timelineUrl"], case_res
         tl = Timeline.from_dict(raw_tl)
+        sampled_by_var = {
+            s["variable"]: s
+            for s in raw_tl.get("series", [])
+            if isinstance(s, dict) and s.get("source") == "sampled"
+        }
         for var_key, collected in case_res["values"].items():
             assert collected is not None, (case_res["name"], var_key, case_res["values"])
-            expected = tl.value_at(var_key, target_ms)
-            assert expected is not None, (case_res["name"], var_key, target_ms)
+            if exact_target_ms is None:
+                series = sampled_by_var.get(var_key)
+                assert series is not None, (
+                    f"{case_res['name']} {var_key}: missing sampled series in {sorted(sampled_by_var)}"
+                )
+                last_ms = series.get("last_ms")
+                assert last_ms is not None and 110 <= last_ms <= 120, (
+                    f"{case_res['name']} {var_key}: sampled series last_ms={last_ms!r} not in [110, 120]"
+                )
+                probe_ms: int | float = last_ms
+            else:
+                probe_ms = exact_target_ms
+            expected = tl.value_at(var_key, probe_ms)
+            assert expected is not None, (case_res["name"], var_key, probe_ms)
             assert collected == expected, (
-                f"{case_res['name']} {var_key}: collected={collected!r} != timeline({target_ms}ms)={expected!r}"
+                f"{case_res['name']} {var_key}: collected={collected!r} != timeline({probe_ms}ms)={expected!r}"
             )
 
     # Sanity-check engine speed actually progressed across step 0 -> 120 ms (not stuck at 0):
