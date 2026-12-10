@@ -25,19 +25,35 @@ export const PANEL_DTS = `// Standalone type declarations for vehicle-sil custom
 //   /** @typedef {import('/vsil/panel.d.ts').PanelContext} PanelContext */
 //   import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
 //
-// To resolve '/vsil/panel.d.ts' with local \`tsc --checkJs\`, add a \`paths\` mapping in tsconfig.json:
+// To type-check zero-build panels locally with \`tsc --noEmit --checkJs\`, map both
+// '/vsil/panel.d.ts' and '/vsil/vehicle-sil-gui-client.mjs' in tsconfig.json (adjust
+// the path if your unpacked tools live elsewhere, e.g. './build/gui-client/panel.d.ts'
+// in a repository checkout or './node_modules/@vehicle-sil/gui-client/dist/panel.d.ts'):
 //
 //   {
 //     "compilerOptions": {
+//       "allowJs": true,
 //       "checkJs": true,
+//       "noEmit": true,
+//       "target": "es2022",
+//       "module": "esnext",
+//       "moduleResolution": "bundler",
 //       "paths": {
-//         "/vsil/panel.d.ts": ["./tools/current/client/panel.d.ts"]
+//         "/vsil/panel.d.ts": ["./tools/current/client/panel.d.ts"],
+//         "/vsil/vehicle-sil-gui-client.mjs": ["./tools/current/client/panel.d.ts"]
 //       }
-//     }
+//     },
+//     "include": ["panels/**/*.js", "panels/**/*.mjs"]
 //   }
+//
+// DOM note: when passing \`styles\` to \`definePanel\` / \`mountPanel\`, a \`<style data-vsil-panel-style>\`
+// element is prepended to \`ctx.host\`. Append a dedicated container (\`ctx.host.append(root)\`) and
+// call \`root.replaceChildren(...)\` instead of \`ctx.host.replaceChildren(...)\` so injected styles
+// are not removed.
 
 export type PanelVariableScalar = number | boolean | string;
 export type PanelVariableValue = number | boolean | null;
+export type PanelVariableAvailability = 'unknown' | 'active' | 'inactive';
 
 export interface PanelVariableRef {
   peer: string;
@@ -97,7 +113,7 @@ export interface PanelVariableView {
   readonly sim_ms: number | null;
   readonly stale: boolean;
   readonly note: string | null;
-  readonly availability: string;
+  readonly availability: PanelVariableAvailability;
   readonly can_write: boolean;
   readonly why: PanelReason | null;
   readonly writing: boolean;

@@ -1,45 +1,67 @@
-// A panel of your own for the browser GUI's dashboard ("Custom panels" in docs/gui.md): a custom
-// element that shows one number as a bar. simulation.dashboard.yaml loads this module and places
-// the element. The GUI sets three properties before it puts the element on the page:
-//   client     the GUI client library's client (gui/client/README.md)
-//   variables  [{peer, name}, ...] from the item's variables:
-//   options    the item's options: (here {max})
-// Plain JavaScript, no imports: it uses only what it is given.
-class RpmBar extends HTMLElement {
-  #watch = null;
-  #stop = null;
+// Custom dashboard panel for the browser GUI ("Custom panels" in docs/gui-screens.md):
+// shows one numeric variable as a bar using the hot-reload-safe `definePanel` API.
+// `simulation.dashboard.yaml` loads this module and passes `variables` and `options` (`{ max }`).
+//
+// For local type-checking (`tsc --noEmit --checkJs`), see the `tsconfig.json` example at the
+// top of `/vsil/panel.d.ts` (`tools/current/client/panel.d.ts` in the prebuilt tools).
 
-  connectedCallback() {
-    const ref = this.variables?.[0];
-    const max = Number(this.options?.max) > 0 ? Number(this.options.max) : 100;
-    const meter = document.createElement("meter");
+/**
+ * @typedef {import('/vsil/panel.d.ts').PanelContext<{ max?: number }>} RpmBarContext
+ * @typedef {import('/vsil/panel.d.ts').PanelVariableSnapshot} PanelVariableSnapshot
+ */
+import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+
+definePanel('rpm-bar', {
+  styles: `
+    rpm-bar .rpm-bar {
+      display: grid;
+      gap: 0.25rem;
+    }
+    rpm-bar .rpm-bar meter {
+      inline-size: 100%;
+    }
+    rpm-bar .rpm-bar[data-availability='inactive'] output {
+      opacity: 0.7;
+    }
+  `,
+  /** @param {RpmBarContext} ctx */
+  mount(ctx) {
+    const handle = ctx.variable(0);
+    const max = Number(ctx.options.max) > 0 ? Number(ctx.options.max) : 100;
+
+    // Append a dedicated container instead of calling `ctx.host.replaceChildren(...)`,
+    // which would remove the `<style data-vsil-panel-style>` element injected by `definePanel`.
+    const root = document.createElement('div');
+    root.className = 'rpm-bar';
+    const meter = document.createElement('meter');
     meter.min = 0;
     meter.max = max;
-    meter.style.inlineSize = "100%";
     meter.setAttribute(
-      "aria-label",
-      ref ? `${ref.peer} ${ref.name}` : "no variable",
+      'aria-label',
+      handle ? `${handle.ref.peer} ${handle.ref.name}` : 'no variable',
     );
-    const text = document.createElement("output");
-    text.dataset.testid = "rpm-bar-value";
-    text.textContent = ref ? "—" : "no variable: give one under variables:";
-    this.replaceChildren(meter, text);
-    if (!ref) return;
-    // Watch the value (every 100 ms) while the element is on the page.
-    this.#watch = this.client.variables.watch([ref], { periodMs: 100 });
-    this.#stop = this.#watch.values.subscribe((values) => {
-      const value = values[ref.peer]?.[ref.name]?.value;
-      if (typeof value !== "number") return;
-      meter.value = Math.min(value, max);
-      text.textContent = `${value} / ${max}`;
-    });
-  }
+    const text = document.createElement('output');
+    text.dataset.testid = 'rpm-bar-value';
+    text.textContent = handle ? '—' : 'no variable: give one under variables:';
+    root.replaceChildren(meter, text);
+    ctx.host.append(root);
 
-  disconnectedCallback() {
-    this.#stop?.();
-    this.#watch?.close();
-    this.#stop = this.#watch = null;
-  }
-}
+    if (!handle) return;
 
-customElements.define("rpm-bar", RpmBar);
+    /** @param {PanelVariableSnapshot} snap */
+    const render = (snap) => {
+      root.dataset.availability = snap.view.availability;
+      if (typeof snap.value !== 'number') {
+        meter.value = 0;
+        text.textContent = '—';
+        return;
+      }
+      meter.value = Math.min(Math.max(snap.value, 0), max);
+      text.textContent = `${snap.value} / ${max}`;
+    };
+
+    render(handle.get());
+    // Subscriptions on `PanelVariableHandle` are cleaned up automatically on unmount and hot-reload.
+    handle.subscribe(render, { periodMs: 100 });
+  },
+});

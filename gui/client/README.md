@@ -314,7 +314,7 @@ try {
 
 ### 5. Tune live polling cadence and watch variable groups (`watchVariables`, `periodMs`, `batchMs`)
 
-The default 100 ms polling and 100 ms batching keep background overhead low. When `batchMs` is omitted (including `await connect()` in `--web` screens), opening a shorter watch (`{ periodMs: 20 }`) automatically shrinks WebSocket batching to match and restores 100 ms when the watch closes. Use `watchVariables()` to observe multiple variables in one aligned snapshot per frame without tearing:
+The default 100 ms polling and 100 ms batching keep background overhead low. When `batchMs` is omitted (including `await connect()` in `--web` screens), opening a shorter watch (`{ periodMs: 20 }`) automatically shrinks WebSocket batching to match and restores 100 ms when the watch closes. Use `watchVariables()` together with `client.status` to observe multiple variables in one aligned snapshot per frame without tearing, while clearly distinguishing **waiting for first sample**, **paused**, **final value of ended run**, and **next run** (treat `status.run_id` as an opaque string and compare/display it in full rather than truncating to a leading prefix, since consecutive runs can share the same prefix):
 
 ```ts
 import { connect, watchVariables } from '@vehicle-sil/gui-client';
@@ -322,6 +322,7 @@ import { connect, watchVariables } from '@vehicle-sil/gui-client';
 // Omitting batchMs automatically shrinks batching to 20 ms while the watch below is active
 const client = await connect();
 
+let seenRunId: string | null = null;
 const stop = watchVariables(
   client,
   {
@@ -329,8 +330,33 @@ const stop = watchVariables(
     throttle: 'Engine.engine.throttle',
   },
   ({ sim_ms, paused, values, views }) => {
-    if (values.speed !== null) {
-      console.log(sim_ms, paused, views.speed.text, views.speed.unit, values.throttle);
+    const status = client.status.get();
+    const runId = status.run_id;
+    const isNextRun = runId !== null && seenRunId !== null && runId !== seenRunId;
+    if (runId !== null) seenRunId = runId;
+
+    const speedView = views.speed;
+    const runLabel = runId ?? 'no-run'; // Display full opaque run_id; do not prefix-truncate.
+    if (isNextRun) {
+      console.log(`[next run ${runLabel}] reset display for new run (${status.run})`);
+    }
+    if (
+      status.run === 'starting' ||
+      status.run === 'waiting' ||
+      speedView.condition.kind === 'waiting'
+    ) {
+      console.log(`[${runLabel}] waiting for first sample`);
+    } else if (speedView.condition.kind === 'paused' || paused) {
+      console.log(`[${runLabel}] paused at ${sim_ms} ms:`, speedView.text, speedView.unit);
+    } else if (speedView.condition.kind === 'ended' || status.run === 'ended') {
+      console.log(`[${runLabel}] final value of ended run:`, speedView.text, speedView.unit);
+    } else if (values.speed !== null) {
+      console.log(
+        `[${runLabel}] live at ${sim_ms} ms:`,
+        speedView.text,
+        speedView.unit,
+        values.throttle,
+      );
     }
   },
   { periodMs: 20 },
@@ -375,6 +401,44 @@ async function pulseWhilePaused(stepMs: number): Promise<void> {
   await off.applied();
 }
 ```
+
+### 7. Query live or retained CAN and J1939 history (`createCanQueryController`, `front.low.queryCanFrames`)
+
+When a run records CAN traffic (`record_can: true`, backed by the C++ `CanRingLog` while live and the retained `.canlog` sidecar after the run), query raw CAN frames, per-ID latest values, buckets, or reconstructed J1939 messages directly through `front.low`, or manage live + scrollback state with `createCanQueryController()`:
+
+```ts
+import { connect, createCanQueryController } from '@vehicle-sil/gui-client';
+
+const front = await connect();
+const runId = front.status.get().run_id;
+if (runId) {
+  // One-shot REST history queries against live CanRingLog or retained .canlog
+  const summary = await front.low.getCanSummary(runId);
+  const page = await front.low.queryCanFrames(runId, { limit: 100 });
+  const j1939 = await front.low.queryCanJ1939Messages(runId, { limit: 50 });
+  const latest = await front.low.getCanLatest(runId);
+  console.log(
+    summary.retention.retained_frames,
+    page.items.length,
+    j1939.items.length,
+    latest.entries.length,
+  );
+
+  // Stateful live + scrollback controller (same model used by /can)
+  const canQuery = createCanQueryController(front.low, { liveFeed: front.low.can });
+  canQuery.setRun(runId);
+  await canQuery.refreshSummary();
+  await canQuery.queryLatest({}, { pageSize: 200 });
+  const stop = canQuery.subscribe((state) => {
+    console.log(state.mode, state.frames.length, state.j1939Mode);
+  });
+  // Clean up on unmount: stop(); canQuery.dispose();
+  stop();
+  canQuery.dispose();
+}
+```
+
+For inline/batch signal decoding behind one revision-fenced LRU cache, combine this with `createCanRowDecodeCache()` (see `front.low.getCanBuckets(runId, params?)` and `front.low.getCanJ1939MessageDetail(runId, seq)` in the API summary above).
 
 ## Parts (custom elements)
 
@@ -618,6 +682,7 @@ import {
   createFront,
   watchVariables,
   type Front,
+  type FrontStatus,
   type VariableGroupSnapshot,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/react';
@@ -633,6 +698,25 @@ const LABELS: Record<string, string> = {
   [SIGNALS.throttle]: 'Throttle',
 };
 
+function describeSampleState(
+  status: FrontStatus,
+  snap: VariableGroupSnapshot<typeof SIGNALS> | null,
+  isNextRun: boolean,
+): string {
+  const kind = snap?.views.speed.condition.kind;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    return isNextRun ? 'next run starting (waiting for first sample)' : 'waiting for first sample';
+  }
+  if (kind === 'waiting') {
+    return isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
+  }
+  if (kind === 'paused' || snap?.paused) return 'paused';
+  if (kind === 'ended' || status.run === 'ended') return 'final value of ended run';
+  if (kind === 'live') return isNextRun ? 'live (next run)' : 'live';
+  if (kind === 'stale') return 'stale';
+  return status.run === 'none' ? 'no run' : status.run;
+}
+
 // In a browser page served by vehicle-sil-gui, createFront() auto-fills baseUrl and takeToken(window).
 export function LiveAndTimelineBench() {
   const [front] = useState<Front>(() => createFront({ watchPeriodMs: 20 }));
@@ -640,6 +724,7 @@ export function LiveAndTimelineBench() {
   const timelineUrl = useSyncExternalStore(front.timelineUrl.subscribe, front.timelineUrl.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
   const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+  const [runHistory, setRunHistory] = useState<string[]>([]);
 
   useEffect(() => {
     front.low.connect();
@@ -650,6 +735,12 @@ export function LiveAndTimelineBench() {
       front.close();
     };
   }, [front]);
+
+  useEffect(() => {
+    const id = status.run_id;
+    if (!id) return;
+    setRunHistory((prev) => (prev.at(-1) === id ? prev : [...prev, id]));
+  }, [status.run_id]);
 
   useEffect(() => {
     if (!timelineUrl) {
@@ -664,16 +755,23 @@ export function LiveAndTimelineBench() {
     return () => ac.abort();
   }, [front, timelineUrl]);
 
+  const isNextRun = runHistory.length > 1 || (runHistory.length >= 1 && status.run === 'starting');
+  const speedView = snap?.views.speed;
+  const speedText = speedView?.text
+    ? `${speedView.text}${speedView.unit ? ` ${speedView.unit}` : ''}`
+    : '—';
+  const sampleState = describeSampleState(status, snap, isNextRun);
   const throttleStatus = snap?.views.throttle.write_status;
   const queuedThrottle = throttleStatus?.kind === 'queued' ? throttleStatus.value : null;
 
   return (
     <section>
       <p>
-        Run {status.run_id ?? '—'} ({status.run}) · Speed: {snap?.views.speed.text ?? '—'}{' '}
-        {snap?.views.speed.unit}
+        {/* Display the full opaque status.run_id; never truncate to a prefix. */}
+        Run <code>{status.run_id ?? '—'}</code> ({sampleState}) · Speed: {speedText}
         {queuedThrottle !== null ? ` · Queued throttle: ${String(queuedThrottle)}` : ''}
       </p>
+      {speedView?.note && <p>{speedView.note}</p>}
       <button
         type="button"
         disabled={!snap?.views.throttle.can_write}

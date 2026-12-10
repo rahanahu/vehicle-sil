@@ -222,6 +222,7 @@ import type {
   PanelContext,
   PanelFront,
   PanelFrontVariable,
+  PanelVariableAvailability,
   PanelVariableHandle,
   PanelVariableView,
   PanelWriteResult,
@@ -232,11 +233,22 @@ const panelVar: PanelFrontVariable = realFront.variable('Engine.rpm');
 const panelView: PanelVariableView = panelVar.get();
 const realView: VariableView = realFront.variable('Engine.rpm').get();
 const panelViewFromReal: PanelVariableView = realView;
+const exactAvailability: VariableView['availability'] = panelView.availability;
+const panelAvailability: PanelVariableAvailability = realView.availability;
 declare const realWriteResult: WriteResult;
 const panelWriteResult: PanelWriteResult = realWriteResult;
 declare const ctx: PanelContext;
 const handle: PanelVariableHandle | null = ctx.variable(0);
-void [panelFront, panelVar, panelView, panelViewFromReal, panelWriteResult, handle];
+void [
+  panelFront,
+  panelVar,
+  panelView,
+  panelViewFromReal,
+  exactAvailability,
+  panelAvailability,
+  panelWriteResult,
+  handle,
+];
 `;
 
 const EMPTY_MODULE =
@@ -535,14 +547,36 @@ function stageReadme(filename, packageDir) {
   writeFileSync(join(packageDir, filename), rewritten);
 }
 
-/** The \`\`\`ts example of the parts' section of README.md, so that the README keeps to what the package types allow. */
-function elementsReadme() {
-  const text = readFileSync(join(CLIENT, 'README.md'), 'utf8');
-  const section = /^## Parts \(custom elements\)$/m.exec(text);
-  if (!section) fail('gui/client/README.md has no "## Parts (custom elements)" section');
-  const match = /```ts\n([\s\S]*?)```/.exec(text.slice(section.index));
-  if (!match) fail('the parts section of gui/client/README.md has no ```ts example to check');
-  return [match[1]];
+/**
+ * The ```ts examples in gui/client/README.md and README.ja.md that should stay aligned with the package types:
+ * Recipes 5 & 7 and the Parts section.
+ */
+function clientReadmeExamples() {
+  const examples = [];
+  for (const name of ['README.md', 'README.ja.md']) {
+    const text = readFileSync(join(CLIENT, name), 'utf8');
+    const sections = [
+      { label: 'Recipe 5 (watchVariables)', re: /^### 5\./m },
+      { label: 'Recipe 7 (CAN history query)', re: /^### 7\./m },
+    ];
+    for (const { label, re } of sections) {
+      const heading = re.exec(text);
+      if (!heading) fail(`gui/client/${name} has no "${label}" section`);
+      const match = /```ts\n([\s\S]*?)```/.exec(text.slice(heading.index));
+      if (!match) fail(`gui/client/${name} ${label} has no \`\`\`ts example to check`);
+      examples.push({ what: `gui/client/${name}, ${label}`, code: match[1] });
+    }
+  }
+  const enText = readFileSync(join(CLIENT, 'README.md'), 'utf8');
+  const parts = /^## Parts \(custom elements\)$/m.exec(enText);
+  if (!parts) fail('gui/client/README.md has no "## Parts (custom elements)" section');
+  const partsMatch = /```ts\n([\s\S]*?)```/.exec(enText.slice(parts.index));
+  if (!partsMatch) fail('the parts section of gui/client/README.md has no ```ts example to check');
+  examples.push({
+    what: 'gui/client/README.md, "## Parts (custom elements)" ```ts block',
+    code: partsMatch[1],
+  });
+  return examples;
 }
 
 function fmtSec(ms) {
@@ -566,10 +600,7 @@ async function check(packageDir, checkDir, tsc) {
       what: 'gui/client/pack.mjs (STANDALONE_PANEL_DTS_EXAMPLE)',
       code: STANDALONE_PANEL_DTS_EXAMPLE,
     },
-    ...elementsReadme().map((code) => ({
-      what: 'gui/client/README.md, "## Parts (custom elements)" ```ts block',
-      code,
-    })),
+    ...clientReadmeExamples(),
   ];
   const blocks = [...examples, ...others];
   const fileNames = [];
@@ -620,6 +651,75 @@ async function check(packageDir, checkDir, tsc) {
   if (failures.length > 0) {
     fail(failures.join('\n\n'));
   }
+  // Verify the published tsconfig.json snippet in distributed panel.d.ts against a realistic
+  // tools/current/client/ layout and the official zero-build rpm-bar.js panel via `tsc --noEmit --checkJs`.
+  const panelDtsText = readFileSync(join(packageDir, 'dist', 'panel.d.ts'), 'utf8');
+  const tsconfigLines = [];
+  let inTsconfig = false;
+  for (const line of panelDtsText.split('\n')) {
+    if (!inTsconfig) {
+      if (line === '//   {') {
+        inTsconfig = true;
+        tsconfigLines.push('{');
+      }
+      continue;
+    }
+    if (!line.startsWith('//   ')) break;
+    tsconfigLines.push(line.slice('//   '.length));
+    if (line === '//   }') break;
+  }
+  if (tsconfigLines.length === 0) {
+    fail('dist/panel.d.ts has no published tsconfig.json example');
+  }
+  const consumerDir = join(checkDir, 'zero-build-panel-consumer');
+  const consumerClientDir = join(consumerDir, 'tools', 'current', 'client');
+  const consumerPanelsDir = join(consumerDir, 'panels');
+  mkdirSync(consumerClientDir, { recursive: true });
+  mkdirSync(consumerPanelsDir, { recursive: true });
+  cpSync(join(packageDir, 'dist', 'panel.d.ts'), join(consumerClientDir, 'panel.d.ts'));
+  cpSync(
+    join(packageDir, 'dist', 'index.js'),
+    join(consumerClientDir, 'vehicle-sil-gui-client.mjs'),
+  );
+  cpSync(
+    join(packageDir, 'dist', 'elements.js'),
+    join(consumerClientDir, 'vehicle-sil-gui-elements.mjs'),
+  );
+  cpSync(
+    join(packageDir, 'dist', 'vehicle-sil-elements.css'),
+    join(consumerClientDir, 'vehicle-sil-elements.css'),
+  );
+  writeFileSync(join(consumerDir, 'tsconfig.json'), `${tsconfigLines.join('\n')}\n`);
+  cpSync(
+    join(REPOSITORY, 'examples', 'ecu_main', 'panels', 'rpm-bar.js'),
+    join(consumerPanelsDir, 'rpm-bar.js'),
+  );
+  writeFileSync(
+    join(consumerPanelsDir, 'availability-check.js'),
+    `/** @typedef {import('/vsil/panel.d.ts').PanelContext} PanelContext */\n` +
+      `/** @typedef {import('/vsil/panel.d.ts').PanelVariableAvailability} PanelVariableAvailability */\n` +
+      `import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';\n` +
+      `definePanel('availability-check', {\n` +
+      `  styles: 'availability-check .body { display: block; }',\n` +
+      `  /** @param {PanelContext} ctx */\n` +
+      `  mount(ctx) {\n` +
+      `    const root = document.createElement('div');\n` +
+      `    root.className = 'body';\n` +
+      `    ctx.host.append(root);\n` +
+      `    const handle = ctx.variable(0);\n` +
+      `    if (!handle) return;\n` +
+      `    /** @type {PanelVariableAvailability} */\n` +
+      `    const availability = handle.get().view.availability;\n` +
+      `    root.textContent = availability;\n` +
+      `  },\n` +
+      `});\n`,
+  );
+  node(
+    tsc,
+    ['--noEmit', '--checkJs'],
+    consumerDir,
+    'zero-build panel consumer (dist/panel.d.ts tsconfig example + examples/ecu_main/panels/rpm-bar.js)',
+  );
   const tscMs = performance.now() - tTsc;
   const tProbe = performance.now();
   const probe =

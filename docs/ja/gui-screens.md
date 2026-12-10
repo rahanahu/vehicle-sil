@@ -117,6 +117,7 @@ ECU の変数の読み書きは、サーバーの API とクライアントの�
 ### ID 別最新値（`ID 別最新値`）
 
 - **保持記録全体の ID 別固定行と集計対象の明示**: `(network, extended, id)` をキーに初回出現順で集計するため、複数バスで同じ CAN ID が流れても行の位置が安定します。`CanRingLog` 対応の実行中セッション（`ring_log_backed: true`）、終了後セッション、およびサーバー上のタイムラインリプレイ（`?timeline=api/timeline/<run_id>`）では、WebSocket の 4,000 件ライブ末尾だけでなく `GET api/runs/<run_id>/can/latest` で C++ `CanRingLog` / `.canlog` サイドカー全体を集計し、対象範囲バッジ（`対象: 保持リング全体`、`対象: 保持リング範囲（押し出し後）`、外部接続・非リング時の `対象: ライブ受信末尾（最大 4,000 件）`、ローカル `.timeline.json` 読み込み時の `対象: タイムライン内フレームのみ`）を明示します。
+- **独自画面・スクリプト向けの SDK 入口**: 独自の画面やスクリプトからライブ `CanRingLog` や保持済み `.canlog` の CAN・J1939 履歴を照会するには、`createCanQueryController()`（および `createCanRowDecodeCache()`）または `front.low.getCanSummary()`・`queryCanFrames()`・`getCanBuckets()`・`getCanLatest()`・`queryCanJ1939Messages()`・`getCanJ1939MessageDetail()` を使います（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollerfrontlowquerycanframes)）。
 - **変化バイト強調・間隔・仮想時刻ベースの停滞検知**: 前回フレームから変化したバイト（および DLC / CAN FD 拡張で増えたバイト）と DLC 変化（`prev_dlc`）を強調表示し、受信 `回数`、`間隔 (ms)`、`最終時刻 (ms)`、`状態`（`変化`・`受信中`・`停滞`）を表示します。停滞判定は仮想時刻の経過を `max(lastIntervalMs * 3, 500 ms)` と比較し、シミュレーション一時停止中や追従一時停止中は基準時刻を固定するため、一時停止中に健全な ID が誤って停滞扱いになりません。行をクリックすると、インスペクターに前回データ（16 進）、変化バイト数、DLC 変化の有無、受信回数、直近間隔が表示されます。
 
 ### シグナルデコード（`シグナル定義`）
@@ -466,7 +467,7 @@ sections:
 
 サンプルの画面の機能です（ダッシュボードのファイルから使います）。
 
-自分で書いた画面のコンポーネントを、ダッシュボードに置けます。パネルは custom element を定義する ES モジュールで、設定ファイルの隣の `panels/` に置き、ダッシュボードのファイルの `panels:` に書きます（書いたものだけを読み込みます）。例は [examples/ecu_main/panels/rpm-bar.js](../../examples/ecu_main/panels/rpm-bar.js)（素の JavaScript。回転数を棒で表示する）です。
+自分で書いた画面のコンポーネントを、ダッシュボードに置けます。パネルは custom element を定義する ES モジュールで、設定ファイルの隣の `panels/` に置き、ダッシュボードのファイルの `panels:` に書きます（書いたものだけを読み込みます）。`definePanel` を使った動作例は [examples/ecu_main/panels/rpm-bar.js](../../examples/ecu_main/panels/rpm-bar.js)（ゼロビルドの JavaScript。回転数を棒で表示する）です。
 
 画面は、`panels:` のモジュールを全部読み込み終えてから、`panel:` の名前の要素を作り、次のプロパティを渡してから、ページに挿入します（`connectedCallback` で使えます）。
 
@@ -478,9 +479,57 @@ sections:
 | `variables` | 項目の `variables`（`[{peer, name}]`） |
 
 - **ホットリロード対応登録（`definePanel` / `mountPanel`）と `↻` ボタン**: カスタムパネルは `@vehicle-sil/gui-client/panel`（または `/vsil/vehicle-sil-gui-client.mjs`。型定義単体は `/vsil/panel.d.ts`）の `definePanel(tag, impl)` で登録してください。パネル枠ヘッダーの **`↻`** ボタンを押すと、同一オリジンかつキャッシュバスト付き URL（`/panels/<key>/<path>?v=<n>`、CSP `script-src 'self'` 準拠）でモジュールを再取得し、旧要素を破棄して新しい要素を再マウントします。`definePanel` は拡充された `PanelVariableHandle`（`enumLabel`・`items`・`lastWriteProblem`・Promise 返却型 `write()`）も提供します。既存の生 `customElements.define(tag, ...)` を使うパネルが再読込時に `NotSupportedError` を投げた場合も、他ウィジェットを壊さずに捕捉し、`definePanel` への移行案内をパネル枠内へ表示します。
-- TypeScript のカスタムパネルでは、`import type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'`（または `/vsil/panel.d.ts`）で `{ client, front, options, variables }` に型を付けられます。
-- パネルは自分で何も import せずに、`front`（例: `front.variable(ref)`）または `client`（`client.variables.watch(...)`、`client.variables.write(...)`）を使えます。
-- 要素がページから外れたら（画面を移動した、セクションを畳んだ、絞り込みで隠れた）、`disconnectedCallback` で watch を `close()` します。
+- **`styles` 指定時の安全な DOM 操作と最小動作例**: `definePanel` / `mountPanel` に `styles` を渡すと、`ctx.host` の先頭に `<style data-vsil-panel-style>` が挿入されます。`ctx.host.replaceChildren(...)` を直接呼ぶとこのスタイル要素ごと消えてしまうため、専用のコンテナ要素を `ctx.host.append(root)` で追加し、描画更新は `root.replaceChildren(...)` のように `root` の内側で行ってください。イベントリスナーに `{ signal: ctx.signal }` を渡し、変数購読に `PanelVariableHandle` を使うことで、ホットリロード時も表示・購読・書き込みが二重化しません。
+
+  ```js
+  /**
+   * @typedef {import('/vsil/panel.d.ts').PanelContext<{ step?: number }>} StepPanelContext
+   * @typedef {import('/vsil/panel.d.ts').PanelVariableSnapshot} PanelVariableSnapshot
+   */
+  import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+
+  definePanel('step-panel', {
+    styles: 'step-panel .body { display: flex; gap: 0.5rem; align-items: center; }',
+    /** @param {StepPanelContext} ctx */
+    mount(ctx) {
+      const handle = ctx.variable(0);
+      const root = document.createElement('div');
+      root.className = 'body';
+      ctx.host.append(root); // ctx.host 先頭の <style data-vsil-panel-style> を消さない
+      if (!handle) {
+        root.textContent = 'No variable bound';
+        return;
+      }
+      const valueEl = document.createElement('output');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '+10';
+      root.replaceChildren(valueEl, button);
+
+      /** @param {PanelVariableSnapshot} snap */
+      const render = (snap) => {
+        // snap.view.availability は 'unknown' | 'active' | 'inactive' に絞り込まれている
+        root.dataset.availability = snap.view.availability;
+        valueEl.textContent = snap.text ? `${snap.text} ${snap.unit}`.trim() : '—';
+        button.disabled = !snap.canWrite || snap.writing;
+      };
+      render(handle.get());
+      handle.subscribe(render, { periodMs: 100 }); // アンマウント・再読込時に自動解除
+      button.addEventListener(
+        'click',
+        () => {
+          const next = (typeof handle.value === 'number' ? handle.value : 0) + (ctx.options.step ?? 10);
+          void handle.write(next).catch(() => undefined);
+        },
+        { signal: ctx.signal },
+      );
+    },
+  });
+  ```
+
+- TypeScript のカスタムパネルでは、`import type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'` で型を付けられます。ゼロビルドの JavaScript パネルをローカルの `tsc --noEmit --checkJs` で型検査するには、`tsconfig.json` で `/vsil/panel.d.ts` と `/vsil/vehicle-sil-gui-client.mjs` の両方を `./tools/current/client/panel.d.ts` へ割り当ててください（`panel.d.ts` 先頭の `tsconfig.json` 例を参照）。
+- パネルは自分で何も import せずに、`front`（例: `front.variable(ref)`）または `client`（`client.variables.watch(...)`、`client.variables.write(...)`）を直接使うこともできます。
+- `definePanel` / `mountPanel` を使う場合、`PanelVariableHandle.subscribe()` と `ctx.signal` は要素がページから外れたり再読み込みされたりするときに自動解除されます。生の custom element で `client.variables.watch(...)` を直接使う場合は、`disconnectedCallback` で `close()` してください。
 - モジュールを読み込めない、`panel:` の名前の要素が定義されていない、要素を作れないときは、その場所に理由を表示します（ほかのコンポーネントは描きます）。
 - 別の設定ファイルの同じ名前のパネルを前に読み込んでいると、このファイルのモジュールは定義に失敗し、前の定義で描きます。そのときも、その場所に通知を表示します（ページを読み込み直すと、このファイルのモジュールで描きます）。
 - パネルの中で起きたエラーは、ブラウザの開発者ツールのコンソールに表示されます。

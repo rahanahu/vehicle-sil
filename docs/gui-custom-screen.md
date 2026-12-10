@@ -48,6 +48,8 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
 | Reading a key of the launcher's results that the library's types do not name | "[Read the launcher's results](#read-the-launchers-results)" |
 | Rules that the library does not enforce for you | "[Rules for building a screen](#rules-for-building-a-screen)" |
 | Using the API without a screen | "[Use from tools without a screen](#use-from-tools-without-a-screen)" |
+| Opening an existing local timeline file in the browser | Open `/timeline/` on the running GUI server (`--web` included) and use **Open a file** (see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)") |
+| Querying live or retained CAN and J1939 history via the SDK | `createCanQueryController()` and `front.low.queryCanFrames()` / `queryCanJ1939Messages()` (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-frontlowquerycanframes)) |
 | Control `reason.code`, `caution.code`, and `--time-policy` | "[Control reason codes, caution codes, and `--time-policy`](#control-reason-codes-caution-codes-and---time-policy)" |
 
 ### Get the library
@@ -100,7 +102,7 @@ After opening a file, the server checks again that it is the same file it checke
 
 - Whether a request is a page load is decided by `Sec-Fetch-Mode: navigate`, or, for browsers that do not send it, by `text/html` in `Accept`.
 - Files without an extension are not served, even if they exist.
-- `api/`, `ws`, `panels/`, `timeline/` and `vsil/` directly under the root are the server's own, so screen paths cannot use them.
+- `api/`, `ws`, `panels/`, `timeline/`, `vsil/`, and `can-exports/` directly under the root are the server's own built-in routes, so screen paths cannot use them (and these built-in routes remain available when serving a custom screen with `--web`, including `/timeline/` for opening any existing local `.timeline.json` file).
 
 **Cache and Service Workers**: screen files get `Cache-Control: no-cache` (the browser revalidates every time, so after a rebuild, reloading the page shows the new files). Service Workers cannot be registered (requests with `Service-Worker: script` get 404). A registered Service Worker would keep showing an old screen even from a server started later on the same port, and that screen would receive the new token.
 
@@ -167,7 +169,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 While you build a screen, serve it from your own development server (Vite or similar, which updates the screen when you save) and forward only the API (`api/` and `ws`) to the GUI server. With `--dev-origin`, the GUI server also accepts requests from the development server (the development server's `Host` and `Origin`). Make the development server listen on `127.0.0.1` (`--dev-origin` accepts only the form `http://127.0.0.1:<port>`).
 
 ```js
-// vite.config.js
+// vite.config.js (or use `vehicleSilViteProxy()` from '@vehicle-sil/gui-client/vite')
 const gui = 'http://127.0.0.1:8765'; // --port of the GUI server
 export default {
   server: {
@@ -177,6 +179,9 @@ export default {
     proxy: {
       '/api/': { target: gui },
       '/vsil/': { target: gui }, // only for a screen that loads the library and the parts from the server
+      '/timeline/': { target: gui },
+      '/panels/': { target: gui },
+      '/can-exports/': { target: gui },
       '^/ws$': { target: gui, ws: true },
     },
   },
@@ -301,6 +306,7 @@ The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your o
 | The npm package of the client library | `import '@vehicle-sil/gui-client/timeline'` (an ES module with its types; defines `<vehicle-sil-timeline>` when a DOM is present and exports headless analysis helpers `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `availabilityAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `diffTimelines`, `earliestDivergenceMs`, `isWallClockVariable`, `WALL_CLOCK_VARIABLES`, and `TIMELINE_MESSAGES` plus element, event, and model types) |
 | Repository | `build/gui-timeline/vehicle-sil-timeline.js` and `.d.ts` (built by `npm --prefix gui/web run bundle:timeline`). The smallest page is `build/gui-timeline/example.html` |
 
+- **Opening an existing local timeline file**: when `vehicle-sil-gui` is running (including with `--web`), you can also open `http://127.0.0.1:<port>/timeline/` directly in the browser and use **Open a file** (or drag-and-drop, and **Compare baseline…**) to inspect any saved `.timeline.json` file without a token.
 - The run of a GUI server: `src` is `/` and top-level `timeline_url` of the session summary (`front.timelineUrl` / `session.timelineUrl` in the library), or fetch the JSON directly with `await front.timeline()`. Without a script, put the element inside `<vsil-timeline>` (a part of the client library, as in `examples/gui_starter/index.html`): it fetches the timeline JSON through the authenticated client (`client.timeline()`) and assigns `data` (and `hidden`) on the inner `<vehicle-sil-timeline>`, aborts in-flight fetches and clears `data = null` when `client.timelineUrl` becomes `null`, and sets `data-timeline="missing-element"` with a one-time console warning if `<vehicle-sil-timeline>` has not been defined yet (switching to `shown` once defined). Other attributes remain yours.
 - Token: the element sends its `token` property, else the token that the GUI's screens keep in the tab (`takeToken` of the library keeps it there), with `Authorization: Bearer`. Without a token the server answers 401, and the element says so.
 - `src` must be on the page's own server (the same origin). The element does not follow a redirect, so that the token and the headers do not go to another address: it says that the address redirected. For a file from elsewhere, fetch it yourself and give it to `data`.
@@ -567,7 +573,7 @@ On variable writes (`front.variable(ref).get().why.code` / `state.allowed.write`
 | [gui.md](gui.md) | Starting and configuring the GUI server, CLI arguments, security, time control, scenarios, and ECU variables |
 | [gui-screens.md](gui-screens.md) | The sample screens (Run, Variables, Network design, CAN), dashboard files, and custom panels |
 | [Build your own screen for the browser GUI](howto/gui-screen.md) | How to build a screen that shows one variable, starting from the screen template |
-| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 17 parts, 5 frameworks) |
+| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 18 parts, 5 frameworks) |
 | [gui-client-low-level.md](gui-client-low-level.md) | Low-level `createClient()` API, full exports, `variables.bind()`, and lifecycle |
 | [gui/protocol/README.md](../gui/protocol/README.md) | The server's HTTP and WebSocket API |
 | [examples/gui_starter/README.md](../examples/gui_starter/README.md) | How to use the screen template |
