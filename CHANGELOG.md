@@ -4,6 +4,43 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.12.0] - 2026-12-11
+
+The first stable release of 0.12.0, following 0.11.0 and 0.12.0-rc.1. The changes below describe 0.12.0 as a whole since 0.11.0, covering **(1) I/O availability (`availability`) across ECUs, scenarios, `vehicle_sil_control`, timelines, and GUI**, **(2) Timeline comparison & Run/CAN compare UI (step verdict evidence diffs, `front.timelines`, baseline overlay, `earliestDivergenceMs`, `/can` Before/After compare)**, and **(3) `CanPage` / `front.ts` / `_timeline_diff.py` modularization, test-suite consolidation, and post-rc.1 stabilization across timeline diffs, GUI/CAN compare, SIL Kit time-sync safety, and first-cycle recovery docs**. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, bundled user skills, and ECUs built with the C++ libraries together.
+
+### Upgrading from 0.11.0
+
+- Update `get_tools.py` and `GIT_TAG` in `CMakeLists.txt` from the `0.12.0` template, run `python3 get_tools.py`, refresh `PATH` and `PYTHONPATH` from the printed commands, and rebuild your ECUs (`cmake --build --preset linux` / `windows`).
+
+### Added
+
+- **I/O availability (`availability`) across ECUs, scenarios, control, timelines, and GUI (#751, #752, #760, #762)**:
+  - Exposed `describe-availability` and `reports_availability` in ECU `--describe` output (#752), added timestamped availability snapshots, tap, and transport assembly guards in `vehicle_sil_control` (#751), and added `availability: active | inactive | unknown` condition checking (pure and compound with `value_time >= availability_since_time` ordering) in scenarios and `vehicle_sil_launch check` (#760).
+  - Added timeline `availability` / `availability_summary` roundtrip, offline `timeline summary` / `window` / `diff` availability rendering, TypeScript `diffTimelines()` / `earliestDivergenceMs()` parity, and timeline viewer / compare UI support (#762).
+- **Timeline comparison and Run/CAN compare UI (#744, #745, #746, #747, #749, #750)**:
+  - Added step verdict evidence (`condition_diffs` / `conditionDiffs`, `write_diffs` / `writeDiffs`, `can_evidence_diff` / `canEvidenceDiff`) and out-of-step `scenario_failure_diff` / `scenarioFailureDiff` comparison in Python `diff_timelines()` (#744) and TypeScript `diffTimelines()` (#745).
+  - Added retained timelines API and `front.timelines` (#746), baseline comparison overlay and `earliestDivergenceMs` marking in the timeline viewer (#747), Run page timeline comparison UI and Step Evidence summary (#749), and `/can` Before/After compare switching (#750).
+- **First-cycle recovery example and scenario guidance (#787)**:
+  - Added `examples/first_cycle_recovery/` with fixed-time and variable recovery scenarios, anti-pattern example, and updated scenario docs and skill guidance (#787).
+
+### Changed
+
+- **Module decomposition and test-suite consolidation (#733–#743, #754–#759, #761, #763–#771, #773–#774)**:
+  - Extracted CAN helpers, controllers, external panel, and filter bar from `CanPage` (#733, #735), split `front.ts` into staged, sweep, wait, and artifacts modules (#734), and extracted the timeline diff engine into `_timeline_diff.py` (#740).
+  - Consolidated C++, Python, GUI server, `@vehicle-sil/gui-client`, timeline, Playwright E2E, and script test suites and split CI Playwright E2E and GUI checks into parallel jobs (#737, #739, #742, #754–#759, #761, #763–#771, #773, #774).
+
+### Fixed
+
+- **Post-rc.1 stabilization and polish (#777–#786, #788–#791)**:
+  - Read the SIL Kit time sync policy under its mutex on peer removal (#784).
+  - Reported last observed values and before/after step text in timeline diffs (#788) and aligned unmeasured `drop_counts`, events recording state, and offline `.canlog` preview (#790).
+  - Aligned `panel.d.ts` dist layout, `rpm-bar`, `watchVariables`, `--web` help, and docs (#789), and added panel variable typo warnings, preserved CAN compare focus, and J1939 decode guidance (#791).
+  - Replaced fixed sleeps/polling with event hooks and isolated worker GUI servers in GUI server and Playwright E2E tests (#777–#783, #785, #786).
+- **CAN simulator teardown, GUI variable stamp, and test reliability (#743, #748, #753, #775)**:
+  - Installed signal handlers before start and guarded runtime teardown in `vehicle_sil_can_bus_simulator` (#775).
+  - Froze ended variable stamp across close and late callbacks in `@vehicle-sil/gui-client` (#748).
+  - Fixed non-ephemeral unreachable URI in `can_monitor_tests` (#753) and root `gui/client` vitest / package test deduplication (#743).
+
 ## [0.12.0-rc.1] - 2026-12-10
 
 The first release candidate for 0.12.0, building on 0.11.0 with **(1) I/O availability (`availability`) across ECUs, scenarios, `vehicle_sil_control`, timelines, and GUI**, **(2) Timeline comparison & Run/CAN compare UI (step verdict evidence diffs, `front.timelines`, baseline overlay, `earliestDivergenceMs`, `/can` Before/After compare)**, and **(3) `CanPage` / `front.ts` / `_timeline_diff.py` modularization, test-suite consolidation, and `can_netsim` teardown hardening**. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, bundled user skills, and ECUs built with the C++ libraries together.
