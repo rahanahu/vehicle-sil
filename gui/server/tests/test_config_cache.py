@@ -190,6 +190,15 @@ def test_same_stamp_rename_invalidates_all_caches_without_intervening_check(
                 await ws.until(is_synced)
                 st, res = await c.post("api/run", {"file": "sim.yaml", "manual": ["MotorX"], "stop_at_ms": 100})
                 assert st == 200, res
+                # POST /api/run settles the pre-start check; participant events arrive asynchronously afterwards.
+                seen_participants: set[str] = set()
+
+                def _all_participants_reported(m: dict) -> bool:
+                    if m["type"] == "event" and m["event"]["event"] == "participant":
+                        seen_participants.add(m["event"]["name"])
+                    return len(seen_participants) >= 2
+
+                await ws.until(_all_participants_reported)
                 _, sess = await c.get("api/session")
                 assert [p["name"] for p in sess["session"]["participants"]] == ["MotorX", "Dashboard"]
                 st_stop, _ = await c.post(
