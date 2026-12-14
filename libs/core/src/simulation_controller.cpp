@@ -398,7 +398,9 @@ void SimulationController::guard_from(std::optional<SimTime> t)
         const std::lock_guard lock(g.mutex);
         g.model.guard_from(t, Gate::Wall::now());
     }
-    g.wake();
+    // TimeGate::guard_from() never transitions paused or ended; suppress observer wakeups so
+    // per-step scenario guard advances do not trigger wake storms while paused == false.
+    g.wake(/*notify_observer=*/false);
 }
 
 bool SimulationController::pause_for_handover()

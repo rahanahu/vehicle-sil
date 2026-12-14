@@ -644,8 +644,11 @@ if(TARGET vehicle_sil_launch_test_ecu)
     target_link_libraries(vehicle_sil_launch_control_test PRIVATE vehicle_sil::control_proto vehicle_sil::control_grpc)
     target_compile_definitions(vehicle_sil_launch_control_test PRIVATE VEHICLE_SIL_TEST_HAS_CONTROL_GRPC=1)
   endif()
-  # The names of the topics (a hand-made agent says hello and writes what is no message).
-  target_include_directories(vehicle_sil_launch_control_test PRIVATE ${PROJECT_SOURCE_DIR}/libs/control_silkit/src)
+  # The names of the topics (a hand-made agent says hello and writes what is no message),
+  # and runner internals for observing gate_wake_seq deterministically.
+  target_include_directories(vehicle_sil_launch_control_test PRIVATE
+                             ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                             ${PROJECT_SOURCE_DIR}/libs/runner/src)
   vehicle_sil_target_defaults(vehicle_sil_launch_control_test)
   vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_control_test)
   add_dependencies(vehicle_sil_launch_control_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)

@@ -8,6 +8,7 @@
 //
 // usage: vehicle_sil_launch_control_test <test ECU executable> <scratch directory> <process helper> <part>
 #include "test_timeout_scale.hpp"
+#include "time_commands_internal.hpp"
 #include "topics.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
@@ -1237,10 +1238,12 @@ void external_step_invalidates_stdin_if_time_epoch_cas(const fs::path& ecu, cons
             "CAS test run stopped cleanly:\n" + launch::format_run_text(report));
 }
 
-/// Deterministic immediate RunWatch wakeup + drain_live_can() before state ordering across all 3 paths:
-///   (A) non-scenario run
-///   (B) active static scenario run
-///   (C) post-handover (after_scenario: pause) run
+/// Deterministic immediate RunWatch wakeup, bounded active-scenario wake count, and strict live
+/// CAN before settled paused `state` ordering across all paths:
+///   (A) non-scenario step + paced pause while held
+///   (B) active static scenario step + multi-step guard_from non-storm check + handover pause
+///   (C) post-handover (after_scenario: pause) step
+///   (D) pre-start holding -> step with zero startup poll lag
 /// Uses a huge injected RunLimits::poll (4s scaled) so waking via GateWakeGuard completes in << poll
 /// deterministically even under 4x TSan / loaded CI without relying on tight wall-clock thresholds.
 void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const fs::path& dir)
@@ -1305,21 +1308,100 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
     const auto large_poll = scaled_timeout(4000ms);
     const auto wake_budget = scaled_timeout(1500ms); // strictly << large_poll (4000ms)
 
-    const auto verify_can_before_state = [](const std::vector<std::string>& lines, std::size_t from_idx,
-                                            std::size_t state_idx, const std::string& label) {
-        bool saw_can_batch = false;
-        for (std::size_t i = from_idx; i < state_idx; ++i)
-        {
-            if (lines[i].find("\"event\":\"can_batch\"") != std::string::npos)
-            {
-                saw_can_batch = true;
-                break;
-            }
-        }
-        require(saw_can_batch, label + ": expected live can_batch before settled paused state event");
+    const auto parse_int_field = [](std::string_view line, std::string_view key) -> std::int64_t {
+        const auto pos = line.find(key);
+        require(pos != std::string_view::npos, "missing field " + std::string(key) + " in: " + std::string(line));
+        return std::stoll(std::string(line.substr(pos + key.size())));
     };
 
-    // (A) Non-scenario run with CAN traffic.
+    const auto extract_can_batch_times_ms = [](std::string_view line) -> std::vector<double> {
+        std::vector<double> out;
+        if (line.find("\"event\":\"can_batch\"") == std::string_view::npos)
+        {
+            return out;
+        }
+        const std::string_view frames_key = "\"frames\":[";
+        std::size_t pos = line.find(frames_key);
+        if (pos == std::string_view::npos)
+        {
+            return out;
+        }
+        pos += frames_key.size();
+        while (pos < line.size() && line[pos] != ']')
+        {
+            const std::size_t open = line.find('[', pos);
+            if (open == std::string_view::npos)
+            {
+                break;
+            }
+            const std::size_t comma = line.find(',', open + 1);
+            const std::size_t close = line.find(']', open + 1);
+            if (comma == std::string_view::npos || close == std::string_view::npos || comma > close)
+            {
+                break;
+            }
+            const std::string_view tok = line.substr(open + 1, comma - (open + 1));
+            if (tok != "null")
+            {
+                out.push_back(std::stod(std::string(tok)));
+            }
+            pos = close + 1;
+            if (pos < line.size() && line[pos] == ',')
+            {
+                ++pos;
+            }
+        }
+        return out;
+    };
+
+    struct CanCheckpoint
+    {
+        std::size_t state_idx = 0;
+        std::int64_t paused_at_ms = 0;
+        std::string label;
+    };
+
+    // Strict post-run ordering check:
+    // 1. At least one frame from the step immediately preceding `paused_at_ms` (`< paused_at_ms`
+    //    and `>= paused_at_ms - 10`) arrived in a `can_batch` strictly before `state_idx`.
+    // 2. ZERO `can_batch` events emitted anywhere AFTER `state_idx` (through end of run) contain
+    //    any frame with `at_ms < paused_at_ms`.
+    const auto verify_can_checkpoints = [&](const std::vector<std::string>& lines,
+                                            const std::vector<CanCheckpoint>& checkpoints) {
+        for (const auto& cp : checkpoints)
+        {
+            bool saw_prior_before = false;
+            double max_prior_before = -1.0;
+            for (std::size_t i = 0; i < cp.state_idx; ++i)
+            {
+                for (const double at_ms : extract_can_batch_times_ms(lines[i]))
+                {
+                    if (at_ms < static_cast<double>(cp.paused_at_ms) - 1e-6)
+                    {
+                        saw_prior_before = true;
+                        max_prior_before = std::max(max_prior_before, at_ms);
+                    }
+                }
+            }
+            require(saw_prior_before && max_prior_before >= static_cast<double>(cp.paused_at_ms - 10) - 1e-6,
+                    cp.label + ": expected live can_batch with frame at " + std::to_string(cp.paused_at_ms - 10) +
+                        " ms strictly before paused state at " + std::to_string(cp.paused_at_ms) +
+                        " ms (max seen before=" + std::to_string(max_prior_before) + ")");
+
+            for (std::size_t i = cp.state_idx + 1; i < lines.size(); ++i)
+            {
+                for (const double at_ms : extract_can_batch_times_ms(lines[i]))
+                {
+                    require(!(at_ms < static_cast<double>(cp.paused_at_ms) - 1e-6),
+                            cp.label + ": live can_batch at index " + std::to_string(i) + " (after state index " +
+                                std::to_string(cp.state_idx) + ") carried frame at " + std::to_string(at_ms) +
+                                " ms < paused_at_ms " + std::to_string(cp.paused_at_ms));
+                }
+            }
+        }
+    };
+
+    // (A) Non-scenario run with CAN traffic: step + paced pause while TimeGate holds a step.
     {
         const fs::path sub = dir / "non_scenario";
         fs::create_directories(sub);
@@ -1350,6 +1432,7 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
         vehicle_sil::runner::RunLimits limits;
         limits.poll = large_poll;
 
+        std::vector<CanCheckpoint> checkpoints;
         std::thread driver([&] {
             const std::size_t p0 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
                                                  "\"paused_at_ns\":0,"});
@@ -1363,7 +1446,45 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
             require(elapsed < wake_budget,
                     "non-scenario RunWatch woke via poll instead of 0ms GateWakeGuard (" +
                         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()) + " ms)");
-            verify_can_before_state(cap.snapshot(), p0 + 1, p20, "non-scenario");
+            checkpoints.push_back({p20, 20, "non-scenario step"});
+
+            // Paced pause while TimeGate holds a step (held_ == true) with 4s poll interval:
+            // RunWatch does not poll between steps, so live CAN frames from 20ms/30ms sit in
+            // RunCanRecorder until the pre-state drain runs on `pause`.
+            auto spd = vehicle_sil::runner::Command::make("speed");
+            spd.speed = 0.1; // 100ms wall per 10ms step
+            require(controls.time().apply(spd, "stdin").accepted, "paced speed accepted");
+            require(controls.time().apply(vehicle_sil::runner::Command::make("resume"), "stdin").accepted,
+                    "paced resume accepted");
+            const std::size_t unpaused_idx =
+                cap.wait_for({"\"event\":\"state\"", "\"paused\":false,", "\"paused_at_ns\":null,"}, p20 + 1);
+
+            const auto wait_deadline = std::chrono::steady_clock::now() + scaled_timeout(20s);
+            while (true)
+            {
+                SimTime now{};
+                controls.time().inspect_time([&](const vehicle_sil::TimeView& v) { now = v.now; });
+                if (now >= SimTime{} + 40ms)
+                {
+                    break;
+                }
+                require(std::chrono::steady_clock::now() < wait_deadline, "timed out waiting for paced run to reach 40ms");
+                std::this_thread::sleep_for(5ms);
+            }
+            const auto t_pause = std::chrono::steady_clock::now();
+            require(controls.time().apply(vehicle_sil::runner::Command::make("pause"), "stdin").accepted,
+                    "paced pause accepted");
+            const std::size_t p_paced =
+                cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ms\":"}, unpaused_idx + 1);
+            const auto pause_elapsed = std::chrono::steady_clock::now() - t_pause;
+            require(pause_elapsed < wake_budget,
+                    "paced pause state waited for poll (" +
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(pause_elapsed).count()) +
+                        " ms)");
+            const std::int64_t paced_ms = parse_int_field(cap.snapshot().at(p_paced), "\"paused_at_ms\":");
+            require(paced_ms >= 40, "paced pause landed at >= 40ms");
+            checkpoints.push_back({p_paced, paced_ms, "non-scenario paced pause"});
+
             stops.request(vehicle_sil::runner::stop_source::kStopCommand);
             controls.publish();
         });
@@ -1377,9 +1498,10 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
         driver.join();
         require(report.result() == launch::RunResult::Stopped,
                 "non-scenario 0ms wake run stopped cleanly:\n" + launch::format_run_text(report));
+        verify_can_checkpoints(cap.snapshot(), checkpoints);
     }
 
-    // (B) Static scenario + (C) post-handover (after_scenario: pause) in one run with CAN traffic.
+    // (B) Static scenario + multi-step guard_from non-storm check + handover + (C) post-handover.
     {
         const fs::path sub = dir / "scenario_and_handover";
         fs::create_directories(sub);
@@ -1397,7 +1519,7 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
             << "name: wake_check\n"
             << "steps:\n"
             << "  - set: { Engine.level: 5 }\n"
-            << "  - at_ms: 40\n"
+            << "  - at_ms: 120\n"
             << "    expect: { Engine.level: 5 }\n";
 
         EventCapture cap;
@@ -1419,6 +1541,7 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
         vehicle_sil::runner::RunLimits limits;
         limits.poll = large_poll;
 
+        std::vector<CanCheckpoint> checkpoints;
         std::thread driver([&] {
             // Pause before t=0 during active static scenario.
             cap.wait_for({"\"event\":\"phase\"", "\"phase\":\"starting\""});
@@ -1431,7 +1554,7 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
             require(controls.time().apply(spd, "stdin").accepted, "speed max accepted");
 
             // (B) Step 20ms while static scenario is active -> must wake immediately (< wake_budget << 4000ms)
-            //     and drain live CAN frames before emitting settled state at 20ms.
+            //     and drain live CAN frames strictly before emitting settled state at 20ms.
             auto stp = vehicle_sil::runner::Command::make("step");
             stp.ms = 20;
             const auto t_scen = std::chrono::steady_clock::now();
@@ -1443,17 +1566,29 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
                     "in-scenario RunWatch woke via poll instead of 0ms GateWakeGuard (" +
                         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(scen_elapsed).count()) +
                         " ms)");
-            verify_can_before_state(cap.snapshot(), p0 + 1, p20, "in-scenario");
+            checkpoints.push_back({p20, 20, "in-scenario step"});
 
-            // Resume to let the scenario complete and hand over (after_scenario: pause).
+            // Resume across 10 scenario steps (20ms -> 120ms) to handover:
+            // guard_from() must NOT trigger observer wakes while paused == false. Only `resume` (+1),
+            // `pause_for_handover` (+1), and `handover_from_scenario` wait_signal notify (+1) fire
+            // (delta <= 3 vs >= 13 with a per-step wake storm).
+            const std::uint64_t wake_before_resume =
+                vehicle_sil::runner::detail::TimeCommandsAccess::gate_wake_seq(controls.time());
             require(controls.time().apply(vehicle_sil::runner::Command::make("resume"), "stdin").accepted,
                     "resume to handover accepted");
             const std::size_t handed_idx =
                 cap.wait_for({"\"event\":\"state\"", "\"handed_over\":true,", "\"paused\":true,"}, p20 + 1);
+            const std::uint64_t wake_after_handover =
+                vehicle_sil::runner::detail::TimeCommandsAccess::gate_wake_seq(controls.time());
+            require(wake_after_handover - wake_before_resume <= 3,
+                    "active scenario guard_from triggered observer wake storm while paused == false (delta=" +
+                        std::to_string(wake_after_handover - wake_before_resume) + ")");
+
             const std::string handed_line = cap.snapshot().at(handed_idx);
-            const auto ns_pos = handed_line.find("\"paused_at_ns\":");
-            require(ns_pos != std::string::npos, "handover state has paused_at_ns");
-            const std::int64_t handed_ns = std::stoll(handed_line.substr(ns_pos + 15));
+            const std::int64_t handed_ns = parse_int_field(handed_line, "\"paused_at_ns\":");
+            const std::int64_t handed_ms = parse_int_field(handed_line, "\"paused_at_ms\":");
+            require(handed_ms >= 120, "handover landed at >= 120ms");
+            checkpoints.push_back({handed_idx, handed_ms, "scenario handover"});
 
             // (C) Step 20ms AFTER handover (ctx_.scenario != nullptr still uses scenario watch path!)
             //     -> must wake immediately (< wake_budget << 4000ms) with live CAN before settled state.
@@ -1468,7 +1603,7 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
                     "post-handover RunWatch woke via poll instead of 0ms GateWakeGuard (" +
                         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(post_elapsed).count()) +
                         " ms)");
-            verify_can_before_state(cap.snapshot(), handed_idx + 1, p_post, "post-handover");
+            checkpoints.push_back({p_post, handed_ms + 20, "post-handover step"});
 
             stops.request(vehicle_sil::runner::stop_source::kStopCommand);
             controls.publish();
@@ -1483,6 +1618,85 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
         driver.join();
         require(report.result() == launch::RunResult::Stopped,
                 "scenario+handover 0ms wake run stopped cleanly:\n" + launch::format_run_text(report));
+        verify_can_checkpoints(cap.snapshot(), checkpoints);
+    }
+
+    // (D) Pre-start holding -> step(10ms) at speed: max with 4s poll interval:
+    //     must emit live CAN (t=0ms) strictly before settled paused state at 10ms and emit the
+    //     10ms `time` event at 0ms without startup seenGateWake poll lag.
+    {
+        const fs::path sub = dir / "holding_step";
+        fs::create_directories(sub);
+        std::ofstream(sub / "Engine.behaviour") << "talk CAN0\n";
+        std::ofstream(sub / "sim.yaml", std::ios::binary)
+            << "vehicle_sil_simulation: 3\n"
+            << "networks:\n"
+            << "  - name: CAN0\n"
+            << "    kind: can\n"
+            << "participants:\n"
+            << "  - name: Engine\n"
+            << "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        vehicle_sil::runner::StopRequests stops;
+        vehicle_sil::runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](vehicle_sil::runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const vehicle_sil::runner::RunState& st) { stream.state(st); };
+        vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+        controls.set_control_server(true);
+
+        struct NoServer final : launch::ControlEndpoint
+        {
+            vehicle_sil::runner::ControlServerInfo start(std::shared_ptr<control::Hub>) override
+            {
+                return {"(test)", false, false};
+            }
+            void end() override {}
+        } endpoint;
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.record_can = true;
+        vehicle_sil::runner::RunLimits limits;
+        limits.poll = large_poll;
+
+        std::vector<CanCheckpoint> checkpoints;
+        std::thread driver([&] {
+            const std::size_t hold_idx = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"waiting\"",
+                                                       "\"holding\":true,", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            auto stp = vehicle_sil::runner::Command::make("step");
+            stp.ms = 10;
+            const auto t0 = std::chrono::steady_clock::now();
+            require(controls.time().apply(stp, "stdin").accepted, "holding step(10ms) accepted");
+            const std::size_t p10 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
+                                                  "\"paused_at_ns\":10000000,"},
+                                                 hold_idx + 1);
+            cap.wait_for({"\"event\":\"time\"", "\"sim_ms\":10,"}, hold_idx + 1);
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            require(elapsed < wake_budget,
+                    "holding->step suffered startup RunWatch poll lag (" +
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()) + " ms)");
+            checkpoints.push_back({p10, 10, "holding->step"});
+
+            stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        lent.control_endpoint = &endpoint;
+        vehicle_sil::runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        driver.join();
+        require(report.result() == launch::RunResult::Stopped,
+                "holding->step 0ms wake run stopped cleanly:\n" + launch::format_run_text(report));
+        verify_can_checkpoints(cap.snapshot(), checkpoints);
     }
 }
 

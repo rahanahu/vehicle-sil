@@ -215,6 +215,7 @@ void RunWatch::emit_live_can_taken(const RunCanRecorder::Taken& taken)
 
 void RunWatch::drain_live_can()
 {
+    const std::lock_guard lock(live_can_drain_mutex_);
     if (!ctx_.plan.live_can || !can_recorder_.live_recording())
     {
         return;
@@ -239,6 +240,7 @@ void RunWatch::drain_live_can()
 
 void RunWatch::finish_live_can()
 {
+    const std::lock_guard lock(live_can_drain_mutex_);
     if (!ctx_.plan.live_can || !can_recorder_.live_recording())
     {
         return;
@@ -273,7 +275,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     // first: a write to an ECU that has just gone fails its step, and the cause is the ECU.
     bool forScenario = false;
     bool processFailed = false;
-    std::uint64_t seenGateWake = TimeCommandsAccess::gate_wake_seq(ctx_.commands);
+    bool initialCheck = true;
+    std::uint64_t seenGateWake = 0;
     watch.interrupted = [this, &forScenario, &watch, &controller] {
         if (ctx_.interrupts() > 0)
         {
@@ -476,10 +479,19 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         [&controller] { return has_finished(PeerStatus{controller.runtime().state()}); },
         [] { return std::chrono::steady_clock::now(); },
     };
-    target.wait_until_finished = [this, &controller, &wait, &stopping, &seenGateWake](std::chrono::milliseconds timeout) {
+    target.wait_until_finished = [this, &controller, &wait, &stopping, &initialCheck,
+                                  &seenGateWake](std::chrono::milliseconds timeout) {
         if (stopping)
         {
             return controller.wait_until_finished(timeout);
+        }
+        if (initialCheck)
+        {
+            // Perform one immediate non-blocking check after GateWakeGuard is installed so any
+            // pause or live CAN that completed during RunStart (before RunWatch::watch() entered)
+            // is observed at 0 ms without waiting for a poll interval.
+            initialCheck = false;
+            return controller.wait_until_finished(std::chrono::milliseconds(0));
         }
         if (ctx_.scenario == nullptr)
         {
