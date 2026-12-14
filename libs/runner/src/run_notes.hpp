@@ -57,7 +57,7 @@ enum class TimeNote
     {
         return false;
     }
-    return s.paused || (s.pause_target && *s.pause_target <= s.now);
+    return s.paused || (s.pause_target && *s.pause_target <= s.now) || (!s.stepped && s.pause_next);
 }
 
 [[nodiscard]] inline std::int64_t ceil_ms(std::chrono::nanoseconds d)

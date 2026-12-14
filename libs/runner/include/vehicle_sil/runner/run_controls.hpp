@@ -61,6 +61,11 @@ struct RunState
     /// Where it stands still (TimeFacts::standing_at_ms): empty while `paused` is false, and while
     /// the simulation has not come to a stand yet.
     std::optional<std::int64_t> paused_at_ms{};
+    /// Exact nanosecond virtual time where it stands still (TimeFacts::standing_at_ns); empty
+    /// whenever `paused_at_ms` is empty.
+    std::optional<std::int64_t> paused_at_ns{};
+    /// Monotonic epoch incremented on each accepted state-changing time/ownership command.
+    std::uint64_t time_epoch = 0;
     /// The run waits in the hold before its first step.
     bool holding = false;
     /// The speed set (TimeFacts::speed): the outer empty, not known yet; the inner empty, max.

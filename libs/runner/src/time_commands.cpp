@@ -26,6 +26,7 @@
 #include "vehicle_sil/core/simulation_controller.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -44,6 +45,9 @@ struct TimeCommands::State
         std::mutex mutex;
         std::condition_variable cv;
         std::uint64_t generation = 0;
+        std::atomic<std::uint64_t> gate_wake_seq{0};
+        std::mutex wake_mutex;
+        std::function<void()> extra_wake;
 
         void notify() noexcept
         {
@@ -52,6 +56,19 @@ struct TimeCommands::State
                 ++generation;
             }
             cv.notify_all();
+            gate_wake_seq.fetch_add(1, std::memory_order_release);
+            const std::lock_guard wlock(wake_mutex);
+            if (extra_wake)
+            {
+                try
+                {
+                    extra_wake();
+                }
+                catch (...)
+                {
+                    // A wake callback must not disturb gate notifications.
+                }
+            }
         }
     };
 
@@ -108,6 +125,8 @@ struct TimeCommands::State
     std::function<void(const ControllerSnapshot&)> on_detach{};
     /// The first accepted command that changed how the time goes (first_time_change()).
     std::optional<TimeChange> first_change{};
+    /// Monotonic epoch incremented on each accepted state-changing time/ownership command.
+    std::uint64_t time_epoch = 0;
 };
 
 namespace {
@@ -126,7 +145,8 @@ template <typename S> ControlSituation situation_of(const S& s)
                          s.handed_over,
                          std::nullopt,
                          s.end,
-                         s.dynamic_scenario_running};
+                         s.dynamic_scenario_running,
+                         s.time_epoch};
     if (stage == ControlStage::Attached && s.controller != nullptr)
     {
         const TimeState t = s.controller->time_state();
@@ -145,15 +165,17 @@ template <typename S> TimeFacts facts_of(S& s, const TimeState* pre_read = nullp
     TimeFacts f;
     f.situation = situation_of(s);
     f.holding = s.holding;
+    f.time_epoch = s.time_epoch;
     f.handed_over_at_ms = s.handed_over_at_ms;
     if (s.controller != nullptr)
     {
         const TimeState t = pre_read != nullptr ? *pre_read : s.controller->time_state();
         // It stands still, or does with its next step (the same rule as noted_standing() of the time events).
-        f.standing = s.holding || t.paused || (t.pause_target && *t.pause_target <= t.now);
+        f.standing = s.holding || t.paused || (t.pause_target && *t.pause_target <= t.now) || (!t.stepped && t.pause_next);
         if (t.paused)
         {
             f.standing_at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.now.time_since_epoch()).count();
+            f.standing_at_ns = to_ns(t.now);
         }
         s.gate_speed = t.speed;
     }
@@ -164,6 +186,7 @@ template <typename S> TimeFacts facts_of(S& s, const TimeState* pre_read = nullp
     if (s.holding)
     {
         f.standing_at_ms = 0; // before the step at 0, whether or not the controller is there yet
+        f.standing_at_ns = 0;
     }
     f.speed = s.gate_speed ? s.gate_speed : s.speed;
     return f;
@@ -254,6 +277,11 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
             out.at_ms = whole_steps(*command.at_ms, s.step_ms);
         }
     }
+    if (out.accepted && name != "speed")
+    {
+        ++s.time_epoch;
+    }
+    out.time_epoch = s.time_epoch;
     if (s.on_command)
     {
         s.on_command(out, source);
@@ -377,6 +405,7 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
         Command out = command;
         out.accepted = false;
         out.pending = false;
+        out.time_epoch = s.time_epoch;
         if (s.on_command)
         {
             s.on_command(out, source);
@@ -395,6 +424,7 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
             out.message = "the run has not read its configuration yet and keeps " + std::to_string(kMaxWaitingCommands) +
                           " commands to answer once it has: " + command.name.value_or("") +
                           " is refused; send it again once the configuration has been read";
+            out.time_epoch = s.time_epoch;
             if (s.on_command)
             {
                 s.on_command(out, source);
@@ -465,6 +495,7 @@ bool detail::TimeCommandsAccess::handover_from_scenario(
         {
             return false;
         }
+        ++s.time_epoch;
         s.paused = true;
         s.released = true;
         s.handed_over = true;
@@ -494,18 +525,19 @@ detail::DynamicStateSnapshot detail::TimeCommandsAccess::inspect_for_dynamic(con
     return out;
 }
 
-void detail::TimeCommandsAccess::record_refused_command(TimeCommands& commands, const Command& command,
+void detail::TimeCommandsAccess::record_refused_command(TimeCommands& commands, Command& command,
                                                         std::string_view source)
 {
     TimeCommands::State& s = *commands.state_;
     const std::lock_guard lock(s.mutex);
+    command.time_epoch = s.time_epoch;
     if (s.on_command)
     {
         s.on_command(command, source);
     }
 }
 
-bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, const Command& accepted_cmd,
+bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, Command& accepted_cmd,
                                                         std::string_view source,
                                                         const std::function<void()>& on_accepted, Command& out_refused)
 {
@@ -521,12 +553,15 @@ bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, 
             "the simulation is not running" +
             (s.end.empty() ? std::string(" (it is over, or it did not start):") : ": " + s.end + ";") +
             " run_scenario works while the simulation is running";
+        out_refused.time_epoch = s.time_epoch;
         if (s.on_command)
         {
             s.on_command(out_refused, source);
         }
         return false;
     }
+    ++s.time_epoch;
+    accepted_cmd.time_epoch = s.time_epoch;
     if (s.on_command)
     {
         s.on_command(accepted_cmd, source);
@@ -550,9 +585,22 @@ void detail::TimeCommandsAccess::end_dynamic_scenario(TimeCommands& commands, co
     }
     if (s.dynamic_scenario_running)
     {
+        ++s.time_epoch;
         s.dynamic_scenario_running = false;
         tell(s);
     }
+}
+
+std::uint64_t detail::TimeCommandsAccess::gate_wake_seq(const TimeCommands& commands) noexcept
+{
+    return commands.state_->wait_signal->gate_wake_seq.load(std::memory_order_acquire);
+}
+
+void detail::TimeCommandsAccess::set_gate_wake(TimeCommands& commands, std::function<void()> wake)
+{
+    TimeCommands::State::WaitSignal& signal = *commands.state_->wait_signal;
+    const std::lock_guard lock(signal.wake_mutex);
+    signal.extra_wake = std::move(wake);
 }
 
 void TimeCommands::set_on_change(OnChange on_change)
@@ -581,21 +629,24 @@ void TimeCommands::detach(std::string end)
     State& s = *state_;
     {
         const std::lock_guard lock(s.mutex);
-        if (s.controller != nullptr)
-        {
-            static_cast<void>(facts_of(s)); // the gate's speed, for the facts from now on
-            if (s.on_detach)
-            {
-                s.on_detach(controller_snapshot_of(*s.controller, /*holding=*/false, /*ended=*/true));
-            }
-            s.controller->set_gate_observer({});
-        }
         const bool was_detached = s.detached;
         // How it ended, in the same step as `detached`: no refusal says that the simulation is
         // not running without saying how it ended (the first detach() says it for good).
         if (!was_detached)
         {
+            ++s.time_epoch;
             s.end = std::move(end);
+        }
+        if (s.controller != nullptr)
+        {
+            static_cast<void>(facts_of(s)); // the gate's speed, for the facts from now on
+            if (s.on_detach)
+            {
+                ControllerSnapshot snap = controller_snapshot_of(*s.controller, /*holding=*/false, /*ended=*/true);
+                snap.time.time_epoch = s.time_epoch;
+                s.on_detach(snap);
+            }
+            s.controller->set_gate_observer({});
         }
         s.controller = nullptr;
         s.detached = true;
@@ -747,9 +798,18 @@ TimeCommands::Stage TimeCommands::inspect_time(const std::function<void(const Ti
     }
     if (f)
     {
-        f(time_view_of(*s.controller, s.holding));
+        TimeView view = time_view_of(*s.controller, s.holding);
+        view.time_epoch = s.time_epoch;
+        f(view);
     }
     return Stage::Attached;
+}
+
+std::uint64_t TimeCommands::time_epoch() const
+{
+    const State& s = *state_;
+    const std::lock_guard lock(s.mutex);
+    return s.time_epoch;
 }
 
 TimeCommands::Stage TimeCommands::inspect_participants(

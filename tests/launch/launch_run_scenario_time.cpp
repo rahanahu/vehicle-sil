@@ -61,7 +61,7 @@ public:
         from_ = live_.lines().size();
         ++sent_;
         live_.write("{\"command\":\"" + name + "\"" + (members.empty() ? "" : "," + members) + ",\"id\":" + std::to_string(sent_) + "}\n");
-        const std::string answer = live_.wait_for({"\"event\":\"command\"", "\"id\":" + std::to_string(sent_) + "}"});
+        const std::string answer = live_.wait_for({"\"event\":\"command\"", "\"id\":" + std::to_string(sent_) + ",\"time_epoch\":"});
         require(contains(answer, "\"accepted\":true,"), "the command is taken: " + answer);
     }
 
@@ -331,4 +331,51 @@ void scenario_paused_timeout(const Options& o)
                 events_with(lines, {"\"event\":\"finding\"", "\"code\":\"scenario-failed\""}).empty(),
             "the findings of a run left paused until --timeout-ms:\n" + result);
     log("CHECK a scenario's run left paused until --timeout-ms: the run fails, the scenario is incomplete -> ok");
+}
+
+void scenario_handover_epoch_and_cas(const Options& o)
+{
+    const std::string file = "vehicle_sil_scenario: 2\n"
+                             "name: handover cas\n"
+                             "end_ms: 40\n"
+                             "steps:\n"
+                             "  - set: { Body.level: 5 }\n"
+                             "  - at_ms: 30\n"
+                             "    expect: { Body.level: 5 }\n";
+    const fs::path dir = scenario_ecus(o, "", file);
+    write_file(dir / "handover.request.json",
+               "{\"vehicle_sil_run_request\": 1, \"scenario\": \"s.yaml\", \"after_scenario\": \"pause\", "
+               "\"speed\": \"max\"}");
+    Live live(o, dir, {"serve", "--once", "--request", "handover.request.json", "sim.yaml"});
+
+    // Wait for scenario handover state: handed_over=true, paused=true, exact paused_at_ns, time_epoch == 1.
+    const std::string handed =
+        live.wait_for({"\"event\":\"state\"", "\"handed_over\":true,", "\"paused\":true,"});
+    const std::int64_t over_ms = std::stoll(value_of(handed, "paused_at_ms"));
+    const std::int64_t over_ns = std::stoll(value_of(handed, "paused_at_ns"));
+    const std::uint64_t epoch = std::stoull(value_of(handed, "time_epoch"));
+    require(over_ms == 40 && over_ns == 40'000'000,
+            "handover paused_at_ns matches paused_at_ms:\n" + handed);
+    require(epoch == 1, "handover increments time_epoch from 0 to 1:\n" + handed);
+
+    // Stale if_time_epoch after handover is refused with epoch-mismatch.
+    live.write("{\"command\":\"step\",\"ms\":20,\"if_time_epoch\":0,\"id\":1}\n");
+    const std::string refused = live.wait_for({"\"event\":\"command\"", "\"id\":1,"});
+    require(contains(refused, "\"accepted\":false,") && contains(refused, "\"reason\":\"epoch-mismatch\"") &&
+                value_of(refused, "time_epoch") == "1",
+            "stale post-handover step refused:\n" + refused);
+
+    // Matching if_time_epoch succeeds (+1 -> epoch 2) and arrives at over_ms + 20.
+    live.write("{\"command\":\"step\",\"ms\":20,\"if_time_epoch\":1,\"id\":2}\n");
+    const std::string accepted = live.wait_for({"\"event\":\"command\"", "\"id\":2,"});
+    require(contains(accepted, "\"accepted\":true,") && value_of(accepted, "time_epoch") == "2",
+            "matching post-handover step accepted:\n" + accepted);
+    const std::int64_t next_ms = over_ms + 20;
+    live.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ms\":" + std::to_string(next_ms) + ",",
+                   "\"paused_at_ns\":" + std::to_string(next_ms * 1'000'000) + ",", "\"time_epoch\":2,"});
+
+    live.write("{\"command\":\"stop\",\"id\":3}\n");
+    const auto [status, lines] = live.finish();
+    require(status && status->code == 0, "handover CAS run ended cleanly: " + code_text(status));
+    log("CHECK scenario handover increments time_epoch and post-handover CAS works -> ok");
 }

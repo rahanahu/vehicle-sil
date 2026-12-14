@@ -87,15 +87,24 @@ public:
             current = commands_;
         }
         std::optional<runner::Decision> ended = current != nullptr ? current->ended_refusal(kWaitName) : std::nullopt;
+        const std::optional<std::uint64_t> final_epoch =
+            current != nullptr ? std::optional<std::uint64_t>(current->time_epoch()) : std::nullopt;
         runner::TimeCommands* commands = nullptr;
         std::function<void()> stop;
         {
             const std::lock_guard lock(mutex_);
             commands = std::exchange(commands_, nullptr);
             stop = std::exchange(stop_, {});
-            if (commands != nullptr && ended)
+            if (commands != nullptr)
             {
-                ended_wait_ = std::move(ended);
+                if (ended)
+                {
+                    ended_wait_ = std::move(ended);
+                }
+                if (final_epoch)
+                {
+                    last_view_.time_epoch = std::max(last_view_.time_epoch, *final_epoch);
+                }
             }
         }
         if (commands != nullptr)
@@ -131,13 +140,19 @@ public:
             const std::lock_guard lock(mutex_);
             last_view_ = v;
         });
-        if (stage == runner::TimeCommands::Stage::Detached)
+        if (stage == runner::TimeCommands::Stage::SettingUp)
+        {
+            v.time_epoch = commands->time_epoch();
+        }
+        else if (stage == runner::TimeCommands::Stage::Detached)
         {
             // The run is over (or did not start): where it got, for good.
+            const std::uint64_t epoch = commands->time_epoch();
             const std::lock_guard lock(mutex_);
             v = last_view_;
             v.available = true;
             v.ended = true;
+            v.time_epoch = std::max(v.time_epoch, epoch);
         }
         return v;
     }

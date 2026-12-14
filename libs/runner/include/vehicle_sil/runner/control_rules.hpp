@@ -88,6 +88,8 @@ struct ControlSituation
     /// A dynamic scenario (run_scenario) is currently executing. When true, `scenario` is also true
     /// and the write refusal message reflects dynamic scenario execution.
     bool dynamic_scenario_running = false;
+    /// Current monotonic time_epoch of TimeCommands (for if_time_epoch optimistic locking).
+    std::uint64_t time_epoch = 0;
 };
 
 /// The codes of the refusals (lower case with hyphens), for a program to tell them apart without
@@ -103,6 +105,7 @@ inline constexpr const char* kNotATimeCommand = "not-a-time-command";
 inline constexpr const char* kOutsideRealTime = "outside-real-time";
 inline constexpr const char* kOutOfRange = "out-of-range";
 inline constexpr const char* kMissingArgument = "missing-argument";
+inline constexpr const char* kEpochMismatch = "epoch-mismatch";
 inline constexpr const char* kNotSetUp = "not-set-up";
 inline constexpr const char* kNotPaused = "not-paused";
 // Not of the table: of the reader of standard input (parse_command(), CommandInput), which reads

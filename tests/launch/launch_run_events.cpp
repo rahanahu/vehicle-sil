@@ -275,7 +275,7 @@ void events_usage(const Options& o)
     // The states at the check, when the time commands end and at the end (one is not written if
     // the next came before the writer got to it): nothing was set up, nothing was asked to stop.
     require(!states.empty() && states.size() <= 3 && (states.size() == 1 || contains(states[0], "\"phase\":\"checking\",")) &&
-                contains(states.back(), "\"rev\":3,\"phase\":\"ended\",\"paused\":false,\"paused_at_ms\":null,\"holding\":false,\"speed\":null,"
+                contains(states.back(), "\"rev\":3,\"phase\":\"ended\",\"paused\":false,\"paused_at_ms\":null,\"paused_at_ns\":null,\"time_epoch\":1,\"holding\":false,\"speed\":null,"
                                         "\"pacing\":\"not-paced\",\"stop\":{\"requests\":0,\"by\":null},\"scenario\":false,") &&
                 contains(states.back(), "\"outside\":[]}"),
             "a state after each phase of a run that ends at its check:\n" + name.standard_output);
@@ -475,7 +475,7 @@ void stdin_stop(const Options& o)
     require(contains(commands[1], "\"message\":\"unknown command 'jump': the commands are run, prepare, status, stop, pause, resume, step, "
                                   "run_until, speed and run_scenario\""),
             "an unknown command:\n" + commands[1]);
-    require(contains(commands[2], "\"command\":\"stop\",\"source\":\"stdin\",\"accepted\":true,\"message\":null,\"reason\":null,\"id\":null}"),
+    require(contains(commands[2], "\"command\":\"stop\",\"source\":\"stdin\",\"accepted\":true,\"message\":null,\"reason\":null,\"id\":null,\"time_epoch\":1}"),
             "the stop:\n" + commands[2]);
     // The command comes before what it does.
     const auto at = [&lines](const std::string& part) {

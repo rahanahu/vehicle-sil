@@ -342,6 +342,8 @@ void TimeGate::set_speed(std::optional<double> speed, Wall::time_point wall)
 TimeState TimeGate::state(Wall::time_point wall) const
 {
     TimeState out = state_;
+    out.stepped = stepped_;
+    out.pause_next = !ended_ && pause_next_;
     if (ended_)
     {
         return out;

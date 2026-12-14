@@ -91,6 +91,8 @@ RunState RunControls::compose(const TimeFacts& facts) const
     out.phase = phase_.load();
     out.paused = facts.standing;
     out.paused_at_ms = facts.standing ? facts.standing_at_ms : std::nullopt;
+    out.paused_at_ns = facts.standing ? facts.standing_at_ns : std::nullopt;
+    out.time_epoch = facts.time_epoch;
     out.holding = facts.holding;
     out.speed = facts.speed;
     // Something to keep up with: the simulation runs and goes, at a speed that is a number. What

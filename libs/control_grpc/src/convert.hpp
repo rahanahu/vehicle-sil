@@ -297,6 +297,8 @@ inline void time_to_proto(const control_grpc::TimeView& in, v1::TimeState& out)
     out.set_running(in.running);
     out.set_ended(in.ended);
     out.set_time_step_ns(in.time_step.count());
+    out.set_holding(in.holding);
+    out.set_time_epoch(in.time_epoch);
 }
 
 /// A peer as ListPeers and Watch report it: the hub's peer (`agent`, if it has one) with its SIL

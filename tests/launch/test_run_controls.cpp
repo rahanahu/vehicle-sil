@@ -414,15 +414,26 @@ TEST_CASE(the_state_is_told_when_it_differs_from_the_last_and_rev_counts_each_on
     CHECK(t.controls.time().apply(command("pause"), "stdin").accepted);
     CHECK_EQ(t.states.size(), std::size_t{3});
     CHECK(t.states.back().paused);
-    // A command that changes nothing (a second pause; one that is refused) tells nothing.
+    CHECK_EQ(t.states.back().time_epoch, std::uint64_t{1});
+    // An accepted second pause advances time_epoch (emitting a new state so CAS waiters observe it).
     CHECK(t.controls.time().apply(command("pause"), "stdin").accepted);
+    CHECK_EQ(t.states.size(), std::size_t{4});
+    CHECK_EQ(t.states.back().time_epoch, std::uint64_t{2});
+    // A refused command or an identical speed changes nothing (and does not advance time_epoch).
     CHECK(!t.controls.time().apply(command("step"), "stdin").accepted);
-    CHECK_EQ(t.states.size(), std::size_t{3});
+    CHECK_EQ(t.states.size(), std::size_t{4});
+    vehicle_sil::runner::Command same_speed = command("speed");
+    same_speed.speed = 1.0;
+    CHECK(t.controls.time().apply(same_speed, "stdin").accepted);
+    CHECK_EQ(t.states.size(), std::size_t{5});
+    CHECK_EQ(t.states.back().time_epoch, std::uint64_t{2});
+    CHECK(t.controls.time().apply(same_speed, "stdin").accepted);
+    CHECK_EQ(t.states.size(), std::size_t{5});
     // A stop request is seen by the next publish (a signal handler calls nothing here).
     t.stops.request(15);
-    CHECK_EQ(t.states.size(), std::size_t{3});
+    CHECK_EQ(t.states.size(), std::size_t{5});
     t.controls.publish();
-    CHECK_EQ(t.states.size(), std::size_t{4});
+    CHECK_EQ(t.states.size(), std::size_t{6});
     CHECK_EQ(t.states.back().stop_requests, 1);
     CHECK(t.states.back().stopped_by == "interrupt");
     // The second request too; more than two say nothing more.
@@ -431,7 +442,7 @@ TEST_CASE(the_state_is_told_when_it_differs_from_the_last_and_rev_counts_each_on
     CHECK_EQ(t.states.back().stop_requests, 2);
     t.stops.request(2);
     t.controls.publish();
-    CHECK_EQ(t.states.size(), std::size_t{5});
+    CHECK_EQ(t.states.size(), std::size_t{7});
     for (std::size_t i = 0; i < t.states.size(); ++i)
     {
         CHECK_EQ(t.states[i].rev, static_cast<std::uint64_t>(i + 1));
@@ -674,9 +685,10 @@ TEST_CASE(a_run_decides_the_time_commands_that_came_before_it_with_its_time_lock
         CHECK(report.check.config.has_value());
         CHECK(report.check.time_lock.locked);
         CHECK((answers.commands == std::vector<std::string>{"pause outside-real-time", "speed outside-real-time", "resume accepted"}));
-        // The states: the first before the file is read; from the lock on, no pause; from the
-        // end on (the check failed), no time command.
-        CHECK((answers.pause == std::vector<std::string>{"ok", "outside-real-time", "not-running", "not-running"}));
+        // The states: the first before the file is read; from the lock on, no pause; after the
+        // accepted resume (time_epoch increments); from the end on (the check failed), no time command.
+        CHECK((answers.pause == std::vector<std::string>{"ok", "outside-real-time", "outside-real-time", "not-running",
+                                                         "not-running"}));
     }
     {
         // The same file with --time-policy free, and one without a bridge: taken, in their order.

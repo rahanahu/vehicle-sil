@@ -8,6 +8,7 @@
 #include "vehicle_sil/core/sim_time.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -29,6 +30,8 @@ struct TimeView
     bool running = false;
     bool ended = false; ///< the simulation ran and is over (it will not stand still again)
     SimDuration time_step{}; ///< controller step size (0 if unavailable or not yet attached)
+    bool holding = false; ///< true while the run is held before step 0 (--start-paused with control server)
+    std::uint64_t time_epoch = 0; ///< monotonic epoch incremented on accepted state-changing commands
 
     bool operator==(const TimeView&) const = default;
 };

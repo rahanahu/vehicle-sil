@@ -32,6 +32,7 @@ TimeView time_view_of(SimulationController& controller, bool holding, bool ended
     {
         // Before the first step: it stands still at 0, and has not started.
         v.paused = true;
+        v.holding = true;
         return v;
     }
     v.now = holding ? SimTime{} : s.now;

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <limits>
 #include <map>
 #include <span>
 #include <string>
@@ -32,8 +33,8 @@ std::span<const std::string_view> allowed_keys(std::string_view name, bool singl
     if (single_run)
     {
         static constexpr std::string_view kPlain[] = {"command", "id"};
-        static constexpr std::string_view kStep[] = {"command", "id", "ms"};
-        static constexpr std::string_view kRunUntil[] = {"command", "id", "at_ms"};
+        static constexpr std::string_view kStep[] = {"command", "id", "ms", "if_time_epoch"};
+        static constexpr std::string_view kRunUntil[] = {"command", "id", "at_ms", "if_time_epoch"};
         static constexpr std::string_view kSpeed[] = {"command", "id", "value"};
         static constexpr std::string_view kRunScenario[] = {"command", "id",     "scenario",   "yaml",
                                                             "case",    "params", "cli_params", "files_beside"};
@@ -49,8 +50,8 @@ std::span<const std::string_view> allowed_keys(std::string_view name, bool singl
     static constexpr std::string_view kStatus[] = {"command", "id"};
     static constexpr std::string_view kStop[] = {"command", "id", "run", "force"};
     static constexpr std::string_view kTimePlain[] = {"command", "id", "run"};
-    static constexpr std::string_view kStep[] = {"command", "id", "run", "ms"};
-    static constexpr std::string_view kRunUntil[] = {"command", "id", "run", "at_ms"};
+    static constexpr std::string_view kStep[] = {"command", "id", "run", "ms", "if_time_epoch"};
+    static constexpr std::string_view kRunUntil[] = {"command", "id", "run", "at_ms", "if_time_epoch"};
     static constexpr std::string_view kSpeed[] = {"command", "id", "run", "value"};
     static constexpr std::string_view kRunScenario[] = {"command", "id",   "run",    "scenario",    "yaml",
                                                         "case",    "params", "cli_params", "files_beside"};
@@ -371,34 +372,52 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
                 serve.force = (force->first == "true");
             }
         }
-        else if (*out.name == "step")
+        else if (*out.name == "step" || *out.name == "run_until")
         {
-            const auto ms = scalar("ms");
-            std::int64_t value = 0;
-            if (!ms || ms->second || ms->first.empty() || !whole_number(ms->first, value) ||
-                value < 1 || value > config::kMaxMillis)
+            if (*out.name == "step")
             {
-                out.message = "step needs \"ms\", a whole number of milliseconds of virtual time from 1 to " +
-                              std::to_string(config::kMaxMillis) + ", such as {\"command\":\"step\",\"ms\":100}";
-                out.reason = runner::reason::kInvalidArgument;
-                return serve;
+                const auto ms = scalar("ms");
+                std::int64_t value = 0;
+                if (!ms || ms->second || ms->first.empty() || !whole_number(ms->first, value) ||
+                    value < 1 || value > config::kMaxMillis)
+                {
+                    out.message = "step needs \"ms\", a whole number of milliseconds of virtual time from 1 to " +
+                                  std::to_string(config::kMaxMillis) + ", such as {\"command\":\"step\",\"ms\":100}";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                out.ms = value;
             }
-            out.ms = value;
-        }
-        else if (*out.name == "run_until")
-        {
-            const auto at = scalar("at_ms");
-            std::int64_t value = 0;
-            if (!at || at->second || at->first.empty() || !whole_number(at->first, value) ||
-                value < 0 || value > config::kMaxMillis)
+            else
             {
-                out.message = "run_until needs \"at_ms\", the virtual time to stand still at, a whole number of "
-                              "milliseconds from 0 to " +
-                              std::to_string(config::kMaxMillis) + ", such as {\"command\":\"run_until\",\"at_ms\":5000}";
-                out.reason = runner::reason::kInvalidArgument;
-                return serve;
+                const auto at = scalar("at_ms");
+                std::int64_t value = 0;
+                if (!at || at->second || at->first.empty() || !whole_number(at->first, value) ||
+                    value < 0 || value > config::kMaxMillis)
+                {
+                    out.message = "run_until needs \"at_ms\", the virtual time to stand still at, a whole number of "
+                                  "milliseconds from 0 to " +
+                                  std::to_string(config::kMaxMillis) + ", such as {\"command\":\"run_until\",\"at_ms\":5000}";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                out.at_ms = value;
             }
-            out.at_ms = value;
+            if (tree.find_child(root, ryml::csubstr("if_time_epoch", 13)) != ryml::NONE)
+            {
+                const auto epoch = scalar("if_time_epoch");
+                std::int64_t epoch_value = 0;
+                if (!epoch || epoch->second || epoch->first.empty() || !whole_number(epoch->first, epoch_value) ||
+                    epoch_value < 0)
+                {
+                    out.message = *out.name + ": \"if_time_epoch\" must be a non-negative whole number (from 0 to " +
+                                  std::to_string(std::numeric_limits<std::int64_t>::max()) +
+                                  "); leave it out to omit the epoch check";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                out.if_time_epoch = static_cast<std::uint64_t>(epoch_value);
+            }
         }
         else if (*out.name == "speed")
         {
@@ -497,6 +516,7 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
     accepted.ms = out.ms;
     accepted.speed = out.speed;
     accepted.at_ms = out.at_ms;
+    accepted.if_time_epoch = out.if_time_epoch;
     serve.command = std::move(accepted);
     return serve;
 }

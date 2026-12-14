@@ -62,10 +62,14 @@ struct SimulationController::Gate
     std::function<void()> observer;
 
     /// After a change of `model` (made under `mutex`, called without it).
-    void wake() noexcept
+    void wake(bool notify_observer = true) noexcept
     {
         cv.notify_all();
         waiter.notify();
+        if (!notify_observer)
+        {
+            return;
+        }
         const std::lock_guard lock(observer_mutex);
         if (observer)
         {
@@ -217,13 +221,15 @@ bool SimulationController::hold_step(SimTime now, SimDuration step)
 {
     auto& g = *gate_;
     bool hold = false;
+    bool paused = false;
     {
         const std::lock_guard lock(g.mutex);
         hold = g.model.begin_step(now, step, Gate::Wall::now());
+        paused = g.model.paused();
     }
     if (hold)
     {
-        g.wake();
+        g.wake(/*notify_observer=*/paused);
     }
     return hold;
 }
@@ -344,9 +350,10 @@ TimeState SimulationController::time_state() const
         state = g.model.state(Gate::Wall::now());
     }
     // A simulation that has ended no longer stands still anywhere.
-    if (state.paused && runtime_->started() && has_finished(PeerStatus{runtime_->state()}))
+    if (runtime_->started() && has_finished(PeerStatus{runtime_->state()}))
     {
         state.paused = false;
+        state.pause_next = false;
     }
     return state;
 }

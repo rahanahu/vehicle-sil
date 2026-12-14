@@ -221,6 +221,7 @@ struct LatestValues
     bool connected = false;                   ///< PeerInfo::connected (false if the hub has no such peer)
     SimDuration step{};                       ///< PeerInfo::step (0 if unknown, real-time, or unspecified)
     SimDuration sample_period{};              ///< PeerInfo::sample_period (0: every step)
+    std::vector<Availability> availability{}; ///< current availability in schema order when reported; else empty
 };
 
 /// Whether no sample in `values` of a peer on the simulation's time (LatestValues::virtual_time)
@@ -233,6 +234,11 @@ struct LatestValues
 /// and publishes a sample at simulation time `now`. Returns false if `now < 0`, `step <= 0`
 /// (step grid unknown), or `now` is not on the `step` grid. Matches `Agent::on_step_end()`.
 [[nodiscard]] bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period) noexcept;
+
+/// Whether a single peer entry is settled at `now`: true if disconnected, real-time,
+/// not scheduled to sample at `now` (schedules_sample_at()), or already has a live sample
+/// at or after `now`.
+[[nodiscard]] bool peer_settled_at(const LatestValues& v, SimTime now) noexcept;
 
 /// Whether every connected virtual-time peer in `values` that schedules a sample at `now`
 /// (schedules_sample_at()) already has a live sample at or after `now`.

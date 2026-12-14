@@ -806,7 +806,7 @@ void connect_time_locked(const Options& base)
                                                 "step 7 outside-real-time",  "run_until 8 outside-real-time",
                                                 "speed 9 accepted",          "stop null accepted"};
         require(answers(lines) == expected, "each command has its answer, in the order they were written:\n" + out_of(lines));
-        const std::string pause = events_with(lines, {"\"event\":\"command\"", "\"id\":1}"}).front();
+        const std::string pause = events_with(lines, {"\"event\":\"command\"", "\"id\":1,"}).front();
         require(contains(pause, "\"accepted\":false,") && contains(pause, "\"reason\":\"outside-real-time\"") &&
                     contains(pause, "pause is refused, because what is connected does not wait"),
                 "the refusal says why:\n" + pause);

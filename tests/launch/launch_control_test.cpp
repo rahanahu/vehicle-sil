@@ -18,6 +18,11 @@
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/process/child_process.hpp"
 
+#ifdef VEHICLE_SIL_TEST_HAS_CONTROL_GRPC
+#include "vehicle_sil/control/v1/control.grpc.pb.h"
+#include <grpcpp/grpcpp.h>
+#endif
+
 #include <silkit/SilKit.hpp>
 #include <silkit/services/orchestration/all.hpp>
 #include <silkit/services/pubsub/all.hpp>
@@ -25,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -32,6 +38,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -1007,6 +1014,478 @@ void a_request_for_a_control_server_is_read_before_any_check(const fs::path& dir
     require(told == 0, "no phase, state or command was told: the check had not begun");
 }
 
+/// Pre-start pause inside StartWindow (after StartLifecycle() sets runtime().started() == true,
+/// before Phase::Running / begin_step(0)) immediately reports state(paused: true, paused_at_ms: null,
+/// paused_at_ns: null) and reliably pauses at t=0 (both with and without allow_scenarios: true).
+void pre_start_pause_in_start_window_and_allow_scenarios(const fs::path& ecu, const fs::path& dir)
+{
+    for (const bool allow_scenarios : {false, true})
+    {
+        const fs::path sub = dir / (allow_scenarios ? "allow_scenarios" : "plain");
+        fs::create_directories(sub);
+        std::ofstream(sub / "Engine.behaviour") << "variables\n";
+        std::ofstream(sub / "sim.yaml", std::ios::binary)
+            << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+            << "  - name: Engine\n    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+
+        vehicle_sil::runner::StopRequests stops;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream(
+            [](std::string_view bytes) { return launch::EventWrite{bytes.size(), false, {}}; }, {}, eopts);
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<vehicle_sil::runner::RunState> states;
+        vehicle_sil::runner::RunControls::Observers obs;
+        obs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view src) { stream.command(c, src); };
+        obs.on_phase = [&](vehicle_sil::runner::Phase p) { stream.phase(p); };
+        obs.on_state = [&](const vehicle_sil::runner::RunState& s) {
+            stream.state(s);
+            {
+                const std::lock_guard lock(mu);
+                states.push_back(s);
+            }
+            cv.notify_all();
+        };
+        vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/false, std::move(obs),
+                                                  /*scenario=*/false, allow_scenarios);
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = false;
+        asked.intent.allow_scenarios = allow_scenarios;
+
+        bool saw_state4_paused_null = false;
+        std::string stopper_error;
+        std::thread stopper;
+        vehicle_sil::runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>&) {
+            // State 4: StartLifecycle() has already started, before Phase::Running and begin_step(0).
+            const auto cmd = controls.time().apply(vehicle_sil::runner::Command::make("pause"), "stdin");
+            require(cmd.accepted && cmd.time_epoch == std::optional<std::uint64_t>(1),
+                    "before_start pause accepted at epoch 1");
+            const auto st = controls.state();
+            saw_state4_paused_null =
+                st.paused && !st.paused_at_ms.has_value() && !st.paused_at_ns.has_value() && st.time_epoch == 1;
+            require(saw_state4_paused_null, "State 4 must report paused=true, paused_at_ns=nullopt");
+
+            // Background thread waits for State 5 arrival at t=0, checks paused_at_ns==0, then stops.
+            stopper = std::thread([&] {
+                try
+                {
+                    const auto paused = controls.time().wait_paused(scaled_timeout(30s));
+                    require(paused == std::optional<SimTime>(SimTime{}),
+                            "State 5 must pause at t=0 (not skip past step 0)");
+                    std::unique_lock lock(mu);
+                    const bool ok = cv.wait_for(lock, scaled_timeout(10s), [&] {
+                        return !states.empty() && states.back().phase == vehicle_sil::runner::Phase::Running &&
+                               states.back().paused && states.back().paused_at_ms == std::optional<std::int64_t>(0) &&
+                               states.back().paused_at_ns == std::optional<std::int64_t>(0) &&
+                               states.back().time_epoch == 1;
+                    });
+                    require(ok, "State 5 must emit Running state with paused_at_ns=0 and time_epoch=1");
+                }
+                catch (const std::exception& e)
+                {
+                    stopper_error = e.what();
+                }
+                stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                controls.publish();
+            });
+        };
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        if (stopper.joinable())
+        {
+            stopper.join();
+        }
+        require(stopper_error.empty(), "State 5 thread failed: " + stopper_error);
+        require(saw_state4_paused_null,
+                "before_start ran and verified State 4:\n" + launch::format_run_text(report));
+        require(report.result() == launch::RunResult::Stopped,
+                "run stopped cleanly after pausing at t=0:\n" + launch::format_run_text(report));
+    }
+}
+
+/// External control-server / gRPC Step intervention between Stage 3 and Stage 4 invalidates a
+/// stale stdin step(if_time_epoch: E) with epoch-mismatch and never double-steps.
+void external_step_invalidates_stdin_if_time_epoch_cas(const fs::path& ecu, const fs::path& dir)
+{
+    std::ofstream(dir / "Engine.behaviour") << "variables\n";
+    std::ofstream(dir / "sim.yaml", std::ios::binary)
+        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+        << "  - name: Engine\n    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+
+    vehicle_sil::runner::StopRequests stops;
+    vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true);
+    launch::RunRequest asked = sim_of(dir);
+    asked.intent.start_paused = true;
+
+#ifdef VEHICLE_SIL_TEST_HAS_CONTROL_GRPC
+    controls.set_control_server(true);
+    asked.host.control.emplace().listen = "127.0.0.1:0";
+#endif
+
+    std::mutex addr_mu;
+    std::condition_variable addr_cv;
+    std::string control_addr;
+    vehicle_sil::runner::RunObservers watching;
+    watching.write_line = [&](std::string_view line) {
+        const std::string_view prefix = "[vehicle_sil_launch] control server at ";
+        if (line.size() > prefix.size() && line.substr(0, prefix.size()) == prefix)
+        {
+            const std::lock_guard lock(addr_mu);
+            control_addr = std::string(line.substr(prefix.size()));
+            if (const auto sp = control_addr.find(' '); sp != std::string::npos)
+            {
+                control_addr.resize(sp);
+            }
+            addr_cv.notify_all();
+        }
+    };
+
+    std::thread driver([&] {
+        // Wait for initial stand-still at t=0 (hold when control server is enabled, or running step 0).
+        const auto p0 = controls.time().wait_paused(scaled_timeout(30s));
+        require(p0 == std::optional<SimTime>(SimTime{}), "initial pause at t=0");
+        const std::uint64_t e0 = controls.time().time_epoch();
+
+#ifdef VEHICLE_SIL_TEST_HAS_CONTROL_GRPC
+        {
+            std::unique_lock lock(addr_mu);
+            require(addr_cv.wait_for(lock, scaled_timeout(10s), [&] { return !control_addr.empty(); }),
+                    "control server address announced");
+        }
+        auto channel = grpc::CreateChannel(control_addr, grpc::InsecureChannelCredentials());
+        auto stub = vehicle_sil::control::v1::ControlService::NewStub(channel);
+
+        // Verify GetSnapshot reports holding=true, time_epoch==e0, and per-peer settled=true in hold.
+        {
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + scaled_timeout(20s));
+            vehicle_sil::control::v1::GetSnapshotRequest req;
+            vehicle_sil::control::v1::GetSnapshotReply rep;
+            require(stub->GetSnapshot(&ctx, req, &rep).ok(), "GetSnapshot in hold");
+            require(rep.time().holding(), "TimeState.holding is true in pre-start hold");
+            require(rep.time().time_epoch() == e0, "TimeState.time_epoch matches in hold");
+            require(rep.consistent() && rep.settled(), "consistent and settled in hold");
+            require(rep.values_size() == 1 && rep.values(0).settled(), "Engine peer settled in hold");
+        }
+
+        // External gRPC client steps by 20ms -> advances time_epoch to e0 + 1 and releases hold.
+        {
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + scaled_timeout(20s));
+            vehicle_sil::control::v1::StepRequest req;
+            req.set_duration_ns(20'000'000);
+            vehicle_sil::control::v1::TimeState rep;
+            require(stub->Step(&ctx, req, &rep).ok(), "external gRPC Step");
+            require(!rep.holding() && rep.time_epoch() == e0 + 1, "gRPC Step incremented time_epoch");
+        }
+        {
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + scaled_timeout(20s));
+            vehicle_sil::control::v1::WaitPausedRequest req;
+            req.set_timeout_ms(static_cast<std::uint32_t>(scaled_timeout(20s).count()));
+            vehicle_sil::control::v1::TimeState rep;
+            require(stub->WaitPaused(&ctx, req, &rep).ok(), "WaitPaused after external gRPC Step");
+            require(rep.now_ns() == 20'000'000 && rep.time_epoch() == e0 + 1,
+                    "paused at 20ms with time_epoch == e0 + 1");
+        }
+#else
+        // Without gRPC control server compiled in, simulate external control_server step directly.
+        auto ext = vehicle_sil::runner::Command::make("step");
+        ext.ms = 20;
+        const auto ext_res = controls.time().apply(ext, "control_server");
+        require(ext_res.accepted && ext_res.time_epoch == std::optional<std::uint64_t>(e0 + 1),
+                "control_server step accepted");
+        require(controls.time().wait_paused(scaled_timeout(20s)) == std::optional<SimTime>(SimTime{} + 20ms),
+                "paused at 20ms");
+#endif
+
+        // Stale stdin step with if_time_epoch == e0 must be atomically refused with epoch-mismatch
+        // and must NOT advance the simulation past 20ms.
+        auto stale = vehicle_sil::runner::Command::make("step");
+        stale.ms = 10;
+        stale.if_time_epoch = e0;
+        const auto refused = controls.time().apply(stale, "stdin");
+        require(!refused.accepted && refused.reason == vehicle_sil::runner::reason::kEpochMismatch &&
+                    refused.time_epoch == std::optional<std::uint64_t>(e0 + 1),
+                "stale stdin step refused with epoch-mismatch");
+
+        // Fresh stdin step with if_time_epoch == e0 + 1 succeeds (+1 -> e0 + 2) and lands at 30ms.
+        auto fresh = vehicle_sil::runner::Command::make("step");
+        fresh.ms = 10;
+        fresh.if_time_epoch = e0 + 1;
+        const auto ok = controls.time().apply(fresh, "stdin");
+        require(ok.accepted && ok.time_epoch == std::optional<std::uint64_t>(e0 + 2),
+                "fresh stdin step accepted at e0 + 2");
+        require(controls.time().wait_paused(scaled_timeout(20s)) == std::optional<SimTime>(SimTime{} + 30ms),
+                "arrived at 30ms without double-stepping");
+
+        stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+        controls.publish();
+    });
+
+    launch::RunLent lent;
+    lent.controls = &controls;
+    const launch::RunReport report = launch::run_file(asked, watching, lent);
+    driver.join();
+    require(report.result() == launch::RunResult::Stopped,
+            "CAS test run stopped cleanly:\n" + launch::format_run_text(report));
+}
+
+/// Deterministic immediate RunWatch wakeup + drain_live_can() before state ordering across all 3 paths:
+///   (A) non-scenario run
+///   (B) active static scenario run
+///   (C) post-handover (after_scenario: pause) run
+/// Uses a huge injected RunLimits::poll (4s scaled) so waking via GateWakeGuard completes in << poll
+/// deterministically even under 4x TSan / loaded CI without relying on tight wall-clock thresholds.
+void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const fs::path& dir)
+{
+    struct EventCapture
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<std::string> lines;
+        std::string buf;
+
+        launch::EventWrite write(std::string_view bytes)
+        {
+            {
+                const std::lock_guard lock(mu);
+                buf.append(bytes);
+                for (std::size_t nl = buf.find('\n'); nl != std::string::npos; nl = buf.find('\n'))
+                {
+                    lines.push_back(buf.substr(0, nl));
+                    buf.erase(0, nl + 1);
+                }
+            }
+            cv.notify_all();
+            return {bytes.size(), false, {}};
+        }
+
+        std::size_t wait_for(const std::vector<std::string>& needles, std::size_t from = 0,
+                             std::chrono::milliseconds timeout = 20s)
+        {
+            std::unique_lock lock(mu);
+            const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
+            while (true)
+            {
+                for (std::size_t i = from; i < lines.size(); ++i)
+                {
+                    bool all = true;
+                    for (const auto& n : needles)
+                    {
+                        if (lines[i].find(n) == std::string::npos)
+                        {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if (all)
+                    {
+                        return i;
+                    }
+                }
+                require(cv.wait_until(lock, deadline) != std::cv_status::timeout,
+                        "timed out waiting for event containing " + needles.front());
+            }
+        }
+
+        std::vector<std::string> snapshot()
+        {
+            const std::lock_guard lock(mu);
+            return lines;
+        }
+    };
+
+    const auto large_poll = scaled_timeout(4000ms);
+    const auto wake_budget = scaled_timeout(1500ms); // strictly << large_poll (4000ms)
+
+    const auto verify_can_before_state = [](const std::vector<std::string>& lines, std::size_t from_idx,
+                                            std::size_t state_idx, const std::string& label) {
+        bool saw_can_batch = false;
+        for (std::size_t i = from_idx; i < state_idx; ++i)
+        {
+            if (lines[i].find("\"event\":\"can_batch\"") != std::string::npos)
+            {
+                saw_can_batch = true;
+                break;
+            }
+        }
+        require(saw_can_batch, label + ": expected live can_batch before settled paused state event");
+    };
+
+    // (A) Non-scenario run with CAN traffic.
+    {
+        const fs::path sub = dir / "non_scenario";
+        fs::create_directories(sub);
+        std::ofstream(sub / "Engine.behaviour") << "talk CAN0\n";
+        std::ofstream(sub / "sim.yaml", std::ios::binary)
+            << "vehicle_sil_simulation: 3\n"
+            << "networks:\n"
+            << "  - name: CAN0\n"
+            << "    kind: can\n"
+            << "participants:\n"
+            << "  - name: Engine\n"
+            << "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        vehicle_sil::runner::StopRequests stops;
+        vehicle_sil::runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](vehicle_sil::runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const vehicle_sil::runner::RunState& st) { stream.state(st); };
+        vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.record_can = true;
+        vehicle_sil::runner::RunLimits limits;
+        limits.poll = large_poll;
+
+        std::thread driver([&] {
+            const std::size_t p0 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
+                                                 "\"paused_at_ns\":0,"});
+            auto stp = vehicle_sil::runner::Command::make("step");
+            stp.ms = 20;
+            const auto t0 = std::chrono::steady_clock::now();
+            require(controls.time().apply(stp, "stdin").accepted, "non-scenario step accepted");
+            const std::size_t p20 =
+                cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":20000000,"}, p0 + 1);
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            require(elapsed < wake_budget,
+                    "non-scenario RunWatch woke via poll instead of 0ms GateWakeGuard (" +
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()) + " ms)");
+            verify_can_before_state(cap.snapshot(), p0 + 1, p20, "non-scenario");
+            stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        vehicle_sil::runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        driver.join();
+        require(report.result() == launch::RunResult::Stopped,
+                "non-scenario 0ms wake run stopped cleanly:\n" + launch::format_run_text(report));
+    }
+
+    // (B) Static scenario + (C) post-handover (after_scenario: pause) in one run with CAN traffic.
+    {
+        const fs::path sub = dir / "scenario_and_handover";
+        fs::create_directories(sub);
+        std::ofstream(sub / "Engine.behaviour") << "variables\ntalk CAN0\n";
+        std::ofstream(sub / "sim.yaml", std::ios::binary)
+            << "vehicle_sil_simulation: 3\n"
+            << "networks:\n"
+            << "  - name: CAN0\n"
+            << "    kind: can\n"
+            << "participants:\n"
+            << "  - name: Engine\n"
+            << "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+        std::ofstream(sub / "s.yaml", std::ios::binary)
+            << "vehicle_sil_scenario: 2\n"
+            << "name: wake_check\n"
+            << "steps:\n"
+            << "  - set: { Engine.level: 5 }\n"
+            << "  - at_ms: 40\n"
+            << "    expect: { Engine.level: 5 }\n";
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        vehicle_sil::runner::StopRequests stops;
+        vehicle_sil::runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](vehicle_sil::runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const vehicle_sil::runner::RunState& st) { stream.state(st); };
+        vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/false, std::move(cobs), /*scenario=*/true);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.scenario = process::utf8_from_path(sub / "s.yaml");
+        asked.intent.after_scenario = config::AfterScenario::Pause;
+        asked.intent.speed = std::optional<double>(0.0001); // pin before step 0 so pause lands cleanly at t=0
+        asked.intent.record_can = true;
+        vehicle_sil::runner::RunLimits limits;
+        limits.poll = large_poll;
+
+        std::thread driver([&] {
+            // Pause before t=0 during active static scenario.
+            cap.wait_for({"\"event\":\"phase\"", "\"phase\":\"starting\""});
+            require(controls.time().apply(vehicle_sil::runner::Command::make("pause"), "stdin").accepted,
+                    "scenario pause accepted");
+            const std::size_t p0 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
+                                                 "\"paused_at_ns\":0,"});
+            auto spd = vehicle_sil::runner::Command::make("speed");
+            spd.speed = std::nullopt; // max
+            require(controls.time().apply(spd, "stdin").accepted, "speed max accepted");
+
+            // (B) Step 20ms while static scenario is active -> must wake immediately (< wake_budget << 4000ms)
+            //     and drain live CAN frames before emitting settled state at 20ms.
+            auto stp = vehicle_sil::runner::Command::make("step");
+            stp.ms = 20;
+            const auto t_scen = std::chrono::steady_clock::now();
+            require(controls.time().apply(stp, "stdin").accepted, "in-scenario step accepted");
+            const std::size_t p20 =
+                cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":20000000,"}, p0 + 1);
+            const auto scen_elapsed = std::chrono::steady_clock::now() - t_scen;
+            require(scen_elapsed < wake_budget,
+                    "in-scenario RunWatch woke via poll instead of 0ms GateWakeGuard (" +
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(scen_elapsed).count()) +
+                        " ms)");
+            verify_can_before_state(cap.snapshot(), p0 + 1, p20, "in-scenario");
+
+            // Resume to let the scenario complete and hand over (after_scenario: pause).
+            require(controls.time().apply(vehicle_sil::runner::Command::make("resume"), "stdin").accepted,
+                    "resume to handover accepted");
+            const std::size_t handed_idx =
+                cap.wait_for({"\"event\":\"state\"", "\"handed_over\":true,", "\"paused\":true,"}, p20 + 1);
+            const std::string handed_line = cap.snapshot().at(handed_idx);
+            const auto ns_pos = handed_line.find("\"paused_at_ns\":");
+            require(ns_pos != std::string::npos, "handover state has paused_at_ns");
+            const std::int64_t handed_ns = std::stoll(handed_line.substr(ns_pos + 15));
+
+            // (C) Step 20ms AFTER handover (ctx_.scenario != nullptr still uses scenario watch path!)
+            //     -> must wake immediately (< wake_budget << 4000ms) with live CAN before settled state.
+            const auto t_post = std::chrono::steady_clock::now();
+            require(controls.time().apply(stp, "stdin").accepted, "post-handover step accepted");
+            const std::int64_t target_ns = handed_ns + 20'000'000;
+            const std::size_t p_post = cap.wait_for(
+                {"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":" + std::to_string(target_ns) + ","},
+                handed_idx + 1);
+            const auto post_elapsed = std::chrono::steady_clock::now() - t_post;
+            require(post_elapsed < wake_budget,
+                    "post-handover RunWatch woke via poll instead of 0ms GateWakeGuard (" +
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(post_elapsed).count()) +
+                        " ms)");
+            verify_can_before_state(cap.snapshot(), handed_idx + 1, p_post, "post-handover");
+
+            stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        vehicle_sil::runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        driver.join();
+        require(report.result() == launch::RunResult::Stopped,
+                "scenario+handover 0ms wake run stopped cleanly:\n" + launch::format_run_text(report));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1063,6 +1542,18 @@ int main(int argc, char** argv)
          }},
         {"a_request_for_a_control_server_is_read_before_any_check",
          [](const fs::path&, const fs::path&, const fs::path& dir) { a_request_for_a_control_server_is_read_before_any_check(dir); }},
+        {"pre_start_pause_in_start_window_and_allow_scenarios",
+         [](const fs::path& ecu, const fs::path&, const fs::path& dir) {
+             pre_start_pause_in_start_window_and_allow_scenarios(ecu, dir);
+         }},
+        {"external_step_invalidates_stdin_if_time_epoch_cas",
+         [](const fs::path& ecu, const fs::path&, const fs::path& dir) {
+             external_step_invalidates_stdin_if_time_epoch_cas(ecu, dir);
+         }},
+        {"run_watch_zero_ms_wake_and_live_can_before_state",
+         [](const fs::path& ecu, const fs::path&, const fs::path& dir) {
+             run_watch_zero_ms_wake_and_live_can_before_state(ecu, dir);
+         }},
     };
     std::string names;
     for (const auto& [name, part] : parts)

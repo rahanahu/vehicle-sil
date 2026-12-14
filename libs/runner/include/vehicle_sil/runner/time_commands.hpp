@@ -66,6 +66,11 @@ struct TimeFacts
     /// controller exists; between a pause at a time that has passed and the next step, where the
     /// gate stops).
     std::optional<std::int64_t> standing_at_ms{};
+    /// Exact nanosecond virtual time corresponding to `standing_at_ms` (0 while holding; empty
+    /// whenever `standing_at_ms` is empty).
+    std::optional<std::int64_t> standing_at_ns{};
+    /// Monotonic epoch incremented on each accepted state-changing time/ownership command.
+    std::uint64_t time_epoch = 0;
     /// The speed set: of the controller's gate while attached, the last one known after that;
     /// before, the last speed command's. The outer empty: not known yet (no speed command, and
     /// the run has not read its configuration's speed into the controller). The inner empty: max.
@@ -241,6 +246,8 @@ public:
     Stage inspect_participants(
         const std::function<void(const std::vector<std::pair<std::string, std::string>>& participants)>& f);
     Stage inspect_left_participant(const std::function<void(const std::optional<LeftParticipant>& left)>& f);
+    /// Current monotonic time_epoch under this object's mutex (readable in every stage).
+    [[nodiscard]] std::uint64_t time_epoch() const;
 
     /// Waits up to `timeout` until the simulation stands still: the time it stands at (0 in the
     /// hold), or empty on the timeout and once detached. Once the controller's lifecycle has ended

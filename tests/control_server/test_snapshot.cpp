@@ -930,3 +930,101 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
     drainer.join();
     CHECK((std::chrono::steady_clock::now() - drain_start) < vehicle_sil::test::scaled_timeout(2000ms));
 }
+
+TEST_CASE(control_server_snapshot_reports_per_peer_settled_availability_and_time_holding_epoch)
+{
+    SetTime time;
+    time.set(at(5ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+    {
+        const std::lock_guard lock(time.mutex);
+        time.view.holding = false;
+        time.view.time_epoch = 7;
+    }
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time});
+
+    // Fast (5ms step, every step) + Slow (10ms step, 10ms sample_period) + Avail (5ms step, reports availability).
+    FedPeer fast(server.hub(), "Fast", "f1", true, {}, 5ms, 5ms);
+    FedPeer slow(server.hub(), "Slow", "s1", true, {}, 10ms, 10ms);
+
+    double av_val = 0.0;
+    control::Agent av_agent;
+    av_agent.output("plain", &av_val);
+    av_agent.output("tracked_a", &av_val, control::VariableOptions{.availability = control::Availability::Unknown});
+    av_agent.output("tracked_b", &av_val, control::VariableOptions{.availability = control::Availability::Inactive});
+    av_agent.complete_schema();
+    control::PeerHello av_hello{"Avail", "a1", av_agent.schema(), 4};
+    av_hello.virtual_time = true;
+    av_hello.step = 5ms;
+    av_hello.sample_period = 5ms;
+    const auto av_conn = server.hub().agent_connected(av_hello, std::make_shared<SilentLink>());
+    server.hub().agent_availability(
+        av_conn, 1, {control::Availability::Active, control::Availability::Active, control::Availability::Inactive});
+
+    // At t=5ms: Slow does NOT schedule a sample at 5ms (step=10ms) -> settled=true immediately.
+    // Fast has sample at 0ms -> settled=false; Avail has sample at 5ms -> settled=true.
+    fast.sample(at(0ms), 1.0);
+    slow.sample(at(0ms), 2.0);
+    {
+        control::Snapshot s;
+        s.time = at(5ms);
+        s.sequence = 1;
+        s.values = {control::Value{1.0}, control::Value{2.0}, control::Value{3.0}};
+        server.hub().agent_values(av_conn, std::move(s));
+    }
+
+    const Client client(server);
+    v1::GetSnapshotReply reply;
+    CHECK(client.snapshot({"Avail", "Fast", "Slow"}, reply, 0).ok());
+    CHECK(reply.consistent());
+    CHECK(!reply.settled());
+    CHECK(!reply.time().holding());
+    CHECK_EQ(reply.time().time_epoch(), std::uint64_t{7});
+    CHECK_EQ(reply.values_size(), 3);
+
+    // Avail: settled=true, availability in schema order.
+    CHECK(reply.values(0).peer() == "Avail");
+    CHECK(reply.values(0).settled());
+    CHECK_EQ(reply.values(0).availability_size(), 3);
+    CHECK(reply.values(0).availability(0) == v1::AVAILABILITY_ACTIVE);
+    CHECK(reply.values(0).availability(1) == v1::AVAILABILITY_ACTIVE);
+    CHECK(reply.values(0).availability(2) == v1::AVAILABILITY_INACTIVE);
+
+    // Fast: settled=false, non-reporting peer has empty availability.
+    CHECK(reply.values(1).peer() == "Fast");
+    CHECK(!reply.values(1).settled());
+    CHECK_EQ(reply.values(1).availability_size(), 0);
+
+    // Slow: not scheduled at 5ms -> settled=true, empty availability.
+    CHECK(reply.values(2).peer() == "Slow");
+    CHECK(reply.values(2).settled());
+    CHECK_EQ(reply.values(2).availability_size(), 0);
+
+    // Unsettled peer with settle_timeout_ms > 0 preserves DEADLINE_EXCEEDED contract.
+    CHECK_EQ(client.snapshot({"Avail", "Fast", "Slow"}, reply, 30).error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+
+    // Once Fast publishes sample at 5ms: all peers settled, reply.settled == true.
+    fast.sample(at(5ms), 1.5);
+    CHECK(client.snapshot({"Avail", "Fast", "Slow"}, reply, 500).ok());
+    CHECK(reply.consistent());
+    CHECK(reply.settled());
+    for (const auto& pv : reply.values())
+    {
+        CHECK(pv.settled());
+    }
+
+    // Pre-start hold (holding=true, paused=true, running=false): all peers settled immediately,
+    // and TimeState.holding / time_epoch propagate cleanly.
+    time.set(at(0ms), /*paused=*/true, /*ended=*/false, /*running=*/false, 5ms);
+    {
+        const std::lock_guard lock(time.mutex);
+        time.view.holding = true;
+        time.view.time_epoch = 9;
+    }
+    FedPeer fresh(server.hub(), "Fresh", "fr1", true, {}, 5ms, 5ms); // no sample yet
+    CHECK(client.snapshot({"Fresh"}, reply, 0).ok());
+    CHECK(reply.time().holding());
+    CHECK_EQ(reply.time().time_epoch(), std::uint64_t{9});
+    CHECK(reply.consistent());
+    CHECK(reply.settled());
+    CHECK(reply.values(0).settled());
+}

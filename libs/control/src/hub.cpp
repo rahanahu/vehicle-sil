@@ -935,8 +935,13 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
         for (const auto& [name, entry] : peers_)
         {
             const auto live = (entry.info.connected || include_ended) && entry.has_live_sample ? entry.latest : nullptr;
+            std::vector<Availability> availability;
+            if ((entry.info.connected || include_ended) && entry.reports_availability)
+            {
+                availability = entry.availability;
+            }
             out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
-                                       entry.info.step, entry.info.sample_period});
+                                       entry.info.step, entry.info.sample_period, std::move(availability)});
         }
         return out;
     }
@@ -952,6 +957,10 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
             values.virtual_time = it->second.info.virtual_time;
             values.step = it->second.info.step;
             values.sample_period = it->second.info.sample_period;
+            if ((it->second.info.connected || include_ended) && it->second.reports_availability)
+            {
+                values.availability = it->second.availability;
+            }
         }
     }
     return out;
@@ -981,19 +990,22 @@ bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_perio
     return (p / sp) > ((p - s) / sp);
 }
 
+bool peer_settled_at(const LatestValues& v, SimTime now) noexcept
+{
+    if (!v.connected || !v.virtual_time)
+    {
+        return true;
+    }
+    if (!schedules_sample_at(now, v.step, v.sample_period))
+    {
+        return true;
+    }
+    return v.snapshot != nullptr && v.snapshot->time >= now;
+}
+
 bool all_settled_at(const std::vector<LatestValues>& values, SimTime now) noexcept
 {
-    return std::all_of(values.begin(), values.end(), [&](const LatestValues& v) {
-        if (!v.connected || !v.virtual_time)
-        {
-            return true;
-        }
-        if (!schedules_sample_at(now, v.step, v.sample_period))
-        {
-            return true;
-        }
-        return v.snapshot != nullptr && v.snapshot->time >= now;
-    });
+    return std::all_of(values.begin(), values.end(), [&](const LatestValues& v) { return peer_settled_at(v, now); });
 }
 
 bool Hub::wait_settled(const std::vector<std::string>& peers, SimTime paused_at,

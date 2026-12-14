@@ -115,6 +115,7 @@ struct Rule
 //   out-of-range (step)      all             step                               ms not 1..kMaxMillis
 //   missing-argument         all             run_until                          no at_ms
 //   out-of-range (time)      all             pause at a time, run_until         at_ms not 0..kMaxMillis
+//   epoch-mismatch           all             step, run_until                    attached, if_time_epoch != time_epoch
 //   out-of-range (past)      all             run_until                          at_ms before the time the simulation
 //                                                                               stands still at (not while it runs)
 //   not-set-up               all             step, pause at a time, run_until   setting up
@@ -133,7 +134,7 @@ struct Rule
 // scenario's writes and checks are by the virtual time alone, so where the time stands still and
 // how fast it goes changes neither its result nor its timeline (with every participant in the
 // time synchronization). The time lock refuses them in a run with a scenario as in any other.
-constexpr std::array<Rule, 11> kRules{{
+constexpr std::array<Rule, 12> kRules{{
     {reason::kScenarioRunning,
      [](const Query& q) {
          return q.entry == Entry::ControlServer && q.situation.scenario && !q.situation.handed_over &&
@@ -208,6 +209,17 @@ constexpr std::array<Rule, 11> kRules{{
      [](const Query& q) { return q.at_ms() != nullptr && !(*q.at_ms() >= 0 && *q.at_ms() <= config::kMaxMillis); },
      [](const Query& q) {
          return q.name_text() + " at a time needs a time from 0 to " + std::to_string(config::kMaxMillis) + " ms";
+     }},
+    {reason::kEpochMismatch,
+     [](const Query& q) {
+         return q.situation.stage == ControlStage::Attached &&
+                (q.is(Operation::Step) || q.is(Operation::RunUntil)) &&
+                q.arguments != nullptr && q.arguments->if_time_epoch &&
+                *q.arguments->if_time_epoch != q.situation.time_epoch;
+     },
+     [](const Query& q) {
+         return "the time epoch changed (expected " + std::to_string(*q.arguments->if_time_epoch) +
+                ", current " + std::to_string(q.situation.time_epoch) + "): retry from the latest state";
      }},
     {reason::kOutOfRange,
      [](const Query& q) {
