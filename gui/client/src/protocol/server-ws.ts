@@ -31,6 +31,7 @@ import {
   nonEmptyString,
   nonNegativeInteger,
   partlyRecord,
+  positiveInteger,
   readRuntimeStatus,
   readServerAllowed,
   readServerProblem,
@@ -588,7 +589,7 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
             const sampleSeq =
               peer['sample_seq'] === undefined
                 ? undefined
-                : field(peer, p, 'sample_seq', nullable(nonNegativeInteger));
+                : field(peer, p, 'sample_seq', nullable(positiveInteger));
             return {
               sample_ms: field(peer, p, 'sample_ms', number),
               ...(sampleNs === undefined ? {} : { sample_ns: sampleNs }),

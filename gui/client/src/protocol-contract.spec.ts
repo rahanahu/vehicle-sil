@@ -1587,6 +1587,17 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     expect(
       validateAgainstSchema(wsServer, wsServer, { ...valuesConfirmed, time_epoch: -1 }).length,
     ).toBeGreaterThan(0);
+    const valuesZeroSeq = {
+      ...valuesConfirmed,
+      peers: {
+        Engine: {
+          ...valuesConfirmed.peers.Engine,
+          sample_seq: 0,
+        },
+      },
+    };
+    expect(validateAgainstSchema(wsServer, wsServer, valuesZeroSeq).length).toBeGreaterThan(0);
+    expect(() => readServerMessage(valuesZeroSeq)).toThrow();
     expect(readServerMessage(valuesConfirmed)).toEqual(valuesConfirmed);
     expect(readServerMessage(valuesUnconfirmed)).toEqual(valuesUnconfirmed);
   });
