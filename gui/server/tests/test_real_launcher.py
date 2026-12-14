@@ -312,7 +312,10 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
     real_run_st = next(e for e in real_events if e["event"] == "status" and e["launcher_state"] == "running")
     stub_run_st = next(e for e in stub_events if e["event"] == "status" and e["launcher_state"] == "running")
     assert set(real_run_st.keys()) == set(stub_run_st.keys())
-    assert set(real_run_st["run_state"].keys()) == set(stub_run_st["run_state"].keys())
+    # stub_launcher omits paused_at_ns/time_epoch until gui/server and gui/client protocol types add them.
+    assert set(real_run_st["run_state"].keys()) - {"paused_at_ns", "time_epoch"} == set(stub_run_st["run_state"].keys())
+    assert "paused_at_ns" in real_run_st["run_state"]
+    assert type(real_run_st["run_state"].get("time_epoch")) is int and real_run_st["run_state"]["time_epoch"] >= 0
     assert set(real_run_st["run_state"]["allowed"].keys()) == set(stub_run_st["run_state"]["allowed"].keys())
     assert real_run_st["launcher_allowed"]["prepare"]["ok"] is False
     assert stub_run_st["launcher_allowed"]["prepare"]["ok"] is False
@@ -320,7 +323,9 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
     assert stub_run_st["launcher_allowed"]["run"]["ok"] is False
 
     real_state, stub_state = first_of(real_events, "state"), first_of(stub_events, "state")
-    assert set(real_state.keys()) == set(stub_state.keys())
+    assert set(real_state.keys()) - {"paused_at_ns", "time_epoch"} == set(stub_state.keys())
+    assert "paused_at_ns" in real_state
+    assert type(real_state.get("time_epoch")) is int and real_state["time_epoch"] >= 0
     for pstate in ("started", "joined", "ended"):
         rp = next(e for e in real_events if e["event"] == "participant" and e["state"] == pstate)
         sp = next(e for e in stub_events if e["event"] == "participant" and e["state"] == pstate)
@@ -347,13 +352,16 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
 
     real_step_cmd = next(e for e in real_once if e["event"] == "command" and e.get("id") == 11)
     stub_step_cmd = next(e for e in stub_once if e["event"] == "command" and e.get("id") == 11)
-    assert set(real_step_cmd.keys()) == set(stub_step_cmd.keys())
+    # stub_launcher omits time_epoch on command events while WsCommandEventPayload remains closed (extra="forbid").
+    assert set(real_step_cmd.keys()) - {"time_epoch"} == set(stub_step_cmd.keys())
+    assert type(real_step_cmd.get("time_epoch")) is int and real_step_cmd["time_epoch"] >= 0
     assert real_step_cmd["message"] is None and real_step_cmd["reason"] is None
     assert stub_step_cmd["message"] is None and stub_step_cmd["reason"] is None
 
     real_stop_cmd = next(e for e in real_once if e["event"] == "command" and e.get("id") == 12)
     stub_stop_cmd = next(e for e in stub_once if e["event"] == "command" and e.get("id") == 12)
-    assert set(real_stop_cmd.keys()) == set(stub_stop_cmd.keys())
+    assert set(real_stop_cmd.keys()) - {"time_epoch"} == set(stub_stop_cmd.keys())
+    assert type(real_stop_cmd.get("time_epoch")) is int and real_stop_cmd["time_epoch"] >= 0
     assert real_stop_cmd["accepted"] is True and real_stop_cmd["message"] is None and real_stop_cmd["reason"] is None
     assert stub_stop_cmd["accepted"] is True and stub_stop_cmd["message"] is None and stub_stop_cmd["reason"] is None
 

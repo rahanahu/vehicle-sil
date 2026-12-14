@@ -2325,11 +2325,12 @@ class ServeUnitTest(unittest.TestCase):
         env["PYTHONPATH"] = str(_PYTHON_DIR)
         code = (
             "import sys, vehicle_sil_control as c; "
+            "from vehicle_sil_control import SimTime, check_config, Launch, Serve, Timeline, diff_timelines, can_log; "
             "names = dir(c); "
             "assert names == sorted(names); "
             "assert set(c.__all__) <= set(names); "
             "assert 'Control' in names; "
-            "assert 'grpc' not in sys.modules; "
+            "assert not any(m.startswith(('grpc', 'google.protobuf')) for m in sys.modules); "
             "assert 'vehicle_sil_control.client' not in sys.modules"
         )
         proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True)

@@ -110,6 +110,13 @@ class LaunchedTest(unittest.TestCase):
         t = c.sim.wait_paused(60)
         self.assertTrue(t.available and t.paused and not t.running)
         self.assertEqual(t.now, ms(0))
+        self.assertTrue(t.holding)
+        self.assertEqual(t.time_epoch, 0)
+        snap0 = c.snapshot(settle=True)
+        self.assertTrue(snap0.time.holding)
+        self.assertEqual(snap0.time.time_epoch, 0)
+        self.assertTrue(snap0.peers["Engine"].settled)
+        self.assertEqual(snap0.peers["Engine"].availability, ())
         peers = {p.participant: p for p in c.peers()}
         self.assertEqual(set(peers), {"Engine", "Dashboard"})
         self.assertTrue(all(p.connected for p in peers.values()))
@@ -127,6 +134,8 @@ class LaunchedTest(unittest.TestCase):
         c.sim.run_until(ms(10))
         t = c.sim.wait_paused(20)
         self.assertEqual((t.now, t.running, t.ended), (ms(10), True, False))
+        self.assertFalse(t.holding)
+        self.assertEqual(t.time_epoch, 1)
 
         # ListPeers and Watch report the same peers alike (with the agent and the SIL Kit state).
         listed = {p.participant: p for p in c.peers()}
@@ -481,12 +490,18 @@ class LaunchedTest(unittest.TestCase):
             self.assertIn("Engine", snap_with_unknown.peers)
             self.assertTrue(snap_with_unknown.peers["Engine"].connected)
             self.assertTrue(snap_with_unknown.peers["Engine"].virtual_time)
+            self.assertTrue(snap_with_unknown.peers["Engine"].settled)
+            self.assertEqual(snap_with_unknown.peers["Engine"].availability, ())
             self.assertIs(snap_with_unknown.peers["Engine"].values, snap_with_unknown.values["Engine"])
             self.assertIn("Unknown", snap_with_unknown.peers)
             self.assertFalse(snap_with_unknown.peers["Unknown"].connected)
             self.assertFalse(snap_with_unknown.peers["Unknown"].virtual_time)
+            self.assertTrue(snap_with_unknown.peers["Unknown"].settled)
+            self.assertEqual(snap_with_unknown.peers["Unknown"].availability, ())
             self.assertIsNone(snap_with_unknown.peers["Unknown"].values)
             self.assertNotIn("Unknown", snap_with_unknown.values)
+            self.assertFalse(snap_with_unknown.time.holding)
+            self.assertGreater(snap_with_unknown.time.time_epoch, 0)
 
             # step_until with sample_period > step (Dashboard 5ms/10ms), off-grid (Engine 10ms at 5ms steps),
             # and unknown peer completes fast with zero 50ms client-side stalls and exact deterministic timestamps.
@@ -955,6 +970,96 @@ class ConversionTest(unittest.TestCase):
         # Unlisted enum integer returns None.
         unlisted = Values("Body", "inc1", ms(10), 2, {"cabin.lamp": 99}, _enums={"cabin.lamp": {0: "off", 2: "high"}})
         self.assertIsNone(unlisted.text("cabin.lamp"))
+
+    def test_time_state_and_peer_snapshot_projection(self):
+        from concurrent import futures
+        import grpc
+        from vehicle_sil_control import TimeState, __version__, client
+        from vehicle_sil_control._stubs import pb, rpc
+
+        default_time = TimeState(
+            available=True, now=ms(0), paused=True, pause_target=None, speed=None, running=False
+        )
+        self.assertFalse(default_time.holding)
+        self.assertEqual(default_time.time_epoch, 0)
+
+        default_peer = PeerSnapshot(peer="Engine", incarnation="e1", connected=True, virtual_time=True)
+        self.assertFalse(default_peer.settled)
+        self.assertEqual(default_peer.availability, ())
+
+        projected_time = client._time(pb.TimeState(
+            available=True, now_ns=ms(5).ns, paused=True, running=False, ended=False,
+            time_step_ns=ms(5).ns, holding=True, time_epoch=12,
+        ))
+        self.assertTrue(projected_time.holding)
+        self.assertEqual(projected_time.time_epoch, 12)
+
+        list_peers_calls = 0
+
+        class Service(rpc.ControlServiceServicer):
+            def Ping(self, request, context):
+                return pb.PingReply(text=request.text, server_version="vehicle-sil control v1", vehicle_sil=__version__)
+
+            def ListPeers(self, request, context):
+                nonlocal list_peers_calls
+                list_peers_calls += 1
+                return pb.ListPeersReply(peers=[
+                    pb.PeerInfo(
+                        participant="Engine", incarnation="e1", connected=True, has_agent=True, virtual_time=True,
+                        schema=[
+                            pb.VariableInfo(name="a", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
+                            pb.VariableInfo(name="b", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT),
+                            pb.VariableInfo(name="c", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT),
+                        ],
+                    ),
+                    pb.PeerInfo(
+                        participant="Body", incarnation="b1", connected=True, has_agent=True, virtual_time=True,
+                        schema=[pb.VariableInfo(name="x", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+                    ),
+                ])
+
+            def GetSnapshot(self, request, context):
+                return pb.GetSnapshotReply(
+                    time=pb.TimeState(
+                        available=True, now_ns=0, paused=True, running=False, ended=False,
+                        time_step_ns=ms(5).ns, holding=True, time_epoch=9,
+                    ),
+                    consistent=True,
+                    settled=False,
+                    values=[
+                        pb.PeerValues(
+                            peer="Engine", incarnation="e1", connected=True, virtual_time=True,
+                            settled=True,
+                            availability=[pb.AVAILABILITY_UNKNOWN, pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_INACTIVE],
+                            snapshot=pb.Snapshot(time_ns=0, sequence=1, values=[pb.Value(i=1), pb.Value(i=2), pb.Value(i=3)]),
+                        ),
+                        pb.PeerValues(
+                            peer="Body", incarnation="b1", connected=True, virtual_time=True,
+                            settled=False,
+                            availability=[],
+                            snapshot=pb.Snapshot(time_ns=0, sequence=1, values=[pb.Value(i=4)]),
+                        ),
+                    ],
+                )
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        rpc.add_ControlServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, None)
+
+        with Control(f"127.0.0.1:{port}") as c:
+            snap = c.snapshot(["Engine", "Body"])
+            self.assertTrue(snap.time.holding)
+            self.assertEqual(snap.time.time_epoch, 9)
+            self.assertTrue(snap.peers["Engine"].settled)
+            self.assertEqual(snap.peers["Engine"].availability, ("unknown", "active", "inactive"))
+            self.assertFalse(snap.peers["Body"].settled)
+            self.assertEqual(snap.peers["Body"].availability, ())
+            calls_after_first = list_peers_calls
+            snap2 = c.snapshot(["Engine", "Body"])
+            self.assertEqual(list_peers_calls, calls_after_first)
+            self.assertEqual(snap2.peers["Engine"].availability, ("unknown", "active", "inactive"))
 
     def test_public_client_methods_have_docstrings(self):
         from vehicle_sil_control import check, client, launcher, serve, sim_time
