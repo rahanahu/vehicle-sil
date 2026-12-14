@@ -121,6 +121,17 @@ regardless of cost or rarity. Track material gaps and open contract questions
 alongside blockers. While any such gap or question remains, use `INCOMPLETE`
 once there are no blockers, even if the report says `APPROVE`.
 
+Within the authorized scope, the Coordinator makes technical decisions without
+asking the owner to choose between valid implementations or sign off on routine
+findings. Use the requirements, documented contracts and evidence. Summarize
+the rationale in the final handoff.
+
+If a material choice would change a user-visible guarantee and those sources
+do not settle it, ask the owner with a recommendation and its consequences.
+Respect required approvals in `AGENTS.md` and project escalation rules. Pause
+only the affected work and finish independent authorized tasks. A pending
+decision never clears a review gate or grants permission to merge.
+
 For non-blocking notes, weigh the likely user impact against the extra state,
 branches, dependencies, and regression risk a fix would introduce. Fix a small
 in-scope issue now when the benefit justifies it, defer useful follow-up, or
