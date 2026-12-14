@@ -3291,3 +3291,73 @@ def test_can_trace_store_drop_spans_isolation_close_merge_and_boundary() -> None
         same_net._append_drop_span(DropSpan(lower_ns=100 + i * 2, upper_ns=101 + i * 2, network="CAN_A"))
     assert len(same_net._drop_spans) == MAX_DROP_SPANS
     assert same_net._drop_spans[0] == DropSpan(lower_ns=10, upper_ns=50, network="CAN_A")
+
+
+def test_run_manager_closes_open_drop_spans_on_pause_time_and_end(tmp_path: Path) -> None:
+    from conftest import CONFIGS, REPLAY
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.hub import Hub
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.run_manager import RunManager
+    from vehicle_sil_gui.session import Session
+
+    launcher = Launcher(REPLAY)
+    configs = ConfigService(CONFIGS, launcher)
+    rm = RunManager(instance="inst-1", launcher=launcher, configs=configs)
+    rm.bind_hub(Hub(lambda: "{}"), lambda: None, lambda: None)
+
+    session = Session(
+        "inst-1-1",
+        "simple.yaml",
+        [],
+        None,
+        False,
+        intent={"record_can": True},
+        can_live_supported=True,
+    )
+    seq = 0
+
+    def relay(ev: dict) -> None:
+        nonlocal seq
+        seq += 1
+        payload = {"seq": seq, **ev}
+        rm.relay_event(session, payload, 128)
+        assert session.problems == [], f"unexpected problem for {ev!r}: {session.problems}"
+
+    relay({"event": "can_status", "state": "recording", "networks": ["CAN_SILENT", "CAN_ACTIVE"]})
+    relay({"event": "can_batch", "networks": ["CAN_SILENT"], "frames": [[5.0, 0, 0x100, 0, 1, "01"]], "seqs": [1]})
+    relay({"event": "can_dropped", "count": 1, "queue": {}, "stream": {"CAN_SILENT": 1}, "untimed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=30_000_000, to_ns=40_000_000)["requested_evicted"] is True
+
+    # Running state (paused=False) must NOT close open drop spans.
+    relay({"event": "state", "paused": False, "paused_at_ms": None, "paused_at_ns": None, "holding": False, "rev": 1, "allowed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=30_000_000, to_ns=40_000_000)["requested_evicted"] is True
+
+    # Paused state with paused_at_ns closes open spans at paused_at_ns (preferred over paused_at_ms * 1e6).
+    relay({"event": "state", "paused": True, "paused_at_ms": 20, "paused_at_ns": 20_500_000, "holding": False, "rev": 2, "allowed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=20_200_000, to_ns=20_500_000)["requested_evicted"] is True
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=20_600_000, to_ns=40_000_000)["requested_evicted"] is False
+
+    # Legacy launcher state(paused=True) without paused_at_ns falls back to paused_at_ms * 1_000_000.
+    relay({"event": "can_batch", "networks": ["CAN_SILENT"], "frames": [[25.0, 0, 0x101, 0, 1, "02"]], "seqs": [3]})
+    relay({"event": "can_dropped", "count": 1, "queue": {"CAN_SILENT": 1}, "stream": {}, "untimed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=35_000_000, to_ns=40_000_000)["requested_evicted"] is True
+    relay({"event": "state", "paused": True, "paused_at_ms": 30, "holding": False, "rev": 3, "allowed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=28_000_000, to_ns=30_000_000)["requested_evicted"] is True
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=31_000_000, to_ns=40_000_000)["requested_evicted"] is False
+
+    # Drained time(sim_ms=T) closes open spans at T * 1_000_000.
+    relay({"event": "can_batch", "networks": ["CAN_SILENT"], "frames": [[35.0, 0, 0x102, 0, 1, "03"]], "seqs": [5]})
+    relay({"event": "can_dropped", "count": 1, "queue": {"CAN_SILENT": 1}, "stream": {}, "untimed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=50_000_000, to_ns=60_000_000)["requested_evicted"] is True
+    relay({"event": "time", "sim_ms": 45})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=40_000_000, to_ns=45_000_000)["requested_evicted"] is True
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=46_000_000, to_ns=60_000_000)["requested_evicted"] is False
+
+    # Ended run closes any remaining open drop spans via session.ended() / can_trace.end().
+    relay({"event": "can_batch", "networks": ["CAN_ACTIVE"], "frames": [[55.0, 0, 0x200, 0, 1, "04"]], "seqs": [7]})
+    relay({"event": "can_dropped", "count": 1, "queue": {}, "stream": {"CAN_SILENT": 1}, "untimed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=60_000_000, to_ns=70_000_000)["requested_evicted"] is True
+    session.ended()
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=50_000_000, to_ns=55_000_000)["requested_evicted"] is True
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=56_000_000, to_ns=70_000_000)["requested_evicted"] is False

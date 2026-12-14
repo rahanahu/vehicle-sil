@@ -946,23 +946,34 @@ class GuiServer:
             log.warning("%s", message)
 
     async def get_client_file(self, request: web.Request) -> web.StreamResponse:
-        """The client library and elements (client_files.FILES) under vsil/ (no token)."""
-        found = client_files.FILES.get(request.match_info.get("name", ""))
-        if found is None:
-            return error(404, "not-found", f"GET {request.path}: the GUI server serves only "
-                                           + " and ".join(f"/{client_files.PATH}{n}" for n in client_files.FILES))
+        """The client library, elements, subpath entries, and manifest-registered shared chunks under vsil/ (no token)."""
+        name = request.match_info.get("name", "")
+        raw_path = request.raw_path.split("?", 1)[0]
+        if raw_path != f"/{client_files.PATH}{name}" or not client_files.is_known_name(name):
+            return error(
+                404,
+                "not-found",
+                f"GET {request.path}: the GUI server serves only "
+                + ", ".join(f"/{client_files.PATH}{n}" for n in client_files.FILES)
+                + f", and manifest-registered /{client_files.PATH}chunks/chunk-*.mjs",
+            )
         if self.client_dir is None:
             self.client_dir = await asyncio.to_thread(client_files.find_dir)
         if self.client_dir is None:
             self._warn_client_files(client_files.missing_message(where=True))
             return error(404, "not-found", client_files.missing_message())
-        body = await asyncio.to_thread(read_page_file, self.client_dir, request.match_info["name"])
-        if body is None:
-            message = (f"GET {request.path}: {request.match_info['name']} cannot be read: build it again with "
-                       f"`{client_files.BUILD_COMMAND}` in gui/web (in the tools archive: unpack it again)")
-            self._warn_client_files(message)
-            return error(404, "not-found", message)
-        return web.Response(body=body, headers={"Content-Type": found})
+        loaded = await asyncio.to_thread(client_files.read_file, self.client_dir, name)
+        if loaded is None:
+            if name in client_files.FILES:
+                message = (
+                    f"GET {request.path}: {name} cannot be read: build it again with "
+                    f"`{client_files.BUILD_COMMAND}` in gui/web (in the tools archive: unpack it again)"
+                )
+                self._warn_client_files(message)
+                return error(404, "not-found", message)
+            return error(404, "not-found", f"GET {request.path}: chunk is not available")
+        body, content_type = loaded
+        return web.Response(body=body, headers={"Content-Type": content_type})
 
     def _warn_client_files(self, message: str) -> None:
         if not self._client_warned:

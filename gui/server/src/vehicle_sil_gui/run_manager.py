@@ -1469,6 +1469,22 @@ class RunManager:
         # session.feed_event() has already stamped stream_seq on `messages`; broadcast them
         # before any side-effect (such as on_run_active()) that may emit follow-up frames.
         sent = self._hub.broadcast(messages, session.log_key)
+        for m in messages:
+            if m["type"] != "event":
+                continue
+            ev = m["event"]
+            ev_kind = ev["event"]
+            if ev_kind == "state" and ev.get("paused") is True:
+                paused_at_ns = ev.get("paused_at_ns") if type(ev.get("paused_at_ns")) is int else None
+                paused_at_ms = ev.get("paused_at_ms") if type(ev.get("paused_at_ms")) is int else None
+                if paused_at_ns is not None:
+                    session.can_trace.close_open_spans(paused_at_ns)
+                elif paused_at_ms is not None:
+                    session.can_trace.close_open_spans(paused_at_ms * 1_000_000)
+            elif ev_kind == "time":
+                sim_ms = ev.get("sim_ms")
+                if type(sim_ms) is int:
+                    session.can_trace.close_open_spans(sim_ms * 1_000_000)
         if run is not None:
             if has_run_active_event(messages):
                 run.variables.on_run_active()

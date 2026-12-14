@@ -387,3 +387,63 @@ def test_chunk_resolution_manifest_gate_and_security_rejections(tmp_path: Path, 
     chunks_dir.symlink_to(outside / "chunks")
     assert client_files.resolve_file(directory, valid_a) is None
     assert client_files.read_file(directory, valid_a) is None
+
+
+def test_http_vsil_chunk_serving_and_security_rejections(tmp_path: Path, monkeypatch, caplog) -> None:
+    import shutil
+
+    directory = built(tmp_path / "gui-client")
+    chunks_dir = directory / "chunks"
+    chunks_dir.mkdir()
+    registered = "chunks/chunk-AbCdEf12.mjs"
+    unlisted = "chunks/chunk-UNLISTED1.mjs"
+    sym_chunk = "chunks/chunk-SYMLINK1.mjs"
+    (directory / registered).write_text("export const shared = 42;\n", encoding="utf-8")
+    (directory / unlisted).write_text("export const stale = 0;\n", encoding="utf-8")
+    (directory / sym_chunk).symlink_to(directory / registered)
+    (directory / client_files.MANIFEST_NAME).write_text(
+        json.dumps({"chunks": [registered, sym_chunk]}),
+        encoding="utf-8",
+    )
+
+    _, ts = serving(directory, monkeypatch=monkeypatch)
+
+    async def main() -> None:
+        async with ts:
+            for req_path in (f"/vsil/{registered}", f"/vsil/{registered}?v=1"):
+                status, body, headers = await fetch(ts, req_path)
+                assert status == 200, (req_path, body[:100])
+                assert body == (directory / registered).read_bytes()
+                assert headers["Content-Type"] == "text/javascript; charset=utf-8"
+                assert headers["Content-Security-Policy"] == CSP
+                assert headers["X-Content-Type-Options"] == "nosniff"
+
+            for denied_path in (
+                f"/vsil/{unlisted}",
+                f"/vsil/{client_files.MANIFEST_NAME}",
+                f"/vsil/{sym_chunk}",
+                "/vsil/chunks/../secret.mjs",
+                "/vsil/chunks/%2e%2e/secret.mjs",
+                "/vsil/chunks/..%2fsecret.mjs",
+                "/vsil/chunks%2Fchunk-AbCdEf12.mjs",
+                "/vsil/chunks/chunk-short.mjs",
+                "/vsil/chunks/sub/chunk-AbCdEf12.mjs",
+                "/vsil/chunks/chunk-AbCdEf12.mjs%00",
+            ):
+                status, body, _ = await fetch(ts, denied_path)
+                assert status == 404, (denied_path, body[:120])
+                assert b"SECRETDATA" not in body
+                assert b"stale = 0" not in body
+
+            assert caplog.records == []
+
+            outside = tmp_path / "outside-chunks"
+            outside.mkdir()
+            (outside / "chunk-AbCdEf12.mjs").write_text("export const leak = 1;\n", encoding="utf-8")
+            shutil.rmtree(chunks_dir)
+            chunks_dir.symlink_to(outside)
+            status, body, _ = await fetch(ts, f"/vsil/{registered}")
+            assert status == 404
+            assert b"leak = 1" not in body
+
+    asyncio.run(main())
