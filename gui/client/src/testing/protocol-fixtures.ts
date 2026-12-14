@@ -2087,6 +2087,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           ms: 25,
           at_ms: 25,
           id: null,
+          time_epoch: 1,
         }),
         ev('time', makeTimeFields(25)),
         st({ rev: 3, phase: 'running', paused: true, pausedAtMs: 25, speed: 'max' }),
@@ -2097,6 +2098,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           message: null,
           reason: null,
           id: null,
+          time_epoch: 1,
         }),
         st({ rev: 4, phase: 'running', paused: false, speed: 1, pacing: 'on-time' }),
         ev('command', {
@@ -2106,6 +2108,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           message: 'step works while paused',
           reason: 'not-paused',
           id: null,
+          time_epoch: 1,
         }),
         ev('phase', { phase: 'ended' }),
         st({ rev: 5, phase: 'ended', paused: false, speed: 1 }),

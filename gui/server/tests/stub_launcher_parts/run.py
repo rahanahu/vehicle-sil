@@ -155,9 +155,12 @@ class _RunContext:
             )
 
     def emit_accepted_command(self, command: str, cmd_id: object, **extra) -> None:
+        if command != "speed":
+            self.time_epoch += 1
         emit(self.next_ev(
             "command", run=self.run_id, command=command, source="stdin",
-            accepted=True, message=None, reason=None, id=cmd_id, **extra,
+            accepted=True, message=None, reason=None, id=cmd_id,
+            time_epoch=self.time_epoch, **extra,
         ))
 
     def emit_state(self, phase_name: str) -> None:
@@ -722,6 +725,7 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
     emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s3, status="passed", start_ms=1000, at_ms=1000, end_ms=1000, code=None, message=None))
     ctx.sim_ms = 1000
     if ctx.req_dict.get("after_scenario") == "pause":
+        ctx.time_epoch += 1
         ctx.handed_over = True
         ctx.scenario_over_at_ms = ctx.sim_ms
         ctx.paused = True
@@ -1105,7 +1109,8 @@ def execute_run(
         elif cname == "pause":
             if ctx.paused:
                 emit(next_ev("command", run=run_id, command="pause", source="stdin", accepted=False,
-                             reason="already-paused", id=cmd.get("id"), message="the simulation is already paused"))
+                             reason="already-paused", id=cmd.get("id"), time_epoch=ctx.time_epoch,
+                             message="the simulation is already paused"))
             else:
                 ctx.paused = True
                 ctx.paused_ms_total += 50
@@ -1118,7 +1123,8 @@ def execute_run(
         elif cname == "resume":
             if not ctx.paused:
                 emit(next_ev("command", run=run_id, command="resume", source="stdin", accepted=False,
-                             reason="not-paused", id=cmd.get("id"), message="the simulation is not paused"))
+                             reason="not-paused", id=cmd.get("id"), time_epoch=ctx.time_epoch,
+                             message="the simulation is not paused"))
             else:
                 ctx.paused = False
                 ctx.paused_ms_total += 50
@@ -1129,7 +1135,7 @@ def execute_run(
         elif cname == "step":
             if not ctx.paused:
                 emit(next_ev("command", run=run_id, command="step", source="stdin", accepted=False,
-                             reason="not-paused", id=cmd.get("id"),
+                             reason="not-paused", id=cmd.get("id"), time_epoch=ctx.time_epoch,
                              message="step works while the simulation is paused: pause it first"))
             else:
                 raw_ms = int(cmd.get("ms", ctx.time_step_ms))

@@ -279,10 +279,30 @@ def test_the_recorded_writes_pass_the_launchers_check_and_play_back(tmp_path: Pa
     async def talk(c: Client) -> None:
         ws = await c.ws()
         await ws.until(is_synced)
+        before_run = len(ws.received)
         _, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
         sid, instance = started["run_id"], started["instance"]
-        await ws.until(lambda m: m["type"] == "variables" and len(m["variables"]["peers"]) == 2
-                       and all(p["connected"] and p["variables"] for p in m["variables"]["peers"]))
+        # Wait for both the control schema (both peers connected) and the pre-step hold state so every
+        # agent's command link has finished its startup probe before POST api/write.
+        while not (
+            any(
+                m["type"] == "variables"
+                and m.get("run_id") == sid
+                and len(m["variables"]["peers"]) == 2
+                and all(p["connected"] and p["variables"] for p in m["variables"]["peers"])
+                for m in ws.received[before_run:]
+            )
+            and any(
+                m["type"] == "event"
+                and m.get("run_id") == sid
+                and m["event"]["event"] == "state"
+                and m["event"].get("paused") is True
+                and m["event"].get("holding") is True
+                and m["event"].get("paused_at_ms") == 0
+                for m in ws.received[before_run:]
+            )
+        ):
+            await ws.until(lambda m: True)
         before = len(ws.received)
         status, body = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.throttle": 40}}})
         assert status == 200, body

@@ -2547,3 +2547,135 @@ def test_fault_events_v4_passthrough_without_problems_or_summary_corruption() ->
     assert summary["last_seq"] == 5
     assert summary["result"] == {"result": "passed", "ok": True}
 
+
+def test_recording_ignores_refused_final_operation_and_keeps_later_applied_write() -> None:
+    """A final non-applied operation (e.g. invalid when a command link refuses before probe-ready)
+    leaves yaml=None while available=True, and does not block later applied writes from recording."""
+    from vehicle_sil_gui.recording import Recording
+
+    rec = Recording()
+    rec.wrote(
+        1,
+        [("Engine", "engine.throttle", 40.0)],
+        {
+            "seq": 1,
+            "state": "invalid",
+            "done": True,
+            "peers": {
+                "Engine": {
+                    "state": "invalid",
+                    "applied_at_ms": None,
+                    "late": False,
+                    "reason": "the link refused the command",
+                    "applied_writes": None,
+                    "failed_write": None,
+                }
+            },
+        },
+    )
+    payload_empty = rec.to_json("run-1", "forever.yaml", "ended", {}, end_ms=0)
+    assert payload_empty["available"] is True
+    assert payload_empty["yaml"] is None
+    assert payload_empty["writes"] == 0
+    assert payload_empty["steps"] == 0
+
+    rec.wrote(2, [("Engine", "engine.throttle", 40.0)], {"seq": 2, "state": "sent", "done": False, "peers": {}})
+    rec.on_operation({
+        "seq": 2,
+        "state": "applied",
+        "done": True,
+        "peers": {"Engine": {"state": "applied", "applied_at_ms": 0}},
+    })
+    payload_ok = rec.to_json("run-1", "forever.yaml", "ended", {}, end_ms=20)
+    assert payload_ok["available"] is True
+    assert payload_ok["writes"] == 1 and payload_ok["steps"] == 1
+    assert payload_ok["yaml"] is not None and "Engine.engine.throttle: 40.0" in payload_ok["yaml"]
+
+
+def test_stub_launcher_command_and_state_time_epoch_contract(tmp_path: Path) -> None:
+    """Stub launcher increments time_epoch on accepted state-changing commands, keeps it unchanged on
+    speed and in-run refusals, and omits it on out-of-run refusals."""
+    import subprocess
+    import sys
+
+    from conftest import CONFIGS, REPLAY
+    from vehicle_sil_gui.contracts import WS_SERVER_MESSAGE_ADAPTER
+
+    req_path = tmp_path / "req.json"
+    req_path.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}), encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, str(REPLAY), "serve", "--once", "--", str(CONFIGS / "forever.yaml")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    events: list[dict] = []
+
+    def send(payload: dict) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+
+    def read_until(pred) -> dict:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            ev = json.loads(raw)
+            events.append(ev)
+            if pred(ev):
+                return ev
+        raise AssertionError(f"stub_launcher exited before expected event; got {events}")
+
+    try:
+        read_until(lambda e: e["event"] == "status")
+        # Out-of-run refusal omits time_epoch
+        send({"command": "step", "ms": 10, "id": 1})
+        idle_refused = read_until(lambda e: e["event"] == "command" and e.get("id") == 1)
+        assert idle_refused["accepted"] is False and "time_epoch" not in idle_refused, idle_refused
+
+        send({"command": "run", "request": str(req_path), "id": 2})
+        rs = read_until(lambda e: e["event"] == "run_start")
+        run_id = rs["run"]
+        init_state = read_until(lambda e: e["event"] == "state" and e.get("phase") == "running" and e.get("paused") is True)
+        assert init_state["time_epoch"] == 0
+
+        # Accepted speed does not increment time_epoch
+        send({"command": "speed", "run": run_id, "value": 2, "id": 3})
+        speed_cmd = read_until(lambda e: e["event"] == "command" and e.get("id") == 3)
+        assert speed_cmd["accepted"] is True and speed_cmd["time_epoch"] == 0, speed_cmd
+
+        # In-run refusal carries current time_epoch without incrementing
+        send({"command": "pause", "run": run_id, "id": 4})
+        refused_pause = read_until(lambda e: e["event"] == "command" and e.get("id") == 4)
+        assert refused_pause["accepted"] is False and refused_pause["time_epoch"] == 0, refused_pause
+
+        # Accepted step increments time_epoch (0 -> 1) and following state reflects 1
+        send({"command": "step", "run": run_id, "ms": 20, "id": 5})
+        step_cmd = read_until(lambda e: e["event"] == "command" and e.get("id") == 5)
+        assert step_cmd["accepted"] is True and step_cmd["time_epoch"] == 1, step_cmd
+        step_state = read_until(lambda e: e["event"] == "state" and e.get("paused_at_ms") == 20)
+        assert step_state["time_epoch"] == 1
+
+        # Out-of-run run-changed refusal omits time_epoch
+        send({"command": "step", "run": "other-run", "ms": 10, "id": 6})
+        wrong_run = read_until(lambda e: e["event"] == "command" and e.get("id") == 6)
+        assert wrong_run["accepted"] is False and "time_epoch" not in wrong_run, wrong_run
+
+        # Accepted stop increments time_epoch (1 -> 2)
+        send({"command": "stop", "run": run_id, "id": 7})
+        stop_cmd = read_until(lambda e: e["event"] == "command" and e.get("id") == 7)
+        assert stop_cmd["accepted"] is True and stop_cmd["time_epoch"] == 2, stop_cmd
+        read_until(lambda e: e["event"] == "result")
+
+        # Validate every in-run command event against the strict WebSocket Pydantic contract
+        for idx, ev in enumerate(e for e in events if e["event"] == "command" and e.get("run") == run_id):
+            WS_SERVER_MESSAGE_ADAPTER.validate_python(
+                {"type": "event", "stream_seq": idx + 1, "run_id": run_id, "event": ev}
+            )
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=10)
+
+
