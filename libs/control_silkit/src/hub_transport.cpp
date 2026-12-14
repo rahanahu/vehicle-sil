@@ -421,13 +421,15 @@ struct HubTransport::State
         {
             discard_partial_availability(*link);
         }
-        if (step.has_values)
-        {
-            take_values(*link, step.values);
-        }
+        // Apply availability before values so a single-message step commits its availability
+        // before its sample marks the step settled (split steps send availability messages first).
         if (step.has_availability)
         {
             take_availability(*link, step.time, step.availability);
+        }
+        if (step.has_values)
+        {
+            take_values(*link, step.values);
         }
         for (const auto& result : step.results)
         {

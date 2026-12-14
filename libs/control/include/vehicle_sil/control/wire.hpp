@@ -207,12 +207,15 @@ void encode_submitted(const SubmittedMessage& message, Bytes& out);
 /// std::invalid_argument otherwise).
 void encode_session(Kind kind, std::uint64_t session, Bytes& out);
 /// What a step at `time` produced, as step messages of at most `max_bytes` each (kMinMessageBytes
-/// ..kMaxMessageBytes; std::invalid_argument otherwise), given to `emit` in order: the results,
-/// then the events, then `sample` (null: none) in as many parts as it takes, then `availability`
-/// (null: none) in as many parts as it takes (a message has at most one part of each). Nothing is
-/// emitted for nothing to say, unless `final` (the last message then has StepMessage::final).
-/// `scratch` is the buffer the messages are built in (kept by the caller, so that a step
-/// allocates nothing once it has grown).
+/// ..kMaxMessageBytes; std::invalid_argument otherwise), given to `emit` in order: when the whole
+/// step fits in one message, `sample` (null: none) and `availability` (null: none) travel
+/// together in that message (with `availability` encoded behind `sample`); when the step splits
+/// across messages, the results come first, then the events, then `availability` in as many parts
+/// as it takes, and then `sample` in as many parts as it takes (a message has at most one part of
+/// each, so availability always arrives before the sample completes). Nothing is emitted for
+/// nothing to say, unless `final` (the last message then has StepMessage::final). `scratch` is
+/// the buffer the messages are built in (kept by the caller, so that a step allocates nothing
+/// once it has grown).
 void encode_step(std::uint64_t session, SimTime time, bool final, std::span<const CommandResult> results,
                  std::span<const Event> events, const Snapshot* sample, const AvailabilityView* availability,
                  std::size_t max_bytes, Bytes& scratch, const std::function<void(const Bytes& message)>& emit);

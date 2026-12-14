@@ -829,3 +829,338 @@ TEST_CASE(run_controls_dynamic_scenario_submission_locking_completion_and_refusa
         controls.complete_dynamic_scenario({});
     }
 }
+
+TEST_CASE(time_epoch_increments_strictly_on_state_changing_transitions_only)
+{
+    using namespace vehicle_sil;
+    using namespace vehicle_sil::runner;
+    using namespace vehicle_sil::scenario;
+    using vehicle_sil::runner::detail::attach_controller;
+    using vehicle_sil::runner::detail::RunSamples;
+    using vehicle_sil::runner::detail::TimeCommandsAccess;
+    using vehicle_sil::runner::detail::TrafficPlan;
+    using vehicle_sil::test::scaled_timeout;
+    using vehicle_sil::unit::coordinated_options;
+    using vehicle_sil::unit::InProcessRegistry;
+    using vehicle_sil::unit::start_together;
+
+    // 1. Pre-lock waiting queue (pending), speed, refused, set_time_lock, set_phase, set_outside,
+    //    publish, attach, hold_before_start enter/exit do NOT increment time_epoch;
+    //    pause, resume, step, run_until, stop, dynamic scenario begin/end, and first detach DO (+1 each).
+    {
+        StopRequests stops;
+        std::vector<Command> recorded_cmds;
+        RunControls::Observers obs;
+        obs.on_command = [&](const Command& c, std::string_view) { recorded_cmds.push_back(c); };
+        RunControls controls(stops, /*start_paused=*/true, std::move(obs), /*scenario=*/false, /*allow_scenarios=*/true);
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{0});
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{0});
+
+        // Pre-lock pending command does not increment time_epoch.
+        const Command pending_speed = controls.time().apply(named("speed"), "stdin");
+        CHECK(pending_speed.pending);
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{0});
+
+        // Pre-refused command before lock gets current epoch (0) and does not increment.
+        const Command pre_refused =
+            controls.time().apply(Command::refused(reason::kInvalidArgument, "bad", "step"), "stdin");
+        CHECK(!pre_refused.accepted);
+        CHECK(pre_refused.time_epoch == std::optional<std::uint64_t>(0));
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{0});
+
+        // set_time_lock decides queued speed (+0), set_phase / set_outside / publish (+0).
+        controls.set_time_lock({});
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{0});
+        CHECK(recorded_cmds.back().name == std::optional<std::string>("speed"));
+        CHECK(recorded_cmds.back().accepted);
+        CHECK(recorded_cmds.back().time_epoch == std::optional<std::uint64_t>(0));
+        controls.set_phase(Phase::Starting);
+        controls.set_outside({});
+        controls.publish();
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{0});
+
+        // hold_before_start enter & exit via give_up: +0.
+        int polls = 0;
+        CHECK(controls.time().hold_before_start([&] { return ++polls >= 1; }, 1ms) == TimeCommands::Hold::GaveUp);
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{0});
+
+        // Accepted pause: +1 (0 -> 1).
+        const Command c_pause = controls.time().apply(named("pause"), "stdin");
+        CHECK(c_pause.accepted);
+        CHECK(c_pause.time_epoch == std::optional<std::uint64_t>(1));
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{1});
+
+        // Accepted speed: +0 (stays 1).
+        Command spd = named("speed");
+        spd.speed = 2.0;
+        const Command c_speed = controls.time().apply(spd, "stdin");
+        CHECK(c_speed.accepted);
+        CHECK(c_speed.time_epoch == std::optional<std::uint64_t>(1));
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{1});
+
+        // Refused step (SettingUp): +0 (stays 1), command records epoch 1.
+        Command stp = named("step");
+        stp.ms = 10;
+        const Command c_refused = controls.time().apply(stp, "stdin");
+        CHECK(!c_refused.accepted);
+        CHECK(c_refused.time_epoch == std::optional<std::uint64_t>(1));
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{1});
+
+        // attach() does NOT increment time_epoch (stays 1).
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        auto peer = std::make_unique<ParticipantRuntime>(
+            coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{1});
+
+        start_together(controller, {peer.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+        // Natural stop at t=0 does NOT increment time_epoch (stays 1).
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{1});
+        CHECK(controls.state().paused_at_ns == std::optional<std::int64_t>(0));
+
+        // step (with matching if_time_epoch=1): +1 (1 -> 2), arrival at 10ms stays 2 (round-trip strictly +1).
+        stp.if_time_epoch = 1;
+        const Command c_step = controls.time().apply(stp, "stdin");
+        CHECK(c_step.accepted);
+        CHECK(c_step.time_epoch == std::optional<std::uint64_t>(2));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 10ms);
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{2});
+        CHECK(controls.state().paused_at_ns == std::optional<std::int64_t>(10'000'000));
+
+        // Stale if_time_epoch=1 is refused with epoch-mismatch (+0, stays 2).
+        const Command c_stale = controls.time().apply(stp, "stdin");
+        CHECK(!c_stale.accepted);
+        CHECK(c_stale.reason == reason::kEpochMismatch);
+        CHECK(c_stale.time_epoch == std::optional<std::uint64_t>(2));
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{2});
+
+        // run_until: +1 (2 -> 3), arrival at 20ms stays 3.
+        Command ru = named("run_until");
+        ru.at_ms = 20;
+        ru.if_time_epoch = 2;
+        const Command c_ru = controls.time().apply(ru, "stdin");
+        CHECK(c_ru.accepted);
+        CHECK(c_ru.time_epoch == std::optional<std::uint64_t>(3));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 20ms);
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{3});
+        CHECK(controls.state().paused_at_ns == std::optional<std::int64_t>(20'000'000));
+
+        // Dynamic scenario refused (no handler): +0, records epoch 3.
+        DynamicScenarioRequest dreq;
+        dreq.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
+        const Command d_refused = controls.submit_dynamic_scenario(dreq, "stdin");
+        CHECK(!d_refused.accepted);
+        CHECK(d_refused.time_epoch == std::optional<std::uint64_t>(3));
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{3});
+
+        // Dynamic scenario begin (+1: 3 -> 4) and end (+1: 4 -> 5).
+        RunControls::DynamicScenarioHandler handler;
+        handler.prepare = [](const DynamicScenarioRequest&, std::int64_t, std::optional<std::int64_t>) {
+            PreparedDynamicScenario p;
+            ScenarioCheck check;
+            check.file = "<inline>";
+            check.scenario = Scenario{};
+            p.check = std::move(check);
+            return p;
+        };
+        controls.set_dynamic_scenario_handler(std::move(handler));
+        const Command d_ok = controls.submit_dynamic_scenario(dreq, "stdin");
+        CHECK(d_ok.accepted);
+        CHECK(d_ok.time_epoch == std::optional<std::uint64_t>(4));
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{4});
+        controls.complete_dynamic_scenario({});
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{5});
+        // Completing again when not running: +0.
+        controls.complete_dynamic_scenario({});
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{5});
+
+        // resume (+1: 5 -> 6), stop (+1: 6 -> 7).
+        const Command c_resume = controls.time().apply(named("resume"), "stdin");
+        CHECK(c_resume.accepted);
+        CHECK(c_resume.time_epoch == std::optional<std::uint64_t>(6));
+        const Command c_stop = controls.time().apply(named("stop"), "stdin");
+        CHECK(c_stop.accepted);
+        CHECK(c_stop.time_epoch == std::optional<std::uint64_t>(7));
+
+        // First detach(): +1 (7 -> 8) and passes epoch 8 to on_detach; second detach(): +0 (stays 8).
+        std::optional<std::uint64_t> detach_epoch;
+        controls.time().set_on_detach([&](const ControllerSnapshot& snap) { detach_epoch = snap.time.time_epoch; });
+        controls.time().detach("done");
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{8});
+        CHECK(detach_epoch == std::optional<std::uint64_t>(8));
+        controls.time().detach("again");
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{8});
+
+        controller.stop("done");
+        peer->stop("done");
+    }
+
+    // 2. handover_from_scenario() success increments time_epoch by +1.
+    {
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms, .speed = std::nullopt};
+        SimulationController controller(options);
+        auto peer = std::make_unique<ParticipantRuntime>(
+            coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+
+        StopRequests stops;
+        RunControls controls(stops, false, {}, /*scenario=*/true);
+        controls.set_time_lock({});
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+        controller.guard_from(SimTime{});
+        start_together(controller, {peer.get()}, scaled_timeout(30s));
+        const auto guarded = controller.wait_guarded(scaled_timeout(10s));
+        CHECK(guarded.has_value());
+
+        const std::uint64_t before = controls.time().time_epoch();
+        RunSamples samples({"Member"}, TrafficPlan{});
+        samples.scenario_begins({"inc"});
+        const std::atomic<bool> quit{false};
+        CHECK(TimeCommandsAccess::handover_from_scenario(controls.time(), controller, stops, *guarded, quit, samples));
+        CHECK_EQ(controls.time().time_epoch(), before + 1);
+        CHECK_EQ(controls.state().time_epoch, before + 1);
+
+        controls.time().detach();
+        controller.stop("done");
+        peer->stop("done");
+    }
+}
+
+TEST_CASE(pre_start_pause_states_and_competitions_are_consistent)
+{
+    using namespace vehicle_sil;
+    using namespace vehicle_sil::runner;
+    using vehicle_sil::runner::detail::attach_controller;
+    using vehicle_sil::test::scaled_timeout;
+    using vehicle_sil::unit::InProcessRegistry;
+
+    // State 1 (pre-attach): pause sets paused=true, paused_at_ms/ns=nullopt; survives attach.
+    {
+        Told t(false);
+        CHECK(t.controls.time().apply(named("pause"), "stdin").accepted);
+        CHECK(t.states.back().paused);
+        CHECK(!t.states.back().paused_at_ms.has_value());
+        CHECK(!t.states.back().paused_at_ns.has_value());
+
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = TimeControlOptions{.step = 10ms};
+        SimulationController controller(options);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+        const RunState after_attach = t.controls.state();
+        CHECK(after_attach.paused);
+        CHECK(!after_attach.paused_at_ms.has_value());
+        CHECK(!after_attach.paused_at_ns.has_value());
+        t.controls.time().detach();
+    }
+
+    // State 2 (attached, pre-step) & State 8 (pre-start pause->resume, pause->step, run_until->pause).
+    {
+        Told t(false);
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = TimeControlOptions{.step = 10ms};
+        SimulationController controller(options);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+        CHECK(!t.controls.state().paused);
+
+        // pause after attach before first step: paused=true, paused_at_ms/ns=nullopt, pause_target=nullopt.
+        CHECK(t.controls.time().apply(named("pause"), "stdin").accepted);
+        CHECK(t.controls.state().paused);
+        CHECK(!t.controls.state().paused_at_ms.has_value());
+        CHECK(!t.controls.state().paused_at_ns.has_value());
+        CHECK(!controller.time_state().pause_target.has_value());
+        CHECK(controller.time_state().pause_next);
+        CHECK(!controller.time_state().stepped);
+
+        // pause -> resume restores paused=false and clears pause_next.
+        CHECK(t.controls.time().apply(named("resume"), "stdin").accepted);
+        CHECK(!t.controls.state().paused);
+        CHECK(!controller.time_state().pause_next);
+
+        // pause -> step clears pause_next and sets target=10ms (paused=false until reached).
+        CHECK(t.controls.time().apply(named("pause"), "stdin").accepted);
+        CHECK(t.controls.state().paused);
+        Command step = named("step");
+        step.ms = 10;
+        CHECK(t.controls.time().apply(step, "stdin").accepted);
+        CHECK(!t.controls.state().paused);
+        CHECK(!controller.time_state().pause_next);
+        CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + 10ms));
+
+        // run_until(100ms) -> pause restores paused=true with pause_target=nullopt.
+        Command ru = named("run_until");
+        ru.at_ms = 100;
+        CHECK(t.controls.time().apply(ru, "stdin").accepted);
+        CHECK(t.controls.time().apply(named("pause"), "stdin").accepted);
+        CHECK(t.controls.state().paused);
+        CHECK(!t.controls.state().paused_at_ns.has_value());
+        CHECK(!controller.time_state().pause_target.has_value());
+        t.controls.time().detach();
+    }
+
+    // State 6 (holding): paused=true, holding=true, paused_at_ms=0, paused_at_ns=0;
+    // step releases hold, and an immediate pause before begin_step(0) safely re-arms pause_next.
+    {
+        Told t(true);
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+
+        std::promise<void> in_hold;
+        auto in_hold_future = in_hold.get_future();
+        TimeCommands::Hold hold_result = TimeCommands::Hold::None;
+        std::thread holder([&] {
+            hold_result = t.controls.time().hold_before_start([] { return false; }, scaled_timeout(5s),
+                                                              [&] { in_hold.set_value(); });
+        });
+        CHECK(in_hold_future.wait_for(scaled_timeout(2s)) == std::future_status::ready);
+
+        const RunState held = t.controls.state();
+        CHECK(held.holding);
+        CHECK(held.paused);
+        CHECK(held.paused_at_ms == std::optional<std::int64_t>(0));
+        CHECK(held.paused_at_ns == std::optional<std::int64_t>(0));
+
+        // Additional pause while holding stays in hold.
+        CHECK(t.controls.time().apply(named("pause"), "stdin").accepted);
+        CHECK(t.controls.state().holding);
+        CHECK(t.controls.state().paused_at_ns == std::optional<std::int64_t>(0));
+
+        // Step releases hold; then pause before begin_step(0) re-arms pause_next with paused=true, paused_at_ns=nullopt.
+        Command step = named("step");
+        step.ms = 10;
+        CHECK(t.controls.time().apply(step, "stdin").accepted);
+        holder.join();
+        CHECK(hold_result == TimeCommands::Hold::Released);
+        CHECK(!t.controls.state().holding);
+
+        CHECK(t.controls.time().apply(named("pause"), "stdin").accepted);
+        const RunState rearmed = t.controls.state();
+        CHECK(!rearmed.holding);
+        CHECK(rearmed.paused);
+        CHECK(!rearmed.paused_at_ms.has_value());
+        CHECK(!rearmed.paused_at_ns.has_value());
+        CHECK(controller.time_state().pause_next);
+        t.controls.time().detach();
+    }
+}

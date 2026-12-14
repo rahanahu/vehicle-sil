@@ -52,6 +52,7 @@ public:
     mutable std::mutex mutex;
     control_grpc::TimeView view;
     std::function<void()> on_state;
+    std::function<void()> after_state;
     bool fails = false;
 
     void set(SimTime now, bool paused, bool ended = false, bool running = true, SimDuration time_step = 10ms)
@@ -71,12 +72,20 @@ public:
         {
             on_state();
         }
-        const std::lock_guard lock(mutex);
-        if (fails)
+        control_grpc::TimeView out;
         {
-            throw std::runtime_error("the time cannot be read now");
+            const std::lock_guard lock(mutex);
+            if (fails)
+            {
+                throw std::runtime_error("the time cannot be read now");
+            }
+            out = view;
         }
-        return view;
+        if (after_state)
+        {
+            after_state();
+        }
+        return out;
     }
     void pause(std::optional<SimTime>) override {}
     void resume() override {}
@@ -929,4 +938,354 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
     CHECK_EQ(snap.values(0).snapshot().values(0).d(), 33.0);
     drainer.join();
     CHECK((std::chrono::steady_clock::now() - drain_start) < vehicle_sil::test::scaled_timeout(2000ms));
+}
+
+TEST_CASE(control_server_snapshot_reports_per_peer_settled_availability_and_time_holding_epoch)
+{
+    SetTime time;
+    time.set(at(5ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+    {
+        const std::lock_guard lock(time.mutex);
+        time.view.holding = false;
+        time.view.time_epoch = 7;
+    }
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time});
+
+    // Fast (5ms step, every step) + Slow (10ms step, 10ms sample_period) + Avail (5ms step, reports availability).
+    FedPeer fast(server.hub(), "Fast", "f1", true, {}, 5ms, 5ms);
+    FedPeer slow(server.hub(), "Slow", "s1", true, {}, 10ms, 10ms);
+
+    double av_val = 0.0;
+    control::Agent av_agent;
+    av_agent.output("plain", &av_val);
+    av_agent.output("tracked_a", &av_val, control::VariableOptions{.availability = control::Availability::Unknown});
+    av_agent.output("tracked_b", &av_val, control::VariableOptions{.availability = control::Availability::Inactive});
+    av_agent.complete_schema();
+    control::PeerHello av_hello{"Avail", "a1", av_agent.schema(), 4};
+    av_hello.virtual_time = true;
+    av_hello.step = 5ms;
+    av_hello.sample_period = 5ms;
+    const auto av_conn = server.hub().agent_connected(av_hello, std::make_shared<SilentLink>());
+    server.hub().agent_availability(
+        av_conn, at(5ms), 1,
+        {control::Availability::Active, control::Availability::Active, control::Availability::Inactive});
+
+    // At t=5ms: Slow does NOT schedule a sample at 5ms (step=10ms) -> settled=true immediately.
+    // Fast has sample at 0ms -> settled=false; Avail has sample at 5ms -> settled=true.
+    fast.sample(at(0ms), 1.0);
+    slow.sample(at(0ms), 2.0);
+    {
+        control::Snapshot s;
+        s.time = at(5ms);
+        s.sequence = 1;
+        s.values = {control::Value{1.0}, control::Value{2.0}, control::Value{3.0}};
+        server.hub().agent_values(av_conn, std::move(s));
+    }
+
+    const Client client(server);
+    v1::GetSnapshotReply reply;
+    CHECK(client.snapshot({"Avail", "Fast", "Slow"}, reply, 0).ok());
+    CHECK(reply.consistent());
+    CHECK(!reply.settled());
+    CHECK(!reply.time().holding());
+    CHECK_EQ(reply.time().time_epoch(), std::uint64_t{7});
+    CHECK_EQ(reply.values_size(), 3);
+
+    // Avail: settled=true, availability in schema order.
+    CHECK(reply.values(0).peer() == "Avail");
+    CHECK(reply.values(0).settled());
+    CHECK_EQ(reply.values(0).availability_size(), 3);
+    CHECK(reply.values(0).availability(0) == v1::AVAILABILITY_ACTIVE);
+    CHECK(reply.values(0).availability(1) == v1::AVAILABILITY_ACTIVE);
+    CHECK(reply.values(0).availability(2) == v1::AVAILABILITY_INACTIVE);
+
+    // Fast: settled=false, non-reporting peer has empty availability.
+    CHECK(reply.values(1).peer() == "Fast");
+    CHECK(!reply.values(1).settled());
+    CHECK_EQ(reply.values(1).availability_size(), 0);
+
+    // Slow: not scheduled at 5ms -> settled=true, empty availability.
+    CHECK(reply.values(2).peer() == "Slow");
+    CHECK(reply.values(2).settled());
+    CHECK_EQ(reply.values(2).availability_size(), 0);
+
+    // Unsettled peer with settle_timeout_ms > 0 preserves DEADLINE_EXCEEDED contract.
+    CHECK_EQ(client.snapshot({"Avail", "Fast", "Slow"}, reply, 30).error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+
+    // Once Fast publishes sample at 5ms: all peers settled, reply.settled == true.
+    fast.sample(at(5ms), 1.5);
+    CHECK(client.snapshot({"Avail", "Fast", "Slow"}, reply, 500).ok());
+    CHECK(reply.consistent());
+    CHECK(reply.settled());
+    for (const auto& pv : reply.values())
+    {
+        CHECK(pv.settled());
+    }
+
+    // Pre-start hold (holding=true, paused=true, running=false): all peers settled immediately,
+    // and TimeState.holding / time_epoch propagate cleanly.
+    time.set(at(0ms), /*paused=*/true, /*ended=*/false, /*running=*/false, 5ms);
+    {
+        const std::lock_guard lock(time.mutex);
+        time.view.holding = true;
+        time.view.time_epoch = 9;
+    }
+    FedPeer fresh(server.hub(), "Fresh", "fr1", true, {}, 5ms, 5ms); // no sample yet
+    CHECK(client.snapshot({"Fresh"}, reply, 0).ok());
+    CHECK(reply.time().holding());
+    CHECK_EQ(reply.time().time_epoch(), std::uint64_t{9});
+    CHECK(reply.consistent());
+    CHECK(reply.settled());
+    CHECK(reply.values(0).settled());
+}
+
+TEST_CASE(control_server_snapshot_marks_future_unsampled_availability_on_concurrent_resume_inconsistent)
+{
+    SetTime time;
+    time.set(at(10ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time, .monitor_period = 0ms});
+
+    double val = 0.0;
+    control::Agent dash_agent(control::AgentOptions{.sample_period = 10ms});
+    dash_agent.output("mode", &val, control::VariableOptions{.availability = control::Availability::Unknown});
+    dash_agent.complete_schema();
+
+    control::PeerHello dash_hello{"Dash", "d1", dash_agent.schema(), 4};
+    dash_hello.virtual_time = true;
+    dash_hello.step = 5ms;
+    dash_hello.sample_period = 10ms;
+    const auto dash_conn = server.hub().agent_connected(dash_hello, std::make_shared<SilentLink>());
+
+    control::PeerHello rt_hello{"Realtime", "r1", dash_agent.schema(), 4};
+    rt_hello.virtual_time = false;
+    const auto rt_conn = server.hub().agent_connected(rt_hello, std::make_shared<SilentLink>());
+
+    server.hub().agent_availability(dash_conn, at(10ms), 1, {control::Availability::Active});
+    server.hub().agent_values(dash_conn, control::Snapshot{at(10ms), 1, {control::Value{10.0}}});
+
+    const Client client(server);
+    v1::GetSnapshotReply reply;
+
+    // Baseline paused at 10 ms: consistent and settled with Active availability.
+    CHECK(client.snapshot({"Dash", "Realtime"}, reply, 0).ok());
+    CHECK(reply.consistent());
+    CHECK(reply.settled());
+    CHECK(reply.values(0).settled());
+    CHECK_EQ(reply.values(0).availability_size(), 1);
+    CHECK(reply.values(0).availability(0) == v1::AVAILABILITY_ACTIVE);
+
+    // Deterministic seam: GetSnapshot reads time = {paused: true, now: 10 ms}, then before
+    // Hub::latest_of() runs, another client resumes and Dash updates availability at unsampled
+    // step 15 ms (Snapshot stays at 10 ms). Future availability must force consistent == false.
+    bool injected = false;
+    time.after_state = [&] {
+        if (!injected)
+        {
+            injected = true;
+            time.set(at(15ms), /*paused=*/false, /*ended=*/false, /*running=*/true, 5ms);
+            server.hub().agent_availability(dash_conn, at(15ms), 2, {control::Availability::Inactive});
+        }
+    };
+    CHECK(client.snapshot({"Dash"}, reply, 0).ok());
+    time.after_state = {};
+    CHECK(injected);
+    CHECK_EQ(reply.time().now_ns(), ns(10ms));
+    CHECK(reply.time().paused());
+    CHECK_EQ(reply.values_size(), 1);
+    CHECK_EQ(reply.values(0).snapshot().time_ns(), ns(10ms));
+    CHECK_EQ(reply.values(0).availability(0), v1::AVAILABILITY_INACTIVE);
+    CHECK(!reply.consistent());
+    CHECK(!reply.settled());
+    CHECK(!reply.values(0).settled());
+
+    // Once paused at 15 ms, the 15 ms availability and 10 ms unsampled snapshot are consistent & settled;
+    // a real-time peer updating availability on its own clock (5000 ms) does not break consistency.
+    time.set(at(15ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+    server.hub().agent_availability(rt_conn, at(5000ms), 1, {control::Availability::Inactive});
+    CHECK(client.snapshot({"Dash", "Realtime"}, reply, 0).ok());
+    CHECK(reply.consistent());
+    CHECK(reply.settled());
+    CHECK(reply.values(0).settled());
+    CHECK(reply.values(1).settled());
+
+    // Settling wait path (settle_timeout_ms > 0): if Slow is unsettled at 20 ms and Dash publishes
+    // future unsampled availability at 25 ms between state() and latest_of(), GetSnapshot exits
+    // immediately with consistent == false, settled == false instead of timing out or returning consistent.
+    FedPeer slow(server.hub(), "Slow", "s1", true, {}, 10ms, 10ms);
+    slow.sample(at(10ms), 1.0);
+    server.hub().agent_values(dash_conn, control::Snapshot{at(20ms), 2, {control::Value{20.0}}});
+    time.set(at(20ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+    int state_reads = 0;
+    time.after_state = [&] {
+        if (++state_reads == 2)
+        {
+            server.hub().agent_availability(dash_conn, at(25ms), 3, {control::Availability::Active});
+        }
+    };
+    CHECK(client.snapshot({"Dash", "Slow"}, reply, 5000).ok());
+    time.after_state = {};
+    CHECK(!reply.consistent());
+    CHECK(!reply.settled());
+    CHECK(!reply.values(0).settled());
+    CHECK(!reply.values(1).settled());
+}
+
+TEST_CASE(control_server_snapshot_settled_never_returns_stale_availability_on_split_step)
+{
+    InProcessRegistry registry;
+    SimulationControllerOptions controlOptions;
+    controlOptions.registry_uri = registry.uri;
+    controlOptions.required_participants = {"Boundary2k", "Boundary64k"};
+    controlOptions.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(controlOptions);
+    const auto time = control_grpc::time_control_of(controller);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = time.get()});
+    control_silkit::HubTransport hub_link(server.hub(), controller.runtime());
+
+    std::mutex order_mutex;
+    control::Availability latest_avail_2k = control::Availability::Unknown;
+    control::Availability latest_avail_64k = control::Availability::Unknown;
+    std::vector<std::pair<SimTime, control::Availability>> avail_seen_2k;
+    std::vector<std::pair<SimTime, control::Availability>> avail_seen_64k;
+    // Peer prepends built-in `ecu.connected` at index 0; application `v0` is at index 1.
+    server.hub().set_availability_tap([&](const std::string& participant, const std::string&,
+                                          const std::shared_ptr<const control::AvailabilitySnapshot>& snap) {
+        if (snap->states.size() <= 1)
+        {
+            return;
+        }
+        const std::lock_guard lock(order_mutex);
+        if (participant == "Boundary2k")
+        {
+            latest_avail_2k = snap->states[1];
+        }
+        else if (participant == "Boundary64k")
+        {
+            latest_avail_64k = snap->states[1];
+        }
+    });
+    server.hub().set_values_tap([&](const std::string& participant, const std::string&,
+                                    const std::shared_ptr<const control::Snapshot>& sample) {
+        const std::lock_guard lock(order_mutex);
+        if (participant == "Boundary2k")
+        {
+            avail_seen_2k.emplace_back(sample->time, latest_avail_2k);
+        }
+        else if (participant == "Boundary64k")
+        {
+            avail_seen_64k.emplace_back(sample->time, latest_avail_64k);
+        }
+    });
+
+    const auto configure_boundary_peer = [&](Peer& peer, std::vector<double>& vars) {
+        peer.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+        for (std::size_t i = 0; i < vars.size(); ++i)
+        {
+            control::VariableOptions vopts;
+            if (i == 0)
+            {
+                vopts.availability = control::Availability::Unknown;
+            }
+            peer.output("v" + std::to_string(i), &vars[i], vopts);
+        }
+        peer.on_step([&peer, &vars](SimTime t) {
+            const double ms_val = static_cast<double>(to_ns(t) / 1'000'000);
+            for (double& x : vars)
+            {
+                x = ms_val;
+            }
+            if (t == at(10ms))
+            {
+                peer.agent().set_availability("v0", control::Availability::Active);
+            }
+            else if (t == at(30ms))
+            {
+                peer.agent().set_availability("v0", control::Availability::Inactive);
+            }
+        });
+    };
+
+    // Boundary2k: 220 double outputs (+ `ecu.connected` bool) at 2048 B -> values occupy 2039 B
+    // (remainder 9 B < 21 B availability header).
+    // Boundary64k: 7274 double outputs (+ `ecu.connected` bool) at 65536 B -> values occupy 65525 B
+    // (remainder 11 B < 21 B availability header).
+    std::vector<double> vars_2k(220, 0.0);
+    std::vector<double> vars_64k(7274, 0.0);
+    PeerOptions opts_2k = coordinated("Boundary2k", registry.uri, 10ms);
+    opts_2k.monitor = false;
+    Peer boundary_2k(opts_2k);
+    configure_boundary_peer(boundary_2k, vars_2k);
+
+    PeerOptions opts_64k = coordinated("Boundary64k", registry.uri, 10ms);
+    opts_64k.monitor = false;
+    Peer boundary_64k(opts_64k);
+    configure_boundary_peer(boundary_64k, vars_64k);
+
+    auto link_2k = std::make_unique<control_silkit::AgentTransport>(
+        boundary_2k.agent(), boundary_2k.runtime(),
+        control_silkit::AgentTransportOptions{.max_message_bytes = control::wire::kMinMessageBytes});
+    auto link_64k = std::make_unique<control_silkit::AgentTransport>(
+        boundary_64k.agent(), boundary_64k.runtime(),
+        control_silkit::AgentTransportOptions{.max_message_bytes = control::wire::kMaxMessageBytes});
+    start_together(controller, {&boundary_2k, &boundary_64k});
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == SimTime{});
+
+    const Client client(server);
+    v1::GetSnapshotReply reply;
+    const auto settle_ms =
+        static_cast<std::uint32_t>(vehicle_sil::test::scaled_timeout(20000ms).count());
+
+    CHECK(client.snapshot({"Boundary2k", "Boundary64k"}, reply, settle_ms).ok());
+    CHECK(reply.consistent() && reply.settled());
+    CHECK_EQ(reply.values_size(), 2);
+    for (int idx = 0; idx < 2; ++idx)
+    {
+        const int expected_vars = idx == 0 ? static_cast<int>(vars_2k.size() + 1) : static_cast<int>(vars_64k.size() + 1);
+        CHECK_EQ(reply.values(idx).snapshot().time_ns(), ns(0ms));
+        CHECK_EQ(reply.values(idx).availability_size(), expected_vars);
+        CHECK_EQ(reply.values(idx).availability(0), v1::AVAILABILITY_ACTIVE);
+        CHECK_EQ(reply.values(idx).availability(1), v1::AVAILABILITY_UNKNOWN);
+    }
+
+    for (const auto& [expected_time, expected_avail] : std::vector<std::pair<SimTime, v1::Availability>>{
+             {at(10ms), v1::AVAILABILITY_ACTIVE},
+             {at(20ms), v1::AVAILABILITY_ACTIVE},
+             {at(30ms), v1::AVAILABILITY_INACTIVE}})
+    {
+        time->step(10ms);
+        CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == expected_time);
+        CHECK(client.snapshot({"Boundary2k", "Boundary64k"}, reply, settle_ms).ok());
+        CHECK(reply.consistent() && reply.settled());
+        CHECK_EQ(reply.values_size(), 2);
+        for (int idx = 0; idx < 2; ++idx)
+        {
+            const int expected_vars =
+                idx == 0 ? static_cast<int>(vars_2k.size() + 1) : static_cast<int>(vars_64k.size() + 1);
+            CHECK(reply.values(idx).settled());
+            CHECK_EQ(reply.values(idx).snapshot().time_ns(), to_ns(expected_time));
+            CHECK(reply.values(idx).snapshot().values(0).b());
+            CHECK_EQ(reply.values(idx).snapshot().values(1).d(), static_cast<double>(to_ns(expected_time) / 1'000'000));
+            CHECK_EQ(reply.values(idx).availability_size(), expected_vars);
+            CHECK_EQ(reply.values(idx).availability(0), v1::AVAILABILITY_ACTIVE);
+            CHECK_EQ(reply.values(idx).availability(1), expected_avail);
+        }
+    }
+
+    controller.stop("done");
+    boundary_2k.stop();
+    boundary_64k.stop();
+    link_2k.reset();
+    link_64k.reset();
+    server.hub().set_values_tap({});
+    server.hub().set_availability_tap({});
+
+    const std::lock_guard lock(order_mutex);
+    for (const auto* seen : {&avail_seen_2k, &avail_seen_64k})
+    {
+        CHECK_EQ(seen->size(), std::size_t{4});
+        CHECK((*seen)[0] == std::pair(at(0ms), control::Availability::Unknown));
+        CHECK((*seen)[1] == std::pair(at(10ms), control::Availability::Active));
+        CHECK((*seen)[2] == std::pair(at(20ms), control::Availability::Active));
+        CHECK((*seen)[3] == std::pair(at(30ms), control::Availability::Inactive));
+    }
 }

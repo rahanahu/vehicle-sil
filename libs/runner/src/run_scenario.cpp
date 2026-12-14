@@ -1071,12 +1071,13 @@ void RunScenario::loop(SimulationController& controller)
                     // Snapshot timeline.json while still guarded at `p` so fast post-handover
                     // clients cannot race with the cutoff preview.
                     populate_can_preview(can_cutoff_);
-                    if (TimeCommandsAccess::handover_from_scenario(ctx_.commands, controller, ctx_.controls.stops(), p,
-                                                                   quit_, samples_))
+                    if (TimeCommandsAccess::handover_from_scenario(
+                            ctx_.commands, controller, ctx_.controls.stops(), p, quit_, samples_, [this] {
+                                can_recorder_.scenario_ends();
+                                can_bridge_.reset();
+                                can_recorder_.release_ring_gating(/*flush_staged=*/true);
+                            }))
                     {
-                        can_recorder_.scenario_ends();
-                        can_bridge_.reset();
-                        can_recorder_.release_ring_gating(/*flush_staged=*/true);
                         can_handover_ = true;
                         return;
                     }

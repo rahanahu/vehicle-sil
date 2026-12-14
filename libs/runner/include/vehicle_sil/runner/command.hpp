@@ -45,6 +45,12 @@ struct Command
     /// (TimeCommands), where the simulation will stand (the command event's "at_ms"), a whole
     /// number of the controller's steps. step: not read; once applied, where the step ends.
     std::optional<std::int64_t> at_ms{};
+    /// Optional optimistic-locking guard for step / run_until from stdin (compared against
+    /// TimeCommands' time_epoch under its mutex; mismatch is refused with reason::kEpochMismatch).
+    std::optional<std::uint64_t> if_time_epoch{};
+    /// Monotonic time_epoch at which TimeCommands decided this command (after incrementing when
+    /// accepted and state-changing); empty for refusals emitted before TimeCommands.
+    std::optional<std::uint64_t> time_epoch{};
 
     /// Constructs a well-formed command ready for TimeCommands::apply() or an accepted command event.
     [[nodiscard]] static Command make(std::string name, std::optional<std::int64_t> id = std::nullopt)

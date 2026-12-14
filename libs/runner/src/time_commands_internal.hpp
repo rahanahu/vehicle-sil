@@ -48,19 +48,25 @@ struct TimeCommandsAccess
     /// quit, detach, or failure raced with handover (leaving writes refused and state unchanged).
     static bool handover_from_scenario(TimeCommands& commands, SimulationController& controller,
                                        const StopRequests& stops, SimTime at, const std::atomic<bool>& quit,
-                                       RunSamples& samples);
+                                       RunSamples& samples,
+                                       const std::function<void()>& before_state = {});
     /// Reads state needed to validate and prepare a dynamic `run_scenario` request.
     static DynamicStateSnapshot inspect_for_dynamic(const TimeCommands& commands);
     /// Emits a refused command event under TimeCommands' mutex without mutating state.
-    static void record_refused_command(TimeCommands& commands, const Command& command, std::string_view source);
+    static void record_refused_command(TimeCommands& commands, Command& command, std::string_view source);
     /// Atomically verifies `!detached`, emits `accepted_cmd`, sets `dynamic_scenario_running = true`,
     /// publishes `state`, and invokes `on_accepted()` under TimeCommands' mutex. If `detached`,
     /// emits a `kNotRunning` refusal, stores it in `out_refused`, and returns false.
-    static bool begin_dynamic_scenario(TimeCommands& commands, const Command& accepted_cmd, std::string_view source,
+    static bool begin_dynamic_scenario(TimeCommands& commands, Command& accepted_cmd, std::string_view source,
                                        const std::function<void()>& on_accepted, Command& out_refused);
     /// Invokes `on_result()` (e.g. emitting `scenario_result`), clears `dynamic_scenario_running`,
     /// and publishes `state` under TimeCommands' mutex.
     static void end_dynamic_scenario(TimeCommands& commands, const std::function<void()>& on_result);
+    /// Monotonic sequence incremented on every gate/pause WaitSignal notification (lock-free acquire).
+    [[nodiscard]] static std::uint64_t gate_wake_seq(const TimeCommands& commands) noexcept;
+    /// Registers or clears a leaf-lock wake callback invoked on every WaitSignal notification.
+    /// Never acquires TimeCommands::State::mutex; clearing waits for any in-flight callback.
+    static void set_gate_wake(TimeCommands& commands, std::function<void()> wake);
 };
 
 struct RunControlsAccess

@@ -297,6 +297,14 @@ message PeerValues {
   Snapshot snapshot = 3;
   bool connected = 4;    // its agent is currently connected (false if disconnected or unknown)
   bool virtual_time = 5; // its agent runs on the simulation's time (false if real-time or unknown)
+  // Populated by GetSnapshot (false on Watch Update.values): whether this peer is settled at
+  // GetSnapshotReply.time.now_ns when consistent is true (true if in pre-start hold, disconnected,
+  // real-time, not scheduled to sample at now_ns, or already has Snapshot.time_ns >= now_ns).
+  bool settled = 6;
+  // Populated by GetSnapshot (empty on Watch Update.values, which uses PeerAvailability):
+  // current variable availability states in schema order when the peer reports availability;
+  // empty when no variable of the peer's schema reports availability (all variables are ACTIVE).
+  repeated Availability availability = 7;
 }
 
 // The availability of all variables of a peer now, in the order of the schema of its incarnation
@@ -331,6 +339,11 @@ message TimeState {
   bool running = 6; // the simulation has started and not ended
   bool ended = 7;   // the simulation ran and is over (running is false before the start too)
   sint64 time_step_ns = 8; // controller step size in nanoseconds (0 if unavailable or not yet attached)
+  // True while the run is held before step 0 (--start-paused with control server).
+  bool holding = 9;
+  // Monotonic epoch incremented on each accepted state-changing time/ownership command.
+  // 0 when unavailable, before the first transition, or when served without TimeCommands.
+  uint64 time_epoch = 10;
 }
 
 // A participant of the coordinated simulation and its SIL Kit lifecycle state.

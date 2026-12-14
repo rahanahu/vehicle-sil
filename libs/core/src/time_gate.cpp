@@ -74,6 +74,7 @@ bool TimeGate::begin_step(SimTime now, SimDuration step, Wall::time_point wall)
     unbegun_lateness_.reset();
     // The guard holds the step whatever else does: it is let go only when the guard has moved on.
     guarded_ = guard_ && now >= *guard_;
+    step_guarded_ = guarded_;
     guard_overran_ = false;
     if (std::exchange(pause_next_, false) || (state_.pause_target && now >= *state_.pause_target))
     {
@@ -107,6 +108,7 @@ void TimeGate::begin_last_step(SimTime now, Wall::time_point wall)
     }
     static_cast<void>(begin_step(now, held_step_, wall));
     guarded_ = false;
+    step_guarded_ = false;
     // Nothing comes after it: no step is in progress, whatever state() would make of the hold.
     if (state_.paused)
     {
@@ -152,6 +154,7 @@ void TimeGate::guard_from(std::optional<SimTime> t, Wall::time_point wall)
     if (guarded_ && (!guard_ || state_.now < *guard_))
     {
         guarded_ = false;
+        step_guarded_ = false;
         // What the guard's owner took beyond the step's deadline makes the next step late; it is
         // not the gate's own late wake-up.
         guard_overran_ = state_.speed && base_ && wall > deadline_;
@@ -342,6 +345,9 @@ void TimeGate::set_speed(std::optional<double> speed, Wall::time_point wall)
 TimeState TimeGate::state(Wall::time_point wall) const
 {
     TimeState out = state_;
+    out.stepped = stepped_;
+    out.pause_next = !ended_ && pause_next_;
+    out.step_guarded = !ended_ && step_guarded_;
     if (ended_)
     {
         return out;

@@ -61,6 +61,11 @@ struct RunState
     /// Where it stands still (TimeFacts::standing_at_ms): empty while `paused` is false, and while
     /// the simulation has not come to a stand yet.
     std::optional<std::int64_t> paused_at_ms{};
+    /// Exact nanosecond virtual time where it stands still (TimeFacts::standing_at_ns); empty
+    /// whenever `paused_at_ms` is empty.
+    std::optional<std::int64_t> paused_at_ns{};
+    /// Monotonic epoch incremented on each accepted state-changing time/ownership command.
+    std::uint64_t time_epoch = 0;
     /// The run waits in the hold before its first step.
     bool holding = false;
     /// The speed set (TimeFacts::speed): the outer empty, not known yet; the inner empty, max.
@@ -274,6 +279,11 @@ public:
     /// (TimeCommands::apply("stop") or publish()). Must not call back into RunControls or
     /// TimeCommands. Clearing it waits for any in-flight invocation to complete.
     void set_stop_wake(std::function<void()> wake);
+    /// Registers (or clears with an empty function) a short, non-blocking hook invoked under
+    /// TimeCommands' mutex immediately before `on_state_` emits a settled paused RunState
+    /// (`state.paused && state.paused_at_ns.has_value()`). Must not call back into RunControls or
+    /// TimeCommands. Clearing it waits for any in-flight invocation to complete.
+    void set_before_paused_state(std::function<void()> hook);
     /// Puts the state together and, if it differs from the one told last (but for `rev`), counts
     /// `rev` up and tells Observers::on_state. Also wakes hold_before_start() and any registered
     /// stop wake if a new stop request has arrived. Any thread (not from what runs under
@@ -337,6 +347,8 @@ private:
     std::vector<RunState::Outside> outside_{};
     /// set_stop_wake(). Under TimeCommands' mutex.
     std::function<void()> on_stop_wake_{};
+    /// set_before_paused_state(). Under TimeCommands' mutex.
+    std::function<void()> before_paused_state_{};
     /// Highest stops_.count() already woken through tell(). Under TimeCommands' mutex.
     int notified_stops_ = 0;
     /// Highest stops_.count() already woken for hold_before_start() in publish(). Under TimeCommands' mutex.

@@ -440,6 +440,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       path
       pause_step
       paused_failures
+      pre_start_pause_and_epoch_cas
       quitter
       realtime
       scenario
@@ -448,6 +449,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       scenario_each_write
       scenario_expect_beside
       scenario_failures
+      scenario_handover_epoch_and_cas
       scenario_paused_timeout
       scenario_same
       scenario_samples
@@ -641,8 +643,15 @@ if(TARGET vehicle_sil_launch_test_ecu)
   add_executable(vehicle_sil_launch_control_test launch_control_test.cpp)
   target_link_libraries(vehicle_sil_launch_control_test PRIVATE vehicle_sil::launch vehicle_sil::control SilKit::SilKit
                                                           vehicle_sil_test_support)
-  # The names of the topics (a hand-made agent says hello and writes what is no message).
-  target_include_directories(vehicle_sil_launch_control_test PRIVATE ${PROJECT_SOURCE_DIR}/libs/control_silkit/src)
+  if(VEHICLE_SIL_BUILD_CONTROL_SERVER)
+    target_link_libraries(vehicle_sil_launch_control_test PRIVATE vehicle_sil::control_proto vehicle_sil::control_grpc)
+    target_compile_definitions(vehicle_sil_launch_control_test PRIVATE VEHICLE_SIL_TEST_HAS_CONTROL_GRPC=1)
+  endif()
+  # The names of the topics (a hand-made agent says hello and writes what is no message),
+  # and runner internals for observing gate_wake_seq deterministically.
+  target_include_directories(vehicle_sil_launch_control_test PRIVATE
+                             ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                             ${PROJECT_SOURCE_DIR}/libs/runner/src)
   vehicle_sil_target_defaults(vehicle_sil_launch_control_test)
   vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_control_test)
   add_dependencies(vehicle_sil_launch_control_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
@@ -667,7 +676,10 @@ if(TARGET vehicle_sil_launch_test_ecu)
                         a_refused_scenario_does_not_hold
                         the_control_server_is_started_after_the_runs_files_and_before_the_registry
                         what_leaves_run_file_between_the_stages_ends_the_time_commands
-                        a_request_for_a_control_server_is_read_before_any_check)
+                        a_request_for_a_control_server_is_read_before_any_check
+                        pre_start_pause_in_start_window_and_allow_scenarios
+                        external_step_invalidates_stdin_if_time_epoch_cas
+                        run_watch_zero_ms_wake_and_live_can_before_state)
     add_test(NAME launch_control.${part}
              COMMAND vehicle_sil_launch_control_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>
                      ${CMAKE_CURRENT_BINARY_DIR}/control $<TARGET_FILE:vehicle_sil_process_helper> ${part})

@@ -808,8 +808,8 @@ TEST_CASE(wire_v2_availability_from_an_older_and_from_a_newer_revision)
 
 TEST_CASE(wire_v2_availability_is_split_like_the_values)
 {
-    // Behind the values, in as many parts as it takes; a message has at most one part of each,
-    // and the parts of the list share its version.
+    // Before the values when split across messages, in as many parts as it takes; a message has
+    // at most one part of each, and the parts of the list share its version.
     Snapshot sample{at(1ms), 2, {}};
     for (int i = 0; i < 300; ++i)
     {
@@ -827,26 +827,29 @@ TEST_CASE(wire_v2_availability_is_split_like_the_values)
         CHECK(messages.size() >= 3);
         std::vector<Value> values;
         std::vector<Availability> read;
-        bool values_done = with == nullptr;
+        bool availability_done = false;
         for (std::size_t i = 0; i < messages.size(); ++i)
         {
             CHECK(messages[i].size() <= wire::kMinMessageBytes);
             wire::StepMessage step;
             CHECK(!wire::decode_step(messages[i], step));
             CHECK_EQ(step.final, i + 1 == messages.size());
-            if (step.has_values)
-            {
-                CHECK_EQ(step.values.first, static_cast<std::uint32_t>(values.size()));
-                values.insert(values.end(), step.values.values.begin(), step.values.values.end());
-                values_done = values.size() == sample.values.size();
-            }
             if (step.has_availability)
             {
-                CHECK(values_done); // the values first
+                CHECK(values.empty()); // availability arrives before values when split
+                CHECK(!step.has_values);
                 CHECK_EQ(step.availability.version, std::uint64_t{42});
                 CHECK_EQ(step.availability.total, std::uint32_t{5000});
                 CHECK_EQ(step.availability.first, static_cast<std::uint32_t>(read.size()));
                 read.insert(read.end(), step.availability.states.begin(), step.availability.states.end());
+                availability_done = read.size() == states.size();
+            }
+            if (step.has_values)
+            {
+                CHECK(availability_done); // all availability parts precede any split values part
+                CHECK(!step.has_availability);
+                CHECK_EQ(step.values.first, static_cast<std::uint32_t>(values.size()));
+                values.insert(values.end(), step.values.values.begin(), step.values.values.end());
             }
         }
         CHECK(read == states);
@@ -866,4 +869,108 @@ TEST_CASE(wire_v2_availability_is_split_like_the_values)
     CHECK(step.availability.states.empty());
     // Nothing to say: no message.
     CHECK(step_bytes(1, at(1ms), false, {}, {}, nullptr, wire::kMaxMessageBytes).empty());
+}
+
+TEST_CASE(wire_v2_encode_step_orders_availability_before_values_across_split_boundaries)
+{
+    const auto verify_case = [](std::size_t max_bytes, std::size_t var_count,
+                                const std::vector<CommandResult>& results, const std::vector<Event>& events,
+                                std::size_t expected_messages) {
+        Snapshot sample{at(10ms), 7, {}};
+        sample.values.reserve(var_count);
+        std::vector<Availability> states(var_count, Availability::Unknown);
+        for (std::size_t i = 0; i < var_count; ++i)
+        {
+            sample.values.emplace_back(static_cast<double>(i) + 0.25);
+            states[i] = static_cast<Availability>((i + 1) % 3);
+        }
+        const wire::AvailabilityView view{19, states};
+        const auto messages = step_bytes(99, at(10ms), true, results, events, &sample, max_bytes, &view);
+        CHECK_EQ(messages.size(), expected_messages);
+
+        std::vector<CommandResult> got_results;
+        std::vector<Event> got_events;
+        std::vector<Value> got_values;
+        std::vector<Availability> got_states;
+        for (std::size_t i = 0; i < messages.size(); ++i)
+        {
+            CHECK(messages[i].size() <= max_bytes);
+            wire::StepMessage decoded;
+            CHECK(!wire::decode_step(messages[i], decoded));
+            CHECK_EQ(decoded.session, std::uint64_t{99});
+            CHECK(decoded.time == at(10ms));
+            CHECK_EQ(decoded.final, i + 1 == messages.size());
+            got_results.insert(got_results.end(), decoded.results.begin(), decoded.results.end());
+            got_events.insert(got_events.end(), decoded.events.begin(), decoded.events.end());
+            if (messages.size() == 1)
+            {
+                CHECK(decoded.has_values);
+                CHECK(decoded.has_availability);
+                got_states = decoded.availability.states;
+                got_values = decoded.values.values;
+            }
+            else
+            {
+                CHECK(!(decoded.has_values && decoded.has_availability));
+                if (decoded.has_availability)
+                {
+                    CHECK(got_values.empty());
+                    CHECK_EQ(decoded.availability.version, std::uint64_t{19});
+                    CHECK_EQ(decoded.availability.total, static_cast<std::uint32_t>(var_count));
+                    CHECK_EQ(decoded.availability.first, static_cast<std::uint32_t>(got_states.size()));
+                    got_states.insert(got_states.end(), decoded.availability.states.begin(),
+                                      decoded.availability.states.end());
+                }
+                if (decoded.has_values)
+                {
+                    // Every intermediate message before values start has already delivered the full
+                    // availability list, so values never finish before availability.
+                    CHECK_EQ(got_states.size(), var_count);
+                    CHECK_EQ(decoded.values.total, static_cast<std::uint32_t>(var_count));
+                    CHECK_EQ(decoded.values.first, static_cast<std::uint32_t>(got_values.size()));
+                    got_values.insert(got_values.end(), decoded.values.values.begin(), decoded.values.values.end());
+                }
+            }
+        }
+        CHECK_EQ(got_results.size(), results.size());
+        CHECK_EQ(got_events.size(), events.size());
+        CHECK(got_states == states);
+        CHECK(got_values == sample.values);
+    };
+
+    // 2048 B boundaries:
+    // - 197 doubles + 197 states = 29 + 28 + 1773 + 20 + 197 = 2047 B (single message)
+    // - 198 doubles + 198 states = 2057 B (splits: 1 availability message, then 1 values message)
+    // - 219, 220, 221 doubles: values alone take 2028, 2037, 2046 B (remainder 20, 11, 2 B < 21 B)
+    // - 222 doubles: 1 availability message + 2 values messages
+    // - 2500 doubles: 2 availability messages + 12 values messages
+    verify_case(wire::kMinMessageBytes, 197, {}, {}, 1);
+    verify_case(wire::kMinMessageBytes, 198, {}, {}, 2);
+    verify_case(wire::kMinMessageBytes, 219, {}, {}, 2);
+    verify_case(wire::kMinMessageBytes, 220, {}, {}, 2);
+    verify_case(wire::kMinMessageBytes, 221, {}, {}, 2);
+    verify_case(wire::kMinMessageBytes, 222, {}, {}, 3);
+    verify_case(wire::kMinMessageBytes, 2500, {}, {}, 14);
+
+    // 65536 B boundaries:
+    // - 6545 doubles + 6545 states = 77 + 65450 = 65527 B (single message)
+    // - 6546 doubles + 6546 states = 65537 B (splits: 1 availability message, then 1 values message)
+    // - 7274, 7275 doubles: values alone take 65523, 65532 B (remainder 13, 4 B < 21 B)
+    // - 7276 doubles: 1 availability message + 2 values messages
+    verify_case(wire::kMaxMessageBytes, 6545, {}, {}, 1);
+    verify_case(wire::kMaxMessageBytes, 6546, {}, {}, 2);
+    verify_case(wire::kMaxMessageBytes, 7274, {}, {}, 2);
+    verify_case(wire::kMaxMessageBytes, 7275, {}, {}, 2);
+    verify_case(wire::kMaxMessageBytes, 7276, {}, {}, 3);
+
+    // Exact byte-limit single-message fit vs +1 byte split with results, events, and UTF-8 reason
+    // cutting at kMaxTextBytes (3-byte UTF-8 sequence starting at byte 1022 cuts to 1022 B).
+    std::string utf8_reason(1022, 'a');
+    utf8_reason += "\xE3\x81\x82"; // 1025 B raw, cut() -> 1022 B
+    // Base with 1 result (22 + 1022 = 1044 B), 1 event (17 + pad B), 10 doubles (28 + 90 = 118 B),
+    // 10 states (20 + 10 = 30 B), step head (29 B): 29 + 1044 + 17 + pad + 118 + 30 = 1238 + pad.
+    // pad = 810 -> exact 2048 B single message; pad = 811 -> 2049 B split into 2 messages.
+    const std::vector<CommandResult> one_res{{1, CommandStatus::Rejected, std::nullopt, false, utf8_reason, 0U}};
+    verify_case(wire::kMinMessageBytes, 10, one_res, {{at(10ms), EventLevel::Info, std::string(810, 'e')}}, 1);
+    verify_case(wire::kMinMessageBytes, 10, one_res, {{at(10ms), EventLevel::Info, std::string(811, 'e')}}, 2);
 }

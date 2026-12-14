@@ -482,7 +482,7 @@ The decoder also rejects input with the same limits.
 
 | Over 64 KiB | Handling |
 |---|---|
-| The output of one step (results, events, values) | Split into several step messages, sent within the same step. The Hub side reassembles one set of values. |
+| The output of one step (results, events, availability, values) | Split into several step messages (availability parts before value parts), sent within the same step. The Hub side reassembles one availability list and one set of values. |
 | A command | Not split (all writes of one command are applied in the same step). It is not sent, and the operation is Invalid. |
 
 A hello is always a single message, because a subscriber that joins later receives only the last one sent.

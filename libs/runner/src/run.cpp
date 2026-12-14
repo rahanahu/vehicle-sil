@@ -603,27 +603,43 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     }
 
     bool ran = false;
-    // The bridges of --connect first, each Running in SIL Kit before an ECU starts: a frame an
-    // ECU sends before its bridge has joined would not reach the bus outside. A bridge does not
-    // take part in the coordinated start (it runs in real time), so it does not hold it up.
-    if (participants_.start_children(uri, RunParticipants::Which::Bridges) &&
-        start_.wait_for_bridges(*connection->controller) &&
-        fault_sim_.start(uri, participants_.ensure_socket_dir(), outcome_) &&
-        participants_.start_children(uri, RunParticipants::Which::Others))
+    // Drain live CAN before any settled paused `state` event is emitted from any thread
+    // (RunStart::wait_for_start, stdin/gRPC pause while held, after_scenario handover, or
+    // RunWatch polls). Cleared under TimeCommands' mutex before untap() / RunnerImpl destruction.
     {
-        ctx_.controls.set_phase(Phase::Waiting);
-        if (start_.wait_for_start(*connection->controller, *connection->transport))
+        struct BeforePausedStateGuard
         {
-            ran = true;
-            scenario_.start(*connection->controller, outcome_);
-            const RunWatch::Watched watched = watch_.watch(*connection->controller);
-            interrupts_at_end_ = watch_.settle(*connection->controller, watched);
-            if (outcome_.end.simulation != SimulationEnd::Aborted && outcome_.end.interrupted_by.empty())
+            RunControls& controls;
+            BeforePausedStateGuard(RunControls& c, std::function<void()> hook) : controls(c)
             {
-                participants_.note_bridges_ended_with_run();
+                controls.set_before_paused_state(std::move(hook));
             }
-            control_.note_late_values(outcome_, *connection->transport);
-            control_.note_late_maps(outcome_);
+            ~BeforePausedStateGuard() { controls.set_before_paused_state({}); }
+            BeforePausedStateGuard(const BeforePausedStateGuard&) = delete;
+            BeforePausedStateGuard& operator=(const BeforePausedStateGuard&) = delete;
+        } const beforePausedState(ctx_.controls, [this] { watch_.drain_live_can(); });
+        // The bridges of --connect first, each Running in SIL Kit before an ECU starts: a frame an
+        // ECU sends before its bridge has joined would not reach the bus outside. A bridge does not
+        // take part in the coordinated start (it runs in real time), so it does not hold it up.
+        if (participants_.start_children(uri, RunParticipants::Which::Bridges) &&
+            start_.wait_for_bridges(*connection->controller) &&
+            fault_sim_.start(uri, participants_.ensure_socket_dir(), outcome_) &&
+            participants_.start_children(uri, RunParticipants::Which::Others))
+        {
+            ctx_.controls.set_phase(Phase::Waiting);
+            if (start_.wait_for_start(*connection->controller, *connection->transport))
+            {
+                ran = true;
+                scenario_.start(*connection->controller, outcome_);
+                const RunWatch::Watched watched = watch_.watch(*connection->controller);
+                interrupts_at_end_ = watch_.settle(*connection->controller, watched);
+                if (outcome_.end.simulation != SimulationEnd::Aborted && outcome_.end.interrupted_by.empty())
+                {
+                    participants_.note_bridges_ended_with_run();
+                }
+                control_.note_late_values(outcome_, *connection->transport);
+                control_.note_late_maps(outcome_);
+            }
         }
     }
     // No time command from here on, also if the simulation did not start: a stop accepted from

@@ -233,18 +233,26 @@ struct LatestValues
     bool connected = false;                   ///< PeerInfo::connected (false if the hub has no such peer)
     SimDuration step{};                       ///< PeerInfo::step (0 if unknown, real-time, or unspecified)
     SimDuration sample_period{};              ///< PeerInfo::sample_period (0: every step)
+    std::vector<Availability> availability{}; ///< current availability in schema order when reported; else empty
+    std::optional<SimTime> availability_time{}; ///< step time of `availability` when from a live report; else empty
 };
 
-/// Whether no sample in `values` of a peer on the simulation's time (LatestValues::virtual_time)
-/// is of a step that started after `now`. With a time state read before the values that stood
-/// still at `now`, their values are then those of that moment (see Hub::latest_of()); a peer in
-/// real time is not looked at (its samples carry another clock).
+/// Whether no sample or live availability report in `values` of a peer on the simulation's
+/// time (LatestValues::virtual_time) is of a step that started after `now`. With a time state
+/// read before the values that stood still at `now`, their values and availability are then
+/// those of that moment (see Hub::latest_of()); a peer in real time is not looked at (its
+/// samples carry another clock).
 [[nodiscard]] bool none_after(const std::vector<LatestValues>& values, SimTime now) noexcept;
 
 /// Whether a virtual-time agent with fixed `step` and `sample_period` starting at T = 0 executes
 /// and publishes a sample at simulation time `now`. Returns false if `now < 0`, `step <= 0`
 /// (step grid unknown), or `now` is not on the `step` grid. Matches `Agent::on_step_end()`.
 [[nodiscard]] bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period) noexcept;
+
+/// Whether a single peer entry is settled at `now`: true if disconnected, real-time,
+/// not scheduled to sample at `now` (schedules_sample_at()), or already has a live sample
+/// at or after `now`.
+[[nodiscard]] bool peer_settled_at(const LatestValues& v, SimTime now) noexcept;
 
 /// Whether every connected virtual-time peer in `values` that schedules a sample at `now`
 /// (schedules_sample_at()) already has a live sample at or after `now`.
@@ -519,6 +527,9 @@ private:
         std::vector<Availability> availability;
         std::uint64_t availability_version = 0; ///< of `availability`, as the agent counts
         bool reports_availability = false;      ///< a variable of the schema reports
+        /// Step time of the latest live report currently reflected in `availability` (empty while
+        /// `availability` still holds the incarnation's declared states).
+        std::optional<SimTime> availability_time;
         /// True once a live availability report arrived on the current ConnectionId (not set on
         /// Hello; reset on disconnect and on every reconnect).
         bool has_live_availability = false;

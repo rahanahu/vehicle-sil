@@ -199,8 +199,9 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `ms` | 受け付けた `step` にだけあります。実際に進む仮想時間（タイムステップの倍数に切り上げたもの） |
 | `at_ms` | 受け付けた `step`、`run_until` と、時刻つきの `pause` にだけあります。`step` では、その step の後に止まる仮想時刻で、受け付けた時点で決まります（どこから数えるかは「標準入力のコマンド」を見てください）。ほかの 2 つでは、頼んだ仮想時刻（タイムステップの倍数に切り上げたもの）。その時刻がすでに過ぎている場合を除き、止まる時刻です（「標準入力のコマンド」を見てください） |
 | `id` | 標準入力の行の `id` をそのまま返します（行になければ `null`。ほかの `source` でも `null`） |
+| `time_epoch` | 実行内で判定したコマンドにあります: コマンドの適用または拒否後の 0 以上の単調増加する時間エポック（`uint64`）。実行の外で拒否したコマンドでは省略されます |
 
-`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。
+`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の整数）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。
 
 コマンドを送って答えを待つプログラムは、自分の番号を `id` に入れ、同じ `id` の `command` のイベントを待ちます。`id` がないと、同じ名前の `command` のイベントが、ほかのプログラムが送った行への答えかもしれません。
 
@@ -216,6 +217,8 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `phase` | いまの段階（`phase` のイベントの値） |
 | `paused` | シミュレーションが一時停止しているか。始まる前は、時刻 0 で止まることになっているか（`--start-paused`、`pause`）。シミュレーションが終わった後は `false` |
 | `paused_at_ms` | 一時停止している仮想時刻（ミリ秒）。`paused` が `false` の間と、`paused` が `true` でもまだ止まっていない間（下の説明）は `null` |
+| `paused_at_ns` | 一時停止している仮想時刻（ナノ秒、`int64`）。`paused_at_ms` と同時に `null` になります |
+| `time_epoch` | 受理された時間制御または制御権のコマンドが状態遷移を開始するたびに増える 0 以上の整数（`speed`、自然停止、拒否したコマンドでは増えません） |
 | `holding` | 時刻 0 のステップの前で待っているか（`--control` と `--start-paused`。[control-api.md](control-api.md) の「始まる前に書く」） |
 | `speed` | 指定の速度: 数か `"max"`。まだ分からない間は `null`（ランチャーがシミュレーションを準備する前。`speed` のコマンドが来ていれば、その値） |
 | `pacing` | 指定の速度を保てているか: `"not-paced"`、`"on-time"`、`"late"`（下の表） |
@@ -248,7 +251,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 - 始まった後 2 秒たっても、時刻 0 で止まらなかったとき（待つのをやめて書きます）。
 - 動いている間に、時刻を指定した `pause` や `run_until` が今の時刻以下を指していて、次のタイムステップで止まるとき。
 
-止まっている時刻は `paused_at_ms` です。`paused` と同じ `state` にあるので、時刻を知るのに `time` のイベントは要りません。まだ止まっていない間は `null` です: シミュレーションが始まる前（`--start-paused` で、まだ時刻 0 に着いていない実行）と、上の 2 つの例外です。最初の刻みの前で保留している間（`holding` が `true`）は `0` です。止まったときに、時刻の入った `state` が続きます。`paused_at_ms` だけが変わったとき（ステップ実行が別の時刻で終わった）も、`state` を書きます。
+止まっている時刻は `paused_at_ms`（ナノ秒精度の `paused_at_ns` も同じ）です。`paused` と同じ `state` にあるので、時刻を知るのに `time` のイベントは要りません。まだ止まっていない間はどちらも `null` です: シミュレーションが始まる前（`--start-paused` で、まだ時刻 0 に着いていない実行）と、上の 2 つの例外です。最初の刻みの前で保留している間（`holding` が `true`）は `0` です。止まったときに、時刻の入った `state` が続きます。`paused_at_ms` や `paused_at_ns` だけが変わったとき（ステップ実行が別の時刻で終わった）も、`state` を書きます。
 
 `pacing`:
 
@@ -282,7 +285,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | とき | 書くもの |
 |---|---|
 | 段階が変わった | 新しい段階の `state` を書きます。ふつうは `phase` のイベントの後。 |
-| コマンドが状態を変えた（一時停止、速度、標準入力やクライアントからの停止） | その変化を反映した `state` を、そのコマンドの `command` のイベントの後に書きます。何も変えないコマンドでは書きません。`pause` はすぐに効くことがあります（速度を合わせて待っているタイムステップがあるとき）。そのときは、この `state` がもう `paused` `true` と `paused_at_ms` を持っています。 |
+| コマンドが状態を変えた（一時停止、速度、標準入力やクライアントからの停止） | その変化を反映した `state` を、そのコマンドの `command` のイベントの後に書きます。`time_epoch` を増やす受理された時間のコマンドは常に `state` を書き、拒否されたコマンドと同じ速度のままの `speed` は書きません。`pause` はすぐに効くことがあります（速度を合わせて待っているタイムステップがあるとき）。そのときは、この `state` がもう `paused` `true` と `paused_at_ms`・`paused_at_ns` を持っています。 |
 | シミュレーションが止まった・動き出した、`pacing` が変わった、シグナルが停止を求めた | ランチャーが次に見たとき（シミュレーションが走っている間は 20 ms ごと）。最後の `time` と別の時刻で止まっているのを見つけたときは、先にその時刻の `time` のイベントを書き、そのすぐ後にこの `state`（`paused_at_ms` つき）を書きます。 |
 
 `state` はランチャーの複数のスレッドが書くので、ほかのイベントとの間の正確な位置には頼らないでください。`phase` のイベントや `time` のイベントの近くでは、そのイベントの直前に作られた `state` が 1 つ、そのイベントの後に来ることがあり、その `state` はまだそのイベントを反映していません。新しい段階の `state` が、その `phase` のイベントの直前に来ることもあります。変化を反映した `state` は必ず書かれ、最後の `state` は正しい内容です。イベントの後の最初の `state` ではなく、最新の `state` を使ってください。
@@ -300,6 +303,8 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
   "phase": "running",
   "paused": false,
   "paused_at_ms": null,
+  "paused_at_ns": null,
+  "time_epoch": 0,
   "holding": false,
   "speed": 1,
   "pacing": "on-time",
@@ -336,6 +341,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `no-control-server` | `state` の `allowed` にだけ出ます。Control Server のない実行（`--control` なし）で、Control Server のクライアントだけが送れる操作（`write`）です |
 | `outside-real-time` | 実行がシミュレーションの外につながっていて（`--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`--time-policy free` で実行を始めます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」） |
 | `out-of-range` | 引数が範囲の外です（クライアントの速度、ステップ、時刻） |
+| `epoch-mismatch` | `step` または `run_until` が `if_time_epoch` を指定し、実行の現在の `time_epoch` と一致しなかった |
 | `missing-argument` | クライアントの `run_until` に時刻がありません（標準入力では `invalid-argument`） |
 | `not-a-time-command` | 時間のコマンドの名前ではありません |
 | `invalid-command` | コマンドでない標準入力の行: JSON のオブジェクトでない、`command` がない、64 KiB を超える |
@@ -598,7 +604,7 @@ participant の `log` の終わりの側には、保証がありません。part
 {"event":"hello","seq":0,"t_ms":<t_ms>,"vehicle_sil_events":4,"vehicle_sil":"<version>","pid":<pid>,"file":"simulation.yaml","arguments":["serve","--once","simulation.yaml"],"launcher":"<launcher>"}
 {"event":"status","seq":1,"t_ms":<t_ms>,"id":null,"instance":"<launcher>","status_rev":0,"launcher_state":"unprepared","config":"simulation.yaml","eligibility":{"eligible":false,"reason":null,"message":null},"launcher_allowed":{"prepare":{"ok":true,"reason":null,"message":null,"caution":null},"run":{"ok":true,"reason":null,"message":null,"caution":null}},"active_run_id":null,"last_run_id":null,"run_state":null}
 {"event":"run_start","seq":2,"t_ms":<t_ms>,"run":"<launcher>-1","id":null}
-{"event":"status","seq":3,"t_ms":<t_ms>,"id":null,"instance":"<launcher>","status_rev":1,"launcher_state":"running","config":"simulation.yaml","eligibility":{"eligible":false,"reason":null,"message":null},"launcher_allowed":{"prepare":{"ok":false,"reason":"busy","message":"a run or prepare is under way (<launcher>-1): wait for it to finish (nothing is queued)","caution":null},"run":{"ok":false,"reason":"busy","message":"a run or prepare is under way (<launcher>-1): wait for it to finish (nothing is queued)","caution":null}},"active_run_id":"<launcher>-1","last_run_id":null,"run_state":{"rev":0,"phase":"checking","paused":false,"paused_at_ms":null,"holding":false,"speed":null,"pacing":"not-paced","stop":{"requests":0,"by":null},"scenario":false,"handed_over":false,"scenario_over_at_ms":null,"allowed":{"pause":{"ok":true,"reason":null,"message":null,"caution":null},"resume":{"ok":true,"reason":null,"message":null,"caution":null},"step":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet: step works once the simulation stands still","caution":null,"min_ms":1,"max_ms":1000000000000},"speed":{"ok":true,"reason":null,"message":null,"caution":null,"min":1e-06,"max":1e+06},"run_until":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet: run_until at a time works once the participants have been started","caution":null},"stop":{"ok":true,"reason":null,"message":null,"caution":null},"write":{"ok":false,"reason":"no-control-server","message":"this run has no control server, and only a control server's client can write a variable","caution":null}},"outside":[]}}
+{"event":"status","seq":3,"t_ms":<t_ms>,"id":null,"instance":"<launcher>","status_rev":1,"launcher_state":"running","config":"simulation.yaml","eligibility":{"eligible":false,"reason":null,"message":null},"launcher_allowed":{"prepare":{"ok":false,"reason":"busy","message":"a run or prepare is under way (<launcher>-1): wait for it to finish (nothing is queued)","caution":null},"run":{"ok":false,"reason":"busy","message":"a run or prepare is under way (<launcher>-1): wait for it to finish (nothing is queued)","caution":null}},"active_run_id":"<launcher>-1","last_run_id":null,"run_state":{"rev":0,"phase":"checking","paused":false,"paused_at_ms":null,"paused_at_ns":null,"time_epoch":0,"holding":false,"speed":null,"pacing":"not-paced","stop":{"requests":0,"by":null},"scenario":false,"handed_over":false,"scenario_over_at_ms":null,"allowed":{"pause":{"ok":true,"reason":null,"message":null,"caution":null},"resume":{"ok":true,"reason":null,"message":null,"caution":null},"step":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet: step works once the simulation stands still","caution":null,"min_ms":1,"max_ms":1000000000000},"speed":{"ok":true,"reason":null,"message":null,"caution":null,"min":1e-06,"max":1e+06},"run_until":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet: run_until at a time works once the participants have been started","caution":null},"stop":{"ok":true,"reason":null,"message":null,"caution":null},"write":{"ok":false,"reason":"no-control-server","message":"this run has no control server, and only a control server's client can write a variable","caution":null}},"outside":[]}}
 {"event":"phase","seq":4,"t_ms":<t_ms>,"run":"<launcher>-1","phase":"checking"}
 {"event":"check","seq":5,"t_ms":<t_ms>,"run":"<launcher>-1","check":{"vehicle_sil_check":2,"vehicle_sil":"<version>","file":"simulation.yaml","result":"passed","strict":false,"errors":0,"warnings":1,"notes":1,"stop_at_ms":1000,"time_step_ms":10,"start_timeout_ms":30000,"stop_timeout_ms":10000,"registry_uri":null,"commands":null,"participants":[{"name":"Engine","line":11,"command":["engine/vehicle_sil_engine_ecu"],"describe":true,"required":true,"enabled":true,"manual":false,"role":"ecu","step_ms":10,"status":"described","reported":{"vehicle_sil":"<version>","name":"Engine","step_ns":10000000,"networks":[{"name":"J1939_CAN","kind":"can","use":"j1939","nodes":[{"address":0,"j1939_name":"0x00000000FE000001","arbitrary_address_capable":false}],"mac":null,"controller":"J1939_CAN"}]},"variables":[{"name":"ecu.connected","type":"bool","causality":"input","unit":"","min":null,"max":null,"step":null,"description":"on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on","initial":true,"items":[],"builtin":true},{"name":"engine.throttle","type":"real","causality":"input","unit":"%","min":0,"max":100,"step":null,"description":"accelerator pedal position","initial":20,"items":[],"builtin":false},{"name":"engine.speed","type":"integer","causality":"output","unit":"rpm","min":null,"max":null,"step":null,"description":"","initial":0,"items":[],"builtin":false},{"name":"ecu.bus.J1939_CAN.connected","type":"bool","causality":"input","unit":"","min":null,"max":null,"step":null,"description":"connected to bus J1939_CAN; false: blocks TX and RX on this bus","initial":true,"items":[],"builtin":true},{"name":"ecu.bus.J1939_CAN.tx","type":"bool","causality":"input","unit":"","min":null,"max":null,"step":null,"description":"transmit gate on bus J1939_CAN; false: blocks TX on this bus","initial":true,"items":[],"builtin":true},{"name":"ecu.bus.J1939_CAN.rx","type":"bool","causality":"input","unit":"","min":null,"max":null,"step":null,"description":"receive gate on bus J1939_CAN; false: blocks RX on this bus","initial":true,"items":[],"builtin":true}],"network_map":null,"j1939_nodes":null,"control":{"transport":"silkit","wire_version":2,"wire_revision":1}},{"name":"Dashboard","line":14,"command":["dashboard/vehicle_sil_dashboard_ecu"],"describe":true,"required":true,"enabled":false,"manual":false,"role":"ecu","step_ms":5,"status":"disabled","reported":null,"variables":null,"network_map":null,"j1939_nodes":null,"control":null}],"networks":[{"name":"J1939_CAN","kind":"can","line":8,"participants":["Engine"],"codecs":[],"outside":null}],"time_lock":{"locked":false,"because":[]},"findings":[{"severity":"warning","code":"single-participant","file":"simulation.yaml","line":8,"participant":null,"network":"J1939_CAN","message":"network 'J1939_CAN': only Engine is on it, so what it sends there reaches no one: add the other participants of this network, or remove it; if it talks only to equipment outside, connect it outside to run it (external says what passes)","detail":null},{"severity":"note","code":"participant-disabled","file":"simulation.yaml","line":14,"participant":"Dashboard","network":null,"message":"participant 'Dashboard': disabled (enabled: false, or --disable): it is neither checked nor started, and the other findings are about the simulation without it","detail":null}],"file_sha256":"0be5487a0a140ce1594c6a67f6f8a4971f4a8af63b8a46a0efb5cf5ec7b0ded1","hot_eligibility":{"eligible":true,"reason":null,"message":null}}}
 {"event":"participant","seq":6,"t_ms":<t_ms>,"run":"<launcher>-1","name":"Dashboard","state":"disabled"}
@@ -634,8 +640,8 @@ participant の `log` の終わりの側には、保証がありません。part
 | `{"command":"stop"}` | 順に止めます（1 回目の Ctrl+C と同じ）。 |
 | `{"command":"pause"}` | 一時停止します。 |
 | `{"command":"resume"}` | 一時停止をやめて進みます。 |
-| `{"command":"step","ms":<ms>}` | 一時停止している間だけ: 仮想時間を `<ms>`（1 以上 10^12 以下の整数）だけ進めて、また止まります。 |
-| `{"command":"run_until","at_ms":<ms>}` | 進み続けて、仮想時刻 `<ms>`（0 以上 10^12 以下の整数。タイムステップの倍数に切り上げます）で一時停止します。[Control API](control-api.md) の `RunUntil` と同じで、`--control` は要りません。 |
+| `{"command":"step","ms":<ms>}` | 一時停止している間だけ: 仮想時間を `<ms>`（1 以上 10^12 以下の整数）だけ進めて、また止まります。任意の `"if_time_epoch":<epoch>`（0 以上の整数）で `state.time_epoch == <epoch>` を要求し、不一致時は `epoch-mismatch` で拒否します。 |
+| `{"command":"run_until","at_ms":<ms>}` | 進み続けて、仮想時刻 `<ms>`（0 以上 10^12 以下の整数。タイムステップの倍数に切り上げます）で一時停止します。[Control API](control-api.md) の `RunUntil` と同じで、`--control` は要りません。任意の `"if_time_epoch":<epoch>`（0 以上の整数）で `state.time_epoch == <epoch>` を要求し、不一致時は `epoch-mismatch` で拒否します。 |
 | `{"command":"speed","value":<速度>}` | 速度を変えます（`<速度>` は数か `"max"`。`run --speed` と同じ範囲）。 |
 | `{"command":"run_scenario",...}` | `--allow-scenarios`（`allow_scenarios: true`）で開始した実行の自由実行中に動的シナリオを実行します。`"scenario"`（設定ファイルのディレクトリ基準の相対パスまたは絶対パス）か `"yaml"`（インライン YAML 文字列）のどちらか一方と、任意の `"case"`・`"params"`・`"cli_params"`・`"files_beside"` を指定します。 |
 | 上のどれかに `"id":<id>` を付けたもの | 同じです。`<id>`（0 以上 2^53 以下の整数）が、その行の `command` のイベントの `id`（`run_scenario` では `scenario_start` の `id` にも）に返ります。 |
@@ -663,7 +669,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | それ以外 | JSON のオブジェクトでない、`command` がない、知らないコマンド、そのコマンドにないキー、`id` が 0 以上 2^53 以下の整数でない、64 KiB を超える行がこれに当たります。 |
 | それ以外 | `serve [--once]` なら `command` のイベント（`accepted: false`、`message`、`reason`）を、`run --stdin-commands` なら標準エラーに 1 行を書きます。 |
 
-オブジェクトの知らないキーは `invalid-argument` で拒否します（`pause` に付けた `at_ms`（時刻で止めるには `run_until` を使います）や、`run --stdin-commands` に書いた `serve` 専用の `"run"`・`"force"` を含みます）。`run --stdin-commands` ではイベントストリームなしでコマンドを受け付けて実行します。
+オブジェクトの知らないキーは `invalid-argument` で拒否します（`step`・`run_until` 以外に付けた `if_time_epoch`、`pause` に付けた `at_ms`（時刻で止めるには `run_until` を使います）や、`run --stdin-commands` に書いた `serve` 専用の `"run"`・`"force"` を含みます）。`run --stdin-commands` ではイベントストリームなしでコマンドを受け付けて実行します。
 
 ### 時間のコマンドを受け付ける条件
 

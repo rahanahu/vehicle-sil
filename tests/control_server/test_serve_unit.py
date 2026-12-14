@@ -2252,6 +2252,21 @@ class ServeUnitTest(unittest.TestCase):
         self.assertTrue(set(pkg.__all__) <= set(names))
         self.assertIn("Control", names)
 
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(_PYTHON_DIR)
+        code = (
+            "import sys, vehicle_sil_control as c; "
+            "from vehicle_sil_control import SimTime, check_config, Launch, Serve, Timeline, diff_timelines, can_log; "
+            "names = dir(c); "
+            "assert names == sorted(names); "
+            "assert set(c.__all__) <= set(names); "
+            "assert 'Control' in names; "
+            "assert not any(m.startswith(('grpc', 'google.protobuf')) for m in sys.modules); "
+            "assert 'vehicle_sil_control.client' not in sys.modules"
+        )
+        proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_wait_for_event_message_spacing_with_and_without_keys(self) -> None:
         # 1. RunHandle.wait_for_event: ended run and timeout, both with and without keys.
         def ended_handler(proc: _FakeProcess, cmd: dict) -> None:

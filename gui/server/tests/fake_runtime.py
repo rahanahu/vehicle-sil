@@ -114,6 +114,7 @@ _RUN_STATE_KEYS = frozenset({
     "rev", "phase", "paused", "paused_at_ms", "holding", "speed", "pacing",
     "stop", "scenario", "handed_over", "scenario_over_at_ms", "allowed", "outside",
 })
+_RUN_STATE_OPTIONAL_KEYS = frozenset({"paused_at_ns", "time_epoch"})
 _RUN_ALLOWED_RANGE_KEYS: dict[str, tuple[tuple[str, str], bool]] = {
     "step": (("min_ms", "max_ms"), True),
     "speed": (("min", "max"), False),
@@ -174,11 +175,15 @@ def _validate_run_state(rs: object, *, envelope: bool = False) -> None:
     expected_keys = _RUN_STATE_KEYS | ({"event", "seq", "t_ms", "run"} if envelope else set())
     if envelope and "t_ms" not in rs:
         expected_keys = expected_keys - {"t_ms"}
-    assert set(rs.keys()) == expected_keys, rs
+    assert expected_keys <= set(rs.keys()) <= expected_keys | _RUN_STATE_OPTIONAL_KEYS, rs
     assert type(rs["rev"]) is int and rs["rev"] >= 0, rs
     assert rs["phase"] in _RUN_PHASES, rs
     assert isinstance(rs["paused"], bool), rs
     assert rs["paused_at_ms"] is None or type(rs["paused_at_ms"]) is int, rs
+    if "paused_at_ns" in rs:
+        assert rs["paused_at_ns"] is None or type(rs["paused_at_ns"]) is int, rs
+    if "time_epoch" in rs:
+        assert type(rs["time_epoch"]) is int and rs["time_epoch"] >= 0, rs
     assert isinstance(rs["holding"], bool), rs
     speed = rs["speed"]
     assert speed is None or speed == "max" or type(speed) in (int, float), rs
@@ -292,7 +297,7 @@ def validate_events_v4_event(ev: dict) -> None:
         assert ev["id"] is None or type(ev["id"]) is int, ev
     elif kind == "command":
         required = envelope | {"command", "source", "accepted", "message", "reason", "id"}
-        optional = {"run", "ms", "at_ms", "asked_run"}
+        optional = {"run", "ms", "at_ms", "asked_run", "time_epoch"}
         assert required <= set(ev.keys()) <= required | optional, ev
         assert ev["command"] is None or isinstance(ev["command"], str), ev
         assert isinstance(ev["source"], str) and ev["source"], ev
@@ -310,6 +315,8 @@ def validate_events_v4_event(ev: dict) -> None:
             assert type(ev["at_ms"]) is int, ev
         if "asked_run" in ev:
             assert ev["asked_run"] is None or isinstance(ev["asked_run"], str), ev
+        if "time_epoch" in ev:
+            assert type(ev["time_epoch"]) is int and ev["time_epoch"] >= 0, ev
     elif kind == "state":
         assert isinstance(ev.get("run"), str) and ev["run"], ev
         _validate_run_state(ev, envelope=True)

@@ -813,6 +813,11 @@ public:
                 out->set_incarnation(v.incarnation);
                 out->set_connected(v.connected);
                 out->set_virtual_time(v.virtual_time);
+                out->set_settled(consistent && (!time.running || peer_settled_at(v, time.now)));
+                for (const auto av : v.availability)
+                {
+                    out->add_availability(detail::to_proto(av));
+                }
                 if ((v.connected || include_ended) && v.snapshot)
                 {
                     detail::to_proto(*v.snapshot, *out->mutable_snapshot());

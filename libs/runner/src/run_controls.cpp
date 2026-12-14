@@ -91,6 +91,8 @@ RunState RunControls::compose(const TimeFacts& facts) const
     out.phase = phase_.load();
     out.paused = facts.standing;
     out.paused_at_ms = facts.standing ? facts.standing_at_ms : std::nullopt;
+    out.paused_at_ns = facts.standing ? facts.standing_at_ns : std::nullopt;
+    out.time_epoch = facts.time_epoch;
     out.holding = facts.holding;
     out.speed = facts.speed;
     // Something to keep up with: the simulation runs and goes, at a speed that is a number. What
@@ -138,6 +140,10 @@ void RunControls::tell(const TimeFacts& facts)
         told_ = std::move(now);
         if (on_state_)
         {
+            if (told_.paused && told_.paused_at_ns.has_value() && before_paused_state_)
+            {
+                before_paused_state_();
+            }
             on_state_(told_);
         }
     }
@@ -158,6 +164,11 @@ void RunControls::set_outside(std::vector<RunState::Outside> outside)
 void RunControls::set_stop_wake(std::function<void()> wake)
 {
     time_.look([this, &wake](const TimeFacts&) { on_stop_wake_ = std::move(wake); });
+}
+
+void RunControls::set_before_paused_state(std::function<void()> hook)
+{
+    time_.look([this, &hook](const TimeFacts&) { before_paused_state_ = std::move(hook); });
 }
 
 void RunControls::publish()

@@ -677,6 +677,8 @@ TEST_CASE(a_state_event_has_the_state_and_what_is_allowed_with_the_ranges)
     s.phase = Phase::Running;
     s.paused = true;
     s.paused_at_ms = 120;
+    s.paused_at_ns = 120'000'000;
+    s.time_epoch = 4;
     s.holding = true;
     s.speed = std::optional<double>(0.5);
     s.pacing = Pacing::Late;
@@ -697,10 +699,10 @@ TEST_CASE(a_state_event_has_the_state_and_what_is_allowed_with_the_ranges)
     const std::vector<std::string> lines = sink.lines();
     CHECK_EQ(lines.size(), std::size_t{3});
     check_text(lines.at(0),
-               R"({"event":"state","seq":0,"t_ms":7,"rev":1,"phase":"checking","paused":false,"paused_at_ms":null,"holding":false,"speed":null,"pacing":"not-paced","stop":{"requests":0,"by":null},"scenario":false,"handed_over":false,"scenario_over_at_ms":null,"allowed":{"pause":{"ok":true,"reason":null,"message":null,"caution":null},"resume":{"ok":true,"reason":null,"message":null,"caution":null},"step":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet","caution":null,"min_ms":1,"max_ms":1000000000000},"speed":{"ok":true,"reason":null,"message":null,"caution":null,"min":1e-06,"max":1e+06},"run_until":{"ok":true,"reason":null,"message":null,"caution":null},"stop":{"ok":true,"reason":null,"message":null,"caution":null},"write":{"ok":true,"reason":null,"message":null,"caution":null}},"outside":[]})");
+               R"({"event":"state","seq":0,"t_ms":7,"rev":1,"phase":"checking","paused":false,"paused_at_ms":null,"paused_at_ns":null,"time_epoch":0,"holding":false,"speed":null,"pacing":"not-paced","stop":{"requests":0,"by":null},"scenario":false,"handed_over":false,"scenario_over_at_ms":null,"allowed":{"pause":{"ok":true,"reason":null,"message":null,"caution":null},"resume":{"ok":true,"reason":null,"message":null,"caution":null},"step":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet","caution":null,"min_ms":1,"max_ms":1000000000000},"speed":{"ok":true,"reason":null,"message":null,"caution":null,"min":1e-06,"max":1e+06},"run_until":{"ok":true,"reason":null,"message":null,"caution":null},"stop":{"ok":true,"reason":null,"message":null,"caution":null},"write":{"ok":true,"reason":null,"message":null,"caution":null}},"outside":[]})");
     check_text(lines.at(1),
-               R"({"event":"state","seq":1,"t_ms":7,"rev":2,"phase":"running","paused":true,"paused_at_ms":120,"holding":true,"speed":0.5,"pacing":"late","stop":{"requests":2,"by":"SIGINT"},"scenario":true,"handed_over":false,"scenario_over_at_ms":null,"allowed":{"pause":{"ok":true,"reason":null,"message":null,"caution":{"code":"some-code","message":"a caution"}},"resume":{"ok":true,"reason":null,"message":null,"caution":null},"step":{"ok":true,"reason":null,"message":null,"caution":null,"min_ms":1,"max_ms":1000000000000},"speed":{"ok":true,"reason":null,"message":null,"caution":null,"min":1,"max":1},"run_until":{"ok":true,"reason":null,"message":null,"caution":null},"stop":{"ok":true,"reason":null,"message":null,"caution":null},"write":{"ok":false,"reason":"scenario-running","message":"why \"not\"","caution":null}},"outside":[]})");
-    CHECK(lines.at(2).find(R"("rev":3,"phase":"running","paused":true,"paused_at_ms":120,"holding":true,"speed":"max","pacing":"on-time",)") !=
+               R"({"event":"state","seq":1,"t_ms":7,"rev":2,"phase":"running","paused":true,"paused_at_ms":120,"paused_at_ns":120000000,"time_epoch":4,"holding":true,"speed":0.5,"pacing":"late","stop":{"requests":2,"by":"SIGINT"},"scenario":true,"handed_over":false,"scenario_over_at_ms":null,"allowed":{"pause":{"ok":true,"reason":null,"message":null,"caution":{"code":"some-code","message":"a caution"}},"resume":{"ok":true,"reason":null,"message":null,"caution":null},"step":{"ok":true,"reason":null,"message":null,"caution":null,"min_ms":1,"max_ms":1000000000000},"speed":{"ok":true,"reason":null,"message":null,"caution":null,"min":1,"max":1},"run_until":{"ok":true,"reason":null,"message":null,"caution":null},"stop":{"ok":true,"reason":null,"message":null,"caution":null},"write":{"ok":false,"reason":"scenario-running","message":"why \"not\"","caution":null}},"outside":[]})");
+    CHECK(lines.at(2).find(R"("rev":3,"phase":"running","paused":true,"paused_at_ms":120,"paused_at_ns":120000000,"time_epoch":4,"holding":true,"speed":"max","pacing":"on-time",)") !=
           std::string::npos);
 }
 
@@ -1083,8 +1085,8 @@ TEST_CASE(a_command_may_carry_the_senders_number_which_comes_back_in_its_event)
     e.command(*parse_command(R"({"command":"jump","id":43})"), "stdin");
     e.command(*parse_command("x"), "stdin");
     CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
-    check_text(shape(sink.lines()), R"(command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":41}
-command "command":"step","source":"stdin","accepted":false,"message":"the simulation has not been set up yet: step works once the simulation stands still","reason":"not-set-up","id":42}
+    check_text(shape(sink.lines()), R"(command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":41,"time_epoch":1}
+command "command":"step","source":"stdin","accepted":false,"message":"the simulation has not been set up yet: step works once the simulation stands still","reason":"not-set-up","id":42,"time_epoch":1}
 command "command":"jump","source":"stdin","accepted":false,"message":"unknown command 'jump': the commands are stop, pause, resume, step, run_until, speed and run_scenario","reason":"unknown-command","id":43}
 command "command":null,"source":"stdin","accepted":false,"message":"the line is not a JSON object: write one JSON object per line, such as {\"command\":\"stop\"}","reason":"invalid-command","id":null}
 )");
@@ -1167,11 +1169,11 @@ TEST_CASE(time_commands_before_the_simulation_are_kept_and_after_it_refused)
                              "of the run until the simulation ends");
     CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     check_text(shape(sink.lines()),
-               R"(command "command":"speed","source":"stdin","accepted":true,"message":null,"reason":null,"id":null}
-command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":null}
-command "command":"step","source":"stdin","accepted":false,"message":"the simulation has not been set up yet: step works once the simulation stands still","reason":"not-set-up","id":null}
-command "command":"resume","source":"stdin","accepted":true,"message":null,"reason":null,"id":null}
-command "command":"pause","source":"stdin","accepted":false,"message":"the simulation is not running (it is over, or it did not start): pause works from the start of the run until the simulation ends","reason":"not-running","id":null}
+               R"(command "command":"speed","source":"stdin","accepted":true,"message":null,"reason":null,"id":null,"time_epoch":0}
+command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":null,"time_epoch":1}
+command "command":"step","source":"stdin","accepted":false,"message":"the simulation has not been set up yet: step works once the simulation stands still","reason":"not-set-up","id":null,"time_epoch":1}
+command "command":"resume","source":"stdin","accepted":true,"message":null,"reason":null,"id":null,"time_epoch":2}
+command "command":"pause","source":"stdin","accepted":false,"message":"the simulation is not running (it is over, or it did not start): pause works from the start of the run until the simulation ends","reason":"not-running","id":null,"time_epoch":3}
 )");
     // Without events: only the answer.
     TimeCommands quiet(true);
@@ -1261,14 +1263,14 @@ TEST_CASE(an_accepted_step_says_where_it_ends_in_its_command_event)
     commands.detach();
     CHECK(events.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     const std::string refused = R"x(,"accepted":false,"message":"step works while the simulation is paused: pause it first","reason":"not-paused")x";
-    check_text(shape(sink.lines()), R"(command "command":"step","source":"stdin")" + refused + R"(,"id":1}
-command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":null}
-command "command":"step","source":"stdin","accepted":true,"message":null,"reason":null,"ms":20,"at_ms":20,"id":2}
-command "command":"step","source":"control_server","accepted":true,"message":null,"reason":null,"ms":30,"at_ms":50,"id":3}
-command "command":"run_until","source":"stdin","accepted":true,"message":null,"reason":null,"at_ms":200,"id":null}
-command "command":"step","source":"stdin","accepted":true,"message":null,"reason":null,"ms":10,"at_ms":210,"id":null}
-command "command":"resume","source":"stdin","accepted":true,"message":null,"reason":null,"id":null}
-command "command":"step","source":"stdin")" + refused + R"(,"id":null}
+    check_text(shape(sink.lines()), R"(command "command":"step","source":"stdin")" + refused + R"(,"id":1,"time_epoch":0}
+command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":null,"time_epoch":1}
+command "command":"step","source":"stdin","accepted":true,"message":null,"reason":null,"ms":20,"at_ms":20,"id":2,"time_epoch":2}
+command "command":"step","source":"control_server","accepted":true,"message":null,"reason":null,"ms":30,"at_ms":50,"id":3,"time_epoch":3}
+command "command":"run_until","source":"stdin","accepted":true,"message":null,"reason":null,"at_ms":200,"id":null,"time_epoch":4}
+command "command":"step","source":"stdin","accepted":true,"message":null,"reason":null,"ms":10,"at_ms":210,"id":null,"time_epoch":5}
+command "command":"resume","source":"stdin","accepted":true,"message":null,"reason":null,"id":null,"time_epoch":6}
+command "command":"step","source":"stdin")" + refused + R"(,"id":null,"time_epoch":6}
 )");
 }
 
@@ -1461,13 +1463,13 @@ TEST_CASE(time_commands_of_a_control_server_run_until_and_pause_at_a_time_and_ar
     commands.detach();
     CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     check_text(shape(sink.lines()),
-               R"(command "command":"run_until","source":"control_server","accepted":false,"message":"the simulation has not been set up yet: run_until at a time works once the participants have been started","reason":"not-set-up","id":null}
-command "command":"run_until","source":"control_server","accepted":true,"message":null,"reason":null,"at_ms":30,"id":null}
-command "command":"step","source":"control_server","accepted":true,"message":null,"reason":null,"ms":10,"at_ms":40,"id":null}
-command "command":"pause","source":"control_server","accepted":true,"message":null,"reason":null,"at_ms":110,"id":null}
-command "command":"speed","source":"control_server","accepted":false,"message":"the speed must be from 0.000001 to 1000000 simulation seconds per wall-clock second, or max","reason":"out-of-range","id":null}
-command "command":"step","source":"control_server","accepted":false,"message":"step needs a time from 1 to 1000000000000 ms","reason":"out-of-range","id":null}
-command "command":"pause","source":"control_server","accepted":false,"message":"pause at a time needs a time from 0 to 1000000000000 ms","reason":"out-of-range","id":null}
+               R"(command "command":"run_until","source":"control_server","accepted":false,"message":"the simulation has not been set up yet: run_until at a time works once the participants have been started","reason":"not-set-up","id":null,"time_epoch":0}
+command "command":"run_until","source":"control_server","accepted":true,"message":null,"reason":null,"at_ms":30,"id":null,"time_epoch":1}
+command "command":"step","source":"control_server","accepted":true,"message":null,"reason":null,"ms":10,"at_ms":40,"id":null,"time_epoch":2}
+command "command":"pause","source":"control_server","accepted":true,"message":null,"reason":null,"at_ms":110,"id":null,"time_epoch":3}
+command "command":"speed","source":"control_server","accepted":false,"message":"the speed must be from 0.000001 to 1000000 simulation seconds per wall-clock second, or max","reason":"out-of-range","id":null,"time_epoch":3}
+command "command":"step","source":"control_server","accepted":false,"message":"step needs a time from 1 to 1000000000000 ms","reason":"out-of-range","id":null,"time_epoch":3}
+command "command":"pause","source":"control_server","accepted":false,"message":"pause at a time needs a time from 0 to 1000000000000 ms","reason":"out-of-range","id":null,"time_epoch":3}
 )");
 }
 
@@ -2673,4 +2675,116 @@ TEST_CASE(construction_waits_for_writer_and_watch_threads_to_start)
         CHECK_EQ(sink.wait_closed().size(), std::size_t{1});
         CHECK(stream.shutdown());
     }
+}
+
+TEST_CASE(if_time_epoch_is_parsed_for_step_and_run_until_and_command_time_epoch_omits_outside_run)
+{
+    // 1. Valid non-negative integers in both single_run (parse_command) and serve (parse_serve_command).
+    for (const bool serve : {false, true})
+    {
+        const auto parse_any = [serve](std::string_view line) -> Command {
+            if (serve)
+            {
+                return parse_serve_command(line)->command;
+            }
+            return *parse_command(line);
+        };
+        const Command s0 = parse_any(R"({"command":"step","ms":10,"if_time_epoch":0,"id":1})");
+        CHECK(s0.accepted);
+        CHECK(s0.ms == std::optional<std::int64_t>(10));
+        CHECK(s0.if_time_epoch == std::optional<std::uint64_t>(0));
+        CHECK(s0.id == std::optional<std::int64_t>(1));
+
+        const Command s42 = parse_any(R"({"command":"step","ms":25,"if_time_epoch":42})");
+        CHECK(s42.accepted);
+        CHECK(s42.if_time_epoch == std::optional<std::uint64_t>(42));
+
+        const Command ru0 = parse_any(R"({"command":"run_until","at_ms":100,"if_time_epoch":0})");
+        CHECK(ru0.accepted);
+        CHECK(ru0.at_ms == std::optional<std::int64_t>(100));
+        CHECK(ru0.if_time_epoch == std::optional<std::uint64_t>(0));
+
+        const Command ru9 = parse_any(R"({"command":"run_until","at_ms":200,"if_time_epoch":9,"id":2})");
+        CHECK(ru9.accepted);
+        CHECK(ru9.if_time_epoch == std::optional<std::uint64_t>(9));
+
+        const Command omitted = parse_any(R"({"command":"step","ms":10})");
+        CHECK(omitted.accepted);
+        CHECK(!omitted.if_time_epoch.has_value());
+
+        // Invalid if_time_epoch values on step / run_until are refused with invalid-argument.
+        for (const char* bad : {
+                 R"({"command":"step","ms":10,"if_time_epoch":-1})",
+                 R"({"command":"step","ms":10,"if_time_epoch":1.5})",
+                 R"({"command":"step","ms":10,"if_time_epoch":"3"})",
+                 R"({"command":"step","ms":10,"if_time_epoch":true})",
+                 R"({"command":"step","ms":10,"if_time_epoch":null})",
+                 R"({"command":"step","ms":10,"if_time_epoch":[1]})",
+                 R"({"command":"run_until","at_ms":10,"if_time_epoch":-1})",
+                 R"({"command":"run_until","at_ms":10,"if_time_epoch":2.5})",
+                 R"({"command":"run_until","at_ms":10,"if_time_epoch":"0"})",
+                 R"({"command":"run_until","at_ms":10,"if_time_epoch":false})",
+                 R"({"command":"run_until","at_ms":10,"if_time_epoch":null})",
+             })
+        {
+            const Command c = parse_any(bad);
+            CHECK(!c.accepted);
+            check_text(c.reason, "invalid-argument");
+        }
+
+        // Other commands reject if_time_epoch as an unknown key (invalid-argument).
+        for (const char* other : {
+                 R"({"command":"pause","if_time_epoch":1})",
+                 R"({"command":"resume","if_time_epoch":1})",
+                 R"({"command":"speed","value":1,"if_time_epoch":1})",
+                 R"({"command":"stop","if_time_epoch":1})",
+             })
+        {
+            const Command c = parse_any(other);
+            CHECK(!c.accepted);
+            check_text(c.reason, "invalid-argument");
+        }
+    }
+
+    // serve mode also accepts "run" alongside "if_time_epoch".
+    const auto srv_step = parse_serve_command(R"({"command":"step","run":"r-1","ms":10,"if_time_epoch":7})");
+    CHECK(srv_step && srv_step->command.accepted);
+    CHECK(srv_step->run == std::optional<std::string>("r-1"));
+    CHECK(srv_step->command.if_time_epoch == std::optional<std::uint64_t>(7));
+
+    // 2. EventStream::status() run_state includes paused_at_ns and time_epoch;
+    //    EventStream::refused() omits "time_epoch" key completely (OmitOnly compatibility).
+    Sink sink;
+    EventStream& e = sink.start();
+    ExecutionStatus st;
+    st.instance = "inst-1";
+    st.status_rev = 2;
+    st.launcher_state = LauncherState::Running;
+    RunState rs;
+    rs.rev = 5;
+    rs.phase = Phase::Running;
+    rs.paused = true;
+    rs.paused_at_ms = 25;
+    rs.paused_at_ns = 25'000'000;
+    rs.time_epoch = 6;
+    st.run_state = rs;
+    e.status(st, 10);
+
+    Command out_of_run = Command::refused("run-changed", "wrong run", "step", 11);
+    CHECK(!out_of_run.time_epoch.has_value());
+    e.refused(out_of_run, "stdin", std::string("old-run"));
+
+    Command in_run = Command::make("step", 12);
+    in_run.ms = 10;
+    in_run.at_ms = 35;
+    in_run.time_epoch = 7;
+    e.command(in_run, "stdin");
+
+    CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
+    const std::vector<std::string> lines = sink.lines();
+    CHECK_EQ(lines.size(), std::size_t{3});
+    CHECK(lines[0].find(R"("paused_at_ms":25,"paused_at_ns":25000000,"time_epoch":6,)") != std::string::npos);
+    CHECK(lines[1].find(R"("reason":"run-changed","id":11,"asked_run":"old-run")") != std::string::npos);
+    CHECK(lines[1].find("time_epoch") == std::string::npos);
+    CHECK(lines[2].find(R"("ms":10,"at_ms":35,"id":12,"time_epoch":7})") != std::string::npos);
 }

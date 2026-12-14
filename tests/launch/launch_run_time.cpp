@@ -277,7 +277,7 @@ void run_until_stdin(const Options& o)
     live.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"run_until\":{\"ok\":true,\"reason\":null,"});
     live.write("{\"command\":\"run_until\",\"at_ms\":95,\"id\":5}\n");
     live.wait_for({"\"command\":\"run_until\"", "\"source\":\"stdin\"", "\"accepted\":true,\"message\":null,\"reason\":null,"
-                   "\"at_ms\":100,\"id\":5}"});
+                   "\"at_ms\":100,\"id\":5,\"time_epoch\":"});
     live.wait_standing(100);
     std::this_thread::sleep_for(300ms);
     require(events_with(live.lines(), {"\"sim_ms\":110,"}).empty(), "it stands still at 100 ms");
@@ -285,9 +285,9 @@ void run_until_stdin(const Options& o)
     // moves. The same time as it stands at is no mistake: nothing to do.
     live.write("{\"command\":\"run_until\",\"at_ms\":50,\"id\":7}\n");
     live.wait_for({"\"command\":\"run_until\"", "\"accepted\":false", "run_until 50 ms is before the current time 100 ms",
-                   "\"reason\":\"out-of-range\",\"id\":7}"});
+                   "\"reason\":\"out-of-range\",\"id\":7,\"time_epoch\":"});
     live.write("{\"command\":\"run_until\",\"at_ms\":100,\"id\":8}\n");
-    live.wait_for({"\"command\":\"run_until\"", "\"accepted\":true,\"message\":null,\"reason\":null,\"at_ms\":100,\"id\":8}"});
+    live.wait_for({"\"command\":\"run_until\"", "\"accepted\":true,\"message\":null,\"reason\":null,\"at_ms\":100,\"id\":8,\"time_epoch\":"});
     std::this_thread::sleep_for(300ms);
     require(events_with(live.lines(), {"\"sim_ms\":110,"}).empty(), "a time that has passed moves nothing");
     live.write("{\"command\":\"run_until\",\"id\":6}\n");
@@ -307,7 +307,7 @@ void run_until_stdin(const Options& o)
         Live run(o, fast, {"serve", "--once", "--stdin-commands", "sim.yaml"});
         run.wait_for_count({"\"event\":\"time\""}, 2);
         run.write("{\"command\":\"run_until\",\"at_ms\":0,\"id\":3}\n");
-        const std::vector<std::string> sent{"\"command\":\"run_until\"", "\"accepted\":true,", "\"id\":3}"};
+        const std::vector<std::string> sent{"\"command\":\"run_until\"", "\"accepted\":true,", "\"id\":3,\"time_epoch\":"};
         static_cast<void>(run.wait_for(sent));
         const std::vector<std::string> standing{"\"event\":\"state\"", "\"paused\":true,\"paused_at_ms\":"};
         // (the first state after the command may be the one that does not say where yet)
@@ -359,7 +359,7 @@ void run_until_stdin(const Options& o)
         Live run(o, aborted, {"serve", "--once", "--stdin-commands", "--start-paused", "sim.yaml"});
         run.wait_standing(0);
         run.write("{\"command\":\"run_until\",\"at_ms\":1000,\"id\":8}\n");
-        run.wait_for({"\"command\":\"run_until\"", "\"accepted\":true,", "\"id\":8}"});
+        run.wait_for({"\"command\":\"run_until\"", "\"accepted\":true,", "\"id\":8,\"time_epoch\":"});
         // Detached right after the abort, while Engine lingers for 1.5 s.
         run.wait_for({"\"event\":\"state\"", "\"reason\":\"not-running\""});
         run.write("{\"command\":\"run_until\",\"at_ms\":2000,\"id\":9}\n");
@@ -404,7 +404,7 @@ void state_on_arrival(const Options& o)
     live.write("{\"command\":\"run_until\",\"at_ms\":95,\"id\":2}\n");
     stands_at(100);
     live.write("{\"command\":\"resume\",\"id\":3}\n");
-    live.wait_for({"\"command\":\"resume\"", "\"accepted\":true,", "\"id\":3}"});
+    live.wait_for({"\"command\":\"resume\"", "\"accepted\":true,", "\"id\":3,\"time_epoch\":"});
     live.write("{\"command\":\"stop\"}\n");
     const auto [status, lines] = live.finish();
     const bool gone = all_gone(dir, {"Engine.pid"}, 30s);
@@ -426,9 +426,9 @@ void state_on_arrival(const Options& o)
         return lines.size();
     };
     const auto arrival = [&](const std::string& id, std::int64_t prev_ms, std::int64_t ms, const std::string& next) {
-        const std::size_t sent = at({"\"event\":\"command\"", "\"accepted\":true,", "\"id\":" + id + "}"});
+        const std::size_t sent = at({"\"event\":\"command\"", "\"accepted\":true,", "\"id\":" + id + ",\"time_epoch\":"});
         const std::size_t time = at({"\"event\":\"time\"", "\"sim_ms\":" + std::to_string(ms) + ","}, sent);
-        const std::size_t after = at({"\"event\":\"command\"", "\"id\":" + next + "}"}, sent);
+        const std::size_t after = at({"\"event\":\"command\"", "\"id\":" + next + ",\"time_epoch\":" }, sent);
         require(sent < time && time < after && after < lines.size(),
                 "command " + id + ", the time event that stands still at " + std::to_string(ms) + " ms, command " + next + ":\n" + all);
         std::size_t prev_state = lines.size();
@@ -482,7 +482,7 @@ void state_on_arrival(const Options& o)
     // Whatever came between: the state before each next command says paused at its arrival time.
     for (const auto& [id, expected_ms] : std::vector<std::pair<std::string, std::int64_t>>{{"2", 30}, {"3", 100}})
     {
-        const std::size_t next = at({"\"event\":\"command\"", "\"id\":" + id + "}"});
+        const std::size_t next = at({"\"event\":\"command\"", "\"id\":" + id + ",\"time_epoch\":"});
         std::size_t last = lines.size();
         for (std::size_t i = 0; i < next; ++i)
         {
@@ -690,24 +690,24 @@ void pause_step(const Options& o)
     Live live(o, dir, {"serve", "--once", "--stdin-commands", "--start-paused", "sim.yaml"});
     live.wait_standing(0);
     // The state says the same, and that a step is taken now.
-    live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\",\"paused\":true,\"paused_at_ms\":0,\"holding\":false,\"speed\":\"max\","
+    live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\",\"paused\":true,\"paused_at_ms\":0,\"paused_at_ns\":0,\"time_epoch\":0,\"holding\":false,\"speed\":\"max\","
                                         "\"pacing\":\"not-paced\",\"stop\":{\"requests\":0,\"by\":null}",
                    "\"step\":{\"ok\":true,\"reason\":null,\"message\":null,\"caution\":null,\"min_ms\":1,"});
     // A step goes the time given, in whole steps of the controller (10 ms), and stands still.
     live.write("{\"command\":\"step\",\"ms\":50}\n");
     // Its event says where it will stand ("at_ms"), before it is there.
-    live.wait_for({"\"command\":\"step\"", "\"accepted\":true,\"message\":null,\"reason\":null,\"ms\":50,\"at_ms\":50,\"id\":null}"});
+    live.wait_for({"\"command\":\"step\"", "\"accepted\":true,\"message\":null,\"reason\":null,\"ms\":50,\"at_ms\":50,\"id\":null,\"time_epoch\":"});
     live.wait_standing(50);
     std::this_thread::sleep_for(300ms);
     require(events_with(live.lines(), {"\"sim_ms\":60,"}).empty(), "it stands still at 50 ms");
     // With the sender's number, which comes back.
     live.write("{\"command\":\"step\",\"ms\":15,\"id\":7}\n");
-    live.wait_for({"\"command\":\"step\"", "\"ms\":20,\"at_ms\":70,\"id\":7}"});
+    live.wait_for({"\"command\":\"step\"", "\"ms\":20,\"at_ms\":70,\"id\":7,\"time_epoch\":"});
     live.wait_standing(70);
     // Two steps at once: the second counts from where the first ends, and says so when it is taken.
     live.write("{\"command\":\"step\",\"ms\":100,\"id\":11}\n{\"command\":\"step\",\"ms\":30,\"id\":12}\n");
-    live.wait_for({"\"command\":\"step\"", "\"ms\":100,\"at_ms\":170,\"id\":11}"});
-    live.wait_for({"\"command\":\"step\"", "\"ms\":30,\"at_ms\":200,\"id\":12}"});
+    live.wait_for({"\"command\":\"step\"", "\"ms\":100,\"at_ms\":170,\"id\":11,\"time_epoch\":"});
+    live.wait_for({"\"command\":\"step\"", "\"ms\":30,\"at_ms\":200,\"id\":12,\"time_epoch\":"});
     live.wait_standing(200);
     // Running: a step is refused; the speed changes.
     live.write("{\"command\":\"resume\"}\n");
@@ -716,7 +716,7 @@ void pause_step(const Options& o)
     // A pause and a step at once, while it runs as fast as it can: the step is taken whether the
     // simulation has paused yet or not, and its "at_ms" is where it stands still after both.
     live.write("{\"command\":\"pause\",\"id\":20}\n{\"command\":\"step\",\"ms\":30,\"id\":21}\n");
-    const std::string stepped = live.wait_for({"\"command\":\"step\"", "\"accepted\":true,", "\"ms\":30,\"at_ms\":", "\"id\":21}"});
+    const std::string stepped = live.wait_for({"\"command\":\"step\"", "\"accepted\":true,", "\"ms\":30,\"at_ms\":", "\"id\":21,\"time_epoch\":"});
     const std::int64_t to = std::stoll(value_of(stepped, "at_ms"));
     require(to >= 230 && to % 10 == 0, "the step after a pause ends at a later step of the controller:\n" + stepped);
     live.wait_standing(to);
@@ -726,14 +726,14 @@ void pause_step(const Options& o)
         require(std::stoll(value_of(time, "sim_ms")) <= to, "it stands still at the step's at_ms (" + std::to_string(to) + "):\n" + time);
     }
     live.write("{\"command\":\"step\",\"ms\":10,\"id\":22}\n");
-    live.wait_for({"\"command\":\"step\"", "\"ms\":10,\"at_ms\":" + std::to_string(to + 10) + ",\"id\":22}"});
+    live.wait_for({"\"command\":\"step\"", "\"ms\":10,\"at_ms\":" + std::to_string(to + 10) + ",\"id\":22,\"time_epoch\":"});
     live.wait_standing(to + 10);
     live.write("{\"command\":\"resume\",\"id\":23}\n");
-    live.wait_for({"\"command\":\"resume\"", "\"accepted\":true,", "\"id\":23}"});
+    live.wait_for({"\"command\":\"resume\"", "\"accepted\":true,", "\"id\":23,\"time_epoch\":"});
     live.write("{\"command\":\"step\",\"ms\":10,\"id\":8}\n{\"command\":\"speed\",\"value\":1}\n");
-    live.wait_for({"\"command\":\"step\"", "\"accepted\":false", "\"reason\":\"not-paused\",\"id\":8}"});
+    live.wait_for({"\"command\":\"step\"", "\"accepted\":false", "\"reason\":\"not-paused\",\"id\":8,\"time_epoch\":"});
     // The speed set, and whether the run keeps up with it (on time, unless this computer is busy).
-    const std::string paced = live.wait_for({"\"event\":\"state\"", "\"paused\":false,\"paused_at_ms\":null,\"holding\":false,\"speed\":1,\"pacing\":\""});
+    const std::string paced = live.wait_for({"\"event\":\"state\"", "\"paused\":false,\"paused_at_ms\":null,\"paused_at_ns\":null,", "\"holding\":false,\"speed\":1,\"pacing\":\""});
     require(contains(paced, "\"pacing\":\"on-time\"") || contains(paced, "\"pacing\":\"late\""),
             "a run that goes at a speed is on time or late:\n" + paced);
     live.write("{\"command\":\"pause\"}\n");
@@ -767,9 +767,9 @@ void pause_step(const Options& o)
                             [&](const std::string& l) { return std::all_of(parts.begin(), parts.end(), [&](const std::string& p) { return contains(l, p); }); }) -
                lines.begin();
     };
-    require(at({"\"ms\":50,\"at_ms\":50,\"id\":null}"}) < at({"\"sim_ms\":50,"}), "the step comes before the time it reaches:\n" + all);
+    require(at({"\"ms\":50,\"at_ms\":50,\"id\":null,\"time_epoch\":"}) < at({"\"sim_ms\":50,"}), "the step comes before the time it reaches:\n" + all);
     require(!events_with(lines, {"\"command\":\"step\"", "\"accepted\":false,\"message\":\"step works while the simulation is "
-                                                         "paused: pause it first\",\"reason\":\"not-paused\",\"id\":8}"})
+                                                         "paused: pause it first\",\"reason\":\"not-paused\",\"id\":8,\"time_epoch\":"})
                  .empty(),
             "a step while it runs is refused:\n" + all);
     // The states: each "rev" higher than the one before; the state a command made comes after
@@ -781,7 +781,7 @@ void pause_step(const Options& o)
                 "rev goes up from state to state:\n" + states[i - 1] + "\n" + states[i]);
     }
     // (A step goes too, and is still taken: the first state that goes is the first step's.)
-    require(at({"\"ms\":50,\"at_ms\":50,\"id\":null}"}) < at({"\"event\":\"state\"", "\"phase\":\"running\",\"paused\":false,"}) &&
+    require(at({"\"ms\":50,\"at_ms\":50,\"id\":null,\"time_epoch\":"}) < at({"\"event\":\"state\"", "\"phase\":\"running\",\"paused\":false,"}) &&
                 at({"\"command\":\"resume\""}) < at({"\"event\":\"state\"", "\"step\":{\"ok\":false,\"reason\":\"not-paused\","}),
             "the step and the resume come before the states they made:\n" + all);
     require(at({"\"command\":\"speed\""}) < at({"\"event\":\"state\"", "\"speed\":1,"}),
@@ -789,7 +789,7 @@ void pause_step(const Options& o)
     require(at({"\"command\":\"stop\""}) < at({"\"event\":\"state\"", "\"stop\":{\"requests\":1,"}),
             "the stop command comes before the state with the request:\n" + all);
     require(!states.empty() &&
-                contains(states.back(), "\"phase\":\"ended\",\"paused\":false,\"paused_at_ms\":null,\"holding\":false,\"speed\":1,\"pacing\":\"not-paced\","
+                contains(states.back(), "\"phase\":\"ended\",\"paused\":false,\"paused_at_ms\":null,\"paused_at_ns\":null,") && contains(states.back(), "\"holding\":false,\"speed\":1,\"pacing\":\"not-paced\","
                                         "\"stop\":{\"requests\":1,\"by\":\"stop command\"}") &&
                 contains(states.back(), "\"pause\":{\"ok\":false,\"reason\":\"not-running\",") &&
                 contains(states.back(), "\"stop\":{\"ok\":true,\"reason\":null,"),
@@ -940,5 +940,200 @@ void time_usage(const Options& o)
         run = launch(o, {command, "--json", "--stop-at-ms", "1003", "sim.yaml"}, fixed);
         expect_code(run, 1, command + " rejects a stop off the fixed grid");
         require(contains(run.standard_output, "stop-not-on-step"), run.standard_output);
+    }
+}
+
+namespace {
+
+std::string unescape_json_text(const std::string& line, const std::string& key)
+{
+    const std::string raw = value_of(line, key);
+    std::string out;
+    for (std::size_t i = 0; i < raw.size(); ++i)
+    {
+        out += raw[i] == '\\' && i + 1 < raw.size() ? raw[++i] : raw[i];
+    }
+    return out;
+}
+
+} // namespace
+
+void pre_start_pause_and_epoch_cas(const Options& o)
+{
+    // 1. State 3: --manual participant waiting (phase: "waiting") -> pause immediately produces
+    //    state(paused: true, paused_at_ms: null, paused_at_ns: null, time_epoch: 1), and once the
+    //    manual ECU joins the simulation stops at t=0 (paused_at_ns: 0, time_epoch: 1).
+    {
+        const fs::path dir = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 3\n"
+            "registry_uri: silkit://127.0.0.1:0\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: Auto\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: Hand\n"
+            "    command: [" + ecu(o) + "]\n"
+            "    manual: true\n",
+            {{"Auto", "pid"}, {"Hand", ""}});
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"});
+        const std::string manual_ev = live.wait_for({"\"name\":\"Hand\"", "\"state\":\"manual\""});
+        live.wait_for({"\"event\":\"phase\"", "\"phase\":\"waiting\""});
+
+        live.write("{\"command\":\"pause\",\"id\":1}\n");
+        const std::string cmd = live.wait_for({"\"event\":\"command\"", "\"id\":1,"});
+        require(contains(cmd, "\"accepted\":true,") && value_of(cmd, "time_epoch") == "1",
+                "waiting pause accepted with time_epoch=1:\n" + cmd);
+
+        const std::string waiting_paused = live.wait_for(
+            {"\"event\":\"state\"", "\"phase\":\"waiting\"", "\"paused\":true,", "\"paused_at_ms\":null,",
+             "\"paused_at_ns\":null,", "\"time_epoch\":1,"});
+        require(!waiting_paused.empty(), "immediate waiting paused state");
+
+        ByHand hand(unescape_json_text(manual_ev, "command_line"), unescape_json_text(manual_ev, "working_directory"));
+        const std::string at_zero = live.wait_for(
+            {"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ms\":0,",
+             "\"paused_at_ns\":0,", "\"time_epoch\":1,"});
+        require(!at_zero.empty(), "paused at t=0 once manual ECU joins");
+
+        live.write("{\"command\":\"stop\",\"id\":2}\n");
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 0, "manual waiting pause run ends cleanly: " + code_text(status));
+        require(hand.wait(30s).has_value(), "manual ECU ended");
+        require(all_gone(dir, {"Auto.pid"}, 30s), "Auto ended");
+    }
+
+    // 2. State 8 (pre-start pause -> resume): after pausing during waiting and resuming before
+    //    the manual ECU joins, the simulation runs to stop_at_ms without pausing at t=0.
+    {
+        const fs::path dir = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 3\n"
+            "# run-option --stop-at-ms 50\n"
+            "registry_uri: silkit://127.0.0.1:0\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: Auto\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: Hand\n"
+            "    command: [" + ecu(o) + "]\n"
+            "    manual: true\n",
+            {{"Auto", "pid"}, {"Hand", ""}});
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"});
+        const std::string manual_ev = live.wait_for({"\"name\":\"Hand\"", "\"state\":\"manual\""});
+        live.wait_for({"\"event\":\"phase\"", "\"phase\":\"waiting\""});
+
+        live.write("{\"command\":\"pause\",\"id\":1}\n");
+        live.wait_for({"\"event\":\"state\"", "\"phase\":\"waiting\"", "\"paused\":true,", "\"time_epoch\":1,"});
+        live.write("{\"command\":\"resume\",\"id\":2}\n");
+        live.wait_for({"\"event\":\"state\"", "\"phase\":\"waiting\"", "\"paused\":false,", "\"time_epoch\":2,"});
+
+        ByHand hand(unescape_json_text(manual_ev, "command_line"), unescape_json_text(manual_ev, "working_directory"));
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 0 && contains(lines.back(), "\"simulation\":\"reached_stop_at\""),
+                "pre-start pause->resume reaches stop_at_ms without pausing:\n" + out_of(lines));
+        require(hand.wait(30s).has_value(), "manual ECU ended");
+        require(all_gone(dir, {"Auto.pid"}, 30s), "Auto ended");
+    }
+
+    // 3. State 7 (running unheld pause does not emit premature paused:true) and State 8
+    //    (running pause interrupted by resume immediately advances time_epoch).
+    {
+        const auto step_delay_ms = scaled_timeout(300ms).count();
+        const fs::path dir = one_ecu(o, "", "slow-ms " + std::to_string(step_delay_ms));
+        // Start paused at t=0 so begin_step(0) has definitely run (stepped_ == true) before
+        // resuming; the subsequent pause therefore hits State 7 (stepped_ == true, held_ == false)
+        // rather than racing ahead of begin_step(0) (State 5).
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "--start-paused", "--speed", "max", "sim.yaml"});
+        live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+
+        live.write("{\"command\":\"resume\",\"id\":1}\n");
+        live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":false,", "\"time_epoch\":1,"});
+
+        live.write("{\"command\":\"pause\",\"id\":2}\n");
+        const std::string pause_cmd = live.wait_for({"\"event\":\"command\"", "\"id\":2,"});
+        require(contains(pause_cmd, "\"accepted\":true,") && value_of(pause_cmd, "time_epoch") == "2",
+                "running pause accepted at epoch 2:\n" + pause_cmd);
+
+        // Wait until the gate stops at the next step with a non-null paused_at_ns.
+        const std::string settled = live.wait_for(
+            {"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"time_epoch\":2,"});
+        require(value_of(settled, "paused_at_ns") != "null" && std::stoll(value_of(settled, "paused_at_ns")) > 0,
+                "running pause must never emit paused:true with paused_at_ns:null:\n" + settled);
+        // Check EVERY running state at epoch 2: none may have paused:true with paused_at_ns:null.
+        for (const std::string& st :
+             events_with(live.lines(), {"\"event\":\"state\"", "\"phase\":\"running\"", "\"time_epoch\":2,"}))
+        {
+            if (contains(st, "\"paused\":true,"))
+            {
+                require(value_of(st, "paused_at_ns") != "null",
+                        "State 7 invariant violated: running state had paused:true with paused_at_ns:null:\n" + st);
+            }
+        }
+
+        // Resume, then send pause followed immediately by resume: time_epoch advances 3 -> 4 -> 5
+        // and the final state is paused:false at epoch 5.
+        live.write("{\"command\":\"resume\",\"id\":3}\n");
+        live.wait_for({"\"event\":\"command\"", "\"id\":3,", "\"time_epoch\":3"});
+        live.write("{\"command\":\"pause\",\"id\":4}\n{\"command\":\"resume\",\"id\":5}\n");
+        live.wait_for({"\"event\":\"command\"", "\"id\":5,", "\"accepted\":true,", "\"time_epoch\":5"});
+        live.wait_for({"\"event\":\"state\"", "\"paused\":false,", "\"time_epoch\":5,"});
+
+        live.write("{\"command\":\"stop\",\"id\":6}\n");
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 0, "state 7/8 run ended cleanly: " + code_text(status));
+    }
+
+    // 4. speed non-increment + strict +1 per step/run_until + stdin if_time_epoch CAS.
+    {
+        const fs::path dir = one_ecu(o, "", "pid");
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "--start-paused", "sim.yaml"});
+        live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,",
+                       "\"time_epoch\":0,"});
+
+        // speed does NOT increment time_epoch.
+        live.write("{\"command\":\"speed\",\"value\":2,\"id\":1}\n");
+        const std::string spd1 = live.wait_for({"\"event\":\"command\"", "\"id\":1,"});
+        require(contains(spd1, "\"accepted\":true,") && value_of(spd1, "time_epoch") == "0",
+                "speed keeps time_epoch=0:\n" + spd1);
+
+        // Wrong if_time_epoch on step is refused atomically with epoch-mismatch and does not advance time.
+        live.write("{\"command\":\"step\",\"ms\":20,\"if_time_epoch\":99,\"id\":2}\n");
+        const std::string mis1 = live.wait_for({"\"event\":\"command\"", "\"id\":2,"});
+        require(contains(mis1, "\"accepted\":false,") && contains(mis1, "\"reason\":\"epoch-mismatch\"") &&
+                    value_of(mis1, "time_epoch") == "0",
+                "stale step refused with epoch-mismatch at epoch 0:\n" + mis1);
+
+        // Matching if_time_epoch=0 succeeds (+1 -> epoch 1), mid-run speed keeps epoch 1,
+        // and arrival state has exact paused_at_ns=20000000 and time_epoch=1.
+        live.write("{\"command\":\"step\",\"ms\":20,\"if_time_epoch\":0,\"id\":3}\n"
+                   "{\"command\":\"speed\",\"value\":\"max\",\"id\":4}\n");
+        const std::string stp = live.wait_for({"\"event\":\"command\"", "\"id\":3,"});
+        require(contains(stp, "\"accepted\":true,") && value_of(stp, "time_epoch") == "1",
+                "matching step accepted at epoch 1:\n" + stp);
+        const std::string spd2 = live.wait_for({"\"event\":\"command\"", "\"id\":4,"});
+        require(contains(spd2, "\"accepted\":true,") && value_of(spd2, "time_epoch") == "1",
+                "mid-step speed keeps time_epoch=1:\n" + spd2);
+        live.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ms\":20,", "\"paused_at_ns\":20000000,",
+                       "\"time_epoch\":1,"});
+
+        // Stale if_time_epoch=0 on run_until is refused; matching if_time_epoch=1 succeeds (+1 -> epoch 2).
+        live.write("{\"command\":\"run_until\",\"at_ms\":50,\"if_time_epoch\":0,\"id\":5}\n");
+        const std::string mis2 = live.wait_for({"\"event\":\"command\"", "\"id\":5,"});
+        require(contains(mis2, "\"accepted\":false,") && contains(mis2, "\"reason\":\"epoch-mismatch\"") &&
+                    value_of(mis2, "time_epoch") == "1",
+                "stale run_until refused with epoch-mismatch:\n" + mis2);
+
+        live.write("{\"command\":\"run_until\",\"at_ms\":50,\"if_time_epoch\":1,\"id\":6}\n");
+        const std::string ru = live.wait_for({"\"event\":\"command\"", "\"id\":6,"});
+        require(contains(ru, "\"accepted\":true,") && value_of(ru, "time_epoch") == "2",
+                "matching run_until accepted at epoch 2:\n" + ru);
+        live.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ms\":50,", "\"paused_at_ns\":50000000,",
+                       "\"time_epoch\":2,"});
+
+        live.write("{\"command\":\"stop\",\"id\":7}\n");
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 0, "CAS run ended cleanly: " + code_text(status));
+        require(all_gone(dir, {"Engine.pid"}, 30s), "Engine ended");
     }
 }

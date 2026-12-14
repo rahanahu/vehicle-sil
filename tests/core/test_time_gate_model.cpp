@@ -660,3 +660,97 @@ TEST_CASE(time_gate_model_pause_for_handover_holds_guarded_step_and_rejects_ungu
     gate.end(w(12));
     CHECK(!gate.pause_for_handover(w(13)));
 }
+
+TEST_CASE(time_gate_model_stepped_and_pause_next_track_pre_start_and_running_pauses)
+{
+    // 1. Before the first step (!stepped): pause() arms pause_next without touching pause_target.
+    {
+        TimeGate gate(std::nullopt, 10ms, false);
+        TimeState s = gate.state(w(0));
+        CHECK(!s.stepped);
+        CHECK(!s.pause_next);
+        CHECK(!s.paused);
+        CHECK(!s.pause_target.has_value());
+
+        gate.pause(w(1));
+        s = gate.state(w(1));
+        CHECK(!s.stepped);
+        CHECK(s.pause_next);
+        CHECK(!s.paused);
+        CHECK(!s.pause_target.has_value());
+
+        // 2. begin_step(0) consumes pause_next, sets stepped = true and paused = true.
+        CHECK(gate.begin_step(at(0ms), 10ms, w(2)));
+        s = gate.state(w(2));
+        CHECK(s.stepped);
+        CHECK(!s.pause_next);
+        CHECK(s.paused);
+        CHECK(!s.pause_target.has_value());
+
+        // 3. Running with stepped == true and held_ == false: pause() sets pause_next = true while paused stays false.
+        gate.resume(w(3));
+        gate.released(w(3));
+        CHECK(!gate.begin_step(at(10ms), 10ms, w(4))); // as fast as possible -> not held
+        gate.pause(w(5));
+        s = gate.state(w(5));
+        CHECK(s.stepped);
+        CHECK(s.pause_next);
+        CHECK(!s.paused);
+
+        // 4. end() clears pause_next in state().
+        gate.end(w(6));
+        s = gate.state(w(7));
+        CHECK(s.stepped);
+        CHECK(!s.pause_next);
+    }
+
+    // 5. pause -> resume clears pause_next both before the first step and while running unheld.
+    {
+        TimeGate gate(std::nullopt, 10ms, false);
+        gate.pause(w(0));
+        CHECK(!gate.state(w(0)).stepped);
+        CHECK(gate.state(w(0)).pause_next);
+        gate.resume(w(1));
+        CHECK(!gate.state(w(1)).pause_next);
+        CHECK(!gate.begin_step(at(0ms), 10ms, w(2))); // does not pause at t=0
+        CHECK(gate.state(w(2)).stepped);
+        CHECK(!gate.state(w(2)).paused);
+
+        gate.pause(w(3));
+        CHECK(gate.state(w(3)).pause_next);
+        gate.resume(w(4));
+        CHECK(!gate.state(w(4)).pause_next);
+        CHECK(!gate.begin_step(at(10ms), 10ms, w(5)));
+        CHECK(!gate.state(w(5)).paused);
+    }
+
+    // 6. step_guarded tracks steps that entered begin_step() under guard_from(), stays false when
+    //    guard_from() attaches onto an already-held step, and clears on guard release or end.
+    {
+        TimeGate gate(std::nullopt, 10ms, true);
+        gate.guard_from(at(0ms), w(0));
+        CHECK(gate.begin_step(at(0ms), 10ms, w(1)));
+        CHECK(gate.guarded());
+        CHECK(gate.step_guarded());
+        CHECK(gate.state(w(1)).step_guarded);
+
+        gate.guard_from(at(0ms) + SimDuration(1), w(2));
+        CHECK(!gate.guarded());
+        CHECK(!gate.step_guarded());
+        CHECK(!gate.state(w(2)).step_guarded);
+
+        // Attaching a guard onto an already-held paused step sets guarded() without setting step_guarded().
+        gate.guard_from(at(0ms), w(3));
+        CHECK(gate.guarded());
+        CHECK(!gate.step_guarded());
+        CHECK(!gate.state(w(3)).step_guarded);
+
+        gate.guard_from(at(0ms) + SimDuration(1), w(4));
+        gate.step(10ms, w(4));
+        gate.released(w(4));
+        CHECK(gate.begin_step(at(10ms), 10ms, w(5)));
+        CHECK(gate.step_guarded());
+        gate.end(w(6));
+        CHECK(!gate.state(w(6)).step_guarded);
+    }
+}

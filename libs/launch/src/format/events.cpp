@@ -821,6 +821,10 @@ void write_command_members(Writer& w, const runner::Command& command, std::strin
     {
         w.null("id");
     }
+    if (command.time_epoch)
+    {
+        w.integer("time_epoch", static_cast<std::int64_t>(*command.time_epoch));
+    }
 }
 
 } // namespace
@@ -1345,6 +1349,15 @@ void write_run_state_members(Writer& w, const runner::RunState& state)
     {
         w.null("paused_at_ms");
     }
+    if (state.paused_at_ns)
+    {
+        w.integer("paused_at_ns", *state.paused_at_ns);
+    }
+    else
+    {
+        w.null("paused_at_ns");
+    }
+    w.integer("time_epoch", static_cast<std::int64_t>(state.time_epoch));
     w.boolean("holding", state.holding);
     if (!state.speed)
     {

@@ -134,6 +134,12 @@ struct TimeState
     /// while the next step is overdue (as fast as possible: whenever the gate holds nothing).
     /// It leaves out the start-up and the shutdown: now / running_for is the speed it ran at.
     std::chrono::nanoseconds running_for{0};
+    /// true once the controller's first step has begun (TimeGate::begin_step()).
+    bool stepped = false;
+    /// true when pause() was called while no step was held; false once ended.
+    bool pause_next = false;
+    /// true while the current step entered begin_step() under guard_from() and awaits guard release.
+    bool step_guarded = false;
 };
 
 struct SimulationControllerOptions

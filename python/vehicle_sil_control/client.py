@@ -252,6 +252,8 @@ class TimeState:
     running: bool  # started and not ended
     ended: bool = False  # ran and is over (running is False before the start too)
     time_step: Optional[SimTime] = None  # controller step size (None if unavailable or not yet attached)
+    holding: bool = False  # held before step 0 (--start-paused with control server)
+    time_epoch: int = 0  # monotonic epoch incremented on state-changing time/ownership commands
 
     @property
     def ns(self) -> int:
@@ -313,6 +315,8 @@ class PeerSnapshot:
     connected: bool
     virtual_time: bool
     values: Optional[Values] = None
+    settled: bool = False
+    availability: Tuple[Literal["unknown", "active", "inactive"], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -430,11 +434,31 @@ def _operation(o) -> Operation:
     return Operation(o.seq, targets, o.done)
 
 
+def _availability_state(value: int) -> Literal["unknown", "active", "inactive"]:
+    if value == pb.AVAILABILITY_UNKNOWN:
+        return "unknown"
+    if value == pb.AVAILABILITY_ACTIVE:
+        return "active"
+    if value == pb.AVAILABILITY_INACTIVE:
+        return "inactive"
+    return "unknown"
+
+
 def _time(t) -> TimeState:
     pause_target = SimTime(t.pause_target_ns) if t.HasField("pause_target_ns") else None
     time_step = SimTime(t.time_step_ns) if t.time_step_ns > 0 else None
-    return TimeState(t.available, SimTime(t.now_ns), t.paused, pause_target,
-                     t.speed if t.HasField("speed") else None, t.running, t.ended, time_step)
+    return TimeState(
+        t.available,
+        SimTime(t.now_ns),
+        t.paused,
+        pause_target,
+        t.speed if t.HasField("speed") else None,
+        t.running,
+        t.ended,
+        time_step,
+        bool(t.holding),
+        int(t.time_epoch),
+    )
 
 
 def _simulation(m) -> SimulationState:
@@ -826,6 +850,8 @@ class Control:
                 connected=bool(v.connected),
                 virtual_time=bool(v.virtual_time),
                 values=values.get(v.peer),
+                settled=bool(v.settled),
+                availability=tuple(_availability_state(a) for a in v.availability),
             )
             for v in reply.values
         }

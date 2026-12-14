@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "run_watch.hpp"
 
+#include "time_commands_internal.hpp"
 #include "vehicle_sil/runner/detail/run_words.hpp"
 
 #include "vehicle_sil/core/simulation_watch.hpp"
@@ -214,6 +215,7 @@ void RunWatch::emit_live_can_taken(const RunCanRecorder::Taken& taken)
 
 void RunWatch::drain_live_can()
 {
+    const std::lock_guard lock(live_can_drain_mutex_);
     if (!ctx_.plan.live_can || !can_recorder_.live_recording())
     {
         return;
@@ -238,6 +240,7 @@ void RunWatch::drain_live_can()
 
 void RunWatch::finish_live_can()
 {
+    const std::lock_guard lock(live_can_drain_mutex_);
     if (!ctx_.plan.live_can || !can_recorder_.live_recording())
     {
         return;
@@ -272,6 +275,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     // first: a write to an ECU that has just gone fails its step, and the cause is the ECU.
     bool forScenario = false;
     bool processFailed = false;
+    bool initialCheck = true;
+    std::uint64_t seenGateWake = 0;
     watch.interrupted = [this, &forScenario, &watch, &controller] {
         if (ctx_.interrupts() > 0)
         {
@@ -284,7 +289,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         forScenario = true;
         return true;
     };
-    watch.failed = [this, &controller, &processFailed] {
+    watch.failed = [this, &controller, &processFailed, &seenGateWake] {
         if (processFailed)
         {
             return true; // seen in this round already
@@ -297,13 +302,18 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         // (The time gate stands still in Running: a process that ends while the simulation is
         // paused fails the run as well.)
         const bool running = controller.runtime().state() == orch::ParticipantState::Running;
+        // Sample gate_wake_seq before note_time() so any gate stop during or after note_time()
+        // wakes the next wait cycle immediately without lost wakeups.
+        seenGateWake = TimeCommandsAccess::gate_wake_seq(ctx_.commands);
         // The events of what changed (here: the one look per poll the watch gives).
+        // Drain live CAN before note_time() so CAN frames from steps < T_ns precede the
+        // settled paused state event at T_ns.
         notes_.note_joined(controller, outcome_);
+        drain_live_can();
         notes_.note_time(controller, TimeNote::Poll);
         const auto now = now_();
         out_.outside_due(now);
         recorder_.drain();
-        drain_live_can();
         const TimeState time = controller.time_state();
         if (!running)
         {
@@ -447,6 +457,20 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         controller.runtime().wake_waiters();
         scenario_.wake_waiters();
     });
+    struct GateWakeGuard
+    {
+        TimeCommands& commands;
+        GateWakeGuard(TimeCommands& c, std::function<void()> wake) : commands(c)
+        {
+            TimeCommandsAccess::set_gate_wake(commands, std::move(wake));
+        }
+        ~GateWakeGuard() { TimeCommandsAccess::set_gate_wake(commands, {}); }
+        GateWakeGuard(const GateWakeGuard&) = delete;
+        GateWakeGuard& operator=(const GateWakeGuard&) = delete;
+    } const gateWake(ctx_.commands, [this, &controller] {
+        controller.runtime().wake_waiters();
+        scenario_.wake_waiters();
+    });
     const ScenarioWatchWait wait{
         [&controller](std::chrono::milliseconds duration) { return controller.wait_until_finished(duration); },
         [this, &completionGeneration](std::chrono::milliseconds duration) {
@@ -455,16 +479,28 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         [&controller] { return has_finished(PeerStatus{controller.runtime().state()}); },
         [] { return std::chrono::steady_clock::now(); },
     };
-    target.wait_until_finished = [this, &controller, &wait, &stopping](std::chrono::milliseconds timeout) {
+    target.wait_until_finished = [this, &controller, &wait, &stopping, &initialCheck,
+                                  &seenGateWake](std::chrono::milliseconds timeout) {
         if (stopping)
         {
             return controller.wait_until_finished(timeout);
         }
+        if (initialCheck)
+        {
+            // Perform one immediate non-blocking check after GateWakeGuard is installed so any
+            // pause or live CAN that completed during RunStart (before RunWatch::watch() entered)
+            // is observed at 0 ms without waiting for a poll interval.
+            initialCheck = false;
+            return controller.wait_until_finished(std::chrono::milliseconds(0));
+        }
         if (ctx_.scenario == nullptr)
         {
-            return controller.wait_until_finished(timeout, [this] { return ctx_.interrupts() > 0; });
+            return controller.wait_until_finished(timeout, [this, &seenGateWake] {
+                return ctx_.interrupts() > 0 ||
+                       TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake;
+            });
         }
-        if (ctx_.interrupts() > 0)
+        if (ctx_.interrupts() > 0 || TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
         {
             return controller.wait_until_finished(std::chrono::milliseconds(0));
         }

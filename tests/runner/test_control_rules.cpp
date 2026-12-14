@@ -1463,3 +1463,97 @@ TEST_CASE(control_rules_dynamic_scenario_running_refuses_writes_with_tailored_me
     CHECK(decide(s, Entry::ControlServer, Operation::Pause, "pause", nullptr).ok);
     CHECK(decide(s, Entry::Stdin, Operation::Stop, "stop", nullptr).ok);
 }
+
+TEST_CASE(control_rules_if_time_epoch_cas_refuses_mismatch_with_exact_precedence)
+{
+    for (const Entry entry : kEntries)
+    {
+        // 1. Attached + mismatch refuses step and run_until with epoch-mismatch.
+        ControlSituation attached = situation(ControlStage::Attached, true);
+        attached.time_epoch = 5;
+        attached.standing_ms = 100;
+
+        Command step = command(Operation::Step);
+        step.if_time_epoch = 4;
+        check_refused(decide_command(attached, entry, step), reason::kEpochMismatch,
+                      "the time epoch changed (expected 4, current 5): retry from the latest state");
+
+        Command until = command(Operation::RunUntil);
+        until.at_ms = 150;
+        until.if_time_epoch = 6;
+        check_refused(decide_command(attached, entry, until), reason::kEpochMismatch,
+                      "the time epoch changed (expected 6, current 5): retry from the latest state");
+
+        // 2. Exact match (or omitted if_time_epoch) is accepted.
+        step.if_time_epoch = 5;
+        CHECK(decide_command(attached, entry, step).ok);
+        until.if_time_epoch = 5;
+        CHECK(decide_command(attached, entry, until).ok);
+        step.if_time_epoch.reset();
+        CHECK(decide_command(attached, entry, step).ok);
+        until.if_time_epoch.reset();
+        CHECK(decide_command(attached, entry, until).ok);
+
+        // 3. Precedence: Detached (not-running), time_locked (outside-real-time), static argument
+        //    range/missing checks, and SettingUp (not-set-up) all win over epoch-mismatch.
+        step.if_time_epoch = 1;
+        until.if_time_epoch = 1;
+
+        ControlSituation detached = situation(ControlStage::Detached, true);
+        detached.time_epoch = 5;
+        CHECK(decide_command(detached, entry, step).reason == reason::kNotRunning);
+        CHECK(decide_command(detached, entry, until).reason == reason::kNotRunning);
+
+        ControlSituation setting_up = situation(ControlStage::SettingUp, true);
+        setting_up.time_epoch = 5;
+        CHECK(decide_command(setting_up, entry, step).reason == reason::kNotSetUp);
+        CHECK(decide_command(setting_up, entry, until).reason == reason::kNotSetUp);
+
+        ControlSituation locked = situation(ControlStage::Attached, true, false, /*locked=*/true);
+        locked.time_epoch = 5;
+        CHECK(decide_command(locked, entry, step).reason == reason::kOutsideRealTime);
+        CHECK(decide_command(locked, entry, until).reason == reason::kOutsideRealTime);
+
+        Command bad_step = step;
+        bad_step.ms = 0;
+        CHECK(decide_command(attached, entry, bad_step).reason == reason::kOutOfRange);
+
+        Command missing_until = until;
+        missing_until.at_ms.reset();
+        CHECK(decide_command(attached, entry, missing_until).reason == reason::kMissingArgument);
+
+        Command neg_until = until;
+        neg_until.at_ms = -1;
+        CHECK(decide_command(attached, entry, neg_until).reason == reason::kOutOfRange);
+
+        // 4. Precedence in Attached: stale if_time_epoch after external resume (paused=false) or
+        //    external time advance (at_ms < standing_ms) reports epoch-mismatch instead of
+        //    not-paused / out-of-range (past).
+        ControlSituation resumed = situation(ControlStage::Attached, false);
+        resumed.time_epoch = 6;
+        CHECK(decide_command(resumed, entry, step).reason == reason::kEpochMismatch);
+
+        ControlSituation advanced = situation(ControlStage::Attached, true);
+        advanced.time_epoch = 6;
+        advanced.standing_ms = 500;
+        Command stale_until = command(Operation::RunUntil);
+        stale_until.at_ms = 200; // < standing_ms
+        stale_until.if_time_epoch = 5;
+        CHECK(decide_command(advanced, entry, stale_until).reason == reason::kEpochMismatch);
+
+        // With matching epoch, run_until into the past still reports out-of-range.
+        stale_until.if_time_epoch = 6;
+        CHECK(decide_command(advanced, entry, stale_until).reason == reason::kOutOfRange);
+
+        // 5. allowed() and always_refused() are unaffected by time_epoch.
+        ControlSituation epoch0 = attached;
+        epoch0.time_epoch = 0;
+        for (const Operation o : {Operation::Pause, Operation::Resume, Operation::Step, Operation::RunUntil,
+                                  Operation::Speed, Operation::Stop, Operation::Write})
+        {
+            CHECK(allowed(attached, entry, o) == allowed(epoch0, entry, o));
+        }
+        CHECK(always_refused(false, entry, Operation::Step) == std::nullopt);
+        CHECK(always_refused(false, entry, Operation::RunUntil) == std::nullopt);
+    }
+}

@@ -715,6 +715,7 @@ void run_until_stdin(const Options& o);
 void state_on_arrival(const Options& o);
 void paused_failures(const Options& o);
 void time_usage(const Options& o);
+void pre_start_pause_and_epoch_cas(const Options& o);
 
 // launch_run_scenario.cpp
 void scenario(const Options& o);
@@ -733,6 +734,7 @@ void dynamic_scenarios(const Options& o);
 // launch_run_scenario_time.cpp
 void scenario_time_commands_same(const Options& o);
 void scenario_paused_timeout(const Options& o);
+void scenario_handover_epoch_and_cas(const Options& o);
 
 // launch_run_variants.cpp
 void template_cases_matrix(const Options& o);

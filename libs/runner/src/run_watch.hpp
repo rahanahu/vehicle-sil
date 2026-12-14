@@ -21,6 +21,8 @@
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/core/simulation_watch.hpp"
 
+#include <mutex>
+
 namespace vehicle_sil::runner::detail {
 
 // The scenario notification only wakes the existing watch. Keeping the wait operations
@@ -55,8 +57,9 @@ struct ScenarioWatchWait
 /// Watches the simulation from its start to its end (watch()), then settles what is known when it
 /// is over (settle(), which the run calls right after).
 ///
-/// Threads and locks: the main thread only; no lock of its own, and no state but what it says of
-/// a simulation that stands still (StandStill). What it reads of
+/// Threads and locks: watch() and settle() run on the main thread; drain_live_can() and
+/// finish_live_can() serialize live CAN draining across the main thread and RunControls'
+/// before_paused_state_ callback under live_can_drain_mutex_, and no other state is kept beyond StandStill. What it reads of
 /// other threads is atomic (RunScenario::over(), the hold's times of RunStart) or the
 /// controller's. settle() ends the time commands (TimeCommands::detach()) once the simulation is
 /// over, and asks the run's samples (RunSamples, which keeps itself) for the traffic of the result.
@@ -89,6 +92,12 @@ public:
     /// end).
     [[nodiscard]] int settle(SimulationController& controller, const Watched& over);
 
+    /// Drains any pending live CAN frames/drops and emits them as events. Thread safe:
+    /// serialized by `live_can_drain_mutex_` so concurrent calls from RunWatch and
+    /// RunControls::set_before_paused_state() never emit a settled paused `state` event ahead
+    /// of frames already taken from RunCanRecorder.
+    void drain_live_can();
+
     /// Flushes any remaining live CAN frames/drops and emits can_status("ended", ...) if live
     /// recording had started. Safe to call if live recording never started or already ended.
     void finish_live_can();
@@ -97,7 +106,6 @@ private:
     /// The simulation is over: how its time went. The gate's numbers stopped when the run ended
     /// (a stop, an abort, stop_at_ms), so the shutdown is not in them.
     void note_timing(SimulationController& controller);
-    void drain_live_can();
     void emit_live_can_taken(const RunCanRecorder::Taken& taken);
 
     const RunContext& ctx_;
@@ -113,6 +121,10 @@ private:
     RunOutcome& outcome_; ///< the main thread's
     std::function<std::chrono::steady_clock::time_point()> now_;
     StandStill stand_still_;
+    /// Serializes `{ take_live() + EventStream emit }` across RunWatch and TimeCommands/RunControls
+    /// pre-state drain callbacks (order: [optional TimeCommands::State::mutex] ->
+    /// live_can_drain_mutex_ -> { RunCanRecorder::*, EventStream::mutex }).
+    std::mutex live_can_drain_mutex_;
 };
 
 } // namespace vehicle_sil::runner::detail

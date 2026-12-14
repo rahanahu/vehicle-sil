@@ -1430,6 +1430,34 @@ struct RawAgent
         }
         hello_out->Publish(topics::span_of(bytes));
     }
+
+    /// A virtual-time reporting hello with `variables` Real outputs (`step` = `sample_period` = 10 ms).
+    void hello_reals(std::size_t variables, std::uint64_t with_session)
+    {
+        wire::Hello h;
+        h.participant = name;
+        h.session = with_session;
+        h.virtual_time = true;
+        h.step = 10ms;
+        h.sample_period = 10ms;
+        h.schema.reserve(variables);
+        for (std::size_t i = 0; i < variables; ++i)
+        {
+            VariableInfo v;
+            v.name = "v" + std::to_string(i);
+            v.type = ValueType::Real;
+            v.causality = Causality::Output;
+            v.availability = Availability::Unknown;
+            h.schema.push_back(std::move(v));
+        }
+        wire::Bytes bytes;
+        std::string why;
+        if (!wire::encode_hello(h, bytes, why))
+        {
+            throw vehicle_sil::unit::Failure(why);
+        }
+        hello_out->Publish(topics::span_of(bytes));
+    }
     void ready()
     {
         wire::Bytes bytes;
@@ -2659,4 +2687,267 @@ TEST_CASE(hub_transport_assembles_multipart_availability_and_discards_incomplete
     }
 
     side.hub.set_availability_tap({});
+}
+
+TEST_CASE(transport_applies_same_step_availability_before_values_across_single_and_split_messages)
+{
+    struct CommitRecord
+    {
+        std::string peer;
+        bool is_values = false;
+        SimTime time{};
+        Availability seen_first_avail = Availability::Unknown;
+    };
+    std::mutex record_mutex;
+    std::map<std::string, Availability> latest_avail;
+    std::vector<CommitRecord> records;
+
+    const InProcessRegistry registry;
+    HubSide side(registry.uri, {"Small", "Boundary"});
+    auto tracked_avail = [](const std::string& participant, const std::vector<Availability>& states) {
+        if (participant == "RawSplit")
+        {
+            return states.empty() ? Availability::Unknown : states.front();
+        }
+        // Peer prepends built-in `ecu.connected` at index 0; application `v0` is at index 1.
+        return states.size() > 1 ? states[1] : Availability::Unknown;
+    };
+    side.hub.set_availability_tap([&](const std::string& participant, const std::string&,
+                                      const std::shared_ptr<const AvailabilitySnapshot>& snap) {
+        const std::lock_guard lock(record_mutex);
+        const Availability tracked = tracked_avail(participant, snap->states);
+        latest_avail[participant] = tracked;
+        records.push_back({participant, /*is_values=*/false, snap->time, tracked});
+    });
+    side.hub.set_values_tap([&](const std::string& participant, const std::string&,
+                                const std::shared_ptr<const Snapshot>& sample) {
+        const std::lock_guard lock(record_mutex);
+        const auto it = latest_avail.find(participant);
+        const Availability first = it != latest_avail.end() ? it->second : Availability::Unknown;
+        records.push_back({participant, /*is_values=*/true, sample->time, first});
+    });
+
+    // 1) Real AgentTransport + HubTransport:
+    //    - "Small" fits values + availability in one StepMessage.
+    //    - "Boundary" has 220 double outputs at kMinMessageBytes (2048 B), where the 220 values
+    //      alone occupy 2037 B so availability cannot share the values message.
+    double small_v = 0.0;
+    std::vector<double> boundary_v(220, 0.0);
+    auto make_peer = [&](const char* name) {
+        PeerOptions opts;
+        opts.participant = name;
+        opts.registry_uri = registry.uri;
+        opts.lifecycle = LifecycleMode::Coordinated;
+        opts.virtual_time = VirtualTimeOptions{10ms, std::nullopt, std::nullopt};
+        opts.monitor = false;
+        return std::make_unique<Peer>(opts);
+    };
+    auto small_peer = make_peer("Small");
+    small_peer->set_agent_options(AgentOptions{.sample_period = 10ms});
+    small_peer->output("v0", &small_v, VariableOptions{.availability = Availability::Unknown});
+    small_peer->on_step([&](SimTime t) {
+        small_v = static_cast<double>(to_ns(t) / 1'000'000);
+        if (t == at(10ms))
+        {
+            small_peer->agent().set_availability("v0", Availability::Active);
+        }
+        else if (t == at(30ms))
+        {
+            small_peer->agent().set_availability("v0", Availability::Inactive);
+        }
+    });
+
+    auto boundary_peer = make_peer("Boundary");
+    boundary_peer->set_agent_options(AgentOptions{.sample_period = 10ms});
+    for (std::size_t i = 0; i < boundary_v.size(); ++i)
+    {
+        VariableOptions vopts;
+        if (i == 0)
+        {
+            vopts.availability = Availability::Unknown;
+        }
+        boundary_peer->output("v" + std::to_string(i), &boundary_v[i], vopts);
+    }
+    boundary_peer->on_step([&](SimTime t) {
+        const double ms_val = static_cast<double>(to_ns(t) / 1'000'000);
+        for (double& x : boundary_v)
+        {
+            x = ms_val;
+        }
+        if (t == at(10ms))
+        {
+            boundary_peer->agent().set_availability("v0", Availability::Active);
+        }
+        else if (t == at(30ms))
+        {
+            boundary_peer->agent().set_availability("v0", Availability::Inactive);
+        }
+    });
+
+    auto small_tx = std::make_unique<AgentTransport>(small_peer->agent(), small_peer->runtime());
+    auto boundary_tx = std::make_unique<AgentTransport>(
+        boundary_peer->agent(), boundary_peer->runtime(),
+        AgentTransportOptions{.max_message_bytes = wire::kMinMessageBytes});
+
+    start_together(*side.controller, {small_peer.get(), boundary_peer.get()});
+    CHECK(side.controller->wait_until_paused(scaled_timeout(20s)) == SimTime{});
+    CHECK(side.hub.wait_settled({"Small", "Boundary"}, at(0ms), scaled_timeout(20s)));
+
+    for (const auto& [target, expected_avail] : std::vector<std::pair<SimTime, Availability>>{
+             {at(10ms), Availability::Active},
+             {at(20ms), Availability::Active},
+             {at(30ms), Availability::Inactive}})
+    {
+        side.controller->run_until(target);
+        CHECK(side.controller->wait_until_paused(scaled_timeout(20s)) == target);
+        CHECK(side.hub.wait_settled({"Small", "Boundary"}, target, scaled_timeout(20s)));
+        const auto snap = side.hub.latest_of({"Small", "Boundary"});
+        CHECK_EQ(snap.size(), std::size_t{2});
+        for (const auto& pv : snap)
+        {
+            CHECK(pv.snapshot != nullptr && pv.snapshot->time == target);
+            CHECK(pv.availability.size() > std::size_t{1});
+            CHECK(pv.availability[0] == Availability::Active);
+            CHECK(pv.availability[1] == expected_avail);
+        }
+    }
+
+    // 2) Direct wire::encode_step() stream across all < 21 B remainder and multi-part boundaries
+    //    (2048 B with 219, 220, 221, 222, 2500 doubles; 65536 B with 7274, 7275 doubles):
+    //    intermediate messages commit availability without marking the peer settled, and the final
+    //    message commits values only after the updated availability is already live.
+    {
+        RawAgent raw("RawSplit", registry.uri, 0x4201);
+        std::string last_marker;
+        side.hub.set_events_tap([&](const std::string& participant, const std::string&, std::span<const Event> events,
+                                    std::uint64_t) {
+            if (participant == "RawSplit" && !events.empty())
+            {
+                const std::lock_guard lock(record_mutex);
+                last_marker = events.back().text;
+            }
+        });
+        wire::Bytes scratch;
+        std::uint64_t next_session = 0x4201;
+        for (const auto& [max_bytes, var_count] : std::vector<std::pair<std::size_t, std::size_t>>{
+                 {wire::kMinMessageBytes, 219},
+                 {wire::kMinMessageBytes, 220},
+                 {wire::kMinMessageBytes, 221},
+                 {wire::kMinMessageBytes, 222},
+                 {wire::kMinMessageBytes, 2500},
+                 {wire::kMaxMessageBytes, 7274},
+                 {wire::kMaxMessageBytes, 7275}})
+        {
+            const std::uint64_t cur_session = next_session++;
+            {
+                const std::lock_guard lock(record_mutex);
+                latest_avail["RawSplit"] = Availability::Unknown;
+            }
+            raw.hello_reals(var_count, cur_session);
+            CHECK(eventually(
+                [&] {
+                    const auto snap = side.hub.latest_of({"RawSplit"});
+                    return !snap.empty() && snap[0].connected && snap[0].availability.size() == var_count &&
+                           snap[0].availability.front() == Availability::Unknown && snap[0].snapshot == nullptr;
+                },
+                30s));
+            if (cur_session == 0x4201)
+            {
+                CHECK(raw.wait_step_connected(*side.transport));
+            }
+
+            Snapshot sample{at(10ms), 1, std::vector<Value>(var_count, Value{42.5})};
+            std::vector<Availability> states(var_count, Availability::Active);
+            wire::AvailabilityView view{1, states};
+            std::vector<wire::Bytes> msgs;
+            wire::encode_step(cur_session, at(10ms), false, {}, {}, &sample, &view, max_bytes, scratch,
+                              [&](const wire::Bytes& m) { msgs.push_back(m); });
+            CHECK(msgs.size() >= std::size_t{2});
+
+            // Deliver all messages except the final values message, followed by an event-only
+            // marker on the same publisher so FIFO delivery guarantees every intermediate message
+            // has already been handled by HubTransport without disturbing partial sample assembly.
+            const std::size_t intermediate = msgs.size() - 1;
+            for (std::size_t i = 0; i < intermediate; ++i)
+            {
+                raw.step(msgs[i]);
+            }
+            const std::string marker = "mid-" + std::to_string(cur_session);
+            const std::vector<Event> marker_events{{at(10ms), EventLevel::Info, marker}};
+            wire::Bytes marker_msg;
+            wire::encode_step(cur_session, at(10ms), false, {}, marker_events, nullptr, nullptr,
+                              wire::kMaxMessageBytes, scratch, [&](const wire::Bytes& m) { marker_msg = m; });
+            raw.step(marker_msg);
+            CHECK(eventually(
+                [&] {
+                    const std::lock_guard lock(record_mutex);
+                    return last_marker == marker;
+                },
+                30s));
+
+            // Intermediate messages have updated availability to Active, while the sample is not
+            // yet complete so the peer must NOT be settled with stale or partial state.
+            const auto mid = side.hub.latest_of({"RawSplit"});
+            CHECK_EQ(mid.size(), std::size_t{1});
+            CHECK(mid[0].snapshot == nullptr);
+            CHECK(!peer_settled_at(mid[0], at(10ms)));
+            CHECK(!side.hub.wait_settled({"RawSplit"}, at(10ms), 0ms));
+            CHECK_EQ(mid[0].availability.size(), var_count);
+            CHECK(mid[0].availability.front() == Availability::Active);
+            CHECK(mid[0].availability.back() == Availability::Active);
+
+            // Delivering the final message completes values and settles the peer with Active availability.
+            raw.step(msgs.back());
+            CHECK(side.hub.wait_settled({"RawSplit"}, at(10ms), scaled_timeout(20s)));
+            const auto got = side.hub.latest_of({"RawSplit"});
+            CHECK_EQ(got.size(), std::size_t{1});
+            CHECK(peer_settled_at(got[0], at(10ms)));
+            CHECK(got[0].snapshot != nullptr && got[0].snapshot->time == at(10ms));
+            CHECK_EQ(got[0].availability.size(), var_count);
+            CHECK(got[0].availability.front() == Availability::Active);
+            CHECK(got[0].availability.back() == Availability::Active);
+        }
+    }
+
+    side.controller->stop("done");
+    small_peer->stop();
+    boundary_peer->stop();
+    small_tx.reset();
+    boundary_tx.reset();
+    side.hub.set_events_tap({});
+    side.hub.set_values_tap({});
+    side.hub.set_availability_tap({});
+
+    // Verify that at every commit of values_tap, the step's updated availability was already live.
+    const std::lock_guard lock(record_mutex);
+    std::size_t raw_split_commits = 0;
+    for (const char* peer : {"Small", "Boundary", "RawSplit"})
+    {
+        bool saw_30 = false;
+        for (const auto& rec : records)
+        {
+            if (rec.peer != peer || !rec.is_values)
+            {
+                continue;
+            }
+            if (std::string(peer) == "RawSplit")
+            {
+                ++raw_split_commits;
+            }
+            if (rec.time == at(10ms) || rec.time == at(20ms))
+            {
+                CHECK(rec.seen_first_avail == Availability::Active);
+            }
+            else if (rec.time == at(30ms))
+            {
+                saw_30 = true;
+                CHECK(rec.seen_first_avail == Availability::Inactive);
+            }
+        }
+        if (std::string(peer) != "RawSplit")
+        {
+            CHECK(saw_30);
+        }
+    }
+    CHECK_EQ(raw_split_commits, std::size_t{7});
 }
