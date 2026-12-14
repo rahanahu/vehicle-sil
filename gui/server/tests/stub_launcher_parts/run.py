@@ -422,6 +422,8 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
             return True, (0 if ctx.once else None)
         if ctx.holding and cname == "pause":
             ctx.emit_accepted_command("pause", cmd.get("id"), at_ms=0)
+            if ctx.ctrl_server is not None:
+                ctx.ctrl_server.set_time(0, True, time_epoch=ctx.time_epoch)
         elif ctx.holding and cname == "speed":
             ctx.speed = cmd.get("value", ctx.speed)
             ctx.emit_accepted_command("speed", cmd.get("id"))

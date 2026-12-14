@@ -2310,3 +2310,119 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
 
     asyncio.run(scenario())
 
+
+def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is_none() -> None:
+    """Advancing/ending on_time() bumps _epoch even with _last=None and _take_read() rejects reads lagging behind self.time."""
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
+    from vehicle_sil_gui.variables import Variables, Watch
+
+    class _GatedSource:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.release.set()
+            self.time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
+            self.consistent = True
+            self.sample_seq = 1
+
+        def start(self, _sink) -> None:
+            return None
+
+        async def read_snapshot(self, peers: list[str], _timeout: float, *, settle: bool = True) -> SnapshotInfo:
+            self.entered.set()
+            await self.release.wait()
+            return SnapshotInfo(
+                time=self.time,
+                samples={p: ListSample("e1", self.time.now_ns, self.sample_seq, [1200]) for p in peers},
+                consistent=self.consistent,
+                settled=self.consistent,
+                peer_settled={p: self.consistent for p in peers},
+                peer_incarnation={p: "e1" for p in peers},
+            )
+
+        async def close(self) -> None:
+            return None
+
+    schema = [{"name": "rpm", "type": "integer", "role": "output"}]
+
+    async def scenario() -> None:
+        # Case A: _last is None, in-flight paused(10ms/e1) read while on_time(20ms, running, e2) arrives.
+        src = _GatedSource()
+        v = Variables("run-watch-mono", lambda _m: None)
+        v.expect()
+        v.connect(src)
+        v.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
+        v.on_synced()
+        v.unsettle()
+        assert v._last is None
+
+        src.entered.clear()
+        src.release.clear()
+        inflight = asyncio.create_task(v.refresh(force=True))
+        await src.entered.wait()
+        epoch_before = v._epoch
+        v.on_time(TimeInfo(20_000_000, False, True, False, holding=False, time_epoch=2))
+        assert v._epoch == epoch_before + 1
+        src.release.set()
+        await inflight
+
+        w = Watch(1, None, 0.05, 0.0, lambda _: None)
+        assert v.values_message(w)["paused"] is False
+        assert v._last_snapshot_time is None
+        assert v.peers["Engine"].read is None
+        fallback_a = v.snapshot_payload(instance="inst-1", run_state="paused")
+        assert (fallback_a["sim_ms"], fallback_a["time_epoch"]) == (20, 2)
+        assert fallback_a["peers"]["Engine"]["status"] == "not-settled"
+
+        # Case B: self.time is already (20ms/paused/e2) with _last_launcher_stop=None, lagging GetSnapshot(10ms/e1) arrives.
+        v.on_time(TimeInfo(20_000_000, True, True, False, holding=False, time_epoch=2))
+        assert v._last is None and v._last_launcher_stop is None
+        src.entered.clear()
+        src.release.set()
+        src.time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
+        await v.refresh(force=True)
+        assert v.values_message(w)["paused"] is False
+        assert v._last_snapshot_time is None
+        assert v.peers["Engine"].read is None
+        fallback_b = v.snapshot_payload(instance="inst-1", run_state="paused")
+        assert (fallback_b["sim_ms"], fallback_b["time_epoch"]) == (20, 2)
+        assert fallback_b["peers"]["Engine"]["status"] == "not-settled"
+
+        # Case C: _last is None, in-flight paused(10ms/e1) read while on_time(ended=True) arrives.
+        v_end = Variables("run-watch-end", lambda _m: None)
+        src_end = _GatedSource()
+        v_end.expect()
+        v_end.connect(src_end)
+        v_end.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
+        v_end.on_synced()
+        assert v_end._last is None
+
+        src_end.entered.clear()
+        src_end.release.clear()
+        inflight_end = asyncio.create_task(v_end.refresh(force=True))
+        await src_end.entered.wait()
+        epoch_end = v_end._epoch
+        v_end.on_time(TimeInfo(10_000_000, False, False, True, holding=False, time_epoch=2))
+        assert v_end._epoch == epoch_end + 1
+        src_end.release.set()
+        await inflight_end
+        if v_end._last_read is not None:
+            v_end._last_read.cancel()
+        assert v_end.values_message(Watch(2, None, 0.05, 0.0, lambda _: None))["paused"] is False
+        assert v_end.peers["Engine"].read is None
+
+        # Case D: legacy resume at same (10ms, e0) where self.time is still paused=True is not rejected by stale_vs_watch.
+        v_leg = Variables("run-watch-legacy", lambda _m: None)
+        src_leg = _GatedSource()
+        v_leg.expect()
+        v_leg.connect(src_leg)
+        v_leg.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
+        v_leg.on_synced()
+        v_leg.on_time(TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=0))
+        src_leg.time = TimeInfo(10_000_000, False, True, False, holding=False, time_epoch=0)
+        src_leg.consistent = False
+        await v_leg.refresh(force=True)
+        assert v_leg._last_snapshot_time == src_leg.time
+
+    asyncio.run(scenario())
+

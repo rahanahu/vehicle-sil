@@ -975,3 +975,97 @@ def test_run_snapshot_ended_cache_uses_newer_watch_availability_when_final_read_
             assert ended_snap["peers"]["Engine"]["availability"] == {"io.lamp": "active", "rpm": "active"}
 
     asyncio.run(scenario())
+
+
+def test_run_snapshot_same_epoch_pause_after_running_read_returns_200_on_refresh_failure() -> None:
+    """Pausing at the same (sim_ns, time_epoch) or on a legacy launcher clears/rejects paused=False reads so GET /snapshot never returns 409."""
+
+    async def scenario() -> None:
+        sources: list[_SnapshotSource] = []
+
+        def make_source(_addr: str, _tok: str) -> _SnapshotSource:
+            src = _SnapshotSource()
+            sources.append(src)
+            return src
+
+        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
+            assert st == 200
+            run_id = started["run_id"]
+            fake_run = env.runtime.runs[-1]
+            await fake_run.started.wait()
+            fake_run.emit("control_server", address="127.0.0.1:50063", tls=False, credentials="")
+            src = sources[0]
+            assert src.sink is not None
+            src.sink.on_peers([
+                PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+            ], [])
+            src.sink.on_synced()
+            assert env.server.runs.current is not None
+            v = env.server.runs.current.variables
+
+            # 1. Pre-state Watch refresh at (20ms, paused=False, epoch=2) followed by launcher pause at same (20ms, epoch=2).
+            _emit_state(fake_run, rev=1, paused=False, paused_at_ms=None, holding=False, time_epoch=2)
+            src.time = TimeInfo(20 * MS, False, True, False, holding=False, time_epoch=2)
+            src.consistent = False
+            src.samples = {"Engine": ListSample("e1", 20 * MS, 1, [2000])}
+            src.peer_settled = {"Engine": False}
+            assert await v.refresh(force=True) is not None
+            assert v._last_snapshot_time is not None and v._last_snapshot_time.paused is False
+
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=20, holding=False, time_epoch=2)
+            assert v._last_snapshot_time is None
+            assert v._last_launcher_stop == (20 * MS, False, 2)
+            src.fail_next = SourceError("timeout", "DEADLINE_EXCEEDED: transient")
+            code1, snap1 = await env.client.get(f"api/runs/{run_id}/snapshot")
+            assert code1 == 200, snap1
+            RunSnapshotResponse.model_validate(snap1)
+            assert (snap1["sim_ms"], snap1["time_epoch"]) == (20, 2)
+            assert snap1["peers"]["Engine"]["status"] == "not-settled"
+
+            # 2. Launcher pause at (30ms, epoch=3) followed by a lagging Watch refresh returning (30ms, paused=False, epoch=3).
+            _emit_state(fake_run, rev=3, paused=True, paused_at_ms=30, holding=False, time_epoch=3)
+            src.time = TimeInfo(30 * MS, False, True, False, holding=False, time_epoch=3)
+            src.consistent = False
+            src.samples = {"Engine": ListSample("e1", 30 * MS, 2, [3000])}
+            assert await v.refresh(force=True) is not None
+            assert v._last_snapshot_time is None
+            assert v._last_launcher_stop == (30 * MS, False, 3)
+            src.fail_next = SourceError("unavailable", "UNAVAILABLE: transient")
+            code2, snap2 = await env.client.get(f"api/runs/{run_id}/snapshot")
+            assert code2 == 200, snap2
+            RunSnapshotResponse.model_validate(snap2)
+            assert (snap2["sim_ms"], snap2["time_epoch"]) == (30, 3)
+            assert snap2["peers"]["Engine"]["status"] == "not-settled"
+
+            # 3. Legacy launcher (no time_epoch field, control server time_epoch=0) pausing at same 40ms after running read.
+            v.unsettle()
+            src.time = TimeInfo(40 * MS, False, True, False, holding=False, time_epoch=0)
+            src.samples = {"Engine": ListSample("e1", 40 * MS, 3, [4000])}
+            assert await v.refresh(force=True) is not None
+            assert v._last_snapshot_time is not None and v._last_snapshot_time.paused is False
+
+            fake_run.emit(
+                "state",
+                run=fake_run.spec.config,
+                rev=4,
+                phase="running",
+                paused=True,
+                paused_at_ms=40,
+                paused_at_ns=40 * MS,
+                holding=False,
+                speed=1,
+                pacing="on-time",
+                allowed=_ok_allowed(),
+            )
+            assert v._last_snapshot_time is None
+            assert v._last_launcher_stop == (40 * MS, False, None)
+            src.fail_next = SourceError("timeout", "DEADLINE_EXCEEDED: transient")
+            code3, snap3 = await env.client.get(f"api/runs/{run_id}/snapshot")
+            assert code3 == 200, snap3
+            RunSnapshotResponse.model_validate(snap3)
+            assert snap3["sim_ms"] == 40
+            assert snap3["peers"]["Engine"]["status"] == "not-settled"
+            await fake_run.finish()
+
+    asyncio.run(scenario())

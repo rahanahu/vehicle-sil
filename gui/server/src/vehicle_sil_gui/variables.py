@@ -627,12 +627,28 @@ class Variables:
                 last_now_ns=time.now_ns,
                 last_holding=raw_holding,
                 last_time_epoch=time.time_epoch,
+                last_paused=time.paused,
             )
         )
-        if (not epoch_ok or stale_vs_launcher) and not time.ended:
+        stale_vs_watch = (
+            self.time is not None
+            and not time.ended
+            and (
+                self.time.ended
+                or (raw_holding and self.time.running)
+                or (
+                    (time.paused or self.time.paused or self.time.time_epoch > time.time_epoch)
+                    and (
+                        self.time.now_ns > time.now_ns
+                        or self.time.time_epoch > time.time_epoch
+                    )
+                )
+            )
+        )
+        if (not epoch_ok or stale_vs_launcher or stale_vs_watch) and not time.ended:
             # Standstill moved or ended while this read was in flight, or the control server lagged behind
-            # the launcher's recorded stop point: accept strictly newer same-incarnation samples, but do not
-            # cache the stale snapshot time, clear _last_launcher_stop, or mark peers as read at the new epoch.
+            # the launcher's recorded stop point or Watch time: accept strictly newer same-incarnation samples,
+            # but do not cache the stale snapshot time, clear _last_launcher_stop, or mark peers as read.
             self._news = True
             for name, sample in samples.items():
                 peer = self.peers.get(name)
@@ -814,13 +830,16 @@ class Variables:
                 )
             )
         )
-        if self._last is not None and (
-            time.ended
-            or time.now_ns > self._last[1]
-            or (last_holding and time.running)
-            or time.time_epoch > self._last[3]
-        ):
-            self._last = None
+        if self._last is not None:
+            if (
+                time.ended
+                or time.now_ns > self._last[1]
+                or (last_holding and time.running)
+                or time.time_epoch > self._last[3]
+            ):
+                self._last = None
+                self._epoch += 1
+        elif time.ended or not time.paused:
             self._epoch += 1
         if self._last_snapshot_time is not None:
             last_t = self._last_snapshot_time
@@ -854,6 +873,7 @@ class Variables:
         last_now_ns: int,
         last_holding: bool,
         last_time_epoch: int | None,
+        last_paused: bool = True,
     ) -> bool:
         if paused_at_ns is not None:
             if paused_at_ns > last_now_ns:
@@ -863,6 +883,13 @@ class Variables:
         if time_epoch is not None and last_time_epoch is not None and time_epoch > last_time_epoch:
             return True
         if last_holding and not holding and (
+            time_epoch is None or last_time_epoch is None or time_epoch >= last_time_epoch
+        ):
+            return True
+        if not last_paused and (
+            (paused_at_ns is not None and paused_at_ns >= last_now_ns)
+            or (paused_at_ns is None and paused_at_ms is not None and paused_at_ms >= last_now_ns // NS_PER_MS)
+        ) and (
             time_epoch is None or last_time_epoch is None or time_epoch >= last_time_epoch
         ):
             return True
@@ -903,6 +930,7 @@ class Variables:
                     last_now_ns=last_t.now_ns,
                     last_holding=last_holding,
                     last_time_epoch=last_t.time_epoch,
+                    last_paused=last_t.paused,
                 ):
                     advanced = True
             if (
