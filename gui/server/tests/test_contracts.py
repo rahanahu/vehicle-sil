@@ -420,7 +420,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 35
+    assert len(specs) == 36
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -542,6 +542,68 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                     "availability": {"engine.demand": "active"},
                 },
             },
+        },
+        ("POST", "/api/runs/{run_id}/step-and-read"): {
+            "status": "ok",
+            "instance": "0123456789abcdef",
+            "run_id": "1",
+            "time_epoch": 3,
+            "all_writes_applied": True,
+            "time": {
+                "from_ms": 0,
+                "to_ms": 10,
+                "delta_ms": 10,
+                "from_ns": 0,
+                "to_ns": 10_000_000,
+                "initial_hold": True,
+            },
+            "writes": {
+                "Engine.engine.demand": {
+                    "status": "applied",
+                    "peer": "Engine",
+                    "name": "engine.demand",
+                    "value": 50,
+                    "seq": 1,
+                    "applied_at_ms": 0,
+                    "late": False,
+                },
+            },
+            "readings": {
+                "rpm": {
+                    "status": "observed",
+                    "peer": "Engine",
+                    "name": "engine.speed",
+                    "value": 1500.0,
+                    "changed": True,
+                    "availability": "active",
+                    "sample_ms": 10,
+                    "sample_ns": 10_000_000,
+                    "sample_seq": 2,
+                    "sample_updated": True,
+                    "virtual_time": True,
+                    "step_ns": 10_000_000,
+                    "step_ms": 10,
+                    "sample_period_ns": 10_000_000,
+                    "sample_period_ms": 10,
+                },
+            },
+            "staged_writes": None,
+            "operation": {
+                "seq": 1,
+                "state": "applied",
+                "done": True,
+                "peers": {
+                    "Engine": {
+                        "state": "applied",
+                        "applied_at_ms": 0,
+                        "late": False,
+                        "reason": None,
+                        "applied_writes": 1,
+                        "failed_write": None,
+                    },
+                },
+            },
+            "error": None,
         },
         ("GET", "/api/dashboard"): {"file": "simulation.yaml", "path": "simulation.dashboard.yaml", "found": False, "errors": [], "dashboard": None},
         ("GET", "/api/scenarios"): {"file": "simulation.yaml", "directory": "scenarios", "found": True, "scenarios": [], "truncated": False},
@@ -1101,6 +1163,19 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/stop-session"): [{"run_id": "1", "instance": "0123456789abcdef", "force": False}],
         ("POST", "/api/time"): [{"command": "step", "ms": 25, "id": 1, "run_id": "1", "instance": "0123456789abcdef"}],
         ("POST", "/api/write"): [{"run_id": "1", "instance": "0123456789abcdef", "writes": {"Engine": {"engine.demand": 40}}}],
+        ("POST", "/api/runs/{run_id}/step-and-read"): [
+            {"instance": "0123456789abcdef", "step_ms": 10},
+            {
+                "instance": "0123456789abcdef",
+                "run_until_ms": 20,
+                "writes": {"Engine": {"engine.demand": 50}},
+                "at_ms": 15,
+                "late": "apply",
+                "read": {"rpm": "Engine.engine.speed"},
+                "staged_operation_seq": 1,
+                "timeout_ms": 5000,
+            },
+        ],
         ("POST", "/api/can-monitor"): [{"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]}],
         ("POST", "/api/can-monitor/stop"): [{}],
         ("POST", "/api/can-codecs/register"): [
@@ -2030,6 +2105,43 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
     assert op["operationId"] == "getRunSnapshot"
     assert op["tags"] == ["runs"]
     assert {"200", "400", "401", "403", "404", "409", "502", "503", "504"} <= set(op["responses"])
+
+    # Step-and-read error codes, strict models, and OpenAPI registration
+    assert C.ErrorCode.STEP_IN_PROGRESS == "step-in-progress"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.STEP_IN_PROGRESS] == 409
+    assert C.ErrorCode.INTERRUPTED == "interrupted"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.INTERRUPTED] == 409
+    assert C.ErrorCode.STEP_TIMEOUT == "step-timeout"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.STEP_TIMEOUT] == 504
+
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1"})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "run_until_ms": 20})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "at_ms": 5})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "timeout_ms": 60_001})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "read": {"x": "NoDot"}})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "extra_key": True})
+    with pytest.raises(ValidationError):
+        C.StepWindowWire.model_validate({
+            "from_ms": 0, "to_ms": 10, "delta_ms": 10, "from_ns": 0, "to_ns": 10_000_000,
+            "initial_hold": False, "time_epoch": 1,
+        })
+    with pytest.raises(ValidationError):
+        C.StepAndReadInlineError.model_validate({"code": "write-not-applied", "message": "failed", "outcome": "refused"})
+    with pytest.raises(ValidationError):
+        C.StepAndReadErrorDetail.model_validate({"reason": "interrupted"})
+    C.StepAndReadErrorDetail.model_validate({"mutated": True, "reason": "pause-interrupted", "operation": None, "phase": "write"})
+
+    step_op = doc["paths"]["/api/runs/{run_id}/step-and-read"]["post"]
+    assert step_op["operationId"] == "stepAndRead"
+    assert step_op["tags"] == ["runs"]
+    assert {"200", "400", "401", "403", "404", "409", "413", "415", "502", "503", "504"} <= set(step_op["responses"])
+    assert "StepAndReadErrorDetail" in doc["components"]["schemas"]
 
 
 

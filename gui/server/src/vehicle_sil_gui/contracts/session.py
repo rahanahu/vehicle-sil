@@ -39,7 +39,14 @@ from .base import (
     CautionInfo,
     _check_unique_names,
 )
-from .responses import CheckObject, CheckScenarioParam, FindingSummary, ScenarioCallFrame
+from .responses import (
+    CheckObject,
+    CheckScenarioParam,
+    FindingSummary,
+    OperationPeerResult,
+    OperationRecord,
+    ScenarioCallFrame,
+)
 
 
 class VariableEnumItem(ContractModel):
@@ -69,22 +76,6 @@ class VariablePeer(ContractModel):
     step_ns: NonNegInt | None = None
     sample_period_ns: NonNegInt | None = None
     variables: list[VariableSpec]
-
-
-class OperationPeerResult(ContractModel):
-    state: StrictStr
-    applied_at_ms: StrictInt | None
-    late: StrictBool
-    reason: StrictStr | None
-    applied_writes: NonNegInt | None
-    failed_write: NonNegInt | None
-
-
-class OperationRecord(ContractModel):
-    seq: NonNegInt
-    state: StrictStr
-    done: StrictBool
-    peers: dict[StrictStr, OperationPeerResult]
 
 
 class VariablesSummary(ContractModel):

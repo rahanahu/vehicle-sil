@@ -59,6 +59,8 @@ class ErrorCode(StrEnum):
     NOT_RUNNING = ("not-running", 409)
     NOT_PAUSED = ("not-paused", 409)
     SNAPSHOT_INCONSISTENT = ("snapshot-inconsistent", 409)
+    STEP_IN_PROGRESS = ("step-in-progress", 409)
+    INTERRUPTED = ("interrupted", 409)
     LAUNCHER_UNSUPPORTED = ("launcher-unsupported", 409)
     SCENARIO_RUNNING = ("scenario-running", 409)
     SESSION_CHANGED = ("session-changed", 409)
@@ -99,6 +101,7 @@ class ErrorCode(StrEnum):
     CHECK_TIMEOUT = ("check-timeout", 504)
     WRITE_TIMEOUT = ("write-timeout", 504)
     SNAPSHOT_TIMEOUT = ("snapshot-timeout", 504)
+    STEP_TIMEOUT = ("step-timeout", 504)
     # WebSocket / run problem codes
     INVALID_MESSAGE = "invalid-message"
     INVALID_WATCH = "invalid-watch"

@@ -161,6 +161,7 @@ class Variables:
         self.peers_omitted = 0
         self._seen: dict[str, int] = {}  # how many variables the source has for each peer it named
         self.operations: dict[int, dict] = {}  # by seq, in the order they were first seen
+        self._operation_writes: dict[int, list[tuple[str, str, object]]] = {}  # bounded to retained operations
         self.time: TimeInfo | None = None  # as the source last told by itself (the values' time comes with a read)
         self.schema_version = 0
         self.state_version = 0  # counts the changes of the state
@@ -548,6 +549,7 @@ class Variables:
         peer_names: Collection[str] | None = None,
         *,
         settle: bool = True,
+        timeout_s: float | None = None,
     ) -> MergedSnapshot | None:
         """Reads an authoritative snapshot directly from the source for HTTP APIs.
 
@@ -569,7 +571,7 @@ class Variables:
         names = list(self.peers) if peer_names is None else list(dict.fromkeys(peer_names))
         epoch = self._epoch
         read_incarnations = {name: self.peers[name].incarnation for name in names if name in self.peers}
-        merged, _ = await self._read_chunks(source, names, settle=settle, strict=True)
+        merged, _ = await self._read_chunks(source, names, settle=settle, strict=True, timeout_s=timeout_s)
         assert merged is not None
         merged = self._fill_missing_incarnations(merged, read_incarnations)
         watch_ahead = (
@@ -594,6 +596,33 @@ class Variables:
         ):
             self._record_settle_quarantine(merged)
         return merged
+
+    async def wait_operation_done(
+        self,
+        seq: int,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict | None:
+        """Returns the settled operation record for `seq`, issuing one authoritative `read_operation` if not yet done."""
+        existing = self.operations.get(seq)
+        if existing is not None and existing["done"]:
+            return dict(existing)
+        source = self.source
+        if source is not None and not self._closed:
+            call_timeout = self.limits.read_timeout_s if timeout_s is None else max(0.001, timeout_s)
+            op = await source.read_operation(seq, call_timeout)
+            if op is not None:
+                if not self._closed:
+                    self.on_operations([op])
+                updated = self.operations.get(seq)
+                return dict(updated) if updated is not None else self._operation(op)
+        current = self.operations.get(seq)
+        return dict(current) if current is not None else None
+
+    def operation_writes(self, seq: int) -> list[tuple[str, str, object]] | None:
+        """Returns the recorded `(peer, name, value)` tuples for a write operation submitted through this server."""
+        writes = self._operation_writes.get(seq)
+        return list(writes) if writes is not None else None
 
     async def refresh(self, names: set[str] | None = None, *, force: bool = False) -> MergedSnapshot | None:
         """Reads the time and the last sample of the peers named (None: all) from the source. A read that fails
@@ -681,13 +710,14 @@ class Variables:
         *,
         settle: bool,
         strict: bool,
+        timeout_s: float | None = None,
     ) -> tuple[MergedSnapshot | None, SourceError | None]:
         """Shared chunked `GetSnapshot` reader with quarantine splitting (`settle=False`) and `too-large` bisection.
 
         When `strict=True`, any `SourceError` (including single-peer `too-large`) raises immediately without partial
         merging or mutating `_too_large`.
         """
-        timeout = self.limits.read_timeout_s
+        timeout = self.limits.read_timeout_s if timeout_s is None else max(0.001, timeout_s)
         if not names:
             try:
                 answer = await self._call_read_snapshot(source, [], timeout, settle=False)
@@ -1072,6 +1102,9 @@ class Variables:
             forgotten_open=self._forgotten_open,
             forgotten_max=self._forgotten_max,
         )
+        if len(self._operation_writes) > self.limits.operations:
+            for stale_seq in [s for s in self._operation_writes if s not in self.operations]:
+                del self._operation_writes[stale_seq]
 
     def on_synced(self) -> None:
         """The source has sent what there is now: the peers, their values, the time."""
@@ -1498,6 +1531,7 @@ class Variables:
                                        f"the control server refused the write: {self._clean(str(e))}") from None
                     raise Rejected(502, "write-failed", f"the write did not reach the control server: "
                                                         f"{self._clean(str(e))}") from None
+                self._operation_writes[seq] = list(writes)
                 if self._closed or self._closing:
                     # taken while the run ended: close() has given the open ones their end already, so this one gets
                     # it here without calling wait_queued (a screen that waits for its write is told none will come)

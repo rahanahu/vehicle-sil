@@ -36,7 +36,8 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequ
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
                         PrepareResponse, REQUEST_FIELDS, RecordingResponse, RunRequest, RunResponse,
                         RunSnapshotResponse, ScenarioSaveRequest, ScenarioSaveResponse,
-                        ScenariosResponse, SessionResponse, StopSessionRequest, StopSessionResponse,
+                        ScenariosResponse, SessionResponse, StepAndReadRequest, StepAndReadResponse,
+                        StopSessionRequest, StopSessionResponse,
                         TimeCommandAck, TimeCommandRequest, WriteRequest, WriteResponse,
                         error_payload, format_validation_error, model_allowed_fields, parse_json_object,
                         validate_model_defer_file)
@@ -44,6 +45,7 @@ from .hub import encode
 from .refusal import Refused
 from .run_manager import Limits, RunManager, SILENT_AFTER_S, VariableLimits
 from .static import MAX_FILE_BYTES, NOT_BUILT, StaticFiles, TooLarge
+from .step_coordinator import step_error_detail
 from .timelines import PAGE_FILES, read_page_file
 from .ws_gateway import WsGateway, same_secret
 
@@ -212,6 +214,20 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "mismatched `instance` with `409 session-changed`, unknown `run_id` with `404 not-found`, "
                   "unready variables with `409 variables-not-ready`, and unknown `peer` names with "
                   "`400 unknown-participant`."
+              )),
+    RouteSpec("POST", "/api/runs/{run_id}/step-and-read", "post_step_and_read", "stepAndRead",
+              "Write variables, advance virtual time with time_epoch CAS, settle snapshot, and reconcile writes",
+              tags=("runs",), path_params=("run_id",),
+              request_model=StepAndReadRequest,
+              response_model=StepAndReadResponse,
+              error_statuses=(400, 401, 403, 404, 409, 413, 415, 502, 503, 504),
+              description=(
+                  "Single-round-trip coordinated step: optionally submits writes (recording them for "
+                  "`GET /api/recording`), advances virtual time via `step` or `run_until` guarded by `if_time_epoch`, "
+                  "waits for target pause, settles requested variable readings, and reconciles write outcomes. "
+                  "Uses a non-queued single active slot rejecting conflicting mutations with `409 step-in-progress` "
+                  "(`detail.mutated: false`). All structured `4xx`/`5xx` handler errors include "
+                  "`StepAndReadErrorDetail` with mandatory `mutated`."
               )),
     RouteSpec("GET", "/api/dashboard", "get_dashboard", "getDashboard",
               "Read the dashboard layout for a configuration file",
@@ -706,6 +722,39 @@ class GuiServer:
 
     async def get_run_snapshot(self, request: web.Request) -> web.Response:
         payload = await self.runs.get_run_snapshot(request.match_info["run_id"], request.query)
+        return web.Response(text=encode(payload), content_type="application/json")
+
+    async def post_step_and_read(self, request: web.Request) -> web.Response:
+        if self.runs.closing:
+            raise Refused(
+                503,
+                "shutting-down",
+                "the GUI server is stopping: start it again to go on",
+                step_error_detail(mutated=False, reason="shutting-down", phase="validate"),
+            )
+        try:
+            body = await self._body(request, max_size=_ROUTE_MAX_BODY["post_step_and_read"])
+        except Refused as exc:
+            raise Refused(
+                exc.status,
+                exc.code,
+                str(exc),
+                step_error_detail(mutated=False, reason=exc.code, phase="validate"),
+            ) from None
+        fields = model_allowed_fields(StepAndReadRequest)
+        try:
+            req = StepAndReadRequest.model_validate(body, context={"limits": self.o.variable_limits})
+        except ValidationError as exc:
+            code, message = format_validation_error(
+                exc, endpoint="api/runs/{run_id}/step-and-read", allowed_fields=fields,
+            )
+            raise Refused(
+                400,
+                code,
+                message,
+                step_error_detail(mutated=False, reason=code, phase="validate"),
+            ) from None
+        payload = await self.runs.step_and_read(request.match_info["run_id"], req)
         return web.Response(text=encode(payload), content_type="application/json")
 
     async def get_dashboard(self, request: web.Request) -> web.Response:

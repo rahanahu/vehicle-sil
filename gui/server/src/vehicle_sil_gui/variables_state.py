@@ -457,6 +457,57 @@ def _trivial_settled_for_sample(
     return trivial_settled and not (sample is not None and sim_ns is not None and sample.time_ns > sim_ns)
 
 
+def project_merged_snapshot_peer(
+    peer: _Peer,
+    *,
+    connected: bool,
+    snapshot: MergedSnapshot,
+    run_state: str = "paused",
+) -> tuple[bool, Sample | None, dict[str, object], dict[str, str]]:
+    """Projects a single peer's settled flag, sample, decoded values, and availability from one `MergedSnapshot`."""
+    trivial_settled = (not connected) or (peer.virtual_time is False)
+    sim_ns = snapshot.time.now_ns
+    snap_present = peer.name in snapshot.samples
+    snap_sample = snapshot.samples[peer.name] if snap_present else None
+    snap_inc = (
+        snapshot.peer_incarnation.get(peer.name)
+        or (snap_sample.incarnation if snap_sample is not None else None)
+    ) if snap_present else None
+    if snap_present and (snap_inc is None or snap_inc == peer.incarnation):
+        if (
+            snap_sample is not None
+            and snap_sample.incarnation == peer.incarnation
+            and snap_sample.count == len(peer.types)
+        ):
+            sample: Sample | None = snap_sample
+            values = _decode_sample_for_peer(peer, snap_sample)
+        elif (
+            snap_sample is None
+            and not connected
+            and not _time_is_holding(snapshot.time)
+            and peer.sample is not None
+            and peer.sample.incarnation == peer.incarnation
+            and peer.sample.time_ns <= snapshot.time.now_ns
+        ):
+            sample = peer.sample
+            values = dict(peer.values())
+        else:
+            sample = None
+            values = {}
+        peer_settled = (
+            True
+            if _trivial_settled_for_sample(trivial_settled, sample, sim_ns)
+            else (snapshot.consistent and bool(snapshot.peer_settled.get(peer.name, snapshot.standing)))
+        )
+        availability = project_peer_availability(peer, snapshot.peer_availability.get(peer.name))
+        return peer_settled, sample, values, availability
+    if run_state == "ended":
+        sample = peer.sample
+        values = dict(peer.values()) if sample is not None else {}
+        return True, sample, values, project_peer_availability(peer, None)
+    return False, None, {}, project_peer_availability(peer, None)
+
+
 def build_run_snapshot_payload(
     *,
     instance: str,
@@ -501,51 +552,13 @@ def build_run_snapshot_payload(
             if (run_state == "ended" and pre_end_connected is not None)
             else peer.connected
         )
-        trivial_settled = (not connected) or (peer.virtual_time is False)
         if snapshot is not None:
-            snap_present = peer.name in snapshot.samples
-            snap_sample = snapshot.samples[peer.name] if snap_present else None
-            snap_inc = (
-                snapshot.peer_incarnation.get(peer.name)
-                or (snap_sample.incarnation if snap_sample is not None else None)
-            ) if snap_present else None
-            if snap_present and (snap_inc is None or snap_inc == peer.incarnation):
-                if (
-                    snap_sample is not None
-                    and snap_sample.incarnation == peer.incarnation
-                    and snap_sample.count == len(peer.types)
-                ):
-                    sample: Sample | None = snap_sample
-                    values = _decode_sample_for_peer(peer, snap_sample)
-                elif (
-                    snap_sample is None
-                    and not connected
-                    and not _time_is_holding(snapshot.time)
-                    and peer.sample is not None
-                    and peer.sample.incarnation == peer.incarnation
-                    and peer.sample.time_ns <= snapshot.time.now_ns
-                ):
-                    sample = peer.sample
-                    values = dict(peer.values())
-                else:
-                    sample = None
-                    values = {}
-                peer_settled = (
-                    True
-                    if _trivial_settled_for_sample(trivial_settled, sample, sim_ns)
-                    else (snapshot.consistent and bool(snapshot.peer_settled.get(peer.name, snapshot.standing)))
-                )
-                availability = project_peer_availability(peer, snapshot.peer_availability.get(peer.name))
-            elif run_state == "ended":
-                sample = peer.sample
-                values = dict(peer.values()) if sample is not None else {}
-                peer_settled = True
-                availability = project_peer_availability(peer, None)
-            else:
-                sample = None
-                values = {}
-                peer_settled = False
-                availability = project_peer_availability(peer, None)
+            peer_settled, sample, values, availability = project_merged_snapshot_peer(
+                peer,
+                connected=connected,
+                snapshot=snapshot,
+                run_state=run_state,
+            )
         else:
             sample = peer.sample
             values = dict(peer.values()) if sample is not None else {}

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
@@ -314,6 +314,167 @@ class RunSnapshotResponse(ContractModel):
     holding: StrictBool
     reason: StrictStr | None
     peers: dict[StrictStr, RunSnapshotPeer]
+
+
+class OperationPeerResult(ContractModel):
+    state: StrictStr
+    applied_at_ms: StrictInt | None
+    late: StrictBool
+    reason: StrictStr | None
+    applied_writes: NonNegInt | None
+    failed_write: NonNegInt | None
+
+
+class OperationRecord(ContractModel):
+    seq: NonNegInt
+    state: StrictStr
+    done: StrictBool
+    peers: dict[StrictStr, OperationPeerResult]
+
+
+class StepWindowWire(ContractModel):
+    from_ms: StrictInt
+    to_ms: StrictInt
+    delta_ms: NonNegInt
+    from_ns: StrictInt
+    to_ns: StrictInt
+    initial_hold: StrictBool
+
+
+StepWriteStatus = Literal["applied", "queued", "not-applied", "unknown"]
+WriteScalarValue = StrictBool | StrictInt | FiniteFloat | StrictStr
+ReadingScalarValue = StrictBool | StrictInt | FiniteFloat | None
+
+
+class StepWriteOutcomeWire(ContractModel):
+    status: StepWriteStatus
+    peer: NonEmptyStr
+    name: StrictStr
+    value: WriteScalarValue | None = None
+    seq: NonNegInt
+    applied_at_ms: StrictInt | None = None
+    late: StrictBool = False
+    reason: StrictStr | None = None
+    peer_state: StrictStr | None = None
+
+
+class ObservedReadingWire(ContractModel):
+    status: Literal["observed"]
+    peer: NonEmptyStr
+    name: NonEmptyStr
+    value: ReadingScalarValue
+    changed: StrictBool
+    availability: VariableAvailabilityState
+    sample_ms: StrictInt
+    sample_ns: StrictInt
+    sample_seq: PosInt | None
+    sample_updated: StrictBool
+    virtual_time: StrictBool | None
+    step_ns: NonNegInt | None
+    step_ms: NonNegFiniteNumber | None
+    sample_period_ns: NonNegInt | None
+    sample_period_ms: NonNegFiniteNumber | None
+
+
+class WaitingReadingWire(ContractModel):
+    status: Literal["waiting"]
+    peer: NonEmptyStr
+    name: NonEmptyStr
+    availability: VariableAvailabilityState
+    virtual_time: StrictBool | None = None
+    step_ns: NonNegInt | None = None
+    step_ms: NonNegFiniteNumber | None = None
+    sample_period_ns: NonNegInt | None = None
+    sample_period_ms: NonNegFiniteNumber | None = None
+
+
+class EcuDisconnectedReadingWire(ContractModel):
+    status: Literal["ecu-disconnected"]
+    peer: NonEmptyStr
+    name: NonEmptyStr
+    availability: VariableAvailabilityState
+    last_value: ReadingScalarValue = None
+    last_sample_ms: StrictInt | None = None
+    last_sample_ns: StrictInt | None = None
+    last_sample_seq: PosInt | None = None
+    virtual_time: StrictBool | None = None
+    step_ns: NonNegInt | None = None
+    step_ms: NonNegFiniteNumber | None = None
+    sample_period_ns: NonNegInt | None = None
+    sample_period_ms: NonNegFiniteNumber | None = None
+
+
+class NotSettledReadingWire(ContractModel):
+    status: Literal["not-settled"]
+    peer: NonEmptyStr
+    name: NonEmptyStr
+    availability: VariableAvailabilityState
+    last_value: ReadingScalarValue = None
+    last_sample_ms: StrictInt | None = None
+    last_sample_ns: StrictInt | None = None
+    last_sample_seq: PosInt | None = None
+    virtual_time: StrictBool | None = None
+    step_ns: NonNegInt | None = None
+    step_ms: NonNegFiniteNumber | None = None
+    sample_period_ns: NonNegInt | None = None
+    sample_period_ms: NonNegFiniteNumber | None = None
+
+
+class MissingReadingWire(ContractModel):
+    status: Literal["missing"]
+    peer: NonEmptyStr
+    name: NonEmptyStr
+    reason: StrictStr | None = None
+
+
+SnapshotReadingWire = Annotated[
+    Union[
+        ObservedReadingWire,
+        WaitingReadingWire,
+        EcuDisconnectedReadingWire,
+        NotSettledReadingWire,
+        MissingReadingWire,
+    ],
+    Field(discriminator="status"),
+]
+
+
+class StepAndReadInlineError(ContractModel):
+    code: NonEmptyStr
+    message: NonEmptyStr
+    outcome: Literal["unknown"]
+
+
+StepCoordinatorPhase = Literal[
+    "validate",
+    "write",
+    "step",
+    "wait-command",
+    "wait-pause",
+    "snapshot",
+    "operation",
+]
+
+
+class StepAndReadErrorDetail(ContractModel):
+    mutated: StrictBool
+    reason: StrictStr | None = None
+    operation: OperationRecord | None = None
+    phase: StepCoordinatorPhase | None = None
+
+
+class StepAndReadResponse(ContractModel):
+    status: Literal["ok", "partial"]
+    instance: NonEmptyStr
+    run_id: NonEmptyStr
+    time_epoch: NonNegInt
+    all_writes_applied: StrictBool
+    time: StepWindowWire
+    writes: dict[StrictStr, StepWriteOutcomeWire]
+    readings: dict[StrictStr, SnapshotReadingWire]
+    staged_writes: dict[StrictStr, StepWriteOutcomeWire] | None
+    operation: OperationRecord | None
+    error: StepAndReadInlineError | None
 
 
 # ------------------------------------------------------------ Dashboard / Scenarios / Recording responses
