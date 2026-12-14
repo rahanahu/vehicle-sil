@@ -500,6 +500,7 @@ function makeLauncherState(opts?: {
   stopBy?: string | null;
 }): JsonObject {
   const paused = opts?.paused ?? false;
+  const pausedAtMs = opts?.pausedAtMs ?? (paused ? 0 : null);
   const ok = { ok: true, reason: null, message: null, caution: null };
   const notPaused = { ok: false, reason: 'not-paused', message: 'not paused', caution: null };
   const alreadyPaused = { ok: false, reason: 'paused', message: 'already paused', caution: null };
@@ -508,8 +509,10 @@ function makeLauncherState(opts?: {
     seq: opts?.seq ?? 10,
     phase: opts?.phase ?? 'running',
     paused,
-    paused_at_ms: opts?.pausedAtMs ?? (paused ? 0 : null),
+    paused_at_ms: pausedAtMs,
+    paused_at_ns: pausedAtMs === null ? null : pausedAtMs * 1_000_000,
     holding: false,
+    time_epoch: 0,
     speed: opts?.speed ?? 'max',
     pacing: opts?.pacing ?? (opts?.speed === 1 ? 'on-time' : 'not-paced'),
     stop: { requests: opts?.stopRequests ?? 0, by: opts?.stopBy ?? null },

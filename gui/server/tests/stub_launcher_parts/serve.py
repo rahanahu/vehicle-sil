@@ -202,7 +202,8 @@ def serve_main(argv: list[str]) -> int:
             has_scenario = bool(req_dict.get("scenario"))
             cur_run_state = {
                 "rev": state_rev, "phase": "checking", "paused": start_paused, "paused_at_ms": None,
-                "holding": False, "speed": speed, "pacing": "not-paced" if speed == "max" else "on-time",
+                "paused_at_ns": None, "holding": False, "time_epoch": 0,
+                "speed": speed, "pacing": "not-paced" if speed == "max" else "on-time",
                 "stop": {"requests": 0, "by": None}, "scenario": has_scenario,
                 "handed_over": False, "scenario_over_at_ms": None,
                 "allowed": allowed_map(start_paused, False, has_scenario, want_control), "outside": [],

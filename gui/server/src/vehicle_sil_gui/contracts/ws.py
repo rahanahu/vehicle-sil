@@ -187,6 +187,8 @@ class WsVariablesMessage(ContractModel):
 class PeerValuesSnapshot(ContractModel):
     sample_ms: StrictInt
     values: dict[StrictStr, StrictBool | StrictInt | FiniteFloat | None]
+    sample_ns: StrictInt | None = None
+    sample_seq: PosInt | None = None
 
 
 class WsValuesMessage(ContractModel):

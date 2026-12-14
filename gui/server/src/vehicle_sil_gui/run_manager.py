@@ -331,6 +331,108 @@ class RunManager:
                        "allowed": self.allowed(), "runtime": self.runtime.status(),
                        "timelines": self.timelines.summaries()})
 
+    @staticmethod
+    def _parse_snapshot_query(raw_query: Any) -> tuple[str | None, list[str] | None]:
+        if raw_query is None:
+            return None, None
+        items = list(raw_query.items()) if hasattr(raw_query, "items") else list(raw_query)
+        instances: list[str] = []
+        peers: list[str] = []
+        for key, value in items:
+            if key == "instance":
+                if not isinstance(value, str) or not value:
+                    raise Refused(400, "invalid-field", "instance must be a non-empty string")
+                instances.append(value)
+            elif key == "peer":
+                if not isinstance(value, str) or not value:
+                    raise Refused(400, "invalid-field", "peer must be a non-empty string")
+                peers.append(value)
+            else:
+                raise Refused(
+                    400,
+                    "invalid-field",
+                    f"api/runs/{{run_id}}/snapshot takes no {key!r}: the query parameters it takes are instance, peer",
+                )
+        if len(instances) > 1:
+            raise Refused(400, "invalid-field", "instance may be given at most once")
+        return (instances[0] if instances else None), (list(dict.fromkeys(peers)) if peers else None)
+
+    @staticmethod
+    def _is_run_paused(run: Run) -> bool:
+        ls = run.session.launcher_state
+        if isinstance(ls, dict) and isinstance(ls.get("paused"), bool):
+            return ls["paused"]
+        t = run.variables._last_snapshot_time or run.variables.time
+        if t is not None:
+            return bool(t.paused and not t.ended)
+        return False
+
+    async def get_run_snapshot(self, run_id: str, raw_query: Any = None) -> dict[str, Any]:
+        """Returns the authoritative variable snapshot for a paused active run or retained ended run."""
+        self.not_closing()
+        req_instance, req_peers = self._parse_snapshot_query(raw_query)
+        if req_instance is not None and req_instance != self.instance:
+            raise Refused(
+                409,
+                "session-changed",
+                f"instance {req_instance!r} does not match this server instance ({self.instance!r})",
+            )
+        run = self._find_run_by_id(run_id) if run_id else None
+        if run is None:
+            raise Refused(404, "not-found", f"no run named {run_id!r} is available")
+        if run.variables.state in ("off", "connecting", "failed"):
+            raise Refused(
+                409,
+                "variables-not-ready",
+                f"variables for run {run_id!r} are not ready (state: {run.variables.state})",
+                {"state": run.variables.state},
+            )
+        if req_peers is not None:
+            for name in req_peers:
+                if name not in run.variables.peers:
+                    raise Refused(
+                        400,
+                        "unknown-participant",
+                        f"no participant named {name!r} has variables in run {run_id!r}",
+                        {"peer": name},
+                    )
+        is_ended = run.session.state == "ended" or run.variables.state == "ended"
+        if not is_ended:
+            if not self._is_run_paused(run):
+                raise Refused(
+                    409,
+                    "not-paused",
+                    f"run {run_id!r} is running: pause it before reading a snapshot",
+                )
+            target_peers = set(req_peers) if req_peers is not None else None
+            await run.variables.refresh(target_peers, force=True)
+            self.not_closing()
+            if run.variables.state in ("off", "connecting", "failed"):
+                raise Refused(
+                    409,
+                    "variables-not-ready",
+                    f"variables for run {run_id!r} are not ready (state: {run.variables.state})",
+                    {"state": run.variables.state},
+                )
+            is_ended = run.session.state == "ended" or run.variables.state == "ended"
+            if not is_ended:
+                snap_time = run.variables._last_snapshot_time
+                if not self._is_run_paused(run) or (
+                    snap_time is not None and not snap_time.paused and not snap_time.ended
+                ):
+                    raise Refused(
+                        409,
+                        "not-paused",
+                        f"run {run_id!r} is running: pause it before reading a snapshot",
+                    )
+        return run.variables.snapshot_payload(
+            instance=self.instance,
+            run_state="ended" if is_ended else "paused",
+            peer_names=req_peers,
+            launcher_state=run.session.launcher_state,
+            ended_sim_ms=run.session.ended_sim_ms,
+        )
+
     def get_recording(self, *, directory: str | None = None) -> dict:
         run = self.current
         if run is None:
@@ -842,13 +944,10 @@ class RunManager:
         try:
             self.not_closing()
             start = allowed_start(self.facts(), self.run_facts().running)
+            if start["reason"] == "can-monitor-active":
+                raise Refused(409, "can-monitor-active", start["message"])
             if start["reason"] in ("already-running", "starting"):
-                message = (
-                    start["message"]
-                    if self._can_monitor_active() and start["message"]
-                    else "a simulation is running: stop it before preparing another"
-                )
-                raise Refused(409, "already-running", message)
+                raise Refused(409, "already-running", "a simulation is running: stop it before preparing another")
             yield
         finally:
             self._prepares_in_flight -= 1
@@ -862,7 +961,7 @@ class RunManager:
         if self._can_monitor_active():
             raise Refused(
                 409,
-                "already-running",
+                "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
         why_not = await self._no_variables()
@@ -870,7 +969,7 @@ class RunManager:
         if self._can_monitor_active():
             raise Refused(
                 409,
-                "already-running",
+                "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
         want_control = why_not is None
@@ -900,7 +999,7 @@ class RunManager:
             await self.runtime.release_config(config.relative)
             raise Refused(
                 409,
-                "already-running",
+                "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
         return {"instance": self.instance}
@@ -908,7 +1007,7 @@ class RunManager:
     async def start_run(self, req: RunRequest, body: dict) -> dict:
         self.not_closing()
         start = allowed_start(self.facts(), self.run_facts().running)
-        if start["reason"] in ("already-running", "starting"):
+        if start["reason"] in ("already-running", "starting", "can-monitor-active"):
             raise Refused(409, start["reason"], start["message"])
         # From here until the launcher is registered (or the start fails), no other run may start.
         self._starting = True
@@ -1386,6 +1485,15 @@ class RunManager:
                 ):
                     run.variables.read_last()  # the simulation is over: its control server closes soon
                 elif m["event"]["event"] == "state":
+                    ev = m["event"]
+                    if isinstance(ev.get("paused"), bool):
+                        run.variables.on_launcher_state(
+                            paused=ev["paused"],
+                            paused_at_ms=ev.get("paused_at_ms") if type(ev.get("paused_at_ms")) is int else None,
+                            paused_at_ns=ev.get("paused_at_ns") if type(ev.get("paused_at_ns")) is int else None,
+                            holding=bool(ev.get("holding", False)),
+                            time_epoch=ev.get("time_epoch") if type(ev.get("time_epoch")) is int else None,
+                        )
                     self._push_allowed()
         return sent
 

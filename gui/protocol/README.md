@@ -92,6 +92,7 @@ Every `api/` request has these conditions:
 | `POST api/time` `{command, ms, at_ms, value, id, run_id, instance}` | `{run_id, command}` (the command sent to the launcher, with its `id` if given) | `time.json` |
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | `{run_id, operation}` once every target ECU has queued or settled the operation (final outcome arrives as `operation` over WebSocket) | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}` (`session` is `null` if none; `allowed` as in "What the server accepts (`allowed`)" below; `timelines` is the list of retained `RetainedTimelineSummary` entries, oldest first) | `session-*.json` |
+| `GET api/runs/<run_id>/snapshot` (optional `?instance=<id>&peer=<name>`) | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: authoritative variable snapshot for a paused active run (`409 not-paused` while running) or retained cache of the most recently ended run (zero gRPC calls) | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: prepares a persistent launcher when eligible (`runtime` updates arrive over WebSocket) | — |
 | `GET api/dashboard?file=<configuration file>` | The dashboard file next to the configuration file: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | The scenarios in `scenarios` next to the configuration file (or `paths.scenarios` in `vehicle-sil.yaml`): `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -275,10 +276,12 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 404 | `not-found` | No such API or screen file |
 | 404 | `no-timeline` | `api/timeline/<run_id>`: the server has no timeline file of that run (see "Timeline of a scenario run (`api/timeline`)") |
 | 405 | `method-not-allowed` | A method other than `GET` on a screen file |
-| 409 | `already-running` | `api/run`: a run or standalone external CAN monitor is active; `POST api/can-monitor`: a simulation run or standalone external CAN monitor is already active |
+| 409 | `already-running` | `api/run`, `api/prepare`: a simulation run is active; `POST api/can-monitor`: a simulation run or standalone external CAN monitor is already active |
+| 409 | `can-monitor-active` | `api/run`, `api/prepare`: a standalone external CAN monitor is active; disconnect it before starting or preparing a simulation |
 | 409 | `starting` | `api/run`: another `api/run` is starting a run (the launcher has not been registered yet) |
 | 422 | `check-failed` | `api/run`: the check of what the run is made of did not pass, so no run was started (`detail` holds `{result, findings}`; "Check and start" above). Example: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`, `api/write`: no run is running |
+| 409 | `not-paused` | `GET api/runs/<run_id>/snapshot`: the target active run is currently running; pause it before reading an authoritative snapshot |
 | 409 | `launcher-unsupported` | Reserved in the error code schema for launcher capability mismatches (same-version launchers support all standard `api/check` and `api/run` options) |
 | 409 | `scenario-running` | `api/write`: the running run is running a scenario before handover (not written, so that the scenario result does not change). Example: `error-scenario-running.json` |
 | 409 | `session-changed` | `api/stop-session`, `api/time`, and `api/write`: the server `instance` or current `run_id` does not match the targeted run. No operation was sent. Example: `error-session-changed.json` |
@@ -501,13 +504,14 @@ If the launcher exits without writing `result`, the summary has `launcher.runnin
 
 ## What the server accepts (`allowed`)
 
-`allowed` is `{start, stop, force, save}`. Each of the four is `{ok, reason, message}`, and `save` also has `caution`: `ok` says whether the server would take the request now, `reason` is a code (`null` when `ok`), and `message` is one English sentence for a person (`null` when `ok`). As with error `code` in "Versioning and compatibility", `message` wording is not stable and may change; programs branch on `reason` (and `caution.code`). It is in `session` (the summary), in the `allowed` message, and, so that it is also there when there is no run, at the top of `hello` and of the answer of `api/session`. A screen can enable a button from `ok` and show `message`, without a table of its own. `api/run` that is sent anyway answers with the same code as the error of `start` (409 `already-running` and `starting`, 503 `shutting-down` and `launcher-unusable`). `api/stop-session` answers 200 `{instance, run_id}` or 409 `session-changed`. `POST api/config` sent anyway answers 403 `save-disabled` or 503 `shutting-down`.
+`allowed` is `{start, stop, force, save}`. Each of the four is `{ok, reason, message}`, and `save` also has `caution`: `ok` says whether the server would take the request now, `reason` is a code (`null` when `ok`), and `message` is one English sentence for a person (`null` when `ok`). As with error `code` in "Versioning and compatibility", `message` wording is not stable and may change; programs branch on `reason` (and `caution.code`). It is in `session` (the summary), in the `allowed` message, and, so that it is also there when there is no run, at the top of `hello` and of the answer of `api/session`. A screen can enable a button from `ok` and show `message`, without a table of its own. `api/run` that is sent anyway answers with the same code as the error of `start` (409 `already-running`, `starting`, and `can-monitor-active`, 503 `shutting-down` and `launcher-unusable`). `api/stop-session` answers 200 `{instance, run_id}` or 409 `session-changed`. `POST api/config` sent anyway answers 403 `save-disabled` or 503 `shutting-down`.
 
 | Field | `reason` | When |
 |---|---|---|
 | `start` | `shutting-down` | The server is ending |
 | | `already-running` | A run is running (its output is not yet read to the end), including the run that has just been registered while its `api/run` has not answered |
 | | `starting` | A run is starting (`api/run` has not answered) and no run is running |
+| | `can-monitor-active` | A standalone external CAN monitor is active; disconnect it before preparing or starting a managed simulation run |
 | | `launcher-unusable` | The launcher that was found cannot be used (`launcher.problems` of `api/app`). It is as the last probe found it |
 | `stop` | `shutting-down` | The server is ending, and stops the run itself |
 | | `starting` | A run is starting (`api/run` has not answered); `api/stop-session` rejects requests with `409 session-changed` until the new run is identified |
@@ -607,7 +611,7 @@ After authentication, a screen sends:
 - When the connection drops, all its watches are gone (send them again after reconnecting).
 - A watch continues across runs. Nothing arrives while there is no run, while the variable state is neither `ready` nor `ended`, or for variables the current run does not have (only for those). Naming a variable the current run does not have is not an error (you can watch before the run).
 
-The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "values": {"<name>": <value>}}}}`.
+The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}`.
 
 **When values arrive**
 
@@ -799,7 +803,7 @@ When the launcher advertises the `can-monitor` feature, clients can attach a pas
 | `POST api/can-monitor/stop` | `{}` (optional / empty body allowed) | `{instance, monitor}` (`CanMonitorSummary \| null`) |
 
 - **Request validation (`POST api/can-monitor`)**: `registry_uri` accepts a loopback `silkit://<loopback-host>:<port>` URI (`1`–`65535`) or a loopback shorthand (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, or `:<port>`, normalized to `silkit://127.0.0.1:<port>`, `silkit://localhost:<port>`, or `silkit://[::1]:<port>`), and rejects `0.0.0.0`, `[::]`, non-loopback hosts, other schemes, userinfo, paths, queries, fragments, and control characters; `networks` must contain `1`–`32` unique non-empty strings without control characters; optional `participant_name` (omit-only, non-empty string without control characters). Invalid values or unknown fields return `400 invalid-field`.
-- **Mutual exclusion (`409 already-running`)**: `POST api/can-monitor` returns `409 already-running` if a simulation run or another standalone external monitor is already active. Conversely, `POST api/run` returns `409 already-running` (and `allowed.start` has `ok: false`, `reason: "already-running"`) while an external monitor is active.
+- **Mutual exclusion (`409 already-running` / `409 can-monitor-active`)**: `POST api/can-monitor` returns `409 already-running` if a simulation run or another standalone external monitor is already active. Conversely, `POST api/run` and `POST api/prepare` return `409 can-monitor-active` (and `allowed.start` has `ok: false`, `reason: "can-monitor-active"`) while an external monitor is active.
 - **Feature gate (`400 unsupported`)**: `POST api/can-monitor` returns `400 unsupported` when the configured launcher does not advertise `"can-monitor"` in `version --json`.
 - **Summary and WebSocket notifications**: `CanMonitorMeta` is `{id, registry_uri, networks, participant_name, state, error}` (`id`: `"can-monitor-<n>"`, `state`: `"connecting" | "recording" | "ended" | "failed"`, `error`: string or `null`), and `CanMonitorSummary` adds `can` (`CanSummary`). State changes broadcast `can_status` with `run_id: monitor.id`, `can`, and `monitor: CanMonitorMeta`; `hello` carries `can_monitor: CanMonitorSummary | null` when the external monitor is the active (or most recently started) CAN source. Subscribed `watch_can` clients receive `can_frames` from the active source with `run_id` set to the monitor's `id`, and untimed external frames arrive with `at_ms: null` in the 7-element frame tuple.
 - **Graceful stop**: `POST api/can-monitor/stop` sends `{"command":"stop"}` + stdin EOF to `vehicle_sil_launch monitor` with bounded signal/process-group termination fallback and is idempotent when no monitor is active.

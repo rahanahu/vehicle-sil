@@ -140,6 +140,10 @@ class FakeControl:
         self.has_snapshot = snapshot
         self.between_reads = None  # called by GetSnapshot after it read the time, before it reads the values
         self.snapshot_settled: bool | None = None  # optional override for GetSnapshotReply.settled
+        self.peer_settled: dict[str, bool] | None = None  # optional per-peer override for PeerValues.settled
+        self.peer_virtual_time: dict[str, bool] = {}  # optional per-peer virtual_time override (default True)
+        self.peer_step_ns: dict[str, int] = {}  # optional per-peer step_ns override (default 0)
+        self.peer_sample_period_ns: dict[str, int] = {}  # optional per-peer sample_period_ns override (default 0)
         self.snapshot_requests: list = []  # GetSnapshotRequests taken
         self.snapshot_error = None  # optional callable(request, context) called at start of GetSnapshot
         self.max_snapshot_peers = 1024
@@ -159,7 +163,10 @@ class FakeControl:
         self.samples: dict[str, tuple[int, int, list, int]] = {}  # peer -> (time_ns, sequence, values, version)
         self.operations: dict[int, dict] = {}
         self.queued: list[dict] = []
-        self.time = {"now_ns": 0, "paused": False, "running": False, "ended": False, "version": 0}
+        self.time = {
+            "now_ns": 0, "paused": False, "running": False, "ended": False,
+            "holding": False, "time_epoch": 0, "version": 0,
+        }
         self.steps = 0
         self.seq = 0
         self.stopped = False
@@ -222,19 +229,53 @@ class FakeControl:
                 if outer.between_reads is not None:
                     outer.between_reads()
                 with outer.changed:  # ... then all the values at one moment
-                    values, newer = [], False
+                    raw_entries: list[tuple[str, tuple | None]] = []
+                    newer = False
                     for name in dict.fromkeys(request.peers) if request.peers else sorted(outer.peers):
-                        sample = outer.samples.get(name)
-                        if name not in outer.peers:
-                            values.append(outer.pb.PeerValues(peer=name))
-                        elif sample is None:
-                            values.append(outer.pb.PeerValues(peer=name, incarnation="1"))
-                        else:
+                        sample = outer.samples.get(name) if name in outer.peers else None
+                        if sample is not None:
                             newer = newer or sample[0] > now_ns
-                            values.append(outer.pb.PeerValues(peer=name, incarnation="1",
-                                                              snapshot=outer._snapshot(name, sample)))
-                consistent = time.paused and not time.ended and not newer
-                settled = consistent if outer.snapshot_settled is None else outer.snapshot_settled
+                        raw_entries.append((name, sample))
+                    consistent = time.paused and not time.ended and not newer
+                    default_settled = consistent if outer.snapshot_settled is None else outer.snapshot_settled
+                    values = []
+                    for name, sample in raw_entries:
+                        if name not in outer.peers:
+                            p_settled = (
+                                outer.peer_settled[name]
+                                if outer.peer_settled is not None and name in outer.peer_settled
+                                else default_settled
+                            )
+                            values.append(outer.pb.PeerValues(peer=name, settled=p_settled))
+                        else:
+                            connected = not outer.time["ended"]
+                            vt = outer.peer_virtual_time.get(name, True)
+                            p_settled = (
+                                outer.peer_settled[name]
+                                if outer.peer_settled is not None and name in outer.peer_settled
+                                else default_settled
+                            )
+                            av = (
+                                [outer._availability(s) for s in outer.states[name][0]]
+                                if name in outer.states
+                                else []
+                            )
+                            kwargs: dict = {
+                                "peer": name,
+                                "incarnation": "1",
+                                "connected": connected,
+                                "virtual_time": vt,
+                                "settled": p_settled,
+                                "availability": av,
+                            }
+                            if sample is not None:
+                                kwargs["snapshot"] = outer._snapshot(name, sample)
+                            values.append(outer.pb.PeerValues(**kwargs))
+                settled = (
+                    (consistent and all(v.settled for v in values))
+                    if outer.snapshot_settled is None
+                    else outer.snapshot_settled
+                )
                 reply = outer.pb.GetSnapshotReply(time=time, values=values,
                                                   consistent=consistent, settled=settled)
                 if reply.ByteSize() > outer.max_snapshot_bytes:
@@ -315,9 +356,27 @@ class FakeControl:
             now[names.index(variable)] = state
         self.states[peer] = (now, self.version)
 
-    def set_time(self, sim_ms: int, paused: bool, running: bool = True, ended: bool = False) -> None:
+    def set_time(
+        self,
+        sim_ms: int,
+        paused: bool,
+        running: bool = True,
+        ended: bool = False,
+        *,
+        holding: bool | None = None,
+        time_epoch: int | None = None,
+    ) -> None:
         with self.changed:
-            new = {"now_ns": sim_ms * NS_PER_MS, "paused": paused, "running": running, "ended": ended}
+            eff_holding = (paused and not running and not ended) if holding is None else holding
+            eff_epoch = self.time["time_epoch"] if time_epoch is None else time_epoch
+            new = {
+                "now_ns": sim_ms * NS_PER_MS,
+                "paused": paused,
+                "running": running,
+                "ended": ended,
+                "holding": eff_holding,
+                "time_epoch": eff_epoch,
+            }
             if all(self.time[k] == v for k, v in new.items()):
                 return
             self.version += 1
@@ -390,8 +449,17 @@ class FakeControl:
                 if v[key] is not None:
                     setattr(info, key, v[key])
             schema.append(info)
-        return pb.PeerInfo(participant=name, incarnation="1", connected=not self.time["ended"], schema=schema,
-                           has_agent=True, simulation_state="Running")
+        return pb.PeerInfo(
+            participant=name,
+            incarnation="1",
+            connected=not self.time["ended"],
+            schema=schema,
+            has_agent=True,
+            simulation_state="Running",
+            virtual_time=self.peer_virtual_time.get(name, True),
+            step_ns=self.peer_step_ns.get(name, 0),
+            sample_period_ns=self.peer_sample_period_ns.get(name, 0),
+        )
 
     def _availability(self, state: str):
         return getattr(self.pb, "AVAILABILITY_" + state.upper())
@@ -411,8 +479,15 @@ class FakeControl:
 
     def _time(self):
         t = self.time
-        return self.pb.TimeState(available=True, now_ns=t["now_ns"], paused=t["paused"], running=t["running"],
-                                 ended=t["ended"])
+        return self.pb.TimeState(
+            available=True,
+            now_ns=t["now_ns"],
+            paused=t["paused"],
+            running=t["running"],
+            ended=t["ended"],
+            holding=t.get("holding", False),
+            time_epoch=t.get("time_epoch", 0),
+        )
 
     def _operation(self, op: dict):
         pb = self.pb

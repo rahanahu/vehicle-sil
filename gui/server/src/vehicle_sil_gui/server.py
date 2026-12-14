@@ -35,11 +35,12 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequ
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
                         PrepareResponse, REQUEST_FIELDS, RecordingResponse, RunRequest, RunResponse,
-                        ScenarioSaveRequest, ScenarioSaveResponse,
+                        RunSnapshotResponse, ScenarioSaveRequest, ScenarioSaveResponse,
                         ScenariosResponse, SessionResponse, StopSessionRequest, StopSessionResponse,
                         TimeCommandAck, TimeCommandRequest, WriteRequest, WriteResponse,
                         error_payload, format_validation_error, model_allowed_fields, parse_json_object,
                         validate_model_defer_file)
+from .hub import encode
 from .refusal import Refused
 from .run_manager import Limits, RunManager, SILENT_AFTER_S, VariableLimits
 from .static import MAX_FILE_BYTES, NOT_BUILT, StaticFiles, TooLarge
@@ -196,6 +197,20 @@ API_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/api/session", "get_session", "getSession",
               "Get the current run summary, server availability, and runtime status",
               tags=("runs",), response_model=SessionResponse, error_statuses=(401, 403)),
+    RouteSpec("GET", "/api/runs/{run_id}/snapshot", "get_run_snapshot", "getRunSnapshot",
+              "Get authoritative paused or retained-ended variable snapshot for a run",
+              tags=("runs",), path_params=("run_id",),
+              optional_query_params=("instance", "peer"),
+              response_model=RunSnapshotResponse,
+              error_statuses=(400, 401, 403, 404, 409, 503),
+              description=(
+                  "Returns the authoritative variable snapshot for a paused active run (projected directly from "
+                  "Control Server `GetSnapshot`) or from the retained cache of the most recently ended run without "
+                  "gRPC calls. Rejects running runs with `409 not-paused`, invalid/unknown query keys or empty `peer` "
+                  "with `400 invalid-field`, mismatched `instance` with `409 session-changed`, unknown `run_id` with "
+                  "`404 not-found`, unready variables with `409 variables-not-ready`, and unknown `peer` names with "
+                  "`400 unknown-participant`."
+              )),
     RouteSpec("GET", "/api/dashboard", "get_dashboard", "getDashboard",
               "Read the dashboard layout for a configuration file",
               tags=("configs",), query_params=("file",), response_model=DashboardResponse,
@@ -686,6 +701,10 @@ class GuiServer:
 
     async def get_session(self, request: web.Request) -> web.Response:
         return web.Response(text=self.runs.get_session_payload(), content_type="application/json")
+
+    async def get_run_snapshot(self, request: web.Request) -> web.Response:
+        payload = await self.runs.get_run_snapshot(request.match_info["run_id"], request.query)
+        return web.Response(text=encode(payload), content_type="application/json")
 
     async def get_dashboard(self, request: web.Request) -> web.Response:
         return web.json_response(await self.configs.dashboard(request.query.get("file")))

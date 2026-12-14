@@ -54,8 +54,10 @@ class ErrorCode(StrEnum):
     METHOD_NOT_ALLOWED = ("method-not-allowed", 405)
     # HTTP 409
     ALREADY_RUNNING = ("already-running", 409)
+    CAN_MONITOR_ACTIVE = ("can-monitor-active", 409)
     STARTING = ("starting", 409)
     NOT_RUNNING = ("not-running", 409)
+    NOT_PAUSED = ("not-paused", 409)
     LAUNCHER_UNSUPPORTED = ("launcher-unsupported", 409)
     SCENARIO_RUNNING = ("scenario-running", 409)
     SESSION_CHANGED = ("session-changed", 409)

@@ -198,8 +198,10 @@ def test_paused_is_what_one_read_says_of_the_time_and_the_values(monkeypatch) ->
         await v.refresh({"Engine"})
         m = message(v)
         assert (m["paused"], m["sim_ms"]) == (True, 100) and source.reads == [["Engine"]]
-        assert m["peers"]["Engine"] == {"sample_ms": 90, "values": {"throttle": 0.0, "rpm": 90, "gear": 0,
-                                                                    "lamp": False, "count": 0, "free": 0.0}}
+        assert m["peers"]["Engine"] == {
+            "sample_ms": 90, "sample_ns": 90_000_000, "sample_seq": 9,
+            "values": {"throttle": 0.0, "rpm": 90, "gear": 0, "lamp": False, "count": 0, "free": 0.0},
+        }
         # The step at 100 itself comes while it stands still: a second answer for the same time, with other
         # values. It is not asked for at every period (nothing else can come), but it is found, and it is news.
         watch = Watch(1, None, 0.02, 0.0, lambda w: None)
@@ -946,7 +948,9 @@ def test_the_stamp_of_a_watch_changes_only_with_what_it_shows() -> None:
     assert engine.sent == v.stamp(engine)  # another peer's sample
     v.on_samples({"Engine": sample(10, 1, rpm=7)})
     assert engine.sent != v.stamp(engine)
-    assert v.values_message(engine)["peers"] == {"Engine": {"sample_ms": 10, "values": {"rpm": 7}}}
+    assert v.values_message(engine)["peers"] == {
+        "Engine": {"sample_ms": 10, "sample_ns": 10_000_000, "sample_seq": 1, "values": {"rpm": 7}},
+    }
     v.on_time(running(20))
     assert engine.sent != v.stamp(engine)  # the time is in the message
 

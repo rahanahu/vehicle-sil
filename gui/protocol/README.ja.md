@@ -92,6 +92,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `POST api/time` `{command, ms, at_ms, value, id, run_id, instance}` | `{run_id, command}`（ランチャーに送ったコマンド。`id` があればそれも） | `time.json` |
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation}`（最終結果は WebSocket の `operation`） | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」、`timelines` は保持中の `RetainedTimelineSummary` 一覧・古い順） | `session-*.json` |
+| `GET api/runs/<run_id>/snapshot`（任意の `?instance=<id>&peer=<name>`） | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: 一時停止中の実行（走行中は `409 not-paused`）または直近終了 1 Run キャッシュ（gRPC 0 回）の権威変数スナップショット | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
 | `GET api/dashboard?file=<configuration file>` | 設定ファイルの隣のダッシュボードのファイル: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -275,10 +276,12 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 404 | `not-found` | そういう API や画面のファイルはない |
 | 404 | `no-timeline` | `api/timeline/<run_id>`: その実行の時間の軸のファイルを、サーバーが持っていない（「シナリオの実行の時間の軸（`api/timeline`）」） |
 | 405 | `method-not-allowed` | 画面のファイルに `GET` 以外 |
-| 409 | `already-running` | `api/run`: 実行またはスタンドアロン外部 CAN モニターが稼働中。`POST api/can-monitor`: シミュレーション実行またはスタンドアロン外部 CAN モニターがすでに稼働中 |
+| 409 | `already-running` | `api/run`、`api/prepare`: シミュレーション実行が稼働中。`POST api/can-monitor`: シミュレーション実行またはスタンドアロン外部 CAN モニターがすでに稼働中 |
+| 409 | `can-monitor-active` | `api/run`、`api/prepare`: スタンドアロン外部 CAN モニターが稼働中。シミュレーションの準備・開始前に切断が必要 |
 | 409 | `starting` | `api/run`: 別の `api/run` が実行を始めている途中（ランチャーをまだ登録していない） |
 | 422 | `check-failed` | `api/run`: 実行を成す内容の照合が通らなかったので、実行を始めなかった（`detail` は `{result, findings}`。上の「照合と開始」）。例: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`、`api/write`: 動いている実行がない |
+| 409 | `not-paused` | `GET api/runs/<run_id>/snapshot`: 対象のアクティブ実行が走行中。スナップショット読取り前に一時停止が必要 |
 | 409 | `launcher-unsupported` | ランチャー機能不一致向けにエラーコードのスキーマで予約（同一バージョンのランチャーは標準の `api/check`・`api/run` オプションをすべてサポート） |
 | 409 | `scenario-running` | `api/write`: 動いている実行が引き継ぎ前のシナリオを実行している（シナリオの結果を変えないため、書かない）。例 `error-scenario-running.json` |
 | 409 | `session-changed` | `api/stop-session`、`api/time`、`api/write`: サーバーの `instance` または現在の `run_id` が対象と一致しない。操作は送られていない。例 `error-session-changed.json` |
@@ -501,13 +504,14 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 
 ## サーバーが受け付けること（`allowed`）
 
-`allowed` は `{start, stop, force, save}` です。4 つはそれぞれ `{ok, reason, message}` で（`save` には `caution` もあります）、`ok` はサーバーがいまそのリクエストを受け付けるか、`reason` は理由のコード（`ok` のときは `null`）、`message` は人に見せる英語の 1 文（`ok` のときは `null`）です。「版と互換」のエラー `code` と同じく、`message` の文言は安定契約ではなく変わることがあります。プログラムの分岐には `reason`（と `caution.code`）を使ってください。`session`（要約）と `allowed` のメッセージに入り、実行がないときにも読めるように、`hello` と `api/session` の答えの最上位にも入ります。画面は、`ok` でボタンを使えるようにし、`message` を出せば、自分の表を持たずに済みます。それでも送られた `api/run` は、`start` の理由と同じコードのエラーを返します（409 `already-running`、`starting`、503 `shutting-down`、`launcher-unusable`）。`api/stop-session` は 200 `{instance, run_id}` か 409 `session-changed` を返します。それでも送られた `POST api/config` は、403 `save-disabled` か 503 `shutting-down` を返します。
+`allowed` は `{start, stop, force, save}` です。4 つはそれぞれ `{ok, reason, message}` で（`save` には `caution` もあります）、`ok` はサーバーがいまそのリクエストを受け付けるか、`reason` は理由のコード（`ok` のときは `null`）、`message` は人に見せる英語の 1 文（`ok` のときは `null`）です。「版と互換」のエラー `code` と同じく、`message` の文言は安定契約ではなく変わることがあります。プログラムの分岐には `reason`（と `caution.code`）を使ってください。`session`（要約）と `allowed` のメッセージに入り、実行がないときにも読めるように、`hello` と `api/session` の答えの最上位にも入ります。画面は、`ok` でボタンを使えるようにし、`message` を出せば、自分の表を持たずに済みます。それでも送られた `api/run` は、`start` の理由と同じコードのエラーを返します（409 `already-running`、`starting`、`can-monitor-active`、503 `shutting-down`、`launcher-unusable`）。`api/stop-session` は 200 `{instance, run_id}` か 409 `session-changed` を返します。それでも送られた `POST api/config` は、403 `save-disabled` か 503 `shutting-down` を返します。
 
 | フィールド | `reason` | いつ |
 |---|---|---|
 | `start` | `shutting-down` | サーバーが終わろうとしている |
 | | `already-running` | 実行が動いている（出力を最後まで読み終えていない間も）。`api/run` がまだ答えていないが、登録したばかりの実行も含む |
 | | `starting` | 実行を始めている途中（`api/run` がまだ答えていない）で、動いている実行がない |
+| | `can-monitor-active` | スタンドアロン外部 CAN モニターが稼働中。シミュレーションの準備・開始前に切断が必要 |
 | | `launcher-unusable` | 見つけたランチャーが使えない（`api/app` の `launcher.problems`）。最後に調べた結果のとおり |
 | `stop` | `shutting-down` | サーバーが終わろうとしていて、実行はサーバー自身が止める |
 | | `starting` | 実行を始めている途中（`api/run` がまだ答えていない）。新しい実行が確定するまで `api/stop-session` は `409 session-changed` を返す |
@@ -607,7 +611,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 - 接続が切断されると、その接続の watch は全部なくなります（再接続したら送り直します）。
 - watch は実行をまたいで続きます。実行がないとき、変数の状態が `ready` と `ended` のどちらでもないとき、いまの実行にない変数（その分だけ）には、何も届きません。いまの実行にない名前を挙げてもエラーではありません（実行の前に watch できます）。
 
-サーバーは `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "values": {"<name>": <value>}}}}` を送ります。
+サーバーは `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}` を送ります。
 
 **いつ届くか**
 
@@ -799,7 +803,7 @@ J1939 再構成の 2 エンドポイント（`GET api/runs/<run_id>/can/j1939/me
 | `POST api/can-monitor/stop` | `{}`（省略・空本文も可） | `{instance, monitor}`（`CanMonitorSummary \| null`） |
 
 - **リクエスト検証（`POST api/can-monitor`）**: `registry_uri` はループバックの `silkit://<loopback-host>:<port>`（ポート `1`〜`65535`）またはループバック省略記法（`127.0.0.1:<port>`、`localhost:<port>`、`[::1]:<port>`、`:<port>`。`silkit://127.0.0.1:<port>`、`silkit://localhost:<port>`、`silkit://[::1]:<port>` に正規化）を受け付け、`0.0.0.0`、`[::]`、非ループバックホスト、他スキーム、userinfo、パス、クエリ、フラグメント、制御文字は拒否します。`networks` は制御文字を含まない空でない一意な文字列を `1`〜`32` 個、任意の `participant_name` は省略のみ可（制御文字を含まない空でない文字列）。不正な値や未知のフィールドは `400 invalid-field` を返します。
-- **通常実行との排他（`409 already-running`）**: シミュレーション実行または別のスタンドアロン外部モニターが稼働中のとき、`POST api/can-monitor` は `409 already-running` を返します。逆に外部モニターが稼働中のときは `POST api/run` が `409 already-running` を返し、`allowed.start` も `ok: false`・`reason: "already-running"` になります。
+- **通常実行との排他（`409 already-running` / `409 can-monitor-active`）**: シミュレーション実行または別のスタンドアロン外部モニターが稼働中のとき、`POST api/can-monitor` は `409 already-running` を返します。逆に外部モニターが稼働中のときは `POST api/run` と `POST api/prepare` が `409 can-monitor-active` を返し、`allowed.start` も `ok: false`・`reason: "can-monitor-active"` になります。
 - **機能ゲート（`400 unsupported`）**: ランチャーの `version --json` に `"can-monitor"` が含まれない場合、`POST api/can-monitor` は `400 unsupported` を返します。
 - **要約と WebSocket 通知**: `CanMonitorMeta` は `{id, registry_uri, networks, participant_name, state, error}`（`id`: `"can-monitor-<n>"`、`state`: `"connecting" | "recording" | "ended" | "failed"`、`error`: 文字列または `null`）、`CanMonitorSummary` はこれに `can`（`CanSummary`）を加えた形です。状態変化時は `run_id: monitor.id`、`can`、`monitor: CanMonitorMeta` を持つ `can_status` を全接続へ送信し、外部モニターが有効（または直近）の CAN ソースである場合は `hello` に `can_monitor: CanMonitorSummary | null` を含めます。`watch_can` を購読中の接続には有効なソースから `run_id` をモニター ID とする `can_frames` が届き、時刻なしの外部フレームは 7 要素タプルの `at_ms` が `null` で届きます。
 - **正常停止**: `POST api/can-monitor/stop` は `vehicle_sil_launch monitor` へ標準入力 `{"command":"stop"}` + EOF を送り（タイムアウト時はシグナル・プロセスグループ終了へフォールバック）、稼働中のモニターがなくても冪等に 200 を返します。

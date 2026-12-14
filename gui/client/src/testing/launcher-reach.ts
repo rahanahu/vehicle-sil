@@ -70,7 +70,9 @@ export const PASSED_THROUGH: readonly string[] = [
   'event result: run',
   'event result: status',
   'event scenario_step: run',
+  'event state: paused_at_ns',
   'event state: run',
+  'event state: time_epoch',
   'event time: run',
   // The ranges of step and speed
   'event state: allowed.speed.max',

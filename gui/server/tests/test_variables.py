@@ -115,10 +115,15 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
         # Standing still at 200: every step that began before it is in (and the one that begins there has
         # run too), for every peer.
         assert got[-1]["peers"] == {
-            "Engine": {"sample_ms": 200, "values": {"ecu.connected": True, "engine.demand": 40.0,
-                                                    "engine.speed": 600, "engine.mode": 1}},
-            "Dashboard": {"sample_ms": 200, "values": {"ecu.connected": True, "dashboard.demand": 0.0,
-                                                       "dashboard.speed": 200, "dashboard.mode": 0}}}
+            "Engine": {
+                "sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2,
+                "values": {"ecu.connected": True, "engine.demand": 40.0, "engine.speed": 600, "engine.mode": 1},
+            },
+            "Dashboard": {
+                "sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2,
+                "values": {"ecu.connected": True, "dashboard.demand": 0.0, "dashboard.speed": 200, "dashboard.mode": 0},
+            },
+        }
         # Nothing that was sent on the way called another time paused.
         assert {(m["sim_ms"]) for m in ws.received if m["type"] == "values" and m["paused"]} == {0, 200}
         # A check meanwhile starts another process: the connection to the control server goes on.
@@ -130,8 +135,12 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
                                                                {"peer": "Nobody", "name": "x"}]})
         one = (await ws.until(is_values(1)))[-1]
         two = (await ws.until(is_values(2)))[-1]
-        assert one["peers"] == {"Engine": {"sample_ms": 200, "values": {"engine.demand": 40.0}}}
-        assert two["peers"] == {"Dashboard": {"sample_ms": 200, "values": {"dashboard.speed": 200}}}
+        assert one["peers"] == {
+            "Engine": {"sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2, "values": {"engine.demand": 40.0}},
+        }
+        assert two["peers"] == {
+            "Dashboard": {"sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2, "values": {"dashboard.speed": 200}},
+        }
         await ws.send({"type": "unwatch", "id": 2})
         # A screen opened now has the schema and the operation in hello.
         late = await c.ws()
@@ -1100,6 +1109,8 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
             assert final_val["peers"] == {
                 "Engine": {
                     "sample_ms": 50,
+                    "sample_ns": 50_000_000,
+                    "sample_seq": 5,
                     "values": {
                         "ecu.connected": True,
                         "engine.demand": 88.5,
@@ -1536,3 +1547,161 @@ def test_running_never_exposes_ready_with_empty_peers(tmp_path: Path, control_en
         await ws.until(is_ended)
         await ws.close()
     run_stub_gui(talk, tmp_path, env=control_env)
+
+
+def test_variables_snapshot_projection_quarantine_trivial_standing_and_on_launcher_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies per-peer settled/availability projection, settle quarantine, trivial standing, and on_launcher_state."""
+    from vehicle_sil_gui import variables as variables_mod
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
+    from vehicle_sil_gui.variables import MAX_SETTLE_ATTEMPTS, Variables, Watch
+
+    class _SnapshotMetadataSource:
+        def __init__(self) -> None:
+            self.sink = None
+            self.calls: list[tuple[list[str], bool]] = []
+            self.time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
+            self.samples: dict[str, ListSample | None] = {
+                "Engine": ListSample("e1", 10_000_000, 2, [1500]),
+                "Manual": ListSample("m1", 0, 1, [100]),
+                "Realtime": ListSample("r1", 5_000_000, 1, [42]),
+                "Dropped": ListSample("d1", 0, 1, [7]),
+            }
+            self.peer_settled: dict[str, bool] = {
+                "Engine": True,
+                "Manual": False,
+                "Realtime": False,  # ignored because virtual_time is False -> trivially settled
+                "Dropped": False,   # ignored because connected is False -> trivially settled
+            }
+            self.peer_availability: dict[str, dict[str, str]] = {
+                "Engine": {"rpm": "inactive"},
+            }
+
+        def start(self, sink) -> None:
+            self.sink = sink
+
+        async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+            return []
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            self.calls.append((list(peers), settle))
+            return SnapshotInfo(
+                time=self.time,
+                samples={p: self.samples.get(p) for p in peers},
+                consistent=self.time.paused and not self.time.ended,
+                settled=all(self.peer_settled.get(p, True) for p in peers),
+                peer_settled={p: self.peer_settled.get(p, True) for p in peers},
+                peer_availability={p: dict(self.peer_availability[p]) for p in peers if p in self.peer_availability},
+            )
+
+        async def read_operation(self, seq: int, timeout_s: float):
+            return None
+
+        async def wait_queued(self, seq: int, timeout_s: float):
+            return None
+
+        async def write(self, writes, at_ns, late, timeout_s):
+            return 1
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        now_t = [100.0]
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: now_t[0])
+
+        wakes = [0]
+        src = _SnapshotMetadataSource()
+        v = Variables("run-1", lambda _msgs: None, on_wake=lambda: wakes.__setitem__(0, wakes[0] + 1))
+        v.expect()
+        v.connect(src)
+        v.on_peers([
+            PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output", "availability": "active"}],
+                     virtual_time=True, step_ns=10_000_000, sample_period_ns=10_000_000),
+            PeerInfo("Manual", "m1", True, [{"name": "rpm", "type": "integer", "role": "output"}],
+                     virtual_time=True, step_ns=10_000_000, sample_period_ns=0),
+            PeerInfo("Realtime", "r1", True, [{"name": "rpm", "type": "integer", "role": "output"}],
+                     virtual_time=False, step_ns=None, sample_period_ns=0),
+            PeerInfo("Dropped", "d1", False, [{"name": "rpm", "type": "integer", "role": "output"}],
+                     virtual_time=True, step_ns=10_000_000, sample_period_ns=0),
+        ], [])
+        v.on_time(src.time)
+        v.on_synced()
+
+        # Summary carries virtual_time, step_ns, sample_period_ns
+        peers_by_name = {p["name"]: p for p in v.summary()["peers"]}
+        assert peers_by_name["Engine"]["virtual_time"] is True
+        assert peers_by_name["Engine"]["step_ns"] == 10_000_000
+        assert peers_by_name["Engine"]["sample_period_ns"] == 10_000_000
+        assert peers_by_name["Realtime"]["virtual_time"] is False
+
+        # Single batch refresh (no N+1 individual probes): projects per-peer settled & availability
+        await v.refresh()
+        assert src.calls == [(["Engine", "Manual", "Realtime", "Dropped"], True)]
+        assert v.peers["Engine"].index["rpm"]["availability"] == "inactive"
+
+        # Multi-ECU watch with healthy Engine + Realtime (!virtual_time) + Dropped (!connected) is paused=True
+        w_healthy = Watch(1, [("Engine", "rpm"), ("Realtime", "rpm"), ("Dropped", "rpm")], 0.02, 0.0, lambda _: None)
+        msg_healthy = v.values_message(w_healthy)
+        assert msg_healthy["paused"] is True
+        assert msg_healthy["sim_ms"] == 10
+        assert msg_healthy["peers"]["Engine"]["sample_ns"] == 10_000_000
+        assert msg_healthy["peers"]["Engine"]["sample_seq"] == 2
+
+        # Watch including unsettled Manual is paused=False
+        w_manual = Watch(2, [("Engine", "rpm"), ("Manual", "rpm")], 0.02, 0.0, lambda _: None)
+        assert v.values_message(w_manual)["paused"] is False
+
+        # Reach MAX_SETTLE_ATTEMPTS (3) consecutive unsettled reads for Manual -> quarantined
+        for _ in range(MAX_SETTLE_ATTEMPTS - 1):
+            await v.refresh()
+        assert "Manual" in v._quarantined_peers
+        assert "Engine" not in v._quarantined_peers
+
+        # Next refresh queries unquarantined peers with settle=True and Manual with settle=False (0ms non-blocking)
+        src.calls.clear()
+        await v.refresh()
+        assert (["Engine", "Realtime", "Dropped"], True) in src.calls
+        assert (["Manual"], False) in src.calls
+
+        # Late sample arrives for Manual -> settles and immediately clears quarantine
+        src.samples["Manual"] = ListSample("m1", 10_000_000, 2, [555])
+        src.peer_settled["Manual"] = True
+        src.calls.clear()
+        await v.refresh()
+        assert "Manual" not in v._quarantined_peers
+        assert v.values_message(w_manual)["paused"] is True
+
+        # Within STANDING_READ_S (250ms), normal refresh skips; on_launcher_state(paused=True) sets _news and wakes
+        now_t[0] += 0.01
+        src.calls.clear()
+        await v.refresh()
+        assert src.calls == []
+
+        prev_wakes = wakes[0]
+        src.time = TimeInfo(20_000_000, True, True, False, holding=False, time_epoch=2)
+        src.samples["Engine"] = ListSample("e1", 20_000_000, 3, [2000])
+        v.on_launcher_state(paused=True, paused_at_ms=20, paused_at_ns=20_000_000, holding=False, time_epoch=2)
+        assert wakes[0] == prev_wakes + 1
+        assert v._news is True
+        await v.refresh()
+        assert src.calls == [(["Engine", "Manual", "Realtime", "Dropped"], True)]
+        assert v.values_message(w_healthy)["sim_ms"] == 20
+
+        # Quarantine on Manual at epoch=3 resets completely when paused=False arrives
+        src.time = TimeInfo(30_000_000, True, True, False, holding=False, time_epoch=3)
+        src.peer_settled["Manual"] = False
+        v.on_launcher_state(paused=True, paused_at_ms=30, paused_at_ns=30_000_000, holding=False, time_epoch=3)
+        for _ in range(MAX_SETTLE_ATTEMPTS):
+            await v.refresh()
+        assert "Manual" in v._quarantined_peers
+
+        # on_launcher_state(paused=False) immediately unsettles and clears quarantine without waiting for Watch poll
+        epoch_before = v._epoch
+        v.on_launcher_state(paused=False, paused_at_ms=None, paused_at_ns=None, holding=False, time_epoch=4)
+        assert v._epoch == epoch_before + 1
+        assert "Manual" not in v._quarantined_peers
+        assert v.values_message(w_healthy)["paused"] is False
+
+    asyncio.run(scenario())
+

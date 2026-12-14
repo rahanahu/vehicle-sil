@@ -229,5 +229,6 @@ def test_variables_state_snapshot_merge_and_watch_values() -> None:
     )
     assert msg == {
         "type": "values", "watch_id": 7, "run_id": "r-1",
-        "sim_ms": 30, "paused": True, "peers": {"A": {"sample_ms": 30, "values": {"rpm": 1200}}},
+        "sim_ms": 30, "paused": True,
+        "peers": {"A": {"sample_ms": 30, "sample_ns": 30_000_000, "sample_seq": 1, "values": {"rpm": 1200}}},
     }

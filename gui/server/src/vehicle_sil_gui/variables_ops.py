@@ -242,7 +242,17 @@ def build_variables_summary(
             left_out = max(left_out, entry["seq"])
     return {
         "state": state, "reason": reason,
-        "peers": [{"name": p.name, "connected": p.connected, "variables": p.variables} for p in peers.values()],
+        "peers": [
+            {
+                "name": p.name,
+                "connected": p.connected,
+                "virtual_time": p.virtual_time,
+                "step_ns": p.step_ns,
+                "sample_period_ns": p.sample_period_ns,
+                "variables": p.variables,
+            }
+            for p in peers.values()
+        ],
         "peers_omitted": peers_omitted, "variables_omitted": variables_omitted,
         "operations": listed, "operations_from_seq": left_out + 1,
         "operations_open_omitted": forgotten_open_count,

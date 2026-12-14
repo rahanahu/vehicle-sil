@@ -1,7 +1,7 @@
 """Single-source-of-truth Pydantic v2 wire contracts for the GUI server (`vehicle_sil_gui: 5`).
 
 Zero `aiohttp` imports and zero I/O. Provides `OmitOnly` + `ContractJsonSchemaGenerator`,
-strictly typed HTTP (34 endpoints), WebSocket (20 frames), CLI (`--json`), and Events v4 models,
+strictly typed HTTP (35 endpoints), WebSocket (20 frames), CLI (`--json`), and Events v4 models,
 the centralized `ErrorCode` catalog, and strict JSON / validation formatting helpers.
 Shared numeric and enum constants are imported from stdlib-only `vehicle_sil_control.protocol`.
 """
@@ -264,12 +264,16 @@ from .responses import (
     RecordingResponse,
     RecordingSummary,
     RunResponse,
+    RunSnapshotPeer,
+    RunSnapshotPeerStatus,
+    RunSnapshotResponse,
     ScenarioCallFrame,
     ScenarioEntry,
     ScenarioSaveResponse,
     ScenariosResponse,
     ServerLimits,
     StopSessionResponse,
+    VariableAvailabilityState,
     VariablesAvailability,
     WriteResponse,
 )
@@ -554,6 +558,9 @@ __all__ = [
     "ResumeCommandRequest",
     "RunRequest",
     "RunResponse",
+    "RunSnapshotPeer",
+    "RunSnapshotPeerStatus",
+    "RunSnapshotResponse",
     "RunStartEvent",
     "RunTarget",
     "RunUntilCommand",
@@ -601,6 +608,7 @@ __all__ = [
     "UnknownLauncherEvent",
     "Utf8ParamScalar",
     "Utf8Str",
+    "VariableAvailabilityState",
     "VariableEnumItem",
     "VariablePeer",
     "VariableRef",

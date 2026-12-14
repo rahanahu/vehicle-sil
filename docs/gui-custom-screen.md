@@ -536,6 +536,7 @@ Each entry in `front.controls` (`start`, `stop`, `force_stop`, `pause`, `resume`
 | `busy` | Client | All except `save` | An earlier request for the same operation from this page has not been answered yet. |
 | `starting` | GUI server / Client | `start`, `stop`, `force_stop` | A run start is in flight and cannot yet be identified or overlapped. |
 | `already-running` | GUI server / Client | `start` | A run is already active; stop it and wait for it to end before starting another. |
+| `can-monitor-active` | GUI server | `start` | A standalone external CAN monitor is active; disconnect it before starting a simulation run. |
 | `launcher-unusable` | GUI server | `start` | The configured `vehicle_sil_launch` failed its probe or version/feature check. |
 | `shutting-down` | GUI server | `start`, `stop`, `force_stop`, `save` | The GUI server is shutting down and accepts no new operations. |
 | `not-running` | GUI server / Client / Launcher | `stop`, `force_stop`, `pause`, `resume`, `step`, `run_until`, `speed` | No active simulation run (or the simulation has already ended). |

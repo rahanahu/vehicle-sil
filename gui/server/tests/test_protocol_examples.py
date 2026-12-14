@@ -1867,7 +1867,8 @@ def _sample_allowed() -> dict:
 def _sample_launcher_state() -> dict:
     ok = {"ok": True, "reason": None, "message": None, "caution": None}
     return {
-        "rev": 1, "seq": 5, "phase": "running", "paused": False, "paused_at_ms": None, "holding": False,
+        "rev": 1, "seq": 5, "phase": "running", "paused": False, "paused_at_ms": None,
+        "paused_at_ns": None, "holding": False, "time_epoch": 0,
         "speed": 1, "pacing": "on-time", "stop": {"requests": 0, "by": None}, "scenario": False,
         "handed_over": False, "scenario_over_at_ms": None, "outside": [],
         "allowed": {
@@ -2046,11 +2047,11 @@ def test_cli_json_schema_validates_readiness(tmp_path: Path) -> None:
 
 
 def test_protocol_contract_schemas_are_valid() -> None:
-    """openapi.yaml (all 34 routes) and all 4 schemas/*.schema.json pass Draft 2020-12 schema checks."""
+    """openapi.yaml (all 35 routes) and all 4 schemas/*.schema.json pass Draft 2020-12 schema checks."""
     openapi_doc = _openapi_document()
     assert openapi_doc["openapi"] == "3.1.0"
     routes = route_specs()
-    assert len(routes) == 34
+    assert len(routes) == 35
     for spec in routes:
         op = openapi_doc["paths"][spec.path][spec.method.lower()]
         assert op["operationId"] == spec.operation_id

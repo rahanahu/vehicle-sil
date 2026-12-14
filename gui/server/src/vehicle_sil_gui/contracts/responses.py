@@ -287,6 +287,35 @@ class WriteResponse(ContractModel):
     operation: NonNegInt
 
 
+RunSnapshotPeerStatus = Literal["observed", "waiting", "not-settled", "disconnected"]
+VariableAvailabilityState = Literal["active", "inactive", "unknown"]
+
+
+class RunSnapshotPeer(ContractModel):
+    status: RunSnapshotPeerStatus
+    connected: StrictBool
+    virtual_time: StrictBool | None
+    step_ns: NonNegInt | None
+    sample_period_ns: NonNegInt | None
+    sample_ms: StrictInt | None
+    sample_ns: StrictInt | None
+    sample_seq: PosInt | None
+    values: dict[StrictStr, StrictBool | StrictInt | FiniteFloat | None]
+    availability: dict[StrictStr, VariableAvailabilityState]
+
+
+class RunSnapshotResponse(ContractModel):
+    instance: NonEmptyStr
+    run_id: NonEmptyStr
+    run_state: Literal["paused", "ended"]
+    sim_ms: StrictInt | None
+    sim_ns: StrictInt | None
+    time_epoch: NonNegInt | None
+    holding: StrictBool
+    reason: StrictStr | None
+    peers: dict[StrictStr, RunSnapshotPeer]
+
+
 # ------------------------------------------------------------ Dashboard / Scenarios / Recording responses
 
 

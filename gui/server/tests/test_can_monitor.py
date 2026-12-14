@@ -182,12 +182,12 @@ def test_can_monitor_mutual_exclusion_with_run_and_source_switching() -> None:
             assert st_dup == 409 and err_dup["error"]["code"] == "already-running"
 
             st_run, err_run = await env.client.post("api/run", {"file": "simulation.yaml", "disable": []})
-            assert st_run == 409 and err_run["error"]["code"] == "already-running"
+            assert st_run == 409 and err_run["error"]["code"] == "can-monitor-active"
 
             # GET /api/session reports allowed.start.ok == False while monitor is active
             _, sess_body = await env.client.get("api/session")
             assert sess_body["allowed"]["start"]["ok"] is False
-            assert sess_body["allowed"]["start"]["reason"] == "already-running"
+            assert sess_body["allowed"]["start"]["reason"] == "can-monitor-active"
 
             # Stop monitor -> Run can now start
             st_stop, _ = await env.client.post("api/can-monitor/stop", {})
@@ -436,7 +436,7 @@ def test_can_monitor_start_stop_race_and_premature_exit_hardening(monkeypatch: p
             assert st_m == 200
             st_prep, prep_body = await env.client.post("api/prepare", {"file": "simulation.yaml"})
             assert st_prep == 409
-            assert prep_body["error"]["code"] == "already-running"
+            assert prep_body["error"]["code"] == "can-monitor-active"
             assert "external CAN monitor" in prep_body["error"]["message"]
             st_stop, _ = await env.client.post("api/can-monitor/stop", {})
             assert st_stop == 200
@@ -563,7 +563,7 @@ def test_can_monitor_ws_allowed_unlocks_on_stop_and_natural_exit(monkeypatch: py
                     idx,
                     lambda m: m["type"] == "allowed" and m["allowed"]["start"]["ok"] is False,
                 )
-                assert locked["allowed"]["start"]["reason"] == "already-running"
+                assert locked["allowed"]["start"]["reason"] == "can-monitor-active"
                 assert "external CAN monitor" in (locked["allowed"]["start"]["message"] or "")
                 await wait_since(
                     sock,
@@ -726,3 +726,68 @@ def test_can_monitor_loopback_shorthand_normalization_and_ssrf_rejections(
                 assert st == 400 and err["error"]["code"] == "invalid-field", (bad_uri, st, err)
 
     asyncio.run(scenario())
+
+
+def test_can_monitor_active_all_five_guards_and_toctou_prepare_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Covers all 5 can-monitor-active guards: prepare_guard, 3 TOCTOU checks in prepare(), and start_run."""
+
+    async def scenario() -> None:
+        async with in_process_gui(CONFIGS) as env:
+            monitor_active = [True]
+            env.server.runs.bind_can_monitor_active(lambda: monitor_active[0])
+
+            # Guard 1: prepare_guard before entering prepare()
+            st1, body1 = await env.client.post("api/prepare", {"file": "simulation.yaml"})
+            assert st1 == 409 and body1["error"]["code"] == "can-monitor-active"
+
+            # Guard 5: start_run()
+            st5, body5 = await env.client.post("api/run", {"file": "simulation.yaml"})
+            assert st5 == 409 and body5["error"]["code"] == "can-monitor-active"
+
+            # Guard 2: monitor activates during ensure_usable() inside prepare()
+            real_ensure = env.server.runs.ensure_usable
+            real_no_vars = env.server.runs._no_variables
+            real_rt_prepare = env.server.runs.runtime.prepare
+            released: list[str] = []
+
+            async def track_release(rel: str) -> None:
+                released.append(rel)
+
+            monkeypatch.setattr(env.server.runs.runtime, "release_config", track_release)
+
+            async def activate_in_ensure() -> None:
+                await real_ensure()
+                monitor_active[0] = True
+
+            monitor_active[0] = False
+            monkeypatch.setattr(env.server.runs, "ensure_usable", activate_in_ensure)
+            st2, body2 = await env.client.post("api/prepare", {"file": "simulation.yaml"})
+            assert st2 == 409 and body2["error"]["code"] == "can-monitor-active"
+            monkeypatch.setattr(env.server.runs, "ensure_usable", real_ensure)
+
+            # Guard 3: monitor activates during _no_variables() inside prepare()
+            async def activate_in_no_vars():
+                res = await real_no_vars()
+                monitor_active[0] = True
+                return res
+
+            monitor_active[0] = False
+            monkeypatch.setattr(env.server.runs, "_no_variables", activate_in_no_vars)
+            st3, body3 = await env.client.post("api/prepare", {"file": "simulation.yaml"})
+            assert st3 == 409 and body3["error"]["code"] == "can-monitor-active"
+            monkeypatch.setattr(env.server.runs, "_no_variables", real_no_vars)
+
+            # Guard 4: monitor activates during runtime.prepare() -> 409 can-monitor-active + release_config()
+            async def activate_in_rt_prepare(*args, **kwargs):
+                res = await real_rt_prepare(*args, **kwargs)
+                monitor_active[0] = True
+                return res
+
+            monitor_active[0] = False
+            monkeypatch.setattr(env.server.runs.runtime, "prepare", activate_in_rt_prepare)
+            st4, body4 = await env.client.post("api/prepare", {"file": "simulation.yaml"})
+            assert st4 == 409 and body4["error"]["code"] == "can-monitor-active"
+            assert released == ["simulation.yaml"]
+
+    asyncio.run(scenario())
+

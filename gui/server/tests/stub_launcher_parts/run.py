@@ -93,6 +93,7 @@ class _RunContext:
     paused: bool
     holding: bool
     state_rev: int = 1
+    time_epoch: int = 0
     sim_ms: int = 0
     stop_reqs: int = 0
     paused_ms_total: int = 0
@@ -175,11 +176,14 @@ class _RunContext:
             if self.has_outside_eth and phase_name in ("starting", "waiting", "running", "stopping")
             else []
         )
+        paused_at_ms = (0 if self.holding else self.sim_ms) if (self.paused and phase_name in ("waiting", "running")) else None
         emit(self.next_ev(
             "state", run=self.run_id, rev=self.state_rev, phase=phase_name,
             paused=self.paused if phase_name in ("waiting", "running") else False,
-            paused_at_ms=(0 if self.holding else self.sim_ms) if (self.paused and phase_name in ("waiting", "running")) else None,
+            paused_at_ms=paused_at_ms,
+            paused_at_ns=None if paused_at_ms is None else paused_at_ms * 1_000_000,
             holding=self.holding if phase_name == "waiting" else False,
+            time_epoch=self.time_epoch,
             speed=self.speed,
             pacing="not-paced" if self.speed == "max" else "on-time",
             stop={"requests": self.stop_reqs, "by": "stop command" if self.stop_reqs else None},
