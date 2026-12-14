@@ -2258,15 +2258,22 @@ def test_variables_snapshot_none_sample_does_not_leak_future_or_post_hold_sample
 
 
 def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial_settled() -> None:
-    """In an inconsistent multi-chunk snapshot, a virtual_time=False peer with a future sample stays not-settled."""
-    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
+    """A virtual_time=False peer's future sample is never promoted to observed across normal, partial-failure, or full-failure paths, while non-future samples and initial waiting keep their settled contract."""
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, SourceError, TimeInfo
     from vehicle_sil_gui.variables import Variables
 
     class _SplitChunkSource:
+        def __init__(self) -> None:
+            self.fail_peers: set[str] = set()
+            self.logger_time = TimeInfo(20_000_000, True, True, False, holding=False, time_epoch=2)
+            self.logger_sample: ListSample | None = ListSample("l1", 20_000_000, 2, [77])
+
         def start(self, _sink) -> None:
             return None
 
         async def read_snapshot(self, peers: list[str], _timeout: float, *, settle: bool = True) -> SnapshotInfo:
+            if any(p in self.fail_peers for p in peers):
+                raise SourceError("unavailable", f"read failed for {peers}")
             if peers == ["Engine"]:
                 return SnapshotInfo(
                     time=TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1),
@@ -2276,9 +2283,18 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
                     peer_settled={"Engine": True},
                     peer_incarnation={"Engine": "e1"},
                 )
+            if peers == ["Slow"]:
+                return SnapshotInfo(
+                    time=TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1),
+                    samples={"Slow": ListSample("s1", 0, 1, [50])},
+                    consistent=True,
+                    settled=True,
+                    peer_settled={"Slow": True},
+                    peer_incarnation={"Slow": "s1"},
+                )
             return SnapshotInfo(
-                time=TimeInfo(20_000_000, True, True, False, holding=False, time_epoch=2),
-                samples={"Logger": ListSample("l1", 20_000_000, 2, [77])},
+                time=self.logger_time,
+                samples={"Logger": self.logger_sample},
                 consistent=True,
                 settled=True,
                 peer_settled={"Logger": True},
@@ -2289,16 +2305,22 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
             return None
 
     async def scenario() -> None:
+        src = _SplitChunkSource()
         v = Variables("run-multichunk", lambda _m: None)
         v.expect()
-        v.connect(_SplitChunkSource())
+        v.connect(src)
         v.on_peers([
             PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+            PeerInfo(
+                "Slow", "s1", True, [{"name": "temp", "type": "integer", "role": "output"}],
+                virtual_time=True, step_ns=20_000_000, sample_period_ns=20_000_000,
+            ),
             PeerInfo("Logger", "l1", True, [{"name": "cnt", "type": "integer", "role": "output"}], virtual_time=False),
         ], [])
         v.on_synced()
         v._per_call = 1
 
+        # 1. Split snapshot: Engine/Slow at 10ms/e1, Logger (virtual_time=False) at 20ms/e2 -> not-settled.
         merged = await v.refresh(force=True)
         assert merged is not None
         assert merged.consistent is False
@@ -2306,7 +2328,67 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
         snap = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged)
         assert (snap["sim_ms"], snap["time_epoch"]) == (10, 1)
         assert snap["peers"]["Engine"]["status"] == "not-settled"
+        assert snap["peers"]["Slow"]["status"] == "not-settled"
         assert snap["peers"]["Logger"]["status"] == "not-settled"
+
+        # 2. Full failure fallback directly after split snapshot -> Logger's 20ms sample must stay not-settled.
+        src.fail_peers = {"Engine", "Slow", "Logger"}
+        assert await v.refresh(force=True) is None
+        snap_full_before_partial = v.snapshot_payload(instance="inst-1", run_state="paused")
+        assert (snap_full_before_partial["sim_ms"], snap_full_before_partial["time_epoch"]) == (10, 1)
+        assert snap_full_before_partial["peers"]["Logger"]["status"] == "not-settled"
+
+        # 3. Partial failure: only Logger fails, Engine/Slow succeed at 10ms/e1 -> Logger must stay not-settled,
+        # while Engine (10ms) and multi-rate Slow (0ms <= 10ms) are observed.
+        src.fail_peers = {"Logger"}
+        merged_partial = await v.refresh(force=True)
+        assert merged_partial is not None
+        assert merged_partial.consistent is True
+        snap_partial = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_partial)
+        assert (snap_partial["sim_ms"], snap_partial["time_epoch"]) == (10, 1)
+        assert snap_partial["peers"]["Engine"]["status"] == "observed"
+        assert snap_partial["peers"]["Slow"]["status"] == "observed"
+        assert snap_partial["peers"]["Slow"]["sample_ms"] == 0
+        assert snap_partial["peers"]["Logger"]["status"] == "not-settled"
+
+        # 4. Full failure fallback after partial failure -> Engine/Slow stay observed, Logger stays not-settled.
+        src.fail_peers = {"Engine", "Slow", "Logger"}
+        assert await v.refresh(force=True) is None
+        snap_full_after_partial = v.snapshot_payload(instance="inst-1", run_state="paused")
+        assert (snap_full_after_partial["sim_ms"], snap_full_after_partial["time_epoch"]) == (10, 1)
+        assert snap_full_after_partial["peers"]["Engine"]["status"] == "observed"
+        assert snap_full_after_partial["peers"]["Slow"]["status"] == "observed"
+        assert snap_full_after_partial["peers"]["Logger"]["status"] == "not-settled"
+
+        # 5. Non-virtual-time peer with same-time / past samples and initial waiting preserves settled contract
+        # across normal read, partial failure, and full failure fallback.
+        for label, sample_ns in (("past", 5_000_000), ("same", 10_000_000), ("waiting", None)):
+            src_ok = _SplitChunkSource()
+            src_ok.logger_time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
+            src_ok.logger_sample = None if sample_ns is None else ListSample("l1", sample_ns, 1, [42])
+            v_ok = Variables(f"run-nonvt-{label}", lambda _m: None)
+            v_ok.expect()
+            v_ok.connect(src_ok)
+            v_ok.on_peers([
+                PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+                PeerInfo("Logger", "l1", True, [{"name": "cnt", "type": "integer", "role": "output"}], virtual_time=False),
+            ], [])
+            v_ok.on_synced()
+            v_ok._per_call = 1
+            expected = "waiting" if sample_ns is None else "observed"
+
+            m_ok = await v_ok.refresh(force=True)
+            assert m_ok is not None
+            assert v_ok.snapshot_payload(instance="inst-1", run_state="paused", snapshot=m_ok)["peers"]["Logger"]["status"] == expected
+
+            src_ok.fail_peers = {"Logger"}
+            m_part = await v_ok.refresh(force=True)
+            assert m_part is not None
+            assert v_ok.snapshot_payload(instance="inst-1", run_state="paused", snapshot=m_part)["peers"]["Logger"]["status"] == expected
+
+            src_ok.fail_peers = {"Engine", "Logger"}
+            assert await v_ok.refresh(force=True) is None
+            assert v_ok.snapshot_payload(instance="inst-1", run_state="paused")["peers"]["Logger"]["status"] == expected
 
     asyncio.run(scenario())
 
