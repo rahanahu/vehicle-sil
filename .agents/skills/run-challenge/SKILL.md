@@ -111,7 +111,7 @@ non-blocking notes:
 
 | Verdict | Coordinator action |
 | --- | --- |
-| `REJECT` | Check each blocker against the requirement, reproducer or line-anchored proof, and impact. Keep completion and merge blocked until each is fixed and re-verified or refuted with concrete evidence. |
+| `REJECT` | Check each blocker against the requirement, reproducer or line-anchored proof, and impact. Block completion and merge until each blocker is fixed and re-verified or refuted. Refutation requires concrete, discriminating execution evidence for runnable claims. Only genuinely non-executable claims may be refuted by a complete line-anchored proof. |
 | `APPROVE` | Record the verified commit, empirical probes executed, and unchallenged exclusions. Combine with primary review and CI; do not extrapolate beyond the tested snapshot and scope. |
 | `INCOMPLETE` | Identify the unverified claim, blocked probe, or open contract decision. Run a bounded follow-up, resolve the missing prerequisite/contract question, or escalate under project policy. Never silently treat `INCOMPLETE` as `APPROVE`. |
 
