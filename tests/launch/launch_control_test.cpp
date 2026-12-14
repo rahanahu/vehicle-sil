@@ -1238,6 +1238,128 @@ void external_step_invalidates_stdin_if_time_epoch_cas(const fs::path& ecu, cons
             "CAS test run stopped cleanly:\n" + launch::format_run_text(report));
 }
 
+/// Real-launcher regression for conditional step reservation refusal (future-pause) and
+/// post-stop progression refusal (not-running) across pre-start holding (null -> 0) and running.
+void conditional_step_future_pause_and_stop_refusal(const fs::path& ecu, const fs::path& dir)
+{
+    std::ofstream(dir / "Engine.behaviour") << "variables\n";
+    std::ofstream(dir / "sim.yaml", std::ios::binary)
+        << "vehicle_sil_simulation: 3\n"
+        << "time_step_ms: 10\n"
+        << "networks: []\n"
+        << "participants:\n"
+        << "  - name: Engine\n    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+
+    vehicle_sil::runner::StopRequests stops;
+    std::mutex state_mu;
+    bool saw_pre_start_null_paused = false;
+    std::vector<vehicle_sil::runner::RunState> states;
+    vehicle_sil::runner::RunControls::Observers obs;
+    obs.on_state = [&](const vehicle_sil::runner::RunState& s) {
+        const std::lock_guard lock(state_mu);
+        if (s.paused && !s.holding && !s.paused_at_ns.has_value())
+        {
+            saw_pre_start_null_paused = true;
+        }
+        states.push_back(s);
+    };
+    vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true, std::move(obs), false);
+    launch::RunRequest asked = sim_of(dir);
+    asked.intent.start_paused = true;
+
+    std::thread driver([&] {
+        // Wait for settled initial pause at t=0.
+        const auto p0 = controls.time().wait_paused(scaled_timeout(30s));
+        require(p0 == std::optional<SimTime>(SimTime{}), "initial pause at t=0");
+        const auto s0 = controls.state();
+        require(s0.paused && s0.paused_at_ns == std::optional<std::int64_t>(0),
+                "settled pause at paused_at_ns == 0");
+
+        // External control_server schedules future pause at 991 ms (rounded to 1000 ms).
+        const std::uint64_t e0 = controls.time().time_epoch();
+        auto pause_future = vehicle_sil::runner::Command::make("pause");
+        pause_future.at_ms = 991;
+        const auto c_pause = controls.time().apply(pause_future, "control_server");
+        require(c_pause.accepted && c_pause.at_ms == std::optional<std::int64_t>(1000) &&
+                    c_pause.time_epoch == std::optional<std::uint64_t>(e0 + 1),
+                "control_server pause(991) accepted and rounded to 1000 ms");
+
+        // Stale CAS step -> epoch-mismatch (wins over future-pause).
+        auto stale = vehicle_sil::runner::Command::make("step");
+        stale.ms = 1;
+        stale.if_time_epoch = e0;
+        const auto c_stale = controls.time().apply(stale, "stdin");
+        require(!c_stale.accepted && c_stale.reason == vehicle_sil::runner::reason::kEpochMismatch &&
+                    c_stale.time_epoch == std::optional<std::uint64_t>(e0 + 1),
+                "stale CAS step refused with epoch-mismatch");
+
+        // Fresh CAS step -> refused with future-pause; keeps t=0 and epoch e0+1.
+        auto fresh = vehicle_sil::runner::Command::make("step");
+        fresh.ms = 1;
+        fresh.if_time_epoch = e0 + 1;
+        const auto c_fresh = controls.time().apply(fresh, "stdin");
+        require(!c_fresh.accepted && c_fresh.reason == vehicle_sil::runner::reason::kFuturePause &&
+                    !c_fresh.at_ms.has_value() && c_fresh.time_epoch == std::optional<std::uint64_t>(e0 + 1),
+                "fresh CAS step refused with future-pause");
+        require(controls.time().wait_paused(scaled_timeout(10s)) == std::optional<SimTime>(SimTime{}),
+                "simulation remained paused at 0 ms after future-pause refusal");
+
+        // Plain pause clears future reservation; fresh CAS step then advances cleanly to 10 ms.
+        const auto c_clear = controls.time().apply(vehicle_sil::runner::Command::make("pause"), "stdin");
+        require(c_clear.accepted && c_clear.time_epoch == std::optional<std::uint64_t>(e0 + 2),
+                "plain pause cleared reservation");
+        auto step_ok = vehicle_sil::runner::Command::make("step");
+        step_ok.ms = 1;
+        step_ok.if_time_epoch = e0 + 2;
+        const auto c_step = controls.time().apply(step_ok, "stdin");
+        require(c_step.accepted && c_step.at_ms == std::optional<std::int64_t>(10) &&
+                    c_step.time_epoch == std::optional<std::uint64_t>(e0 + 3),
+                "conditional step accepted after clearing reservation");
+        require(controls.time().wait_paused(scaled_timeout(20s)) == std::optional<SimTime>(SimTime{} + 10ms),
+                "simulation paused at 10 ms");
+
+        // Accept stop, then immediately attempt step/run_until/resume with the latest time_epoch:
+        // all must be refused with not-running and simulation must not advance past 10 ms.
+        const auto c_stop = controls.time().apply(
+            vehicle_sil::runner::Command::make("stop"), "stdin",
+            [&] { stops.request(vehicle_sil::runner::stop_source::kStopCommand); });
+        require(c_stop.accepted && c_stop.time_epoch.has_value(), "stop command accepted");
+        const std::uint64_t stop_epoch = *c_stop.time_epoch;
+
+        auto post_stop_step = vehicle_sil::runner::Command::make("step");
+        post_stop_step.ms = 10;
+        post_stop_step.if_time_epoch = stop_epoch;
+        const auto c_post_step = controls.time().apply(post_stop_step, "stdin");
+        require(!c_post_step.accepted && c_post_step.reason == vehicle_sil::runner::reason::kNotRunning,
+                "post-stop conditional step with latest epoch refused with not-running");
+
+        auto post_stop_ru = vehicle_sil::runner::Command::make("run_until");
+        post_stop_ru.at_ms = 20;
+        post_stop_ru.if_time_epoch = stop_epoch;
+        const auto c_post_ru = controls.time().apply(post_stop_ru, "stdin");
+        require(!c_post_ru.accepted && c_post_ru.reason == vehicle_sil::runner::reason::kNotRunning,
+                "post-stop run_until with latest epoch refused with not-running");
+
+        const auto c_post_resume = controls.time().apply(vehicle_sil::runner::Command::make("resume"), "stdin");
+        require(!c_post_resume.accepted && c_post_resume.reason == vehicle_sil::runner::reason::kNotRunning,
+                "post-stop resume refused with not-running");
+    });
+
+    launch::RunLent lent;
+    lent.controls = &controls;
+    const launch::RunReport report = launch::run_file(asked, {}, lent);
+    driver.join();
+    require(report.result() == launch::RunResult::Stopped,
+            "reservation/stop test run stopped cleanly:\n" + launch::format_run_text(report));
+    require(report.run && report.run->timing.sim_ms == 10,
+            "simulation did not advance past 10 ms after stop (got " +
+                (report.run ? std::to_string(report.run->timing.sim_ms) : std::string("null")) + " ms)");
+    {
+        const std::lock_guard lock(state_mu);
+        require(saw_pre_start_null_paused, "observed pre-start paused=true with paused_at_ns=null before t=0");
+    }
+}
+
 /// Deterministic immediate RunWatch wakeup, bounded active-scenario wake count, and strict live
 /// CAN before settled paused `state` ordering across all paths:
 ///   (A) non-scenario step + paced pause while held
@@ -1945,6 +2067,10 @@ int main(int argc, char** argv)
         {"external_step_invalidates_stdin_if_time_epoch_cas",
          [](const fs::path& ecu, const fs::path&, const fs::path& dir) {
              external_step_invalidates_stdin_if_time_epoch_cas(ecu, dir);
+         }},
+        {"conditional_step_future_pause_and_stop_refusal",
+         [](const fs::path& ecu, const fs::path&, const fs::path& dir) {
+             conditional_step_future_pause_and_stop_refusal(ecu, dir);
          }},
         {"run_watch_zero_ms_wake_and_live_can_before_state",
          [](const fs::path& ecu, const fs::path&, const fs::path& dir) {

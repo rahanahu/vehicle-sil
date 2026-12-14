@@ -679,6 +679,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
                         a_request_for_a_control_server_is_read_before_any_check
                         pre_start_pause_in_start_window_and_allow_scenarios
                         external_step_invalidates_stdin_if_time_epoch_cas
+                        conditional_step_future_pause_and_stop_refusal
                         run_watch_zero_ms_wake_and_live_can_before_state)
     add_test(NAME launch_control.${part}
              COMMAND vehicle_sil_launch_control_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>

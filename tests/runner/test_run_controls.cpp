@@ -1164,3 +1164,417 @@ TEST_CASE(pre_start_pause_states_and_competitions_are_consistent)
         t.controls.time().detach();
     }
 }
+
+TEST_CASE(conditional_step_refuses_future_pause_reservation_and_preserves_state)
+{
+    using namespace vehicle_sil;
+    using namespace vehicle_sil::runner;
+    using vehicle_sil::runner::detail::attach_controller;
+    using vehicle_sil::test::scaled_timeout;
+    using vehicle_sil::unit::coordinated_options;
+    using vehicle_sil::unit::InProcessRegistry;
+    using vehicle_sil::unit::start_together;
+
+    // 1. 10 ms grid, paused at 0, future reservation 991 ms (rounded to 1000 ms):
+    //    - stale CAS step -> epoch-mismatch (priority over future-pause)
+    //    - fresh CAS step 1 ms -> refused with future-pause; reservation 1000 ms, now 0, epoch, paused unchanged
+    //    - unconditional legacy step 1 ms -> still accepted and lands at 1010 ms
+    {
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        auto peer = std::make_unique<ParticipantRuntime>(
+            coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+
+        Told t(/*start_paused=*/true);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+        start_together(controller, {peer.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+        t.controls.publish();
+        CHECK(t.controls.state().paused_at_ns == std::optional<std::int64_t>(0));
+
+        const std::uint64_t e0 = t.controls.time().time_epoch();
+        Command pause_future = named("pause");
+        pause_future.at_ms = 991;
+        const Command c_pause = t.controls.time().apply(pause_future, "control_server");
+        CHECK(c_pause.accepted);
+        CHECK(c_pause.at_ms == std::optional<std::int64_t>(1000));
+        CHECK(c_pause.time_epoch == std::optional<std::uint64_t>(e0 + 1));
+        CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + 1000ms));
+        CHECK(controller.time_state().now == SimTime{});
+        CHECK(controller.time_state().paused);
+
+        // Stale CAS step must report epoch-mismatch ahead of future-pause.
+        Command stale = named("step");
+        stale.ms = 1;
+        stale.if_time_epoch = e0;
+        const std::size_t states_before_stale = t.states.size();
+        const Command c_stale = t.controls.time().apply(stale, "stdin");
+        CHECK(!c_stale.accepted);
+        CHECK(c_stale.reason == reason::kEpochMismatch);
+        CHECK(c_stale.time_epoch == std::optional<std::uint64_t>(e0 + 1));
+        CHECK_EQ(t.states.size(), states_before_stale);
+
+        // Fresh CAS step must be refused with future-pause and leave reservation, time, paused, and epoch untouched.
+        Command fresh = named("step");
+        fresh.ms = 1;
+        fresh.if_time_epoch = e0 + 1;
+        const std::size_t states_before_fresh = t.states.size();
+        const Command c_fresh = t.controls.time().apply(fresh, "stdin");
+        CHECK(!c_fresh.accepted);
+        CHECK(c_fresh.reason == reason::kFuturePause);
+        CHECK(!c_fresh.at_ms.has_value());
+        CHECK(c_fresh.time_epoch == std::optional<std::uint64_t>(e0 + 1));
+        CHECK_EQ(t.controls.time().time_epoch(), e0 + 1);
+        CHECK_EQ(t.states.size(), states_before_fresh);
+        const TimeState retained = controller.time_state();
+        CHECK(retained.pause_target == std::optional<SimTime>(SimTime{} + 1000ms));
+        CHECK(retained.now == SimTime{});
+        CHECK(retained.paused);
+
+        // Unconditional legacy step (no if_time_epoch) keeps existing semantics: advances to 1010 ms.
+        Command legacy = named("step");
+        legacy.ms = 1;
+        const Command c_legacy = t.controls.time().apply(legacy, "stdin");
+        CHECK(c_legacy.accepted);
+        CHECK(c_legacy.at_ms == std::optional<std::int64_t>(1010));
+        CHECK(c_legacy.time_epoch == std::optional<std::uint64_t>(e0 + 2));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 1010ms);
+
+        t.controls.time().detach();
+        controller.stop("done");
+        peer->stop("done");
+    }
+
+    // 2. Explicit absolute run_until overrides a future reservation; plain pause clears it for conditional step;
+    //    and conditional step with no future reservation (including pause_at(0) at now=0) advances to 10 ms.
+    {
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        auto peer = std::make_unique<ParticipantRuntime>(
+            coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+
+        Told t(/*start_paused=*/true);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+        start_together(controller, {peer.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+
+        // Control case: pause_at(0) while now == 0 is NOT a future reservation; conditional step 1 -> 10 ms.
+        Command pause_zero = named("pause");
+        pause_zero.at_ms = 0;
+        const Command c_p0 = t.controls.time().apply(pause_zero, "control_server");
+        CHECK(c_p0.accepted);
+        Command step1 = named("step");
+        step1.ms = 1;
+        step1.if_time_epoch = c_p0.time_epoch;
+        const Command c_s1 = t.controls.time().apply(step1, "stdin");
+        CHECK(c_s1.accepted);
+        CHECK(c_s1.at_ms == std::optional<std::int64_t>(10));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 10ms);
+
+        // Explicit absolute run_until replaces a future reservation (991 -> 1000 ms) with 20 ms.
+        Command pause_future = named("pause");
+        pause_future.at_ms = 991;
+        const Command c_pf = t.controls.time().apply(pause_future, "control_server");
+        CHECK(c_pf.accepted);
+        Command ru = named("run_until");
+        ru.at_ms = 11;
+        ru.if_time_epoch = c_pf.time_epoch;
+        const Command c_ru = t.controls.time().apply(ru, "stdin");
+        CHECK(c_ru.accepted);
+        CHECK(c_ru.at_ms == std::optional<std::int64_t>(20));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 20ms);
+
+        // Clearing a future reservation with plain pause allows subsequent conditional step (20 -> 30 ms).
+        const Command c_pf2 = t.controls.time().apply(pause_future, "control_server");
+        CHECK(c_pf2.accepted);
+        Command blocked = named("step");
+        blocked.ms = 1;
+        blocked.if_time_epoch = c_pf2.time_epoch;
+        CHECK(t.controls.time().apply(blocked, "stdin").reason == reason::kFuturePause);
+        const Command c_clear = t.controls.time().apply(named("pause"), "stdin");
+        CHECK(c_clear.accepted);
+        Command unblocked = named("step");
+        unblocked.ms = 1;
+        unblocked.if_time_epoch = c_clear.time_epoch;
+        const Command c_s3 = t.controls.time().apply(unblocked, "stdin");
+        CHECK(c_s3.accepted);
+        CHECK(c_s3.at_ms == std::optional<std::int64_t>(30));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 30ms);
+
+        t.controls.time().detach();
+        controller.stop("done");
+        peer->stop("done");
+    }
+}
+
+TEST_CASE(stop_requested_refuses_time_progression_with_latest_cas_and_preserves_holding_and_order)
+{
+    using namespace vehicle_sil;
+    using namespace vehicle_sil::runner;
+    using vehicle_sil::runner::detail::attach_controller;
+    using vehicle_sil::test::scaled_timeout;
+    using vehicle_sil::unit::coordinated_options;
+    using vehicle_sil::unit::InProcessRegistry;
+    using vehicle_sil::unit::start_together;
+
+    // 1. Accepted stop refuses subsequent step/run_until/resume/pause/speed even with latest if_time_epoch,
+    //    updates state.allowed, keeps simulation at current time, and still allows a second (force) stop.
+    {
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        auto peer = std::make_unique<ParticipantRuntime>(
+            coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+
+        Told t(/*start_paused=*/true);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+        start_together(controller, {peer.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+
+        Command stop_cmd = named("stop");
+        const Command c_stop = t.controls.time().apply(
+            stop_cmd, "control_server", [&] { t.stops.request(stop_source::kControlStop); });
+        CHECK(c_stop.accepted);
+        const std::uint64_t stop_epoch = *c_stop.time_epoch;
+
+        const RunState after_stop = t.controls.state();
+        CHECK_EQ(after_stop.stop_requests, 1);
+        CHECK(!after_stop.allowed.step.ok && after_stop.allowed.step.reason == reason::kNotRunning);
+        CHECK(!after_stop.allowed.run_until.ok && after_stop.allowed.run_until.reason == reason::kNotRunning);
+        CHECK(!after_stop.allowed.resume.ok && after_stop.allowed.resume.reason == reason::kNotRunning);
+        CHECK(!after_stop.allowed.pause.ok && after_stop.allowed.pause.reason == reason::kNotRunning);
+        CHECK(!after_stop.allowed.speed.ok && after_stop.allowed.speed.reason == reason::kNotRunning);
+        CHECK(after_stop.allowed.stop.ok);
+
+        Command step = named("step");
+        step.ms = 10;
+        step.if_time_epoch = stop_epoch;
+        const Command c_step = t.controls.time().apply(step, "stdin");
+        CHECK(!c_step.accepted);
+        CHECK(c_step.reason == reason::kNotRunning);
+        CHECK(c_step.time_epoch == std::optional<std::uint64_t>(stop_epoch));
+
+        Command ru = named("run_until");
+        ru.at_ms = 20;
+        ru.if_time_epoch = stop_epoch;
+        const Command c_ru = t.controls.time().apply(ru, "stdin");
+        CHECK(!c_ru.accepted);
+        CHECK(c_ru.reason == reason::kNotRunning);
+        CHECK(c_ru.time_epoch == std::optional<std::uint64_t>(stop_epoch));
+
+        const Command c_resume = t.controls.time().apply(named("resume"), "stdin");
+        CHECK(!c_resume.accepted);
+        CHECK(c_resume.reason == reason::kNotRunning);
+
+        const Command c_pause = t.controls.time().apply(named("pause"), "stdin");
+        CHECK(!c_pause.accepted);
+        CHECK(c_pause.reason == reason::kNotRunning);
+
+        Command spd = named("speed");
+        spd.speed = 2.0;
+        const Command c_spd = t.controls.time().apply(spd, "stdin");
+        CHECK(!c_spd.accepted);
+        CHECK(c_spd.reason == reason::kNotRunning);
+
+        CHECK(controller.time_state().paused);
+        CHECK(controller.time_state().now == SimTime{});
+        CHECK_EQ(t.controls.time().time_epoch(), stop_epoch);
+
+        // Escalating stop (force) remains accepted.
+        const Command c_force = t.controls.time().apply(
+            stop_cmd, "stdin", [&] { t.stops.raise_to(stop_source::kStopCommand, stop_level::kForce); });
+        CHECK(c_force.accepted);
+        CHECK_EQ(t.stops.count(), stop_level::kForce);
+
+        t.controls.time().detach();
+        controller.stop("done");
+        peer->stop("done");
+    }
+
+    // 2. Out-of-band signal/EOF stop (stops.request without apply("stop")) also refuses progression and
+    //    dynamic scenarios immediately.
+    {
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false, /*allow_scenarios=*/true);
+        controls.set_time_lock({});
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        const std::uint64_t e0 = controls.time().time_epoch();
+        stops.request(stop_source::kEndOfInput);
+
+        Command step = named("step");
+        step.ms = 10;
+        step.if_time_epoch = e0;
+        const Command c_step = controls.time().apply(step, "stdin");
+        CHECK(!c_step.accepted);
+        CHECK(c_step.reason == reason::kNotRunning);
+        CHECK_EQ(controls.time().time_epoch(), e0);
+
+        DynamicScenarioRequest dreq;
+        dreq.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
+        const Command d_res = controls.submit_dynamic_scenario(dreq, "stdin");
+        CHECK(!d_res.accepted);
+        CHECK(d_res.reason == reason::kNotRunning);
+
+        controls.time().detach();
+    }
+
+    // 3. Pre-start holding (paused_at_ns: null -> 0): stop while holding refuses step/run_until/resume
+    //    with latest CAS and leaves hold_before_start returning Hold::GaveUp (never Hold::Released).
+    {
+        Told t(/*start_paused=*/true);
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+
+        // Before hold_before_start: paused=true, holding=false, paused_at_ns=nullopt.
+        const RunState pre_hold = t.controls.state();
+        CHECK(pre_hold.paused);
+        CHECK(!pre_hold.holding);
+        CHECK(!pre_hold.paused_at_ns.has_value());
+
+        std::promise<void> in_hold;
+        auto in_hold_future = in_hold.get_future();
+        std::promise<void> allow_give_up;
+        auto allow_give_up_future = allow_give_up.get_future().share();
+        TimeCommands::Hold hold_result = TimeCommands::Hold::None;
+        std::thread holder([&] {
+            hold_result = t.controls.time().hold_before_start(
+                [&] {
+                    if (t.stops.count() == 0)
+                    {
+                        return false;
+                    }
+                    allow_give_up_future.wait();
+                    return true;
+                },
+                scaled_timeout(5s), [&] { in_hold.set_value(); });
+        });
+        CHECK(in_hold_future.wait_for(scaled_timeout(2s)) == std::future_status::ready);
+
+        // Inside hold: holding=true, paused_at_ns=0.
+        const RunState held = t.controls.state();
+        CHECK(held.holding);
+        CHECK(held.paused);
+        CHECK(held.paused_at_ns == std::optional<std::int64_t>(0));
+
+        // Accept stop while hold_before_start is gated inside give_up.
+        const Command c_stop = t.controls.time().apply(
+            named("stop"), "stdin", [&] { t.stops.request(stop_source::kStopCommand); });
+        CHECK(c_stop.accepted);
+        const std::uint64_t stop_epoch = *c_stop.time_epoch;
+
+        // While holding and stop requested, step/run_until/resume with latest CAS must all be refused.
+        Command step = named("step");
+        step.ms = 10;
+        step.if_time_epoch = stop_epoch;
+        CHECK(!t.controls.time().apply(step, "stdin").accepted);
+        CHECK(t.controls.time().apply(step, "stdin").reason == reason::kNotRunning);
+        Command ru = named("run_until");
+        ru.at_ms = 10;
+        ru.if_time_epoch = stop_epoch;
+        CHECK(t.controls.time().apply(ru, "stdin").reason == reason::kNotRunning);
+        CHECK(t.controls.time().apply(named("resume"), "stdin").reason == reason::kNotRunning);
+        CHECK(t.controls.state().holding);
+
+        allow_give_up.set_value();
+        holder.join();
+        CHECK(hold_result == TimeCommands::Hold::GaveUp);
+        t.controls.time().detach();
+    }
+
+    // 4. Concurrent step vs stop honors whichever acquired TimeCommands::State::mutex first without
+    //    retroactively cancelling an already-accepted step.
+    for (int round = 0; round < 16; ++round)
+    {
+        StopRequests stops;
+        std::mutex log_mu;
+        std::vector<Command> events;
+        RunControls::Observers obs;
+        obs.on_command = [&](const Command& c, std::string_view) {
+            const std::lock_guard lock(log_mu);
+            events.push_back(c);
+        };
+        RunControls controls(stops, /*start_paused=*/true, std::move(obs), false);
+        controls.set_time_lock({});
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        const std::uint64_t e0 = controls.time().time_epoch();
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::thread t_step([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            Command step = named("step");
+            step.ms = 10;
+            step.if_time_epoch = e0;
+            static_cast<void>(controls.time().apply(step, "stdin"));
+        });
+        std::thread t_stop([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            static_cast<void>(controls.time().apply(
+                named("stop"), "control_server", [&] { stops.request(stop_source::kControlStop); }));
+        });
+        while (ready.load(std::memory_order_acquire) < 2)
+        {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        t_step.join();
+        t_stop.join();
+
+        CHECK_EQ(events.size(), std::size_t{2});
+        if (events[0].name == std::optional<std::string>("step"))
+        {
+            CHECK(events[0].accepted);
+            CHECK(events[1].name == std::optional<std::string>("stop"));
+            CHECK(events[1].accepted);
+        }
+        else
+        {
+            CHECK(events[0].name == std::optional<std::string>("stop"));
+            CHECK(events[0].accepted);
+            CHECK(events[1].name == std::optional<std::string>("step"));
+            CHECK(!events[1].accepted);
+            CHECK(events[1].reason == reason::kNotRunning);
+        }
+        controls.time().detach();
+    }
+}

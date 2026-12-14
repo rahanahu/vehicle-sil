@@ -969,7 +969,8 @@ TEST_CASE(time_commands_take_a_stop_at_once_before_the_time_lock)
         CHECK(stop.accepted);
     }
     CHECK_EQ(stopped, 3);
-    // The stops have their events; the pause still waits behind them.
+    // The stops have their events; the pause still waits behind them, and once the lock arrives
+    // the already-accepted stop refuses it with not-running.
     std::vector<std::string> lines = told.all();
     CHECK_EQ(lines.size(), std::size_t{3});
     commands.set_time_lock(kLocked);
@@ -980,7 +981,7 @@ TEST_CASE(time_commands_take_a_stop_at_once_before_the_time_lock)
         check_text(lines[0], "stop stdin accepted");
         check_text(lines[1], "stop control_server accepted");
         check_text(lines[2], "stop api accepted");
-        check_text(lines[3], "pause stdin outside-real-time");
+        check_text(lines[3], "pause stdin not-running");
     }
 }
 
@@ -1158,17 +1159,36 @@ TEST_CASE(time_commands_keep_a_limited_number_of_commands_for_the_time_lock)
     std::vector<std::string> lines = told.all();
     CHECK_EQ(lines.size(), std::size_t{1});
     check_text(lines.empty() ? std::string() : lines[0], "9999 pause stdin not-set-up");
-    // A stop is taken all the same.
-    CHECK(commands.apply(command(Operation::Stop), "stdin").accepted);
     commands.set_time_lock(kNotOutside);
     lines = told.all();
-    CHECK_EQ(lines.size(), kMaxWaitingCommands + 2);
-    for (std::size_t i = 0; i < kMaxWaitingCommands && i + 2 < lines.size(); ++i)
+    CHECK_EQ(lines.size(), kMaxWaitingCommands + 1);
+    for (std::size_t i = 0; i < kMaxWaitingCommands && i + 1 < lines.size(); ++i)
     {
-        check_text(lines[i + 2], std::to_string(i) + " speed stdin accepted");
+        check_text(lines[i + 1], std::to_string(i) + " speed stdin accepted");
     }
     // Nothing waits any more: the next is decided at once.
     CHECK(commands.apply(command(Operation::Pause), "stdin").accepted);
+
+    // Even when the waiting queue is full, a stop is taken at once and refuses the queued commands
+    // once the lock arrives.
+    Told stopped_told;
+    TimeCommands stopping(false, stopped_told.writer());
+    for (std::size_t i = 0; i < kMaxWaitingCommands; ++i)
+    {
+        Command c = speed_of(1.0);
+        c.id = static_cast<std::int64_t>(i);
+        CHECK(stopping.apply(c, "stdin").pending);
+    }
+    CHECK(stopping.apply(command(Operation::Stop), "stdin").accepted);
+    stopping.set_time_lock(kNotOutside);
+    const std::vector<std::string> slines = stopped_told.all();
+    CHECK_EQ(slines.size(), kMaxWaitingCommands + 1);
+    check_text(slines.empty() ? std::string() : slines[0], "stop stdin accepted");
+    for (std::size_t i = 0; i < kMaxWaitingCommands && i + 1 < slines.size(); ++i)
+    {
+        check_text(slines[i + 1], std::to_string(i) + " speed stdin not-running");
+    }
+    CHECK(stopping.apply(command(Operation::Pause), "stdin").reason == reason::kNotRunning);
 }
 
 TEST_CASE(time_commands_refuse_a_controller_before_the_time_lock)
@@ -1344,16 +1364,6 @@ TEST_CASE(time_commands_apply_acceptance_contract)
         commands.look([](const TimeFacts& f) { CHECK(!f.standing); });
     }
 
-    // Plain stop command without manual `.accepted = true` is accepted and invokes its callback.
-    {
-        Command stop;
-        stop.name = "stop";
-        int callback_runs = 0;
-        const Command out = commands.apply(stop, "api", [&] { ++callback_runs; });
-        CHECK(out.accepted);
-        CHECK_EQ(callback_runs, 1);
-    }
-
     // Pre-refused command after set_time_lock() is never accepted or executed even when its name
     // is a valid command.
     {
@@ -1415,17 +1425,35 @@ TEST_CASE(time_commands_apply_acceptance_contract)
         CHECK_EQ(callback_runs, 0);
     }
 
-    CHECK_EQ(events.size(), 10u);
+    // Plain stop command without manual `.accepted = true` is accepted and invokes its callback;
+    // subsequent time commands are refused with not-running.
+    {
+        Command stop;
+        stop.name = "stop";
+        int callback_runs = 0;
+        const Command out = commands.apply(stop, "api", [&] { ++callback_runs; });
+        CHECK(out.accepted);
+        CHECK_EQ(callback_runs, 1);
+
+        int after_stop_runs = 0;
+        const Command after_stop = commands.apply(Command::make("pause"), "api", [&] { ++after_stop_runs; });
+        CHECK(!after_stop.accepted);
+        check_text(after_stop.reason, reason::kNotRunning, "reason");
+        CHECK_EQ(after_stop_runs, 0);
+    }
+
+    CHECK_EQ(events.size(), 11u);
     check_text(events[0], "pause:stdin:refused:invalid-argument", "event[0]");
     check_text(events[1], "pause:api:accepted", "event[1]");
     check_text(events[2], "resume:api:accepted", "event[2]");
-    check_text(events[3], "stop:api:accepted", "event[3]");
-    check_text(events[4], "pause:stdin:refused:invalid-argument", "event[4]");
-    check_text(events[5], "<none>:api:refused:not-a-time-command", "event[5]");
+    check_text(events[3], "pause:stdin:refused:invalid-argument", "event[3]");
+    check_text(events[4], "<none>:api:refused:not-a-time-command", "event[4]");
+    check_text(events[5], "noop:api:refused:not-a-time-command", "event[5]");
     check_text(events[6], "noop:api:refused:not-a-time-command", "event[6]");
-    check_text(events[7], "noop:api:refused:not-a-time-command", "event[7]");
-    check_text(events[8], "run_until:api:refused:missing-argument", "event[8]");
-    check_text(events[9], "step:api:refused:out-of-range", "event[9]");
+    check_text(events[7], "run_until:api:refused:missing-argument", "event[7]");
+    check_text(events[8], "step:api:refused:out-of-range", "event[8]");
+    check_text(events[9], "stop:api:accepted", "event[9]");
+    check_text(events[10], "pause:api:refused:not-running", "event[10]");
 }
 
 TEST_CASE(control_rules_handed_over_unlocks_writes_while_keeping_scenario_flag)
@@ -1555,5 +1583,136 @@ TEST_CASE(control_rules_if_time_epoch_cas_refuses_mismatch_with_exact_precedence
         }
         CHECK(always_refused(false, entry, Operation::Step) == std::nullopt);
         CHECK(always_refused(false, entry, Operation::RunUntil) == std::nullopt);
+    }
+}
+
+TEST_CASE(control_rules_future_pause_refuses_conditional_step_only_with_exact_precedence)
+{
+    for (const Entry entry : kEntries)
+    {
+        ControlSituation attached = situation(ControlStage::Attached, true);
+        attached.time_epoch = 3;
+        attached.standing_ms = 0;
+        attached.future_pause = true;
+        attached.future_pause_ms = 1000;
+
+        // 1. Conditional step with matching epoch is refused with future-pause.
+        Command cond_step = command(Operation::Step);
+        cond_step.ms = 1;
+        cond_step.if_time_epoch = 3;
+        check_refused(decide_command(attached, entry, cond_step), reason::kFuturePause,
+                      "a future pause target is already scheduled at 1000 ms: clear it with pause or use run_until "
+                      "instead of a conditional step");
+
+        // 2. Stale epoch takes precedence over future-pause.
+        Command stale_step = cond_step;
+        stale_step.if_time_epoch = 2;
+        CHECK(decide_command(attached, entry, stale_step).reason == reason::kEpochMismatch);
+
+        // 3. Unconditional legacy step and explicit absolute run_until remain accepted.
+        Command legacy_step = command(Operation::Step);
+        legacy_step.ms = 1;
+        CHECK(decide_command(attached, entry, legacy_step).ok);
+
+        Command abs_until = command(Operation::RunUntil);
+        abs_until.at_ms = 1;
+        abs_until.if_time_epoch = 3;
+        CHECK(decide_command(attached, entry, abs_until).ok);
+        abs_until.if_time_epoch.reset();
+        CHECK(decide_command(attached, entry, abs_until).ok);
+
+        // 4. Precedence: not-running (Detached / stop_requested), outside-real-time, out-of-range,
+        //    not-set-up, and not-paused all win over future-pause.
+        ControlSituation detached = attached;
+        detached.stage = ControlStage::Detached;
+        CHECK(decide_command(detached, entry, cond_step).reason == reason::kNotRunning);
+
+        ControlSituation stopping = attached;
+        stopping.stop_requested = true;
+        CHECK(decide_command(stopping, entry, cond_step).reason == reason::kNotRunning);
+
+        ControlSituation locked = attached;
+        locked.time_locked = true;
+        CHECK(decide_command(locked, entry, cond_step).reason == reason::kOutsideRealTime);
+
+        Command bad_step = cond_step;
+        bad_step.ms = 0;
+        CHECK(decide_command(attached, entry, bad_step).reason == reason::kOutOfRange);
+
+        ControlSituation setting_up = attached;
+        setting_up.stage = ControlStage::SettingUp;
+        CHECK(decide_command(setting_up, entry, cond_step).reason == reason::kNotSetUp);
+
+        ControlSituation running = attached;
+        running.paused = false;
+        CHECK(decide_command(running, entry, cond_step).reason == reason::kNotPaused);
+        CHECK(decide_command(running, entry, stale_step).reason == reason::kEpochMismatch);
+
+        // 5. Without future_pause, conditional step is accepted; allowed() is unaffected by future_pause.
+        ControlSituation no_future = attached;
+        no_future.future_pause = false;
+        no_future.future_pause_ms.reset();
+        CHECK(decide_command(no_future, entry, cond_step).ok);
+        for (const Operation o : {Operation::Pause, Operation::Resume, Operation::Step, Operation::RunUntil,
+                                  Operation::Speed, Operation::Stop, Operation::Write})
+        {
+            CHECK(allowed(attached, entry, o) == allowed(no_future, entry, o));
+        }
+    }
+}
+
+TEST_CASE(control_rules_stop_requested_refuses_time_commands_while_allowing_stop)
+{
+    for (const Entry entry : kEntries)
+    {
+        for (const ControlStage stage : {ControlStage::SettingUp, ControlStage::Attached})
+        {
+            ControlSituation stopping = situation(stage, true);
+            stopping.time_epoch = 5;
+            stopping.standing_ms = 0;
+            stopping.stop_requested = true;
+
+            Command step = command(Operation::Step);
+            step.ms = 10;
+            step.if_time_epoch = 5;
+            check_refused(decide_command(stopping, entry, step), reason::kNotRunning,
+                          "the simulation is stopping: step is refused once a stop has been requested");
+            step.if_time_epoch = 4;
+            CHECK(decide_command(stopping, entry, step).reason == reason::kNotRunning);
+            step.if_time_epoch.reset();
+            CHECK(decide_command(stopping, entry, step).reason == reason::kNotRunning);
+
+            Command until = command(Operation::RunUntil);
+            until.at_ms = 20;
+            until.if_time_epoch = 5;
+            CHECK(decide_command(stopping, entry, until).reason == reason::kNotRunning);
+            until.if_time_epoch.reset();
+            CHECK(decide_command(stopping, entry, until).reason == reason::kNotRunning);
+
+            CHECK(decide_command(stopping, entry, command(Operation::Resume)).reason == reason::kNotRunning);
+            CHECK(decide_command(stopping, entry, command(Operation::Pause)).reason == reason::kNotRunning);
+            CHECK(decide_command(stopping, entry, speed_of(2.0)).reason == reason::kNotRunning);
+
+            // Stop remains accepted before detach so graceful->force escalation still works.
+            CHECK(decide_command(stopping, entry, command(Operation::Stop)).ok);
+
+            // allowed() agrees with decide() for every operation.
+            for (const Operation o : {Operation::Pause, Operation::Resume, Operation::Step, Operation::RunUntil,
+                                      Operation::Speed})
+            {
+                const Allowed a = allowed(stopping, entry, o);
+                CHECK(!a.ok && a.reason == reason::kNotRunning);
+            }
+            CHECK(allowed(stopping, entry, Operation::Stop).ok);
+        }
+
+        // Detached message (with end clause) still wins once detached even if stop_requested is true.
+        ControlSituation detached = situation(ControlStage::Detached, true);
+        detached.stop_requested = true;
+        detached.end = "it was stopped by stop command";
+        const Decision d = decide_command(detached, entry, command(Operation::Resume));
+        CHECK(!d.ok && d.reason == reason::kNotRunning);
+        CHECK(d.message.find("it was stopped by stop command") != std::string::npos);
+        CHECK(decide_command(detached, entry, command(Operation::Stop)).ok == (entry != Entry::ControlServer));
     }
 }

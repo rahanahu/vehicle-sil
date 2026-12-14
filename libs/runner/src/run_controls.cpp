@@ -56,6 +56,7 @@ RunControls::RunControls(StopRequests& stops, bool start_paused, Observers obser
   has_command_observer_(static_cast<bool>(observers.on_command))
 {
     // Before any other thread has this object.
+    detail::TimeCommandsAccess::set_stops(time_, stops_);
     time_.set_on_change([this](const TimeFacts& facts) { tell(facts); });
 }
 
@@ -268,13 +269,16 @@ Command RunControls::submit_dynamic_scenario(const DynamicScenarioRequest& reque
                       "(or --allow-scenarios)");
     }
     const detail::DynamicStateSnapshot snap = detail::TimeCommandsAccess::inspect_for_dynamic(time_);
-    if (snap.detached)
+    if (snap.detached || snap.stop_requested)
     {
-        return refuse(reason::kNotRunning,
-                      "the simulation is not running" +
-                          (snap.end.empty() ? std::string(" (it is over, or it did not start):")
-                                            : ": " + snap.end + ";") +
-                          " run_scenario works while the simulation is running");
+        return refuse(
+            reason::kNotRunning,
+            snap.detached
+                ? "the simulation is not running" +
+                      (snap.end.empty() ? std::string(" (it is over, or it did not start):")
+                                        : ": " + snap.end + ";") +
+                      " run_scenario works while the simulation is running"
+                : std::string("the simulation is stopping: run_scenario is refused once a stop has been requested"));
     }
     if (!dynamic_handler_)
     {

@@ -90,6 +90,12 @@ struct ControlSituation
     bool dynamic_scenario_running = false;
     /// Current monotonic time_epoch of TimeCommands (for if_time_epoch optimistic locking).
     std::uint64_t time_epoch = 0;
+    /// A stop has been requested (accepted stop command or StopRequests non-empty) while not yet detached.
+    bool stop_requested = false;
+    /// The controller currently has a scheduled pause target strictly ahead of virtual time (`pause_target > now`).
+    bool future_pause = false;
+    /// Virtual time (ms) of that scheduled future pause target, if known (for refusal messages).
+    std::optional<std::int64_t> future_pause_ms = std::nullopt;
 };
 
 /// The codes of the refusals (lower case with hyphens), for a program to tell them apart without
@@ -106,6 +112,7 @@ inline constexpr const char* kOutsideRealTime = "outside-real-time";
 inline constexpr const char* kOutOfRange = "out-of-range";
 inline constexpr const char* kMissingArgument = "missing-argument";
 inline constexpr const char* kEpochMismatch = "epoch-mismatch";
+inline constexpr const char* kFuturePause = "future-pause";
 inline constexpr const char* kNotSetUp = "not-set-up";
 inline constexpr const char* kNotPaused = "not-paused";
 // Not of the table: of the reader of standard input (parse_command(), CommandInput), which reads
