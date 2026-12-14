@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
@@ -422,6 +423,8 @@ class Variables:
             return
         before = peer.availability()
         peer.states = list(states)
+        if peer.read is not None and peer.read.availability is not None:
+            peer.read = replace(peer.read, availability=None)
         if peer.availability() == before:  # sent again, unchanged
             return
         show_peer_availability(peer)
@@ -493,10 +496,16 @@ class Variables:
         async with self._reading:
             if self._closed or self.source is not source or self.state != READY:
                 return None
+            peers = [
+                p for p in self.peers.values()
+                if (names is None or p.name in names) and p.name not in self._too_large
+            ]
+            if not peers:
+                return None
             self._news = False
             epoch = self._epoch
             live_sample_gen = self._live_sample_gen
-            read_incarnations = {p.name: p.incarnation for p in peers if p.name not in self._too_large}
+            read_incarnations = {p.name: p.incarnation for p in peers}
             try:
                 merged, error = await self._read(source, list(read_incarnations))
             except Exception:  # a source that breaks its word (SourceError only): not the end of reading
@@ -606,9 +615,24 @@ class Variables:
         live_sample_gen: int | None = None,
         epoch_ok: bool = True,
     ) -> None:
-        if not epoch_ok and not time.ended:
-            # Standstill moved or ended while this read was in flight: accept strictly newer same-incarnation
-            # samples, but do not cache the stale snapshot time or mark peers as read at the new epoch.
+        raw_holding = time.holding or (time.paused and not time.running and not time.ended)
+        stale_vs_launcher = (
+            self._last_launcher_stop is not None
+            and not time.ended
+            and self._launcher_stop_advanced(
+                paused_at_ms=None,
+                paused_at_ns=self._last_launcher_stop[0],
+                holding=self._last_launcher_stop[1],
+                time_epoch=self._last_launcher_stop[2],
+                last_now_ns=time.now_ns,
+                last_holding=raw_holding,
+                last_time_epoch=time.time_epoch,
+            )
+        )
+        if (not epoch_ok or stale_vs_launcher) and not time.ended:
+            # Standstill moved or ended while this read was in flight, or the control server lagged behind
+            # the launcher's recorded stop point: accept strictly newer same-incarnation samples, but do not
+            # cache the stale snapshot time, clear _last_launcher_stop, or mark peers as read at the new epoch.
             self._news = True
             for name, sample in samples.items():
                 peer = self.peers.get(name)
@@ -622,7 +646,7 @@ class Variables:
                 peer.read = None
             return
         consistent_ok = standing if consistent is None else consistent
-        holding = consistent_ok and (time.holding or (time.paused and not time.running and not time.ended))
+        holding = consistent_ok and raw_holding
         self._last_snapshot_time = time
         if time.paused and not time.ended:
             self._last_launcher_stop = None
@@ -672,7 +696,12 @@ class Variables:
             # sample, `peer.sample` keeps the last known values and the read still stands for this peer.
             mine = peer.sample
             if sample is None:
-                same = mine is None or not peer.connected or name in self._awaiting_live_sample
+                same = mine is None or (
+                    not raw_holding
+                    and mine.incarnation == peer.incarnation
+                    and mine.time_ns <= time.now_ns
+                    and (not peer.connected or name in self._awaiting_live_sample)
+                )
             else:
                 same = mine is not None and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
                 armed_gen = self._awaiting_live_sample.get(name)
@@ -771,10 +800,24 @@ class Variables:
             return
         self.time = time
         self._news = True
-        if self._last is not None and self._last[0] and (
+        last_holding = (
+            (self._last is not None and self._last[2])
+            or (
+                self._last_snapshot_time is not None
+                and (
+                    self._last_snapshot_time.holding
+                    or (
+                        self._last_snapshot_time.paused
+                        and not self._last_snapshot_time.running
+                        and not self._last_snapshot_time.ended
+                    )
+                )
+            )
+        )
+        if self._last is not None and (
             time.ended
             or time.now_ns > self._last[1]
-            or (self._last[2] and time.running)
+            or (last_holding and time.running)
             or time.time_epoch > self._last[3]
         ):
             self._last = None
@@ -877,7 +920,12 @@ class Variables:
                 )
             ):
                 advanced = True
-            if advanced:
+            first_stop = (
+                self._last is None
+                and self._last_snapshot_time is None
+                and self._last_launcher_stop is None
+            )
+            if advanced or first_stop:
                 self._last = None
                 self._last_snapshot_time = None
                 self._epoch += 1
@@ -1312,6 +1360,7 @@ class Variables:
             reason=self.reason,
             pre_end_connected=self._pre_end_connected,
             snapshot=snapshot,
+            awaiting_live_sample=self._awaiting_live_sample.keys(),
         )
 
     # ------------------------------------------------------------ writes

@@ -211,7 +211,7 @@ class _RunContext:
             self.ctrl_server.step(0)
         if target_ms > 0 and self.ctrl_server.last_step_ms != target_ms:
             self.ctrl_server.step(target_ms)
-        self.ctrl_server.set_time(target_ms, is_paused)
+        self.ctrl_server.set_time(target_ms, is_paused, time_epoch=self.time_epoch)
 
     def write_manual_timeline(self, recorded_to_ms: int | None) -> bool:
         return write_manual_timeline(
@@ -377,7 +377,7 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
         emit(ctx.next_ev("log", run=ctx.run_id, source="vehicle_sil_launch",
                          line="standing still before the first step (start-paused)"))
         if ctx.ctrl_server is not None:
-            ctx.ctrl_server.set_time(0, True)
+            ctx.ctrl_server.set_time(0, True, time_epoch=ctx.time_epoch)
     ctx.emit_state("waiting")
 
     while has_manual_wait or ctx.holding:
@@ -404,7 +404,7 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
             ctx.emit_state("ended")
             ctx.sleepers.cleanup()
             if ctx.ctrl_server is not None:
-                ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True)
+                ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True, time_epoch=ctx.time_epoch)
                 ctx.ctrl_server.stop()
             wrote_manual_tl = ctx.write_manual_timeline(None if has_manual_wait else ctx.sim_ms)
             res_hold: dict = {
@@ -771,7 +771,7 @@ def _finish_stopped_run(ctx: _RunContext) -> int | None:
     ctx.emit_state("ended")
     ctx.sleepers.cleanup()
     if ctx.ctrl_server is not None:
-        ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True)
+        ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True, time_epoch=ctx.time_epoch)
         ctx.ctrl_server.stop()
     res_stop: dict = {
         "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
@@ -849,7 +849,7 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
     ctx.emit_state("ended")
     ctx.sleepers.cleanup()
     if ctx.ctrl_server is not None:
-        ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True)
+        ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True, time_epoch=ctx.time_epoch)
         ctx.ctrl_server.stop()
     res_obj: dict = {
         "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
@@ -1116,7 +1116,7 @@ def execute_run(
                 ctx.paused_ms_total += 50
                 ctx.emit_accepted_command("pause", cmd.get("id"), at_ms=ctx.sim_ms)
                 if ctx.ctrl_server is not None:
-                    ctx.ctrl_server.set_time(ctx.sim_ms, True)
+                    ctx.ctrl_server.set_time(ctx.sim_ms, True, time_epoch=ctx.time_epoch)
                 emit(next_ev("time", run=run_id, sim_ms=ctx.sim_ms, actual_speed=None,
                              late_steps=0, max_late_ms=0, slipped_ms=0, late_ms=0))
                 ctx.emit_state("running")
@@ -1130,7 +1130,7 @@ def execute_run(
                 ctx.paused_ms_total += 50
                 ctx.emit_accepted_command("resume", cmd.get("id"))
                 if ctx.ctrl_server is not None:
-                    ctx.ctrl_server.set_time(ctx.sim_ms, False)
+                    ctx.ctrl_server.set_time(ctx.sim_ms, False, time_epoch=ctx.time_epoch)
                 ctx.emit_state("running")
         elif cname == "step":
             if not ctx.paused:

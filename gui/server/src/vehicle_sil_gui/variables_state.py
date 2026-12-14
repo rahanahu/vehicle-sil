@@ -5,7 +5,7 @@ Contains only deterministic data structures and functions with no asyncio or I/O
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 import math
 
@@ -464,6 +464,7 @@ def build_run_snapshot_payload(
     pre_end_connected: dict[str, bool] | None = None,
     snapshot: MergedSnapshot | None = None,
     watch_time: TimeInfo | None = None,
+    awaiting_live_sample: Collection[str] | None = None,
 ) -> dict:
     """Projects a single consistent observation point into a `RunSnapshotResponse` payload."""
     selected = [peers[name] for name in peer_names] if peer_names is not None else list(peers.values())
@@ -542,9 +543,14 @@ def build_run_snapshot_payload(
                 )
                 inc_ok = snap_inc is None or snap_inc == peer.incarnation
                 if inc_ok:
+                    future_inconsistent_sample = (
+                        not snapshot.consistent
+                        and snap_sample is not None
+                        and snap_sample.time_ns > snapshot.time.now_ns
+                    )
                     peer_settled = (
                         True
-                        if trivial_settled
+                        if (trivial_settled and not future_inconsistent_sample)
                         else (snapshot.consistent and bool(snapshot.peer_settled.get(peer.name, snapshot.standing)))
                     )
                     if (
@@ -554,7 +560,14 @@ def build_run_snapshot_payload(
                     ):
                         sample: Sample | None = snap_sample
                         values = _decode_sample_for_peer(peer, snap_sample)
-                    elif peer.sample is not None and (not connected or peer.sample.time_ns <= snapshot.time.now_ns):
+                    elif (
+                        snap_sample is None
+                        and not _time_is_holding(snapshot.time)
+                        and peer.sample is not None
+                        and peer.sample.incarnation == peer.incarnation
+                        and peer.sample.time_ns <= snapshot.time.now_ns
+                        and (not connected or (awaiting_live_sample is not None and peer.name in awaiting_live_sample))
+                    ):
                         sample = peer.sample
                         values = dict(peer.values())
                     else:
@@ -576,7 +589,17 @@ def build_run_snapshot_payload(
             peer_settled = True if trivial_settled else (read_current and peer.read.is_settled)
             sample = peer.sample
             values = dict(peer.values()) if sample is not None else {}
-            if (read_current or run_state == "ended") and peer.read is not None and peer.read.availability is not None:
+            read_av_valid = (
+                (
+                    peer.read is not None
+                    and sim_ns is not None
+                    and peer.read.now_ns == sim_ns
+                    and (time_epoch is None or peer.read.time_epoch == time_epoch)
+                )
+                if run_state == "ended"
+                else read_current
+            )
+            if read_av_valid and peer.read is not None and peer.read.availability is not None:
                 availability = project_peer_availability(peer, dict(peer.read.availability))
             else:
                 availability = project_peer_availability(peer, None)
