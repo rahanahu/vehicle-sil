@@ -44,6 +44,12 @@ export const nonNegativeInteger: Reader<number> = (value, path) => {
   return n;
 };
 
+export const positiveInteger: Reader<number> = (value, path) => {
+  const n = safeInteger(value, path);
+  if (n < 1) throw new ProtocolError(path, 'a positive integer');
+  return n;
+};
+
 /** Reads the per-source counts, only those that are readable. */
 export function partlyRecord<T>(read: Reader<T>, u?: Unreadable): Reader<Record<string, T>> {
   if (!u) return record(read);

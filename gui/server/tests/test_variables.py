@@ -2675,3 +2675,79 @@ def test_variables_quarantine_monotonicity_and_partial_watch_end_read() -> None:
 
     asyncio.run(scenario())
 
+
+def test_read_chunks_too_large_bisection_uses_single_monotonic_deadline(monkeypatch) -> None:
+    """`too-large` bisection retries draw from one monotonic deadline instead of resetting timeout_s each round."""
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, SourceError, TimeInfo
+    from vehicle_sil_gui.variables import Variables
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        fake_now = [100.0]
+        monkeypatch.setattr(loop, "time", lambda: fake_now[0])
+
+        class _BisectSource:
+            def __init__(self, advance_s: float) -> None:
+                self.advance_s = advance_s
+                self.timeouts: list[tuple[list[str], float]] = []
+
+            def start(self, _sink) -> None:
+                return None
+
+            async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+                self.timeouts.append((list(peers), timeout_s))
+                fake_now[0] += self.advance_s
+                if len(peers) > 1:
+                    raise SourceError("too-large", "reply too large")
+                return SnapshotInfo(
+                    time=TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1),
+                    samples={p: ListSample(f"{p}-1", 10_000_000, 1, [1]) for p in peers},
+                    consistent=True,
+                    settled=True,
+                    peer_settled={p: True for p in peers},
+                    peer_incarnation={p: f"{p}-1" for p in peers},
+                    peer_connected={p: True for p in peers},
+                    peer_virtual_time={p: True for p in peers},
+                )
+
+            async def read_peers(self, _timeout: float) -> list[PeerInfo]:
+                return []
+
+            async def close(self) -> None:
+                return None
+
+        schema = [{"name": "rpm", "type": "integer", "role": "output"}]
+
+        # 1. Successful bisection shrinks timeout on retry round to remaining deadline.
+        src = _BisectSource(advance_s=0.4)
+        v = Variables("run-bisect-shrink", lambda _m: None)
+        v.expect()
+        v.connect(src)
+        v.on_peers([
+            PeerInfo("A", "A-1", True, schema, virtual_time=True),
+            PeerInfo("B", "B-1", True, schema, virtual_time=True),
+        ], [])
+        v.on_synced()
+        merged = await v.read_snapshot_for_api(timeout_s=1.0)
+        assert merged is not None
+        assert src.timeouts[0] == (["A", "B"], pytest.approx(1.0))
+        assert [t for _, t in src.timeouts[1:]] == [pytest.approx(0.6), pytest.approx(0.6)]
+
+        # 2. Exhausted deadline before bisection retry raises SourceError("timeout") without issuing another RPC.
+        src2 = _BisectSource(advance_s=1.2)
+        v2 = Variables("run-bisect-expire", lambda _m: None)
+        v2.expect()
+        v2.connect(src2)
+        v2.on_peers([
+            PeerInfo("A", "A-1", True, schema, virtual_time=True),
+            PeerInfo("B", "B-1", True, schema, virtual_time=True),
+        ], [])
+        v2.on_synced()
+        with pytest.raises(SourceError) as exc_info:
+            await v2.read_snapshot_for_api(timeout_s=1.0)
+        assert exc_info.value.kind == "timeout"
+        assert len(src2.timeouts) == 1
+
+    asyncio.run(scenario())
+
+

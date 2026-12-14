@@ -586,12 +586,14 @@ def project_merged_snapshot_peer(
         )
 
     if run_state == "ended":
-        if pre_end_connected is not None:
-            connected = pre_end_connected
-        elif peer.name in snapshot.peer_connected and snapshot.peer_connected[peer.name]:
+        if snap_sample is not None:
             connected = True
+        elif peer.name in snapshot.peer_connected:
+            connected = snapshot.peer_connected[peer.name]
+        elif pre_end_connected is not None:
+            connected = pre_end_connected
         else:
-            connected = peer.connected
+            connected = False
     else:
         connected = snapshot.peer_connected[peer.name] if peer.name in snapshot.peer_connected else peer.connected
 
@@ -604,15 +606,6 @@ def project_merged_snapshot_peer(
     if snap_sample is not None:
         sample: Sample | None = snap_sample
         values = _decode_sample_for_peer(peer, snap_sample)
-    elif (
-        not connected
-        and not _time_is_holding(snapshot.time)
-        and peer.sample is not None
-        and peer.sample.incarnation == peer.incarnation
-        and (virtual_time is False or peer.sample.time_ns <= snapshot.time.now_ns)
-    ):
-        sample = peer.sample
-        values = dict(peer.values())
     else:
         sample = None
         values = {}

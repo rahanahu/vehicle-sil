@@ -305,7 +305,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 502 | `launcher-start` | ランチャーを起動できない |
 | 502 | `launcher-output` | `check --json` が照合の結果を、または `connections --json` が一覧を書かなかった |
 | 502 | `write-failed` | `api/write`: 書き込みが Control Server に届かなかった、または全対象 ECU のキュー投入前に切断された（操作番号の確定後は `detail` に `{operation, state: "sent"}`） |
-| 502 | `snapshot-failed` | `GET api/runs/<run_id>/snapshot`: Control Server が権威スナップショット読取りを返せなかった（接続不可・拒否・単一 peer サイズ超過） |
+| 502 | `snapshot-failed` | `GET api/runs/<run_id>/snapshot`: Control Server が権威スナップショット読取りを返せなかった（接続不可・拒否・単一 peer サイズ超過）、または宣言あり変数の Availability を射影できなかった |
 | 503 | `launcher-unusable` | ランチャーが使えない（`api/app` の `launcher.problems` に理由） |
 | 503 | `check-busy` | 照合（と `api/connections` の一覧、保存）の待ちが多すぎるか、待ちが長すぎる |
 | 503 | `write-busy` | `api/write`: すでに 32 件の書き込みが処理中か、前の書き込みの送信登録が `limits.write_timeout_s` を超えて順番が来なかった（送っていない） |

@@ -190,7 +190,6 @@ class Variables:
         self._ready_timer: asyncio.TimerHandle | None = None
         self._availability_timer: asyncio.TimerHandle | None = None
         self._availability_changed: set[str] = set()  # peers whose availability is not told yet
-        self._availability_gen: dict[str, int] = {}  # incremented on Watch on_availability to guard in-flight final reads
         # The latest availability the source told of each peer, with its incarnation, also of an incarnation that
         # is not the peer's here now (a peer not taken yet, or a list that arrived late): when the peer comes to that
         # incarnation, it starts from these states instead of the declared ones, which the source does not tell again.
@@ -426,7 +425,6 @@ class Variables:
             return
         before = peer.availability()
         peer.states = list(states)
-        self._availability_gen[name] = self._availability_gen.get(name, 0) + 1
         if peer.availability() == before:  # sent again, unchanged
             return
         show_peer_availability(peer)
@@ -637,7 +635,6 @@ class Variables:
             epoch = self._epoch
             live_sample_gen = self._live_sample_gen
             read_incarnations = {p.name: p.incarnation for p in peers}
-            read_av_gens = {p.name: self._availability_gen.get(p.name, 0) for p in peers}
             try:
                 merged, error = await self._read(source, list(read_incarnations))
             except Exception:  # a source that breaks its word (SourceError only): not the end of reading
@@ -656,7 +653,10 @@ class Variables:
                     and self._can_freeze_final_snapshot(merged)
                 ):
                     if self._pre_end_connected is None:
-                        self._pre_end_connected = {name: peer.connected for name, peer in self.peers.items()}
+                        self._pre_end_connected = {
+                            name: merged.peer_connected.get(name, peer.connected)
+                            for name, peer in self.peers.items()
+                        }
                     self._final_snapshot = merged
                     froze_final = True
                 # A standstill that was called over while this was read (a command, news of the time) is not
@@ -698,6 +698,8 @@ class Variables:
         merging or mutating `_too_large`.
         """
         timeout = self.limits.read_timeout_s if timeout_s is None else max(0.001, timeout_s)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         if not names:
             try:
                 answer = await self._call_read_snapshot(source, [], timeout, settle=False)
@@ -718,9 +720,28 @@ class Variables:
             pending = [(names[i:i + size], False) for i in range(0, len(names), size)]
         good: list[SnapshotInfo] = []
         error: SourceError | None = None
+        first_round = True
         while pending:
+            if first_round:
+                round_timeout = timeout
+                first_round = False
+            else:
+                remaining = deadline - loop.time()
+                if remaining <= 0.0:
+                    timeout_err = SourceError(
+                        "timeout",
+                        f"the snapshot read timed out after {timeout:.3g}s while splitting oversized replies",
+                    )
+                    if strict:
+                        raise timeout_err
+                    error = timeout_err
+                    break
+                round_timeout = remaining
             answers = await asyncio.gather(
-                *(self._call_read_snapshot(source, group, timeout, settle=grp_settle) for group, grp_settle in pending),
+                *(
+                    self._call_read_snapshot(source, group, round_timeout, settle=grp_settle)
+                    for group, grp_settle in pending
+                ),
                 return_exceptions=True,
             )
             for answer in answers:
@@ -977,7 +998,7 @@ class Variables:
 
     def on_time(self, time: TimeInfo) -> None:
         """News of the time. What a `values` message says comes from a read; the news makes the next one be read
-        without waiting (and is the time shown while there is no read). News that it has gone past the time it
+        without waiting. News that it has gone past the time it
         was last read standing at, or has ended, ends `paused` whether or not the next read works: the time does
         not go back, so such news is not older than that read. (News of that very time, not paused, may be older,
         and says nothing.)"""
