@@ -393,7 +393,8 @@ def test_real_live_grpc_can_queries_and_post_run_canlog_transition(tmp_path: Pat
         st_b, live_buckets = await c.get(f"api/runs/{run_id}/can/buckets?bucket_count=4")
         assert st_b == 200, live_buckets
         C.CanBucketsResponse.model_validate(live_buckets)
-        assert sum(b["count"] for b in live_buckets["buckets"]) == live_sum["retention"]["retained_frames"]
+        assert sum(b["count"] for b in live_buckets["buckets"]) == live_buckets["retention"]["retained_frames"]
+        assert live_buckets["retention"]["retained_frames"] >= live_sum["retention"]["retained_frames"]
 
         # Resume to completion (stop_at_ms=200) and wait for timeline + .canlog flush
         st_res, res_ack = await c.post(

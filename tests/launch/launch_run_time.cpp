@@ -1041,22 +1041,28 @@ void pre_start_pause_and_epoch_cas(const Options& o)
     {
         const auto step_delay_ms = scaled_timeout(300ms).count();
         const fs::path dir = one_ecu(o, "", "slow-ms " + std::to_string(step_delay_ms));
-        Live live(o, dir, {"serve", "--once", "--stdin-commands", "--speed", "max", "sim.yaml"});
-        // Wait until the first step is underway (stepped_ == true, unpaced -> held_ == false).
-        live.wait_for({"\"event\":\"time\"", "\"sim_ms\":0,"});
+        // Start paused at t=0 so begin_step(0) has definitely run (stepped_ == true) before
+        // resuming; the subsequent pause therefore hits State 7 (stepped_ == true, held_ == false)
+        // rather than racing ahead of begin_step(0) (State 5).
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "--start-paused", "--speed", "max", "sim.yaml"});
+        live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
 
-        live.write("{\"command\":\"pause\",\"id\":1}\n");
-        const std::string pause_cmd = live.wait_for({"\"event\":\"command\"", "\"id\":1,"});
-        require(contains(pause_cmd, "\"accepted\":true,") && value_of(pause_cmd, "time_epoch") == "1",
-                "running pause accepted at epoch 1:\n" + pause_cmd);
+        live.write("{\"command\":\"resume\",\"id\":1}\n");
+        live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":false,", "\"time_epoch\":1,"});
+
+        live.write("{\"command\":\"pause\",\"id\":2}\n");
+        const std::string pause_cmd = live.wait_for({"\"event\":\"command\"", "\"id\":2,"});
+        require(contains(pause_cmd, "\"accepted\":true,") && value_of(pause_cmd, "time_epoch") == "2",
+                "running pause accepted at epoch 2:\n" + pause_cmd);
 
         // Wait until the gate stops at the next step with a non-null paused_at_ns.
         const std::string settled = live.wait_for(
-            {"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"time_epoch\":1,"});
-        require(value_of(settled, "paused_at_ns") != "null",
+            {"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"time_epoch\":2,"});
+        require(value_of(settled, "paused_at_ns") != "null" && std::stoll(value_of(settled, "paused_at_ns")) > 0,
                 "running pause must never emit paused:true with paused_at_ns:null:\n" + settled);
-        // Check EVERY running state before this settled one: none may have paused:true with paused_at_ns:null.
-        for (const std::string& st : events_with(live.lines(), {"\"event\":\"state\"", "\"phase\":\"running\""}))
+        // Check EVERY running state at epoch 2: none may have paused:true with paused_at_ns:null.
+        for (const std::string& st :
+             events_with(live.lines(), {"\"event\":\"state\"", "\"phase\":\"running\"", "\"time_epoch\":2,"}))
         {
             if (contains(st, "\"paused\":true,"))
             {
@@ -1065,15 +1071,15 @@ void pre_start_pause_and_epoch_cas(const Options& o)
             }
         }
 
-        // Resume, then send pause followed immediately by resume: time_epoch advances 2 -> 3 -> 4
-        // and the final state is paused:false at epoch 4.
-        live.write("{\"command\":\"resume\",\"id\":2}\n");
-        live.wait_for({"\"event\":\"command\"", "\"id\":2,", "\"time_epoch\":2"});
-        live.write("{\"command\":\"pause\",\"id\":3}\n{\"command\":\"resume\",\"id\":4}\n");
-        live.wait_for({"\"event\":\"command\"", "\"id\":4,", "\"accepted\":true,", "\"time_epoch\":4"});
-        live.wait_for({"\"event\":\"state\"", "\"paused\":false,", "\"time_epoch\":4,"});
+        // Resume, then send pause followed immediately by resume: time_epoch advances 3 -> 4 -> 5
+        // and the final state is paused:false at epoch 5.
+        live.write("{\"command\":\"resume\",\"id\":3}\n");
+        live.wait_for({"\"event\":\"command\"", "\"id\":3,", "\"time_epoch\":3"});
+        live.write("{\"command\":\"pause\",\"id\":4}\n{\"command\":\"resume\",\"id\":5}\n");
+        live.wait_for({"\"event\":\"command\"", "\"id\":5,", "\"accepted\":true,", "\"time_epoch\":5"});
+        live.wait_for({"\"event\":\"state\"", "\"paused\":false,", "\"time_epoch\":5,"});
 
-        live.write("{\"command\":\"stop\",\"id\":5}\n");
+        live.write("{\"command\":\"stop\",\"id\":6}\n");
         const auto [status, lines] = live.finish();
         require(status && status->code == 0, "state 7/8 run ended cleanly: " + code_text(status));
     }
