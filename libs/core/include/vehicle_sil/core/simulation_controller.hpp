@@ -138,6 +138,8 @@ struct TimeState
     bool stepped = false;
     /// true when pause() was called while no step was held; false once ended.
     bool pause_next = false;
+    /// true while the current step entered begin_step() under guard_from() and awaits guard release.
+    bool step_guarded = false;
 };
 
 struct SimulationControllerOptions

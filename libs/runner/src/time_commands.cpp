@@ -170,9 +170,14 @@ template <typename S> TimeFacts facts_of(S& s, const TimeState* pre_read = nullp
     if (s.controller != nullptr)
     {
         const TimeState t = pre_read != nullptr ? *pre_read : s.controller->time_state();
+        // While a scenario-guarded step > 0 is still awaiting its scenario tick and ring flush,
+        // do not publish settled paused state ahead of committed < now CAN frames.
+        const bool settled_step = !t.step_guarded || t.now <= SimTime{};
+        const bool settled_paused = t.paused && settled_step;
         // It stands still, or does with its next step (the same rule as noted_standing() of the time events).
-        f.standing = s.holding || t.paused || (t.pause_target && *t.pause_target <= t.now) || (!t.stepped && t.pause_next);
-        if (t.paused)
+        f.standing = s.holding || settled_paused ||
+                     (settled_step && t.pause_target && *t.pause_target <= t.now) || (!t.stepped && t.pause_next);
+        if (settled_paused)
         {
             f.standing_at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.now.time_since_epoch()).count();
             f.standing_at_ns = to_ns(t.now);
@@ -478,7 +483,7 @@ void detail::TimeCommandsAccess::look_with_gate(
 
 bool detail::TimeCommandsAccess::handover_from_scenario(
     TimeCommands& commands, SimulationController& controller, const StopRequests& stops, SimTime at,
-    const std::atomic<bool>& quit, RunSamples& samples)
+    const std::atomic<bool>& quit, RunSamples& samples, const std::function<void()>& before_state)
 {
     TimeCommands::State& s = *commands.state_;
     {
@@ -500,9 +505,13 @@ bool detail::TimeCommandsAccess::handover_from_scenario(
         s.released = true;
         s.handed_over = true;
         s.handed_over_at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
-        tell(s);
         samples.scenario_ends();
+        if (before_state)
+        {
+            before_state();
+        }
         controller.guard_from(std::nullopt);
+        tell(s);
     }
     s.wait_signal->notify();
     return true;
@@ -882,7 +891,7 @@ std::optional<SimTime> TimeCommands::wait_paused(std::chrono::milliseconds timeo
                 // sees the simulation over only once ended_refusal() says how.
                 if (!(c->runtime().started() && has_finished(PeerStatus{c->runtime().state()})))
                 {
-                    if (const TimeState t = c->time_state(); t.paused)
+                    if (const TimeState t = c->time_state(); t.paused && (!t.step_guarded || t.now <= SimTime{}))
                     {
                         return t.now;
                     }

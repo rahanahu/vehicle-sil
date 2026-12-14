@@ -221,15 +221,17 @@ bool SimulationController::hold_step(SimTime now, SimDuration step)
 {
     auto& g = *gate_;
     bool hold = false;
-    bool paused = false;
+    bool notify_observer = false;
     {
         const std::lock_guard lock(g.mutex);
         hold = g.model.begin_step(now, step, Gate::Wall::now());
-        paused = g.model.paused();
+        // Defer observer wakeup on a scenario-guarded step (now > 0) until the guard owner
+        // finishes ticking/flushing the step and advances guard_from().
+        notify_observer = g.model.paused() && (!g.model.step_guarded() || now <= SimTime{});
     }
     if (hold)
     {
-        g.wake(/*notify_observer=*/paused);
+        g.wake(notify_observer);
     }
     return hold;
 }
@@ -354,6 +356,7 @@ TimeState SimulationController::time_state() const
     {
         state.paused = false;
         state.pause_next = false;
+        state.step_guarded = false;
     }
     return state;
 }
@@ -394,13 +397,18 @@ std::optional<SimTime> SimulationController::wait_until_paused(std::chrono::mill
 void SimulationController::guard_from(std::optional<SimTime> t)
 {
     auto& g = gate();
+    bool notify_observer = false;
     {
         const std::lock_guard lock(g.mutex);
+        const bool was_step_guarded = g.model.step_guarded();
         g.model.guard_from(t, Gate::Wall::now());
+        // Wake observers only when releasing the guard on an already-paused step > 0 (whose
+        // hold_step wakeup was deferred until the guard owner finished ticking/flushing).
+        // Unpaused per-step guard advances keep notify_observer == false (zero wake storm).
+        notify_observer =
+            was_step_guarded && !g.model.step_guarded() && g.model.paused() && g.model.now() > SimTime{};
     }
-    // TimeGate::guard_from() never transitions paused or ended; suppress observer wakeups so
-    // per-step scenario guard advances do not trigger wake storms while paused == false.
-    g.wake(/*notify_observer=*/false);
+    g.wake(notify_observer);
 }
 
 bool SimulationController::pause_for_handover()
@@ -415,16 +423,18 @@ bool SimulationController::pause_for_handover()
     }
     auto& g = *gate_;
     bool paused = false;
+    bool notify_observer = false;
     {
         const std::lock_guard lock(g.mutex);
         if (!runtime_->stop_requested() && runtime_->state() == orch::ParticipantState::Running && !g.model.ended())
         {
             paused = g.model.pause_for_handover(Gate::Wall::now());
+            notify_observer = paused && (!g.model.step_guarded() || g.model.now() <= SimTime{});
         }
     }
     if (paused)
     {
-        g.wake();
+        g.wake(notify_observer);
     }
     return paused;
 }

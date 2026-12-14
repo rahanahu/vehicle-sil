@@ -54,8 +54,9 @@ struct ScenarioWatchWait
 /// Watches the simulation from its start to its end (watch()), then settles what is known when it
 /// is over (settle(), which the run calls right after).
 ///
-/// Threads and locks: the main thread only; no lock of its own, and no state but what it says of
-/// a simulation that stands still (StandStill). What it reads of
+/// Threads and locks: watch() and settle() run on the main thread; drain_live_can() and
+/// finish_live_can() serialize live CAN draining across the main thread and RunControls'
+/// before_paused_state_ callback under live_can_drain_mutex_, and no other state is kept beyond StandStill. What it reads of
 /// other threads is atomic (RunScenario::over(), the hold's times of RunStart) or the
 /// controller's. settle() ends the time commands (TimeCommands::detach()) once the simulation is
 /// over, and asks the run's samples (RunSamples, which keeps itself) for the traffic of the result.

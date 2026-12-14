@@ -723,4 +723,34 @@ TEST_CASE(time_gate_model_stepped_and_pause_next_track_pre_start_and_running_pau
         CHECK(!gate.begin_step(at(10ms), 10ms, w(5)));
         CHECK(!gate.state(w(5)).paused);
     }
+
+    // 6. step_guarded tracks steps that entered begin_step() under guard_from(), stays false when
+    //    guard_from() attaches onto an already-held step, and clears on guard release or end.
+    {
+        TimeGate gate(std::nullopt, 10ms, true);
+        gate.guard_from(at(0ms), w(0));
+        CHECK(gate.begin_step(at(0ms), 10ms, w(1)));
+        CHECK(gate.guarded());
+        CHECK(gate.step_guarded());
+        CHECK(gate.state(w(1)).step_guarded);
+
+        gate.guard_from(at(0ms) + SimDuration(1), w(2));
+        CHECK(!gate.guarded());
+        CHECK(!gate.step_guarded());
+        CHECK(!gate.state(w(2)).step_guarded);
+
+        // Attaching a guard onto an already-held paused step sets guarded() without setting step_guarded().
+        gate.guard_from(at(0ms), w(3));
+        CHECK(gate.guarded());
+        CHECK(!gate.step_guarded());
+        CHECK(!gate.state(w(3)).step_guarded);
+
+        gate.guard_from(at(0ms) + SimDuration(1), w(4));
+        gate.step(10ms, w(4));
+        gate.released(w(4));
+        CHECK(gate.begin_step(at(10ms), 10ms, w(5)));
+        CHECK(gate.step_guarded());
+        gate.end(w(6));
+        CHECK(!gate.state(w(6)).step_guarded);
+    }
 }

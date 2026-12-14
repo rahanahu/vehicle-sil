@@ -52,6 +52,8 @@ public:
     bool pause_for_handover(Wall::time_point wall);
     /// The step at now() is held for the guard: the time it began at, for wait_guarded().
     [[nodiscard]] bool guarded() const noexcept { return guarded_; }
+    /// The step at now() entered begin_step() under the guard and has not been unguarded yet.
+    [[nodiscard]] bool step_guarded() const noexcept { return step_guarded_; }
 
     /// The state as if the run ended at `wall` (after end(): as it ended).
     [[nodiscard]] TimeState state(Wall::time_point wall) const;
@@ -78,6 +80,7 @@ private:
     bool held_ = false;            ///< the step at state_.now is held (paused, paced, or guarded)
     std::optional<SimTime> guard_; ///< guard_from(): steps that start at or after it are held
     bool guarded_ = false;         ///< the step at state_.now is held for the guard
+    bool step_guarded_ = false;    ///< the step at state_.now entered begin_step() under guard_
     bool guard_overran_ = false;   ///< the guard kept the held step beyond its deadline (not the gate's lateness)
     bool stepped_ = false;         ///< the controller has begun a step (the simulation runs)
     SimDuration held_step_{};      ///< size of the step at state_.now

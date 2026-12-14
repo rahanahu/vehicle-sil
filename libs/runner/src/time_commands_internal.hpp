@@ -48,7 +48,8 @@ struct TimeCommandsAccess
     /// quit, detach, or failure raced with handover (leaving writes refused and state unchanged).
     static bool handover_from_scenario(TimeCommands& commands, SimulationController& controller,
                                        const StopRequests& stops, SimTime at, const std::atomic<bool>& quit,
-                                       RunSamples& samples);
+                                       RunSamples& samples,
+                                       const std::function<void()>& before_state = {});
     /// Reads state needed to validate and prepare a dynamic `run_scenario` request.
     static DynamicStateSnapshot inspect_for_dynamic(const TimeCommands& commands);
     /// Emits a refused command event under TimeCommands' mutex without mutating state.
