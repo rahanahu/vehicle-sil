@@ -133,14 +133,14 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     401: "Missing or wrong bearer token (`unauthorized`). Skipped when the server is started with `--no-auth`.",
     403: "Forbidden `Host` or `Origin` header, CORS preflight, disabled save, or disallowed command change (`forbidden-host`, `forbidden-origin`, `cors-not-allowed`, `save-disabled`, `commands-changed`).",
     404: "Requested resource, file, or timeline was not found (`file-not-found`, `not-found`, `no-timeline`).",
-    409: "Conflict with current server, run, or file state (`already-running`, `can-monitor-active`, `starting`, `not-running`, `not-paused`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `already-exists`, `variables-not-ready`, `codec-conflict`, `run-active`).",
+    409: "Conflict with current server, run, or file state (`already-running`, `can-monitor-active`, `starting`, `not-running`, `not-paused`, `snapshot-inconsistent`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `already-exists`, `variables-not-ready`, `codec-conflict`, `run-active`).",
     413: "Request body or file exceeds the configured size limit (`too-large`, `text-too-large`, `config-too-large`).",
     415: "`Content-Type` is not `application/json` (`unsupported-media-type`).",
     422: "Configuration or scenario check failed, file is not valid UTF-8, CAN/J1939 codec definition is invalid/unsupported, or CAN export encountered an unrepresentable frame (`check-failed`, `config-unreadable`, `invalid-scenario`, `invalid-codec`, `export-format-error`).",
     500: "Internal server error or request-file write failure (`internal`, `request-file`).",
-    502: "Launcher start/output failure or Control Server write/queue RPC failure (`launcher-start`, `launcher-output`, `write-failed`; post-registration `write-failed` includes `detail: {operation, state: \"sent\"}`).",
+    502: "Launcher start/output failure or Control Server RPC failure (`launcher-start`, `launcher-output`, `write-failed`, `snapshot-failed`; post-registration `write-failed` includes `detail: {operation, state: \"sent\"}`).",
     503: "Server is shutting down, launcher is unusable, native CAN codec library is unavailable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `check-busy`, `write-busy`, `too-many-connections`, `codec-unavailable`).",
-    504: "Launcher check or Control Server write/queue wait timed out (`check-timeout`, `write-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`).",
+    504: "Launcher check or Control Server wait/read timed out (`check-timeout`, `write-timeout`, `snapshot-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`).",
 }
 
 OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {}

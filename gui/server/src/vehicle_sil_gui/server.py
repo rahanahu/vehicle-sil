@@ -202,13 +202,15 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               tags=("runs",), path_params=("run_id",),
               optional_query_params=("instance", "peer"),
               response_model=RunSnapshotResponse,
-              error_statuses=(400, 401, 403, 404, 409, 503),
+              error_statuses=(400, 401, 403, 404, 409, 502, 503, 504),
               description=(
                   "Returns the authoritative variable snapshot for a paused active run (projected directly from "
                   "Control Server `GetSnapshot`) or from the retained cache of the most recently ended run without "
-                  "gRPC calls. Rejects running runs with `409 not-paused`, invalid/unknown query keys or empty `peer` "
-                  "with `400 invalid-field`, mismatched `instance` with `409 session-changed`, unknown `run_id` with "
-                  "`404 not-found`, unready variables with `409 variables-not-ready`, and unknown `peer` names with "
+                  "gRPC calls. Rejects running runs with `409 not-paused`, mid-read time/epoch transitions with "
+                  "`409 snapshot-inconsistent`, Control Server RPC failures with `502 snapshot-failed` or "
+                  "`504 snapshot-timeout`, invalid/unknown query keys or empty `peer` with `400 invalid-field`, "
+                  "mismatched `instance` with `409 session-changed`, unknown `run_id` with `404 not-found`, "
+                  "unready variables with `409 variables-not-ready`, and unknown `peer` names with "
                   "`400 unknown-participant`."
               )),
     RouteSpec("GET", "/api/dashboard", "get_dashboard", "getDashboard",

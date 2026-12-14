@@ -358,16 +358,6 @@ class RunManager:
         return (instances[0] if instances else None), (list(dict.fromkeys(peers)) if peers else None)
 
     @staticmethod
-    def _is_run_paused(run: Run) -> bool:
-        ls = run.session.launcher_state
-        if isinstance(ls, dict) and isinstance(ls.get("paused"), bool):
-            return ls["paused"]
-        t = run.variables._last_snapshot_time or run.variables.time
-        if t is not None:
-            return bool(t.paused and not t.ended)
-        return False
-
-    @staticmethod
     def _require_variables_ready(run: Run, run_id: str) -> None:
         if run.variables.state in ("off", "connecting", "failed"):
             raise Refused(
@@ -405,40 +395,84 @@ class RunManager:
             raise Refused(404, "not-found", f"no run named {run_id!r} is available")
         self._require_variables_ready(run, run_id)
         self._require_snapshot_peers(run, run_id, req_peers)
-        snapshot = None
-        is_ended = run.session.state == "ended" or run.variables.state == "ended"
-        if not is_ended:
-            if not self._is_run_paused(run):
-                raise Refused(
-                    409,
-                    "not-paused",
-                    f"run {run_id!r} is running: pause it before reading a snapshot",
-                )
-            target_peers = set(req_peers) if req_peers is not None else None
-            snapshot = await run.variables.refresh(target_peers, force=True)
+        if run.session.state == "ended" or run.variables.state == "ended":
+            return run.variables.snapshot_payload(
+                instance=self.instance,
+                run_state="ended",
+                peer_names=req_peers,
+                ended_sim_ms=run.session.ended_sim_ms,
+            )
+        try:
+            snapshot = await run.variables.read_snapshot_for_api(req_peers, settle=True)
+        except SourceError as exc:
             self.not_closing()
+            if run.session.state == "ended" or run.variables.state == "ended":
+                self._require_variables_ready(run, run_id)
+                self._require_snapshot_peers(run, run_id, req_peers)
+                return run.variables.snapshot_payload(
+                    instance=self.instance,
+                    run_state="ended",
+                    peer_names=req_peers,
+                    ended_sim_ms=run.session.ended_sim_ms,
+                )
             self._require_variables_ready(run, run_id)
             self._require_snapshot_peers(run, run_id, req_peers)
-            snap_time = snapshot.time if snapshot is not None else run.variables._last_snapshot_time
-            is_ended = (
-                run.session.state == "ended"
-                or run.variables.state == "ended"
-                or (snap_time is not None and snap_time.ended)
+            detail_msg = run.variables._clean(str(exc))
+            if exc.kind == "timeout":
+                raise Refused(
+                    504,
+                    "snapshot-timeout",
+                    f"the control server did not answer the snapshot read in time: {detail_msg}",
+                ) from None
+            raise Refused(
+                502,
+                "snapshot-failed",
+                f"the control server could not read the snapshot: {detail_msg}",
+            ) from None
+        assert snapshot is not None
+        self.not_closing()
+        self._require_variables_ready(run, run_id)
+        self._require_snapshot_peers(run, run_id, req_peers)
+        latest = snapshot.latest_time or snapshot.time
+        all_ended = snapshot.time.ended and latest.ended
+        if run.session.state == "ended" or run.variables.state == "ended":
+            return run.variables.snapshot_payload(
+                instance=self.instance,
+                run_state="ended",
+                peer_names=req_peers,
+                ended_sim_ms=run.session.ended_sim_ms,
+                snapshot=snapshot if all_ended else None,
             )
-            if not is_ended:
-                if not self._is_run_paused(run) or (
-                    snap_time is not None and not snap_time.paused
-                ):
-                    raise Refused(
-                        409,
-                        "not-paused",
-                        f"run {run_id!r} is running: pause it before reading a snapshot",
-                    )
+        if all_ended:
+            return run.variables.snapshot_payload(
+                instance=self.instance,
+                run_state="ended",
+                peer_names=req_peers,
+                ended_sim_ms=run.session.ended_sim_ms,
+                snapshot=snapshot,
+            )
+        if latest.ended:
+            raise Refused(
+                409,
+                "snapshot-inconsistent",
+                f"run {run_id!r} ended while reading the snapshot: retry to read the final snapshot",
+            )
+        if not latest.paused:
+            raise Refused(
+                409,
+                "not-paused",
+                f"run {run_id!r} is running: pause it before reading a snapshot",
+            )
+        if not snapshot.consistent:
+            raise Refused(
+                409,
+                "snapshot-inconsistent",
+                f"run {run_id!r} changed time or epoch while reading the snapshot: retry at a stable pause point",
+            )
         return run.variables.snapshot_payload(
             instance=self.instance,
-            run_state="ended" if is_ended else "paused",
+            run_state="paused",
             peer_names=req_peers,
-            launcher_state=run.session.launcher_state,
             ended_sim_ms=run.session.ended_sim_ms,
             snapshot=snapshot,
         )

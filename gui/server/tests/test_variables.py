@@ -1640,8 +1640,12 @@ def test_variables_snapshot_projection_quarantine_trivial_standing_and_on_launch
         await v.refresh()
         assert src.calls == [(["Engine", "Manual", "Realtime", "Dropped"], True)]
         assert v.peers["Engine"].index["rpm"]["availability"] == "active"
-        snap_now = v.snapshot_payload(instance="inst-1", run_state="paused")
+        api_merged = await v.read_snapshot_for_api()
+        assert api_merged is not None
+        snap_now = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=api_merged)
         assert snap_now["peers"]["Engine"]["availability"] == {"rpm": "inactive"}
+        assert v.peers["Engine"].index["rpm"]["availability"] == "active"
+        src.calls.clear()
 
         # Multi-ECU watch with healthy Engine + Realtime (!virtual_time) + Dropped (!connected) is paused=True
         w_healthy = Watch(1, [("Engine", "rpm"), ("Realtime", "rpm"), ("Dropped", "rpm")], 0.02, 0.0, lambda _: None)
@@ -1656,8 +1660,8 @@ def test_variables_snapshot_projection_quarantine_trivial_standing_and_on_launch
         assert v.values_message(w_manual)["paused"] is False
 
         # Reach MAX_SETTLE_ATTEMPTS (3) consecutive unsettled reads for Manual -> quarantined
-        for _ in range(MAX_SETTLE_ATTEMPTS - 1):
-            await v.refresh()
+        # (refresh() + read_snapshot_for_api() above already counted 2 attempts at (10ms, epoch=1))
+        await v.refresh()
         assert "Manual" in v._quarantined_peers
         assert "Engine" not in v._quarantined_peers
 
@@ -1934,7 +1938,7 @@ def test_snapshot_availability_isolated_from_watch_order_and_incarnation() -> No
             assert snap_none["peers"]["Engine"]["availability"] == {"io.lamp": "unknown", "rpm": "active"}
             assert snap_none["peers"]["Engine"]["status"] == "not-settled"
 
-        # 4. on_time() advancing epoch clears _last_snapshot_time, and snapshot projection uses snapshot's own sample
+        # 4. on_time() advancing epoch invalidates _last, and snapshot projection uses snapshot's own sample
         #    even if a newer on_samples arrived on the peer before projection.
         v.on_peers([PeerInfo("Engine", "e5", True, schema, virtual_time=True)], [])
         src.samples["Engine"] = ListSample("e5", 10_000_000, 1, [1, 1500])
@@ -1943,7 +1947,7 @@ def test_snapshot_availability_isolated_from_watch_order_and_incarnation() -> No
         src.time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
         merged_10 = await v.refresh(force=True)
         assert merged_10 is not None
-        assert v._last_snapshot_time == src.time
+        assert v._last == (True, 10_000_000, False, 1)
         v.on_samples({"Engine": ListSample("e5", 20_000_000, 2, [0, 2500])})
         snap_10 = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_10)
         assert (snap_10["sim_ms"], snap_10["time_epoch"]) == (10, 1)
@@ -1953,7 +1957,7 @@ def test_snapshot_availability_isolated_from_watch_order_and_incarnation() -> No
         epoch_before = v._epoch
         v.on_time(TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=2))
         assert v._epoch == epoch_before + 1
-        assert v._last_snapshot_time is None
+        assert v._last is None
 
     asyncio.run(scenario())
 
@@ -2000,29 +2004,47 @@ def test_variables_on_time_advances_epoch_after_inconsistent_read() -> None:
         assert v.peers["Engine"].read is not None
         epoch_before = v._epoch
 
-        # Advancing Watch time must clear _last and bump _epoch so stale inconsistent peer.read never hijacks fallback.
+        # Advancing Watch time must clear _last and bump _epoch; API read failure propagates SourceError instead of synthesizing.
         v.on_time(TimeInfo(20_000_000, True, True, False, holding=False, time_epoch=2))
         assert v._last is None
-        assert v._last_snapshot_time is None
         assert v._epoch == epoch_before + 1
 
         src.fail = True
         assert await v.refresh(force=True) is None
-        snap = v.snapshot_payload(
-            instance="inst-1",
-            run_state="paused",
-            launcher_state={"paused": True, "paused_at_ms": 20, "paused_at_ns": 20_000_000, "holding": False, "time_epoch": 2},
-        )
-        assert (snap["sim_ms"], snap["sim_ns"], snap["time_epoch"]) == (20, 20_000_000, 2)
-        assert snap["peers"]["Engine"]["status"] == "not-settled"
+        with pytest.raises(SourceError) as exc_info:
+            await v.read_snapshot_for_api()
+        assert exc_info.value.kind == "timeout"
 
     asyncio.run(scenario())
 
 
 def test_variables_ended_snapshot_ignores_mismatched_read_availability() -> None:
-    """In run_state='ended', peer.read.availability is used only when peer.read matches the projected (sim_ns, time_epoch)."""
-    from vehicle_sil_gui.source import ListSample, PeerInfo, TimeInfo
+    """In run_state='ended', earlier active snapshot availability never leaks; final ended snapshot availability is preserved."""
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
     from vehicle_sil_gui.variables import Variables
+
+    class _Src:
+        def __init__(self) -> None:
+            self.time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
+            self.sample = ListSample("e1", 10_000_000, 1, [0, 1000])
+            self.av = {"io.lamp": "inactive", "rpm": "active"}
+
+        def start(self, _sink) -> None:
+            return None
+
+        async def read_snapshot(self, peers: list[str], _timeout: float, *, settle: bool = True) -> SnapshotInfo:
+            return SnapshotInfo(
+                time=self.time,
+                samples={p: self.sample for p in peers},
+                consistent=self.time.paused and not self.time.ended,
+                settled=self.time.paused and not self.time.ended,
+                peer_settled={p: self.time.paused and not self.time.ended for p in peers},
+                peer_availability={p: dict(self.av) for p in peers},
+                peer_incarnation={p: "e1" for p in peers},
+            )
+
+        async def close(self) -> None:
+            return None
 
     schema = [
         {"name": "io.lamp", "type": "integer", "role": "input", "availability": "active"},
@@ -2030,39 +2052,30 @@ def test_variables_ended_snapshot_ignores_mismatched_read_availability() -> None
     ]
 
     async def scenario() -> None:
+        src = _Src()
         v = Variables("run-ended-av", lambda _m: None)
         v.expect()
+        v.connect(src)
         v.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v.on_synced()
-        # Simulate a cached read at (10ms, e1) whose availability said "inactive" while Watch state is "active".
-        v._take_read(
-            TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1),
-            {"Engine": ListSample("e1", 10_000_000, 1, [0, 1000])},
-            True,
-            consistent=True,
-            peer_settled={"Engine": True},
-            peer_availability={"Engine": {"io.lamp": "inactive", "rpm": "active"}},
-            peer_incarnation={"Engine": "e1"},
-        )
-        assert v.peers["Engine"].read is not None
-        assert v.peers["Engine"].read.availability is not None
+        # Active paused read at (10ms, e1) saw io.lamp="inactive" while Watch state is "active".
+        merged_10 = await v.read_snapshot_for_api()
+        assert merged_10 is not None
+        snap_10 = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_10)
+        assert snap_10["peers"]["Engine"]["availability"] == {"io.lamp": "inactive", "rpm": "active"}
 
-        # Run ends at (30ms, e3) without a final read succeeding: mismatched (10ms, e1) read availability is ignored.
+        # Run ends at (30ms, e3) without a final read succeeding: Watch availability ("active") is used.
         v.on_time(TimeInfo(30_000_000, False, False, True, holding=False, time_epoch=3))
+        if v._last_read is not None:
+            v._last_read.cancel()
         ended_mismatch = v.snapshot_payload(instance="inst-1", run_state="ended")
         assert (ended_mismatch["sim_ms"], ended_mismatch["time_epoch"]) == (30, 3)
         assert ended_mismatch["peers"]["Engine"]["availability"] == {"io.lamp": "active", "rpm": "active"}
 
-        # If a final read matches (30ms, e3), its point-in-time availability is preserved.
-        v._take_read(
-            TimeInfo(30_000_000, False, False, True, holding=False, time_epoch=3),
-            {"Engine": ListSample("e1", 30_000_000, 2, [0, 1500])},
-            False,
-            consistent=False,
-            peer_settled={"Engine": False},
-            peer_availability={"Engine": {"io.lamp": "inactive", "rpm": "active"}},
-            peer_incarnation={"Engine": "e1"},
-        )
+        # When the final ended refresh succeeds at (30ms, e3), its point-in-time availability is frozen and preserved.
+        src.time = TimeInfo(30_000_000, False, False, True, holding=False, time_epoch=3)
+        src.sample = ListSample("e1", 30_000_000, 2, [0, 1500])
+        await v.refresh(force=True)
         ended_match = v.snapshot_payload(instance="inst-1", run_state="ended")
         assert (ended_match["sim_ms"], ended_match["time_epoch"]) == (30, 3)
         assert ended_match["peers"]["Engine"]["availability"] == {"io.lamp": "inactive", "rpm": "active"}
@@ -2227,15 +2240,21 @@ def test_variables_snapshot_none_sample_does_not_leak_future_or_post_hold_sample
         assert snap_conn["peers"]["Engine"]["sample_ms"] is None
         assert snap_conn["peers"]["Engine"]["values"] == {}
 
-        # Case C: same-incarnation reconnect arms awaiting_live_sample and preserves valid older sample (0ms <= 10ms).
+        # Case C: same-incarnation reconnect with authoritative GetSnapshot returning sample=None does NOT promote
+        # old WS sample to 'observed' in snapshot_payload (returns 'waiting'), while live WS Watch retains last value.
+        from vehicle_sil_gui.variables import Watch
         v.on_peers([PeerInfo("Engine", "e1", False, schema, virtual_time=True)], [])
         v.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         merged_reconn = await v.refresh(force=True)
         assert merged_reconn is not None
-        snap_reconn = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_reconn)
-        assert snap_reconn["peers"]["Engine"]["status"] == "observed"
-        assert snap_reconn["peers"]["Engine"]["sample_ms"] == 0
-        assert snap_reconn["peers"]["Engine"]["values"] == {"rpm": 999}
+        ws_msg = v.values_message(Watch(1, None, 0.05, 0.0, lambda _: None))
+        assert ws_msg["peers"]["Engine"]["values"] == {"rpm": 999}
+        api_reconn = await v.read_snapshot_for_api()
+        assert api_reconn is not None
+        snap_reconn = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=api_reconn)
+        assert snap_reconn["peers"]["Engine"]["status"] == "waiting"
+        assert snap_reconn["peers"]["Engine"]["sample_ms"] is None
+        assert snap_reconn["peers"]["Engine"]["values"] == {}
 
         # Case D: 10ms/e1 GetSnapshot(sample=None) in flight while on_samples(20ms) arrives and ECU disconnects.
         src.entered.clear()
@@ -2320,8 +2339,8 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
         v.on_synced()
         v._per_call = 1
 
-        # 1. Split snapshot: Engine/Slow at 10ms/e1, Logger (virtual_time=False) at 20ms/e2 -> not-settled.
-        merged = await v.refresh(force=True)
+        # 1. Split snapshot: Engine/Slow at 10ms/e1, Logger (virtual_time=False) at 20ms/e2 -> consistent=False, not-settled.
+        merged = await v.read_snapshot_for_api()
         assert merged is not None
         assert merged.consistent is False
         assert merged.time.now_ns == 10_000_000
@@ -2331,37 +2350,23 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
         assert snap["peers"]["Slow"]["status"] == "not-settled"
         assert snap["peers"]["Logger"]["status"] == "not-settled"
 
-        # 2. Full failure fallback directly after split snapshot -> Logger's 20ms sample must stay not-settled.
-        src.fail_peers = {"Engine", "Slow", "Logger"}
-        assert await v.refresh(force=True) is None
-        snap_full_before_partial = v.snapshot_payload(instance="inst-1", run_state="paused")
-        assert (snap_full_before_partial["sim_ms"], snap_full_before_partial["time_epoch"]) == (10, 1)
-        assert snap_full_before_partial["peers"]["Logger"]["status"] == "not-settled"
-
-        # 3. Partial failure: only Logger fails, Engine/Slow succeed at 10ms/e1 -> Logger must stay not-settled,
-        # while Engine (10ms) and multi-rate Slow (0ms <= 10ms) are observed.
+        # 2. Partial chunk failure: only Logger fails, Engine/Slow succeed -> read_snapshot_for_api raises SourceError
+        #    (no partial cache synthesis mixing Engine 10ms and cached Logger).
         src.fail_peers = {"Logger"}
-        merged_partial = await v.refresh(force=True)
-        assert merged_partial is not None
-        assert merged_partial.consistent is True
-        snap_partial = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_partial)
-        assert (snap_partial["sim_ms"], snap_partial["time_epoch"]) == (10, 1)
-        assert snap_partial["peers"]["Engine"]["status"] == "observed"
-        assert snap_partial["peers"]["Slow"]["status"] == "observed"
-        assert snap_partial["peers"]["Slow"]["sample_ms"] == 0
-        assert snap_partial["peers"]["Logger"]["status"] == "not-settled"
+        with pytest.raises(SourceError) as exc_partial:
+            await v.read_snapshot_for_api()
+        assert exc_partial.value.kind == "unavailable"
 
-        # 4. Full failure fallback after partial failure -> Engine/Slow stay observed, Logger stays not-settled.
+        # 3. Full failure: all peers fail -> read_snapshot_for_api raises SourceError; paused snapshot_payload rejects None.
         src.fail_peers = {"Engine", "Slow", "Logger"}
-        assert await v.refresh(force=True) is None
-        snap_full_after_partial = v.snapshot_payload(instance="inst-1", run_state="paused")
-        assert (snap_full_after_partial["sim_ms"], snap_full_after_partial["time_epoch"]) == (10, 1)
-        assert snap_full_after_partial["peers"]["Engine"]["status"] == "observed"
-        assert snap_full_after_partial["peers"]["Slow"]["status"] == "observed"
-        assert snap_full_after_partial["peers"]["Logger"]["status"] == "not-settled"
+        with pytest.raises(SourceError) as exc_full:
+            await v.read_snapshot_for_api()
+        assert exc_full.value.kind == "unavailable"
+        with pytest.raises(ValueError):
+            v.snapshot_payload(instance="inst-1", run_state="paused")
 
-        # 5. Non-virtual-time peer with same-time / past samples and initial waiting preserves settled contract
-        # across normal read, partial failure, and full failure fallback.
+        # 4. Consistent read with multi-rate Slow (0ms <= 10ms, settled=True) and non-virtual-time Logger
+        #    (past / same / waiting) preserves settled/waiting contract cleanly.
         for label, sample_ns in (("past", 5_000_000), ("same", 10_000_000), ("waiting", None)):
             src_ok = _SplitChunkSource()
             src_ok.logger_time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
@@ -2371,30 +2376,37 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
             v_ok.connect(src_ok)
             v_ok.on_peers([
                 PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+                PeerInfo(
+                    "Slow", "s1", True, [{"name": "temp", "type": "integer", "role": "output"}],
+                    virtual_time=True, step_ns=20_000_000, sample_period_ns=20_000_000,
+                ),
                 PeerInfo("Logger", "l1", True, [{"name": "cnt", "type": "integer", "role": "output"}], virtual_time=False),
             ], [])
             v_ok.on_synced()
             v_ok._per_call = 1
             expected = "waiting" if sample_ns is None else "observed"
 
-            m_ok = await v_ok.refresh(force=True)
-            assert m_ok is not None
-            assert v_ok.snapshot_payload(instance="inst-1", run_state="paused", snapshot=m_ok)["peers"]["Logger"]["status"] == expected
+            m_ok = await v_ok.read_snapshot_for_api()
+            assert m_ok is not None and m_ok.consistent is True
+            projected = v_ok.snapshot_payload(instance="inst-1", run_state="paused", snapshot=m_ok)
+            assert projected["peers"]["Engine"]["status"] == "observed"
+            assert projected["peers"]["Slow"]["status"] == "observed"
+            assert projected["peers"]["Slow"]["sample_ms"] == 0
+            assert projected["peers"]["Logger"]["status"] == expected
 
             src_ok.fail_peers = {"Logger"}
-            m_part = await v_ok.refresh(force=True)
-            assert m_part is not None
-            assert v_ok.snapshot_payload(instance="inst-1", run_state="paused", snapshot=m_part)["peers"]["Logger"]["status"] == expected
+            with pytest.raises(SourceError):
+                await v_ok.read_snapshot_for_api()
 
-            src_ok.fail_peers = {"Engine", "Logger"}
-            assert await v_ok.refresh(force=True) is None
-            assert v_ok.snapshot_payload(instance="inst-1", run_state="paused")["peers"]["Logger"]["status"] == expected
+            src_ok.fail_peers = {"Engine", "Slow", "Logger"}
+            with pytest.raises(SourceError):
+                await v_ok.read_snapshot_for_api()
 
     asyncio.run(scenario())
 
 
 def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is_none() -> None:
-    """Advancing/ending on_time() bumps _epoch even with _last=None and _take_read() rejects reads lagging behind self.time."""
+    """Advancing/ending on_time() bumps _epoch even with _last=None so in-flight paused reads never mark standing."""
     from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
     from vehicle_sil_gui.variables import Variables, Watch
 
@@ -2450,25 +2462,31 @@ def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is
 
         w = Watch(1, None, 0.05, 0.0, lambda _: None)
         assert v.values_message(w)["paused"] is False
-        assert v._last_snapshot_time is None
+        assert v._last is None
         assert v.peers["Engine"].read is None
-        fallback_a = v.snapshot_payload(instance="inst-1", run_state="paused")
-        assert (fallback_a["sim_ms"], fallback_a["time_epoch"]) == (20, 2)
-        assert fallback_a["peers"]["Engine"]["status"] == "not-settled"
 
-        # Case B: self.time is already (20ms/paused/e2) with _last_launcher_stop=None, lagging GetSnapshot(10ms/e1) arrives.
-        v.on_time(TimeInfo(20_000_000, True, True, False, holding=False, time_epoch=2))
-        assert v._last is None and v._last_launcher_stop is None
-        src.entered.clear()
-        src.release.set()
-        src.time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
-        await v.refresh(force=True)
-        assert v.values_message(w)["paused"] is False
-        assert v._last_snapshot_time is None
-        assert v.peers["Engine"].read is None
-        fallback_b = v.snapshot_payload(instance="inst-1", run_state="paused")
-        assert (fallback_b["sim_ms"], fallback_b["time_epoch"]) == (20, 2)
-        assert fallback_b["peers"]["Engine"]["status"] == "not-settled"
+        # Case B: _last is None with prev_time=paused(10ms/e1); in-flight paused(10ms/e1) read while Watch jumps
+        # directly to paused(20ms/e2) -> bumps _epoch and rejects stale standing read.
+        v_jump = Variables("run-watch-jump", lambda _m: None)
+        src_jump = _GatedSource()
+        v_jump.expect()
+        v_jump.connect(src_jump)
+        v_jump.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
+        v_jump.on_time(TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1))
+        v_jump.on_synced()
+        v_jump.unsettle()
+        assert v_jump._last is None
+
+        src_jump.entered.clear()
+        src_jump.release.clear()
+        inflight_jump = asyncio.create_task(v_jump.refresh(force=True))
+        await src_jump.entered.wait()
+        v_jump.on_time(TimeInfo(20_000_000, True, True, False, holding=False, time_epoch=2))
+        src_jump.release.set()
+        await inflight_jump
+        assert v_jump.values_message(Watch(3, None, 0.05, 0.0, lambda _: None))["paused"] is False
+        assert v_jump._last is None
+        assert v_jump.peers["Engine"].read is None
 
         # Case C: _last is None, in-flight paused(10ms/e1) read while on_time(ended=True) arrives.
         v_end = Variables("run-watch-end", lambda _m: None)
@@ -2493,7 +2511,7 @@ def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is
         assert v_end.values_message(Watch(2, None, 0.05, 0.0, lambda _: None))["paused"] is False
         assert v_end.peers["Engine"].read is None
 
-        # Case D: legacy resume at same (10ms, e0) where self.time is still paused=True is not rejected by stale_vs_watch.
+        # Case D: legacy resume at same (10ms, e0) where self.time is still paused=True is accepted cleanly.
         v_leg = Variables("run-watch-legacy", lambda _m: None)
         src_leg = _GatedSource()
         v_leg.expect()
@@ -2504,7 +2522,7 @@ def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is
         src_leg.time = TimeInfo(10_000_000, False, True, False, holding=False, time_epoch=0)
         src_leg.consistent = False
         await v_leg.refresh(force=True)
-        assert v_leg._last_snapshot_time == src_leg.time
+        assert v_leg._last == (False, 10_000_000, False, 0)
 
     asyncio.run(scenario())
 

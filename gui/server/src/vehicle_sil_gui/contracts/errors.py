@@ -58,6 +58,7 @@ class ErrorCode(StrEnum):
     STARTING = ("starting", 409)
     NOT_RUNNING = ("not-running", 409)
     NOT_PAUSED = ("not-paused", 409)
+    SNAPSHOT_INCONSISTENT = ("snapshot-inconsistent", 409)
     LAUNCHER_UNSUPPORTED = ("launcher-unsupported", 409)
     SCENARIO_RUNNING = ("scenario-running", 409)
     SESSION_CHANGED = ("session-changed", 409)
@@ -86,6 +87,7 @@ class ErrorCode(StrEnum):
     LAUNCHER_START = ("launcher-start", 502)
     LAUNCHER_OUTPUT = ("launcher-output", 502)
     WRITE_FAILED = ("write-failed", 502)
+    SNAPSHOT_FAILED = ("snapshot-failed", 502)
     # HTTP 503
     LAUNCHER_UNUSABLE = ("launcher-unusable", 503)
     CHECK_BUSY = ("check-busy", 503)
@@ -96,6 +98,7 @@ class ErrorCode(StrEnum):
     # HTTP 504
     CHECK_TIMEOUT = ("check-timeout", 504)
     WRITE_TIMEOUT = ("write-timeout", 504)
+    SNAPSHOT_TIMEOUT = ("snapshot-timeout", 504)
     # WebSocket / run problem codes
     INVALID_MESSAGE = "invalid-message"
     INVALID_WATCH = "invalid-watch"

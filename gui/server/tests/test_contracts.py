@@ -2012,18 +2012,24 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
     with pytest.raises(ValidationError):
         C.RunSnapshotPeer.model_validate({**snap_payload["peers"]["Observed"], "status": "stale"})
 
-    # ErrorCode catalog includes CAN_MONITOR_ACTIVE and NOT_PAUSED under HTTP 409
+    # ErrorCode catalog includes CAN_MONITOR_ACTIVE, NOT_PAUSED, SNAPSHOT_INCONSISTENT, SNAPSHOT_FAILED, SNAPSHOT_TIMEOUT
     assert C.ErrorCode.CAN_MONITOR_ACTIVE == "can-monitor-active"
     assert C.HTTP_ERROR_CODES[C.ErrorCode.CAN_MONITOR_ACTIVE] == 409
     assert C.ErrorCode.NOT_PAUSED == "not-paused"
     assert C.HTTP_ERROR_CODES[C.ErrorCode.NOT_PAUSED] == 409
+    assert C.ErrorCode.SNAPSHOT_INCONSISTENT == "snapshot-inconsistent"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_INCONSISTENT] == 409
+    assert C.ErrorCode.SNAPSHOT_FAILED == "snapshot-failed"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_FAILED] == 502
+    assert C.ErrorCode.SNAPSHOT_TIMEOUT == "snapshot-timeout"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_TIMEOUT] == 504
 
     # OpenAPI 3.1 document exposes GET /api/runs/{run_id}/snapshot
     doc = build_openapi_document()
     op = doc["paths"]["/api/runs/{run_id}/snapshot"]["get"]
     assert op["operationId"] == "getRunSnapshot"
     assert op["tags"] == ["runs"]
-    assert {"200", "400", "401", "403", "404", "409", "503"} <= set(op["responses"])
+    assert {"200", "400", "401", "403", "404", "409", "502", "503", "504"} <= set(op["responses"])
 
 
 
