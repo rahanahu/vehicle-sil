@@ -755,7 +755,13 @@ class GuiServer:
                 message,
                 step_error_detail(mutated=False, reason=code, phase="validate"),
             ) from None
-        payload = await self.runs.step_and_read(request.match_info["run_id"], req)
+        def _is_disconnected() -> bool:
+            transport = request.transport
+            return transport is None or transport.is_closing()
+
+        payload = await self.runs.step_and_read(
+            request.match_info["run_id"], req, is_disconnected=_is_disconnected
+        )
         return web.Response(text=encode(payload), content_type="application/json")
 
     async def get_dashboard(self, request: web.Request) -> web.Response:

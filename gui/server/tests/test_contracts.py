@@ -2120,12 +2120,52 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
     assert {"200", "400", "401", "403", "404", "409", "502", "503", "504"} <= set(op["responses"])
 
     # Step-and-read error codes, strict models, and OpenAPI registration
+    assert C.ErrorCode.FUTURE_PAUSE == "future-pause"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.FUTURE_PAUSE] == 409
     assert C.ErrorCode.STEP_IN_PROGRESS == "step-in-progress"
     assert C.HTTP_ERROR_CODES[C.ErrorCode.STEP_IN_PROGRESS] == 409
+    assert C.ErrorCode.WRITE_IN_PROGRESS == "write-in-progress"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.WRITE_IN_PROGRESS] == 409
     assert C.ErrorCode.INTERRUPTED == "interrupted"
     assert C.HTTP_ERROR_CODES[C.ErrorCode.INTERRUPTED] == 409
     assert C.ErrorCode.STEP_TIMEOUT == "step-timeout"
     assert C.HTTP_ERROR_CODES[C.ErrorCode.STEP_TIMEOUT] == 504
+
+    C.ObservedReadingWire.model_validate({
+        "status": "observed",
+        "peer": "Engine",
+        "name": "engine.speed",
+        "value": 800.0,
+        "changed": None,
+        "availability": "active",
+        "sample_ms": 10,
+        "sample_ns": 10_000_000,
+        "sample_seq": 1,
+        "sample_updated": None,
+        "virtual_time": True,
+        "step_ns": 10_000_000,
+        "step_ms": 10,
+        "sample_period_ns": 10_000_000,
+        "sample_period_ms": 10,
+    })
+    with pytest.raises(ValidationError):
+        C.ObservedReadingWire.model_validate({
+            "status": "observed",
+            "peer": "Engine",
+            "name": "engine.speed",
+            "value": 800.0,
+            "changed": 1,
+            "availability": "active",
+            "sample_ms": 10,
+            "sample_ns": 10_000_000,
+            "sample_seq": 1,
+            "sample_updated": False,
+            "virtual_time": True,
+            "step_ns": 10_000_000,
+            "step_ms": 10,
+            "sample_period_ns": 10_000_000,
+            "sample_period_ms": 10,
+        })
 
     with pytest.raises(ValidationError):
         C.StepAndReadRequest.model_validate({"instance": "i1"})
@@ -2148,7 +2188,23 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
         C.StepAndReadInlineError.model_validate({"code": "write-not-applied", "message": "failed", "outcome": "refused"})
     with pytest.raises(ValidationError):
         C.StepAndReadErrorDetail.model_validate({"reason": "interrupted"})
-    C.StepAndReadErrorDetail.model_validate({"mutated": True, "reason": "pause-interrupted", "operation": None, "phase": "write"})
+    C.StepAndReadErrorDetail.model_validate({
+        "mutated": True,
+        "reason": "snapshot-failed",
+        "operation": None,
+        "phase": "snapshot",
+        "instance": "i1",
+        "run_id": "i1-1",
+        "time_epoch": 2,
+        "time": {
+            "from_ms": 0,
+            "to_ms": 10,
+            "delta_ms": 10,
+            "from_ns": 0,
+            "to_ns": 10_000_000,
+            "initial_hold": False,
+        },
+    })
 
     step_op = doc["paths"]["/api/runs/{run_id}/step-and-read"]["post"]
     assert step_op["operationId"] == "stepAndRead"

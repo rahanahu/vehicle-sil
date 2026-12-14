@@ -285,8 +285,10 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `not-paused` | `GET api/runs/<run_id>/snapshot`、`POST api/runs/<run_id>/step-and-read`: 対象のアクティブ実行が走行中。先に一時停止が必要 |
 | 409 | `snapshot-inconsistent` | `GET api/runs/<run_id>/snapshot`: スナップショット読取り中に仮想時刻・世代・実行状態・peer スキーマ/incarnation が遷移した。安定した一時停止点で再試行する |
 | 409 | `snapshot-unavailable` | `GET api/runs/<run_id>/snapshot`: 実行は終了済みだが終了前の完全な最終スナップショットを凍結できなかった（終了後は gRPC 0 回） |
+| 409 | `future-pause` | `POST api/runs/<run_id>/step-and-read`: 未来の Pause 予約が存在するため条件付き相対 `step_ms` を書込み前に拒否した（`detail.mutated: false`。明示的な絶対 `run_until_ms` を使うか予約を解除してから再試行する） |
 | 409 | `step-in-progress` | `POST api/runs/<run_id>/step-and-read`、`POST api/write`、`POST api/time`（`step` / `run_until` / `resume`）: 同一実行で別の `step-and-read` が進行中（非キュー即拒否、`detail.mutated: false`） |
-| 409 | `interrupted` | `POST api/runs/<run_id>/step-and-read`: ステップ調停が `pause`・`stop`・`forceStop`・実行終了・外部 `time_epoch` 変化で中断された（`detail` は `mutated`・`reason`・`operation`・`phase` を持つ `StepAndReadErrorDetail`） |
+| 409 | `write-in-progress` | `POST api/runs/<run_id>/step-and-read`: 同一実行で通常の `POST api/write` 受付が進行中（非キュー即拒否、`detail.mutated: false`。受付済みで ECU 適用待ちの `queued` は進行を妨げない） |
+| 409 | `interrupted` | `POST api/runs/<run_id>/step-and-read`: ステップ調停が `pause`・`stop`・`forceStop`・実行終了・クライアント切断・Runner の命令拒否（`epoch-mismatch` / `future-pause` 等）・外部 `time_epoch` 変化で中断された（`detail` は `mutated`・`reason`・`operation`・`phase` および判明時は `instance`・`run_id`・`time_epoch`・`time` を持つ `StepAndReadErrorDetail`） |
 | 409 | `launcher-unsupported` | ランチャー機能不一致向けにエラーコードのスキーマで予約（同一バージョンのランチャーは標準の `api/check`・`api/run` オプションをすべてサポート） |
 | 409 | `scenario-running` | `api/write`: 動いている実行が引き継ぎ前のシナリオを実行している（シナリオの結果を変えないため、書かない）。例 `error-scenario-running.json` |
 | 409 | `session-changed` | `api/stop-session`、`api/time`、`api/write`: サーバーの `instance` または現在の `run_id` が対象と一致しない。操作は送られていない。例 `error-session-changed.json` |

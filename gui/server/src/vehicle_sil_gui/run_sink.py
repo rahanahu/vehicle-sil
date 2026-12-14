@@ -32,6 +32,7 @@ class Run:
     handle: RunHandle
     variables: Variables
     silence_task: asyncio.Task | None = None
+    step_task: asyncio.Task[Any] | None = None
     features: tuple[str, ...] = ()  # of the launcher that runs it (version --json when it started)
     credentials: Path | None = None  # the control server's credentials file, until the launcher has read it
     request: Path | None = None  # the request file (what the browser chose); its name is hidden from the output

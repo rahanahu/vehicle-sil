@@ -363,12 +363,12 @@ class ObservedReadingWire(ContractModel):
     peer: NonEmptyStr
     name: NonEmptyStr
     value: ReadingScalarValue
-    changed: StrictBool
+    changed: StrictBool | None
     availability: VariableAvailabilityState
     sample_ms: StrictInt
     sample_ns: StrictInt
     sample_seq: PosInt | None
-    sample_updated: StrictBool
+    sample_updated: StrictBool | None
     virtual_time: StrictBool | None
     step_ns: NonNegInt | None
     step_ms: NonNegFiniteNumber | None
@@ -461,6 +461,10 @@ class StepAndReadErrorDetail(ContractModel):
     reason: StrictStr | None = None
     operation: OperationRecord | None = None
     phase: StepCoordinatorPhase | None = None
+    instance: NonEmptyStr | None = None
+    run_id: NonEmptyStr | None = None
+    time_epoch: NonNegInt | None = None
+    time: StepWindowWire | None = None
 
 
 class StepAndReadResponse(ContractModel):

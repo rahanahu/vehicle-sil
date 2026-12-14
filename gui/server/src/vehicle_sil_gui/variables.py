@@ -179,6 +179,7 @@ class Variables:
         self._per_call: int | None = None  # at most this many peers in one call (None: any): more did not fit
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
         self._live_sample_gen = 0
+        self._connection_gen = 0
         # Peer name -> `_live_sample_gen` when `on_peers` armed it after a same-incarnation disconnect,
         # disconnected/unknown -> connected transition, or unchanged-state Hub link-replacement re-announcement:
         # the Hub may omit `snapshot` (`sample is None`) until a new live sample arrives, and an in-flight
@@ -387,6 +388,9 @@ class Variables:
             if same_incarnation and not pure_sim_state_update:
                 self._live_sample_gen += 1
                 self._awaiting_live_sample[peer.name] = self._live_sample_gen
+                peer.connection_epoch += 1
+            elif was_existing and (not same_incarnation or was_connected != info.connected):
+                peer.connection_epoch += 1
             peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
                              for v in info.variables]
             show_peer_availability(peer)
@@ -614,8 +618,14 @@ class Variables:
                     self.on_operations([op])
                 updated = self.operations.get(seq)
                 return dict(updated) if updated is not None else self._operation(op)
+            current = self.operations.get(seq)
+            if current is not None and current["done"]:
+                return dict(current)
+            return None
         current = self.operations.get(seq)
-        return dict(current) if current is not None else None
+        if current is not None and current["done"]:
+            return dict(current)
+        return None
 
     def operation_writes(self, seq: int) -> list[tuple[str, str, object]] | None:
         """Returns the recorded `(peer, name, value)` tuples for a write operation submitted through this server."""
@@ -639,6 +649,10 @@ class Variables:
     @property
     def final_snapshot(self) -> MergedSnapshot | None:
         return self._final_snapshot
+
+    @property
+    def connection_gen(self) -> int:
+        return self._connection_gen
 
     async def refresh(self, names: set[str] | None = None, *, force: bool = False) -> MergedSnapshot | None:
         """Reads the time and the last sample of the peers named (None: all) from the source. A read that fails
@@ -1221,6 +1235,7 @@ class Variables:
         self._cancel_ready_timer()
         self._synced = False
         self._epoch += 1
+        self._connection_gen += 1
         self._since_lost = set()
         ending = (self.time is not None and self.time.ended) or self._ending()
         if ending and self._pre_end_connected is None:
@@ -1528,14 +1543,14 @@ class Variables:
         )
 
     async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
-                    *, on_wrote: Callable[[int], None] | None = None) -> int:
+                    *, on_wrote: Callable[[int], None] | None = None, timeout_s: float | None = None) -> int:
         """Gives the source the write and waits until every target has left `sent` (`wait_queued`); returns the
         operation's number. `source.write` runs one at a time in the order asked so operation numbers follow FIFO
         arrival order; `wait_queued` runs outside `_writing` so one slow or hung ECU never blocks other ECUs."""
         if self._write_slots.locked():
             raise Rejected(503, "write-busy", f"{self.limits.writes_waiting} writes are already waiting for the "
                                               "control server: wait for their answers, then write again")
-        timeout = self.limits.write_timeout_s
+        timeout = self.limits.write_timeout_s if timeout_s is None else max(0.001, timeout_s)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         async with self._write_slots:

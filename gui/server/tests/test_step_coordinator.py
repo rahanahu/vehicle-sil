@@ -258,6 +258,10 @@ async def _setup_paused_run(
         *(extra_peers or ()),
     ]
     src.sink.on_peers(peers, [])
+    for p in peers:
+        declared = {v["name"]: v["availability"] for v in p.variables if "availability" in v}
+        if declared:
+            src.peer_availability[p.name] = declared
     src.time = TimeInfo(paused_at_ms * MS, True, not holding, False, holding=holding, time_epoch=time_epoch)
     src.consistent = True
     src.samples["Engine"] = ListSample("e1", paused_at_ms * MS, 1, [0.0, 800.0])
@@ -773,11 +777,10 @@ def test_step_and_read_stage_interruption_matrix_and_cas_epoch_mismatch() -> Non
             assert ed["error"]["detail"]["reason"] == "epoch-mismatch"
             assert env.server.runs.step_coord.active_step is None
 
-            # 6. Stage 7 pause is harmless no-op -> returns HTTP 200
+            # 6. Stage 7 re-pause bumping time_epoch at same timestamp interrupts (S4: strict epoch match required)
             _emit_state(fake_run, rev=4, paused=True, paused_at_ms=20, holding=False, time_epoch=4)
+            src.time = TimeInfo(20 * MS, True, True, False, holding=False, time_epoch=4)
             fake_run.time_commands.clear()
-            src.snapshot_entered = asyncio.Event()
-            src.snapshot_gate = asyncio.Event()
             st7_task = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -785,6 +788,8 @@ def test_step_and_read_stage_interruption_matrix_and_cas_epoch_mismatch() -> Non
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_entered = asyncio.Event()
+            src.snapshot_gate = asyncio.Event()
             _emit_command(fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=5, ms=10)
             src.time = TimeInfo(30 * MS, True, True, False, holding=False, time_epoch=6)  # bumped by Stage 7 pause
             src.samples["Engine"] = ListSample("e1", 30 * MS, 4, [45.0, 1600.0])
@@ -794,7 +799,10 @@ def test_step_and_read_stage_interruption_matrix_and_cas_epoch_mismatch() -> Non
             assert p7 == 200
             src.snapshot_gate.set()
             c7, b7 = await st7_task
-            assert c7 == 200 and b7["status"] == "ok", b7
+            assert c7 == 409 and b7["error"]["code"] == "interrupted", (c7, b7)
+            assert b7["error"]["detail"]["mutated"] is True
+            assert b7["error"]["detail"]["phase"] == "snapshot"
+            assert b7["error"]["detail"]["time"]["to_ns"] == 30 * MS
             src.snapshot_entered = None
             src.snapshot_gate = None
 
@@ -853,8 +861,6 @@ def test_step_and_read_stage7_stop_and_stage6_stop_interrupts() -> None:
 
             # Case B: Stage 7 stop/run-ended
             run_id2, inst2, fake_run2, src2 = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
-            src2.snapshot_entered = asyncio.Event()
-            src2.snapshot_gate = asyncio.Event()
             t7 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id2}/step-and-read",
@@ -862,6 +868,8 @@ def test_step_and_read_stage7_stop_and_stage6_stop_interrupts() -> None:
                 )
             )
             await _wait_for(lambda: len(fake_run2.time_commands) == 1)
+            src2.snapshot_entered = asyncio.Event()
+            src2.snapshot_gate = asyncio.Event()
             _emit_command(fake_run2, command="step", cmd_id=fake_run2.time_commands[0]["id"], accepted=True, time_epoch=2, ms=10)
             _emit_state(fake_run2, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
             await src2.snapshot_entered.wait()
@@ -906,11 +914,11 @@ def test_step_and_read_orphan_zero_ms_release_and_stage3_orphan() -> None:
             assert c_conf == 409 and e_conf["error"]["code"] == "step-in-progress"
             assert e_conf["error"]["detail"]["mutated"] is False
 
-            # Pause + early state releases orphan synchronously in 0ms!
+            # Pause + early state releases orphan on owner task finally in 0ms!
             pc, _ = await env.client.post("api/time", {"run_id": run_id, "instance": inst, "command": "pause"})
             assert pc == 200
             _emit_state(fake_run, rev=2, paused=True, paused_at_ms=20, holding=False, time_epoch=3)
-            assert env.server.runs.step_coord.active_step is None
+            await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
 
             # Immediately accept next step-and-read!
             next_task = asyncio.create_task(
@@ -933,7 +941,7 @@ def test_step_and_read_orphan_zero_ms_release_and_stage3_orphan() -> None:
                 await t_norm
             assert env.server.runs.step_coord.active_step is not None and env.server.runs.step_coord.active_step.orphan is True
             _emit_state(fake_run, rev=4, paused=True, paused_at_ms=40, holding=False, time_epoch=5)
-            assert env.server.runs.step_coord.active_step is None
+            await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
 
             # 3. Stage 3 orphan: write finishes cleanly without firing Stage 4, then releases slot
             fake_run.time_commands.clear()
@@ -969,7 +977,7 @@ def test_step_and_read_orphan_zero_ms_release_and_stage3_orphan() -> None:
             assert env.server.runs.step_coord.active_step is not None and env.server.runs.step_coord.active_step.orphan is True
             sc, _ = await env.client.post("api/stop-session", {"run_id": run_id, "instance": inst, "force": False})
             assert sc == 200
-            assert env.server.runs.step_coord.active_step is None
+            await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
 
             await fake_run.finish()
 
@@ -1187,7 +1195,7 @@ def test_step_and_read_stage7_availability_isolation_incarnation_and_single_obse
             assert any(m.get("type") == "availability" and m["peers"]["Engine"]["engine.speed"] == "inactive" for m in emitted)
 
             # 2. Single observation point: concurrent on_samples(seq=3) while Stage 7 snapshot returns seq=2 must NOT leak seq=3
-            src.peer_availability.clear()
+            src.peer_availability["Engine"] = {"engine.speed": "active"}
             variables.on_availability("Engine", "e1", ["active", "active"])
             fake_run.time_commands.clear()
             req2 = asyncio.create_task(
@@ -1215,10 +1223,8 @@ def test_step_and_read_stage7_availability_isolation_incarnation_and_single_obse
             assert b2["readings"]["rpm"]["sample_seq"] == 2
             assert b2["readings"]["rpm"]["sample_ns"] == 20 * MS
 
-            # 3. Mid-flight incarnation change (e1 -> e2) during Stage 7 must NOT leak e1 sample/settled/availability onto e2
+            # 3. Mid-flight incarnation change (e1 -> e2) during Stage 7 raises 409 snapshot-inconsistent (PR1a S1)
             fake_run.time_commands.clear()
-            src.snapshot_entered = asyncio.Event()
-            src.snapshot_gate = asyncio.Event()
             req3 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -1226,6 +1232,8 @@ def test_step_and_read_stage7_availability_isolation_incarnation_and_single_obse
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_entered = asyncio.Event()
+            src.snapshot_gate = asyncio.Event()
             _emit_command(fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=4, ms=10)
             src.time = TimeInfo(30 * MS, True, True, False, holding=False, time_epoch=4)
             src.samples["Engine"] = ListSample("e1", 30 * MS, 4, [10.0, 1400.0])
@@ -1257,12 +1265,12 @@ def test_step_and_read_stage7_availability_isolation_incarnation_and_single_obse
             src.snapshot_entered = None
             src.snapshot_gate = None
             src.peer_incarnation.clear()
-            src.peer_availability.clear()
-            assert c3 == 200, b3
-            assert b3["status"] == "partial"
-            assert b3["readings"]["rpm"]["status"] == "not-settled"
-            assert b3["readings"]["rpm"]["last_value"] is None
-            assert b3["readings"]["rpm"]["availability"] == "unknown"
+            src.peer_availability["Engine"] = {"engine.speed": "unknown"}
+            assert c3 == 409 and b3["error"]["code"] == "snapshot-inconsistent", (c3, b3)
+            StepAndReadErrorDetail.model_validate(b3["error"]["detail"])
+            assert b3["error"]["detail"]["mutated"] is True
+            assert b3["error"]["detail"]["phase"] == "snapshot"
+            assert b3["error"]["detail"]["time"]["to_ns"] == 30 * MS
 
             # 4. Stage 7 rejects lagged control-server time_epoch=0 (when expected_epoch=5) and lagged now_ns
             for bad_time in (
@@ -1271,6 +1279,8 @@ def test_step_and_read_stage7_availability_isolation_incarnation_and_single_obse
                 TimeInfo(40 * MS, True, False, False, holding=True, time_epoch=5),
             ):
                 fake_run.time_commands.clear()
+                src.time = TimeInfo(30 * MS, True, True, False, holding=False, time_epoch=4)
+                src.samples["Engine"] = ListSample("e2", 30 * MS, 1, [0.0, 900.0])
                 _emit_state(fake_run, rev=5, paused=True, paused_at_ms=30, holding=False, time_epoch=4)
                 req_bad = asyncio.create_task(
                     env.client.post(
@@ -1281,7 +1291,7 @@ def test_step_and_read_stage7_availability_isolation_incarnation_and_single_obse
                 await _wait_for(lambda: len(fake_run.time_commands) == 1)
                 _emit_command(fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=5, ms=10)
                 src.time = bad_time
-                src.samples["Engine"] = ListSample("e2", 40 * MS, 1, [0.0, 1000.0])
+                src.samples["Engine"] = ListSample("e2", 40 * MS, 2, [0.0, 1000.0])
                 _emit_state(fake_run, rev=6, paused=True, paused_at_ms=40, holding=False, time_epoch=5)
                 cb, eb = await req_bad
                 assert cb == 409 and eb["error"]["code"] == "interrupted", (bad_time, cb, eb)
@@ -1319,8 +1329,6 @@ def test_step_and_read_stage7_and_stage8_zero_ms_stop_and_shutdown_wake() -> Non
         async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
             # Stage 7 stop wakes immediately even while snapshot_gate stays unset
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
-            src.snapshot_entered = asyncio.Event()
-            src.snapshot_gate = asyncio.Event()
             t7 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -1328,6 +1336,8 @@ def test_step_and_read_stage7_and_stage8_zero_ms_stop_and_shutdown_wake() -> Non
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_entered = asyncio.Event()
+            src.snapshot_gate = asyncio.Event()
             _emit_command(fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=2, ms=10)
             _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
             await src.snapshot_entered.wait()
@@ -1428,11 +1438,11 @@ def test_step_and_read_outer_cancel_tick_sweep_stages_3_7_8() -> None:
                     env, sources, paused_at_ms=0, holding=False, time_epoch=1
                 )
                 coord = env.server.runs.step_coord
-                src.snapshot_entered = asyncio.Event()
-                src.snapshot_gate = asyncio.Event()
                 req = StepAndReadRequest(instance=inst, step_ms=10, read={"rpm": "Engine.engine.speed"})
                 task = asyncio.create_task(coord.step_and_read(run_id, req))
                 await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                src.snapshot_entered = asyncio.Event()
+                src.snapshot_gate = asyncio.Event()
                 _emit_command(
                     fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=2, ms=10
                 )
@@ -1450,7 +1460,7 @@ def test_step_and_read_outer_cancel_tick_sweep_stages_3_7_8() -> None:
                 else:
                     res = task.result()
                     assert res["status"] == "ok"
-                assert coord.active_step is None, f"Stage 7 tick={tick}: leaked _active_step"
+                await _wait_for(lambda: coord.active_step is None and len(coord._bg_tasks) == 0)
                 await fake_run.finish()
 
             # Stage 8 tick sweep: cancelling at any tick while draining operation waiters must propagate CancelledError
@@ -1482,7 +1492,7 @@ def test_step_and_read_outer_cancel_tick_sweep_stages_3_7_8() -> None:
                 else:
                     res = task.result()
                     assert res["status"] == "ok"
-                assert coord.active_step is None, f"Stage 8 tick={tick}: leaked _active_step"
+                await _wait_for(lambda: coord.active_step is None and len(coord._bg_tasks) == 0)
                 await fake_run.finish()
 
     asyncio.run(scenario())
@@ -1524,8 +1534,7 @@ def test_step_and_read_stage3_orphan_zero_ms_release_and_run2_not_locked_out() -
 
             sc, _ = await env.client.post("api/stop-session", {"run_id": run_id1, "instance": inst1, "force": True})
             assert sc == 200
-            assert coord.active_step is None
-            await _wait_for(lambda: len(coord._bg_tasks) == 0)
+            await _wait_for(lambda: coord.active_step is None and len(coord._bg_tasks) == 0)
             await fake_run1.finish()
 
             # 2. phase=stopping releases Stage 3 orphan synchronously in 0ms
@@ -1551,8 +1560,7 @@ def test_step_and_read_stage3_orphan_zero_ms_release_and_run2_not_locked_out() -
                 await t2
             assert coord.active_step is not None and coord.active_step.orphan is True
             fake_run2.emit("phase", phase="stopping")
-            assert coord.active_step is None
-            await _wait_for(lambda: len(coord._bg_tasks) == 0)
+            await _wait_for(lambda: coord.active_step is None and len(coord._bg_tasks) == 0)
             await fake_run2.finish()
 
             # 3. Full Run 1 exit while Stage 3 orphan wait_queued is blocked must NEVER lock out Run 2
@@ -1580,8 +1588,7 @@ def test_step_and_read_stage3_orphan_zero_ms_release_and_run2_not_locked_out() -
 
             fake_run3.emit("result", result="passed", ok=True)
             await fake_run3.finish()
-            assert coord.active_step is None
-            await _wait_for(lambda: len(coord._bg_tasks) == 0)
+            await _wait_for(lambda: coord.active_step is None and len(coord._bg_tasks) == 0)
 
             # Start Run 2 and immediately execute step-and-read -> HTTP 200 (not 409 step-in-progress)
             run_id4, inst4, fake_run4, src4 = await _setup_paused_run(
@@ -1632,9 +1639,6 @@ def test_step_and_read_stage7_get_snapshot_never_blocked_by_reading_lock() -> No
             src.peer_settled["Body"] = True
 
             # Hold Stage 7 read_snapshot_for_api on Engine; Body reads return immediately
-            src.snapshot_entered = asyncio.Event()
-            src.snapshot_gate = asyncio.Event()
-            src.snapshot_gate_peers = {"Engine"}
             step_task = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -1642,6 +1646,9 @@ def test_step_and_read_stage7_get_snapshot_never_blocked_by_reading_lock() -> No
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_entered = asyncio.Event()
+            src.snapshot_gate = asyncio.Event()
+            src.snapshot_gate_peers = {"Engine"}
             _emit_command(
                 fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=2, ms=10
             )
@@ -1934,9 +1941,8 @@ def test_step_and_read_too_large_peer_and_future_sample_trivial_settled_guard() 
             assert b0["readings"]["big"]["value"] == 42.0
             assert "BigEcu" not in run.variables._too_large
 
-            # 2. Mixed read where BigEcu hits single-peer too-large -> 502 snapshot-failed (mutated=True, operation attached, _too_large untouched)
+            # 2. Mixed read where BigEcu hits single-peer too-large in Stage 7 -> 502 snapshot-failed (mutated=True, operation attached, _too_large untouched)
             fake_run.time_commands.clear()
-            src.snapshot_error_peers["BigEcu"] = SourceError("too-large", "RESOURCE_EXHAUSTED")
             t1 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -1949,6 +1955,7 @@ def test_step_and_read_too_large_peer_and_future_sample_trivial_settled_guard() 
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_error_peers["BigEcu"] = SourceError("too-large", "RESOURCE_EXHAUSTED")
             _emit_command(
                 fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=3, ms=10
             )
@@ -1961,11 +1968,13 @@ def test_step_and_read_too_large_peer_and_future_sample_trivial_settled_guard() 
             assert e1["error"]["detail"]["mutated"] is True
             assert e1["error"]["detail"]["operation"]["seq"] == 1
             assert e1["error"]["detail"]["phase"] == "snapshot"
+            assert e1["error"]["detail"]["time"]["to_ns"] == 20 * MS
             assert "BigEcu" not in run.variables._too_large
 
-            # 3. Even if live WS previously marked BigEcu in _too_large, Stage 7 still issues a strict API read (consistent with GET /snapshot)
+            # 3. Even if live WS previously marked BigEcu in _too_large, Stage 2/7 still issues a strict API read (consistent with GET /snapshot)
             run.variables._too_large.add("BigEcu")
             fake_run.time_commands.clear()
+            src.snapshot_error_peers.clear()
             t2 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -1973,6 +1982,7 @@ def test_step_and_read_too_large_peer_and_future_sample_trivial_settled_guard() 
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_error_peers["BigEcu"] = SourceError("too-large", "RESOURCE_EXHAUSTED")
             _emit_command(
                 fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=4, ms=10
             )
@@ -1984,7 +1994,7 @@ def test_step_and_read_too_large_peer_and_future_sample_trivial_settled_guard() 
             assert e2["error"]["detail"]["phase"] == "snapshot"
             run.variables._too_large.discard("BigEcu")
 
-            # 4. Non-virtual-time peer with future sample (50ms > 40ms) is NOT promoted to observed by trivial_settled
+            # 4. Non-virtual-time peer is latest-at-read (never judged against virtual sim_ns, diff is null/null; PR1a S1)
             fake_run.time_commands.clear()
             src.snapshot_error_peers.clear()
             src.consistent = True
@@ -2000,13 +2010,16 @@ def test_step_and_read_too_large_peer_and_future_sample_trivial_settled_guard() 
                 fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=5, ms=10
             )
             src.time = TimeInfo(40 * MS, True, True, False, holding=False, time_epoch=5)
-            src.samples["Logger"] = ListSample("log1", 50 * MS, 5, [7])  # future sample: 50ms > 40ms
+            src.samples["Logger"] = ListSample("log1", 50 * MS, 5, [7])
             _emit_state(fake_run, rev=5, paused=True, paused_at_ms=40, holding=False, time_epoch=5)
             c3, b3 = await t3
             assert c3 == 200, b3
-            assert b3["status"] == "partial"
-            assert b3["readings"]["log"]["status"] == "not-settled"
-            assert b3["readings"]["log"]["last_sample_ns"] == 50 * MS
+            assert b3["status"] == "ok"
+            assert b3["readings"]["log"]["status"] == "observed"
+            assert b3["readings"]["log"]["value"] == 7
+            assert b3["readings"]["log"]["sample_ns"] == 50 * MS
+            assert b3["readings"]["log"]["changed"] is None
+            assert b3["readings"]["log"]["sample_updated"] is None
             await fake_run.finish()
 
     asyncio.run(scenario())
@@ -2034,8 +2047,7 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
             run = env.server.runs.current
             assert run is not None
 
-            # 1. Stage 7 SourceError("timeout") -> 504 snapshot-timeout (mutated=True, operation attached)
-            src.snapshot_error_peers["Engine"] = SourceError("timeout", "DEADLINE_EXCEEDED")
+            # 1. Stage 7 SourceError("timeout") -> 504 snapshot-timeout (mutated=True, operation & confirmed time attached)
             t1 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -2048,6 +2060,7 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_error_peers["Engine"] = SourceError("timeout", "DEADLINE_EXCEEDED")
             _emit_command(
                 fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=2, ms=10
             )
@@ -2060,11 +2073,12 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
             assert e1["error"]["detail"]["reason"] == "snapshot-timeout"
             assert e1["error"]["detail"]["operation"]["seq"] == 1
             assert e1["error"]["detail"]["phase"] == "snapshot"
+            assert e1["error"]["detail"]["time"]["to_ns"] == 10 * MS
             assert env.server.runs.step_coord.active_step is None
 
             # 2. Stage 7 SourceError("unavailable") -> 502 snapshot-failed (mutated=True, operation attached)
             fake_run.time_commands.clear()
-            src.snapshot_error_peers["Engine"] = SourceError("unavailable", "channel closed")
+            src.snapshot_error_peers.clear()
             t2 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -2077,6 +2091,7 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_error_peers["Engine"] = SourceError("unavailable", "channel closed")
             _emit_command(
                 fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=3, ms=10
             )
@@ -2089,12 +2104,12 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
             assert e2["error"]["detail"]["reason"] == "snapshot-failed"
             assert e2["error"]["detail"]["operation"]["seq"] == 2
             assert e2["error"]["detail"]["phase"] == "snapshot"
+            assert e2["error"]["detail"]["time"]["to_ns"] == 20 * MS
 
             # 3. Split-chunk partial failure (Engine succeeds, Body raises unavailable) -> 502 snapshot-failed
             fake_run.time_commands.clear()
             src.snapshot_error_peers.clear()
             run.variables._per_call = 1
-            src.snapshot_error_peers["Body"] = SourceError("unavailable", "body chunk failed")
             t3 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -2107,6 +2122,7 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.snapshot_error_peers["Body"] = SourceError("unavailable", "body chunk failed")
             _emit_command(
                 fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=4, ms=10
             )
@@ -2123,10 +2139,6 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
             # 4. Split-chunk inconsistent time_epoch (Engine at 40ms/epoch=5, Body at 50ms/epoch=6) -> 409 interrupted (mutated=True)
             fake_run.time_commands.clear()
             src.snapshot_error_peers.clear()
-            src.peer_times["Engine"] = TimeInfo(40 * MS, True, True, False, holding=False, time_epoch=5)
-            src.peer_times["Body"] = TimeInfo(50 * MS, True, True, False, holding=False, time_epoch=6)
-            src.samples["Engine"] = ListSample("e1", 40 * MS, 5, [50.0, 1500.0])
-            src.samples["Body"] = ListSample("b1", 50 * MS, 2, [85.0])
             t4 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -2139,6 +2151,10 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.peer_times["Engine"] = TimeInfo(40 * MS, True, True, False, holding=False, time_epoch=5)
+            src.peer_times["Body"] = TimeInfo(50 * MS, True, True, False, holding=False, time_epoch=6)
+            src.samples["Engine"] = ListSample("e1", 40 * MS, 5, [50.0, 1500.0])
+            src.samples["Body"] = ListSample("b1", 50 * MS, 2, [85.0])
             _emit_command(
                 fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=5, ms=10
             )
@@ -2216,6 +2232,7 @@ def test_step_and_read_empty_read_zero_get_snapshot_and_same_incarnation_reconne
             assert "Engine" in run.variables._awaiting_live_sample
 
             fake_run.time_commands.clear()
+            src.time = TimeInfo(20 * MS, True, True, False, holding=False, time_epoch=3)
             src.samples["Engine"] = None
             src.peer_settled["Engine"] = True
             t_wait = asyncio.create_task(
