@@ -1,0 +1,1592 @@
+"""Production-path HTTP/TCP regression tests for StepCoordinator contracts (R2-R3, S3-S4, X1-X2)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+from conftest import CONFIGS, Client, Gui
+from fake_runtime import DEFAULT_FEATURES, FakeLauncher, FakeRun, FakeRuntime, default_check_result
+
+from vehicle_sil_gui.contracts import StepAndReadErrorDetail, StepAndReadResponse
+from vehicle_sil_gui.server import GuiServer, Options
+from vehicle_sil_gui.source import (
+    ListSample,
+    OperationInfo,
+    PeerInfo,
+    SnapshotInfo,
+    SourceError,
+    TargetInfo,
+    TimeInfo,
+)
+from vehicle_sil_gui.variables import Limits as VariableLimits
+
+MS = 1_000_000
+
+_ENGINE_SCHEMA: list[dict[str, Any]] = [
+    {"name": "engine.throttle", "type": "real", "role": "input", "min": 0.0, "max": 100.0},
+    {"name": "engine.speed", "type": "real", "role": "output", "availability": "active"},
+]
+_DASHBOARD_SCHEMA: list[dict[str, Any]] = [
+    {"name": "dash.mode", "type": "real", "role": "input", "min": 0.0, "max": 10.0},
+    {"name": "dash.lamp", "type": "real", "role": "output", "availability": "active"},
+]
+_SLOW_SCHEMA: list[dict[str, Any]] = [
+    {"name": "slow.out", "type": "real", "role": "output", "availability": "active"},
+]
+
+
+class _RegressionSource:
+    """Controllable in-process Variable Source capturing RPC args, gates, and timeouts."""
+
+    def __init__(self) -> None:
+        self.sink = None
+        self.time = TimeInfo(0, True, False, False, holding=True, time_epoch=0)
+        self.samples: dict[str, ListSample | None] = {}
+        self.peer_settled: dict[str, bool] = {}
+        self.peer_availability: dict[str, dict[str, str]] = {}
+        self.peer_incarnation: dict[str, str] = {}
+        self.consistent = True
+        self.operations: dict[int, OperationInfo] = {}
+        self.next_seq = 0
+        self.closed = False
+        self.read_snapshot_calls: list[tuple[list[str], bool, float]] = []
+        self.read_operation_calls: list[int] = []
+        self.write_calls: list[tuple[list[tuple[str, str, object]], int | None, str, float]] = []
+        self.write_entered: asyncio.Event | None = None
+        self.write_gate: asyncio.Event | None = None
+        self.wait_queued_entered: asyncio.Event | None = None
+        self.wait_queued_gate: asyncio.Event | None = None
+        self.snapshot_entered: asyncio.Event | None = None
+        self.snapshot_gate: asyncio.Event | None = None
+        self.read_operation_entered: asyncio.Event | None = None
+        self.read_operation_gate: asyncio.Event | None = None
+        self.write_error: SourceError | None = None
+        self.on_snapshot: Callable[[_RegressionSource, list[str], bool], None] | None = None
+
+    def start(self, sink) -> None:
+        self.sink = sink
+
+    async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+        return []
+
+    async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+        self.read_snapshot_calls.append((list(peers), settle, timeout_s))
+        if self.snapshot_entered is not None:
+            self.snapshot_entered.set()
+        if self.snapshot_gate is not None:
+            await self.snapshot_gate.wait()
+        if self.on_snapshot is not None:
+            self.on_snapshot(self, list(peers), settle)
+        settled_map = {p: self.peer_settled.get(p, self.consistent) for p in peers}
+        return SnapshotInfo(
+            time=self.time,
+            samples={p: self.samples.get(p) for p in peers},
+            consistent=self.consistent,
+            settled=self.consistent and all(settled_map.values()),
+            peer_settled=settled_map,
+            peer_availability={p: dict(self.peer_availability[p]) for p in peers if p in self.peer_availability},
+            peer_incarnation={p: self.peer_incarnation[p] for p in peers if p in self.peer_incarnation},
+        )
+
+    async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:
+        self.read_operation_calls.append(seq)
+        if self.read_operation_entered is not None:
+            self.read_operation_entered.set()
+        if self.read_operation_gate is not None:
+            await self.read_operation_gate.wait()
+        return self.operations.get(seq)
+
+    async def wait_queued(self, seq: int, timeout_s: float) -> OperationInfo | None:
+        if self.wait_queued_entered is not None:
+            self.wait_queued_entered.set()
+        if self.wait_queued_gate is not None:
+            await self.wait_queued_gate.wait()
+        return self.operations.get(seq)
+
+    async def write(
+        self,
+        writes: list[tuple[str, str, object]],
+        at_ns: int | None,
+        late: str,
+        timeout_s: float,
+    ) -> int:
+        self.write_calls.append((list(writes), at_ns, late, timeout_s))
+        if self.write_entered is not None:
+            self.write_entered.set()
+        if self.write_gate is not None:
+            await self.write_gate.wait()
+        if self.write_error is not None:
+            raise self.write_error
+        self.next_seq += 1
+        seq = self.next_seq
+        peers = list(dict.fromkeys(w[0] for w in writes))
+        self.operations[seq] = OperationInfo(
+            seq=seq,
+            done=False,
+            targets=[TargetInfo(peer=p, status="queued") for p in peers],
+        )
+        return seq
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class _TcpGuiEnv:
+    server: GuiServer
+    runner: web.AppRunner
+    runtime: FakeRuntime
+    client: Client
+    port: int
+    token: str
+
+
+@asynccontextmanager
+async def _tcp_gui(
+    *,
+    sources: list[_RegressionSource],
+    variable_limits: VariableLimits | None = None,
+) -> AsyncIterator[_TcpGuiEnv]:
+    """Starts a production-configured aiohttp AppRunner (handler_cancellation=False) on 127.0.0.1:0."""
+    runtime = FakeRuntime()
+
+    async def fake_check(argv: list[str], request, descriptions=None, text=None) -> tuple[int, dict]:
+        return 0, default_check_result(argv[-1])
+
+    def make_source(_addr: str, _tok: str) -> _RegressionSource:
+        src = _RegressionSource()
+        sources.append(src)
+        return src
+
+    extra: dict[str, object] = {}
+    if variable_limits is not None:
+        extra["variable_limits"] = variable_limits
+
+    token = "regression-token"
+    server = GuiServer(
+        Options(
+            root=CONFIGS,
+            launcher=FakeLauncher(features=DEFAULT_FEATURES),
+            port=0,
+            token=token,
+            stop_timeout_s=1.0,
+            silent_after_s=5.0,
+            variables=True,
+            source=make_source,
+            runtime=runtime,
+            check_runner=fake_check,
+            **extra,
+        )
+    )
+    runner = web.AppRunner(server.app(), access_log=None, handle_signals=False, shutdown_timeout=1.0)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = int(runner.addresses[0][1])
+    server.hosts.discard("127.0.0.1:0")
+    server.origins.discard("http://127.0.0.1:0")
+    server.hosts.add(f"127.0.0.1:{port}")
+    server.origins.add(f"http://127.0.0.1:{port}")
+    assert runner.server is not None and runner.server.handler_cancellation is False
+    http = aiohttp.ClientSession()
+    gui = Gui(
+        proc=None,
+        port=port,
+        token=token,
+        url=f"http://127.0.0.1:{port}/#token={token}",
+        stderr=CONFIGS / ".unused.err",
+    )
+    try:
+        yield _TcpGuiEnv(
+            server=server,
+            runner=runner,
+            runtime=runtime,
+            client=Client(gui, http),
+            port=port,
+            token=token,
+        )
+    finally:
+        await http.close()
+        await server.shutdown()
+        await runner.cleanup()
+
+
+def _ok_allowed() -> dict[str, dict[str, Any]]:
+    ok = {"ok": True, "reason": None, "message": None, "caution": None}
+    return {k: dict(ok) for k in ("pause", "resume", "step", "speed", "run_until", "stop", "write")}
+
+
+def _emit_state(
+    fake_run: FakeRun,
+    *,
+    rev: int,
+    paused: bool,
+    paused_at_ms: int | None,
+    paused_at_ns: int | None | object = ...,
+    holding: bool = False,
+    time_epoch: int | None = 0,
+    phase: str = "running",
+    stop: dict[str, Any] | None = None,
+) -> None:
+    if paused_at_ns is ...:
+        resolved_ns = None if paused_at_ms is None else paused_at_ms * MS
+    else:
+        resolved_ns = paused_at_ns
+    fields: dict[str, Any] = {
+        "run": fake_run.spec.config,
+        "rev": rev,
+        "phase": phase,
+        "paused": paused,
+        "paused_at_ms": paused_at_ms,
+        "paused_at_ns": resolved_ns,
+        "holding": holding,
+        "speed": 1,
+        "pacing": "on-time",
+        "stop": stop if stop is not None else {"requests": 0, "by": None},
+        "scenario": False,
+        "handed_over": False,
+        "scenario_over_at_ms": None,
+        "allowed": _ok_allowed(),
+        "outside": [],
+    }
+    if time_epoch is not None:
+        fields["time_epoch"] = time_epoch
+    fake_run.emit("state", **fields)
+
+
+def _emit_command(
+    fake_run: FakeRun,
+    *,
+    command: str,
+    cmd_id: int | None,
+    accepted: bool,
+    source: str = "stdin",
+    time_epoch: int | None = None,
+    reason: str | None = None,
+    message: str | None = None,
+    ms: int | None = None,
+    at_ms: int | None = None,
+) -> None:
+    fields: dict[str, Any] = {
+        "run": fake_run.spec.config,
+        "command": command,
+        "source": source,
+        "accepted": accepted,
+        "reason": reason,
+        "message": message,
+        "id": cmd_id,
+    }
+    if time_epoch is not None:
+        fields["time_epoch"] = time_epoch
+    if ms is not None:
+        fields["ms"] = ms
+    if at_ms is not None:
+        fields["at_ms"] = at_ms
+    fake_run.emit("command", **fields)
+
+
+async def _wait_for(predicate: Callable[[], bool], *, limit: int = 400) -> None:
+    for _ in range(limit):
+        if predicate():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition did not become true within wait limit")
+
+
+async def _setup_run(
+    env: _TcpGuiEnv,
+    sources: list[_RegressionSource],
+    *,
+    paused_at_ms: int | None = 0,
+    holding: bool = False,
+    time_epoch: int | None = 1,
+    phase: str = "running",
+    emit_initial_time: bool = True,
+    extra_peers: list[PeerInfo] | None = None,
+) -> tuple[str, str, FakeRun, _RegressionSource]:
+    st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
+    assert st == 200, started
+    run_id, inst = started["run_id"], started["instance"]
+    fake_run = env.runtime.runs[-1]
+    await fake_run.started.wait()
+    fake_run.emit("control_server", address="127.0.0.1:50060", tls=False, credentials="")
+    src = sources[-1]
+    assert src.sink is not None
+    peers = [
+        PeerInfo(
+            "Engine",
+            "e1",
+            True,
+            _ENGINE_SCHEMA,
+            virtual_time=True,
+            step_ns=10 * MS,
+            sample_period_ns=10 * MS,
+        ),
+        *(extra_peers or ()),
+    ]
+    src.sink.on_peers(peers, [])
+    if emit_initial_time and paused_at_ms is not None and time_epoch is not None:
+        src.time = TimeInfo(paused_at_ms * MS, True, not holding, False, holding=holding, time_epoch=time_epoch)
+        src.sink.on_time(src.time)
+    src.consistent = True
+    src.samples["Engine"] = ListSample("e1", (paused_at_ms or 0) * MS, 1, [0.0, 800.0])
+    src.peer_settled["Engine"] = True
+    src.sink.on_synced()
+    _emit_state(
+        fake_run,
+        rev=1,
+        paused=True,
+        paused_at_ms=paused_at_ms,
+        holding=holding,
+        time_epoch=time_epoch,
+        phase=phase,
+    )
+    return run_id, inst, fake_run, src
+
+
+async def _open_raw_step_post(
+    env: _TcpGuiEnv,
+    run_id: str,
+    body: dict[str, Any],
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, list[Any]]:
+    """Opens a raw TCP socket to GuiServer and writes an HTTP/1.1 POST /api/runs/{run_id}/step-and-read."""
+    assert env.runner.server is not None
+    before_conns = set(env.runner.server.connections)
+    reader, writer = await asyncio.open_connection("127.0.0.1", env.port)
+    payload = json.dumps(body).encode("utf-8")
+    raw_req = (
+        f"POST /api/runs/{run_id}/step-and-read HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{env.port}\r\n"
+        f"Origin: http://127.0.0.1:{env.port}\r\n"
+        f"Authorization: Bearer {env.token}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode("ascii") + payload
+    writer.write(raw_req)
+    await writer.drain()
+    await _wait_for(lambda: bool(set(env.runner.server.connections) - before_conns))
+    new_conns = list(set(env.runner.server.connections) - before_conns)
+    return reader, writer, new_conns
+
+
+async def _close_raw_and_wait_server_detect(writer: asyncio.StreamWriter, server_conns: list[Any]) -> None:
+    """Closes the client TCP socket and waits until aiohttp marks the server transport closed/closing."""
+    writer.close()
+    await writer.wait_closed()
+    await _wait_for(
+        lambda: all(conn.transport is None or conn.transport.is_closing() for conn in server_conns)
+    )
+
+
+# ---------------------------------------------------------------------------
+# R2 / R3: Start point, stop refusal, reservation refusal, exact arrival
+# ---------------------------------------------------------------------------
+
+
+def test_null_start_point_and_missing_epoch_refused_while_zero_is_valid() -> None:
+    """R2: null paused_at_ns or absent time_epoch is refused (never filled with 0 or Watch time), while 0 is valid."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env,
+                sources,
+                paused_at_ms=None,
+                holding=False,
+                time_epoch=1,
+                phase="starting",
+                emit_initial_time=False,
+            )
+
+            # 1. Pre-start pause suppression (paused=True, paused_at_ns=None, variables.time=None) must be refused.
+            c1, b1 = await env.client.post(
+                f"api/runs/{run_id}/step-and-read",
+                {
+                    "instance": inst,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 20}},
+                    "timeout_ms": 150,
+                },
+            )
+            assert c1 == 409, (c1, b1)
+            StepAndReadErrorDetail.model_validate(b1["error"]["detail"])
+            assert b1["error"]["detail"]["mutated"] is False
+            assert b1["error"]["detail"]["phase"] == "validate"
+            assert src.write_calls == []
+            assert fake_run.time_commands == []
+
+            # 2. Even if Watch variables.time has a timestamp, null paused_at_ns on launcher state must stay refused.
+            assert src.sink is not None
+            src.sink.on_time(TimeInfo(50 * MS, True, True, False, holding=False, time_epoch=1))
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=None, paused_at_ns=None, holding=False, time_epoch=1)
+            c2, b2 = await env.client.post(
+                f"api/runs/{run_id}/step-and-read",
+                {"instance": inst, "step_ms": 10, "timeout_ms": 150},
+            )
+            assert c2 == 409, (c2, b2)
+            assert b2["error"]["detail"]["mutated"] is False
+            assert fake_run.time_commands == []
+
+            # 3. Missing time_epoch on launcher state must be refused (never synthesized as 0 or Watch epoch).
+            src.sink.on_time(TimeInfo(0, True, False, False, holding=True, time_epoch=5))
+            _emit_state(fake_run, rev=3, paused=True, paused_at_ms=0, paused_at_ns=0, holding=True, time_epoch=None)
+            c3, b3 = await env.client.post(
+                f"api/runs/{run_id}/step-and-read",
+                {"instance": inst, "step_ms": 10, "timeout_ms": 150},
+            )
+            assert c3 == 409, (c3, b3)
+            assert b3["error"]["detail"]["mutated"] is False
+            assert fake_run.time_commands == []
+
+            # 4. Control: paused_at_ns == 0 and time_epoch == 0 is a valid start point and succeeds.
+            _emit_state(fake_run, rev=4, paused=True, paused_at_ms=0, paused_at_ns=0, holding=True, time_epoch=0)
+            req = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            assert fake_run.time_commands[0]["if_time_epoch"] == 0
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=10,
+                time_epoch=1,
+            )
+            _emit_state(fake_run, rev=5, paused=True, paused_at_ms=10, holding=False, time_epoch=1)
+            c4, b4 = await req
+            assert c4 == 200, (c4, b4)
+            StepAndReadResponse.model_validate(b4)
+            assert b4["time"]["from_ns"] == 0
+            assert b4["time"]["to_ns"] == 10 * MS
+            assert b4["time"]["initial_hold"] is True
+            assert b4["time_epoch"] == 1
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_stop_requested_and_stopping_phase_refuse_step_with_latest_epoch() -> None:
+    """R2: Once stop is accepted or launcher is stopping, step-and-read is refused even with the latest time_epoch."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            # 1. Stop accepted via POST /api/stop-session before launcher emits phase=stopping or allowed.step.ok=False
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            st_stop, _ = await env.client.post(
+                "api/stop-session", {"run_id": run_id, "instance": inst, "force": False}
+            )
+            assert st_stop == 200
+
+            c1, b1 = await env.client.post(
+                f"api/runs/{run_id}/step-and-read",
+                {
+                    "instance": inst,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 30}},
+                    "timeout_ms": 150,
+                },
+            )
+            assert c1 == 409 and b1["error"]["code"] == "not-running", (c1, b1)
+            StepAndReadErrorDetail.model_validate(b1["error"]["detail"])
+            assert b1["error"]["detail"]["mutated"] is False
+            assert b1["error"]["detail"]["phase"] == "validate"
+            assert src.write_calls == []
+            assert fake_run.time_commands == []
+            await fake_run.finish()
+
+            # 2. Launcher state reports stop.requests > 0 even while allowed.step.ok is still True
+            run_id2, inst2, fake_run2, src2 = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            _emit_state(
+                fake_run2,
+                rev=2,
+                paused=True,
+                paused_at_ms=0,
+                holding=False,
+                time_epoch=1,
+                stop={"requests": 1, "by": "stop command"},
+            )
+            c2, b2 = await env.client.post(
+                f"api/runs/{run_id2}/step-and-read",
+                {
+                    "instance": inst2,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 30}},
+                    "timeout_ms": 150,
+                },
+            )
+            assert c2 == 409 and b2["error"]["code"] == "not-running", (c2, b2)
+            assert b2["error"]["detail"]["mutated"] is False
+            assert src2.write_calls == []
+            assert fake_run2.time_commands == []
+            await fake_run2.finish()
+
+    asyncio.run(scenario())
+
+
+def test_observed_future_pause_reservation_refused_before_write_and_runner_refusal_outcomes() -> None:
+    """A / R3: Observed future pause rejects relative step before writes; explicit run_until proceeds; Runner refusal maps mutated/seq."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+
+            # 1. Launcher accepts a future pause reservation at 1000ms while paused at 0ms.
+            _emit_command(
+                fake_run,
+                command="pause",
+                cmd_id=77,
+                accepted=True,
+                at_ms=1000,
+                time_epoch=2,
+            )
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=0, holding=False, time_epoch=2)
+
+            # Relative step_ms must be refused BEFORE Stage 3 writes!
+            c1, b1 = await env.client.post(
+                f"api/runs/{run_id}/step-and-read",
+                {
+                    "instance": inst,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 42}},
+                    "timeout_ms": 150,
+                },
+            )
+            assert c1 == 409, (c1, b1)
+            StepAndReadErrorDetail.model_validate(b1["error"]["detail"])
+            assert b1["error"]["detail"]["mutated"] is False
+            assert b1["error"]["detail"]["phase"] == "validate"
+            assert src.write_calls == []
+            assert fake_run.time_commands == []
+
+            # 2. Explicit absolute run_until_ms IS permitted (replaces reservation).
+            req_abs = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "run_until_ms": 20})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            assert fake_run.time_commands[0]["command"] == "run_until"
+            assert fake_run.time_commands[0]["at_ms"] == 20
+            _emit_command(
+                fake_run,
+                command="run_until",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                at_ms=20,
+                time_epoch=3,
+            )
+            _emit_state(fake_run, rev=3, paused=True, paused_at_ms=20, holding=False, time_epoch=3)
+            c_abs, b_abs = await req_abs
+            assert c_abs == 200 and b_abs["time"]["to_ns"] == 20 * MS, (c_abs, b_abs)
+
+            # 3. Unobserved reservation rejected by Runner: without writes -> mutated=False (refused).
+            fake_run.time_commands.clear()
+            req_ref = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=False,
+                reason="future-pause",
+                message="a future pause is scheduled",
+            )
+            c_ref, b_ref = await req_ref
+            assert c_ref == 409, (c_ref, b_ref)
+            assert b_ref["error"]["detail"]["mutated"] is False
+            assert b_ref["error"]["detail"]["operation"] is None
+            assert b_ref["error"]["detail"]["reason"] == "future-pause"
+
+            # 4. Unobserved reservation rejected by Runner AFTER writes -> mutated=True (unknown) + known seq.
+            fake_run.time_commands.clear()
+            src.read_snapshot_calls.clear()
+            req_unk = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 55}},
+                    },
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=False,
+                reason="future-pause",
+                message="a future pause is scheduled",
+            )
+            c_unk, b_unk = await req_unk
+            assert c_unk == 409, (c_unk, b_unk)
+            assert b_unk["error"]["detail"]["mutated"] is True
+            assert b_unk["error"]["detail"]["operation"]["seq"] == 1
+            assert b_unk["error"]["detail"]["reason"] == "future-pause"
+            assert env.server.runs.step_coord.active_step is None
+            assert src.read_snapshot_calls == []
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_exact_target_arrival_grid_at_ms_epoch_and_holding_cleared() -> None:
+    """R2 / R3: Require exact paused_at_ns == accepted at_ms * 1e6, epoch == E+1, holding cleared, and command match."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, _src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+
+            # 1. Overshoot (paused_at_ns=20ms > accepted at_ms=10ms) must be interrupted, never 200 OK.
+            t1 = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=10,
+                time_epoch=2,
+            )
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=20, holding=False, time_epoch=2)
+            c1, b1 = await t1
+            assert c1 == 409 and b1["error"]["code"] == "interrupted", (c1, b1)
+            assert b1["error"]["detail"]["mutated"] is True
+            assert b1["error"]["detail"]["phase"] == "wait-pause"
+
+            # 2. Grid-rounded accepted at_ms=10 for step_ms=1: stopping at 5ms is early-pause (not >= 1ms success!).
+            fake_run.time_commands.clear()
+            _emit_state(fake_run, rev=3, paused=True, paused_at_ms=0, holding=False, time_epoch=2)
+            t2 = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 1})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=1,
+                at_ms=10,
+                time_epoch=3,
+            )
+            _emit_state(fake_run, rev=4, paused=True, paused_at_ms=5, holding=False, time_epoch=3)
+            c2, b2 = await t2
+            assert c2 == 409 and b2["error"]["code"] == "interrupted", (c2, b2)
+            assert b2["error"]["detail"]["phase"] == "wait-pause"
+
+            # 3. Exact match on grid-rounded accepted at_ms=10 succeeds.
+            fake_run.time_commands.clear()
+            _emit_state(fake_run, rev=5, paused=True, paused_at_ms=0, holding=False, time_epoch=3)
+            t3 = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 1})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=1,
+                at_ms=10,
+                time_epoch=4,
+            )
+            _emit_state(fake_run, rev=6, paused=True, paused_at_ms=10, holding=False, time_epoch=4)
+            c3, b3 = await t3
+            assert c3 == 200 and b3["time"]["to_ns"] == 10 * MS, (c3, b3)
+
+            # 4. Initial holding not cleared (state still has holding=True) must be interrupted.
+            fake_run.time_commands.clear()
+            _emit_state(fake_run, rev=7, paused=True, paused_at_ms=0, holding=True, time_epoch=4)
+            t4 = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=10,
+                time_epoch=5,
+            )
+            _emit_state(fake_run, rev=8, paused=True, paused_at_ms=10, holding=True, time_epoch=5)
+            c4, b4 = await t4
+            assert c4 == 409 and b4["error"]["code"] == "interrupted", (c4, b4)
+
+            # 5. Accepted command with unexpected time_epoch (!= E+1) must be rejected.
+            fake_run.time_commands.clear()
+            _emit_state(fake_run, rev=9, paused=True, paused_at_ms=10, holding=False, time_epoch=5)
+            t5 = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=20,
+                time_epoch=7,  # expected 6
+            )
+            _emit_state(fake_run, rev=10, paused=True, paused_at_ms=20, holding=False, time_epoch=7)
+            c5, b5 = await t5
+            assert c5 == 409 and b5["error"]["code"] == "interrupted", (c5, b5)
+            assert b5["error"]["detail"]["reason"] == "epoch-mismatch"
+
+            # 6. Command event with mismatched command kind on same id must be ignored.
+            fake_run.time_commands.clear()
+            _emit_state(fake_run, rev=11, paused=True, paused_at_ms=10, holding=False, time_epoch=8)
+            t6 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "timeout_ms": 150},
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            cmd_id6 = fake_run.time_commands[0]["id"]
+            _emit_command(fake_run, command="pause", cmd_id=cmd_id6, accepted=True, time_epoch=9)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=cmd_id6,
+                accepted=False,
+                reason="epoch-mismatch",
+                message="stale epoch",
+            )
+            c6, b6 = await t6
+            assert c6 == 409 and b6["error"]["code"] == "interrupted", (c6, b6)
+            assert b6["error"]["detail"]["reason"] == "epoch-mismatch"
+            assert b6["error"]["detail"]["mutated"] is False
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# C / S3 / S4: Pre-step baseline read, diff semantics, quarantine, Stage 7
+# ---------------------------------------------------------------------------
+
+
+def test_pre_step_baseline_diff_semantics_and_no_cross_tab_history_leak() -> None:
+    """C / S3: Pre-step settle=False baseline; low-period false/false, same-value new false/true, absent/bad null/null."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            # No GET /snapshot or Watch has populated peer.sample.
+            assert env.server.runs.current is not None
+            assert env.server.runs.current.variables.peers["Engine"].sample is None
+
+            # 1. Low-period same sample (seq 1 before and after): 2 GetSnapshot RPCs, changed=False, sample_updated=False.
+            src.read_snapshot_calls.clear()
+            src.samples["Engine"] = ListSample("e1", 0, 1, [0.0, 800.0])
+            t1 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "read": {"rpm": "Engine.engine.speed"}},
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=10,
+                time_epoch=2,
+            )
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=2)
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+            c1, b1 = await t1
+            assert c1 == 200, (c1, b1)
+            StepAndReadResponse.model_validate(b1)
+            assert [(p, s) for p, s, _ in src.read_snapshot_calls] == [(["Engine"], False), (["Engine"], True)]
+            assert b1["readings"]["rpm"]["value"] == 800.0
+            assert b1["readings"]["rpm"]["changed"] is False
+            assert b1["readings"]["rpm"]["sample_updated"] is False
+
+            # 2. Same value, new sample (seq 1 -> seq 2): changed=False, sample_updated=True.
+            fake_run.time_commands.clear()
+            src.read_snapshot_calls.clear()
+            t2 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "read": {"rpm": "Engine.engine.speed"}},
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.samples["Engine"] = ListSample("e1", 20 * MS, 2, [0.0, 800.0])
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=20,
+                time_epoch=3,
+            )
+            src.time = TimeInfo(20 * MS, True, True, False, holding=False, time_epoch=3)
+            _emit_state(fake_run, rev=3, paused=True, paused_at_ms=20, holding=False, time_epoch=3)
+            c2, b2 = await t2
+            assert c2 == 200, (c2, b2)
+            assert b2["readings"]["rpm"]["value"] == 800.0
+            assert b2["readings"]["rpm"]["changed"] is False
+            assert b2["readings"]["rpm"]["sample_updated"] is True
+
+            # 3. First sample (pre-step has sample=None) even when peer.sample holds another tab's history -> null/null.
+            assert src.sink is not None
+            src.sink.on_samples({"Engine": ListSample("e1", 20 * MS, 2, [0.0, 800.0])})
+            fake_run.time_commands.clear()
+            src.samples["Engine"] = None
+            t3 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "read": {"rpm": "Engine.engine.speed"}},
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.samples["Engine"] = ListSample("e1", 30 * MS, 3, [0.0, 800.0])
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=30,
+                time_epoch=4,
+            )
+            src.time = TimeInfo(30 * MS, True, True, False, holding=False, time_epoch=4)
+            _emit_state(fake_run, rev=4, paused=True, paused_at_ms=30, holding=False, time_epoch=4)
+            c3, b3 = await t3
+            assert c3 == 200, (c3, b3)
+            assert b3["readings"]["rpm"]["changed"] is None
+            assert b3["readings"]["rpm"]["sample_updated"] is None
+
+            # 4. Pre-step unsettled peer -> null/null.
+            fake_run.time_commands.clear()
+            src.peer_settled["Engine"] = False
+            src.samples["Engine"] = ListSample("e1", 30 * MS, 3, [0.0, 800.0])
+            t4 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "read": {"rpm": "Engine.engine.speed"}},
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.peer_settled["Engine"] = True
+            src.samples["Engine"] = ListSample("e1", 40 * MS, 4, [0.0, 900.0])
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=40,
+                time_epoch=5,
+            )
+            src.time = TimeInfo(40 * MS, True, True, False, holding=False, time_epoch=5)
+            _emit_state(fake_run, rev=5, paused=True, paused_at_ms=40, holding=False, time_epoch=5)
+            c4, b4 = await t4
+            assert c4 == 200, (c4, b4)
+            assert b4["readings"]["rpm"]["changed"] is None
+            assert b4["readings"]["rpm"]["sample_updated"] is None
+
+            # 5. Contradictory regressing seq (10 -> 9) -> null/null.
+            fake_run.time_commands.clear()
+            src.samples["Engine"] = ListSample("e1", 40 * MS, 10, [0.0, 900.0])
+            t5 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "read": {"rpm": "Engine.engine.speed"}},
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.samples["Engine"] = ListSample("e1", 50 * MS, 9, [0.0, 950.0])
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=50,
+                time_epoch=6,
+            )
+            src.time = TimeInfo(50 * MS, True, True, False, holding=False, time_epoch=6)
+            _emit_state(fake_run, rev=6, paused=True, paused_at_ms=50, holding=False, time_epoch=6)
+            c5, b5 = await t5
+            assert c5 == 200, (c5, b5)
+            assert b5["readings"]["rpm"]["changed"] is None
+            assert b5["readings"]["rpm"]["sample_updated"] is None
+
+            # 6. Cross-request history cache must not exist on StepCoordinator.
+            assert not hasattr(env.server.runs.step_coord, "_last_observed_samples")
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_pre_step_read_does_not_increment_quarantine_and_zero_rpc_for_empty_or_unknown() -> None:
+    """C / S3 / S4: Pre-step settle=False never bumps unsettled streaks; quarantined ECU not re-waited; empty/unknown -> 0 RPC."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            slow_peer = PeerInfo(
+                "SlowEcu",
+                "s1",
+                True,
+                _SLOW_SCHEMA,
+                virtual_time=True,
+                step_ns=10 * MS,
+                sample_period_ns=10 * MS,
+            )
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1, extra_peers=[slow_peer]
+            )
+            run = env.server.runs.current
+            assert run is not None
+
+            # 1. Pre-step settle=False with SlowEcu unsettled must NOT increment _unsettled_attempts.
+            src.read_snapshot_calls.clear()
+            src.samples["SlowEcu"] = ListSample("s1", 0, 1, [1.0])
+            src.peer_settled["SlowEcu"] = False
+            t1 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "read": {"rpm": "Engine.engine.speed", "slow": "SlowEcu.slow.out"},
+                    },
+                )
+            )
+            try:
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                assert len(src.read_snapshot_calls) == 1
+                assert src.read_snapshot_calls[0][1] is False
+                assert run.variables._unsettled_attempts.get("SlowEcu", 0) == 0
+
+                # Quarantine SlowEcu at the target stop point (10ms, epoch 2) before Stage 7 reads -> Stage 7 must NOT settle SlowEcu.
+                src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=2)
+                src.samples["Engine"] = ListSample("e1", 10 * MS, 2, [0.0, 850.0])
+                run.variables._settle_key = (10 * MS, 2)
+                run.variables._quarantined_peers.add("SlowEcu")
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=fake_run.time_commands[0]["id"],
+                    accepted=True,
+                    ms=10,
+                    at_ms=10,
+                    time_epoch=2,
+                )
+                _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+                c1, b1 = await t1
+            finally:
+                if not t1.done():
+                    t1.cancel()
+                    try:
+                        await t1
+                    except BaseException:
+                        pass
+            assert c1 == 200, (c1, b1)
+            stage7_calls = [(p, s) for p, s, _ in src.read_snapshot_calls[1:]]
+            assert (["Engine"], True) in stage7_calls
+            assert (["SlowEcu"], False) in stage7_calls
+
+            # 2. Empty read ({} / None) and all-unknown read issue 0 GetSnapshot RPCs total.
+            src.read_snapshot_calls.clear()
+            for idx, read_arg in enumerate((None, {}, {"u": "UnknownPeer.sig"}), start=1):
+                fake_run.time_commands.clear()
+                body: dict[str, Any] = {"instance": inst, "step_ms": 10}
+                if read_arg is not None:
+                    body["read"] = read_arg
+                t_zero = asyncio.create_task(env.client.post(f"api/runs/{run_id}/step-and-read", body))
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=fake_run.time_commands[0]["id"],
+                    accepted=True,
+                    ms=10,
+                    at_ms=10 + 10 * idx,
+                    time_epoch=2 + idx,
+                )
+                _emit_state(
+                    fake_run,
+                    rev=2 + idx,
+                    paused=True,
+                    paused_at_ms=10 + 10 * idx,
+                    holding=False,
+                    time_epoch=2 + idx,
+                )
+                cz, bz = await t_zero
+                assert cz == 200, (cz, bz)
+            assert src.read_snapshot_calls == []
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_stage7_repause_epoch_divergence_rejected_and_post_freeze_immutable() -> None:
+    """S4: Stage 7 rejects higher epoch at same timestamp even with pause_requested; post-freeze Stage 8 is immutable."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+
+            # 1. Stage 7 re-pause epoch 2 -> 3 (and 4 -> 9) at same timestamp with pause_requested=True must interrupt!
+            for idx, (start_ms, start_ep, bumped_ep) in enumerate(((0, 1, 3), (10, 3, 9)), start=1):
+                fake_run.time_commands.clear()
+                _emit_state(fake_run, rev=10 * idx, paused=True, paused_at_ms=start_ms, holding=False, time_epoch=start_ep)
+                src.time = TimeInfo(start_ms * MS, True, True, False, holding=False, time_epoch=start_ep)
+                src.snapshot_entered = None
+                src.snapshot_gate = None
+
+                target_ms = start_ms + 10
+                expected_ep = start_ep + 1
+                t_req = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {"instance": inst, "step_ms": 10, "read": {"rpm": "Engine.engine.speed"}},
+                    )
+                )
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                # Arm Stage 7 gate AFTER pre-step read has completed and step command was sent.
+                src.snapshot_entered = asyncio.Event()
+                src.snapshot_gate = asyncio.Event()
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=fake_run.time_commands[0]["id"],
+                    accepted=True,
+                    ms=10,
+                    at_ms=target_ms,
+                    time_epoch=expected_ep,
+                )
+                _emit_state(
+                    fake_run,
+                    rev=10 * idx + 1,
+                    paused=True,
+                    paused_at_ms=target_ms,
+                    holding=False,
+                    time_epoch=expected_ep,
+                )
+                await src.snapshot_entered.wait()
+
+                # Send pause during Stage 7 -> pause_requested=True, and snapshot returns bumped_ep at same target_ms.
+                p_st, _ = await env.client.post(
+                    "api/time", {"run_id": run_id, "instance": inst, "command": "pause"}
+                )
+                assert p_st == 200
+                src.time = TimeInfo(target_ms * MS, True, True, False, holding=False, time_epoch=bumped_ep)
+                src.snapshot_gate.set()
+
+                code, err = await t_req
+                assert code == 409 and err["error"]["code"] == "interrupted", (bumped_ep, code, err)
+                StepAndReadErrorDetail.model_validate(err["error"]["detail"])
+                assert err["error"]["detail"]["mutated"] is True
+                assert err["error"]["detail"]["phase"] == "snapshot"
+
+            # 2. Post-freeze immutability: once Stage 7 fixes the result, Stage 8 pause/mutations do not alter it.
+            src.snapshot_entered = None
+            src.snapshot_gate = None
+            fake_run.time_commands.clear()
+            _emit_state(fake_run, rev=30, paused=True, paused_at_ms=20, holding=False, time_epoch=10)
+            src.time = TimeInfo(20 * MS, True, True, False, holding=False, time_epoch=10)
+            src.samples["Engine"] = ListSample("e1", 20 * MS, 2, [0.0, 800.0])
+            src.read_operation_entered = asyncio.Event()
+            src.read_operation_gate = asyncio.Event()
+
+            t_imm = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 40}},
+                        "read": {"rpm": "Engine.engine.speed"},
+                    },
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.samples["Engine"] = ListSample("e1", 30 * MS, 3, [40.0, 1200.0])
+            src.time = TimeInfo(30 * MS, True, True, False, holding=False, time_epoch=11)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=30,
+                time_epoch=11,
+            )
+            _emit_state(fake_run, rev=31, paused=True, paused_at_ms=30, holding=False, time_epoch=11)
+            await src.read_operation_entered.wait()
+
+            # Mutate run state and sample AFTER Stage 7 froze the readings & window.
+            p_st2, _ = await env.client.post(
+                "api/time", {"run_id": run_id, "instance": inst, "command": "pause"}
+            )
+            assert p_st2 == 200
+            _emit_state(fake_run, rev=32, paused=True, paused_at_ms=30, holding=False, time_epoch=12)
+            src.samples["Engine"] = ListSample("e1", 30 * MS, 4, [99.0, 9999.0])
+            seq = src.next_seq
+            src.operations[seq] = OperationInfo(
+                seq=seq, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=30 * MS)]
+            )
+            src.read_operation_gate.set()
+
+            c_imm, b_imm = await t_imm
+            assert c_imm == 200, (c_imm, b_imm)
+            assert b_imm["time_epoch"] == 11
+            assert b_imm["time"]["to_ns"] == 30 * MS
+            assert b_imm["readings"]["rpm"]["value"] == 1200.0
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# D / X1 / X2: Reverse-order conflict, real TCP disconnect, owner & deadline
+# ---------------------------------------------------------------------------
+
+
+def test_reverse_order_write_conflict_blocks_step_while_queued_allows_step() -> None:
+    """D / X1: In-flight normal write rejects step-and-read immediately (409); once queued, step-and-read proceeds."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            dash_peer = PeerInfo(
+                "Dashboard",
+                "d1",
+                True,
+                _DASHBOARD_SCHEMA,
+                virtual_time=True,
+                step_ns=10 * MS,
+                sample_period_ns=10 * MS,
+            )
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1, extra_peers=[dash_peer]
+            )
+
+            # 1. Start a normal POST /api/write and hold it in flight before acceptance completes.
+            src.write_entered = asyncio.Event()
+            src.write_gate = asyncio.Event()
+            normal_write = asyncio.create_task(
+                env.client.post(
+                    "api/write",
+                    {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 25}}},
+                )
+            )
+            try:
+                await src.write_entered.wait()
+
+                # Step-and-read WITHOUT writes must be rejected immediately (409, mutated=False, 0 step commands).
+                c_empty, b_empty = await env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "timeout_ms": 150},
+                )
+                assert c_empty == 409, (c_empty, b_empty)
+                StepAndReadErrorDetail.model_validate(b_empty["error"]["detail"])
+                assert b_empty["error"]["detail"]["mutated"] is False
+                assert b_empty["error"]["detail"]["phase"] == "validate"
+                assert fake_run.time_commands == []
+
+                # Step-and-read WITH writes on a different peer must also be rejected immediately (409).
+                c_other, b_other = await env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Dashboard": {"dash.mode": 2}},
+                        "timeout_ms": 150,
+                    },
+                )
+                assert c_other == 409, (c_other, b_other)
+                assert b_other["error"]["detail"]["mutated"] is False
+                assert len(src.write_calls) == 1
+                assert fake_run.time_commands == []
+
+                # 2. Complete acceptance of normal write -> operation is queued (done=False), NOT yet applied.
+                src.write_gate.set()
+                w_code, w_body = await normal_write
+                assert w_code == 200 and w_body["operation"] == 1, (w_code, w_body)
+                assert src.operations[1].done is False
+            finally:
+                src.write_gate.set()
+                if not normal_write.done():
+                    normal_write.cancel()
+                    try:
+                        await normal_write
+                    except BaseException:
+                        pass
+
+            # Queued (already accepted) normal write MUST allow step-and-read to advance virtual time!
+            src.write_entered = None
+            src.write_gate = None
+            t_step = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "staged_operation_seq": 1},
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            src.operations[1] = OperationInfo(
+                seq=1, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=10 * MS)]
+            )
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=10,
+                time_epoch=2,
+            )
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+            cs, bs = await t_step
+            assert cs == 200 and bs["staged_writes"]["Engine.engine.throttle"]["status"] == "applied", (cs, bs)
+
+            # 3. Forward conflict: while step-and-read (writes=None) is active, normal writes on ANY peer get 409.
+            fake_run.time_commands.clear()
+            t_active = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 100})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            cw_fwd, ew_fwd = await env.client.post(
+                "api/write",
+                {"run_id": run_id, "instance": inst, "writes": {"Dashboard": {"dash.mode": 3}}},
+            )
+            assert cw_fwd == 409 and ew_fwd["error"]["code"] == "step-in-progress"
+            cs_dup, es_dup = await env.client.post(
+                f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10}
+            )
+            assert cs_dup == 409 and es_dup["error"]["code"] == "step-in-progress"
+
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=100,
+                at_ms=110,
+                time_epoch=3,
+            )
+            _emit_state(fake_run, rev=3, paused=True, paused_at_ms=110, holding=False, time_epoch=3)
+            ca, _ = await t_active
+            assert ca == 200
+
+            # 4. Failed normal write releases in-flight counter in finally.
+            src.write_error = SourceError("refused", "rejected by hub")
+            cf, _ = await env.client.post(
+                "api/write",
+                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 15}}},
+            )
+            assert cf == 400
+            src.write_error = None
+
+            fake_run.time_commands.clear()
+            t_after = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=120,
+                time_epoch=4,
+            )
+            _emit_state(fake_run, rev=4, paused=True, paused_at_ms=120, holding=False, time_epoch=4)
+            c_ok, _ = await t_after
+            assert c_ok == 200
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_real_tcp_disconnect_blocks_stage4_launch_records_once_and_preserves_next_slot() -> None:
+    """X2: Closing the real TCP socket mid-write or mid-pre-read blocks subsequent writes/steps, records seq once, releases slot."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+
+            # 1. Real TCP close while Stage 3 wait_queued is blocked (seq=1 already written & recorded once).
+            src.wait_queued_entered = asyncio.Event()
+            src.wait_queued_gate = asyncio.Event()
+            _r1, w1, conns1 = await _open_raw_step_post(
+                env,
+                run_id,
+                {
+                    "instance": inst,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 45}},
+                    "timeout_ms": 200,
+                },
+            )
+            await src.wait_queued_entered.wait()
+            await _close_raw_and_wait_server_detect(w1, conns1)
+            src.wait_queued_gate.set()
+
+            await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
+            assert fake_run.time_commands == [], f"unexpected launch after TCP disconnect: {fake_run.time_commands}"
+            assert src.sink is not None
+            assert env.server.runs.current is not None
+            assert 1 in env.server.runs.current.recording._open
+            src.sink.on_operations(
+                [OperationInfo(seq=1, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=0)])]
+            )
+            rec_st, rec = await env.client.get("api/recording")
+            assert rec_st == 200 and rec["recording"]["writes"] == 1
+
+            # 2. Real TCP close while Stage 3 source.write is in flight (before on_wrote).
+            src.wait_queued_entered = None
+            src.wait_queued_gate = None
+            src.write_entered = asyncio.Event()
+            src.write_gate = asyncio.Event()
+            _r2, w2, conns2 = await _open_raw_step_post(
+                env,
+                run_id,
+                {
+                    "instance": inst,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 55}},
+                    "timeout_ms": 200,
+                },
+            )
+            await src.write_entered.wait()
+            await _close_raw_and_wait_server_detect(w2, conns2)
+            src.write_gate.set()
+
+            await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
+            assert fake_run.time_commands == [], f"unexpected launch after TCP disconnect: {fake_run.time_commands}"
+            assert 2 in env.server.runs.current.recording._open
+            src.sink.on_operations(
+                [OperationInfo(seq=2, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=0)])]
+            )
+            rec_st2, rec2 = await env.client.get("api/recording")
+            assert rec_st2 == 200 and rec2["recording"]["writes"] == 2
+
+            # 3. Real TCP close during Stage 2 pre-step read blocks BOTH Stage 3 write and Stage 4 step.
+            src.write_entered = asyncio.Event()
+            src.write_gate = None
+            src.snapshot_entered = asyncio.Event()
+            src.snapshot_gate = asyncio.Event()
+            writes_before = len(src.write_calls)
+            _r3, w3, conns3 = await _open_raw_step_post(
+                env,
+                run_id,
+                {
+                    "instance": inst,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 65}},
+                    "read": {"rpm": "Engine.engine.speed"},
+                    "timeout_ms": 200,
+                },
+            )
+            snap_wait = asyncio.create_task(src.snapshot_entered.wait())
+            write_wait = asyncio.create_task(src.write_entered.wait())
+            done, pending = await asyncio.wait({snap_wait, write_wait}, return_when=asyncio.FIRST_COMPLETED)
+            for p in pending:
+                p.cancel()
+            assert snap_wait in done, "expected pre-step baseline read before Stage 3 write"
+            await _close_raw_and_wait_server_detect(w3, conns3)
+            src.snapshot_gate.set()
+
+            await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
+            assert len(src.write_calls) == writes_before
+            assert fake_run.time_commands == []
+
+            # 4. Subsequent step-and-read succeeds cleanly on the released slot.
+            src.snapshot_entered = None
+            src.snapshot_gate = None
+            src.write_entered = None
+            t_next = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=10,
+                time_epoch=2,
+            )
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+            cn, bn = await t_next
+            assert cn == 200 and bn["time"]["to_ns"] == 10 * MS
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_single_owner_task_skips_stage7_on_tcp_disconnect_and_bounds_write_deadline() -> None:
+    """X2 / monotonic deadline: Stage 3 write receives remaining step budget; post-launch TCP disconnect skips Stage 7."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources, variable_limits=VariableLimits(write_timeout_s=30.0)) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+
+            # 1. Single monotonic deadline bounds source.write timeout_s (not 30.0s default).
+            t_budget = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 20}},
+                        "timeout_ms": 250,
+                    },
+                )
+            )
+            try:
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                assert len(src.write_calls) == 1
+                observed_write_timeout = src.write_calls[0][3]
+                assert observed_write_timeout <= 0.35, f"expected bounded deadline <=0.35s, got {observed_write_timeout}"
+                src.operations[1] = OperationInfo(
+                    seq=1, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=10 * MS)]
+                )
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=fake_run.time_commands[0]["id"],
+                    accepted=True,
+                    ms=10,
+                    at_ms=10,
+                    time_epoch=2,
+                )
+                _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+                cb, _ = await t_budget
+                assert cb == 200
+            finally:
+                if not t_budget.done():
+                    t_budget.cancel()
+                    try:
+                        await t_budget
+                    except BaseException:
+                        pass
+
+            # 2. Real TCP close AFTER Stage 4 launch (in wait-pause): keeps slot until pause, skips Stage 7, preserves next slot.
+            fake_run.time_commands.clear()
+            _r, w, conns = await _open_raw_step_post(
+                env,
+                run_id,
+                {
+                    "instance": inst,
+                    "step_ms": 100,
+                    "read": {"rpm": "Engine.engine.speed"},
+                    "timeout_ms": 5000,
+                },
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=100,
+                at_ms=110,
+                time_epoch=3,
+            )
+            await _wait_for(
+                lambda: env.server.runs.step_coord.active_step is not None
+                and env.server.runs.step_coord.active_step.stage == "wait-pause"
+            )
+
+            await _close_raw_and_wait_server_detect(w, conns)
+
+            # Slot remains occupied while virtual time is advancing.
+            c_busy, e_busy = await env.client.post(
+                f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10}
+            )
+            assert c_busy == 409 and e_busy["error"]["code"] == "step-in-progress"
+
+            # Pause arrives -> slot releases cleanly AND Stage 7 GetSnapshot is skipped for the disconnected caller!
+            src.read_snapshot_calls.clear()
+            src.time = TimeInfo(110 * MS, True, True, False, holding=False, time_epoch=3)
+            _emit_state(fake_run, rev=3, paused=True, paused_at_ms=110, holding=False, time_epoch=3)
+            await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
+            assert src.read_snapshot_calls == [], f"Stage 7 should be skipped after TCP disconnect: {src.read_snapshot_calls}"
+
+            # Immediately claim next slot and confirm the prior disconnected execution never releases it.
+            fake_run.time_commands.clear()
+            t_next = asyncio.create_task(
+                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            assert env.server.runs.step_coord.active_step is not None
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=120,
+                time_epoch=4,
+            )
+            _emit_state(fake_run, rev=4, paused=True, paused_at_ms=120, holding=False, time_epoch=4)
+            cn, bn = await t_next
+            assert cn == 200 and bn["time"]["to_ns"] == 120 * MS
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
