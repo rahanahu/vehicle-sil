@@ -958,7 +958,8 @@ TEST_CASE(control_server_snapshot_reports_per_peer_settled_availability_and_time
     av_hello.sample_period = 5ms;
     const auto av_conn = server.hub().agent_connected(av_hello, std::make_shared<SilentLink>());
     server.hub().agent_availability(
-        av_conn, 1, {control::Availability::Active, control::Availability::Active, control::Availability::Inactive});
+        av_conn, at(5ms), 1,
+        {control::Availability::Active, control::Availability::Active, control::Availability::Inactive});
 
     // At t=5ms: Slow does NOT schedule a sample at 5ms (step=10ms) -> settled=true immediately.
     // Fast has sample at 0ms -> settled=false; Avail has sample at 5ms -> settled=true.
