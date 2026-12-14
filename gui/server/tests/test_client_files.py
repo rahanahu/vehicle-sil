@@ -244,3 +244,146 @@ def test_optional_elements_css_and_panel_dts_are_served_with_strict_content_type
                 assert headers["Content-Security-Policy"] == CSP and headers["X-Content-Type-Options"] == "nosniff"
 
     asyncio.run(main())
+
+
+NEW_JS_ENTRIES = (
+    "vehicle-sil-gui-panel.mjs",
+    "vehicle-sil-gui-low.mjs",
+    "vehicle-sil-gui-protocol.mjs",
+)
+
+
+def test_new_vsil_subpath_entries_are_allowlisted_and_served(tmp_path: Path, monkeypatch) -> None:
+    directory = built(tmp_path / "gui-client")
+    for name in NEW_JS_ENTRIES:
+        (directory / name).write_text(f"export const entry = {name!r};\n", encoding="utf-8")
+        assert client_files.is_known_name(name) is True
+        assert client_files.resolve_file(directory, name) == (directory.resolve() / name, client_files.JS)
+        assert client_files.read_file(directory, name) == ((directory / name).read_bytes(), client_files.JS)
+
+    _, ts = serving(directory, monkeypatch=monkeypatch)
+
+    async def main() -> None:
+        async with ts:
+            for name in NEW_JS_ENTRIES:
+                status, body, headers = await fetch(ts, f"/vsil/{name}")
+                assert status == 200 and body == (directory / name).read_bytes(), name
+                assert headers["Content-Type"] == client_files.JS
+                assert headers["Content-Security-Policy"] == CSP and headers["X-Content-Type-Options"] == "nosniff"
+            status_manifest, _, _ = await fetch(ts, f"/vsil/{client_files.MANIFEST_NAME}")
+            assert status_manifest == 404
+
+    asyncio.run(main())
+
+
+def test_chunk_resolution_manifest_gate_and_security_rejections(tmp_path: Path, monkeypatch) -> None:
+    directory = built(tmp_path / "gui-client")
+    chunks_dir = directory / "chunks"
+    chunks_dir.mkdir()
+    valid_a = "chunks/chunk-AbCdEf12.mjs"
+    valid_b = "chunks/chunk-0123456789_a-bCd.mjs"
+    unlisted = "chunks/chunk-UNLISTED1.mjs"
+    (directory / valid_a).write_text("export const a = 1;\n", encoding="utf-8")
+    (directory / valid_b).write_text("export const b = 2;\n", encoding="utf-8")
+    (directory / unlisted).write_text("export const stale = 1;\n", encoding="utf-8")
+    (directory / client_files.MANIFEST_NAME).write_text(
+        json.dumps({"chunks": [valid_a, valid_b, "../escape.mjs", "chunks/bad.mjs", 123]}),
+        encoding="utf-8",
+    )
+
+    # 1. Manifest-registered chunks pass all 3 gates with strict JS content type
+    for chunk_name in (valid_a, valid_b):
+        assert client_files.is_known_name(chunk_name) is True
+        resolved = client_files.resolve_file(directory, chunk_name)
+        assert resolved == (directory.resolve() / chunk_name, client_files.JS)
+        assert client_files.read_file(directory, chunk_name) == ((directory / chunk_name).read_bytes(), client_files.JS)
+
+    # 2. Manifest file itself is never exposed; unlisted/bad-pattern/traversal names are rejected
+    assert client_files.is_known_name(client_files.MANIFEST_NAME) is False
+    assert client_files.resolve_file(directory, client_files.MANIFEST_NAME) is None
+    assert client_files.read_file(directory, client_files.MANIFEST_NAME) is None
+    assert client_files.resolve_file(directory, unlisted) is None
+    assert client_files.read_file(directory, unlisted) is None
+
+    for bad_name in (
+        "",
+        "secret.mjs",
+        "chunks/chunk-short.mjs",
+        f"chunks/chunk-{'a' * 17}.mjs",
+        "chunks/other-AbCdEf12.mjs",
+        "chunks/sub/chunk-AbCdEf12.mjs",
+        "CHUNKS/chunk-AbCdEf12.mjs",
+        "chunks\\chunk-AbCdEf12.mjs",
+        "chunks/chunk-AbCdEf12.mjs\n",
+        "chunks/chunk-AbCdEf12.mjs\x00",
+        "../chunks/chunk-AbCdEf12.mjs",
+        "chunks/../secret.mjs",
+        "chunks/../../etc/passwd",
+    ):
+        assert client_files.is_known_name(bad_name) is False, bad_name
+        assert client_files.resolve_file(directory, bad_name) is None, bad_name
+        assert client_files.read_file(directory, bad_name) is None, bad_name
+
+    # 3. Malformed or missing manifest fails closed (empty set)
+    manifest_path = directory / client_files.MANIFEST_NAME
+    saved_manifest = manifest_path.read_text(encoding="utf-8")
+    for bad_manifest in ("{not json", "[]", json.dumps({"chunks": "chunks/chunk-AbCdEf12.mjs"})):
+        manifest_path.write_text(bad_manifest, encoding="utf-8")
+        assert client_files.read_manifest_chunks(directory) == frozenset()
+        assert client_files.resolve_file(directory, valid_a) is None
+    manifest_path.unlink()
+    assert client_files.read_manifest_chunks(directory) == frozenset()
+    assert client_files.resolve_file(directory, valid_a) is None
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 4. Size limit (> MAX_FILE_BYTES) rejected for chunks, FILES entries, and manifest
+    monkeypatch.setattr(client_files, "MAX_FILE_BYTES", 32)
+    oversized_chunk = "chunks/chunk-OVERSIZE.mjs"
+    (directory / oversized_chunk).write_text("x" * 33, encoding="utf-8")
+    oversized_entry = "vehicle-sil-gui-panel.mjs"
+    (directory / oversized_entry).write_text("y" * 33, encoding="utf-8")
+    manifest_path.write_text(json.dumps({"chunks": [oversized_chunk]}), encoding="utf-8")
+    assert client_files.resolve_file(directory, oversized_chunk) is None
+    assert client_files.read_file(directory, oversized_chunk) is None
+    assert client_files.resolve_file(directory, oversized_entry) is None
+    assert client_files.read_file(directory, oversized_entry) is None
+    manifest_path.write_text(json.dumps({"chunks": [valid_a, valid_b, "chunks/chunk-PADDING1.mjs"]}), encoding="utf-8")
+    assert len(manifest_path.read_bytes()) > 32
+    assert client_files.read_manifest_chunks(directory) == frozenset()
+    assert client_files.resolve_file(directory, valid_a) is None
+    monkeypatch.undo()
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 5. Symlinks rejected for chunk files, FILES entries, chunks/ directory, and manifest
+    sym_chunk = "chunks/chunk-SYMLINK1.mjs"
+    (directory / sym_chunk).symlink_to(directory / valid_a)
+    sym_entry = "vehicle-sil-gui-panel.mjs"
+    (directory / sym_entry).unlink(missing_ok=True)
+    (directory / sym_entry).symlink_to(directory / CLIENT)
+    manifest_path.write_text(json.dumps({"chunks": [valid_a, sym_chunk]}), encoding="utf-8")
+    assert client_files.resolve_file(directory, sym_chunk) is None
+    assert client_files.read_file(directory, sym_chunk) is None
+    assert client_files.resolve_file(directory, sym_entry) is None
+    assert client_files.read_file(directory, sym_entry) is None
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "chunks").mkdir()
+    (outside / valid_a).write_text("export const leak = 1;\n", encoding="utf-8")
+    real_manifest = outside / client_files.MANIFEST_NAME
+    real_manifest.write_text(json.dumps({"chunks": [valid_a]}), encoding="utf-8")
+
+    # Symlink manifest fails closed
+    manifest_path.unlink()
+    manifest_path.symlink_to(real_manifest)
+    assert client_files.read_manifest_chunks(directory) == frozenset()
+    assert client_files.resolve_file(directory, valid_a) is None
+    manifest_path.unlink()
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # Symlink chunks directory rejected
+    import shutil
+    shutil.rmtree(chunks_dir)
+    chunks_dir.symlink_to(outside / "chunks")
+    assert client_files.resolve_file(directory, valid_a) is None
+    assert client_files.read_file(directory, valid_a) is None
