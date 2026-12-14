@@ -346,7 +346,12 @@ def compute_watch_moment(
     """(`paused`, `sim_ms`, `holding`) of a `values` message covering `plan`."""
     reads = [peer.read for peer, _ in plan]
     times = {read.now_ns for read in reads if read is not None}
-    paused = state == READY and len(times) == 1 and all(read_stands(read, epoch) for read in reads)
+    paused = (
+        state == READY
+        and any(peer.connected for peer, _ in plan)
+        and len(times) == 1
+        and all(read_stands(read, epoch) for read in reads)
+    )
     holding = paused and any(read is not None and read.holding for read in reads)
     now_ns = min(times) if times else time.now_ns if time is not None else None
     return paused, None if now_ns is None else now_ns // NS_PER_MS, holding
@@ -450,12 +455,13 @@ def build_run_snapshot_payload(
 
     if run_state == "ended":
         holding = False
-    else:
+    elif current_reads or time is not None:
         holding = (
             any(r.holding for r in current_reads)
             or (time is not None and (time.holding or (time.paused and not time.running and not time.ended)))
-            or bool(isinstance(launcher_state, dict) and launcher_state.get("holding") is True)
         )
+    else:
+        holding = bool(isinstance(launcher_state, dict) and launcher_state.get("holding") is True)
 
     out_peers: dict[str, dict] = {}
     for peer in selected:

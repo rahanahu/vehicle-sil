@@ -1705,3 +1705,88 @@ def test_variables_snapshot_projection_quarantine_trivial_standing_and_on_launch
 
     asyncio.run(scenario())
 
+
+def test_watch_with_zero_connected_peers_emits_paused_false() -> None:
+    """Watches covering zero connected peers (targeted or 'all') emit values(paused=False)."""
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
+    from vehicle_sil_gui.variables import Variables, Watch
+
+    class _ZeroConnectedSource:
+        def __init__(self, samples: dict[str, ListSample | None]) -> None:
+            self.time = TimeInfo(10_000_000, True, False, False, holding=True, time_epoch=1)
+            self.samples = samples
+
+        def start(self, _sink) -> None:
+            return None
+
+        async def read_peers(self, _timeout_s: float) -> list[PeerInfo]:
+            return []
+
+        async def read_snapshot(self, peers: list[str], _timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            return SnapshotInfo(
+                time=self.time,
+                samples={p: self.samples.get(p) for p in peers},
+                consistent=True,
+                settled=True,
+                peer_settled={p: True for p in peers},
+                peer_availability={},
+            )
+
+        async def read_operation(self, _seq: int, _timeout_s: float):
+            return None
+
+        async def wait_queued(self, _seq: int, _timeout_s: float):
+            return None
+
+        async def write(self, _writes, _at_ns, _late, _timeout_s):
+            return 1
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        # 1. Mixed cluster: targeted watch covering only disconnected peer -> paused=False
+        src_mixed = _ZeroConnectedSource({"Engine": ListSample("e1", 10_000_000, 1, [1200]), "Dropped": None})
+        v1 = Variables("r1", lambda _msgs: None)
+        v1.expect()
+        v1.connect(src_mixed)
+        v1.on_peers([
+            PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+            PeerInfo("Dropped", "d1", False, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+        ], [])
+        v1.on_time(src_mixed.time)
+        v1.on_synced()
+        await v1.refresh(force=True)
+
+        w_dropped = Watch(10, [("Dropped", "rpm")], 0.1, 0.0, lambda _w: None)
+        msg_dropped = v1.values_message(w_dropped)
+        assert msg_dropped["paused"] is False
+        assert "holding" not in msg_dropped
+
+        w_engine = Watch(11, [("Engine", "rpm")], 0.1, 0.0, lambda _w: None)
+        msg_engine = v1.values_message(w_engine)
+        assert msg_engine["paused"] is True
+        assert msg_engine.get("holding") is True
+
+        # 2. All peers disconnected: both targeted and "all" watches emit paused=False
+        src_none = _ZeroConnectedSource({"Dropped": None})
+        v2 = Variables("r2", lambda _msgs: None)
+        v2.expect()
+        v2.connect(src_none)
+        v2.on_peers([
+            PeerInfo("Dropped", "d1", False, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+        ], [])
+        v2.on_time(src_none.time)
+        v2.on_synced()
+        await v2.refresh(force=True)
+
+        for watch in (
+            Watch(12, None, 0.1, 0.0, lambda _w: None),
+            Watch(13, [("Dropped", "rpm")], 0.1, 0.0, lambda _w: None),
+        ):
+            msg = v2.values_message(watch)
+            assert msg["paused"] is False
+            assert "holding" not in msg
+
+    asyncio.run(scenario())
+

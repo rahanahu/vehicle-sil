@@ -217,6 +217,7 @@ def test_variables_state_snapshot_merge_and_watch_values() -> None:
 
     peer = variables_state._Peer("A")
     peer.incarnation = "i1"
+    peer.connected = True
     peer.types = ["integer"]
     peer.slots = [{"name": "rpm"}]
     peer.index = {"rpm": {"name": "rpm"}}

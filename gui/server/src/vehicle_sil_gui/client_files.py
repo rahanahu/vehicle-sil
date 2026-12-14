@@ -106,7 +106,7 @@ def read_manifest_chunks(client_dir: Path) -> frozenset[str]:
         return frozenset()
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return frozenset()
     if not isinstance(data, dict):
         return frozenset()

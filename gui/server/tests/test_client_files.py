@@ -327,8 +327,21 @@ def test_chunk_resolution_manifest_gate_and_security_rejections(tmp_path: Path, 
     # 3. Malformed or missing manifest fails closed (empty set)
     manifest_path = directory / client_files.MANIFEST_NAME
     saved_manifest = manifest_path.read_text(encoding="utf-8")
-    for bad_manifest in ("{not json", "[]", json.dumps({"chunks": "chunks/chunk-AbCdEf12.mjs"})):
+    for bad_manifest in (
+        "{not json",
+        "[]",
+        json.dumps({"chunks": "chunks/chunk-AbCdEf12.mjs"}),
+        ("[" * 100_000) + ("]" * 100_000),
+    ):
         manifest_path.write_text(bad_manifest, encoding="utf-8")
+        assert client_files.read_manifest_chunks(directory) == frozenset()
+        assert client_files.resolve_file(directory, valid_a) is None
+    with monkeypatch.context() as mp:
+        def _raise_recursion(_text: str) -> object:
+            raise RecursionError("nested manifest")
+
+        mp.setattr(client_files.json, "loads", _raise_recursion)
+        manifest_path.write_text(saved_manifest, encoding="utf-8")
         assert client_files.read_manifest_chunks(directory) == frozenset()
         assert client_files.resolve_file(directory, valid_a) is None
     manifest_path.unlink()

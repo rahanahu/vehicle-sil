@@ -449,12 +449,14 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
         assert "Engine" in v._awaiting_live_sample
         assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1350
 
-        # A paused refresh while disconnected (sample=None) keeps standstill and retains the latest sample.
+        # A paused refresh while disconnected (sample=None) keeps peer read standing and retains the latest sample,
+        # while the watch emits paused=False because zero connected peers remain in its plan.
         source.values["Engine"] = None
         source.time = standing(110)
         v.on_time(standing(110))
         await v.refresh()
-        assert (message(v)["paused"], message(v)["sim_ms"]) == (True, 110)
+        assert v.peers["Engine"].read is not None and v.peers["Engine"].read.standing is True
+        assert (message(v)["paused"], message(v)["sim_ms"]) == (False, 110)
         assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1350
         assert "Engine" in v._awaiting_live_sample
 

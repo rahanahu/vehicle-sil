@@ -367,6 +367,29 @@ class RunManager:
             return bool(t.paused and not t.ended)
         return False
 
+    @staticmethod
+    def _require_variables_ready(run: Run, run_id: str) -> None:
+        if run.variables.state in ("off", "connecting", "failed"):
+            raise Refused(
+                409,
+                "variables-not-ready",
+                f"variables for run {run_id!r} are not ready (state: {run.variables.state})",
+                {"state": run.variables.state},
+            )
+
+    @staticmethod
+    def _require_snapshot_peers(run: Run, run_id: str, req_peers: list[str] | None) -> None:
+        if req_peers is None:
+            return
+        for name in req_peers:
+            if name not in run.variables.peers:
+                raise Refused(
+                    400,
+                    "unknown-participant",
+                    f"no participant named {name!r} has variables in run {run_id!r}",
+                    {"peer": name},
+                )
+
     async def get_run_snapshot(self, run_id: str, raw_query: Any = None) -> dict[str, Any]:
         """Returns the authoritative variable snapshot for a paused active run or retained ended run."""
         self.not_closing()
@@ -380,22 +403,8 @@ class RunManager:
         run = self._find_run_by_id(run_id) if run_id else None
         if run is None:
             raise Refused(404, "not-found", f"no run named {run_id!r} is available")
-        if run.variables.state in ("off", "connecting", "failed"):
-            raise Refused(
-                409,
-                "variables-not-ready",
-                f"variables for run {run_id!r} are not ready (state: {run.variables.state})",
-                {"state": run.variables.state},
-            )
-        if req_peers is not None:
-            for name in req_peers:
-                if name not in run.variables.peers:
-                    raise Refused(
-                        400,
-                        "unknown-participant",
-                        f"no participant named {name!r} has variables in run {run_id!r}",
-                        {"peer": name},
-                    )
+        self._require_variables_ready(run, run_id)
+        self._require_snapshot_peers(run, run_id, req_peers)
         is_ended = run.session.state == "ended" or run.variables.state == "ended"
         if not is_ended:
             if not self._is_run_paused(run):
@@ -407,18 +416,17 @@ class RunManager:
             target_peers = set(req_peers) if req_peers is not None else None
             await run.variables.refresh(target_peers, force=True)
             self.not_closing()
-            if run.variables.state in ("off", "connecting", "failed"):
-                raise Refused(
-                    409,
-                    "variables-not-ready",
-                    f"variables for run {run_id!r} are not ready (state: {run.variables.state})",
-                    {"state": run.variables.state},
-                )
-            is_ended = run.session.state == "ended" or run.variables.state == "ended"
+            self._require_variables_ready(run, run_id)
+            self._require_snapshot_peers(run, run_id, req_peers)
+            snap_time = run.variables._last_snapshot_time
+            is_ended = (
+                run.session.state == "ended"
+                or run.variables.state == "ended"
+                or (snap_time is not None and snap_time.ended)
+            )
             if not is_ended:
-                snap_time = run.variables._last_snapshot_time
                 if not self._is_run_paused(run) or (
-                    snap_time is not None and not snap_time.paused and not snap_time.ended
+                    snap_time is not None and not snap_time.paused
                 ):
                     raise Refused(
                         409,
