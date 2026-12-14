@@ -186,6 +186,7 @@ class Variables:
         self._ready_timer: asyncio.TimerHandle | None = None
         self._availability_timer: asyncio.TimerHandle | None = None
         self._availability_changed: set[str] = set()  # peers whose availability is not told yet
+        self._availability_gen: dict[str, int] = {}  # incremented on Watch on_availability to guard in-flight final reads
         # The latest availability the source told of each peer, with its incarnation, also of an incarnation that
         # is not the peer's here now (a peer not taken yet, or a list that arrived late): when the peer comes to that
         # incarnation, it starts from these states instead of the declared ones, which the source does not tell again.
@@ -421,6 +422,20 @@ class Variables:
             return
         before = peer.availability()
         peer.states = list(states)
+        self._availability_gen[name] = self._availability_gen.get(name, 0) + 1
+        if self._final_snapshot is not None and name in self._final_snapshot.peer_availability:
+            updated_av = {k: v for k, v in self._final_snapshot.peer_availability.items() if k != name}
+            self._final_snapshot = MergedSnapshot(
+                time=self._final_snapshot.time,
+                samples=self._final_snapshot.samples,
+                consistent=self._final_snapshot.consistent,
+                standing=self._final_snapshot.standing,
+                peer_settled=self._final_snapshot.peer_settled,
+                peer_availability=updated_av,
+                peer_incarnation=self._final_snapshot.peer_incarnation,
+                latest_time=self._final_snapshot.latest_time,
+                all_ended=self._final_snapshot.all_ended,
+            )
         if peer.availability() == before:  # sent again, unchanged
             return
         show_peer_availability(peer)
@@ -452,7 +467,7 @@ class Variables:
         return peer
 
     # ---- reading from the source. Live WS reads go through refresh() (serialized by _reading); HTTP APIs
-    # (GET /snapshot, StepCoordinator) go through read_snapshot_for_api() without acquiring _reading.
+    # go through read_snapshot_for_api() without acquiring _reading.
 
     def _clear_settle_quarantine(self) -> None:
         self._settle_key = None
@@ -514,6 +529,7 @@ class Variables:
             peer_availability=merged.peer_availability,
             peer_incarnation=merged_incarnations,
             latest_time=merged.latest_time,
+            all_ended=merged.all_ended,
         )
 
     @staticmethod
@@ -533,7 +549,7 @@ class Variables:
         *,
         settle: bool = True,
     ) -> MergedSnapshot | None:
-        """Reads an authoritative snapshot directly from the source for HTTP APIs (`GET /snapshot`, `StepCoordinator`).
+        """Reads an authoritative snapshot directly from the source for HTTP APIs.
 
         Never acquires `self._reading` and never mutates live WS display caches (`_last`, `peer.read`, `peer.sample`,
         `peer.states`, `_epoch`, `_news`, `_read_failures`, `_too_large`, `_awaiting_live_sample`). Only updates the
@@ -556,6 +572,13 @@ class Variables:
         merged, _ = await self._read_chunks(source, names, settle=settle, strict=True)
         assert merged is not None
         merged = self._fill_missing_incarnations(merged, read_incarnations)
+        watch_ahead = (
+            self.time is not None
+            and (
+                self.time.ended
+                or (self.time.time_epoch, self.time.now_ns) > (merged.time.time_epoch, merged.time.now_ns)
+            )
+        )
         if (
             not self._closed
             and self.source is source
@@ -563,6 +586,7 @@ class Variables:
             and merged.consistent
             and merged.time.paused
             and not merged.time.ended
+            and not watch_ahead
             and (
                 epoch == self._epoch
                 or self._settle_key == (merged.time.now_ns, merged.time.time_epoch)
@@ -596,6 +620,7 @@ class Variables:
             epoch = self._epoch
             live_sample_gen = self._live_sample_gen
             read_incarnations = {p.name: p.incarnation for p in peers}
+            read_av_gens = {p.name: self._availability_gen.get(p.name, 0) for p in peers}
             try:
                 merged, error = await self._read(source, list(read_incarnations))
             except Exception:  # a source that breaks its word (SourceError only): not the end of reading
@@ -605,8 +630,28 @@ class Variables:
                 return None
             if merged is not None:
                 merged = self._fill_missing_incarnations(merged, read_incarnations)
-                if merged.time.ended:
-                    self._final_snapshot = merged
+                full_read = names is None
+                if full_read and merged.time.ended:
+                    fresh_av = {
+                        name: av_map
+                        for name, av_map in merged.peer_availability.items()
+                        if self._availability_gen.get(name, 0) == read_av_gens.get(name, 0)
+                    }
+                    self._final_snapshot = (
+                        merged
+                        if fresh_av == merged.peer_availability
+                        else MergedSnapshot(
+                            time=merged.time,
+                            samples=merged.samples,
+                            consistent=merged.consistent,
+                            standing=merged.standing,
+                            peer_settled=merged.peer_settled,
+                            peer_availability=fresh_av,
+                            peer_incarnation=merged.peer_incarnation,
+                            latest_time=merged.latest_time,
+                            all_ended=merged.all_ended,
+                        )
+                    )
                 # A standstill that was called over while this was read (a command, news of the time) is not
                 # called standing by an answer that may be from before that.
                 epoch_ok = epoch == self._epoch
@@ -619,6 +664,7 @@ class Variables:
                     peer_incarnation=merged.peer_incarnation,
                     live_sample_gen=live_sample_gen,
                     epoch_ok=epoch_ok,
+                    mark_ended=full_read,
                 )
             self._count_read(merged is not None, error)
             return merged
@@ -722,6 +768,7 @@ class Variables:
         peer_incarnation: dict[str, str] | None = None,
         live_sample_gen: int | None = None,
         epoch_ok: bool = True,
+        mark_ended: bool = True,
     ) -> None:
         raw_holding = _time_is_holding(time)
         superseded_by_watch = (
@@ -759,7 +806,7 @@ class Variables:
         if (consistent_ok, time.now_ns, holding, time.time_epoch) != self._last:
             self._last = (consistent_ok, time.now_ns, holding, time.time_epoch)
             self._epoch += 1  # it moved, or stands elsewhere: what was read standing before is not "now" any more
-        if time.ended:
+        if time.ended and mark_ended:
             self._last_read_ended = True
         if consistent_ok and time.paused and not time.ended:
             self._record_settle_quarantine(
@@ -869,10 +916,10 @@ class Variables:
                     self._tell_availability()
                 if self.peers and not self._last_read_ended:
                     self._news = True
-                    merged = await self.refresh(force=True)
-                    if merged is not None:
-                        self._final_snapshot = merged
+                    await self.refresh(force=True)
         finally:
+            if self._last_read is asyncio.current_task() and not self._last_read_ended:
+                self._last_read = None
             if self._lost_at_end and not self._closed and not self._closing:
                 self._lost_at_end = False
                 self._finish_ended_on_lost()
@@ -916,10 +963,15 @@ class Variables:
                 self._epoch += 1
         elif time.ended or not time.paused:
             self._epoch += 1
-        if not time.paused or time.ended or (
-            self._settle_key is not None and (time.now_ns, time.time_epoch) != self._settle_key
-        ):
-            self._clear_settle_quarantine()
+        if self._settle_key is not None:
+            sk_ns, sk_epoch = self._settle_key
+            if time.ended:
+                self._clear_settle_quarantine()
+            elif not time.paused:
+                if (time.time_epoch, time.now_ns) >= (sk_epoch, sk_ns):
+                    self._clear_settle_quarantine()
+            elif (time.time_epoch, time.now_ns) > (sk_epoch, sk_ns):
+                self._clear_settle_quarantine()
         if time.ended:
             self.read_last()
         elif time.paused and self.state == READY and not self._closed and self._on_wake is not None:
@@ -936,8 +988,18 @@ class Variables:
         """Synchronously reflects a launcher `state` event so consecutive pause stops never skip on `STANDING_READ_S`."""
         if self._closed or self.state == ENDED:
             return
+        if time_epoch is not None:
+            known_epochs = [
+                e for e in (
+                    self._last[3] if self._last is not None else None,
+                    self._settle_key[1] if self._settle_key is not None else None,
+                    self.time.time_epoch if self.time is not None else None,
+                )
+                if e is not None
+            ]
+            if known_epochs and time_epoch < max(known_epochs):
+                return
         if paused and (paused_at_ms is not None or paused_at_ns is not None):
-            target_ns = paused_at_ns if paused_at_ns is not None else paused_at_ms * NS_PER_MS
             if self._last is not None:
                 _, last_now_ns, last_holding, last_time_epoch = self._last
                 advanced = (
@@ -952,11 +1014,15 @@ class Variables:
                     self._clear_settle_quarantine()
             else:
                 self._epoch += 1
-            if self._settle_key is not None and (
-                target_ns != self._settle_key[0]
-                or (time_epoch is not None and time_epoch != self._settle_key[1])
-            ):
-                self._clear_settle_quarantine()
+            if self._settle_key is not None:
+                sk_ns, sk_epoch = self._settle_key
+                epoch_advanced = time_epoch is not None and time_epoch > sk_epoch
+                time_advanced = (
+                    (paused_at_ns is not None and paused_at_ns > sk_ns)
+                    or (paused_at_ns is None and paused_at_ms is not None and paused_at_ms > sk_ns // NS_PER_MS)
+                )
+                if epoch_advanced or time_advanced:
+                    self._clear_settle_quarantine()
             self._news = True
             if self.state == READY and self._on_wake is not None:
                 self._on_wake()

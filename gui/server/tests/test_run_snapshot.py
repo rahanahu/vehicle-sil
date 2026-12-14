@@ -1380,3 +1380,193 @@ def test_run_snapshot_mid_read_disconnect_and_end_transitions() -> None:
             assert body_end["run_state"] == "ended"
 
     asyncio.run(scenario())
+
+
+def test_run_snapshot_split_mixed_ended_same_time_epoch_returns_409_and_uses_final_snapshot() -> None:
+    """Mixed ended=True/False chunks at identical (now_ns, time_epoch) return 409 snapshot-inconsistent (never torn 200)."""
+
+    class _MixedEndedSource(_SnapshotSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.chunk_replies: dict[tuple[str, ...], SnapshotInfo] = {}
+            self.engine_entered = asyncio.Event()
+            self.release_engine = asyncio.Event()
+            self.release_engine.set()
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            self.calls.append((list(peers), settle))
+            key = tuple(peers)
+            reply = self.chunk_replies.get(key)
+            if key == ("Engine",) and reply is not None:
+                self.engine_entered.set()
+                await self.release_engine.wait()
+            if reply is not None:
+                return reply
+            return await super().read_snapshot(peers, timeout_s, settle=settle)
+
+    async def scenario() -> None:
+        sources: list[_MixedEndedSource] = []
+
+        def make_source(_addr: str, _tok: str) -> _MixedEndedSource:
+            src = _MixedEndedSource()
+            sources.append(src)
+            return src
+
+        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
+            assert st == 200
+            run_id = started["run_id"]
+            fake_run = env.runtime.runs[-1]
+            await fake_run.started.wait()
+            fake_run.emit("control_server", address="127.0.0.1:50069", tls=False, credentials="")
+            src = sources[0]
+            assert src.sink is not None
+            schema = [{"name": "rpm", "type": "integer", "role": "output"}]
+            src.sink.on_peers([
+                PeerInfo("Engine", "e1", True, schema, virtual_time=True),
+                PeerInfo("Stuck", "s1", True, schema, virtual_time=True),
+            ], [])
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=1)
+            src.consistent = True
+            src.samples = {"Engine": ListSample("e1", 10 * MS, 1, [1000]), "Stuck": ListSample("s1", 0, 1, [100])}
+            src.peer_settled = {"Engine": True, "Stuck": False}
+            src.sink.on_time(src.time)
+            src.sink.on_synced()
+            _emit_state(fake_run, rev=1, paused=True, paused_at_ms=10, holding=False, time_epoch=1)
+
+            # Quarantine Stuck after MAX_SETTLE_ATTEMPTS so subsequent reads split Engine(settle=True) + Stuck(settle=False).
+            for _ in range(MAX_SETTLE_ATTEMPTS):
+                c, _ = await env.client.get(f"api/runs/{run_id}/snapshot")
+                assert c == 200
+
+            # 1. Active run: Engine chunk returns ended=True at (10ms, e1) while Stuck chunk returns ended=False at (10ms, e1)
+            #    -> MUST return 409 snapshot-inconsistent (never torn 200 ended!).
+            src.chunk_replies = {
+                ("Engine",): SnapshotInfo(
+                    time=TimeInfo(10 * MS, True, False, True, holding=False, time_epoch=1),
+                    samples={"Engine": ListSample("e1", 10 * MS, 2, [2000])},
+                    consistent=False,
+                    settled=False,
+                    peer_settled={"Engine": False},
+                    peer_incarnation={"Engine": "e1"},
+                ),
+                ("Stuck",): SnapshotInfo(
+                    time=TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=1),
+                    samples={"Stuck": ListSample("s1", 0, 1, [100])},
+                    consistent=True,
+                    settled=False,
+                    peer_settled={"Stuck": False},
+                    peer_incarnation={"Stuck": "s1"},
+                ),
+            }
+            code_mix, err_mix = await env.client.get(f"api/runs/{run_id}/snapshot")
+            assert code_mix == 409 and err_mix["error"]["code"] == "snapshot-inconsistent", (code_mix, err_mix)
+
+            # 2. If the session finishes mid-RPC while split chunks return mixed ended=True/False,
+            #    GET /snapshot must serve the authoritative _final_snapshot (Stuck=999), not the torn pre-end chunk (Stuck=100).
+            #    Capture torn Engine reply before blocking on release_engine; close()'s full-peer read gets final 20ms values.
+            src.engine_entered.clear()
+            src.release_engine.clear()
+            req_mid = asyncio.create_task(env.client.get(f"api/runs/{run_id}/snapshot"))
+            await src.engine_entered.wait()
+
+            # Switch source to final ended state for close()'s full-peer read (Engine + Stuck), while req_mid's in-flight
+            # Engine call already captured its torn ended=True(10ms) reply and Stuck already returned ended=False(10ms, 100).
+            src.chunk_replies = {}
+            src.time = TimeInfo(20 * MS, False, False, True, holding=False, time_epoch=2)
+            src.consistent = False
+            src.samples = {"Engine": ListSample("e1", 20 * MS, 3, [2500]), "Stuck": ListSample("s1", 20 * MS, 2, [999])}
+            src.peer_settled = {"Engine": False, "Stuck": False}
+            fake_run.emit("phase", run=run_id, phase="stopping")
+            fake_run.emit(
+                "result",
+                run=run_id,
+                result={"vehicle_sil_run": 3, "result": "passed", "ok": True, "end": "completed"},
+                launcher_ends=True,
+                status={},
+            )
+            await fake_run.finish()
+            src.release_engine.set()
+
+            code_mid, body_mid = await req_mid
+            assert code_mid == 200, body_mid
+            assert body_mid["run_state"] == "ended"
+            assert body_mid["sim_ms"] == 20
+            assert body_mid["peers"]["Stuck"]["values"] == {"rpm": 999}
+
+    asyncio.run(scenario())
+
+
+def test_run_snapshot_stopping_non_ended_read_last_does_not_freeze_stale_ended_snapshot() -> None:
+    """Non-ended read_last() at phase='stopping' must not freeze _final_snapshot or hide later final values/Watch availability."""
+
+    async def scenario() -> None:
+        sources: list[_SnapshotSource] = []
+
+        def make_source(_addr: str, _tok: str) -> _SnapshotSource:
+            src = _SnapshotSource()
+            sources.append(src)
+            return src
+
+        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
+            assert st == 200
+            run_id = started["run_id"]
+            fake_run = env.runtime.runs[-1]
+            await fake_run.started.wait()
+            fake_run.emit("control_server", address="127.0.0.1:50070", tls=False, credentials="")
+            src = sources[0]
+            assert src.sink is not None
+            schema = [{"name": "rpm", "type": "integer", "role": "output", "availability": "active"}]
+            src.sink.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=1)
+            src.consistent = True
+            src.samples = {"Engine": ListSample("e1", 10 * MS, 1, [1000])}
+            src.peer_settled = {"Engine": True}
+            src.peer_availability = {"Engine": {"rpm": "active"}}
+            src.sink.on_time(src.time)
+            src.sink.on_synced()
+
+            # 1. phase='stopping' triggers read_last() while Control Server is still at (10ms, ended=False).
+            fake_run.emit("phase", run=run_id, phase="stopping")
+            assert env.server.runs.current is not None
+            v = env.server.runs.current.variables
+            assert v._last_read is not None
+            await v._last_read
+            assert v._final_snapshot is None
+            assert v._last_read_ended is False
+            assert v._last_read is None
+
+            # 2. Final step 20ms completes and Watch delivers on_samples and on_time(ended=True).
+            src.time = TimeInfo(20 * MS, False, False, True, holding=False, time_epoch=2)
+            src.consistent = False
+            src.samples = {"Engine": ListSample("e1", 20 * MS, 2, [2000])}
+            src.peer_availability = {"Engine": {"rpm": "active"}}  # snapshot still saw active before Watch update
+            src.sink.on_samples({"Engine": ListSample("e1", 20 * MS, 2, [2000])})
+            src.sink.on_time(src.time)
+            assert v._last_read is not None
+            await v._last_read
+            assert v._final_snapshot is not None
+            # Watch delivers newer availability ("inactive") AFTER final read succeeded and before close().
+            src.sink.on_availability("Engine", "e1", ["inactive"])
+
+            fake_run.emit(
+                "result",
+                run=run_id,
+                result={"vehicle_sil_run": 3, "result": "passed", "ok": True, "end": "completed"},
+                launcher_ends=True,
+                status={},
+            )
+            await fake_run.finish()
+
+            src.calls.clear()
+            code, ended = await env.client.get(f"api/runs/{run_id}/snapshot")
+            assert code == 200, ended
+            assert src.calls == []
+            assert ended["run_state"] == "ended"
+            assert (ended["sim_ms"], ended["time_epoch"]) == (20, 2)
+            assert ended["peers"]["Engine"]["sample_ms"] == 20
+            assert ended["peers"]["Engine"]["values"] == {"rpm": 2000}
+            assert ended["peers"]["Engine"]["availability"] == {"rpm": "inactive"}
+
+    asyncio.run(scenario())

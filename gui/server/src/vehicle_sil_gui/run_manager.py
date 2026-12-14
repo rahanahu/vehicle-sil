@@ -434,7 +434,7 @@ class RunManager:
         self._require_variables_ready(run, run_id)
         self._require_snapshot_peers(run, run_id, req_peers)
         latest = snapshot.latest_time or snapshot.time
-        all_ended = snapshot.time.ended and latest.ended
+        all_ended = snapshot.all_ended if snapshot.latest_time is not None else snapshot.time.ended
         if run.session.state == "ended" or run.variables.state == "ended":
             return run.variables.snapshot_payload(
                 instance=self.instance,

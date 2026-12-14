@@ -2526,3 +2526,148 @@ def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is
 
     asyncio.run(scenario())
 
+
+def test_variables_quarantine_monotonicity_and_partial_watch_end_read() -> None:
+    """Covers quarantine monotonicity against stale notifications/Watch jumps, stale paused=False, and partial-watch end reads."""
+    from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
+    from vehicle_sil_gui.variables import MAX_SETTLE_ATTEMPTS, Variables, Watch
+
+    class _Src:
+        def __init__(self) -> None:
+            self.time = TimeInfo(20_500_000, True, True, False, holding=False, time_epoch=2)
+            self.consistent = True
+            self.samples: dict[str, ListSample | None] = {
+                "Engine": ListSample("e1", 20_500_000, 2, [2000]),
+                "Stuck": ListSample("s1", 0, 1, [100]),
+            }
+            self.peer_settled = {"Engine": True, "Stuck": False}
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.release.set()
+
+        def start(self, _sink) -> None:
+            return None
+
+        async def read_peers(self, _timeout: float) -> list[PeerInfo]:
+            return []
+
+        async def read_snapshot(self, peers: list[str], _timeout: float, *, settle: bool = True) -> SnapshotInfo:
+            self.entered.set()
+            await self.release.wait()
+            return SnapshotInfo(
+                time=self.time,
+                samples={p: self.samples.get(p) for p in peers},
+                consistent=self.consistent,
+                settled=self.consistent and all(self.peer_settled.get(p, True) for p in peers),
+                peer_settled={p: self.peer_settled.get(p, True) for p in peers},
+                peer_incarnation={
+                    p: self.samples[p].incarnation
+                    for p in peers
+                    if self.samples.get(p) is not None
+                },
+            )
+
+        async def close(self) -> None:
+            return None
+
+    schema = [{"name": "rpm", "type": "integer", "role": "output"}]
+
+    async def scenario() -> None:
+        src = _Src()
+        v = Variables("run-mono-quarantine", lambda _m: None)
+        v.expect()
+        v.connect(src)
+        v.on_peers([
+            PeerInfo("Engine", "e1", True, schema, virtual_time=True),
+            PeerInfo("Stuck", "s1", True, schema, virtual_time=True),
+        ], [])
+        v.on_synced()
+
+        # Quarantine Stuck at sub-ms (20.5ms, e2) via read_snapshot_for_api().
+        for _ in range(MAX_SETTLE_ATTEMPTS):
+            await v.read_snapshot_for_api()
+        assert v._settle_key == (20_500_000, 2)
+        assert "Stuck" in v._quarantined_peers
+
+        # 4a. Stale on_launcher_state(10ms, e1) must NOT wipe quarantine.
+        v.on_launcher_state(paused=True, paused_at_ms=10, paused_at_ns=10_000_000, holding=False, time_epoch=1)
+        assert v._settle_key == (20_500_000, 2) and "Stuck" in v._quarantined_peers
+
+        # 4b. Legacy ms-only on_launcher_state(20ms, paused_at_ns=None) must NOT wipe sub-ms (20.5ms, e2) quarantine.
+        v.on_launcher_state(paused=True, paused_at_ms=20, paused_at_ns=None, holding=False, time_epoch=None)
+        assert v._settle_key == (20_500_000, 2) and "Stuck" in v._quarantined_peers
+
+        # 4c. Delayed Watch on_time(10ms, e1) (paused=True or paused=False) must NOT wipe (20.5ms, e2) quarantine.
+        v.on_time(TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1))
+        assert v._settle_key == (20_500_000, 2) and "Stuck" in v._quarantined_peers
+        v.on_time(TimeInfo(10_000_000, False, True, False, holding=False, time_epoch=1))
+        assert v._settle_key == (20_500_000, 2) and "Stuck" in v._quarantined_peers
+
+        # 4e. Delayed on_launcher_state(paused=False, e1) must NOT unsettle WS standing at (20.5ms, e2).
+        src.peer_settled = {"Engine": True, "Stuck": True}
+        assert await v.refresh(force=True) is not None
+        w = Watch(1, None, 0.05, 0.0, lambda _: None)
+        assert v.values_message(w)["paused"] is True
+        v.on_launcher_state(paused=False, paused_at_ms=None, paused_at_ns=None, holding=False, time_epoch=1)
+        assert v.values_message(w)["paused"] is True
+        assert v._last == (True, 20_500_000, False, 2)
+
+        # 4d. With _last=None, stale concurrent (10ms, e1) API reads completing after Watch jumped to (20ms, e2)
+        #     must NOT rewind _settle_key or quarantine Stuck for the new stop point.
+        v2 = Variables("run-watch-jump-q", lambda _m: None)
+        src2 = _Src()
+        src2.time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
+        src2.peer_settled = {"Engine": True, "Stuck": False}
+        v2.expect()
+        v2.connect(src2)
+        v2.on_peers([
+            PeerInfo("Engine", "e1", True, schema, virtual_time=True),
+            PeerInfo("Stuck", "s1", True, schema, virtual_time=True),
+        ], [])
+        v2.on_synced()
+        v2.unsettle()
+        assert v2._last is None
+
+        src2.entered.clear()
+        src2.release.clear()
+        tasks = [asyncio.create_task(v2.read_snapshot_for_api()) for _ in range(MAX_SETTLE_ATTEMPTS)]
+        await src2.entered.wait()
+        await asyncio.sleep(0)
+        # Watch jumps directly to (20ms, paused=True, e2) while stale (10ms, e1) API reads are in flight.
+        v2.on_time(TimeInfo(20_000_000, True, True, False, holding=False, time_epoch=2))
+        src2.release.set()
+        await asyncio.gather(*tasks)
+        assert v2._settle_key is None
+        assert "Stuck" not in v2._quarantined_peers
+
+        # 3a. Partial WS watch refresh({"Engine"}) observing ended=True must NOT set _last_read_ended or freeze
+        #     partial _final_snapshot; subsequent close() reads all peers including unwatched Dashboard.
+        v3 = Variables("run-partial-watch-end", lambda _m: None)
+        src3 = _Src()
+        src3.time = TimeInfo(30_000_000, False, False, True, holding=False, time_epoch=3)
+        src3.consistent = False
+        src3.samples = {
+            "Engine": ListSample("e1", 30_000_000, 3, [3000]),
+            "Dashboard": ListSample("d1", 30_000_000, 3, [300]),
+        }
+        src3.peer_settled = {"Engine": False, "Dashboard": False}
+        v3.expect()
+        v3.connect(src3)
+        v3.on_peers([
+            PeerInfo("Engine", "e1", True, schema, virtual_time=True),
+            PeerInfo("Dashboard", "d1", True, schema, virtual_time=True),
+        ], [])
+        v3.on_synced()
+
+        await v3.refresh({"Engine"}, force=True)
+        assert v3._last_read_ended is False
+        assert v3._final_snapshot is None
+
+        v3.on_time(src3.time)
+        await v3.close()
+        ended_snap = v3.snapshot_payload(instance="inst-1", run_state="ended")
+        assert ended_snap["peers"]["Engine"]["values"] == {"rpm": 3000}
+        assert ended_snap["peers"]["Dashboard"]["values"] == {"rpm": 300}
+
+    asyncio.run(scenario())
+

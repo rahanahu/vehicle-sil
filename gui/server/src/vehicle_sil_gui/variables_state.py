@@ -285,6 +285,11 @@ class MergedSnapshot:
     peer_availability: dict[str, dict[str, str]]
     peer_incarnation: dict[str, str] = field(default_factory=dict)
     latest_time: TimeInfo | None = None
+    all_ended: bool = False
+
+
+def _snapshot_time_order(t: TimeInfo) -> tuple[int, int, int, int, int]:
+    return (t.time_epoch, t.now_ns, int(t.ended), int(not t.holding), int(not t.paused))
 
 
 def merge_snapshot_reads_detailed(good: list[SnapshotInfo]) -> MergedSnapshot:
@@ -292,8 +297,8 @@ def merge_snapshot_reads_detailed(good: list[SnapshotInfo]) -> MergedSnapshot:
     peer_settled: dict[str, bool] = {}
     peer_availability: dict[str, dict[str, str]] = {}
     peer_incarnation: dict[str, str] = {}
-    earliest = min((a.time for a in good), key=lambda t: (t.now_ns, t.time_epoch))
-    latest = max((a.time for a in good), key=lambda t: (t.time_epoch, t.now_ns, int(t.ended), int(not t.paused)))
+    earliest = min((a.time for a in good), key=_snapshot_time_order)
+    latest = max((a.time for a in good), key=_snapshot_time_order)
     consistent = all(
         a.consistent
         and a.time.now_ns == earliest.now_ns
@@ -301,6 +306,12 @@ def merge_snapshot_reads_detailed(good: list[SnapshotInfo]) -> MergedSnapshot:
         and a.time.running == earliest.running
         and a.time.ended == earliest.ended
         and a.time.holding == earliest.holding
+        and a.time.time_epoch == earliest.time_epoch
+        for a in good
+    )
+    all_ended = all(
+        a.time.ended
+        and a.time.now_ns == earliest.now_ns
         and a.time.time_epoch == earliest.time_epoch
         for a in good
     )
@@ -331,6 +342,7 @@ def merge_snapshot_reads_detailed(good: list[SnapshotInfo]) -> MergedSnapshot:
         peer_availability=peer_availability,
         peer_incarnation=peer_incarnation,
         latest_time=latest,
+        all_ended=all_ended,
     )
 
 
