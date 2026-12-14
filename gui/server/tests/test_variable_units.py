@@ -184,7 +184,10 @@ def test_paused_is_what_one_read_says_of_the_time_and_the_values(monkeypatch) ->
         v, source, _ = make()
         v.on_time(running(90))
         v.on_synced()
-        assert message(v) == {"type": "values", "watch_id": 1, "run_id": "7", "sim_ms": 90, "paused": False, "peers": {}}
+        assert message(v) == {
+            "type": "values", "watch_id": 1, "run_id": "7",
+            "sim_ms": None, "sim_ns": None, "time_epoch": None, "paused": False, "peers": {},
+        }
         # While it runs: the values with the time they were read with (they are not older than it).
         source.time, source.values["Engine"] = running(80), sample(80, 8, rpm=80)
         await v.refresh({"Engine"})
@@ -264,7 +267,9 @@ def test_peers_read_by_different_calls_are_paused_together_only_at_one_time(monk
         source.values = {"Engine": sample(90, 9), "Body": body(90, 9)}
         await v.refresh({"Engine"})
         assert message(v, engine)["paused"] is True
-        assert (message(v, both)["paused"], message(v, both)["sim_ms"]) == (False, 100)  # Body was never read
+        assert (message(v, both)["paused"], message(v, both)["sim_ms"], message(v, both)["sim_ns"], message(v, both)["time_epoch"]) == (
+            False, None, None, None
+        )  # Body was never read -> unconfirmed
         await v.refresh({"Body"})
         # Each was read standing at 100, by its own call: every step before 100 is in both.
         assert (message(v, both)["paused"], message(v, both)["sim_ms"]) == (True, 100)
@@ -275,7 +280,9 @@ def test_peers_read_by_different_calls_are_paused_together_only_at_one_time(monk
         await v.refresh({"Engine"})
         assert (message(v, engine)["paused"], message(v, engine)["sim_ms"]) == (True, 110)
         m = message(v, both)
-        assert (m["paused"], m["sim_ms"], m["peers"]["Body"]["sample_ms"]) == (False, 100, 90)
+        assert (m["paused"], m["sim_ms"], m["sim_ns"], m["time_epoch"], m["peers"]["Body"]["sample_ms"]) == (
+            False, None, None, None, 90
+        )
         assert message(v, [("Body", "throttle")])["paused"] is False  # read at 100, and it does not stand there now
         del source.reads[:]
         await v.refresh({"Body"})  # not put off, although the engine was read just now
@@ -1562,6 +1569,8 @@ def test_pre_start_hold_values_sets_holding_flag_and_post_step0_omits_it() -> No
             "watch_id": 1,
             "run_id": "run-hold",
             "sim_ms": 0,
+            "sim_ns": 0,
+            "time_epoch": 0,
             "paused": True,
             "holding": True,
             "peers": {},

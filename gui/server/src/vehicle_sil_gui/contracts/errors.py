@@ -59,6 +59,7 @@ class ErrorCode(StrEnum):
     NOT_RUNNING = ("not-running", 409)
     NOT_PAUSED = ("not-paused", 409)
     SNAPSHOT_INCONSISTENT = ("snapshot-inconsistent", 409)
+    SNAPSHOT_UNAVAILABLE = ("snapshot-unavailable", 409)
     STEP_IN_PROGRESS = ("step-in-progress", 409)
     INTERRUPTED = ("interrupted", 409)
     LAUNCHER_UNSUPPORTED = ("launcher-unsupported", 409)

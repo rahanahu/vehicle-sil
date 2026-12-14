@@ -179,7 +179,10 @@ def _validate_run_state(rs: object, *, envelope: bool = False) -> None:
     assert rs["phase"] in _RUN_PHASES, rs
     assert isinstance(rs["paused"], bool), rs
     assert rs["paused_at_ms"] is None or type(rs["paused_at_ms"]) is int, rs
-    assert rs["paused_at_ns"] is None or type(rs["paused_at_ns"]) is int, rs
+    if rs["paused_at_ms"] is None:
+        assert rs["paused_at_ns"] is None, rs
+    else:
+        assert type(rs["paused_at_ns"]) is int, rs
     assert type(rs["time_epoch"]) is int and rs["time_epoch"] >= 0, rs
     assert isinstance(rs["holding"], bool), rs
     speed = rs["speed"]

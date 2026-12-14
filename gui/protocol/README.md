@@ -92,7 +92,7 @@ Every `api/` request has these conditions:
 | `POST api/time` `{command, ms, at_ms, value, id, run_id, instance}` | `{run_id, command}` (the command sent to the launcher, with its `id` if given) | `time.json` |
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | `{run_id, operation}` once every target ECU has queued or settled the operation (final outcome arrives as `operation` over WebSocket) | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}` (`session` is `null` if none; `allowed` as in "What the server accepts (`allowed`)" below; `timelines` is the list of retained `RetainedTimelineSummary` entries, oldest first) | `session-*.json` |
-| `GET api/runs/<run_id>/snapshot` (optional `?instance=<id>&peer=<name>`) | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: authoritative variable snapshot for a paused active run (`409 not-paused` while running, `409 snapshot-inconsistent` on mid-read time/epoch transition, `502 snapshot-failed` / `504 snapshot-timeout` on Control Server RPC failure) or retained cache of the most recently ended run (zero gRPC calls) | — |
+| `GET api/runs/<run_id>/snapshot` (optional `?instance=<id>&peer=<name>`) | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: authoritative variable snapshot for a paused active run (`409 not-paused` while running, `409 snapshot-inconsistent` on mid-read time/epoch/schema transition, `502 snapshot-failed` / `504 snapshot-timeout` on Control Server RPC or availability projection failure) or frozen final snapshot of the most recently ended run (zero gRPC calls; `409 snapshot-unavailable` when no complete final snapshot was captured) | — |
 | `POST api/runs/<run_id>/step-and-read` `{instance, step_ms?, run_until_ms?, writes?, at_ms?, late?, read?, staged_operation_seq?, timeout_ms?}` | `{status, instance, run_id, time_epoch, all_writes_applied, time, writes, readings, staged_writes, operation, error}`: single-round-trip coordinated write, `if_time_epoch`-guarded time advance, pause settlement, snapshot read, and write-outcome reconciliation (`time` has exact 6 keys `{from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold}`; non-queued single-slot exclusion rejects conflicting mutations with `409 step-in-progress` and `detail.mutated: false`) | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: prepares a persistent launcher when eligible (`runtime` updates arrive over WebSocket) | — |
 | `GET api/dashboard?file=<configuration file>` | The dashboard file next to the configuration file: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
@@ -283,7 +283,8 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 422 | `check-failed` | `api/run`: the check of what the run is made of did not pass, so no run was started (`detail` holds `{result, findings}`; "Check and start" above). Example: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`, `api/write`: no run is running |
 | 409 | `not-paused` | `GET api/runs/<run_id>/snapshot`, `POST api/runs/<run_id>/step-and-read`: the target active run is currently running; pause it first |
-| 409 | `snapshot-inconsistent` | `GET api/runs/<run_id>/snapshot`: simulation time, epoch, or run state changed while reading the snapshot; retry at a stable pause point |
+| 409 | `snapshot-inconsistent` | `GET api/runs/<run_id>/snapshot`: simulation time, epoch, run state, or peer schema/incarnation changed while reading the snapshot; retry at a stable pause point |
+| 409 | `snapshot-unavailable` | `GET api/runs/<run_id>/snapshot`: the run has ended and no complete final snapshot could be frozen before close (zero gRPC calls are issued after run end) |
 | 409 | `step-in-progress` | `POST api/runs/<run_id>/step-and-read`, `POST api/write`, and `POST api/time` (`step`, `run_until`, `resume`): another `step-and-read` operation is in progress on this run (non-queued immediate refusal, `detail.mutated: false`) |
 | 409 | `interrupted` | `POST api/runs/<run_id>/step-and-read`: the coordinated step was interrupted by `pause`, `stop`, `forceStop`, run end, or an external `time_epoch` change (`detail` carries `StepAndReadErrorDetail` with `mutated`, `reason`, `operation`, and `phase`) |
 | 409 | `launcher-unsupported` | Reserved in the error code schema for launcher capability mismatches (same-version launchers support all standard `api/check` and `api/run` options) |
@@ -387,7 +388,7 @@ After authentication, a screen can send variable `watch` and `unwatch` messages 
 | `dropped` | `{run_id, reason, log, at_least, events}`. Counts of what was not sent to this screen (outside `stream_seq`) | `ws-dropped.json`, `ws-slow-client.json` |
 | `resync` | `{reason, message}`. The screen receives too slowly, and even notifications that must not be dropped overflowed. Right after this, the server sends everything again from `hello` | `ws-resync.json` |
 | `variables` | `{stream_seq, run_id, variables}`. The state or list of that run's variable feature (same shape as `variables` in the summary) | `ws-variables.json`, `ws-variables-failed.json` |
-| `values` | `{watch_id, run_id, sim_ms, paused, peers}`. The last values of the watched variables ("ECU variables" below; outside `stream_seq`) | `ws-variables.json` |
+| `values` | `{watch_id, run_id, sim_ms, sim_ns, time_epoch, paused, holding?, peers}`. The last values of the watched variables ("ECU variables" below; outside `stream_seq`) | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`. The result of a write changed ("ECU variables" below). Sent to every connection, never dropped | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`. Whether the ECUs use their variables changed ("ECU variables" below). Sent to every connection | `ws-availability.json` ("Availability" below) |
 | `can_status` | `{stream_seq, run_id, can, monitor?}`. Live CAN trace state or network list changed ("Live CAN trace" below; optional `monitor` carries `CanMonitorMeta` for a standalone external CAN monitor). Sent to every connection | `ws-can.json` |
@@ -618,7 +619,7 @@ After authentication, a screen sends:
 - When the connection drops, all its watches are gone (send them again after reconnecting).
 - A watch continues across runs. Nothing arrives while there is no run, while the variable state is neither `ready` nor `ended`, or for variables the current run does not have (only for those). Naming a variable the current run does not have is not an error (you can watch before the run).
 
-The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}`.
+The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "sim_ns", "time_epoch", "paused", "holding"?, "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}`.
 
 **When values arrive**
 
@@ -643,9 +644,9 @@ The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "
 | `true` | Paused at `sim_ms` | The values at that time. A screen can show them as "the values at the paused time" | The paused time |
 | `false` | Running, ended, or advanced during the read | The last values | The virtual time read together with the values |
 
-- When `true`, the values of every step that started before `sim_ms` are included, and no value of a step after `sim_ms` is.
-- When `false`, the values are not older than `sim_ms` (they may be newer). If nothing has been read yet, `sim_ms` is the last virtual time the server knows (`null` if unknown).
-- While paused before the first step (`start_paused`), `sim_ms` is 0, `paused` is `true`, `holding` is `true` (omitted once the simulation has started running or when not paused), and `peers` is empty.
+- When `true`, the values of every step that started before `sim_ns` (`sim_ms`) are included, no value of a step after `sim_ns` is, and every watched participant shares the exact same `(sim_ns, time_epoch, holding)` read point.
+- When `false`, if every watched participant has been read at the same `(sim_ns, time_epoch, holding)`, those fields reflect that read (values are not older than `sim_ns`). If no read has completed for any watched participant, or watched participants were read at different `(sim_ns, time_epoch, holding)` points, the frame is unconfirmed: `sim_ms`, `sim_ns`, and `time_epoch` are `null`, `paused` is `false`, and `holding` is omitted (the server never backfills session time onto unread or mixed frames).
+- While paused before the first step (`start_paused`), `sim_ms` is 0, `sim_ns` is 0, `time_epoch` is the read epoch, `paused` is `true`, `holding` is `true` (omitted once the simulation has started running or when not paused), and `peers` is empty.
 
 Whether the values of a step that starts exactly at `sim_ms` are included is not defined (they may arrive later while paused). If they arrive, another notification comes with the same `sim_ms`, `paused` `true`, and different values. While paused, the server reads again at the longer of the watch's `period_ms` and about 0.25 seconds. For a watch with a long period, this comes correspondingly later. The per-participant `sample_ms` tells whether they are included.
 

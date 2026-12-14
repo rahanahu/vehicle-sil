@@ -261,8 +261,12 @@ export interface ValuesMessage {
   /** id of the watch. */
   watch_id: number;
   run_id: string;
-  /** The controller's virtual time (ms; null if unknown). */
+  /** The controller's virtual time from the read that produced this frame (ms; null if unconfirmed). */
   sim_ms: number | null;
+  /** The controller's virtual time in nanoseconds from the read that produced this frame (null if unconfirmed). */
+  sim_ns?: number | null;
+  /** Monotonic time_epoch from the read that produced this frame (null if unconfirmed). */
+  time_epoch?: number | null;
   /** true: paused, and the values include every step that began before sim_ms. */
   paused: boolean;
   /** true while paused before the first step (`start_paused` pre-start hold); omitted otherwise. */
@@ -270,7 +274,15 @@ export interface ValuesMessage {
   /**
    * Per participant, the virtual time of the step that read the values, and the values (null for a non-finite real).
    */
-  peers: Record<string, { sample_ms: number; values: Record<string, number | boolean | null> }>;
+  peers: Record<
+    string,
+    {
+      sample_ms: number;
+      sample_ns?: number | null;
+      sample_seq?: number | null;
+      values: Record<string, number | boolean | null>;
+    }
+  >;
 }
 
 /**
@@ -547,12 +559,20 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
         variables: field(f, path, 'variables', readVariables),
       };
     case 'values': {
+      const simNs =
+        f['sim_ns'] === undefined ? undefined : field(f, path, 'sim_ns', nullable(integer));
+      const timeEpoch =
+        f['time_epoch'] === undefined
+          ? undefined
+          : field(f, path, 'time_epoch', nullable(nonNegativeInteger));
       const holding = f['holding'] === undefined ? undefined : field(f, path, 'holding', boolean);
       return {
         type,
         watch_id: field(f, path, 'watch_id', integer),
         run_id: field(f, path, 'run_id', nonEmptyString),
         sim_ms: field(f, path, 'sim_ms', nullable(number)),
+        ...(simNs === undefined ? {} : { sim_ns: simNs }),
+        ...(timeEpoch === undefined ? {} : { time_epoch: timeEpoch }),
         paused: field(f, path, 'paused', boolean),
         ...(holding === undefined ? {} : { holding }),
         peers: field(
@@ -561,8 +581,18 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
           'peers',
           record((v, p) => {
             const peer = object(v, p);
+            const sampleNs =
+              peer['sample_ns'] === undefined
+                ? undefined
+                : field(peer, p, 'sample_ns', nullable(integer));
+            const sampleSeq =
+              peer['sample_seq'] === undefined
+                ? undefined
+                : field(peer, p, 'sample_seq', nullable(nonNegativeInteger));
             return {
               sample_ms: field(peer, p, 'sample_ms', number),
+              ...(sampleNs === undefined ? {} : { sample_ns: sampleNs }),
+              ...(sampleSeq === undefined ? {} : { sample_seq: sampleSeq }),
               values: field(
                 peer,
                 p,

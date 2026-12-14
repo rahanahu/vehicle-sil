@@ -207,12 +207,13 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               error_statuses=(400, 401, 403, 404, 409, 502, 503, 504),
               description=(
                   "Returns the authoritative variable snapshot for a paused active run (projected directly from "
-                  "Control Server `GetSnapshot`) or from the retained cache of the most recently ended run without "
-                  "gRPC calls. Rejects running runs with `409 not-paused`, mid-read time/epoch transitions with "
-                  "`409 snapshot-inconsistent`, Control Server RPC failures with `502 snapshot-failed` or "
-                  "`504 snapshot-timeout`, invalid/unknown query keys or empty `peer` with `400 invalid-field`, "
-                  "mismatched `instance` with `409 session-changed`, unknown `run_id` with `404 not-found`, "
-                  "unready variables with `409 variables-not-ready`, and unknown `peer` names with "
+                  "Control Server `GetSnapshot`) or from the frozen final snapshot of the most recently ended run "
+                  "without gRPC calls. Rejects running runs with `409 not-paused`, mid-read time/epoch/schema "
+                  "transitions with `409 snapshot-inconsistent`, ended runs without a captured final snapshot with "
+                  "`409 snapshot-unavailable`, Control Server RPC or availability projection failures with "
+                  "`502 snapshot-failed` or `504 snapshot-timeout`, invalid/unknown query keys or empty `peer` with "
+                  "`400 invalid-field`, mismatched `instance` with `409 session-changed`, unknown `run_id` with "
+                  "`404 not-found`, unready variables with `409 variables-not-ready`, and unknown `peer` names with "
                   "`400 unknown-participant`."
               )),
     RouteSpec("POST", "/api/runs/{run_id}/step-and-read", "post_step_and_read", "stepAndRead",

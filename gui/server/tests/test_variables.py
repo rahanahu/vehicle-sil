@@ -90,7 +90,7 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
         await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 20})
         first = (await ws.until(is_values(paused=True)))[-1]
         assert first == {"type": "values", "watch_id": 1, "run_id": session["id"], "sim_ms": 0,
-                         "paused": True, "peers": {}}
+                         "sim_ns": 0, "time_epoch": 0, "paused": True, "peers": {}}
         # Required instance guard: missing, bad, or stale instance is refused before any write.
         missing_inst = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}})
         assert (missing_inst[0], missing_inst[1]["error"]["code"]) == (400, "invalid-field")
@@ -1910,13 +1910,14 @@ def test_snapshot_availability_isolated_from_watch_order_and_incarnation() -> No
         v.on_peers([PeerInfo("Engine", "e2", True, schema, virtual_time=True)], [])
         assert v.peers["Engine"].index["io.lamp"]["availability"] == "unknown"
 
+        from vehicle_sil_gui.variables_state import SnapshotProjectionError
         src.release.set()
         merged_inc = await inflight_inc
         assert v.peers["Engine"].index["io.lamp"]["availability"] == "unknown"
         assert v.peers["Engine"].read is None
-        snap_inc = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_inc)
-        assert snap_inc["peers"]["Engine"]["availability"] == {"io.lamp": "unknown", "rpm": "active"}
-        assert snap_inc["peers"]["Engine"]["status"] == "not-settled"
+        with pytest.raises(SnapshotProjectionError) as exc_inc:
+            v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_inc)
+        assert (exc_inc.value.http_status, exc_inc.value.code) == (409, "snapshot-inconsistent")
 
         # 3b. Incarnation change during in-flight Snapshot with sample=None (both with & without peer_incarnation).
         for carry_incarnation in (True, False):
@@ -1934,9 +1935,9 @@ def test_snapshot_availability_isolated_from_watch_order_and_incarnation() -> No
             merged_none = await inflight_none
             assert v.peers["Engine"].index["io.lamp"]["availability"] == "unknown"
             assert v.peers["Engine"].read is None
-            snap_none = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_none)
-            assert snap_none["peers"]["Engine"]["availability"] == {"io.lamp": "unknown", "rpm": "active"}
-            assert snap_none["peers"]["Engine"]["status"] == "not-settled"
+            with pytest.raises(SnapshotProjectionError) as exc_none:
+                v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_none)
+            assert (exc_none.value.http_status, exc_none.value.code) == (409, "snapshot-inconsistent")
 
         # 4. on_time() advancing epoch invalidates _last, and snapshot projection uses snapshot's own sample
         #    even if a newer on_samples arrived on the peer before projection.
@@ -2064,13 +2065,16 @@ def test_variables_ended_snapshot_ignores_mismatched_read_availability() -> None
         snap_10 = v.snapshot_payload(instance="inst-1", run_state="paused", snapshot=merged_10)
         assert snap_10["peers"]["Engine"]["availability"] == {"io.lamp": "inactive", "rpm": "active"}
 
-        # Run ends at (30ms, e3) without a final read succeeding: Watch availability ("active") is used.
+        # Run ends at (30ms, e3) without a final read succeeding: explicit snapshot-unavailable (never promotes Watch cache).
+        from vehicle_sil_gui.variables_state import SnapshotProjectionError
         v.on_time(TimeInfo(30_000_000, False, False, True, holding=False, time_epoch=3))
         if v._last_read is not None:
             v._last_read.cancel()
-        ended_mismatch = v.snapshot_payload(instance="inst-1", run_state="ended")
-        assert (ended_mismatch["sim_ms"], ended_mismatch["time_epoch"]) == (30, 3)
-        assert ended_mismatch["peers"]["Engine"]["availability"] == {"io.lamp": "active", "rpm": "active"}
+        with pytest.raises(SnapshotProjectionError) as exc_unavail:
+            v.snapshot_payload(instance="inst-1", run_state="ended")
+        assert (exc_unavail.value.http_status, exc_unavail.value.code) == (409, "snapshot-unavailable")
+        # Live Watch summary still retains Watch availability ("active").
+        assert v.summary()["peers"][0]["variables"][0]["availability"] == "active"
 
         # When the final ended refresh succeeds at (30ms, e3), its point-in-time availability is frozen and preserved.
         src.time = TimeInfo(30_000_000, False, False, True, holding=False, time_epoch=3)

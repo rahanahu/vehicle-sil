@@ -1551,5 +1551,43 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     expect(parsedOmitted && 'timelines' in parsedOmitted).toBe(false);
     const parsedEnded = readServerMessage(wsSessionEnded);
     expect(parsedEnded?.type === 'session' && parsedEnded.timelines).toEqual([sampleTimeline]);
+
+    // WS values frame carries read-scoped sim_ns, time_epoch, and optional holding (plus unconfirmed null point).
+    const valuesConfirmed = {
+      type: 'values',
+      watch_id: 1,
+      run_id: 'inst-1-1',
+      sim_ms: 10,
+      sim_ns: 10_000_000,
+      time_epoch: 2,
+      paused: true,
+      peers: {
+        Engine: {
+          sample_ms: 10,
+          sample_ns: 10_000_000,
+          sample_seq: 3,
+          values: { 'engine.speed': 1500 },
+        },
+      },
+    };
+    const valuesUnconfirmed = {
+      type: 'values',
+      watch_id: 1,
+      run_id: 'inst-1-1',
+      sim_ms: null,
+      sim_ns: null,
+      time_epoch: null,
+      paused: false,
+      peers: {},
+    };
+    expect(validateAgainstSchema(wsServer, wsServer, valuesConfirmed, 'ws-values')).toEqual([]);
+    expect(validateAgainstSchema(wsServer, wsServer, valuesUnconfirmed, 'ws-values-null')).toEqual(
+      [],
+    );
+    expect(
+      validateAgainstSchema(wsServer, wsServer, { ...valuesConfirmed, time_epoch: -1 }).length,
+    ).toBeGreaterThan(0);
+    expect(readServerMessage(valuesConfirmed)).toEqual(valuesConfirmed);
+    expect(readServerMessage(valuesUnconfirmed)).toEqual(valuesUnconfirmed);
   });
 });

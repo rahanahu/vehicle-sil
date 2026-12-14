@@ -94,6 +94,9 @@ class SnapshotInfo:
     peer_settled: dict[str, bool] = field(default_factory=dict)
     peer_availability: dict[str, dict[str, str]] = field(default_factory=dict)
     peer_incarnation: dict[str, str] = field(default_factory=dict)
+    peer_connected: dict[str, bool] = field(default_factory=dict)
+    peer_virtual_time: dict[str, bool | None] = field(default_factory=dict)
+    peer_availability_invalid: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)

@@ -149,9 +149,10 @@ class GrpcSource:
             req_desc is not None and "settle_timeout_ms" in req_desc.fields_by_name
         )
         pv_desc = getattr(getattr(self._pb, "PeerValues", None), "DESCRIPTOR", None)
-        self._supports_peer_settled = (
-            pv_desc is not None and "settled" in pv_desc.fields_by_name
-        )
+        pv_fields = pv_desc.fields_by_name if pv_desc is not None else {}
+        self._supports_peer_settled = "settled" in pv_fields
+        self._supports_peer_connected = "connected" in pv_fields
+        self._supports_peer_virtual_time = "virtual_time" in pv_fields
         self._peer_var_names: dict[tuple[str, str], list[str]] = {}
         self._address = address
         self._token = token
@@ -285,18 +286,35 @@ class GrpcSource:
         settled = getattr(reply, "settled", reply.consistent)
         peer_settled: dict[str, bool] = {}
         peer_availability: dict[str, dict[str, str]] = {}
+        peer_availability_invalid: set[str] = set()
         peer_incarnation: dict[str, str] = {}
+        peer_connected: dict[str, bool] = {}
+        peer_virtual_time: dict[str, bool | None] = {}
         for v in reply.values:
-            if v.incarnation:
-                peer_incarnation[v.peer] = v.incarnation
+            peer_incarnation[v.peer] = v.incarnation
+            if self._supports_peer_connected:
+                peer_connected[v.peer] = bool(v.connected)
+            if self._supports_peer_virtual_time:
+                peer_virtual_time[v.peer] = bool(v.virtual_time) if v.incarnation else None
             peer_settled[v.peer] = (bool(v.settled) or bool(settled)) if self._supports_peer_settled else bool(settled)
             raw_av = getattr(v, "availability", ())
             if raw_av:
                 var_names = self._peer_var_names.get((v.peer, v.incarnation))
-                if var_names is not None and len(var_names) == len(raw_av):
-                    peer_availability[v.peer] = {
-                        name: self._state(s) for name, s in zip(var_names, raw_av)
-                    }
+                if var_names is None or len(var_names) != len(raw_av):
+                    peer_availability_invalid.add(v.peer)
+                else:
+                    projected: dict[str, str] = {}
+                    valid = True
+                    for name, s in zip(var_names, raw_av):
+                        st = self._state_strict(s)
+                        if st is None:
+                            valid = False
+                            break
+                        projected[name] = st
+                    if valid:
+                        peer_availability[v.peer] = projected
+                    else:
+                        peer_availability_invalid.add(v.peer)
         return SnapshotInfo(
             _time(reply.time),
             samples,
@@ -305,6 +323,9 @@ class GrpcSource:
             peer_settled=peer_settled,
             peer_availability=peer_availability,
             peer_incarnation=peer_incarnation,
+            peer_connected=peer_connected,
+            peer_virtual_time=peer_virtual_time,
+            peer_availability_invalid=frozenset(peer_availability_invalid),
         )
 
     async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:
@@ -750,6 +771,11 @@ class GrpcSource:
         use, as a variable that does not report."""
         name = enum_name(self._pb.Availability, value, "AVAILABILITY_", default="active")
         return name if name in AVAILABILITY else "active"
+
+    def _state_strict(self, value: int) -> str | None:
+        """Strict Availability decoder for authoritative snapshots: returns None for unknown/unspecified enums."""
+        name = enum_name(self._pb.Availability, value, "AVAILABILITY_", default="")
+        return name if name in AVAILABILITY else None
 
     def _operation(self, o) -> OperationInfo:
         pb = self._pb

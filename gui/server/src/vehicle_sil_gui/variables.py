@@ -67,7 +67,9 @@ from .variables_state import (
     TYPES,
     Limits,
     MergedSnapshot,
+    ProjectedPeerSnapshot,
     Rejected,
+    SnapshotProjectionError,
     Watch,
     _Peer,
     _Read,
@@ -87,9 +89,11 @@ from .variables_state import (
     normalize_variable,
     peer_rank as _peer_rank,
     plan_watch,
+    project_merged_snapshot_peer,
     read_stands,
     show_peer_availability,
     update_omitted_counts,
+    validate_ended_snapshot,
 )
 
 __all__ = [
@@ -424,19 +428,6 @@ class Variables:
         before = peer.availability()
         peer.states = list(states)
         self._availability_gen[name] = self._availability_gen.get(name, 0) + 1
-        if self._final_snapshot is not None and name in self._final_snapshot.peer_availability:
-            updated_av = {k: v for k, v in self._final_snapshot.peer_availability.items() if k != name}
-            self._final_snapshot = MergedSnapshot(
-                time=self._final_snapshot.time,
-                samples=self._final_snapshot.samples,
-                consistent=self._final_snapshot.consistent,
-                standing=self._final_snapshot.standing,
-                peer_settled=self._final_snapshot.peer_settled,
-                peer_availability=updated_av,
-                peer_incarnation=self._final_snapshot.peer_incarnation,
-                latest_time=self._final_snapshot.latest_time,
-                all_ended=self._final_snapshot.all_ended,
-            )
         if peer.availability() == before:  # sent again, unchanged
             return
         show_peer_availability(peer)
@@ -494,7 +485,9 @@ class Variables:
             snap_inc = merged.peer_incarnation.get(name)
             if snap_inc is not None and snap_inc != peer.incarnation:
                 continue
-            trivial = (not peer.connected) or (peer.virtual_time is False)
+            p_connected = merged.peer_connected.get(name, peer.connected)
+            p_virtual_time = merged.peer_virtual_time.get(name, peer.virtual_time)
+            trivial = (not p_connected) or (p_virtual_time is False)
             if trivial:
                 p_settled = True
             elif name in merged.peer_settled:
@@ -529,6 +522,9 @@ class Variables:
             peer_settled=merged.peer_settled,
             peer_availability=merged.peer_availability,
             peer_incarnation=merged_incarnations,
+            peer_connected=merged.peer_connected,
+            peer_virtual_time=merged.peer_virtual_time,
+            peer_availability_invalid=merged.peer_availability_invalid,
             latest_time=merged.latest_time,
             all_ended=merged.all_ended,
         )
@@ -555,7 +551,8 @@ class Variables:
 
         Never acquires `self._reading` and never mutates live WS display caches (`_last`, `peer.read`, `peer.sample`,
         `peer.states`, `_epoch`, `_news`, `_read_failures`, `_too_large`, `_awaiting_live_sample`). Only updates the
-        monotonic `(now_ns, time_epoch)` per-peer settle quarantine counters when a consistent paused snapshot is read.
+        monotonic `(now_ns, time_epoch)` per-peer settle quarantine counters when `settle=True` and a consistent
+        paused snapshot is read (`settle=False` non-blocking pre-reads never increment quarantine attempts).
 
         - `peer_names is None`: reads all currently known peers; for a 0-peer active run (`not self.peers`), issues
           one non-blocking `GetSnapshot(peers=[], settle=False)` to fetch authoritative `TimeInfo`.
@@ -582,7 +579,8 @@ class Variables:
             )
         )
         if (
-            not self._closed
+            settle
+            and not self._closed
             and self.source is source
             and self.state == READY
             and merged.consistent
@@ -624,6 +622,24 @@ class Variables:
         writes = self._operation_writes.get(seq)
         return list(writes) if writes is not None else None
 
+    def _can_freeze_final_snapshot(self, merged: MergedSnapshot) -> bool:
+        if not merged.all_ended or not set(self.peers).issubset(merged.samples):
+            return False
+        try:
+            validate_ended_snapshot(
+                merged,
+                self.peers,
+                expected_peer_names=list(self.peers),
+                pre_end_connected=self._pre_end_connected,
+            )
+        except SnapshotProjectionError:
+            return False
+        return True
+
+    @property
+    def final_snapshot(self) -> MergedSnapshot | None:
+        return self._final_snapshot
+
     async def refresh(self, names: set[str] | None = None, *, force: bool = False) -> MergedSnapshot | None:
         """Reads the time and the last sample of the peers named (None: all) from the source. A read that fails
         changes nothing (READ_FAILURES in a row: the summary says why the values are old). While they stand still
@@ -660,27 +676,17 @@ class Variables:
             if merged is not None:
                 merged = self._fill_missing_incarnations(merged, read_incarnations)
                 full_read = names is None
-                if full_read and merged.time.ended:
-                    fresh_av = {
-                        name: av_map
-                        for name, av_map in merged.peer_availability.items()
-                        if self._availability_gen.get(name, 0) == read_av_gens.get(name, 0)
-                    }
-                    self._final_snapshot = (
-                        merged
-                        if fresh_av == merged.peer_availability
-                        else MergedSnapshot(
-                            time=merged.time,
-                            samples=merged.samples,
-                            consistent=merged.consistent,
-                            standing=merged.standing,
-                            peer_settled=merged.peer_settled,
-                            peer_availability=fresh_av,
-                            peer_incarnation=merged.peer_incarnation,
-                            latest_time=merged.latest_time,
-                            all_ended=merged.all_ended,
-                        )
-                    )
+                froze_final = False
+                if (
+                    full_read
+                    and error is None
+                    and not self._too_large
+                    and self._can_freeze_final_snapshot(merged)
+                ):
+                    if self._pre_end_connected is None:
+                        self._pre_end_connected = {name: peer.connected for name, peer in self.peers.items()}
+                    self._final_snapshot = merged
+                    froze_final = True
                 # A standstill that was called over while this was read (a command, news of the time) is not
                 # called standing by an answer that may be from before that.
                 epoch_ok = epoch == self._epoch
@@ -691,9 +697,11 @@ class Variables:
                     consistent=merged.consistent and epoch_ok,
                     peer_settled=merged.peer_settled if epoch_ok else {},
                     peer_incarnation=merged.peer_incarnation,
+                    peer_connected=merged.peer_connected,
+                    peer_virtual_time=merged.peer_virtual_time,
                     live_sample_gen=live_sample_gen,
                     epoch_ok=epoch_ok,
-                    mark_ended=full_read,
+                    mark_ended=froze_final,
                 )
             self._count_read(merged is not None, error)
             return merged
@@ -796,6 +804,8 @@ class Variables:
         consistent: bool | None = None,
         peer_settled: dict[str, bool] | None = None,
         peer_incarnation: dict[str, str] | None = None,
+        peer_connected: dict[str, bool] | None = None,
+        peer_virtual_time: dict[str, bool | None] | None = None,
         live_sample_gen: int | None = None,
         epoch_ok: bool = True,
         mark_ended: bool = True,
@@ -848,6 +858,8 @@ class Variables:
                     peer_settled=peer_settled or {},
                     peer_availability={},
                     peer_incarnation=peer_incarnation or {},
+                    peer_connected=peer_connected or {},
+                    peer_virtual_time=peer_virtual_time or {},
                 )
             )
         else:
@@ -866,7 +878,13 @@ class Variables:
                 continue
             if sample is not None:
                 self._take_sample(name, sample)
-            trivial = (not peer.connected) or (peer.virtual_time is False)
+            p_connected = peer_connected[name] if (peer_connected and name in peer_connected) else peer.connected
+            p_virtual_time = (
+                peer_virtual_time[name]
+                if (peer_virtual_time and name in peer_virtual_time)
+                else peer.virtual_time
+            )
+            trivial = (not p_connected) or (p_virtual_time is False)
             if consistent_ok and trivial:
                 p_settled = True
             elif peer_settled is not None and name in peer_settled:
@@ -947,6 +965,21 @@ class Variables:
                 if self.peers and not self._last_read_ended:
                     self._news = True
                     await self.refresh(force=True)
+                elif not self.peers and not self._last_read_ended:
+                    try:
+                        answer = await self._call_read_snapshot(source, [], flush_timeout, settle=False)
+                    except SourceError:
+                        answer = None
+                    if (
+                        answer is not None
+                        and not self._closed
+                        and self.source is source
+                        and self.state == READY
+                        and not self.peers
+                        and answer.time.ended
+                    ):
+                        self._final_snapshot = merge_snapshot_reads_detailed([answer])
+                        self._last_read_ended = True
         finally:
             if self._last_read is asyncio.current_task() and not self._last_read_ended:
                 self._last_read = None
@@ -1003,6 +1036,8 @@ class Variables:
             elif (time.time_epoch, time.now_ns) > (sk_epoch, sk_ns):
                 self._clear_settle_quarantine()
         if time.ended:
+            if self._pre_end_connected is None:
+                self._pre_end_connected = {name: peer.connected for name, peer in self.peers.items()}
             self.read_last()
         elif time.paused and self.state == READY and not self._closed and self._on_wake is not None:
             self._on_wake()
@@ -1430,9 +1465,9 @@ class Variables:
         plan = self._plan(watch)
         return (self.run_id, self.state_version, self._epoch, self._moment(plan), sum(peer.version for peer, _ in plan))
 
-    def _moment(self, plan: list[tuple[_Peer, list[str] | None]]) -> tuple[bool, int | None, bool]:
-        """(`paused`, `sim_ms`, `holding`) of a message with these peers: see the top of this file."""
-        return compute_watch_moment(plan, state=self.state, epoch=self._epoch, time=self.time)
+    def _moment(self, plan: list[tuple[_Peer, list[str] | None]]) -> tuple[bool, int | None, int | None, int | None, bool]:
+        """(`paused`, `sim_ms`, `sim_ns`, `time_epoch`, `holding`) of a message with these peers."""
+        return compute_watch_moment(plan, state=self.state, epoch=self._epoch)
 
     def _plan(self, watch: Watch) -> list[tuple[_Peer, list[str] | None]]:
         return plan_watch(watch, run_id=self.run_id, schema_version=self.schema_version, peers=self.peers)

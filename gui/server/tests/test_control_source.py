@@ -123,7 +123,9 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
             False,
             False,
             peer_settled={"Engine": False, "Nobody": False},
-            peer_incarnation={"Engine": "1"},
+            peer_incarnation={"Engine": "1", "Nobody": ""},
+            peer_connected={"Engine": True, "Nobody": False},
+            peer_virtual_time={"Engine": True, "Nobody": None},
         )
         assert await source.read_operation(99, 2) is None
 
