@@ -7,10 +7,8 @@
 
 #include <silkit/services/pubsub/all.hpp>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <limits>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -105,55 +103,6 @@ struct AgentTransport::State
 
     std::atomic<std::uint64_t> n_messages{0}, n_bytes{0}, n_commands{0}, n_ignored{0}, n_undecodable{0};
 
-    [[nodiscard]] bool fits_single_step_message(const control::Snapshot& sample,
-                                                const wire::AvailabilityView& availability) const noexcept
-    {
-        constexpr std::size_t kStepHead = 8 + 8 + 8 + 1 + 2 + 2;
-        constexpr std::size_t kResultBase = 4 + 8 + 1 + 1 + 4 + 4;
-        constexpr std::size_t kEventBase = 4 + 8 + 1 + 4;
-        constexpr std::size_t kValuesHead = 8 + 8 + 4 + 4 + 4;
-        constexpr std::size_t kAvailabilityHead = 8 + 4 + 4 + 4;
-        if (results.size() > std::numeric_limits<std::uint16_t>::max() ||
-            events.size() > std::numeric_limits<std::uint16_t>::max())
-        {
-            return false;
-        }
-        std::size_t bytes = kStepHead + kValuesHead + kAvailabilityHead;
-        if (bytes > max_bytes || availability.states.size() > max_bytes - bytes)
-        {
-            return false;
-        }
-        bytes += availability.states.size();
-        for (const auto& r : results)
-        {
-            const std::size_t add = kResultBase + (r.applied_at ? 8 : 0) + std::min(r.reason.size(), wire::kMaxTextBytes);
-            if (add > max_bytes - bytes)
-            {
-                return false;
-            }
-            bytes += add;
-        }
-        for (const auto& e : events)
-        {
-            const std::size_t add = kEventBase + std::min(e.text.size(), wire::kMaxTextBytes);
-            if (add > max_bytes - bytes)
-            {
-                return false;
-            }
-            bytes += add;
-        }
-        for (const auto& v : sample.values)
-        {
-            const std::size_t add = v.index() == 0 ? 2 : 9;
-            if (add > max_bytes - bytes)
-            {
-                return false;
-            }
-            bytes += add;
-        }
-        return true;
-    }
-
     /// With step_mutex held: what the agent has produced since the last call, published now.
     void publish(SimTime now, const control::Snapshot* sample, const wire::AvailabilityView* availability, bool final)
     {
@@ -161,14 +110,6 @@ struct AgentTransport::State
         events.clear();
         agent->drain_results(results);
         agent->drain_events(events);
-        if (sample != nullptr && availability != nullptr && !fits_single_step_message(*sample, *availability))
-        {
-            // When a step splits across multiple messages, send availability completely before the
-            // sample so the hub never marks the step settled before its availability has arrived.
-            wire::encode_step(session, now, false, results, events, nullptr, availability, max_bytes, step_bytes, emit);
-            wire::encode_step(session, now, final, {}, {}, sample, nullptr, max_bytes, step_bytes, emit);
-            return;
-        }
         wire::encode_step(session, now, final, results, events, sample, availability, max_bytes, step_bytes, emit);
     }
 

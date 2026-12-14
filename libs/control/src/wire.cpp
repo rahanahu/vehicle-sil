@@ -549,6 +549,53 @@ std::size_t value_bytes(const Value& value)
     return value.index() == 0 ? 2 : 9;
 }
 
+constexpr std::size_t kValuesHeadBytes = 8 + 8 + 4 + 4 + 4;
+constexpr std::size_t kAvailabilityHeadBytes = 8 + 4 + 4 + 4;
+
+bool fits_single_step(std::span<const CommandResult> results, std::span<const Event> events, const Snapshot& sample,
+                      const AvailabilityView& availability, std::size_t max_bytes) noexcept
+{
+    if (results.size() > std::numeric_limits<std::uint16_t>::max() ||
+        events.size() > std::numeric_limits<std::uint16_t>::max())
+    {
+        return false;
+    }
+    std::size_t bytes = kStepHeadBytes + kValuesHeadBytes + kAvailabilityHeadBytes;
+    if (bytes > max_bytes || availability.states.size() > max_bytes - bytes)
+    {
+        return false;
+    }
+    bytes += availability.states.size();
+    for (const auto& result : results)
+    {
+        const std::size_t add = result_bytes(result);
+        if (add > max_bytes - bytes)
+        {
+            return false;
+        }
+        bytes += add;
+    }
+    for (const auto& event : events)
+    {
+        const std::size_t add = event_bytes(event);
+        if (add > max_bytes - bytes)
+        {
+            return false;
+        }
+        bytes += add;
+    }
+    for (const auto& value : sample.values)
+    {
+        const std::size_t add = value_bytes(value);
+        if (add > max_bytes - bytes)
+        {
+            return false;
+        }
+        bytes += add;
+    }
+    return true;
+}
+
 SimTime time_of(std::int64_t ns)
 {
     return SimTime{SimDuration{ns}};
@@ -864,8 +911,8 @@ void encode_step(std::uint64_t session, SimTime time, bool final, std::span<cons
                                     std::to_string(kMinMessageBytes) + ".." + std::to_string(kMaxMessageBytes));
     }
     constexpr std::size_t kFlagsAt = kHeaderBytes + 16;
-    constexpr std::size_t kValuesHead = 8 + 8 + 4 + 4 + 4;
-    constexpr std::size_t kAvailabilityHead = 8 + 4 + 4 + 4;
+    const bool single_message =
+        sample == nullptr || availability == nullptr || fits_single_step(results, events, *sample, *availability, max_bytes);
     Writer w(scratch);
     std::size_t next_result = 0;
     std::size_t next_event = 0;
@@ -875,6 +922,19 @@ void encode_step(std::uint64_t session, SimTime time, bool final, std::span<cons
     std::size_t next_state = 0;
     const std::size_t states = availability != nullptr ? availability->states.size() : 0;
     bool availability_left = availability != nullptr;
+    const auto write_availability_part = [&](std::uint8_t& flags) {
+        flags |= kStepAvailability;
+        w.u64(availability->version);
+        w.u32(static_cast<std::uint32_t>(states));
+        w.u32(static_cast<std::uint32_t>(next_state));
+        const auto n = static_cast<std::uint32_t>(std::min(states - next_state, max_bytes - scratch.size() - 4));
+        w.u32(n);
+        for (std::uint32_t i = 0; i < n; ++i)
+        {
+            w.u8(static_cast<std::uint8_t>(availability->states[next_state++]));
+        }
+        availability_left = next_state < states;
+    };
     while (true)
     {
         scratch.clear();
@@ -902,10 +962,20 @@ void encode_step(std::uint64_t session, SimTime time, bool final, std::span<cons
             }
         }
         std::uint8_t flags = 0;
-        // The values begin only when the results and events are out, and a part needs room for
-        // its head and one value (or is the whole of an empty sample).
-        if (sample_left && next_result == results.size() && next_event == events.size()
-            && scratch.size() + kValuesHead + (values == 0 ? 0 : 9) <= max_bytes)
+        bool wrote_availability = false;
+        // When a step with both sample and availability splits across multiple messages, emit all
+        // availability parts before any sample part so the hub commits availability first.
+        if (!single_message && availability_left && next_result == results.size() && next_event == events.size()
+            && scratch.size() + kAvailabilityHeadBytes + (states == 0 ? 0 : 1) <= max_bytes)
+        {
+            write_availability_part(flags);
+            wrote_availability = true;
+        }
+        // The values begin only when the results and events (and any split-step availability) are
+        // out, and a part needs room for its head and one value (or is the whole of an empty sample).
+        if (sample_left && (single_message || !availability_left) && !wrote_availability
+            && next_result == results.size() && next_event == events.size()
+            && scratch.size() + kValuesHeadBytes + (values == 0 ? 0 : 9) <= max_bytes)
         {
             flags |= kStepValues;
             w.i64(to_ns(sample->time));
@@ -923,22 +993,13 @@ void encode_step(std::uint64_t session, SimTime time, bool final, std::span<cons
             w.patch_u32(count_at, n);
             sample_left = next_value < values;
         }
-        // The availability begins only when the sample is out, and a part needs room for its head
-        // and one state (or is the whole of an empty list).
-        if (availability_left && !sample_left && next_result == results.size() && next_event == events.size()
-            && scratch.size() + kAvailabilityHead + (states == 0 ? 0 : 1) <= max_bytes)
+        // In a single-message step (or a step without a sample), availability sits behind any
+        // values part and needs room for its head and one state (or is the whole of an empty list).
+        if (single_message && availability_left && !sample_left && next_result == results.size()
+            && next_event == events.size()
+            && scratch.size() + kAvailabilityHeadBytes + (states == 0 ? 0 : 1) <= max_bytes)
         {
-            flags |= kStepAvailability;
-            w.u64(availability->version);
-            w.u32(static_cast<std::uint32_t>(states));
-            w.u32(static_cast<std::uint32_t>(next_state));
-            const auto n = static_cast<std::uint32_t>(std::min(states - next_state, max_bytes - scratch.size() - 4));
-            w.u32(n);
-            for (std::uint32_t i = 0; i < n; ++i)
-            {
-                w.u8(static_cast<std::uint8_t>(availability->states[next_state++]));
-            }
-            availability_left = next_state < states;
+            write_availability_part(flags);
         }
         const bool last = next_result == results.size() && next_event == events.size() && !sample_left && !availability_left;
         if (last && final)

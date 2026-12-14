@@ -1135,7 +1135,7 @@ TEST_CASE(control_server_snapshot_settled_never_returns_stale_availability_on_sp
     InProcessRegistry registry;
     SimulationControllerOptions controlOptions;
     controlOptions.registry_uri = registry.uri;
-    controlOptions.required_participants = {"Boundary"};
+    controlOptions.required_participants = {"Boundary2k", "Boundary64k"};
     controlOptions.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
     SimulationController controller(controlOptions);
     const auto time = control_grpc::time_control_of(controller);
@@ -1143,63 +1143,91 @@ TEST_CASE(control_server_snapshot_settled_never_returns_stale_availability_on_sp
     control_silkit::HubTransport hub_link(server.hub(), controller.runtime());
 
     std::mutex order_mutex;
-    control::Availability latest_avail = control::Availability::Unknown;
-    std::vector<std::pair<SimTime, control::Availability>> avail_seen_at_values_commit;
+    control::Availability latest_avail_2k = control::Availability::Unknown;
+    control::Availability latest_avail_64k = control::Availability::Unknown;
+    std::vector<std::pair<SimTime, control::Availability>> avail_seen_2k;
+    std::vector<std::pair<SimTime, control::Availability>> avail_seen_64k;
     // Peer prepends built-in `ecu.connected` at index 0; application `v0` is at index 1.
     server.hub().set_availability_tap([&](const std::string& participant, const std::string&,
                                           const std::shared_ptr<const control::AvailabilitySnapshot>& snap) {
-        if (participant == "Boundary" && snap->states.size() > 1)
+        if (snap->states.size() <= 1)
         {
-            const std::lock_guard lock(order_mutex);
-            latest_avail = snap->states[1];
+            return;
+        }
+        const std::lock_guard lock(order_mutex);
+        if (participant == "Boundary2k")
+        {
+            latest_avail_2k = snap->states[1];
+        }
+        else if (participant == "Boundary64k")
+        {
+            latest_avail_64k = snap->states[1];
         }
     });
     server.hub().set_values_tap([&](const std::string& participant, const std::string&,
                                     const std::shared_ptr<const control::Snapshot>& sample) {
-        if (participant == "Boundary")
+        const std::lock_guard lock(order_mutex);
+        if (participant == "Boundary2k")
         {
-            const std::lock_guard lock(order_mutex);
-            avail_seen_at_values_commit.emplace_back(sample->time, latest_avail);
+            avail_seen_2k.emplace_back(sample->time, latest_avail_2k);
+        }
+        else if (participant == "Boundary64k")
+        {
+            avail_seen_64k.emplace_back(sample->time, latest_avail_64k);
         }
     });
 
-    // 220 double outputs (+ built-in `ecu.connected` bool at index 0) at kMinMessageBytes (2048 B):
-    // values occupy 2039 B, leaving 9 B (< 21 B availability header) and forcing availability and
-    // values into separate SIL Kit step messages whenever availability is transmitted.
-    std::vector<double> vars(220, 0.0);
-    PeerOptions peer_opts = coordinated("Boundary", registry.uri, 10ms);
-    peer_opts.monitor = false;
-    Peer boundary(peer_opts);
-    boundary.set_agent_options(control::AgentOptions{.sample_period = 10ms});
-    for (std::size_t i = 0; i < vars.size(); ++i)
-    {
-        control::VariableOptions vopts;
-        if (i == 0)
+    const auto configure_boundary_peer = [&](Peer& peer, std::vector<double>& vars) {
+        peer.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+        for (std::size_t i = 0; i < vars.size(); ++i)
         {
-            vopts.availability = control::Availability::Unknown;
+            control::VariableOptions vopts;
+            if (i == 0)
+            {
+                vopts.availability = control::Availability::Unknown;
+            }
+            peer.output("v" + std::to_string(i), &vars[i], vopts);
         }
-        boundary.output("v" + std::to_string(i), &vars[i], vopts);
-    }
-    boundary.on_step([&](SimTime t) {
-        const double ms_val = static_cast<double>(to_ns(t) / 1'000'000);
-        for (double& x : vars)
-        {
-            x = ms_val;
-        }
-        if (t == at(10ms))
-        {
-            boundary.agent().set_availability("v0", control::Availability::Active);
-        }
-        else if (t == at(30ms))
-        {
-            boundary.agent().set_availability("v0", control::Availability::Inactive);
-        }
-    });
+        peer.on_step([&peer, &vars](SimTime t) {
+            const double ms_val = static_cast<double>(to_ns(t) / 1'000'000);
+            for (double& x : vars)
+            {
+                x = ms_val;
+            }
+            if (t == at(10ms))
+            {
+                peer.agent().set_availability("v0", control::Availability::Active);
+            }
+            else if (t == at(30ms))
+            {
+                peer.agent().set_availability("v0", control::Availability::Inactive);
+            }
+        });
+    };
 
-    auto boundary_link = std::make_unique<control_silkit::AgentTransport>(
-        boundary.agent(), boundary.runtime(),
+    // Boundary2k: 220 double outputs (+ `ecu.connected` bool) at 2048 B -> values occupy 2039 B
+    // (remainder 9 B < 21 B availability header).
+    // Boundary64k: 7274 double outputs (+ `ecu.connected` bool) at 65536 B -> values occupy 65525 B
+    // (remainder 11 B < 21 B availability header).
+    std::vector<double> vars_2k(220, 0.0);
+    std::vector<double> vars_64k(7274, 0.0);
+    PeerOptions opts_2k = coordinated("Boundary2k", registry.uri, 10ms);
+    opts_2k.monitor = false;
+    Peer boundary_2k(opts_2k);
+    configure_boundary_peer(boundary_2k, vars_2k);
+
+    PeerOptions opts_64k = coordinated("Boundary64k", registry.uri, 10ms);
+    opts_64k.monitor = false;
+    Peer boundary_64k(opts_64k);
+    configure_boundary_peer(boundary_64k, vars_64k);
+
+    auto link_2k = std::make_unique<control_silkit::AgentTransport>(
+        boundary_2k.agent(), boundary_2k.runtime(),
         control_silkit::AgentTransportOptions{.max_message_bytes = control::wire::kMinMessageBytes});
-    start_together(controller, {&boundary});
+    auto link_64k = std::make_unique<control_silkit::AgentTransport>(
+        boundary_64k.agent(), boundary_64k.runtime(),
+        control_silkit::AgentTransportOptions{.max_message_bytes = control::wire::kMaxMessageBytes});
+    start_together(controller, {&boundary_2k, &boundary_64k});
     CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == SimTime{});
 
     const Client client(server);
@@ -1207,12 +1235,17 @@ TEST_CASE(control_server_snapshot_settled_never_returns_stale_availability_on_sp
     const auto settle_ms =
         static_cast<std::uint32_t>(vehicle_sil::test::scaled_timeout(20000ms).count());
 
-    CHECK(client.snapshot({"Boundary"}, reply, settle_ms).ok());
+    CHECK(client.snapshot({"Boundary2k", "Boundary64k"}, reply, settle_ms).ok());
     CHECK(reply.consistent() && reply.settled());
-    CHECK_EQ(reply.values(0).snapshot().time_ns(), ns(0ms));
-    CHECK_EQ(reply.values(0).availability_size(), static_cast<int>(vars.size() + 1));
-    CHECK_EQ(reply.values(0).availability(0), v1::AVAILABILITY_ACTIVE);
-    CHECK_EQ(reply.values(0).availability(1), v1::AVAILABILITY_UNKNOWN);
+    CHECK_EQ(reply.values_size(), 2);
+    for (int idx = 0; idx < 2; ++idx)
+    {
+        const int expected_vars = idx == 0 ? static_cast<int>(vars_2k.size() + 1) : static_cast<int>(vars_64k.size() + 1);
+        CHECK_EQ(reply.values(idx).snapshot().time_ns(), ns(0ms));
+        CHECK_EQ(reply.values(idx).availability_size(), expected_vars);
+        CHECK_EQ(reply.values(idx).availability(0), v1::AVAILABILITY_ACTIVE);
+        CHECK_EQ(reply.values(idx).availability(1), v1::AVAILABILITY_UNKNOWN);
+    }
 
     for (const auto& [expected_time, expected_avail] : std::vector<std::pair<SimTime, v1::Availability>>{
              {at(10ms), v1::AVAILABILITY_ACTIVE},
@@ -1221,27 +1254,38 @@ TEST_CASE(control_server_snapshot_settled_never_returns_stale_availability_on_sp
     {
         time->step(10ms);
         CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == expected_time);
-        CHECK(client.snapshot({"Boundary"}, reply, settle_ms).ok());
+        CHECK(client.snapshot({"Boundary2k", "Boundary64k"}, reply, settle_ms).ok());
         CHECK(reply.consistent() && reply.settled());
-        CHECK(reply.values(0).settled());
-        CHECK_EQ(reply.values(0).snapshot().time_ns(), to_ns(expected_time));
-        CHECK(reply.values(0).snapshot().values(0).b());
-        CHECK_EQ(reply.values(0).snapshot().values(1).d(), static_cast<double>(to_ns(expected_time) / 1'000'000));
-        CHECK_EQ(reply.values(0).availability_size(), static_cast<int>(vars.size() + 1));
-        CHECK_EQ(reply.values(0).availability(0), v1::AVAILABILITY_ACTIVE);
-        CHECK_EQ(reply.values(0).availability(1), expected_avail);
+        CHECK_EQ(reply.values_size(), 2);
+        for (int idx = 0; idx < 2; ++idx)
+        {
+            const int expected_vars =
+                idx == 0 ? static_cast<int>(vars_2k.size() + 1) : static_cast<int>(vars_64k.size() + 1);
+            CHECK(reply.values(idx).settled());
+            CHECK_EQ(reply.values(idx).snapshot().time_ns(), to_ns(expected_time));
+            CHECK(reply.values(idx).snapshot().values(0).b());
+            CHECK_EQ(reply.values(idx).snapshot().values(1).d(), static_cast<double>(to_ns(expected_time) / 1'000'000));
+            CHECK_EQ(reply.values(idx).availability_size(), expected_vars);
+            CHECK_EQ(reply.values(idx).availability(0), v1::AVAILABILITY_ACTIVE);
+            CHECK_EQ(reply.values(idx).availability(1), expected_avail);
+        }
     }
 
     controller.stop("done");
-    boundary.stop();
-    boundary_link.reset();
+    boundary_2k.stop();
+    boundary_64k.stop();
+    link_2k.reset();
+    link_64k.reset();
     server.hub().set_values_tap({});
     server.hub().set_availability_tap({});
 
     const std::lock_guard lock(order_mutex);
-    CHECK_EQ(avail_seen_at_values_commit.size(), std::size_t{4});
-    CHECK(avail_seen_at_values_commit[0] == std::pair(at(0ms), control::Availability::Unknown));
-    CHECK(avail_seen_at_values_commit[1] == std::pair(at(10ms), control::Availability::Active));
-    CHECK(avail_seen_at_values_commit[2] == std::pair(at(20ms), control::Availability::Active));
-    CHECK(avail_seen_at_values_commit[3] == std::pair(at(30ms), control::Availability::Inactive));
+    for (const auto* seen : {&avail_seen_2k, &avail_seen_64k})
+    {
+        CHECK_EQ(seen->size(), std::size_t{4});
+        CHECK((*seen)[0] == std::pair(at(0ms), control::Availability::Unknown));
+        CHECK((*seen)[1] == std::pair(at(10ms), control::Availability::Active));
+        CHECK((*seen)[2] == std::pair(at(20ms), control::Availability::Active));
+        CHECK((*seen)[3] == std::pair(at(30ms), control::Availability::Inactive));
+    }
 }

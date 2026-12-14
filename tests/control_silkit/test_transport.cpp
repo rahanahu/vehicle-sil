@@ -1430,6 +1430,34 @@ struct RawAgent
         }
         hello_out->Publish(topics::span_of(bytes));
     }
+
+    /// A virtual-time reporting hello with `variables` Real outputs (`step` = `sample_period` = 10 ms).
+    void hello_reals(std::size_t variables, std::uint64_t with_session)
+    {
+        wire::Hello h;
+        h.participant = name;
+        h.session = with_session;
+        h.virtual_time = true;
+        h.step = 10ms;
+        h.sample_period = 10ms;
+        h.schema.reserve(variables);
+        for (std::size_t i = 0; i < variables; ++i)
+        {
+            VariableInfo v;
+            v.name = "v" + std::to_string(i);
+            v.type = ValueType::Real;
+            v.causality = Causality::Output;
+            v.availability = Availability::Unknown;
+            h.schema.push_back(std::move(v));
+        }
+        wire::Bytes bytes;
+        std::string why;
+        if (!wire::encode_hello(h, bytes, why))
+        {
+            throw vehicle_sil::unit::Failure(why);
+        }
+        hello_out->Publish(topics::span_of(bytes));
+    }
     void ready()
     {
         wire::Bytes bytes;
@@ -2784,63 +2812,101 @@ TEST_CASE(transport_applies_same_step_availability_before_values_across_single_a
         }
     }
 
-    // 2) Direct wire::encode_step() stream where ValuesPart finishes in message 2 while multi-part
-    //    AvailabilityPart begins in message 2 and completes in message 3: HubTransport holds the
-    //    completed sample until availability assembly finishes so settled never precedes availability.
+    // 2) Direct wire::encode_step() stream across all < 21 B remainder and multi-part boundaries
+    //    (2048 B with 219, 220, 221, 222, 2500 doubles; 65536 B with 7274, 7275 doubles):
+    //    intermediate messages commit availability without marking the peer settled, and the final
+    //    message commits values only after the updated availability is already live.
     {
-        static constexpr std::size_t kVars = 2500;
         RawAgent raw("RawSplit", registry.uri, 0x4201);
-        raw.hello(kVars, {}, 0, /*reporting=*/true);
-        RawAgent barrier("Barrier", registry.uri, 0x4202);
-        barrier.hello(1, {}, 0, /*reporting=*/false);
-        CHECK(eventually([&] { return side.hub.peers().size() == 4; }, 30s));
-        CHECK(raw.wait_step_connected(*side.transport));
-        CHECK(barrier.wait_step_connected(*side.transport));
-
-        Snapshot sample = sample_of(kVars, 1);
-        sample.time = at(10ms);
-        std::vector<Availability> states(kVars, Availability::Active);
-        wire::AvailabilityView view{1, states};
-        std::vector<wire::Bytes> msgs;
+        std::string last_marker;
+        side.hub.set_events_tap([&](const std::string& participant, const std::string&, std::span<const Event> events,
+                                    std::uint64_t) {
+            if (participant == "RawSplit" && !events.empty())
+            {
+                const std::lock_guard lock(record_mutex);
+                last_marker = events.back().text;
+            }
+        });
         wire::Bytes scratch;
-        wire::encode_step(raw.session, at(10ms), false, {}, {}, &sample, &view, wire::kMinMessageBytes, scratch,
-                          [&](const wire::Bytes& m) { msgs.push_back(m); });
-        CHECK(msgs.size() >= std::size_t{4});
-
-        // Send all messages except the final availability continuation part, then flush SIL Kit
-        // delivery with a barrier step on the same topic.
-        for (std::size_t i = 0; i + 1 < msgs.size(); ++i)
+        std::uint64_t next_session = 0x4201;
+        for (const auto& [max_bytes, var_count] : std::vector<std::pair<std::size_t, std::size_t>>{
+                 {wire::kMinMessageBytes, 219},
+                 {wire::kMinMessageBytes, 220},
+                 {wire::kMinMessageBytes, 221},
+                 {wire::kMinMessageBytes, 222},
+                 {wire::kMinMessageBytes, 2500},
+                 {wire::kMaxMessageBytes, 7274},
+                 {wire::kMaxMessageBytes, 7275}})
         {
-            raw.step(msgs[i]);
+            const std::uint64_t cur_session = next_session++;
+            {
+                const std::lock_guard lock(record_mutex);
+                latest_avail["RawSplit"] = Availability::Unknown;
+            }
+            raw.hello_reals(var_count, cur_session);
+            CHECK(eventually(
+                [&] {
+                    const auto snap = side.hub.latest_of({"RawSplit"});
+                    return !snap.empty() && snap[0].connected && snap[0].availability.size() == var_count &&
+                           snap[0].availability.front() == Availability::Unknown && snap[0].snapshot == nullptr;
+                },
+                30s));
+            if (cur_session == 0x4201)
+            {
+                CHECK(raw.wait_step_connected(*side.transport));
+            }
+
+            Snapshot sample{at(10ms), 1, std::vector<Value>(var_count, Value{42.5})};
+            std::vector<Availability> states(var_count, Availability::Active);
+            wire::AvailabilityView view{1, states};
+            std::vector<wire::Bytes> msgs;
+            wire::encode_step(cur_session, at(10ms), false, {}, {}, &sample, &view, max_bytes, scratch,
+                              [&](const wire::Bytes& m) { msgs.push_back(m); });
+            CHECK(msgs.size() >= std::size_t{2});
+
+            // Deliver all messages except the final values message, followed by an event-only
+            // marker on the same publisher so FIFO delivery guarantees every intermediate message
+            // has already been handled by HubTransport without disturbing partial sample assembly.
+            const std::size_t intermediate = msgs.size() - 1;
+            for (std::size_t i = 0; i < intermediate; ++i)
+            {
+                raw.step(msgs[i]);
+            }
+            const std::string marker = "mid-" + std::to_string(cur_session);
+            const std::vector<Event> marker_events{{at(10ms), EventLevel::Info, marker}};
+            wire::Bytes marker_msg;
+            wire::encode_step(cur_session, at(10ms), false, {}, marker_events, nullptr, nullptr,
+                              wire::kMaxMessageBytes, scratch, [&](const wire::Bytes& m) { marker_msg = m; });
+            raw.step(marker_msg);
+            CHECK(eventually(
+                [&] {
+                    const std::lock_guard lock(record_mutex);
+                    return last_marker == marker;
+                },
+                30s));
+
+            // Intermediate messages have updated availability to Active, while the sample is not
+            // yet complete so the peer must NOT be settled with stale or partial state.
+            const auto mid = side.hub.latest_of({"RawSplit"});
+            CHECK_EQ(mid.size(), std::size_t{1});
+            CHECK(mid[0].snapshot == nullptr);
+            CHECK(!peer_settled_at(mid[0], at(10ms)));
+            CHECK(!side.hub.wait_settled({"RawSplit"}, at(10ms), 0ms));
+            CHECK_EQ(mid[0].availability.size(), var_count);
+            CHECK(mid[0].availability.front() == Availability::Active);
+            CHECK(mid[0].availability.back() == Availability::Active);
+
+            // Delivering the final message completes values and settles the peer with Active availability.
+            raw.step(msgs.back());
+            CHECK(side.hub.wait_settled({"RawSplit"}, at(10ms), scaled_timeout(20s)));
+            const auto got = side.hub.latest_of({"RawSplit"});
+            CHECK_EQ(got.size(), std::size_t{1});
+            CHECK(peer_settled_at(got[0], at(10ms)));
+            CHECK(got[0].snapshot != nullptr && got[0].snapshot->time == at(10ms));
+            CHECK_EQ(got[0].availability.size(), var_count);
+            CHECK(got[0].availability.front() == Availability::Active);
+            CHECK(got[0].availability.back() == Availability::Active);
         }
-        Snapshot barrier_sample{at(10ms), 1, {Value{true}}};
-        wire::Bytes barrier_msg;
-        wire::encode_step(barrier.session, at(10ms), false, {}, {}, &barrier_sample, nullptr, wire::kMaxMessageBytes,
-                          scratch, [&](const wire::Bytes& m) { barrier_msg = m; });
-        barrier.step(barrier_msg);
-        CHECK(eventually(
-            [&] {
-                const auto b = side.hub.latest("Barrier");
-                return b != nullptr && b->time == at(10ms);
-            },
-            30s));
-
-        // RawSplit's sample finished in an earlier message, but its multi-part availability is still
-        // assembling: it must NOT be visible/settled yet.
-        CHECK(side.hub.latest("RawSplit") == nullptr);
-
-        // Delivering the final availability part commits availability first and the held sample second.
-        raw.step(msgs.back());
-        CHECK(eventually(
-            [&] {
-                const auto r = side.hub.latest("RawSplit");
-                return r != nullptr && r->time == at(10ms);
-            },
-            30s));
-        const auto got = side.hub.latest_of({"RawSplit"});
-        CHECK_EQ(got.size(), std::size_t{1});
-        CHECK(got[0].snapshot != nullptr && got[0].snapshot->time == at(10ms));
-        CHECK(got[0].availability.size() == kVars && got[0].availability.front() == Availability::Active);
     }
 
     side.controller->stop("done");
@@ -2848,11 +2914,13 @@ TEST_CASE(transport_applies_same_step_availability_before_values_across_single_a
     boundary_peer->stop();
     small_tx.reset();
     boundary_tx.reset();
+    side.hub.set_events_tap({});
     side.hub.set_values_tap({});
     side.hub.set_availability_tap({});
 
     // Verify that at every commit of values_tap, the step's updated availability was already live.
     const std::lock_guard lock(record_mutex);
+    std::size_t raw_split_commits = 0;
     for (const char* peer : {"Small", "Boundary", "RawSplit"})
     {
         bool saw_30 = false;
@@ -2861,6 +2929,10 @@ TEST_CASE(transport_applies_same_step_availability_before_values_across_single_a
             if (rec.peer != peer || !rec.is_values)
             {
                 continue;
+            }
+            if (std::string(peer) == "RawSplit")
+            {
+                ++raw_split_commits;
             }
             if (rec.time == at(10ms) || rec.time == at(20ms))
             {
@@ -2877,4 +2949,5 @@ TEST_CASE(transport_applies_same_step_availability_before_values_across_single_a
             CHECK(saw_30);
         }
     }
+    CHECK_EQ(raw_split_commits, std::size_t{7});
 }
