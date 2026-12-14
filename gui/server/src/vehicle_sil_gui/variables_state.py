@@ -5,8 +5,8 @@ Contains only deterministic data structures and functions with no asyncio or I/O
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 import math
 
 from pydantic import ValidationError
@@ -102,6 +102,7 @@ class _Read:
     holding: bool = False  # True while standing in pre-start hold (paused, not yet running)
     settled: bool | None = None  # per-peer settled status from GetSnapshot (None falls back to `standing`)
     time_epoch: int = 0  # time_epoch observed in this read
+    availability: tuple[tuple[str, str], ...] | None = None  # point-in-time snapshot availability (does not mutate Watch)
 
     @property
     def is_settled(self) -> bool:
@@ -229,6 +230,23 @@ def show_peer_availability(peer: _Peer) -> None:
             entry["availability"] = state
 
 
+def project_peer_availability(peer: _Peer, av_map: Mapping[str, str] | None) -> dict[str, str]:
+    """Projects point-in-time snapshot availability over `peer`'s schema without mutating Watch-owned metadata."""
+    if not av_map or not any(d is not None for d in peer.declared):
+        return {v["name"]: v["availability"] for v in peer.variables}
+    out: dict[str, str] = {}
+    for entry, decl in zip(peer.slots, peer.declared):
+        if entry is None:
+            continue
+        name = entry["name"]
+        if decl is None:
+            out[name] = "active"
+        else:
+            state = av_map.get(name)
+            out[name] = state if state in AVAILABILITY else entry["availability"]
+    return out
+
+
 def update_omitted_counts(
     seen: dict[str, int],
     peers_by_name: dict[str, _Peer],
@@ -266,13 +284,15 @@ class MergedSnapshot:
     standing: bool
     peer_settled: dict[str, bool]
     peer_availability: dict[str, dict[str, str]]
+    peer_incarnation: dict[str, str] = field(default_factory=dict)
 
 
 def merge_snapshot_reads_detailed(good: list[SnapshotInfo]) -> MergedSnapshot:
     samples: dict[str, Sample | None] = {}
     peer_settled: dict[str, bool] = {}
     peer_availability: dict[str, dict[str, str]] = {}
-    earliest = min((a.time for a in good), key=lambda t: t.now_ns)
+    peer_incarnation: dict[str, str] = {}
+    earliest = min((a.time for a in good), key=lambda t: (t.now_ns, t.time_epoch))
     consistent = all(
         a.consistent
         and a.time.now_ns == earliest.now_ns
@@ -284,6 +304,9 @@ def merge_snapshot_reads_detailed(good: list[SnapshotInfo]) -> MergedSnapshot:
     for answer in good:
         for name, sample in answer.samples.items():
             samples[name] = sample
+            inc = answer.peer_incarnation.get(name) or (sample.incarnation if sample is not None else "")
+            if inc:
+                peer_incarnation[name] = inc
             if name in answer.peer_settled:
                 peer_settled[name] = consistent and bool(answer.peer_settled[name])
             else:
@@ -303,6 +326,7 @@ def merge_snapshot_reads_detailed(good: list[SnapshotInfo]) -> MergedSnapshot:
         standing=standing,
         peer_settled=peer_settled,
         peer_availability=peer_availability,
+        peer_incarnation=peer_incarnation,
     )
 
 
@@ -397,6 +421,34 @@ def build_values_message(
     return msg
 
 
+def _time_is_holding(time: TimeInfo) -> bool:
+    return bool(time.holding or (time.paused and not time.running and not time.ended))
+
+
+def _launcher_pause_point(launcher_state: dict | None) -> tuple[int | None, int | None, bool]:
+    if not isinstance(launcher_state, dict):
+        return None, None, False
+    raw_ns = launcher_state.get("paused_at_ns")
+    raw_ms = launcher_state.get("paused_at_ms")
+    if type(raw_ns) is int:
+        ls_ns: int | None = raw_ns
+    elif type(raw_ms) is int:
+        ls_ns = raw_ms * NS_PER_MS
+    else:
+        ls_ns = None
+    raw_epoch = launcher_state.get("time_epoch")
+    ls_epoch = raw_epoch if (type(raw_epoch) is int and raw_epoch >= 0) else None
+    ls_holding = launcher_state.get("holding") is True
+    return ls_ns, ls_epoch, ls_holding
+
+
+def _decode_sample_for_peer(peer: _Peer, sample: Sample) -> dict[str, object]:
+    if peer.sample is sample:
+        return dict(peer.values())
+    raw = sample.decode(peer.types)
+    return {v["name"]: x for v, x in zip(peer.slots, raw) if v is not None}
+
+
 def build_run_snapshot_payload(
     *,
     instance: str,
@@ -410,58 +462,69 @@ def build_run_snapshot_payload(
     ended_sim_ms: int | None,
     reason: str | None,
     pre_end_connected: dict[str, bool] | None = None,
+    snapshot: MergedSnapshot | None = None,
+    watch_time: TimeInfo | None = None,
 ) -> dict:
-    """Projects current `Variables` state into a `RunSnapshotResponse` payload."""
+    """Projects a single consistent observation point into a `RunSnapshotResponse` payload."""
     selected = [peers[name] for name in peer_names] if peer_names is not None else list(peers.values())
-    current_reads = [p.read for p in selected if p.read is not None and p.read.epoch == epoch]
 
     sim_ns: int | None = None
-    if run_state == "paused":
+    time_epoch: int | None = None
+    holding = False
+
+    if snapshot is not None:
+        sim_ns = snapshot.time.now_ns
+        time_epoch = snapshot.time.time_epoch
+        holding = False if run_state == "ended" else _time_is_holding(snapshot.time)
+    elif run_state == "paused":
+        current_reads = [p.read for p in selected if p.read is not None and p.read.epoch == epoch]
         if current_reads:
-            sim_ns = min(r.now_ns for r in current_reads)
+            ref_read = min(current_reads, key=lambda r: (r.now_ns, r.time_epoch))
+            sim_ns = ref_read.now_ns
+            time_epoch = ref_read.time_epoch
+            holding = any(r.holding for r in current_reads)
         elif time is not None:
             sim_ns = time.now_ns
-        elif isinstance(launcher_state, dict):
-            raw_ns = launcher_state.get("paused_at_ns")
-            raw_ms = launcher_state.get("paused_at_ms")
-            if type(raw_ns) is int:
-                sim_ns = raw_ns
-            elif type(raw_ms) is int:
-                sim_ns = raw_ms * NS_PER_MS
-    else:
-        if time is not None:
-            sim_ns = time.now_ns
+            time_epoch = time.time_epoch
+            holding = _time_is_holding(time)
         else:
-            any_reads = [p.read.now_ns for p in peers.values() if p.read is not None]
-            if any_reads:
-                sim_ns = max(any_reads)
-            elif ended_sim_ms is not None:
-                sim_ns = ended_sim_ms * NS_PER_MS
-
-    ls_epoch = (
-        launcher_state["time_epoch"]
-        if isinstance(launcher_state, dict)
-        and type(launcher_state.get("time_epoch")) is int
-        and launcher_state["time_epoch"] >= 0
-        else None
-    )
-    t_epoch = time.time_epoch if time is not None else None
-    if t_epoch is not None and t_epoch > 0:
-        time_epoch: int | None = max(t_epoch, ls_epoch) if ls_epoch is not None else t_epoch
-    elif ls_epoch is not None:
-        time_epoch = ls_epoch
+            ls_ns, ls_epoch, ls_holding = _launcher_pause_point(launcher_state)
+            if ls_ns is not None and watch_time is not None:
+                use_launcher = (
+                    (ls_epoch is not None and (ls_epoch, ls_ns) >= (watch_time.time_epoch, watch_time.now_ns))
+                    or (ls_epoch is None and ls_ns >= watch_time.now_ns)
+                )
+                if use_launcher:
+                    sim_ns, time_epoch, holding = ls_ns, ls_epoch, ls_holding
+                else:
+                    sim_ns = watch_time.now_ns
+                    time_epoch = watch_time.time_epoch
+                    holding = _time_is_holding(watch_time)
+            elif ls_ns is not None:
+                sim_ns, time_epoch, holding = ls_ns, ls_epoch, ls_holding
+            elif watch_time is not None:
+                sim_ns = watch_time.now_ns
+                time_epoch = watch_time.time_epoch
+                holding = _time_is_holding(watch_time)
+            else:
+                sim_ns, time_epoch, holding = None, ls_epoch, ls_holding
     else:
-        time_epoch = t_epoch
-
-    if run_state == "ended":
         holding = False
-    elif current_reads or time is not None:
-        holding = (
-            any(r.holding for r in current_reads)
-            or (time is not None and (time.holding or (time.paused and not time.running and not time.ended)))
-        )
-    else:
-        holding = bool(isinstance(launcher_state, dict) and launcher_state.get("holding") is True)
+        if time is not None and time.ended:
+            sim_ns, time_epoch = time.now_ns, time.time_epoch
+        elif watch_time is not None and watch_time.ended:
+            sim_ns, time_epoch = watch_time.now_ns, watch_time.time_epoch
+        elif time is not None:
+            sim_ns, time_epoch = time.now_ns, time.time_epoch
+        elif watch_time is not None:
+            sim_ns, time_epoch = watch_time.now_ns, watch_time.time_epoch
+        else:
+            any_reads = [p.read for p in peers.values() if p.read is not None]
+            if any_reads:
+                latest_read = max(any_reads, key=lambda r: (r.now_ns, r.time_epoch))
+                sim_ns, time_epoch = latest_read.now_ns, latest_read.time_epoch
+            elif ended_sim_ms is not None:
+                sim_ns, time_epoch = ended_sim_ms * NS_PER_MS, None
 
     out_peers: dict[str, dict] = {}
     for peer in selected:
@@ -471,20 +534,61 @@ def build_run_snapshot_payload(
             else peer.connected
         )
         trivial_settled = (not connected) or (peer.virtual_time is False)
-        peer_settled = (
-            True
-            if trivial_settled
-            else (peer.read is not None and peer.read.epoch == epoch and peer.read.is_settled)
-        )
+        if snapshot is not None:
+            if peer.name in snapshot.samples:
+                snap_sample = snapshot.samples[peer.name]
+                snap_inc = snapshot.peer_incarnation.get(peer.name) or (
+                    snap_sample.incarnation if snap_sample is not None else None
+                )
+                inc_ok = snap_inc is None or snap_inc == peer.incarnation
+                if inc_ok:
+                    peer_settled = (
+                        True
+                        if trivial_settled
+                        else (snapshot.consistent and bool(snapshot.peer_settled.get(peer.name, snapshot.standing)))
+                    )
+                    if (
+                        snap_sample is not None
+                        and snap_sample.incarnation == peer.incarnation
+                        and snap_sample.count == len(peer.types)
+                    ):
+                        sample: Sample | None = snap_sample
+                        values = _decode_sample_for_peer(peer, snap_sample)
+                    elif peer.sample is not None and (not connected or peer.sample.time_ns <= snapshot.time.now_ns):
+                        sample = peer.sample
+                        values = dict(peer.values())
+                    else:
+                        sample = None
+                        values = {}
+                    availability = project_peer_availability(peer, snapshot.peer_availability.get(peer.name))
+                else:
+                    peer_settled = trivial_settled
+                    sample = peer.sample
+                    values = dict(peer.values()) if sample is not None else {}
+                    availability = project_peer_availability(peer, None)
+            else:
+                peer_settled = trivial_settled
+                sample = peer.sample
+                values = dict(peer.values()) if sample is not None else {}
+                availability = project_peer_availability(peer, None)
+        else:
+            read_current = peer.read is not None and peer.read.epoch == epoch
+            peer_settled = True if trivial_settled else (read_current and peer.read.is_settled)
+            sample = peer.sample
+            values = dict(peer.values()) if sample is not None else {}
+            if (read_current or run_state == "ended") and peer.read is not None and peer.read.availability is not None:
+                availability = project_peer_availability(peer, dict(peer.read.availability))
+            else:
+                availability = project_peer_availability(peer, None)
+
         if not connected:
             status = "disconnected"
         elif run_state != "ended" and not peer_settled:
             status = "not-settled"
-        elif peer.sample is None:
+        elif sample is None:
             status = "waiting"
         else:
             status = "observed"
-        sample = peer.sample
         out_peers[peer.name] = {
             "status": status,
             "connected": connected,
@@ -494,8 +598,8 @@ def build_run_snapshot_payload(
             "sample_ms": None if sample is None else sample.time_ns // NS_PER_MS,
             "sample_ns": None if sample is None else sample.time_ns,
             "sample_seq": sample.sequence if (sample is not None and sample.sequence >= 1) else None,
-            "values": dict(peer.values()) if sample is not None else {},
-            "availability": {v["name"]: v["availability"] for v in peer.variables},
+            "values": values,
+            "availability": availability,
         }
 
     return {

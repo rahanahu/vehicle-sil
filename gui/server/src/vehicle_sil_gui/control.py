@@ -285,7 +285,10 @@ class GrpcSource:
         settled = getattr(reply, "settled", reply.consistent)
         peer_settled: dict[str, bool] = {}
         peer_availability: dict[str, dict[str, str]] = {}
+        peer_incarnation: dict[str, str] = {}
         for v in reply.values:
+            if v.incarnation:
+                peer_incarnation[v.peer] = v.incarnation
             peer_settled[v.peer] = (bool(v.settled) or bool(settled)) if self._supports_peer_settled else bool(settled)
             raw_av = getattr(v, "availability", ())
             if raw_av:
@@ -301,6 +304,7 @@ class GrpcSource:
             settled=settled,
             peer_settled=peer_settled,
             peer_availability=peer_availability,
+            peer_incarnation=peer_incarnation,
         )
 
     async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:

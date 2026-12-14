@@ -405,6 +405,7 @@ class RunManager:
             raise Refused(404, "not-found", f"no run named {run_id!r} is available")
         self._require_variables_ready(run, run_id)
         self._require_snapshot_peers(run, run_id, req_peers)
+        snapshot = None
         is_ended = run.session.state == "ended" or run.variables.state == "ended"
         if not is_ended:
             if not self._is_run_paused(run):
@@ -414,11 +415,11 @@ class RunManager:
                     f"run {run_id!r} is running: pause it before reading a snapshot",
                 )
             target_peers = set(req_peers) if req_peers is not None else None
-            await run.variables.refresh(target_peers, force=True)
+            snapshot = await run.variables.refresh(target_peers, force=True)
             self.not_closing()
             self._require_variables_ready(run, run_id)
             self._require_snapshot_peers(run, run_id, req_peers)
-            snap_time = run.variables._last_snapshot_time
+            snap_time = snapshot.time if snapshot is not None else run.variables._last_snapshot_time
             is_ended = (
                 run.session.state == "ended"
                 or run.variables.state == "ended"
@@ -439,6 +440,7 @@ class RunManager:
             peer_names=req_peers,
             launcher_state=run.session.launcher_state,
             ended_sim_ms=run.session.ended_sim_ms,
+            snapshot=snapshot,
         )
 
     def get_recording(self, *, directory: str | None = None) -> dict:

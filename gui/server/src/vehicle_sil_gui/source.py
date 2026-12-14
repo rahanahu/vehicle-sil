@@ -93,6 +93,7 @@ class SnapshotInfo:
     settled: bool | None = None
     peer_settled: dict[str, bool] = field(default_factory=dict)
     peer_availability: dict[str, dict[str, str]] = field(default_factory=dict)
+    peer_incarnation: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
