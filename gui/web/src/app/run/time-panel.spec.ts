@@ -5,6 +5,40 @@ import { OperationFailure } from '../core/session/gui-client';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { DEFAULT_STEP_MS as REEXPORTED_DEFAULT_STEP_MS, TimePanel } from './time-panel';
 
+const yes: Control = { ok: true, reason: null, caution: null };
+const no = (code: string, message: string): Control => ({
+  ok: false,
+  reason: { code, message },
+  caution: null,
+});
+
+function createFakeTime(overrides: Record<string, unknown> = {}) {
+  return {
+    target: signal<RunTarget | null>({ run_id: '1', instance: 'server' }),
+    stepText: signal(String(DEFAULT_STEP_MS)),
+    simMs: signal(0),
+    speed: signal(1),
+    actualSpeed: signal(null),
+    paused: signal(true),
+    paced: signal(false),
+    behind: signal(false),
+    lateness: signal(null),
+    lastCommand: signal(null),
+    waiting: signal(false),
+    controls: signal({
+      pause: no('paused', 'paused'),
+      resume: yes,
+      step: { ...yes, min_ms: 1, max_ms: 60000 },
+      speed: { ...yes, min: 0.01, max: 1000, fastest: true },
+    }),
+    failure: signal<OperationFailure | null>(null),
+    answerTimeoutMs: 5000,
+    step: () => Promise.resolve(),
+    setSpeed: () => Promise.resolve(),
+    ...overrides,
+  };
+}
+
 describe('TimePanel: the step field', () => {
   let fixture: ComponentFixture<TimePanel>;
   let steps: number[];
@@ -19,33 +53,15 @@ describe('TimePanel: the step field', () => {
     target.set(firstRun);
     stepText.set(String(DEFAULT_STEP_MS));
     // 一時停止していて、ステップ送りができる時刻
-    const time = {
+    const time = createFakeTime({
       target,
       stepText,
-      simMs: signal(0),
-      speed: signal(1),
-      actualSpeed: signal(null),
-      paused: signal(true),
-      paced: signal(false),
-      behind: signal(false),
-      lateness: signal(null),
-      lastCommand: signal(null),
-      waiting: signal(false),
-      controls: signal({
-        pause: { ok: false, reason: { code: 'paused', message: 'paused' }, caution: null },
-        resume: { ok: true, reason: null, caution: null },
-        step: { ok: true, reason: null, caution: null, min_ms: 1, max_ms: 60000 },
-        speed: { ok: true, reason: null, caution: null, min: 0.01, max: 1000, fastest: true },
-      }),
-      failure: signal(null),
-      answerTimeoutMs: 5000,
       step: (ms: number, shown: RunTarget | null) => {
         steps.push(ms);
         targets.push(shown);
         return Promise.resolve();
       },
-      setSpeed: () => Promise.resolve(),
-    };
+    });
     TestBed.configureTestingModule({
       providers: [{ provide: SimulationTime, useValue: time }],
     });
@@ -143,12 +159,6 @@ describe('TimePanel: the step field', () => {
 });
 
 describe('TimePanel: why an operation cannot be used', () => {
-  const yes: Control = { ok: true, reason: null, caution: null };
-  const no = (code: string, message: string): Control => ({
-    ok: false,
-    reason: { code, message },
-    caution: null,
-  });
   /** 外につないで実時間を保つ実行（ランチャーの `allowed` を正面の口が写したもの）。 */
   const REAL_TIME = 'this run is connected outside the simulation and keeps to real time';
   const realTime = (): FrontControls => ({
@@ -171,25 +181,16 @@ describe('TimePanel: why an operation cannot be used', () => {
     controls.set(realTime());
     failure.set(null);
     speeds.length = 0;
-    const time = {
-      target: signal({ run_id: '1', instance: 'server' }),
-      stepText: signal(String(DEFAULT_STEP_MS)),
+    const time = createFakeTime({
       simMs: signal(1000),
-      speed: signal(1),
       actualSpeed: signal(1),
       paused: signal(false),
       paced: signal(true),
-      behind: signal(false),
-      lateness: signal(null),
-      lastCommand: signal(null),
-      waiting: signal(false),
       controls,
       failure,
-      answerTimeoutMs: 5000,
-      step: () => Promise.resolve(),
       setSpeed: (value: number | 'max') =>
         Promise.resolve(speeds.push(value)).then(() => undefined),
-    };
+    });
     TestBed.configureTestingModule({ providers: [{ provide: SimulationTime, useValue: time }] });
     fixture = TestBed.createComponent(TimePanel);
     await fixture.whenStable();

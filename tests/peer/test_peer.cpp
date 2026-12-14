@@ -1113,8 +1113,8 @@ TEST_CASE(peer_passes_on_how_long_it_waits_for_a_name_in_use)
     o.participant = "Taken";
     o.registry_uri = registry.uri;
     Peer first(o);
-    o.name_in_use_wait = 200ms;
-    CHECK(throws_with<SilKit::ProtocolError>([&] { Peer second(o); }, "refused the name \"Taken\" for 200 ms"));
+    o.name_in_use_wait = 60ms;
+    CHECK(throws_with<SilKit::ProtocolError>([&] { Peer second(o); }, "refused the name \"Taken\" for 60 ms"));
 }
 
 TEST_CASE(peer_refuses_network_names_that_cannot_be_applied)

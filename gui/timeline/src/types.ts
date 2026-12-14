@@ -1,5 +1,6 @@
 export type {
   VehicleSilTimelineAttributes,
+  VehicleSilTimelineCompareLoadDetail,
   VehicleSilTimelineComparison,
   VehicleSilTimelineContract,
   VehicleSilTimelineElement,
@@ -18,12 +19,23 @@ export type {
   VehicleSilTimelineMessages,
   VehicleSilTimelineOpenCanDetail,
   VehicleSilTimelinePart,
+  VehicleSilTimelineCanLogMeta,
   VehicleSilTimelineProperties,
   VehicleSilTimelineWatchCondition,
+  TimelineAvailabilityReason,
+  TimelineAvailabilityState,
+  TimelineEventsRecording,
   TimelineNetworkKind,
 } from '../vehicle-sil-timeline.d.ts';
 
-import type { TimelineNetworkKind, VehicleSilTimelineFault } from '../vehicle-sil-timeline.d.ts';
+import type {
+  TimelineAvailabilityReason,
+  TimelineAvailabilityState,
+  TimelineEventsRecording,
+  TimelineNetworkKind,
+  VehicleSilTimelineCanLogMeta,
+  VehicleSilTimelineFault,
+} from '../vehicle-sil-timeline.d.ts';
 
 export const FORMAT = 3;
 export const SUPPORTED_FORMATS = [2, 3] as const;
@@ -76,6 +88,7 @@ export const SVG = 'http://www.w3.org/2000/svg';
 export const LANE_NUMBER_HEIGHT = 76;
 export const COMPACT_NUMBER_HEIGHT = 44;
 export const BAND_HEIGHT = 24;
+export const COMPARE_BAND_EXTRA = 6;
 export const STRIP_HEIGHT = 16;
 export const STEP_ROW = 22;
 export const FAULT_ROW = 20;
@@ -160,6 +173,7 @@ export interface RawComparison {
 export interface RawWatchCondition {
   variable: string;
   compare: RawComparison[];
+  availability?: TimelineAvailabilityState;
   [key: string]: unknown;
 }
 
@@ -184,6 +198,11 @@ export interface RawFailedCondition {
   actual?: number | boolean | null;
   value?: number | boolean | null;
   sample_ms?: number | null;
+  expected_availability?: TimelineAvailabilityState;
+  actual_availability?: TimelineAvailabilityState | null;
+  availability_ms?: number | null;
+  availability_since_ms?: number | null;
+  availability_reason?: TimelineAvailabilityReason | null;
   compared?: RawFailedCompared[];
 }
 
@@ -202,6 +221,36 @@ export interface RawFailed {
   write?: number | null;
   conditions?: RawFailedCondition[];
   writes?: RawFailedWrite[];
+}
+
+export interface RawCanEvidenceSignal {
+  name: string;
+  expected: string;
+  actual: string;
+  state: string;
+  matched: boolean;
+  [key: string]: unknown;
+}
+
+export interface RawCanEvidence {
+  network: string;
+  kind: string;
+  message?: string;
+  can_id?: number;
+  extended?: boolean;
+  pgn?: number;
+  sa?: number;
+  da?: number;
+  at_ms?: number;
+  started_at_ms?: number;
+  observable_at_ms?: number;
+  ack_at_ms?: number;
+  seq?: number;
+  first_seq?: number;
+  last_seq?: number;
+  matched_count: number;
+  signals: RawCanEvidenceSignal[];
+  [key: string]: unknown;
 }
 
 export interface RawCallStackFrame {
@@ -229,6 +278,7 @@ export interface RawStep {
   watch?: RawWatch | null;
   failure?: RawFailed | null;
   failed?: RawFailed | null;
+  can_evidence?: RawCanEvidence;
   call_stack?: RawCallStackFrame[] | null;
   [key: string]: unknown;
 }
@@ -254,6 +304,11 @@ export interface IndexedLine extends RawLine {
   index: number;
 }
 
+export interface RawAvailabilityEntry {
+  at_ms: number;
+  state: TimelineAvailabilityState | null;
+}
+
 export interface RawSeries {
   variable: string;
   source: string;
@@ -264,6 +319,7 @@ export interface RawSeries {
   first_ms?: number | null;
   last_ms?: number | null;
   samples?: number | null;
+  availability?: RawAvailabilityEntry[];
   [key: string]: unknown;
 }
 
@@ -292,10 +348,21 @@ export interface RawCanDropped {
   dropped_before_ms?: number;
 }
 
+export interface RawAvailabilityDropped {
+  variable: string;
+  dropped: number;
+  dropped_from_ms?: number | null;
+  dropped_before_ms?: number | null;
+  [key: string]: unknown;
+}
+
 export interface RawLimits {
   dropped?: RawDropped[];
   events_dropped?: RawEventsDropped[];
   can_dropped?: RawCanDropped[];
+  availability_per_series?: number;
+  availability_total?: number;
+  availability_dropped?: RawAvailabilityDropped[];
   [key: string]: unknown;
 }
 
@@ -334,6 +401,7 @@ export interface RawCanFrame {
 export interface RawFaultDropCounts {
   tx_canceled?: number;
   rx_suppressed?: number;
+  measured?: boolean;
 }
 
 export interface RawFault {
@@ -348,7 +416,7 @@ export interface RawFault {
   effective_start_ms?: number | null;
   effective_end_ms?: number | null;
   end_reason?: string;
-  drop_counts?: RawFaultDropCounts | null;
+  drop_counts?: RawFaultDropCounts;
   matched_controllers?: number;
   [key: string]: unknown;
 }
@@ -385,8 +453,10 @@ export interface RawTimeline {
   series: RawSeries[];
   findings?: RawFinding[];
   limits?: RawLimits;
+  recording?: { events?: boolean; [key: string]: unknown } | null;
   events?: RawEcuEvent[];
   can_frames?: RawCanFrame[];
+  can_log?: Record<string, unknown> | null;
   faults?: RawFault[];
   [key: string]: unknown;
 }
@@ -394,6 +464,12 @@ export interface RawTimeline {
 export interface SeriesGap {
   from: number;
   before: number;
+  dropped: number;
+}
+
+export interface AvailabilityGap {
+  from: number;
+  before: number | null;
   dropped: number;
 }
 
@@ -409,6 +485,7 @@ export interface SeriesModel {
   firstMs: number | null;
   lastMs: number | null;
   samples: number | null;
+  availability?: RawAvailabilityEntry[] | null;
 }
 
 export interface ResolvedComparison {
@@ -453,6 +530,7 @@ export interface WatchBand {
   limit: number | null;
   limitValue: number | null;
   compare: RawComparison[];
+  availability: TimelineAvailabilityState | null;
   dynamic: boolean;
   slices: BandSlice[];
   status: string;
@@ -473,6 +551,11 @@ export interface FailureConditionModel {
   valueText: string | null;
   sampleMs: number | null;
   mode: string | null;
+  expectedAvailability?: TimelineAvailabilityState | null;
+  actualAvailability?: TimelineAvailabilityState | null;
+  availabilityMs?: number | null;
+  availabilitySinceMs?: number | null;
+  availabilityReason?: TimelineAvailabilityReason | null;
   compared?: FailureComparedModel[];
 }
 
@@ -537,6 +620,7 @@ export interface VariableModel {
   lines: IndexedLine[];
   marks: VariableMark[];
   gaps: { written?: SeriesGap; sampled?: SeriesGap; [key: string]: SeriesGap | undefined };
+  availabilityGaps?: AvailabilityGap[];
   failing: boolean;
 }
 
@@ -607,8 +691,10 @@ export interface TimelineModel {
   events: EcuEventModel[];
   eventGroups: EcuEventGroup[];
   eventsDropped: RawEventsDropped[];
+  eventsRecording: TimelineEventsRecording;
   canFrames: CanFrameModel[];
   canDropped: RawCanDropped[];
+  canLog: VehicleSilTimelineCanLogMeta | null;
   faults: VehicleSilTimelineFault[];
   late: boolean;
   domain: TimelineView;

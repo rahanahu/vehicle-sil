@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from yarl import URL
-from conftest import CONFIGS, REPOSITORY, Client, gui_server, run_async
+from conftest import CONFIGS, REPOSITORY, Client, run_stub_gui
 from vehicle_sil_gui import dashboard
 from vehicle_sil_gui.paths import ConfigRoot, PathRejected
 
@@ -301,64 +301,61 @@ def test_module_paths(tmp_path: Path, root: Path) -> None:
 def test_the_server_serves_the_file_and_its_panels(tmp_path: Path, root: Path) -> None:
     shutil.copy(EXAMPLE / "simulation.dashboard.yaml", root / "simulation.dashboard.yaml")
     (root / "panels" / "notes.txt").write_text("not served")
-    with gui_server(tmp_path, root=root) as gui:
-        async def main(c: Client) -> None:
-            status, body = await c.get("api/dashboard?file=simulation.yaml")
-            assert status == 200 and body["found"] and not body["errors"], body
-            url = body["dashboard"]["panels"][0]["url"]
-            key = url.split("/")[1]
-            assert url == f"panels/{key}/panels/rpm-bar.js" and key not in gui.token and gui.token not in url
-            # The module: JavaScript, never sniffed, the same CSP; no token needed (an import has no header)
-            async with c.http.get(f"{gui.base}/{url}") as r:
-                assert r.status == 200
-                assert r.headers["Content-Type"] == "text/javascript; charset=utf-8"
-                assert r.headers["X-Content-Type-Options"] == "nosniff"
-                assert r.headers["Cross-Origin-Resource-Policy"] == "same-origin"  # no <script src> from elsewhere
-                assert r.headers["Cache-Control"] == "no-store"
-                assert "script-src 'self'" in r.headers["Content-Security-Policy"]
-                assert await r.read() == (root / "panels" / "rpm-bar.js").read_bytes()
-            # Not without the key, not with a wrong one, not other files, not out of panels/
-            for path in (f"panels/{key}x/panels/rpm-bar.js", "panels/wrong/panels/rpm-bar.js",
-                         "panels/panels/rpm-bar.js", f"panels/{key}/panels/notes.txt",
-                         f"panels/{key}/simulation.yaml", f"panels/{key}/panels/%2e%2e/simulation.yaml",
-                         f"panels/{key}/..%2fsimulation.yaml", f"panels/{key}/panels/rpm-bar.js%00.txt", "panels"):
-                async with c.http.get(URL(f"{gui.base}/{path}", encoded=True)) as r:
-                    assert r.status == 404, path
-                    assert "customElements" not in await r.text()
-            # Other pages and other hosts: refused before the key is looked at
-            async with c.http.get(f"{gui.base}/{url}", headers={"Origin": "http://evil.example"}) as r:
-                assert r.status == 403
-            async with c.http.get(f"{gui.base}/{url}", headers={"Host": "evil.example"}) as r:
-                assert r.status == 403
-            # The file of a configuration: the token, and the same path checks as api/check
-            async with c.http.get(f"{gui.base}/api/dashboard?file=simulation.yaml") as r:
-                assert r.status == 401
-            for file, code in (("../x.yaml", "outside-root"), ("missing.yaml", "file-not-found"),
-                               ("panels/rpm-bar.js", "not-a-configuration"), ("", "invalid-path")):
-                status, body = await c.get(f"api/dashboard?file={file}")
-                assert body["error"]["code"] == code, (file, body)
-            status, body = await c.get("api/dashboard")
-            assert body["error"]["code"] == "invalid-path"
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        gui = c.gui
+        status, body = await c.get("api/dashboard?file=simulation.yaml")
+        assert status == 200 and body["found"] and not body["errors"], body
+        url = body["dashboard"]["panels"][0]["url"]
+        key = url.split("/")[1]
+        assert url == f"panels/{key}/panels/rpm-bar.js" and key not in gui.token and gui.token not in url
+        # The module: JavaScript, never sniffed, the same CSP; no token needed (an import has no header)
+        async with c.http.get(f"{gui.base}/{url}") as r:
+            assert r.status == 200
+            assert r.headers["Content-Type"] == "text/javascript; charset=utf-8"
+            assert r.headers["X-Content-Type-Options"] == "nosniff"
+            assert r.headers["Cross-Origin-Resource-Policy"] == "same-origin"  # no <script src> from elsewhere
+            assert r.headers["Cache-Control"] == "no-store"
+            assert "script-src 'self'" in r.headers["Content-Security-Policy"]
+            assert await r.read() == (root / "panels" / "rpm-bar.js").read_bytes()
+        # Not without the key, not with a wrong one, not other files, not out of panels/
+        for path in (f"panels/{key}x/panels/rpm-bar.js", "panels/wrong/panels/rpm-bar.js",
+                     "panels/panels/rpm-bar.js", f"panels/{key}/panels/notes.txt",
+                     f"panels/{key}/simulation.yaml", f"panels/{key}/panels/%2e%2e/simulation.yaml",
+                     f"panels/{key}/..%2fsimulation.yaml", f"panels/{key}/panels/rpm-bar.js%00.txt", "panels"):
+            async with c.http.get(URL(f"{gui.base}/{path}", encoded=True)) as r:
+                assert r.status == 404, path
+                assert "customElements" not in await r.text()
+        # Other pages and other hosts: refused before the key is looked at
+        async with c.http.get(f"{gui.base}/{url}", headers={"Origin": "http://evil.example"}) as r:
+            assert r.status == 403
+        async with c.http.get(f"{gui.base}/{url}", headers={"Host": "evil.example"}) as r:
+            assert r.status == 403
+        # The file of a configuration: the token, and the same path checks as api/check
+        async with c.http.get(f"{gui.base}/api/dashboard?file=simulation.yaml") as r:
+            assert r.status == 401
+        for file, code in (("../x.yaml", "outside-root"), ("missing.yaml", "file-not-found"),
+                           ("panels/rpm-bar.js", "not-a-configuration"), ("", "invalid-path")):
+            status, body = await c.get(f"api/dashboard?file={file}")
+            assert body["error"]["code"] == code, (file, body)
+        status, body = await c.get("api/dashboard")
+        assert body["error"]["code"] == "invalid-path"
+    run_stub_gui(main, tmp_path, root=root)
 
 
 def test_a_wrong_url_under_panels_is_not_the_screen(tmp_path: Path) -> None:
-    with gui_server(tmp_path) as gui:
-        async def main(c: Client) -> None:
-            async with c.http.get(f"{gui.base}/panels/x") as r:
-                assert r.status == 404
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        gui = c.gui
+        async with c.http.get(f"{gui.base}/panels/x") as r:
+            assert r.status == 404
+    run_stub_gui(main, tmp_path)
 
 
 def test_the_panel_key_changes_with_each_start(tmp_path: Path, root: Path) -> None:
     shutil.copy(EXAMPLE / "simulation.dashboard.yaml", root / "simulation.dashboard.yaml")
-    keys = []
-    for _ in range(2):
-        with gui_server(tmp_path, root=root) as gui:
-            async def main(c: Client) -> str:
-                status, body = await c.get("api/dashboard?file=simulation.yaml")
-                return body["dashboard"]["panels"][0]["url"].split("/")[1]
-            keys.append(run_async(main, gui))
+    async def main(c: Client) -> str:
+        status, body = await c.get("api/dashboard?file=simulation.yaml")
+        return body["dashboard"]["panels"][0]["url"].split("/")[1]
+    keys = [run_stub_gui(main, tmp_path, root=root) for _ in range(2)]
     assert keys[0] != keys[1]
 
 

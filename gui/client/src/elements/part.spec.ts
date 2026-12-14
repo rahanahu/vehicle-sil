@@ -1,3 +1,4 @@
+import { settle } from '../testing/elements-harness';
 import { fakeFront } from './fake-front';
 import './index';
 import { pageIntent, setReasonText } from './index';
@@ -16,8 +17,6 @@ vi.mock('../index', async (original) => ({
     return page.connect();
   },
 }));
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 beforeEach(() => (page.calls.length = 0));
 afterEach(() => {

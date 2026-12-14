@@ -12,6 +12,7 @@ import {
   viewChild,
 } from '@angular/core';
 import { DashboardPanelModule, errorMessage } from '@vehicle-sil/gui-client';
+import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT, GUI_FRONT } from '../core/session/gui-client';
 import { DashboardPanel } from './dashboard-spec';
 import { panelProblemText } from './labels';
@@ -151,6 +152,17 @@ export class PanelModules {
           </button>
         }
       </div>
+      @if (missingVariables().length > 0) {
+        <div class="var-warning" role="status" data-testid="panel-missing-variables">
+          <span class="mark" aria-hidden="true">⚠</span>
+          <span class="var-warning-body">
+            <span i18n="@@panelMissingVariablesHeading">この実行にない変数が指定されています:</span>
+            @for (name of missingVariables(); track name) {
+              <code class="var-name" lang="en">{{ name }}</code>
+            }
+          </span>
+        </div>
+      }
       <div #slot class="slot"></div>
       @if (problem(); as text) {
         <p class="problem" data-testid="panel-problem">
@@ -233,6 +245,34 @@ export class PanelModules {
       overflow-wrap: anywhere;
     }
 
+    .var-warning {
+      display: flex;
+      align-items: baseline;
+      gap: var(--app-space-1);
+      padding: var(--app-space-1) var(--app-space-2);
+      border: 1px solid var(--pw-warn-border, var(--mat-sys-error));
+      border-radius: var(--mat-sys-corner-small);
+      background: var(--pw-warn-soft, var(--mat-sys-error-container));
+      color: var(--pw-warn-ink, var(--mat-sys-on-error-container));
+      font: var(--mat-sys-body-small);
+      overflow-wrap: anywhere;
+    }
+
+    .var-warning-body {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 6px;
+      min-inline-size: 0;
+    }
+
+    .var-name {
+      font-family: var(--app-font-mono);
+      font-size: 0.85em;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+
     .mark {
       margin-inline-end: var(--app-space-1);
     }
@@ -247,6 +287,7 @@ export class PanelModules {
 export class PanelHost {
   private readonly client = inject(GUI_CLIENT);
   private readonly front = inject(GUI_FRONT);
+  private readonly variables = inject(EcuVariables);
   private readonly loader = inject(PanelModules);
   private readonly document = inject(DOCUMENT);
   readonly panel = input.required<DashboardPanel>();
@@ -256,6 +297,9 @@ export class PanelHost {
   private readonly slot = viewChild<ElementRef<HTMLElement>>('slot');
   protected readonly problem = signal<string | null>(null);
   protected readonly reloading = signal(false);
+  protected readonly missingVariables = computed<readonly string[]>(() =>
+    this.variables.missingRunVariables(this.panel().variables ?? []),
+  );
   protected readonly title = computed(() => this.panel().label ?? this.panel().panel);
   protected readonly reloadLabel = computed(
     () => $localize`:@@panelReloadAria:${this.title()}:title: パネルを再読み込み`,

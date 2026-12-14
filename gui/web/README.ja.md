@@ -191,7 +191,6 @@ e2e のテストは、GUI サーバーを自分で起動し、終わったら止
 | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `app.spec.ts`                                    | 配信とルーティング                                                                                                                             |
 | `run.spec.ts`                                    | 実行の画面                                                                                                                                     |
-| `before-start.spec.ts`                           | 最初のステップの前                                                                                                                             |
 | `manual.spec.ts`                                 | 自分で起動する participant                                                                                                                     |
 | `connect.spec.ts`                                | ネットワークを外につなぐ                                                                                                                       |
 | `scenario.spec.ts`                               | シナリオ                                                                                                                                       |
@@ -200,7 +199,7 @@ e2e のテストは、GUI サーバーを自分で起動し、終わったら止
 | `layout.spec.ts`、`support/layout.ts`            | レイアウト                                                                                                                                     |
 | `support/gui-server.ts`                          | GUI サーバーの起動                                                                                                                             |
 | `support/run-page.ts`                            | 実行の画面の操作                                                                                                                               |
-| `variables.spec.ts`、`support/variables-page.ts` | 変数の画面                                                                                                                                     |
+| `variables.spec.ts`、`support/variables-page.ts` | 変数の画面（最初のステップの前を含む）                                                                                                         |
 | `shots.spec.ts`                                  | スクリーンショット                                                                                                                             |
 | `real/`                                          | 本物のランチャーで実行するテスト（`playwright.real.config.ts`）                                                                                |
 |                                                  | `real/design.spec.ts` はネットワークの設計の画面を、本物のランチャーと、`--describe` にだけ答える ECU（`support/describe-only-ecu.mjs`）で通す |

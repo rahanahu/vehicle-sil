@@ -379,7 +379,7 @@ TEST_CASE(timeline_keeps_the_newest_points_at_its_limits)
                "      ]\n"
                "    }\n"
                "  ],\n");
-    check_text(part(limited, "  \"limits\": {", "\n}\n"),
+    check_text(part(limited, "  \"limits\": {", "  \"recording\": {"),
                "  \"limits\": {\n"
                "    \"points_per_series\": 8,\n"
                "    \"points_total\": 1000,\n"
@@ -399,13 +399,13 @@ TEST_CASE(timeline_keeps_the_newest_points_at_its_limits)
                "        \"dropped_before_ms\": 250\n"
                "      }\n"
                "    ]\n"
-               "  }");
+               "  },\n");
     // The same with another step of the controller, which has looked further ahead when the
     // scenario is over.
     check_text(compared(timeline_of(text, 30ms, {}, catalog(), TimelineLimits{8, 1000})), compared(limited), "limited, another step");
     // All series together: the ones with the most points give first, down to the same number.
     const std::string total = timeline_of(text, 10ms, {}, catalog(), TimelineLimits{1000, 10});
-    check_text(part(total, "  \"limits\": {", "\n}\n"),
+    check_text(part(total, "  \"limits\": {", "  \"recording\": {"),
                "  \"limits\": {\n"
                "    \"points_per_series\": 1000,\n"
                "    \"points_total\": 10,\n"
@@ -425,7 +425,7 @@ TEST_CASE(timeline_keeps_the_newest_points_at_its_limits)
                "        \"dropped_before_ms\": 280\n"
                "      }\n"
                "    ]\n"
-               "  }");
+               "  },\n");
     check_text(compared(timeline_of(text, 30ms, {}, catalog(), TimelineLimits{1000, 10})), compared(total), "total, another step");
 }
 
@@ -2775,7 +2775,8 @@ TEST_CASE(manual_timeline_record_and_json_format_without_scenario)
     emptyIn.findings.clear();
     const std::string emptyJson = format_timeline_json(emptyIn);
     CHECK(emptyJson.find("  \"scenario\": null,\n  \"recorded_to_ms\": null,\n") != std::string::npos);
-    CHECK(emptyJson.find("\"events\"") == std::string::npos);
+    CHECK(emptyJson.find("\"recording\": {\n    \"events\": false\n  }") != std::string::npos);
+    CHECK(emptyJson.find("\"events\": [") == std::string::npos);
     CHECK(emptyJson.find("\"events_per_participant\"") == std::string::npos);
 }
 
@@ -2797,7 +2798,8 @@ TEST_CASE(timeline_record_events_bounded_eviction_truncation_and_json_format)
         in.time_step_ms = 10;
         in.record = &off;
         const std::string json = format_timeline_json(in);
-        CHECK(json.find("\"events\"") == std::string::npos);
+        CHECK(json.find("\"events\": [") == std::string::npos);
+        CHECK(json.find("\"recording\": {\n    \"events\": false\n  }") != std::string::npos);
         CHECK(json.find("\"events_per_participant\"") == std::string::npos);
         CHECK(json.find("\"events_total\"") == std::string::npos);
         CHECK(json.find("\"events_dropped\"") == std::string::npos);
@@ -3229,19 +3231,31 @@ TEST_CASE(timeline_faults_format_and_runner_fault_helpers)
         CHECK((*parsed)[0].effective_start_ms == std::optional<double>{300.25});
         CHECK((*parsed)[0].effective_end_ms == std::optional<double>{699.5});
         CHECK((*parsed)[0].end_reason == runner::FaultEndReason::ScheduledEnd);
-        CHECK_EQ((*parsed)[0].drop_counts.tx_canceled, std::uint64_t{4});
+        CHECK((*parsed)[0].drop_counts.tx_canceled == std::optional<std::uint64_t>{4});
         CHECK_EQ((*parsed)[0].matched_controllers, std::uint64_t{1});
         CHECK_EQ((*parsed)[0].line, std::size_t{12});
         CHECK((*parsed)[0].file == "scen.yaml");
 
-        // Fallback leaves both effective_start_ms and effective_end_ms unset (nullopt) and matched_controllers == 0.
+        // Fallback leaves effective timings and drop counts unset (nullopt) and matched_controllers == 0.
         const auto fb = runner::detail::fallback_fault_runs(entries);
         CHECK_EQ(fb.size(), std::size_t{1});
         CHECK(fb[0].end_reason == runner::FaultEndReason::Aborted);
         CHECK(!fb[0].effective_start_ms.has_value());
         CHECK(!fb[0].effective_end_ms.has_value());
+        CHECK(!fb[0].drop_counts.tx_canceled.has_value());
+        CHECK(!fb[0].drop_counts.rx_suppressed.has_value());
+        CHECK(!fb[0].drop_counts.measured());
         CHECK_EQ(fb[0].matched_controllers, std::uint64_t{0});
         CHECK(!fb[0].from_report);
+
+        // Fallback fault in Timeline JSON keeps integer 0/0 with measured=false for v0.11 format-3 compatibility.
+        TimelineInput fbTimeline;
+        fbTimeline.file = "simulation.yaml";
+        fbTimeline.time_step_ms = 5;
+        fbTimeline.faults = fb;
+        const std::string fbJson = format_timeline_json(fbTimeline);
+        CHECK(fbJson.find("\"tx_canceled\": 0,\n        \"rx_suppressed\": 0,\n        \"measured\": false") !=
+              std::string::npos);
 
         // assess_run produces fault-unmatched warning when from_report && matched_controllers == 0.
         runner::RunOutcome outcome;
@@ -3392,8 +3406,8 @@ TEST_CASE(timeline_synthesizes_ecu_gate_faults_from_series)
         CHECK(faults[0].effective_start_ms == std::optional<double>{100.0});
         CHECK(faults[0].effective_end_ms == std::optional<double>{400.0});
         CHECK(faults[0].end_reason == runner::FaultEndReason::Cleared);
-        CHECK_EQ(faults[0].drop_counts.tx_canceled, std::uint64_t{0});
-        CHECK_EQ(faults[0].drop_counts.rx_suppressed, std::uint64_t{0});
+        CHECK(!faults[0].drop_counts.tx_canceled.has_value());
+        CHECK(!faults[0].drop_counts.rx_suppressed.has_value());
         CHECK_EQ(faults[0].matched_controllers, std::uint64_t{1});
 
         CHECK_EQ(faults[1].index, std::size_t{1});
@@ -3416,7 +3430,12 @@ TEST_CASE(timeline_synthesizes_ecu_gate_faults_from_series)
         CHECK(json.find("\"direction\": \"tx\",") != std::string::npos);
         CHECK(json.find("\"direction\": \"both\",") != std::string::npos);
         CHECK(json.find("\"end_reason\": \"cleared\",") != std::string::npos);
+        CHECK(json.find("\"tx_canceled\": 0,\n        \"rx_suppressed\": 0,\n        \"measured\": false") !=
+              std::string::npos);
+        CHECK(json.find("\"tx_canceled\": null") == std::string::npos);
+        CHECK(json.find("\"rx_suppressed\": null") == std::string::npos);
         CHECK(json.find("\"matched_controllers\": 1") != std::string::npos);
+        CHECK(json.find("\"recording\": {\n    \"events\": false\n  }") != std::string::npos);
     }
 
     // 2. Open-ended false until end of run: requested_end_ms = null, effective_end_ms = recorded_to_ms,
@@ -3973,4 +3992,70 @@ TEST_CASE(timeline_emits_authoritative_scenario_failed_at_ms)
         CHECK(preJson.find("\"status\": \"failed\",") != std::string::npos);
         CHECK(preJson.find("failed_at_ms") == std::string::npos);
     }
+}
+
+TEST_CASE(timeline_json_emits_availability_watch_failure_series_and_limits_only_when_used)
+{
+    // Non-availability scenario omits all availability keys from watch, failure, series, and limits.
+    {
+        const std::string plain = timeline_of(kHead + "  - at_ms: 0\n    expect: { Body.level: 99 }\n", 10ms);
+        CHECK(plain.find("availability") == std::string::npos);
+    }
+
+    // Availability scenario emits watch.conditions[].availability, failure 5 keys, series[].availability
+    // (including "unknown" and null), and limits.availability_* (including dropped_before_ms: null).
+    ScenarioCatalog cat = catalog();
+    cat[0].describe_availability = true;
+    cat[0].variables[0].reports_availability = true;
+    const Scenario s = read("vehicle_sil_scenario: 2\n"
+                            "steps:\n"
+                            "  - at_ms: 0\n"
+                            "    expect: { Body.level: { availability: active } }\n",
+                            cat);
+    TimelineLimits lim;
+    lim.availability_per_series = 2;
+    lim.availability_total = 2;
+    TimelineRecord rec(s, lim);
+    rec.watch(0, TimelineRecord::Watch{WatchMode::At, at(0ms), std::nullopt});
+    rec.availability(0, at(0ms), control::Availability::Unknown);
+    rec.availability(0, at(10ms), control::Availability::Inactive);
+    rec.availability(0, at(20ms), control::Availability::Active);
+    rec.availability(0, at(30ms), std::nullopt);
+    TimelineFailure fail;
+    TimelineFailedCondition fc{0, std::nullopt, std::nullopt};
+    fc.expected_availability = control::Availability::Active;
+    fc.actual_availability = control::Availability::Unknown;
+    fc.availability_ms = at(0ms);
+    fc.availability_since_ms = at(0ms);
+    fc.availability_reason = AvailabilityReason::Mismatch;
+    fail.conditions.push_back(fc);
+    rec.failed(0, std::move(fail));
+    rec.close(at(5ms)); // trims kept > 5 ms after 0 ms was evicted -> dropped_before_ms == null
+
+    ScenarioRun run = scenario_not_run(s);
+    run.file = "scenario.yaml";
+    run.status = ScenarioStatus::Failed;
+    run.steps[0].status = StepStatus::Failed;
+    run.steps[0].at = at(0ms);
+    run.steps[0].code = "scenario-failed";
+    TimelineInput in;
+    in.file = "simulation.yaml";
+    in.time_step_ms = 10;
+    in.catalog = &cat;
+    in.scenario = &s;
+    in.run = &run;
+    in.record = &rec;
+    const std::string json = format_timeline_json(in);
+    CHECK(json.find("\"availability\": \"active\"") != std::string::npos);
+    CHECK(json.find("\"expected_availability\": \"active\"") != std::string::npos);
+    CHECK(json.find("\"actual_availability\": \"unknown\"") != std::string::npos);
+    CHECK(json.find("\"availability_ms\": 0") != std::string::npos);
+    CHECK(json.find("\"availability_since_ms\": 0") != std::string::npos);
+    CHECK(json.find("\"availability_reason\": \"mismatch\"") != std::string::npos);
+    CHECK(json.find("\"availability\": []") != std::string::npos);
+    CHECK(json.find("\"availability_per_series\": 2") != std::string::npos);
+    CHECK(json.find("\"availability_total\": 2") != std::string::npos);
+    CHECK(json.find("\"availability_dropped\": [") != std::string::npos);
+    CHECK(json.find("\"dropped_from_ms\": 0") != std::string::npos);
+    CHECK(json.find("\"dropped_before_ms\": null") != std::string::npos);
 }

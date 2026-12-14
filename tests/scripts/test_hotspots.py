@@ -274,8 +274,9 @@ class HotspotsTest(unittest.TestCase):
         (other / "f.cpp").write_text(lines(20), encoding="utf-8")
         index = Path(self.repo.git("rev-parse", "--git-dir", cwd=other)) / "index"
         index = index if index.is_absolute() else other / index
+        past = index.stat().st_mtime - 5.0
+        os.utime(index, (past, past))
         before = index.stat().st_mtime_ns
-        time.sleep(0.05)
         data, _ = self.run_tool("f.cpp", prs=[])
         self.assertEqual([(e["ref"], e["uncommitted"]) for e in self.file(data, "f.cpp")["parallel"]],
                          [("other (worktree)", True)])
@@ -326,11 +327,11 @@ class HotspotsTest(unittest.TestCase):
     def test_gh_that_is_missing_fails_hangs_or_answers_garbage_is_not_observed_and_fast(self):
         self.repo.commit({"f.cpp": lines(1600)})
         cases = (("import sys; print('boom', file=sys.stderr); sys.exit(1)", "gh failed: boom"),
-                 ("import time; time.sleep(20)", "gh timed out after 0.5s"),
+                 ("import time; time.sleep(20)", "gh timed out after 0.2s"),
                  ("print('{{')", "gh failed"))
         for code, expect in cases:
             started = time.monotonic()
-            _, text = self.run_tool("f.cpp", "--gh-timeout", "0.5", gh_code=code)
+            _, text = self.run_tool("f.cpp", "--gh-timeout", "0.2", gh_code=code)
             self.assertLess(time.monotonic() - started, 3.0, code)
             self.assertIn(expect, text)
             self.assertIn("parallel: none among observed refs", text)

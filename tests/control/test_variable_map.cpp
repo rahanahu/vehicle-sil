@@ -225,6 +225,24 @@ TEST_CASE(a_variable_map_converts_initial_values)
     CHECK(!seen(s, "boost.kpa").initial.has_value());
 }
 
+TEST_CASE(a_variable_map_preserves_reports_availability)
+{
+    std::vector<VariableInfo> actual = executable();
+    actual[0].reports_availability = true; // rpm_x10 -> linear engine.speed
+    actual[2].reports_availability = true; // gear_raw -> enum gear
+    actual[4].reports_availability = true; // lamp -> renamed cabin.lamp
+    // actual[1] (temp_k) and actual[3] (mode) keep reports_availability == false
+    const MappedSchema s = MappedSchema::make(
+        actual, {linear("engine.speed", "rpm_x10", 0.1), linear("coolant.temperature", "temp_k", 1.0, -273.15),
+                 named("gear", "gear_raw", {{"P", 0}, {"D", 3}}), renamed("cabin.lamp", "lamp")});
+    same(problems(s), std::string());
+    CHECK(seen(s, "engine.speed").reports_availability);
+    CHECK(seen(s, "gear").reports_availability);
+    CHECK(seen(s, "cabin.lamp").reports_availability);
+    CHECK(!seen(s, "coolant.temperature").reports_availability);
+    CHECK(!seen(s, "mode").reports_availability);
+}
+
 TEST_CASE(a_sample_is_converted_place_by_place)
 {
     const MappedSchema s = MappedSchema::make(

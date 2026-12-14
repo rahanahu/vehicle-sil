@@ -2,7 +2,6 @@ import { ActionError } from './front-types';
 import {
   alreadyRunning,
   commandEvent,
-  defaultRuntime,
   notRunning,
   ok,
   pausedState,
@@ -11,6 +10,7 @@ import {
   stateEvent,
   summary,
   useFrontHarness,
+  helloMsg,
 } from './testing/front-harness';
 import type { CheckResult } from './protocol';
 
@@ -97,19 +97,11 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
     it('delegates waitCanMonitorReady to GuiClient.waitCanMonitorReady and resolves on recording', async () => {
       const rig = await open();
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       const wait = rig.front.waitCanMonitorReady({ timeoutMs: 2000 });
       await rig.deliver({
         type: 'can_status',
@@ -142,19 +134,11 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
   describe('Step-0 parameter staging', () => {
     const syncIdle = async (rig: Awaited<ReturnType<typeof open>>) => {
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
     };
 
     it('stages from Record and VariableWrite[], notifies stagedParameters, and validates against loaded metadata', async () => {
@@ -282,14 +266,8 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
     it('applies staged parameters at t=0 after a previous run ended with sim_ms > 0', async () => {
       const rig = await open();
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
+        helloMsg({
           allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
           session: summary(
             {
               state: 'ended',
@@ -330,7 +308,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
             },
             1,
           ),
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 10 },
       );
       expect(rig.front.clock.get().sim_ms).toBe(1000);
@@ -702,19 +680,11 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
   describe('front.sweep()', () => {
     const syncIdle = async (rig: Awaited<ReturnType<typeof open>>) => {
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
     };
 
     const endSession = (runId: number, okResult = true) => ({

@@ -45,7 +45,7 @@
 | `@vehicle-sil/gui-client/elements.css` | 任意のゼロビルド・ベースライン CSS（`[hidden]`、`:host([hidden])`、`.tabnum`、`<vsil-*>` 既定レイアウト、`.vsil-caution` とエラー表示の区別、`@media (forced-colors: active)`）。`/vsil/vehicle-sil-elements.css` としても配信                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `@vehicle-sil/gui-client/vite`         | 依存ゼロの `vehicleSilViteProxy(targetOrOptions?)`。`/api`、`/ws`（`ws: true`）、`/vsil`、`/timeline`、`/panels`、`/can-exports` を `vehicle-sil-gui` へ転送する Vite の `server.proxy` マップを返す                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `@vehicle-sil/gui-client/panel`        | ホットリロード対応のカスタムパネル登録ヘルパー（`definePanel`、`mountPanel`、`createPanelVariableHandle`）と拡充 `PanelVariableHandle`（`enumLabel`、`items`、`lastWriteProblem`、Promise 返却 `write()`）の型（単体 `/vsil/panel.d.ts` も同梱）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `@vehicle-sil/gui-client/timeline`     | DOM がある環境で `<vehicle-sil-timeline>` を登録し、ヘッドレスのタイムライン解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`diffTimelines`、`isWallClockVariable`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）と要素・イベント・モデル型を公開（Node でも実行可能）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `@vehicle-sil/gui-client/timeline`     | DOM がある環境で `<vehicle-sil-timeline>` を登録し、ヘッドレスのタイムライン解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`diffTimelines`、`earliestDivergenceMs`、`isWallClockVariable`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）と要素・イベント・モデル型を公開（Node でも実行可能）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `@vehicle-sil/gui-client/react`        | React 18・19 向けの型専用 JSX 要素宣言（`react` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `@vehicle-sil/gui-client/vue`          | Vue 3 向けの型専用 `GlobalComponents` 宣言（`vue` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `@vehicle-sil/gui-client/svelte`       | Svelte 5 向けの型専用 `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -126,7 +126,7 @@ try {
 - **`run.stop()` / `run.forceStop(target?)`**: 実行を停止します。`await connect()` 直後の `link === 'connecting'` 中に `run.stop()`、`run.forceStop()`、`time.*()`、`variable().enqueue()` / `write()` を呼んだ場合、初回 WebSocket 同期の完了（上限 `answerTimeoutMs`）を自動で待ってから送出します。
 - **`time.pause()` / `resume()` / `step(ms)` / `runUntil(ms)` / `setSpeed(value)`**: `step` と `runUntil` は目標時刻へ到達して再び一時停止したときに解決します。到達前に別クライアントや標準入力から別のコマンドが入ると `ActionError('interrupted', ..., 'unknown')` で reject します。
 - **`until(source, test, { timeoutMs?, signal?, failIf? })`**: `test` を満たす最初の値で解決します（現在値も即検査）。`failIf(value)` が `ActionError`、`Reason`、`string`、または `true` を返すと `timeoutMs` を待たず即座に `ActionError` で reject します。それ以外のタイムアウトや中断では `ActionError('timeout' | 'aborted', ..., 'unknown')` で reject します（タイムアウト時は `(last observed: ...)` で最後に観測した値を含みます）。オプションは camelCase（`timeoutMs`、`signal`、`failIf`）のみで、未知キーは `unknown-field` で拒否されます。
-- **`timeline(options?)` と `timelineUrl` — 完了済み・`--speed max` 実行の調査**: `client.timeline({ runId?, url?, signal? })` は認証付きトランスポート経由でタイムライン JSON を取得します（`GET api/timeline/<run_id>` または相対パスの `options.url`。省略時は現在の `client.timelineUrl.get()` を使い、未生成なら `no-timeline` で reject。失敗しても `status.problem` は書き換えません）。`client.timelineUrl.get()`（および `session.timelineUrl`）はシナリオ実行と `record`・`record_events`・`record_can` 指定の手動実行の両方で `api/timeline/<run_id>` を指します。ライブ変数ポーリングでは取りこぼす完了後の実行や `--speed max` の高速実行を全ステップ精度で調べるには、このタイムライン JSON を取得してください（サーバーは `--keep-runs N` 件、既定 4 件を保持し、過去の成功 run より失敗 run を優先して残します）。
+- **`timeline(options?)`、`timelineUrl`、`timelines` — 完了済み・`--speed max` 実行の調査**: `client.timeline({ runId?, url?, signal? })` は認証付きトランスポート経由でタイムライン JSON を取得します（`GET api/timeline/<run_id>` または相対パスの `options.url`。省略時は現在の `client.timelineUrl.get()` を使い、未生成なら `no-timeline` で reject。失敗しても `status.problem` は書き換えません）。`client.timelineUrl.get()`（および `session.timelineUrl`）はシナリオ実行と `record`・`record_events`・`record_can` 指定の手動実行の両方で `api/timeline/<run_id>` を指します。`client.timelines`（`Readable<readonly RetainedTimelineSummary[]>`、`front.low.session.timelines` のエイリアス）はサーバーが保持中のタイムライン一覧を古い順で保持し、`status` や `session` の購読者が `ended` を観測する前に原子的に更新されます。ライブ変数ポーリングでは取りこぼす完了後の実行や `--speed max` の高速実行を全ステップ精度で調べるには、このタイムライン JSON を取得してください（サーバーは `--keep-runs N` 件、既定 4 件を保持し、過去の成功 run より失敗 run を優先して残します）。
 - **`dashboard(options?)`**: `options.file`（省略時は起動時のファイル）の隣のダッシュボードファイルを `GET api/dashboard` で読み込み、`Promise<DashboardResponse>` を返します。失敗しても `status.problem` は書き換えません。
 - **`waitCanMonitorReady(options?)` と `saveScenario(request)`**: `front.waitCanMonitorReady(options?)` は `GuiClient.waitCanMonitorReady()` へ委譲して CAN モニターの検出完了を待ち、`front.saveScenario(request)` は `GuiClient.saveScenario()` へ委譲して `POST /api/scenario` でシナリオを検証・原子的保存します（エラーは `ActionError` へ変換）。
 - **`problem` と `HttpError.detail`**: `ActionError` と `HttpError` はともに `code`（`HttpError` では `string | undefined`）および `detail`（`HttpError` では `unknown`、すなわち `this.problem?.detail` を返し、省略時または `problem === null` 時は `undefined`）を持ち、サーバーの構造化エラー詳細を参照できます。
@@ -187,7 +187,7 @@ stop();
   - `'rx-cut'`（`{ connected: true, tx: true, rx: false }`、ラベル `Cut RX (TX safe)`）は、`TX` を有効に保ったまま受信フレームだけを遮断するため、受信タイムアウト試験で送信側の `TxConfirmation` メールボックス詰まりを防げます。ほかのモードは `'connected'`（`connected=true, tx=true, rx=true`）、`'tx-cut'`（`connected=true, tx=false, rx=true`）、`'disconnected'`（`connected=false, tx=true, rx=true`）です。
   - `computeBusGateState()` は 3 値の `effectiveTx` / `effectiveRx` を計算し、親ゲート `ecu.connected === false` で全バスが遮断されている間は `overriddenByEcu: true` を設定する一方、`mode` には配下の `ecu.bus.<net>.*` の設定をそのまま残すため、UI 側でバス設定を隠さずに親による上書き警告を出せます。
 - **カスタムダッシュボードパネル（`@vehicle-sil/gui-client/panel`、`definePanel`、`mountPanel`、`PanelVariableHandle`、`/vsil/panel.d.ts`）**: `gui/web` が `panels/*.js` から読み込むカスタムパネル要素には `{ client: GuiClient, front: Front, options: Options, variables: VariableRef[] }`（`DashboardPanelProps`）が渡されます。`definePanel(tag, impl)`（または `mountPanel(host, impl)`）で登録するとモジュール再読込時に `customElements.get(tag)` が定義済みでも `NotSupportedError` にならず安全に差し替えられ、`PanelVariableHandle`（`enumLabel`、`items`、`lastWriteProblem`、Promise 返却型 `write()`）で変数を扱えます。ゼロビルドのパネルは `/vsil/vehicle-sil-gui-client.mjs` から `definePanel` を import し、`/vsil/panel.d.ts` をエディター型補完に利用できます。
-- **ヘッドレス・タイムライン解析とオフライン比較（`@vehicle-sil/gui-client/timeline`）**: `@vehicle-sil/gui-client/timeline` を import すると DOM がある環境では `<vehicle-sil-timeline>` を定義しつつ、DOM のない Node.js でも動く純粋関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`diffTimelines`、`isWallClockVariable`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`（および `TimelineDocument`、`TimelineModel`、`TimelineVariable`、`TimelineCanFrame`、`TimelineEcuEvent`、`TimelineDiffOptions`、`TimelineDiffResult`、`WALL_CLOCK_VARIABLES`、`VehicleSilTimelineElement` 等の型）を名前付きで公開します。`diffTimelines(before, after, options?)` は Python の `diff_timelines()` と同等の規則で 2 本のタイムライン（JSON 文字列またはパース済みオブジェクト、形式 2・3 対応）を比較し（`{ atol?, rtol?, variables?, participants?, excludeWallClock?, maxVariables?, maxEvents?, maxCan?, maxFaults? }`）、既定（`excludeWallClock: true`）で `<Participant>.peer.speed` と `<Participant>.peer.app_time_max_us`（`isWallClockVariable(fullName)` で判定）を除外します。`<vehicle-sil-timeline>` では `compact="false"` を指定するとコンパクト表示を無効化して属性を除去し（`compact = false` と同等）、`lang`（`'en' | 'ja'` または `messages` の言語キー）は HTML 属性と JS プロパティの両方で指定できます。`<vehicle-sil-timeline>` 内の CAN フレームドロワーは **Raw CAN** と **J1939 フレーム**（`mode: 'j1939'`、1 フレーム＝1 行）を切り替えられ、J1939 TP フレーム（`0xEC00` / `0xEB00`）が含まれる場合は生のフレーム単位表示であることを示す 1 行バナーを表示します。
+- **ヘッドレス・タイムライン解析とオフライン比較（`@vehicle-sil/gui-client/timeline`）**: `@vehicle-sil/gui-client/timeline` を import すると DOM がある環境では `<vehicle-sil-timeline>` を定義しつつ、DOM のない Node.js でも動く純粋関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`diffTimelines`、`earliestDivergenceMs`、`isWallClockVariable`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`（および `TimelineDocument`、`TimelineModel`、`TimelineVariable`、`TimelineCanFrame`、`TimelineEcuEvent`、`TimelineDiffOptions`、`TimelineDiffResult`、`TimelineScenarioFailureDiff`、`TimelineStepDiff`、`TimelineStepConditionDiff`、`TimelineStepWriteDiff`、`TimelineStepCanEvidenceDiff`、`TimelineStepCanSignalDiff`、`WALL_CLOCK_VARIABLES`、`VehicleSilTimelineElement` 等の型）を名前付きで公開します。`diffTimelines(before, after, options?)` は Python の `diff_timelines()` と同等の規則で 2 本のタイムライン（JSON 文字列またはパース済みオブジェクト、形式 2・3 対応）を比較し（`{ atol?, rtol?, variables?, participants?, excludeWallClock?, maxVariables?, maxEvents?, maxCan?, maxFaults? }`）、系列比較では既定（`excludeWallClock: true`）で `<Participant>.peer.speed` と `<Participant>.peer.app_time_max_us`（`isWallClockVariable(fullName)` で判定）を除外します。さらに `variables.items[]` には比較終端 `commonEndMs` 時点の `finalBefore` / `finalAfter` と区別して `[0, commonEndMs]` 内の最終観測値・時刻（`lastBefore` / `lastBeforeMs`、`lastAfter` / `lastAfterMs`）を返し、`variables`・`participants`・`excludeWallClock` フィルタにかかわらず、ステップ外のシナリオ失敗（`scenarioFailureDiff`）および各ステップの記録済み判定根拠（`stepDiffs[]` の `beforeKind`、`beforeText` / `afterText`、`conditionDiffs`、`writeDiffs`、`beforeFailureWrite` / `afterFailureWrite` と変数名、`canEvidenceDiff` と `signalDiffs`）を比較します。`atol`/`rtol` は観測値・仮想時刻・書き込み値のみに適用し、期待条件・識別子・件数・状態・デコード済み CAN 信号文字列は厳密比較します（`boolean` と `number` を区別し、`-0` を `0` に正規化し、`writes[].point` と `can_evidence.{seq, first_seq, last_seq}` は比較対象外。安全整数範囲 `-(2^53 - 1) .. (2^53 - 1)` で Python・TypeScript 完全一致）。`earliestDivergenceMs(diff, options?)` は変数系列・変更されたステップ判定根拠・ステップ外失敗・Fault・イベント・インライン CAN 差分を横断して最初期の有限非負仮想時刻（ms）を返します（`diff.identical === true` のとき、または記録終端差や追加/削除変数など時刻付き乖離がないときは `null`）。`<vehicle-sil-timeline>` では `compareSrc` / `compare-src`、`compareData`、`compareFileName` / `compare-file-name`、`divergenceAt` / `divergence-at`（読み取り専用ゲッター `loadedTimeline` / `loadedCompareTimeline`、および `compareload` / `compareerror` イベント）による基準比較表示に対応し、`compact="false"` を指定するとコンパクト表示を無効化して属性を除去し（`compact = false` と同等）、`lang`（`'en' | 'ja'` または `messages` の言語キー）は HTML 属性と JS プロパティの両方で指定できます。`<vehicle-sil-timeline>` 内の CAN フレームドロワーは **Raw CAN** と **J1939 フレーム**（`mode: 'j1939'`、1 フレーム＝1 行）を切り替えられ、J1939 TP フレーム（`0xEC00` / `0xEB00`）が含まれる場合は生のフレーム単位表示であることを示す 1 行バナーを表示します。
 - **CAN 照会・スクロールバック・J1939 再構成・行デコードキャッシュ（`createCanQueryController`、`createCanRowDecodeCache`）**: `front.low.getCanSummary(runId)`、`front.low.queryCanFrames(runId, params?)`、`front.low.getCanBuckets(runId, params?)`、`front.low.getCanLatest(runId, params?)`、`front.low.queryCanJ1939Messages(runId, params?)`、`front.low.getCanJ1939MessageDetail(runId, seq)` でライブ `CanRingLog` または保持されている `.canlog` 履歴（C++ で再構成された J1939 単一フレーム / BAM / RTS/CTS メッセージおよび構成フレーム詳細を含む）を HTTP 照会でき、`createCanQueryController(client, options?)`（`MAX_WINDOW_ROWS` = `4_000`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT`）でウィンドウ表示・ページング・ID 別最新値・J1939 再構成ページングを管理できます。`CanQueryState` は対称な J1939 スクロールバック状態 `j1939Mode`（`'live' | 'scrollback'`）と、`silent: true` ライブ更新中も `true` になる `j1939Refreshing`（完了・エラー・`cancelJ1939()`・`returnToLive()` で解除）を公開します。またライブ実行の開始直後に `refreshSummary()` が 0 フレームのライブ要約を受け取った場合は、`summaryFormat` と `networkSummaries` を更新しつつ `state().retention` を `null` のまま保つため、ライブ WS フレーム数が `0` で隠されることがありません（記録終了済みの 0 フレーム要約は `retention` に反映され、順序逆転した古い応答は無視されます）。ライブテール側も `MAX_CLIENT_CAN_FRAMES`（`4_000`）件で上限管理され、`createLazyCanFrame`、`decodeJ1939Cached`、`formatCanIdHexCached`（`J1939_DECODE_CACHE_CAPACITY` = `2_048`）に加え、正規の 3 規則 16 進前方一致マッチャー `matchesRawCanId(id, extended, query)` と `matchesJ1939Pgn(pgn, pgnHex, query)` を利用できます。REST のインライン行デコード要約（`?decode=summary`）と WebSocket ライブテールの一括デコード（`POST api/can-codecs/decode-batch`）を `/can` と同じリビジョン管理付き有界 LRU キャッシュへ統合するには、`createCanRowDecodeCache(options?: { maxEntries?: number; onError?: (error: unknown) => void }): CanRowDecodeCache`（`DEFAULT_DECODE_CACHE_MAX_ENTRIES = 8_192`、`MAX_DECODE_BATCH_ITEMS = 500`）を使います。`cache.syncCodecs(list)` でコーデック世代を同期し、`cache.ingestFramesResponse(resp)` / `cache.ingestLatestResponse(resp)` / `cache.ingestJ1939Response(resp)` で REST 応答を取り込み、未キャッシュ行を `await cache.ensureBatch(candidates, front, { maxSignals? })` で解決して `cache.getFrame(frame)` / `cache.getJ1939Message(item)`（キー関数は `canFrameRowDecodeKey` / `j1939ItemRowDecodeKey`）で参照し、不要時に `cache.clear()` / `cache.dispose()` を呼びます。
 - **CAN/J1939 ランタイム信号コーデック（`Front.decodeCanBatch` と `GuiClient`）**: `front` / `front.low`（`GuiClient`）でネットワークごとの YAML/DBC/JSON シグナル定義の管理と単一行・一括デコードを行います（全メソッドとも `CanRequestOptions` `{ signal?, timeoutMs? }` に対応）:
   - `listCanCodecs(network?, options?)`（`buildCanCodecsListPath(network?)` による `GET api/can-codecs`）は `CanCodecsListResponse`（`{ instance, available, reason, networks, items }`）を返します。
@@ -314,28 +314,94 @@ try {
 
 ### 5. ライブポーリング周期の調整と複数変数の同期購読（`watchVariables`、`periodMs`、`batchMs`）
 
-既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。`batchMs` を省略した接続（`--web` 画面での `await connect()` を含む）では、より短い周期（`{ periodMs: 20 }`）の watch を開くと WebSocket バッチ間隔も自動で短縮し、watch を閉じると 100 ms に戻ります。複数変数を 1 フレーム 1 スナップショットでティアリングなく受け取るには `watchVariables()` を使います:
+既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。`batchMs` を省略した接続（`--web` 画面での `await connect()` を含む）では、より短い周期（`{ periodMs: 20 }`）の watch を開くと WebSocket バッチ間隔も自動で短縮し、watch を閉じると 100 ms に戻ります。複数変数を 1 フレーム 1 スナップショットでティアリングなく受け取りつつ、変数スナップショットが変わる前の Run 状態遷移（`ended` -> 次の Run の `starting` 等）でも即座に表示を切り替えるには、**`watchVariables()` と `client.status.subscribe()` の両方**を購読して、**初回サンプル待ち**・**実行中（live）**・**一時停止中（paused）**・**古い値（stale: ECU 切断時などのキャッシュ値）**・**終了済み Run の最終値**・**サンプルなし終了**・**次の Run** を区別します（`status.run_id` は内部形式を仮定しない不透明な文字列として扱い、連続する Run で先頭部分が一致し得るため先頭だけを切り詰めずフル ID で比較・表示してください）:
 
 ```ts
-import { connect, watchVariables } from '@vehicle-sil/gui-client';
+import { connect, watchVariables, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // batchMs を省略すると、下の watch が有効な間だけ自動で 20 ms バッチへ短縮される
 const client = await connect();
 
-const stop = watchVariables(
-  client,
-  {
-    speed: 'Engine.engine.speed',
-    throttle: 'Engine.engine.throttle',
-  },
-  ({ sim_ms, paused, values, views }) => {
-    if (values.speed !== null) {
-      console.log(sim_ms, paused, views.speed.text, views.speed.unit, values.throttle);
+const SIGNALS = {
+  speed: 'Engine.engine.speed',
+  throttle: 'Engine.engine.throttle',
+} as const;
+
+let latestSnap: VariableGroupSnapshot<typeof SIGNALS> | null = null;
+const seenRuns: string[] = [];
+let lastLine = '';
+
+function render(): void {
+  if (!latestSnap) return;
+  const status = client.status.get();
+  const runId = status.run_id;
+  if (runId !== null && seenRuns.at(-1) !== runId) {
+    seenRuns.push(runId);
+  }
+  const isNextRun =
+    seenRuns.length > 1 || (seenRuns.length >= 1 && status.run === 'starting' && runId === null);
+
+  const { sim_ms, paused, values, views } = latestSnap;
+  const speedView = views.speed;
+  const condition = speedView.condition;
+  const runLabel = runId ?? 'no-run'; // 不透明な run_id をそのまま表示する（先頭切り詰め不可）
+  const speedText = speedView.text
+    ? speedView.unit
+      ? `${speedView.text} ${speedView.unit}`
+      : speedView.text
+    : '—';
+
+  let line: string;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    const label = isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (status.run === 'ended' || status.run === 'crashed' || condition.kind === 'ended') {
+    if (speedView.text) {
+      const label = status.run === 'crashed' ? 'クラッシュ直前の値' : '終了済み Run の最終値';
+      line = `[${runLabel}] ${label}: ${speedText}`;
+    } else {
+      const label =
+        status.run === 'crashed' ? 'クラッシュ（サンプルなし）' : '終了（サンプルなし）';
+      line = `[${runLabel}] ${label}: —`;
     }
+  } else if (condition.kind === 'waiting') {
+    const label = isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (condition.kind === 'stale') {
+    line = `[${runLabel}] 古い値 (${condition.why}) (${sim_ms ?? '—'} ms): ${speedText}`;
+  } else if (condition.kind === 'paused' || (paused && Boolean(speedView.text))) {
+    line = `[${runLabel}] 一時停止中 (${sim_ms ?? '—'} ms): ${speedText}`;
+  } else if (condition.kind === 'live') {
+    const label = isNextRun ? '実行中（次の Run）' : '実行中';
+    line = `[${runLabel}] ${label} (${sim_ms ?? '—'} ms): ${speedText} (throttle=${String(values.throttle)})`;
+  } else if (status.run === 'none') {
+    line = `[${runLabel}] 未実行: —`;
+  } else {
+    line = `[${runLabel}] ${status.run} (${condition.kind}): —`;
+  }
+
+  if (line === lastLine) return;
+  lastLine = line;
+  console.log(line);
+}
+
+// watchVariables と client.status の両方を購読する（ended -> 次の Run の starting では
+// 変数スナップショットが変わる前に client.status が先行して変化するため）
+const stopWatch = watchVariables(
+  client,
+  SIGNALS,
+  (snap) => {
+    latestSnap = snap;
+    render();
   },
   { periodMs: 20 },
 );
-// stop() を呼ぶと購読が解除され、既定の 100 ms バッチへ自動的に戻る
+const stopStatus = client.status.subscribe(render);
+const stop = (): void => {
+  stopStatus();
+  stopWatch();
+};
+// stop() を呼ぶと両方の購読が解除され、既定の 100 ms バッチへ自動的に戻る
 ```
 
 ### 6. モーメンタリ UI ボタン（`true -> false`）と `paused` / `running` 状態の扱い
@@ -375,6 +441,44 @@ async function pulseWhilePaused(stepMs: number): Promise<void> {
   await off.applied();
 }
 ```
+
+### 7. ライブおよび保持済み CAN・J1939 履歴の照会（`createCanQueryController`、`front.low.queryCanFrames`）
+
+CAN 記録を有効にした実行（`record_can: true`。実行中は C++ `CanRingLog`、終了後は併設 `.canlog` サイドカーに保持）では、`front.low` から生 CAN フレーム・ID 別最新値・バケット・再構成済み J1939 メッセージを直接照会できるほか、`createCanQueryController()` でライブ表示とスクロールバックをまとめて管理できます:
+
+```ts
+import { connect, createCanQueryController } from '@vehicle-sil/gui-client';
+
+const front = await connect();
+const runId = front.status.get().run_id;
+if (runId) {
+  // ライブ CanRingLog または保持済み .canlog に対する単発 REST 履歴照会
+  const summary = await front.low.getCanSummary(runId);
+  const page = await front.low.queryCanFrames(runId, { limit: 100 });
+  const j1939 = await front.low.queryCanJ1939Messages(runId, { limit: 50 });
+  const latest = await front.low.getCanLatest(runId);
+  console.log(
+    summary.retention.retained_frames,
+    page.items.length,
+    j1939.items.length,
+    latest.entries.length,
+  );
+
+  // ライブ＋スクロールバック状態管理コントローラー（/can と同じモデル）
+  const canQuery = createCanQueryController(front.low, { liveFeed: front.low.can });
+  canQuery.setRun(runId);
+  await canQuery.refreshSummary();
+  await canQuery.queryLatest({}, { pageSize: 200 });
+  const stop = canQuery.subscribe((state) => {
+    console.log(state.mode, state.frames.length, state.j1939Mode);
+  });
+  // アンマウント時に解放: stop(); canQuery.dispose();
+  stop();
+  canQuery.dispose();
+}
+```
+
+インライン行デコードとライブ一括デコードをリビジョン管理付き LRU キャッシュで統一する場合は `createCanRowDecodeCache()` を併用します（`front.low.getCanBuckets(runId, params?)` および `front.low.getCanJ1939MessageDetail(runId, seq)` も上の API 概要を参照してください）。
 
 ## 部品（custom element）
 
@@ -618,6 +722,7 @@ import {
   createFront,
   watchVariables,
   type Front,
+  type FrontStatus,
   type VariableGroupSnapshot,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/react';
@@ -633,6 +738,32 @@ const LABELS: Record<string, string> = {
   [SIGNALS.throttle]: 'スロットル',
 };
 
+function describeSampleState(
+  status: FrontStatus,
+  snap: VariableGroupSnapshot<typeof SIGNALS> | null,
+  isNextRun: boolean,
+): string {
+  const speedView = snap?.views.speed;
+  const condition = speedView?.condition;
+  const kind = condition?.kind;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    return isNextRun ? '次の Run を開始中（初回サンプル待ち）' : '初回サンプル待ち';
+  }
+  if (status.run === 'ended' || status.run === 'crashed' || kind === 'ended') {
+    if (!speedView?.text) {
+      return status.run === 'crashed' ? 'クラッシュ（サンプルなし）' : '終了（サンプルなし）';
+    }
+    return status.run === 'crashed' ? 'クラッシュ直前の値' : '終了済み Run の最終値';
+  }
+  if (kind === 'waiting') {
+    return isNextRun ? '次の Run: 初回サンプル待ち' : '初回サンプル待ち';
+  }
+  if (condition?.kind === 'stale') return `古い値 (${condition.why})`;
+  if (kind === 'paused' || (Boolean(snap?.paused) && Boolean(speedView?.text))) return '一時停止中';
+  if (kind === 'live') return isNextRun ? '実行中（次の Run）' : '実行中';
+  return status.run === 'none' ? '未実行' : status.run;
+}
+
 // vehicle-sil-gui が配信するブラウザ画面では createFront() が baseUrl と takeToken(window) を自動補完する。
 export function LiveAndTimelineBench() {
   const [front] = useState<Front>(() => createFront({ watchPeriodMs: 20 }));
@@ -640,6 +771,7 @@ export function LiveAndTimelineBench() {
   const timelineUrl = useSyncExternalStore(front.timelineUrl.subscribe, front.timelineUrl.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
   const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+  const [runHistory, setRunHistory] = useState<string[]>([]);
 
   useEffect(() => {
     front.low.connect();
@@ -650,6 +782,12 @@ export function LiveAndTimelineBench() {
       front.close();
     };
   }, [front]);
+
+  useEffect(() => {
+    const id = status.run_id;
+    if (!id) return;
+    setRunHistory((prev) => (prev.at(-1) === id ? prev : [...prev, id]));
+  }, [status.run_id]);
 
   useEffect(() => {
     if (!timelineUrl) {
@@ -664,16 +802,31 @@ export function LiveAndTimelineBench() {
     return () => ac.abort();
   }, [front, timelineUrl]);
 
+  const isNextRun =
+    runHistory.length > 1 ||
+    (runHistory.length >= 1 &&
+      (status.run_id === null ? status.run === 'starting' : status.run_id !== runHistory[0]));
+  const speedView = snap?.views.speed;
+  const waitingForSample =
+    status.run === 'starting' ||
+    status.run === 'waiting' ||
+    speedView?.condition.kind === 'waiting';
+  const speedText =
+    !waitingForSample && speedView?.text
+      ? `${speedView.text}${speedView.unit ? ` ${speedView.unit}` : ''}`
+      : '—';
+  const sampleState = describeSampleState(status, snap, isNextRun);
   const throttleStatus = snap?.views.throttle.write_status;
   const queuedThrottle = throttleStatus?.kind === 'queued' ? throttleStatus.value : null;
 
   return (
     <section>
       <p>
-        Run {status.run_id ?? '—'} ({status.run}) · 回転数: {snap?.views.speed.text ?? '—'}{' '}
-        {snap?.views.speed.unit}
+        {/* 不透明な status.run_id は先頭切り詰めせずそのまま表示する。 */}
+        Run <code>{status.run_id ?? '—'}</code>（{sampleState}） · 回転数: {speedText}
         {queuedThrottle !== null ? ` · キュー待ちスロットル: ${String(queuedThrottle)}` : ''}
       </p>
+      {!waitingForSample && speedView?.note && <p>{speedView.note}</p>}
       <button
         type="button"
         disabled={!snap?.views.throttle.can_write}

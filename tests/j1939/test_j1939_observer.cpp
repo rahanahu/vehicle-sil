@@ -51,18 +51,6 @@ constexpr Address kUs = 0x80; ///< in 128..247: waits 250 ms after the claim
 constexpr std::uint64_t kOurName = 0x20008200FE001234u;
 constexpr std::uint64_t kLowerName = 0x20008200FE001000u; ///< wins against kOurName
 
-Bytes name_bytes(std::uint64_t name)
-{
-    Bytes out;
-    for (int i = 0; i < 8; ++i)
-    {
-        out.push_back(static_cast<std::uint8_t>(name >> (8 * i)));
-    }
-    return out;
-}
-
-J1939Frame claim(Address sa, std::uint64_t name) { return frame(6, kPgnAddressClaim, sa, kGlobal, name_bytes(name)); }
-
 /// Keeps a copy of every event (with its data).
 struct Recorder final : Observer
 {

@@ -11,4 +11,5 @@ vehicle_sil_add_harness_tests(vehicle_sil_signal_tests
 add_test(NAME signal.boundary
          COMMAND ${CMAKE_COMMAND} -DDIR=${PROJECT_SOURCE_DIR}/libs/signal
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckNoSilKit.cmake)
-set_tests_properties(signal.boundary PROPERTIES LABELS "unit;signal" TIMEOUT 60)
+_vehicle_sil_scaled_ctest_timeout(_signal_check_timeout 60)
+set_tests_properties(signal.boundary PROPERTIES LABELS "unit;signal" TIMEOUT ${_signal_check_timeout})

@@ -18,6 +18,7 @@ import type {
   QueuedOperation,
   QueuedWrite,
   Readable,
+  RetainedTimelineSummary,
   SessionView,
   VariableRef,
   VariableView,
@@ -99,6 +100,7 @@ export interface FakeFront extends Front {
     controls: Cell<FrontControls>;
     scenario: Cell<FrontScenario | null>;
     timelineUrl: Cell<string | null>;
+    timelines: Cell<readonly RetainedTimelineSummary[]>;
     session: Cell<SessionView | null>;
     outside: Cell<readonly Outside[]>;
     limits: Cell<{ speed_min: number; speed_max: number; speed_default: number }>;
@@ -166,6 +168,7 @@ export function fakeFront(): FakeFront {
   });
   const scenario = new Cell<FrontScenario | null>(null);
   const timelineUrl = new Cell<string | null>(null);
+  const timelines = new Cell<readonly RetainedTimelineSummary[]>([]);
   const stagedParameters = new Cell<ReadonlyMap<string, number | boolean | string>>(new Map());
   const session = new Cell<SessionView | null>(null);
   const outside = new Cell<readonly Outside[]>([]);
@@ -276,7 +279,7 @@ export function fakeFront(): FakeFront {
   };
   const front = {
     low: {
-      session: { session },
+      session: { session, timelines },
       limits,
       variables: {
         state: variablesState,
@@ -312,6 +315,7 @@ export function fakeFront(): FakeFront {
     controls,
     scenario,
     timelineUrl,
+    timelines,
     stagedParameters,
     outside,
     stageParameters: vi.fn(),
@@ -436,6 +440,7 @@ export function fakeFront(): FakeFront {
       controls,
       scenario,
       timelineUrl,
+      timelines,
       session,
       outside,
       limits,
@@ -453,6 +458,7 @@ export function fakeFront(): FakeFront {
         controls,
         scenario,
         timelineUrl,
+        timelines,
         session,
         outside,
         limits,

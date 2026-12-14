@@ -34,13 +34,6 @@ constexpr Address kTool = 0x90;
 constexpr std::uint32_t kPgn = 0xEF00;  ///< PDU1 group to one destination
 constexpr std::uint32_t kPgn2 = 0xEE00 - 0x100; ///< another PDU1 group (0xED00)
 
-NetworkOptions quiet()
-{
-    NetworkOptions options;
-    options.warning = [](std::string_view) {};
-    return options;
-}
-
 struct Inbox
 {
     std::vector<Seen> seen;

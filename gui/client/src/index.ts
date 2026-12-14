@@ -112,8 +112,10 @@ export type { BindOptions, BoundVariable, VariableBinding } from './variable-bin
 export {
   hasRange,
   isWriteError,
+  missingVariables,
   normalizeNumberText,
   parseVariableNumber,
+  pendingVariablePeers,
   sameEditableSchema,
   validateVariableNumber,
   valueCondition,
@@ -121,6 +123,7 @@ export {
 } from './variable-state';
 export type {
   ConditionInput,
+  MissingVariablesOptions,
   NumberValidationProblem,
   NumberValidationResult,
   ValueCondition,
@@ -312,6 +315,7 @@ export {
   readDashboardResponse,
   readPrepareResponse,
   readRecording,
+  readRetainedTimelineSummary,
   readRunResponse,
   readRuntimeStatus,
   readScenarioList,
@@ -320,6 +324,7 @@ export {
   readSessionAllowed,
   readSessionResponse,
   readSessionRuntime,
+  readSessionTimelines,
   readTimeResponse,
   readVariablesSummary,
   readWriteResponse,
@@ -455,6 +460,8 @@ export type {
   PrepareResponse,
   Recording,
   Replay,
+  RetainedTimelineStatus,
+  RetainedTimelineSummary,
   RunAck,
   RunCheck,
   RunParticipant,

@@ -55,7 +55,8 @@ inline const std::vector<std::string> kParameterTypes = {"integer", "number", "b
 inline constexpr std::size_t kMaxTemplateDepth = 16;
 inline constexpr std::size_t kMaxExpandedSteps = 10'000;
 inline const std::vector<std::string> kCompareKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance"};
-inline const std::vector<std::string> kConditionKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance", "variable"};
+inline const std::vector<std::string> kConditionMapKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance", "availability"};
+inline const std::vector<std::string> kConditionKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance", "availability", "variable"};
 inline const std::vector<std::string> kVariableRefKeys = {"variable"};
 inline const std::vector<std::string> kRampKeys = {"to", "over_ms", "from"};
 // A wave: the shapes (one per variable) and the keys beside the shape.
@@ -220,6 +221,8 @@ struct VariableBindings
 {
     std::vector<const control::VariableInfo*> infos{}; ///< of scenario_.variables, in the catalog
     std::vector<const control::MappedSchema*> maps{};  ///< of scenario_.variables: its participant's map, or nullptr
+    std::vector<const CatalogParticipant*> catalog_participants{}; ///< of scenario_.variables, or nullptr in standalone
+    std::vector<bool> is_builtin{};                    ///< true if underlying executable variable is built-in (ecu.*)
     std::map<std::string, std::size_t> index{};
     std::map<std::string, std::size_t> bad{};
     std::map<std::string, std::string> absent{};       ///< "<participant>.<name>" that is absent: its participant
@@ -659,6 +662,8 @@ private:
         std::vector<UnboundComparison> comparisons{};
         const YamlNode* tolerance_node = nullptr;
         std::size_t tolerance_line = 0;
+        const YamlNode* availability_node = nullptr;
+        std::size_t availability_line = 0;
         bool has_near = false;
         std::vector<const YamlMapEntry*> key_entries{};
         std::vector<const YamlMapEntry*> variable_ref_entries{};

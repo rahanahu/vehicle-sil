@@ -233,6 +233,7 @@ The consumer's SIL Kit does not have the patches of "Patches to SIL Kit" applied
 | 0007 | Every program compiled with the SIL Kit headers that starts a lifecycle (the change is in the header-only C++ API). It matters for a process that creates and destroys participants one after the other, such as `vehicle_sil_launch serve` | With MinGW, one Win32 `Event` handle more for each participant that started its lifecycle (see "[MinGW GCC (`winpthreads`): `std::recursive_mutex` leaks a Win32 `Event` handle on destruction](#mingw-gcc-winpthreads-stdrecursive_mutex-leaks-a-win32-event-handle-on-destruction)"). |
 | 0008 | The participant that creates the network simulator (`vehicle_sil_can_bus_simulator`) | `INetworkSimulator::GetControllerMetadata` is unavailable, so the simulator cannot resolve `(participantName, controllerName, networkName)` for a `ControllerDescriptor` (targeted CAN fault rules cannot match controllers by participant or controller name). |
 | 0009 | `sil-kit-system-controller` (used by `launch_can_monitor.coordinated_sync`) | Under AddressSanitizer, `sil-kit-system-controller` can abort at shutdown with `stack-use-after-scope` when a coordinated peer disconnects after `WaitForFinalState()` returns. |
+| 0010 | Participants with virtual time synchronization (the launcher's controller and the ECUs of a run) | A participant that starts its lifecycle while a synchronized participant leaves reads and writes SIL Kit's time sync policy without a common lock (a data race; ThreadSanitizer reports it). |
 
 The registry that `vehicle_sil_launch run` starts, and the executables built with vehicle-sil, have all patches applied.
 
@@ -521,7 +522,7 @@ Nothing tells the joining participant that the other one is gone.
 
 ## Patches to SIL Kit
 
-The patches in `patches/sil-kit/` were created with `git format-patch` on the upstream tag `v5.0.8` (the pinned commit) and follow the upstream style (clang-format). 0001 includes an upstream integration test, and 0006, 0007 and 0008 include upstream unit tests.
+The patches in `patches/sil-kit/` were created with `git format-patch` on the upstream tag `v5.0.8` (the pinned commit) and follow the upstream style (clang-format). 0001 includes an upstream integration test, and 0006, 0007, 0008 and 0010 include upstream unit tests.
 
 | Patch | What it fixes |
 |---|---|
@@ -534,8 +535,9 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on the up
 | [0007](#0007-join-the-thread-that-startlifecycle-starts-in-the-c-api) | Joins the thread that `StartLifecycle()` starts in the C++ API |
 | [0008](#0008-expose-controller-service-descriptor-metadata-in-the-network-simulator) | Exposes controller service descriptor metadata in the network simulator |
 | [0009](#0009-destroy-the-participant-before-silkitcontroller-in-sil-kit-system-controller) | Destroys the participant before `SilKitController` in `sil-kit-system-controller` |
+| [0010](#0010-read-the-time-sync-policy-under-its-mutex-when-a-participant-leaves) | Reads the time sync policy under its mutex when a participant leaves |
 
-**Reported upstream**: None of them yet. The code that 0001, 0002, 0004 and 0005 change is the same on upstream `main` (for 0003, 0006, 0007, 0008 and 0009, upstream `main` has not been checked).
+**Reported upstream**: None of them yet. The code that 0001, 0002, 0004 and 0005 change is the same on upstream `main` (for 0003, 0006, 0007, 0008, 0009 and 0010, upstream `main` has not been checked).
 
 ### 0001: The LIN master does not count dynamic-response nodes
 
@@ -626,6 +628,16 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on the up
 **Upstream reproduction test**: None (reproduced with `launch_can_monitor.coordinated_sync` of vehicle-sil under AddressSanitizer).
 
 **Verification**: Verified by running `launch_can_monitor.coordinated_sync` under `linux-clang-asan` in a 32-worker × 100-iteration stress test (3,200 runs; before the patch, 6 of 32 workers reproduced the `stack-use-after-scope` abort; after the patch, 0 of 32 workers failed) and running `launch_can_monitor.*` under `linux-clang-tsan`.
+
+### 0010: Read the time sync policy under its mutex when a participant leaves
+
+**Description**: When a participant with virtual time synchronization leaves, the service discovery handler of `TimeSyncService` runs on the I/O worker thread and checks `_timeSyncPolicy` before it calls `ProcessSimulationTimeUpdate()`. That check read the `shared_ptr` without `_timeSyncPolicyMx`, while `StartLifecycle()` sets the policy up on the caller's thread under that mutex (`InitializeTimeSyncPolicy()` → `SetupTimeSyncPolicy()`). The handler now takes the pointer under the mutex, as `GetTimeSyncPolicy()` does. The policy is never replaced once set, so the pointer stays valid after the lock is released.
+
+**Why vehicle-sil needs it**: `SimulationController::start()` starts the controller's lifecycle when every required participant has joined. A participant that leaves at that moment (in `launch_run.manual_stranger`, the participant with the mistyped name leaves when the simulation starts) made ThreadSanitizer report the race in `vehicle_sil_launch`, and the run ended with ThreadSanitizer's exit code (`linux-clang-tsan`).
+
+**Upstream reproduction test**: `Test_TimeSyncService.peer_removal_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy` (in the patch). Under ThreadSanitizer it reports the race on every run without the fix.
+
+**Verification**: Verified with the upstream unit tests under ThreadSanitizer (the new test: 5 of 5 runs report the race without the fix, 0 of 10 with it; `Test_TimeSyncService.*` and `Test_LifecycleService.*` pass) and with the `linux-clang-tsan` tests of vehicle-sil.
 
 ## Updating the upstream version
 

@@ -22,6 +22,7 @@ The further down the list, the lower the layer an example uses.
 | Find and fix mismatches between ECUs built separately | [integrate_ecus](integrate_ecus) | `vehicle_sil_dashboard_v1_ecu` |
 | Add an ECU to the ECU project template | [first_ecu](first_ecu) | `cooler_ecu`, `read_cooler.py` |
 | Write scenario tests | [scenario_tests](scenario_tests) | `my_tests/*.yaml`, `simulation.variants.yaml` |
+| Verify the first `active` sample after CAN recovery (fixed `at_ms` and `--timeline` inspection) | [first_cycle_recovery](first_cycle_recovery) | `vehicle_sil_recovery_sender_ecu`, `vehicle_sil_recovery_receiver_ecu`, `check_first_active_sample.py` |
 | Send and receive raw Ethernet frames | [ethernet](ethernet) | `vehicle_sil_ethernet_example`, `vehicle_sil_eth_sensor_ecu`, `vehicle_sil_eth_display_ecu` |
 | Connect to the launcher's Control Server from Python | [launch_control](launch_control) | `write_before_start.py` |
 | Write a value from Python, advance time and read a value (the shortest example) | [launch_control](launch_control) | `write_and_read.py` |
@@ -106,6 +107,10 @@ It is not built on its own. The test build creates `cooler_ecu` next to the 2 EC
 Read this to see the finished files that you write in the guide [Write tests with scenarios](../docs/howto/scenario-tests.md). It contains 4 scenarios for the 2 ECUs of [ecu_main](ecu_main) (setting and checking values, response time, checks during `ramp` and `wave`, parameters and `only`) and a configuration file with 2 variants added.
 
 There is nothing to build. Copy the files to `build/<preset>/examples/ecu_main/` and run them with `vehicle_sil_launch test simulation.variants.yaml my_tests/`. The line numbers in the output differ from the guide by the comment lines at the start of each scenario. The CTest test `launch_run.scenario_guide` compares the files, the output and the exit codes with the guide.
+
+### first_cycle_recovery
+
+Read this to verify that an ECU already publishes the new value on its **first** `active` cycle after communication recovery rather than holding a stale cached value for one cycle. It pairs two minimal 10 ms CAN ECUs (`vehicle_sil_recovery_sender_ecu`, `vehicle_sil_recovery_receiver_ecu`) with scenarios for the `wait_until` / `within_ms` anti-pattern, fixed-`at_ms` verification (known recovery time), and stdlib-only `--timeline` `inactive -> active` inspection (`check_first_active_sample.py`, `python3 -S` safe, for variable recovery times). See "Wait steps and checking the first active sample after recovery" in [docs/scenario.md](../docs/scenario.md#wait-steps-and-checking-the-first-active-sample-after-recovery).
 
 ### ethernet
 

@@ -311,13 +311,14 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         notes_.note_joined(controller, outcome_);
         drain_live_can();
         notes_.note_time(controller, TimeNote::Poll);
-        out_.outside_due(std::chrono::steady_clock::now());
+        const auto now = now_();
+        out_.outside_due(now);
         recorder_.drain();
         const TimeState time = controller.time_state();
         if (!running)
         {
             // It moved again just before it stopped (a simulation that ends soon after).
-            if (const std::string line = stand_still_.stopping(sim_ms(controller, time), std::chrono::steady_clock::now());
+            if (const std::string line = stand_still_.stopping(sim_ms(controller, time), now);
                 !line.empty())
             {
                 out_.say(line);
@@ -328,14 +329,13 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         if (const std::string line = stand_still_.look(
                 sim_ms(controller, time), time.paused,
-                time.speed ? std::optional<std::chrono::nanoseconds>(time.current_lateness) : std::nullopt,
-                std::chrono::steady_clock::now());
+                time.speed ? std::optional<std::chrono::nanoseconds>(time.current_lateness) : std::nullopt, now);
             !line.empty())
         {
             out_.say(line);
         }
         // A link or a bus that stays down is as good as a bridge that ended: the run is not connected.
-        if (const auto lost = out_.outside_lost(std::chrono::steady_clock::now()))
+        if (const auto lost = out_.outside_lost(now))
         {
             const ParticipantRun& run = outcome_.participants[lost->first];
             for (RunOutside& o : outcome_.outside)
@@ -351,7 +351,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         // A device that a bridge outside this run uses too: told, and with --strict the run is
         // stopped once it has lasted (the first line of a --strict run has been looked at before the start).
-        if (const auto shared = out_.outside_shared(std::chrono::steady_clock::now(), participants_.own_bridges(),
+        if (const auto shared = out_.outside_shared(now, participants_.own_bridges(),
                                                     ctx_.plan.strict ? std::optional(kOutsideSharedAfter) : std::nullopt))
         {
             const ParticipantRun& run = outcome_.participants[*shared];

@@ -333,20 +333,28 @@ TEST_CASE(describe_an_ecu_without_variables)
     CHECK(d.step == std::optional<vehicle_sil::SimDuration>(2ms));
 }
 
-TEST_CASE(describe_a_real_time_peer_has_no_step)
+/// Expected JSON entries for a bus's 3 built-in gate variables (connected, tx, rx).
+std::string bus_gate_variables_json(std::string_view bus, bool trailing_comma)
 {
-    Simulation sim(SilKitOptions{}); // a registry of this process
-    vehicle_sil::PeerOptions options;
-    options.participant = "Bridge";
-    options.registry_uri = sim.registry_uri();
-    options.virtual_time = std::nullopt;
-    vehicle_sil::Peer peer(options);
-    static_cast<void>(peer.j1939("CAN").add_node({.address = 0x40}));
-    const EcuDescription d = peer.describe();
-    CHECK(d.name == "Bridge");
-    CHECK(!d.step);
-    CHECK_EQ(d.networks.size(), 1u);
-    CHECK(d.networks[0].use == NetworkUse::J1939);
+    const auto entry = [&](std::string_view suffix, std::string_view description, bool comma) {
+        return "    {\n"
+               "      \"name\": \"ecu.bus." + std::string(bus) + "." + std::string(suffix) + "\",\n"
+               "      \"type\": \"bool\",\n"
+               "      \"causality\": \"input\",\n"
+               "      \"unit\": \"\",\n"
+               "      \"min\": null,\n"
+               "      \"max\": null,\n"
+               "      \"step\": null,\n"
+               "      \"description\": \"" + std::string(description) + "\",\n"
+               "      \"initial\": true,\n"
+               "      \"items\": [],\n"
+               "      \"builtin\": true\n"
+               "    }" + (comma ? ",\n" : "\n");
+    };
+    const std::string name(bus);
+    return entry("connected", "connected to bus " + name + "; false: blocks TX and RX on this bus", true) +
+           entry("tx", "transmit gate on bus " + name + "; false: blocks TX on this bus", true) +
+           entry("rx", "receive gate on bus " + name + "; false: blocks RX on this bus", trailing_comma);
 }
 
 namespace {
@@ -485,202 +493,9 @@ TEST_CASE(describe_gives_the_same_text_on_local_and_silkit)
       "items": [],
       "builtin": false
     },
-    {
-      "name": "ecu.bus.CAN1.connected",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "connected to bus CAN1; false: blocks TX and RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.CAN1.tx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "transmit gate on bus CAN1; false: blocks TX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.CAN1.rx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "receive gate on bus CAN1; false: blocks RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.ETH.connected",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "connected to bus ETH; false: blocks TX and RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.ETH.tx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "transmit gate on bus ETH; false: blocks TX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.ETH.rx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "receive gate on bus ETH; false: blocks RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.LIN2.connected",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "connected to bus LIN2; false: blocks TX and RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.LIN2.tx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "transmit gate on bus LIN2; false: blocks TX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.LIN2.rx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "receive gate on bus LIN2; false: blocks RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.CAN2.connected",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "connected to bus CAN2; false: blocks TX and RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.CAN2.tx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "transmit gate on bus CAN2; false: blocks TX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.CAN2.rx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "receive gate on bus CAN2; false: blocks RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.LIN1.connected",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "connected to bus LIN1; false: blocks TX and RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.LIN1.tx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "transmit gate on bus LIN1; false: blocks TX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.LIN1.rx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "receive gate on bus LIN1; false: blocks RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    }
-  ],
+)" + bus_gate_variables_json("CAN1", true) + bus_gate_variables_json("ETH", true) +
+        bus_gate_variables_json("LIN2", true) + bus_gate_variables_json("CAN2", true) +
+        bus_gate_variables_json("LIN1", false) + R"(  ],
   "control": null,
   "features": []
 }
@@ -702,6 +517,11 @@ TEST_CASE(describe_gives_the_text_of_a_real_time_peer)
     options.virtual_time = std::nullopt;
     vehicle_sil::Peer peer(options);
     static_cast<void>(peer.can("CAN"));
+    const EcuDescription d = peer.describe();
+    CHECK(d.name == "Bridge");
+    CHECK(!d.step);
+    CHECK_EQ(d.networks.size(), 1u);
+    CHECK(d.networks[0].use == NetworkUse::Raw);
     const std::string expected = R"({
   "vehicle_sil_ecu": 1,
   "vehicle_sil": "<version>",
@@ -731,51 +551,12 @@ TEST_CASE(describe_gives_the_text_of_a_real_time_peer)
       "items": [],
       "builtin": true
     },
-    {
-      "name": "ecu.bus.CAN.connected",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "connected to bus CAN; false: blocks TX and RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.CAN.tx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "transmit gate on bus CAN; false: blocks TX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    },
-    {
-      "name": "ecu.bus.CAN.rx",
-      "type": "bool",
-      "causality": "input",
-      "unit": "",
-      "min": null,
-      "max": null,
-      "step": null,
-      "description": "receive gate on bus CAN; false: blocks RX on this bus",
-      "initial": true,
-      "items": [],
-      "builtin": true
-    }
-  ],
+)" + bus_gate_variables_json("CAN", false) + R"(  ],
   "control": null,
   "features": []
 }
 )";
-    check_text(pinned_json(peer.describe()), expected, "real-time Peer");
+    check_text(pinned_json(d), expected, "real-time Peer");
 }
 
 TEST_CASE(describe_reserved_variable_names_are_refused_alike)

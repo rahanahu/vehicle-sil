@@ -1762,6 +1762,25 @@ const char* scenario_samples_name(ScenarioSamples samples)
     return samples == ScenarioSamples::AsSent ? "as_sent" : "every_step";
 }
 
+bool Scenario::uses_availability() const noexcept
+{
+    for (const ScenarioStep& step : steps)
+    {
+        if (!step.skipped.empty())
+        {
+            continue;
+        }
+        for (const ScenarioCondition& condition : step.conditions)
+        {
+            if (condition.availability.has_value())
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::vector<bool> participants_read(const Scenario& scenario)
 {
     std::vector<bool> out(scenario.participants.size(), false);

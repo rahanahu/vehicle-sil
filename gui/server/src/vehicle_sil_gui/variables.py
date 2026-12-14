@@ -321,6 +321,8 @@ class Variables:
     # ------------------------------------------------------------ from the source (on the event loop)
 
     def on_peers(self, peers: list[PeerInfo], removed: list[str]) -> None:
+        if self._closed or self.state == ENDED:
+            return
         self._per_call = None  # other peers or variables: what fits one answer is found again
         for name in removed:
             self.peers.pop(name, None)
@@ -391,7 +393,7 @@ class Variables:
         """The availability of every variable of a peer now (source.Sink). Dropped when it is of another
         incarnation than the peer's now (of the process before it, or of one not told yet), when it does not fit
         the schema, and for a peer none of whose variables report."""
-        if self._closed:
+        if self._closed or self.state == ENDED:
             return
         states = [s if s in AVAILABILITY else "active" for s in states]
         self._told_availability[name] = (incarnation, states)
@@ -411,6 +413,8 @@ class Variables:
     def on_samples(self, samples: dict[str, Sample]) -> None:
         """Samples the source tells by itself (the control server is not asked to). They are the peers' latest
         values, but of no read: nothing is said about their moment until the peer is read."""
+        if self._closed or self.state == ENDED:
+            return
         for name, sample in samples.items():
             peer = self._take_sample(name, sample)
             if peer is not None:
@@ -628,6 +632,8 @@ class Variables:
         was last read standing at, or has ended, ends `paused` whether or not the next read works: the time does
         not go back, so such news is not older than that read. (News of that very time, not paused, may be older,
         and says nothing.)"""
+        if self._closed or self.state == ENDED:
+            return
         if time == self.time:
             return
         self.time = time
@@ -646,6 +652,8 @@ class Variables:
         """A command that may end the standstill is on its way (this server passed it on): `paused` is not said
         until the peers are read again, which the next watch that is due does without waiting. (If the launcher
         has not taken the command by then, the read finds it standing where it stood, which is true.)"""
+        if self._closed or self.state == ENDED:
+            return
         self._epoch += 1
         self._news = True
 
@@ -684,7 +692,7 @@ class Variables:
 
     def on_synced(self) -> None:
         """The source has sent what there is now: the peers, their values, the time."""
-        if self._closed:
+        if self._closed or self.state == ENDED:
             return
         self._synced = True
         again = self._since_lost is not None
@@ -710,7 +718,7 @@ class Variables:
         self._start_reconcile(peers=True)
 
     def _start_reconcile(self, peers: bool) -> None:
-        if self._closed or (self._reconciling is not None and not self._reconciling.done()):
+        if self._closed or self.state == ENDED or (self._reconciling is not None and not self._reconciling.done()):
             return
         self._reconciling = asyncio.create_task(self._reconcile(peers))
 
@@ -757,7 +765,7 @@ class Variables:
 
     def on_lost(self, reason: str, fatal: bool) -> None:
         """The connection to the source ended. The source connects again by itself unless fatal."""
-        if self._closed:
+        if self._closed or self.state == ENDED:
             return
         self._cancel_ready_timer()
         self._synced = False
@@ -874,8 +882,8 @@ class Variables:
             self._emit([{"type": "operation", "run_id": self.run_id, "seq": seq, "state": "unknown",
                          "done": True, "peers": {}}])
         self._forgotten_open.clear()
-        self._epoch += 1
         if not self._end_flushed:
+            self._epoch += 1
             self.state_version += 1
         if self.state == OFF:
             return

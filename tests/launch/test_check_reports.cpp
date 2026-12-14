@@ -811,6 +811,22 @@ TEST_CASE(the_json_report_shows_the_seen_variables_and_the_map_of_an_entry_that_
     // An entry without variables has no "variable_map" (the key says that the entry has a map).
     r.config->participants[0].variables.clear();
     CHECK(format_json(r).find("variable_map") == std::string::npos);
+
+    // Mapped reporting variables preserve "reports_availability": true in check --json;
+    // non-reporting variables omit it.
+    r.participants[0].ecu->description.variables[0].reports_availability = true;
+    r.config->participants[0].variables = {speed};
+    r.config->participants[0].variable_lines = {7};
+    const std::string mapped_json = format_json(r);
+    const auto mapped_from = mapped_json.find("      \"variables\": [");
+    const auto mapped_to = mapped_json.find("      \"variable_map\":", mapped_from);
+    CHECK(mapped_from != std::string::npos && mapped_to != std::string::npos);
+    const std::string mapped_vars = mapped_json.substr(mapped_from, mapped_to - mapped_from);
+    CHECK(mapped_vars.find("\"name\": \"engine.speed\"") != std::string::npos);
+    CHECK(mapped_vars.find("\"builtin\": false,\n          \"reports_availability\": true\n") != std::string::npos);
+    const auto gear_at = mapped_vars.find("\"name\": \"gear_raw\"");
+    CHECK(gear_at != std::string::npos);
+    CHECK(mapped_vars.substr(gear_at).find("reports_availability") == std::string::npos);
 }
 
 TEST_CASE(the_json_report_says_whether_the_commands_are_the_same)
@@ -2796,4 +2812,44 @@ TEST_CASE(check_file_scenario_only_disk_unreadable_json_text_and_exit_codes)
         const std::string json = format_json(r);
         CHECK(json.find("\"result\": \"usage\"") != std::string::npos);
     }
+}
+
+TEST_CASE(check_file_rejects_unreadable_directory_oversize_syntax_and_future_version)
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(VEHICLE_SIL_LAUNCH_SCRATCH) / "check-unreadable-kinds";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    const auto check_unreadable = [](const fs::path& p, const std::string& expected_substr) {
+        RunRequest req;
+        req.host.config = p.string();
+        const Checked r = check_file(req);
+        CHECK_EQ(check_exit_code(r), 3);
+        const std::string text = format_text(r);
+        CHECK(text.find(expected_substr) != std::string::npos);
+    };
+
+    check_unreadable(dir, "this is a directory: name the configuration file in it [file]");
+
+    const fs::path big = dir / "big.yaml";
+    {
+        std::ofstream out(big, std::ios::binary);
+    }
+    fs::resize_file(big, (std::uintmax_t{16} << 20) + 1);
+    check_unreadable(big, "the file is larger than 16 MiB, too large for a configuration");
+
+    const fs::path syntax = dir / "syntax.yaml";
+    {
+        std::ofstream out(syntax, std::ios::binary);
+        out << "vehicle_sil_simulation: 3\nnetworks: [a\nparticipants: []\n";
+    }
+    check_unreadable(syntax, ": syntax error: ");
+
+    const fs::path future = dir / "future.yaml";
+    {
+        std::ofstream out(future, std::ios::binary);
+        out << "vehicle_sil_simulation: 99\nsomething: new\n";
+    }
+    check_unreadable(future, ":1:25: vehicle_sil_simulation is 99, but this vehicle_sil_launch reads format 3");
 }

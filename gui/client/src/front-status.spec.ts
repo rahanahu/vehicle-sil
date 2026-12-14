@@ -2,7 +2,6 @@ import { ActionError } from './front-types';
 import {
   alreadyRunning,
   commandEvent,
-  defaultRuntime,
   notRunning,
   ok,
   pausedState,
@@ -13,6 +12,7 @@ import {
   summary,
   timeEvent,
   useFrontHarness,
+  helloMsg,
 } from './testing/front-harness';
 
 describe('the front door: status, clock, controls, and problem', () => {
@@ -123,19 +123,11 @@ describe('the front door: status, clock, controls, and problem', () => {
 
     it('says there is no run when there is none, and why each time operation is not possible', async () => {
       const rig = await open();
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       const { front } = rig;
       expect(front.status.get()).toMatchObject({
         link: 'online',
@@ -157,19 +149,11 @@ describe('the front door: status, clock, controls, and problem', () => {
         message:
           'a run is starting: wait until it has started, then stop it before starting another',
       };
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       expect(rig.front.controls.get().start.ok).toBe(true);
       await rig.deliver({ type: 'allowed', run_id: null, allowed: serverAllowed(2, starting) });
       expect(rig.front.controls.get().start).toEqual({
@@ -200,17 +184,7 @@ describe('the front door: status, clock, controls, and problem', () => {
     it('does not let an older allowed stream_seq replace a newer one after synced', async () => {
       const rig = await open();
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          stream_seq: 5,
-          session: null,
-          allowed: serverAllowed(5, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ stream_seq: 5, allowed: serverAllowed(5, startOk, notRunning) }),
         { type: 'synced', stream_seq: 5, run_id: null, last_seq: null },
         { type: 'allowed', stream_seq: 4, run_id: null, allowed: serverAllowed(4, alreadyRunning) },
       );
@@ -821,19 +795,11 @@ describe('the front door: status, clock, controls, and problem', () => {
 
     it('tracks status.run_id across idle, start response before WS session, running, ended, and superseding restart', async () => {
       const rig = await open();
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       expect(rig.front.status.get()).toMatchObject({ run: 'none', run_id: null });
 
       // 1. In-flight POST api/run has no run_id yet; once HTTP responds, run_id is exposed immediately even before WS session
@@ -902,16 +868,7 @@ describe('the front door: status, clock, controls, and problem', () => {
     it('clears startedRunId when session remains null across reconnect hello, server restart, or allowed.start.ok', async () => {
       const rig = await open();
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'inst-1',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
         { type: 'synced', run_id: null, last_seq: null },
       );
 
@@ -922,16 +879,7 @@ describe('the front door: status, clock, controls, and problem', () => {
       expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: '1' });
 
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'inst-2',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ instance: 'inst-2', allowed: serverAllowed(1, startOk, notRunning) }),
         { type: 'synced', run_id: null, last_seq: null },
       );
       expect(rig.front.status.get()).toMatchObject({
@@ -948,16 +896,7 @@ describe('the front door: status, clock, controls, and problem', () => {
       expect(rig.front.status.get()).toMatchObject({ run: 'starting', run_id: '2' });
 
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'inst-2',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(2, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ instance: 'inst-2', allowed: serverAllowed(2, startOk, notRunning) }),
         { type: 'synced', run_id: null, last_seq: null },
       );
       expect(rig.front.status.get()).toMatchObject({

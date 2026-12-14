@@ -1,7 +1,12 @@
 // Entry point of <vehicle-sil-timeline> (IIFE script vehicle-sil-timeline.js and ESM @vehicle-sil/gui-client/timeline).
 // Importing or loading this module publishes globalThis.VehicleSilTimeline, defines the <vehicle-sil-timeline>
 // custom element when a DOM is present, and exports headless timeline analysis APIs for ESM consumers.
-import { WALL_CLOCK_VARIABLES, diffTimelines, isWallClockVariable } from './diff.ts';
+import {
+  WALL_CLOCK_VARIABLES,
+  diffTimelines,
+  earliestDivergenceMs,
+  isWallClockVariable,
+} from './diff.ts';
 import { createTimelineElementClass } from './element.ts';
 import type { TimelineElementConstructor } from './element.ts';
 import {
@@ -51,14 +56,19 @@ import {
 } from './layout.ts';
 import { LANGUAGES, MESSAGES } from './messages.ts';
 import { buildModel, modelMetadata, variableChangedNear } from './model.ts';
-import { readFaults, readTimeline } from './reader.ts';
+import { availabilityAt, readFaults, readTimeline } from './reader.ts';
 import { FORMAT, KNOWN } from './types.ts';
 
 export type {
   CanFrameFilterOptions,
+  EarliestDivergenceOptions,
   EcuEventFilterOptions,
   J1939Decoded,
   ReadTimelineResult,
+  TimelineAvailabilityDiff,
+  TimelineAvailabilityGap,
+  TimelineAvailabilityReason,
+  TimelineAvailabilityState,
   TimelineBandSlice,
   TimelineCallStackFrame,
   TimelineCanDiffEntry,
@@ -69,6 +79,9 @@ export type {
   TimelineDiffResult,
   TimelineDiscreteBandSlice,
   TimelineDocument,
+  TimelineDocumentAvailabilityEntry,
+  TimelineDocumentCanEvidence,
+  TimelineDocumentCanEvidenceSignal,
   TimelineDocumentCanFrame,
   TimelineDocumentComparison,
   TimelineDocumentEcuEvent,
@@ -83,6 +96,7 @@ export type {
   TimelineDocumentVariable,
   TimelineDocumentWatch,
   TimelineDocumentWatchCondition,
+  TimelineDroppedAvailability,
   TimelineDroppedCan,
   TimelineDroppedEvents,
   TimelineDroppedSeries,
@@ -91,6 +105,7 @@ export type {
   TimelineEcuEventSeverity,
   TimelineEnumItem,
   TimelineEventDiffEntry,
+  TimelineEventsRecording,
   TimelineFailure,
   TimelineFailureCompared,
   TimelineFailureCondition,
@@ -105,10 +120,15 @@ export type {
   TimelineResolvedComparison,
   TimelineScalarValue,
   TimelineScenario,
+  TimelineScenarioFailureDiff,
   TimelineSeries,
   TimelineSeriesGap,
   TimelineStep,
+  TimelineStepCanEvidenceDiff,
+  TimelineStepCanSignalDiff,
+  TimelineStepConditionDiff,
   TimelineStepDiff,
+  TimelineStepWriteDiff,
   TimelineValueAtResult,
   TimelineVariable,
   TimelineVariableDiff,
@@ -117,6 +137,8 @@ export type {
   TimelineWatchBand,
   TimelineWriteMark,
   VehicleSilTimelineAttributes,
+  VehicleSilTimelineCanLogMeta,
+  VehicleSilTimelineCompareLoadDetail,
   VehicleSilTimelineComparison,
   VehicleSilTimelineContract,
   VehicleSilTimelineElement,
@@ -173,6 +195,7 @@ const api: Record<string, unknown> & { Element?: TimelineElementConstructor } = 
   stateBandLayout,
   decimate,
   valueAt,
+  availabilityAt,
   readoutText,
   writeWords,
   laneRange,
@@ -196,6 +219,7 @@ const api: Record<string, unknown> & { Element?: TimelineElementConstructor } = 
   WALL_CLOCK_VARIABLES,
   isWallClockVariable,
   diffTimelines,
+  earliestDivergenceMs,
 };
 
 const globalScope = globalThis as Record<string, unknown>;
@@ -219,6 +243,7 @@ export {
   buildModel,
   modelMetadata,
   valueAt,
+  availabilityAt,
   isFaultActiveAt,
   decodeJ1939Id,
   filterCanFrames,
@@ -226,5 +251,6 @@ export {
   WALL_CLOCK_VARIABLES,
   isWallClockVariable,
   diffTimelines,
+  earliestDivergenceMs,
   MESSAGES as TIMELINE_MESSAGES,
 };

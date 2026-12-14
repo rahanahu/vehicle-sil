@@ -48,6 +48,8 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | ライブラリの型にない、ランチャーの結果のキーを読む | 「[ランチャーの結果を読む](#ランチャーの結果を読む)」 |
 | ライブラリが代行しないルール | 「[画面を作るときのルール](#画面を作るときのルール)」 |
 | 画面なしで API を使う方法 | 「[画面のないツールから使う](#画面のないツールから使う)」 |
+| 既存のローカルタイムラインファイルをブラウザで開く | 起動中の GUI サーバーの `/timeline/`（`--web` 時も利用可）を開き、**ファイルを開く** で読み込む（「[自分の画面に時間の軸を置く](#自分の画面に時間の軸を置く)」） |
+| SDK からライブまたは保持済み CAN・J1939 履歴を照会する | `createCanQueryController()` および `front.low.queryCanFrames()`・`queryCanJ1939Messages()`（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollerfrontlowquerycanframes)） |
 | 操作の `reason.code`・`caution.code` と `--time-policy` | 「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」 |
 
 ### ライブラリを入手する
@@ -100,7 +102,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 
 - ページの読み込みかどうかは、`Sec-Fetch-Mode: navigate`、それを送らないブラウザでは `Accept` に `text/html` があるかで判定します。
 - 拡張子のないファイルは、あっても配信しません。
-- ルートの直下の `api/`、`ws`、`panels/`、`timeline/`、`vsil/` はサーバー自身のものなので、画面のパスに使えません。
+- ルートの直下の `api/`、`ws`、`panels/`、`timeline/`、`vsil/`、`can-exports/` はサーバー自身の組み込みルートなので、画面のパスに使えません（これらの組み込みルートは `--web` で独自画面を配信するときも利用でき、`/timeline/` から既存のローカル `.timeline.json` を開くこともできます）。
 
 **キャッシュと Service Worker**: 画面のファイルには `Cache-Control: no-cache` を付けます（ブラウザは毎回確認するので、ビルドし直したらページを読み込み直せば新しいものが表示されます）。Service Worker は登録できません（`Service-Worker: script` の付いたリクエストは 404）。登録した Service Worker は、後で同じポートで起動したサーバーでも古い画面を表示し、その画面が新しいトークンを受け取ってしまうためです。
 
@@ -167,7 +169,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 画面を作っている間は、自分の開発サーバー（Vite など。保存すると画面が更新される）で画面を配信し、API（`api/` と `ws`）だけを GUI サーバーへ転送します。GUI サーバーは `--dev-origin` で、開発サーバーからのリクエスト（開発サーバーの `Host` と `Origin`）も受け付けます。開発サーバーは `127.0.0.1` で待ち受けさせます（`--dev-origin` は `http://127.0.0.1:<port>` の形だけです）。
 
 ```js
-// vite.config.js
+// vite.config.js（'@vehicle-sil/gui-client/vite' の `vehicleSilViteProxy()` を使うこともできます）
 const gui = 'http://127.0.0.1:8765'; // GUI サーバーの --port
 export default {
   server: {
@@ -177,6 +179,9 @@ export default {
     proxy: {
       '/api/': { target: gui },
       '/vsil/': { target: gui }, // only for a screen that loads the library and the parts from the server
+      '/timeline/': { target: gui },
+      '/panels/': { target: gui },
+      '/can-exports/': { target: gui },
       '^/ws$': { target: gui, ws: true },
     },
   },
@@ -298,9 +303,10 @@ panel.addEventListener('vsil-write-result', (event) => {
 |---|---|
 | GUI サーバーが配る画面（`--web`、カスタムパネル） | サーバーの `timeline/vehicle-sil-timeline.js`（画面のファイルと同じく、トークンなしで配ります） |
 | ビルド済みのツール | `client/vehicle-sil-timeline.js`。型は `client/vehicle-sil-timeline.d.ts` |
-| クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。DOM がある環境で `<vehicle-sil-timeline>` を定義し、ヘッドレス解析関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES` と要素・イベント・モデル型を export します） |
+| クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。DOM がある環境で `<vehicle-sil-timeline>` を定義し、ヘッドレス解析関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`availabilityAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`diffTimelines`、`earliestDivergenceMs`、`isWallClockVariable`、`WALL_CLOCK_VARIABLES`、`TIMELINE_MESSAGES` と要素・イベント・モデル型を export します） |
 | リポジトリ | `build/gui-timeline/vehicle-sil-timeline.js` と `.d.ts`（`npm --prefix gui/web run bundle:timeline` で生成）。最小のページは `build/gui-timeline/example.html` |
 
+- **既存のローカルタイムラインファイルを開く**: `vehicle-sil-gui` が起動中であれば（`--web` 配信時も含む）、ブラウザで `http://127.0.0.1:<port>/timeline/` を直接開き、**ファイルを開く**（またはドラッグ＆ドロップ、**基準と比較…**）で保存済みの `.timeline.json` をトークンなしで閲覧できます。
 - GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timelineUrl` / `session.timelineUrl`）で、`await front.timeline()` で JSON を直接取得することもできます。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が認証付きクライアント（`client.timeline()`）でタイムライン JSON を取得して内部の `<vehicle-sil-timeline>` の `data`（と `hidden`）に設定し、`client.timelineUrl` が `null` になると進行中の取得を中断して `data = null` で解放します。`<vehicle-sil-timeline>` が未定義のときは `data-timeline="missing-element"` を付けて 1 回だけコンソール警告を出します（定義されると `shown` へ自動更新）。ほかの属性は自分で決められます。
 - トークン: 要素は、プロパティの `token`、なければ GUI の画面がタブに持つトークン（ライブラリの `takeToken` がそこに置きます）を、`Authorization: Bearer` で送ります。トークンがないとサーバーは 401 を返し、要素がそう言います。
 - `src` は、ページと同じサーバー（同じ出どころ）を指す必要があります。要素は転送をたどりません（トークンとヘッダーを別のアドレスへ送らないため）。転送されたときは、そう言います。ほかの所のファイルは、自分で取得して `data` に渡します。
@@ -319,33 +325,39 @@ panel.addEventListener('vsil-write-result', (event) => {
 |---|---|---|---|---|
 | `src` | `src` | 文字列 | なし | ページと同じサーバーの、時間の軸のファイルのアドレス。変えると読み込みます |
 | `file-name` | `fileName` | 文字列 | サーバーが付けた名前、なければ `src` の最後の部分 | ファイルの名前として出すもの |
+| `compare-src` | `compareSrc` | 文字列（セッターは `string \| null \| undefined` 許容） | なし | 同一オリジンの基準タイムラインファイルのアドレス。基準波形をゴースト重畳します |
+| `compare-file-name` | `compareFileName` | 文字列（セッターは `string \| null \| undefined` 許容） | サーバーが付けた名前、なければ `compare-src` の最後の部分 | 基準ファイルの名前として通知するもの |
 | | `data` | オブジェクトか文字列 | `null` | ファイルそのもの（読み取った JSON か、その文字列）。`null` でない間は、`src` の代わりにこれを出します |
-| | `token` | 文字列 | タブにある GUI のトークン | `src` と一緒に送るトークン。ページのマークアップに出ないように、プロパティだけです |
-| | `headers` | オブジェクト | `null` | `src` と一緒に送る、ほかのリクエストヘッダー（値は文字列）。自分のサーバーの後ろにあるファイル用 |
+| | `compareData` | オブジェクトか文字列 | `null` | 基準タイムラインファイルそのもの（読み取った JSON か、その文字列）。`null` でない間は、`compareSrc` の代わりにこれを重畳します |
+| | `token` | 文字列 | タブにある GUI のトークン | `src` と `compareSrc` と一緒に送るトークン。ページのマークアップに出ないように、プロパティだけです |
+| | `headers` | オブジェクト | `null` | `src` と `compareSrc` と一緒に送る、ほかのリクエストヘッダー（値は文字列）。自分のサーバーの後ろにあるファイル用 |
 | `lang` | `lang` | `'en'`、`'ja'`、または `messages` の言語 | ブラウザーの言語、なければ `'en'` | 文の言語（属性と JS プロパティの両方に対応） |
 | | `messages` | オブジェクト | `null` | 足す・変える文: `{ <言語>: { <キー>: <文か関数> } }`。キーは `VehicleSilTimeline.MESSAGES.en` のもの（スクリプトを読むと `globalThis` にあります。元は `gui/timeline/src/messages.ts`）。ここの言語は `lang` に書けます。ない文は英語で出します |
 | `cursor` | `cursor` | 数（ms） | なし | カーソルの時刻 |
 | `step` | `step` | 数 | なし | 選んだ手順（その `index`）。図と表で印を付け、そこを出します |
 | `from`、`to` | `from`、`to` | 数（ms） | 失敗の前後、なければ実行の全体 | 出す範囲 |
+| `divergence-at` | `divergenceAt` | 数（ms） | `null` | 指定した仮想時刻（`>= 0`）に一点鎖線の乖離マーカーを描き、ツールバーの **乖離を見る** ボタンを有効にします |
 | `variables` | `variables` | コンマか空白で区切った名前。文字列の配列 | 全部 | 描くレーンとその順: 変数の名前か、`*` で終わる頭の部分。ないときは、シナリオの入力が先、その後にほかのもの |
 | | `labels` | オブジェクト | `null` | 変数の名前ごとのラベル。レーンの名前の上に出します |
 | `hide` | `hide` | 空白（かコンマ）で区切った語 | なし | 出さない部分: `header`、`summary`、`toolbar`、`help`、`steps`（手順のレーン）、`faults`（フォールト帯、**フォールト** ストリップ、`#summary-faults` 要約バナー、`#faults-drawer` ドロワー）、`events`（ECU イベント帯と表）、`can`（CAN フレーム表）、`readout`、`legend`、`tables` |
 | `compact` | `compact` | 真偽（属性があれば真。`compact="false"` は無効化して属性を除去） | 偽 | 狭い所向け: レーンの見出しを狭く、数のレーンを低く、文字を小さく |
 | `theme` | `theme` | `light`、`dark`、`auto` | `auto` | 色。`auto` は、要素を置いたページの `color-scheme` に従います。`light dark`（サンプルの画面と時間の軸のページの宣言）ならブラウザーの明るい・暗いの設定に、ページが宣言していなければ明るい色になります |
 
-`cursor`、`step`、`from`、`to` のゲッターは、いま出しているもの（利用者が動かした後も）を返します。メソッドは `reload()`（`src` を読み直す）、`jumpToFailure(options?)`（失敗時刻へ移動してカーソルを固定・失敗手順を選択。拡大中は既定でズーム幅を維持、`leadMs` / `trailMs` 指定時は `from`/`to` を固定せず失敗前後のウィンドウを表示）、`focusStep(index, options?)`（1 始まりの手順番号にフォーカスしてカーソルを固定。`{ preserveZoom: true }` で表示範囲を維持）、`resetView()`（実行の全体を表示）、`pan(fraction)`（現在の表示幅の割合で横移動）、`zoomOut()`（中央基準で縮小）、`pinCursor(atMs)`（`atMs` にカーソルをクランプ固定し、表示範囲外なら移動して `cursorchange` を発火）、`unpinCursor()`（カーソル固定と `Δt` 基準を解除）です。`variables` を設定している間、要素内の participant チェックボックスは自動で隠れ、呼び出し側のフィルタと競合しません。
+`cursor`、`step`、`from`、`to` のゲッターは、いま出しているもの（利用者が動かした後も）を返します。読み取り専用ゲッター `loadedTimeline`・`loadedCompareTimeline` は現在読み込み済みの主・基準 `TimelineDocument`（または `null`）を返すため、呼び出し側で二重取得せずに `diffTimelines()` や `earliestDivergenceMs()` を実行できます。メソッドは `reload()`（`src` と設定済みの `compareSrc` を読み直す）、`jumpToFailure(options?)`（失敗時刻へ移動してカーソルを固定・失敗手順を選択。拡大中は既定でズーム幅を維持、`leadMs` / `trailMs` 指定時は `from`/`to` を固定せず失敗前後のウィンドウを表示）、`focusStep(index, options?)`（1 始まりの手順番号にフォーカスしてカーソルを固定。`{ preserveZoom: true }` で表示範囲を維持）、`resetView()`（実行の全体を表示）、`pan(fraction)`（現在の表示幅の割合で横移動）、`zoomOut()`（中央基準で縮小）、`pinCursor(atMs)`（`atMs` にカーソルをクランプ固定し、表示範囲外なら移動して `cursorchange` を発火）、`unpinCursor()`（カーソル固定と `Δt` 基準を解除）です。`variables` を設定している間、要素内の participant チェックボックスは自動で隠れ、呼び出し側のフィルタと競合しません。
 
 | 事象 | いつ | `detail` |
 |---|---|---|
 | `load` | ファイルを出した | `{ file, manual, scenario, status, start, end, recordedTo, stepCount, eventCount, canFrameCount, failure, variables, faults }`（`status` はファイルのとおり。`start` と `end` は実行の全体、ms。`variables` は `relatedToFailure`・`changedNearFailure` を含む変数メタデータ。`faults` は解析済み `faults[]` エントリの配列で、無いときは空配列） |
 | `error` | ファイルを出せない。理由は要素の中にも出します | `{ message, status }`（`status` は HTTP の状態、または `null`） |
+| `compareload` | 基準タイムラインを読み込んで重畳した | `{ file }` |
+| `compareerror` | 基準タイムラインを出せない（主タイムラインは残したまま専用の比較エラー欄に理由を出します） | `{ message, status }`（`status` は HTTP の状態、または `null`） |
 | `cursorchange` | 利用者がカーソルを動かした・固定した（ポインター、矢印のキー、ジャンプメソッド） | `{ cursor }` |
 | `stepselect` | 利用者が手順を選んだ（図の上、表の番号、または `jumpToFailure()` / `focusStep()`） | `{ step }` |
 | `opencan` | 利用者が **フォールト** ストリップのフォールトバーを起動する（クリック／`Enter`／`Space`）、または **通信フォールト** ドロワーの **CAN を開く** を押した（カーソルをフォールト開始時刻に固定。スタンドアロンの `page.js` では同一オリジンの `/api/timeline/<id>` ソースに対し `../can?timeline=api/timeline/<run_id>&at=<ms>` へ遷移） | `{ atMs, fault }`（`atMs` はジャンプ先時刻〔ms〕、`fault` は選択された `VehicleSilTimelineFault`） |
 | `viewchange` | 利用者が拡大・縮小した、出す範囲を動かした（`jumpToFailure()`・`focusStep()`・`resetView()`・`pan()`・`zoomOut()` を含む） | `{ from, to }` |
 | `variablehide` | 利用者が変数レーンの非表示（`×`）ボタンを押した（バブルしキャンセル可能。呼び出し側が `variables` を管理する場合は `preventDefault()` を呼ぶ） | `{ variable }` |
 
-- 事象は `CustomEvent` です。`load` と `error` は親へ伝わりません（bubbles が偽）。ほかは伝わります。
+- 事象は `CustomEvent` です。`load`・`error`・`compareload`・`compareerror` は親へ伝わりません（bubbles が偽）。ほかは伝わります。
 - プロパティや属性で変えたことでは、事象は出ません。なので、2 つの時間の軸、または時間の軸と自分の図を、繰り返しにならずに揃えられます: `a.addEventListener('viewchange', (e) => Object.assign(b, e.detail));`。
 - 大きさ: 要素はブロックで、幅は入れ物いっぱい、高さは中身のとおりです。高さ（`max-height` など）を与えると、中でスクロールします。
 - スロットの `actions` に置いたボタンは、見出しの右に出ます（時間の軸のページは、そこに「ファイルを開く」を置きます）。
@@ -358,7 +370,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 | `--vst-bg`、`--vst-panel`、`--vst-fg`、`--vst-muted`、`--vst-border`、`--vst-grid` | 背景、枠の中、文字、線 |
 | `--vst-sent`、`--vst-seen`、`--vst-base`、`--vst-true` | シナリオが送った値、見た値、線の基準、真の bool |
 | `--vst-ok`、`--vst-ok-fill`、`--vst-ok-bg`、`--vst-bad`、`--vst-bad-fill`、`--vst-bad-bg`、`--vst-warn`、`--vst-warn-fill`、`--vst-warn-bg`、`--vst-neutral`、`--vst-neutral-fill` | 通った、失敗した、注意、結果のない手順 |
-| `--vst-unrecorded`、`--vst-e0`、`--vst-e1`、`--vst-e2`、`--vst-cursor`、`--vst-selection` | 記録の後の時間、列挙の状態、カーソル、範囲の選択 |
+| `--vst-unrecorded`、`--vst-e0`、`--vst-e1`、`--vst-e2`、`--vst-cursor`、`--vst-divergence`、`--vst-selection` | 記録の後の時間、列挙の状態、カーソル、初回乖離マーカー、範囲の選択 |
 
 Angular では、`CUSTOM_ELEMENTS_SCHEMA` で要素を許し、スクリプトを 1 回 import し、プロパティは signal に、事象はメソッドにつなぎます。動く見本は `gui/web/src/app/run/timeline-view.ts` です（サンプルの画面の「時間の軸をここに表示」。初めて出すときにスクリプトを import します）。
 
@@ -561,7 +573,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 | [gui.md](gui.md) | GUI サーバーの起動と設定、起動引数、セキュリティ、時間の操作、シナリオ、ECU の変数 |
 | [gui-screens.md](gui-screens.md) | サンプルの画面（「実行」「変数」「ネットワークの設計」「CAN」）、ダッシュボードのファイル、カスタムパネル |
 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) | 画面のテンプレートから、変数を 1 つ表示する画面を作る手順 |
-| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、17 部品、5 フレームワーク） |
+| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、18 部品、5 フレームワーク） |
 | [gui-client-low-level.md](gui-client-low-level.md) | 低水準 `createClient()` API、公開エクスポート全一覧、`variables.bind()`、ライフサイクル |
 | [gui/protocol/README.md](../../gui/protocol/README.ja.md) | サーバーの HTTP と WebSocket の API |
 | [examples/gui_starter/README.md](../../examples/gui_starter/README.ja.md) | 画面のテンプレートの使い方 |

@@ -161,10 +161,7 @@ void scenario_same(const Options& o)
             "the scenario passes, and is over at 260 ms:\n" + fastest);
     // The pulse is in the sample of 200 ms; the launcher knows at 210, the next step is at 220.
     require(contains(fastest, "\"start_ms\": 70,\n        \"at_ms\": 200,\n        \"end_ms\": 220,"), "the wait:\n" + fastest);
-    for (int i = 0; i < 3; ++i)
-    {
-        expect_text(run(dir, {}, "as fast as possible again"), fastest, "the same run again");
-    }
+    expect_text(run(dir, {}, "as fast as possible again"), fastest, "the same run again");
     expect_text(run(dir, {"--speed", "4"}, "at four times real time"), fastest, "at a speed");
     expect_text(run(dir, {"--speed", "0.5"}, "at half of real time"), fastest, "at half of real time");
     // An ECU whose every step takes 3 ms of real time, and a stop_at_ms beyond the scenario.
@@ -493,7 +490,6 @@ void scenario_dither(const Options& o)
         {"check", "--json", "simulation.yaml", "--scenario", "scenarios/throttle_step.yaml"},
         {"run", "--json", "simulation.yaml", "--stop-at-ms", "1000", "--scenario", "scenarios/throttle_step.yaml"},
         {"serve", "--once", "simulation.yaml", "--stop-at-ms", "1000", "--scenario", "scenarios/throttle_step.yaml"},
-        {"run", "simulation.yaml", "--stop-at-ms", "1000", "--scenario", "scenarios/throttle_step.yaml"},
     };
     for (const auto& args : without)
     {

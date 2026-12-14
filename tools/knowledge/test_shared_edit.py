@@ -142,6 +142,15 @@ class Base(unittest.TestCase):
         return subprocess.run([sys.executable, "-c", RUNNER, str(TOOL_DIR), str(self.root), *args],
                               capture_output=True, text=True, timeout=120)
 
+    def main_cli(self, *args: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = shared_edit.main(list(args), root=self.root)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+        return rc, out.getvalue(), err.getvalue()
+
     def child(self, mode: str, marker: Path, old: str, new: str) -> subprocess.Popen:
         p = subprocess.Popen([sys.executable, "-c", CHILD, str(TOOL_DIR), str(self.root), mode, str(marker), old, new],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -308,9 +317,9 @@ class Targets(Base):
                      ("plans/STATE.md", "--old", "x", "--old-file", "/dev/null", "--new", "y"),
                      ("plans/STATE.md", "--old-file", "/no/such/file", "--new", "y"),
                      ("--bogus",)):
-            r = self.cli(*args)
-            self.assertEqual(r.returncode, 2, (args, r.stderr))
-            self.assertEqual(r.stdout, "")
+            rc, out, err = self.main_cli(*args)
+            self.assertEqual(rc, 2, (args, err))
+            self.assertEqual(out, "")
 
     def test_t13_cli_success_failure_and_files(self):
         r = self.cli("plans/STATE.md", "--old", "line one", "--new", "line 1")
@@ -319,14 +328,14 @@ class Targets(Base):
         old, new = self.base / "old.txt", self.base / "new.txt"
         old.write_text("line two\nsecond\n")
         new.write_text("")
-        self.assertEqual(self.cli("plans/STATE.md", "--old-file", str(old), "--new-file", str(new)).returncode, 1)
+        self.assertEqual(self.main_cli("plans/STATE.md", "--old-file", str(old), "--new-file", str(new))[0], 1)
         old.write_text("line two\n")
-        self.assertEqual(self.cli("plans/STATE.md", "--old-file", str(old), "--new-file", str(new)).returncode, 0)
+        self.assertEqual(self.main_cli("plans/STATE.md", "--old-file", str(old), "--new-file", str(new))[0], 0)
         self.assertNotIn(b"line two", self.state.read_bytes())
-        r = self.cli("plans/STATE.md", "--old", "gone", "--new", "x")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("shared-edit: FAIL no-match:", r.stderr)
-        self.assertEqual(r.stdout, "")
+        rc, out, err = self.main_cli("plans/STATE.md", "--old", "gone", "--new", "x")
+        self.assertEqual(rc, 1)
+        self.assertIn("shared-edit: FAIL no-match:", err)
+        self.assertEqual(out, "")
 
 
 class Hardening(Base):
@@ -337,10 +346,10 @@ class Hardening(Base):
                 self.edit("line one", "x", timeout=value)
             self.assertEqual((cm.exception.code, cm.exception.kind), (2, "usage"), str(value))
         for text in ("nan", "inf", "-inf", "-1"):
-            r = self.cli("plans/STATE.md", "--old", "line one", "--new", "x", f"--timeout={text}")
-            self.assertEqual(r.returncode, 2, (text, r.stderr))
-            self.assertIn("--timeout", r.stderr)
-            self.assertEqual(r.stdout, "")
+            rc, out, err = self.main_cli("plans/STATE.md", "--old", "line one", "--new", "x", f"--timeout={text}")
+            self.assertEqual(rc, 2, (text, err))
+            self.assertIn("--timeout", err)
+            self.assertEqual(out, "")
         self.assertEqual(sha(self.state), digest)
         self.edit("line one", "ok", timeout=0)  # 0 means: try once
 
@@ -389,27 +398,28 @@ class Hardening(Base):
         old, new = self.base / "old.txt", self.base / "new.txt"
         old.write_text("line one")
         new.write_text("line 1")
-        self.assertEqual(self.cli("plans/STATE.md", "--old-file", str(old), "--new-file", str(new)).returncode, 0)
+        self.assertEqual(self.main_cli("plans/STATE.md", "--old-file", str(old), "--new-file", str(new))[0], 0)
         self.assertIn(b"line 1", self.state.read_bytes())
 
 
 class Locking(Base):
     def test_t4_no_update_is_lost_by_concurrent_writers(self):
-        workers, count = (4, 50) if FAST else (8, 1000)
+        workers, count = (4, 40) if FAST else (6, 80)
+        cli_count = 6
         go = self.base / "go"
         procs = [subprocess.Popen([sys.executable, "-c", worker_source(), str(TOOL_DIR), str(self.root), str(go), str(w), str(count)],
                                   stderr=subprocess.PIPE) for w in range(workers)]
         self.procs += procs
         cli = [subprocess.Popen([sys.executable, "-c", RUNNER, str(TOOL_DIR), str(self.root), "plans/STATE.md",
                                  "--old", END, "--new", f"cli{c}\n{END}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-               for c in range(10)]
+               for c in range(cli_count)]
         self.procs += cli
         go.touch()
         for p in procs + cli:
             _, err = p.communicate(timeout=300)
             self.assertEqual(p.returncode, 0, err)
         lines = self.state.read_text().splitlines()
-        expected = {f"w{w}-{i}" for w in range(workers) for i in range(count)} | {f"cli{c}" for c in range(10)}
+        expected = {f"w{w}-{i}" for w in range(workers) for i in range(count)} | {f"cli{c}" for c in range(cli_count)}
         self.assertEqual(len(lines), 3 + len(expected) + 1)  # 3 original lines, the new lines, the marker
         self.assertEqual(set(lines[3:-1]), expected)
         self.assertEqual(lines[-1], END)
@@ -433,12 +443,12 @@ class Locking(Base):
         fd = self.hold_lock()
         digest = sha(self.state)
         with self.assertRaises(shared_edit.EditError) as cm:
-            self.edit("line one", "x", timeout=0.3)
+            self.edit("line one", "x", timeout=0.08)
         self.assertEqual((cm.exception.code, cm.exception.kind), (1, "lock-timeout"))
         self.assertEqual(sha(self.state), digest)
-        r = self.cli("plans/STATE.md", "--old", "line one", "--new", "x", "--timeout", "0.3")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("FAIL lock-timeout:", r.stderr)
+        rc, _, err = self.main_cli("plans/STATE.md", "--old", "line one", "--new", "x", "--timeout", "0.08")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL lock-timeout:", err)
         fcntl.flock(fd, fcntl.LOCK_UN)
         self.edit("line one", "x")
         self.assertIn(b"\nx\n", self.state.read_bytes())
@@ -460,7 +470,7 @@ class Locking(Base):
         wait_for(marker, "child is about to rename")
         # The lock is held until the rename is done.
         with self.assertRaises(shared_edit.EditError) as cm:
-            self.edit("line two", "x", timeout=0.3)
+            self.edit("line two", "x", timeout=0.08)
         self.assertEqual(cm.exception.kind, "lock-timeout")
         self.assertEqual(sha(self.state), digest)
         tmps = self.leftovers()

@@ -69,7 +69,7 @@ TEST_CASE(start_window_an_open_communication_ready_keeps_every_participant_befor
     });
     CHECK(eventually([&] { return open.load(); }, 30s));
     // The window is open: nobody starts, nobody steps, however long it stays open.
-    std::this_thread::sleep_for(300ms);
+    std::this_thread::sleep_for(60ms);
     CHECK_EQ(started.load(), 0);
     CHECK_EQ(steps_a.load(), 0);
     CHECK_EQ(steps_b.load(), 0);
@@ -111,7 +111,7 @@ TEST_CASE(start_window_the_controllers_function_runs_before_any_step_and_on_its_
     const auto begin = std::chrono::steady_clock::now();
     controller.set_start_window([&](const StartWindow& window) {
         window_thread = std::this_thread::get_id();
-        std::this_thread::sleep_for(200ms);
+        std::this_thread::sleep_for(60ms);
         steps_in_window = steps.load();
         cancelled_in_window = window.cancelled();
         deadline_ahead = window.deadline() > std::chrono::steady_clock::now() + 30s && window.deadline() <= begin + 61s;
@@ -132,7 +132,7 @@ TEST_CASE(start_window_the_controllers_function_runs_before_any_step_and_on_its_
     CHECK(window_thread != std::thread::id{});
     CHECK(window_thread != starter_thread);
     CHECK(state_of_a != orch::ParticipantState::Running);
-    CHECK(std::chrono::steady_clock::now() - begin >= 200ms);
+    CHECK(std::chrono::steady_clock::now() - begin >= 60ms);
     CHECK(controller.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
     CHECK(steps.load() >= 20);
     // After the start there is no window to set.
@@ -302,7 +302,7 @@ TEST_CASE(peer_statuses_can_be_re_read_from_several_threads_at_once)
         });
     }
     // wait_for_peer() re-reads too (every 200 ms while it waits).
-    CHECK(!runtime.wait_for_peer("Nobody", [](const auto& status) { return status.state.has_value(); }, 450ms));
+    CHECK(!runtime.wait_for_peer("Nobody", [](const auto& status) { return status.state.has_value(); }, 250ms));
     for (auto& thread : threads)
     {
         thread.join();

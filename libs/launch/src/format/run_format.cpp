@@ -903,8 +903,12 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
             w.real("effective_end_ms", f.effective_end_ms);
             w.string("end_reason", runner::fault_end_reason_name(f.end_reason));
             w.begin_object("drop_counts");
-            w.unsigned_integer("tx_canceled", f.drop_counts.tx_canceled);
-            w.unsigned_integer("rx_suppressed", f.drop_counts.rx_suppressed);
+            w.unsigned_integer("tx_canceled", f.drop_counts.tx_canceled.value_or(0));
+            w.unsigned_integer("rx_suppressed", f.drop_counts.rx_suppressed.value_or(0));
+            if (!f.drop_counts.measured())
+            {
+                w.boolean("measured", false);
+            }
             w.end_object();
             w.unsigned_integer("matched_controllers", f.matched_controllers);
             w.end_object();
@@ -1069,6 +1073,28 @@ void write_step_failure_json(vehicle_sil::json::JsonWriter& w, const scenario::S
                 w.end_object();
             }
             w.end_array();
+        }
+        if (cond.expected_availability)
+        {
+            w.string("expected_availability", scenario::availability_name(*cond.expected_availability));
+            if (cond.actual_availability)
+            {
+                w.string("actual_availability", scenario::availability_name(*cond.actual_availability));
+            }
+            else
+            {
+                w.null("actual_availability");
+            }
+            time("availability_ms", cond.availability_ms);
+            time("availability_since_ms", cond.availability_since_ms);
+            if (cond.availability_reason)
+            {
+                w.string("availability_reason", scenario::availability_reason_name(*cond.availability_reason));
+            }
+            else
+            {
+                w.null("availability_reason");
+            }
         }
         w.end_object();
     }

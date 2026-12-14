@@ -141,7 +141,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `requested_start_ms`、`requested_end_ms` | 要求された半開障害区間（仮想ミリ秒。`requested_end_ms` は nullable） |
 | `effective_start_ms`、`effective_end_ms` | 実際に適用された仮想時刻ステップ境界（ms。未適用・未一致時は `null`） |
 | `end_reason` | `"scheduled_end"`、`"cleared"`、`"run_ended"`、または `"aborted"` |
-| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数> }` |
+| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数> }`（シミュレータ報告なしのフォールバック時は `"measured": false` を付与） |
 | `matched_controllers` | 一致した SIL Kit CAN コントローラー数（未一致時は `0`） |
 
 各欄の詳細と Tap 配置の非対称性については [CAN 選択通信障害（`faults[]`）](timeline.md#can-選択通信障害faults) を参照してください。
@@ -793,7 +793,8 @@ participant の `log` の終わりの側には、保証がありません。part
     "can-ring-log",
     "can-monitor",
     "can-log-cli",
-    "check-scenario-only"
+    "check-scenario-only",
+    "scenario-availability"
   ]
 }
 ```
@@ -880,6 +881,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `can-monitor` | スタンドアロンの受動 CAN モニター（`vehicle_sil_launch monitor --registry <uri> --network <name>... [--json] [--stdin-commands] [--timeout-ms <ms>]`）と `can_batch` の nullable `at_ms`（[simulation-run.md](simulation-run.md#外部レジストリの受動-can-監視vehicle_sil_launch-monitor) の「外部レジストリの受動 CAN 監視（`vehicle_sil_launch monitor`）」） |
 | `can-log-cli` | C++ `CanLogFileReader` によるオフライン `vehicle_sil_launch can-log <summary\|query\|buckets\|latest\|stats\|diff>` サブコマンド |
 | `check-scenario-only` | `check --scenario-only`: `simulation.yaml` や実行ファイルなしでシナリオファイル単体を照合する（`--text-from-stdin`、`--json`、`--strict`、`--case`、`--param` 対応。[シナリオファイルだけを照合する（`--scenario-only`）](simulation-check.md#シナリオファイルだけを照合する--scenario-only)） |
+| `scenario-availability` | シナリオの `expect`・`wait_until` における I/O 利用状態条件（`{ availability: active \| inactive \| unknown }`）、実行前の報告能力照合、構造化された利用状態失敗証拠、およびタイムラインの状態系列（[scenario.md](scenario.md#条件) の「条件」） |
 | `control-server` | `run --control`（Control Server を持つビルドだけ） |
 | `scenario-control` | `run --scenario` と `--control` を一緒に使える（Control Server を持つビルドだけ） |
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かせる（Control Server を持つビルドだけ） |
@@ -925,6 +927,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `can-monitor` | `vehicle_sil_launch monitor`（`TimeSyncService` なしの `OperationMode::Autonomous`、受動 RX 専用 CAN タップ）、`"run"` なしの Events v4 `can_status`・`can_batch`・`can_dropped`、時刻なしフレーム向けの nullable `at_ms`（`number \| null`）、および `monitor --stdin-commands`（`{"command":"stop"}` / EOF） |
 | `can-log-cli` | オフライン `.canlog` v1 の高速集計・比較を行う `vehicle_sil_launch can-log <summary\|query\|buckets\|latest\|stats\|diff> <file> [<file2>] [--json]` |
 | `check-scenario-only` | `vehicle_sil_launch check --scenario-only [--text-from-stdin] [--json] [--strict] [--case <name>] [--param <name>=<value>]... [--] <scenario-file>`、`check --json` の `scenario_only: true` および `hot_eligibility.reason: "scenario-only"`、`simulation.yaml` なしの全ケース単体照合 |
+| `scenario-availability` | シナリオ条件の `availability`、照合の指摘 `scenario-availability-unsupported`・`scenario-availability-unverified`、`run --json` と `--timeline` の失敗条件に追加される `expected_availability`・`actual_availability`・`availability_ms`・`availability_since_ms`・`availability_reason`、`--timeline` の `steps[].watch.conditions[].availability`・`series[].availability`・`limits.availability_{per_series,total,dropped}` |
 
 `scenario-control` のあるビルドでは、シナリオの実行中、クライアントは書けません。書く呼び出しは、`FAILED_PRECONDITION`（理由 `scenario-running`）で拒否します。`scenario-time` のあるビルドでは、時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`）を、シナリオの実行中も、標準入力の同じコマンドと同じように受け付けます。シナリオの結果は変わりません。`scenario-control` だけのビルドは、これらも同じ理由で拒否します（[scenario.md](scenario.md) の「実行中に変数を見る」）。
 

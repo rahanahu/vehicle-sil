@@ -36,6 +36,8 @@ struct TimelineLimits
     std::size_t events_total = 5'000;
     std::size_t can_frames_per_network = 10'000;
     std::size_t can_frames_total = 20'000;
+    std::size_t availability_per_series = 100'000;
+    std::size_t availability_total = 1'000'000;
 };
 
 /// How a step looks at its conditions.
@@ -48,6 +50,20 @@ enum class WatchMode
 };
 /// "at", "always", "once", "during".
 [[nodiscard]] const char* watch_mode_name(WatchMode mode);
+
+/// Why the availability clause (or simultaneous observation) of a failed condition did not hold.
+enum class AvailabilityReason
+{
+    Mismatch,
+    NotReported,
+    NoSampleYet,
+    NoSampleInWindow,
+    NoValueSinceAvailability,
+    Disconnected,
+};
+/// "mismatch", "not_reported", "no_sample_yet", "no_sample_in_window",
+/// "no_value_since_availability", "disconnected".
+[[nodiscard]] const char* availability_reason_name(AvailabilityReason reason);
 
 /// A right-hand variable value of a condition that a failed step did not meet.
 struct TimelineComparedValue
@@ -64,6 +80,12 @@ struct TimelineFailedCondition
     std::optional<control::Value> value{};         ///< what the variable was; empty: no value (no sample)
     std::optional<SimTime> sample{};               ///< the time of that sample
     std::vector<TimelineComparedValue> compared{}; ///< right-hand variables of this condition (empty when none)
+    /// Populated when the condition specifies `availability:` (all 5 keys emitted together in JSON).
+    std::optional<control::Availability> expected_availability{};
+    std::optional<control::Availability> actual_availability{};
+    std::optional<SimTime> availability_ms{};
+    std::optional<SimTime> availability_since_ms{};
+    std::optional<AvailabilityReason> availability_reason{};
 };
 
 /// A write of the request a step failed of.
@@ -136,12 +158,26 @@ public:
         control::Value value{};
         bool repeats = false; ///< the value is that of the samples before it: no point of its own
     };
+    /// Effective piecewise-constant availability transition for a watched variable.
+    struct AvailabilityPoint
+    {
+        SimTime at{};
+        /// Effective state from `at` onward; empty (`std::nullopt`) marks an unobservable interval (disconnect).
+        std::optional<control::Availability> state{};
+    };
     struct Series
     {
         std::size_t variable = 0; ///< index in Scenario::variables
         bool sampled = false;
         std::vector<Written> written{};
         std::vector<Sampled> samples{};
+        /// Sampled: true if at least one non-skipped scenario condition checks `availability:` on this variable.
+        bool availability_watched = false;
+        /// Sampled (when `availability_watched`): deduplicated piecewise-constant availability transitions.
+        std::vector<AvailabilityPoint> availability{};
+        std::uint64_t availability_dropped = 0;
+        std::optional<SimTime> availability_dropped_from{};
+        std::optional<SimTime> availability_dropped_before{};
         /// Written: the scenario puts a dither on the variable (its "inputs", or a dither step
         /// that runs in this configuration, with a shape): every point of the series is then
         /// shown with its base. Known from the scenario alone, whatever a run got to: the form of
@@ -259,6 +295,9 @@ public:
                                          double base = 0.0);
     /// A sample of `variable` (kept if a condition reads the variable).
     void sampled(std::size_t variable, SimTime at, const control::Value& value);
+    /// Effective availability state of `variable` from `at` onward (empty on disconnect); kept if a
+    /// non-skipped condition checks `availability:` on `variable`.
+    void availability(std::size_t variable, SimTime at, std::optional<control::Availability> state);
     void line(Line line);
     /// A dither was put on the line of a variable (or taken off: the step's "none"), in place of
     /// the one before it. It is a line (Line::dither) from the first write of the variable that
@@ -324,10 +363,15 @@ public:
     [[nodiscard]] std::uint64_t dropped_can() const noexcept;
     /// Total untimed CAN frames rejected (event.timestamp < 0) across all networks.
     [[nodiscard]] std::uint64_t untimed_can_dropped() const noexcept;
-    /// True if any series points, ECU events, or CAN frames were dropped.
+    /// Whether any non-skipped scenario condition watches availability on this record.
+    [[nodiscard]] bool uses_availability() const noexcept { return uses_availability_; }
+    /// Total availability transitions evicted by timeline limits across all watched series.
+    [[nodiscard]] std::uint64_t dropped_availability() const noexcept;
+    /// True if any series points, availability transitions, ECU events, or CAN frames were dropped.
     [[nodiscard]] bool dropped_any() const noexcept
     {
-        return dropped() > 0 || dropped_events() > 0 || dropped_can() > 0 || untimed_can_dropped() > 0;
+        return dropped() > 0 || dropped_availability() > 0 || dropped_events() > 0 || dropped_can() > 0 ||
+               untimed_can_dropped() > 0;
     }
     /// Whether a step of the scenario writes the variable, whether a condition reads it, and
     /// whether it was explicitly requested via RunIntent::record.
@@ -375,6 +419,8 @@ private:
 
     static void drop_oldest(Series& series, std::size_t keep);
     void enforce(bool final);
+    static void drop_oldest_availability(Series& series, std::size_t keep);
+    void enforce_availability(bool final);
     ParticipantEvents& participant_events_for(std::string_view participant);
     static void drop_oldest_events(ParticipantEvents& pe, std::size_t keep);
     void enforce_events(bool final);
@@ -398,6 +444,8 @@ private:
     bool closed_ = false;
     std::size_t total_ = 0; ///< the points that can go, of all series
     std::uint64_t next_serial_ = 0;
+    bool uses_availability_ = false;
+    std::size_t availability_total_ = 0;
     bool events_enabled_ = false;
     std::vector<ParticipantEvents> participant_events_{};
     std::size_t events_total_ = 0;

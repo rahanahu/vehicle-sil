@@ -47,19 +47,6 @@ constexpr std::uint64_t kOurName = 0x20008200FE001234u;
 /// Arbitrary address capable (bit 63): lower priority than every NAME without the bit.
 constexpr std::uint64_t kAacName = 0xA0008200FE001234u;
 
-Bytes name_bytes(std::uint64_t name)
-{
-    Bytes out;
-    for (int i = 0; i < 8; ++i)
-    {
-        out.push_back(static_cast<std::uint8_t>(name >> (8 * i)));
-    }
-    return out;
-}
-
-J1939Frame claim(Address sa, std::uint64_t name) { return frame(6, kPgnAddressClaim, sa, kGlobal, name_bytes(name)); }
-J1939Frame cannot_claim(std::uint64_t name) { return claim(kNull, name); }
-J1939Frame req(Address from, Address to, std::uint32_t pgn) { return frame(6, kPgnRequest, from, to, request(pgn)); }
 J1939Frame nack(Address from, Address requester, std::uint32_t pgn)
 {
     return frame(6, kPgnAck, from, kGlobal, acknowledgement(kNack, requester, pgn));

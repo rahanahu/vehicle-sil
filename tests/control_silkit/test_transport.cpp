@@ -1405,7 +1405,7 @@ struct RawAgent
     ~RawAgent() { participant.reset(); } // first: its handler uses the members
 
     /// A hello with `variables` variables of the types Bool, Integer, Real, Bool, ... in turn.
-    void hello(std::size_t variables, const std::string& as = {}, std::uint64_t with_session = 0)
+    void hello(std::size_t variables, const std::string& as = {}, std::uint64_t with_session = 0, bool reporting = false)
     {
         wire::Hello h;
         h.participant = as.empty() ? name : as;
@@ -1416,6 +1416,10 @@ struct RawAgent
             v.name = "v" + std::to_string(i);
             v.type = i % 3 == 0 ? ValueType::Bool : i % 3 == 1 ? ValueType::Integer : ValueType::Real;
             v.causality = Causality::Input;
+            if (reporting)
+            {
+                v.availability = Availability::Unknown;
+            }
             h.schema.push_back(std::move(v));
         }
         wire::Bytes bytes;
@@ -2399,4 +2403,260 @@ TEST_CASE(stats_snapshots_are_consistent_under_concurrent_reads_and_shutdown)
     CHECK(final_stats.handler_calls >= final_stats.messages + final_stats.hellos);
     CHECK(final_stats.handler_time >= final_stats.max_handler_time);
     CHECK(final_stats.max_handler_time >= 0ns);
+}
+
+TEST_CASE(agent_transport_sends_initial_availability_on_step_zero_before_probe)
+{
+    struct StepSeen
+    {
+        SimTime time;
+        bool has_availability = false;
+        std::uint64_t version = 0;
+        std::vector<Availability> states;
+    };
+    std::mutex mutex;
+    std::vector<StepSeen> seen;
+
+    const InProcessRegistry registry;
+    SimulationControllerOptions opts;
+    opts.registry_uri = registry.uri;
+    opts.required_participants = {"InitAvail"};
+    opts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    opts.shutdown_timeout = 2000ms;
+    SimulationController controller(std::move(opts));
+    // Subscribe directly to kStepTopic without HubTransport so no Probe is ever sent.
+    controller.runtime().participant().CreateDataSubscriber(
+        topics::kStepTopic, topics::spec(topics::kStepTopic),
+        [&](pubsub::IDataSubscriber*, const pubsub::DataMessageEvent& event) {
+            wire::StepMessage step;
+            if (wire::decode_step({event.data.data(), event.data.size()}, step))
+            {
+                return;
+            }
+            const std::lock_guard lock(mutex);
+            seen.push_back({step.time, step.has_availability, step.availability.version, step.availability.states});
+        });
+
+    TestEcu ecu("InitAvail", registry.uri, EcuOptions{.step = 10ms, .inactive_from_step = 10});
+    start_together(controller, {ecu.peer.get()});
+    CHECK(controller.wait_until_paused(scaled_timeout(20s)).has_value());
+    controller.run_until(at(20ms));
+    CHECK(controller.wait_until_paused(scaled_timeout(20s)).has_value());
+    controller.stop("done");
+    ecu.end();
+
+    const std::lock_guard lock(mutex);
+    bool saw_step0_avail = false;
+    bool saw_step10 = false;
+    for (const auto& s : seen)
+    {
+        if (s.time == at(0ms) && s.has_availability)
+        {
+            saw_step0_avail = true;
+            CHECK_EQ(s.version, std::uint64_t{0});
+            CHECK(s.states.size() >= std::size_t{2});
+            CHECK(s.states.at(1) == Availability::Unknown);
+        }
+        if (s.time == at(10ms))
+        {
+            saw_step10 = true;
+            CHECK(!s.has_availability); // unchanged and within 1 s resend interval
+        }
+    }
+    CHECK(saw_step0_avail);
+    CHECK(saw_step10);
+}
+
+TEST_CASE(hub_transport_assembles_multipart_availability_and_discards_incomplete)
+{
+    std::mutex tap_mutex;
+    std::vector<std::pair<std::string, std::shared_ptr<const AvailabilitySnapshot>>> snapshots;
+    const InProcessRegistry registry;
+    HubSide side(registry.uri, {"Unused"});
+    static constexpr std::size_t kVariables = 2500;
+
+    side.hub.set_availability_tap([&](const std::string& participant, const std::string&,
+                                      const std::shared_ptr<const AvailabilitySnapshot>& snap) {
+        const std::lock_guard lock(tap_mutex);
+        snapshots.emplace_back(participant, snap);
+    });
+    const auto snapshot_count = [&](const std::string& peer) {
+        const std::lock_guard lock(tap_mutex);
+        std::size_t n = 0;
+        for (const auto& [p, _] : snapshots)
+        {
+            n += (p == peer) ? 1 : 0;
+        }
+        return n;
+    };
+    const auto last_snapshot = [&](const std::string& peer) -> std::shared_ptr<const AvailabilitySnapshot> {
+        const std::lock_guard lock(tap_mutex);
+        for (auto it = snapshots.rbegin(); it != snapshots.rend(); ++it)
+        {
+            if (it->first == peer)
+            {
+                return it->second;
+            }
+        }
+        return nullptr;
+    };
+    const auto encode_avail_parts = [&](std::uint64_t session, SimTime time, std::uint64_t version, Availability state,
+                                        bool final = false) {
+        std::vector<Availability> states(kVariables, state);
+        wire::AvailabilityView view{version, states};
+        std::vector<wire::Bytes> out;
+        wire::Bytes scratch;
+        wire::encode_step(session, time, final, {}, {}, nullptr, &view, wire::kMinMessageBytes, scratch,
+                          [&](const wire::Bytes& m) { out.push_back(m); });
+        CHECK(out.size() >= std::size_t{2});
+        return out;
+    };
+    const auto encode_values_parts = [&](std::uint64_t session, SimTime time, std::uint64_t seq) {
+        Snapshot s = sample_of(kVariables, seq);
+        s.time = time;
+        std::vector<wire::Bytes> out;
+        wire::Bytes scratch;
+        wire::encode_step(session, time, false, {}, {}, &s, nullptr, wire::kMaxMessageBytes, scratch,
+                          [&](const wire::Bytes& m) { out.push_back(m); });
+        return out;
+    };
+    const auto unknown = [&] { return side.transport->stats().unknown; };
+
+    // 1) Multi-part assembly, missing trailing part followed by value-only next step,
+    //    new part.first == 0 abort, and final = true multi-part completion.
+    {
+        RawAgent fake("FakeAvail", registry.uri, 0x3101);
+        fake.hello(kVariables, {}, 0, /*reporting=*/true);
+        CHECK(eventually([&] { return side.hub.peers().size() == 1; }, 30s));
+        CHECK(fake.wait_step_connected(*side.transport));
+
+        // 1a) Complete multi-part split assembly at 10 ms.
+        const std::uint64_t unknown_before = unknown();
+        for (const auto& m : encode_avail_parts(fake.session, at(10ms), 1, Availability::Active))
+        {
+            fake.step(m);
+        }
+        CHECK(eventually([&] { return snapshot_count("FakeAvail") == 1; }, 30s));
+        const auto s1 = last_snapshot("FakeAvail");
+        CHECK(s1 != nullptr);
+        CHECK(s1->time == at(10ms));
+        CHECK_EQ(s1->version, std::uint64_t{1});
+        CHECK_EQ(s1->states.size(), kVariables);
+        CHECK(s1->states.front() == Availability::Active && s1->states.back() == Availability::Active);
+        CHECK_EQ(unknown(), unknown_before);
+
+        // 1b) Missing trailing part at 30 ms followed by value-only step (has_availability == false) at 40 ms:
+        //     on_step start detects step.time != partial_states_time, discards partial, and increments unknown.
+        const auto partial30 = encode_avail_parts(fake.session, at(30ms), 2, Availability::Inactive);
+        fake.step(partial30.front());
+        for (const auto& m : encode_values_parts(fake.session, at(40ms), 1))
+        {
+            fake.step(m);
+        }
+        CHECK(eventually(
+            [&] {
+                const auto latest = side.hub.latest("FakeAvail");
+                return latest != nullptr && latest->time == at(40ms);
+            },
+            30s));
+        CHECK_EQ(unknown(), unknown_before + 1);
+        CHECK_EQ(snapshot_count("FakeAvail"), std::size_t{1});
+        CHECK(last_snapshot("FakeAvail")->time == at(10ms));
+
+        // 1c) Stray trailing part without first==0, mismatched version on continuation part, and
+        //     incomplete part at 50 ms aborted by a new part.first == 0 at the same step time 50 ms.
+        const std::uint64_t unknown_before_restart = unknown();
+        const auto partial50_v2 = encode_avail_parts(fake.session, at(50ms), 2, Availability::Unknown);
+        const auto partial50_v3 = encode_avail_parts(fake.session, at(50ms), 3, Availability::Inactive);
+        fake.step(partial50_v2.at(1)); // stray trailing part -> +1 unknown
+        fake.step(partial50_v2.at(0)); // starts assembly for (50 ms, ver=2)
+        fake.step(partial50_v3.at(1)); // version mismatch on continuation -> +1 unknown & aborts
+        fake.step(partial50_v2.at(0)); // starts assembly for (50 ms, ver=2) again
+        for (const auto& m : partial50_v3) // new part.first == 0 aborts incomplete (+1 unknown) and completes ver=3
+        {
+            fake.step(m);
+        }
+        CHECK(eventually([&] { return snapshot_count("FakeAvail") == 2; }, 30s));
+        CHECK_EQ(unknown(), unknown_before_restart + 3);
+        const auto s2 = last_snapshot("FakeAvail");
+        CHECK(s2->time == at(50ms));
+        CHECK_EQ(s2->version, std::uint64_t{3});
+        CHECK(s2->states.front() == Availability::Inactive && s2->states.back() == Availability::Inactive);
+
+        // 1d) final = true multi-part completion delivers snapshot before end() without incrementing unknown.
+        const std::uint64_t unknown_before_final = unknown();
+        for (const auto& m : encode_avail_parts(fake.session, at(60ms), 4, Availability::Unknown, /*final=*/true))
+        {
+            fake.step(m);
+        }
+        CHECK(eventually([&] { return fake.last_word_answers.load() >= 1; }, 30s));
+        CHECK_EQ(snapshot_count("FakeAvail"), std::size_t{3});
+        const auto s3 = last_snapshot("FakeAvail");
+        CHECK(s3->time == at(60ms));
+        CHECK_EQ(s3->version, std::uint64_t{4});
+        CHECK(s3->states.front() == Availability::Unknown && s3->states.back() == Availability::Unknown);
+        CHECK_EQ(unknown(), unknown_before_final);
+    }
+
+    // 2) end(link) discards incomplete partial availability at the same timestamp on final = true.
+    {
+        RawAgent fake("FakeEnd", registry.uri, 0x3102);
+        fake.hello(kVariables, {}, 0, /*reporting=*/true);
+        CHECK(eventually([&] { return side.hub.peers().size() == 2; }, 30s));
+        CHECK(fake.wait_step_connected(*side.transport));
+        const std::uint64_t unknown_before = unknown();
+        const auto partial70 = encode_avail_parts(fake.session, at(70ms), 1, Availability::Active);
+        fake.step(partial70.front());
+        wire::Bytes final_msg, scratch;
+        wire::encode_step(fake.session, at(70ms), true, {}, {}, nullptr, nullptr, wire::kMaxMessageBytes, scratch,
+                          [&](const wire::Bytes& m) { final_msg = m; });
+        fake.step(final_msg);
+        CHECK(eventually([&] { return fake.last_word_answers.load() >= 1; }, 30s));
+        CHECK_EQ(unknown(), unknown_before + 1);
+        CHECK_EQ(snapshot_count("FakeEnd"), std::size_t{0});
+    }
+
+    // 3) on_hello link replacement discards incomplete partial availability on the replaced link.
+    {
+        RawAgent fake("FakeRepl", registry.uri, 0x3103);
+        fake.hello(kVariables, {}, 0, /*reporting=*/true);
+        CHECK(eventually([&] { return side.hub.peers().size() == 3; }, 30s));
+        CHECK(fake.wait_step_connected(*side.transport));
+        const std::uint64_t unknown_before = unknown();
+        const auto partial80 = encode_avail_parts(fake.session, at(80ms), 1, Availability::Active);
+        fake.step(partial80.front());
+        // Same-timestamp value-only barrier ensures partial80 is sitting in assembling_states
+        // without triggering step.time != partial_states_time discard.
+        for (const auto& m : encode_values_parts(fake.session, at(80ms), 1))
+        {
+            fake.step(m);
+        }
+        CHECK(eventually(
+            [&] {
+                const auto latest = side.hub.latest("FakeRepl");
+                return latest != nullptr && latest->time == at(80ms);
+            },
+            30s));
+        CHECK_EQ(unknown(), unknown_before);
+
+        // Replacement Hello for the same participant with a new session aborts the partial assembly.
+        const std::uint64_t replacement_session = 0x3104;
+        fake.hello(kVariables, "FakeRepl", replacement_session, /*reporting=*/true);
+        CHECK(eventually(
+            [&] {
+                for (const auto& p : side.hub.peers())
+                {
+                    if (p.participant == "FakeRepl" && p.incarnation == "0000000000003104")
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            },
+            30s));
+        CHECK_EQ(unknown(), unknown_before + 1);
+        CHECK_EQ(snapshot_count("FakeRepl"), std::size_t{0});
+    }
+
+    side.hub.set_availability_tap({});
 }

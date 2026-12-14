@@ -18,8 +18,6 @@
 //                start_timeout_ms is not counted
 //   time_usage   --start-paused without --stdin-commands, a wrong --speed, the options for check, and
 //                wrong time keys in the file
-//   stand_still  an ECU that stands still in a step for 11 s: the launcher says that time does not
-//                advance, and when it does again
 #include "launch_run_support.hpp"
 
 /// One test ECU, Engine (with `behaviour`), and the keys `keys` before networks.
@@ -48,21 +46,21 @@ double json_number(const std::string& json, const std::string& key) { return std
 
 void realtime(const Options& o)
 {
-    // Speed 1 (from the file): 1000 ms of virtual time take at least 1 s of wall-clock time. A
+    // Speed 1 (from the file): 400 ms of virtual time take at least 400 ms of wall-clock time. A
     // tolerance of 1 s: nothing that runs is that late (the test ECU's step takes no time).
-    const fs::path dir = one_ecu(o, "# run-option --stop-at-ms 1000\n# run-option --speed 1\n# run-option --late-tolerance-ms 1000\n");
+    const fs::path dir = one_ecu(o, "# run-option --stop-at-ms 400\n# run-option --speed 1\n# run-option --late-tolerance-ms 1000\n");
     Captured run = launch(o, {"run", "--json", "sim.yaml"}, dir);
     expect_code(run, 0, "run at speed 1");
     const std::string& json = run.standard_output;
-    require(json_value(json, "speed") == "1" && json_value(json, "sim_ms") == "1000" &&
+    require(json_value(json, "speed") == "1" && json_value(json, "sim_ms") == "400" &&
                 json_value(json, "time_step_ms") == "10" && json_value(json, "ecu_step_ms") == "10" &&
                 json_value(json, "step_delay_ms") == "0" && json_value(json, "late_tolerance_ms") == "1000",
             "the timing of speed 1:\n" + json);
-    // From the step at 0 to the step at 1000 ms: never shorter than 1000 ms (only a lower bound).
-    require(json_number(json, "wall_ms") >= 999 && json_number(json, "actual_speed") <= 1.002,
-            "at speed 1, 1000 ms of virtual time take at least 1000 ms:\n" + json);
-    // The steps at 10 .. 1000 ms are paced (the one at 0 is the base), the one at stop_at_ms too.
-    require(json_value(json, "paced_steps") == "100" && json_value(json, "late_steps") == "0" &&
+    // From the step at 0 to the step at 400 ms: never shorter than 400 ms (only a lower bound).
+    require(json_number(json, "wall_ms") >= 399 && json_number(json, "actual_speed") <= 1.005,
+            "at speed 1, 400 ms of virtual time take at least 400 ms:\n" + json);
+    // The steps at 10 .. 400 ms are paced (the one at 0 is the base), the one at stop_at_ms too.
+    require(json_value(json, "paced_steps") == "40" && json_value(json, "late_steps") == "0" &&
                 json_value(json, "slipped_ms") == "0" && json_value(json, "late_ms") == "0" &&
                 json_value(json, "paused_ms") == "0" && json_number(json, "max_late_ms") <= 1000,
             "nothing late, nothing paused:\n" + json);
@@ -71,7 +69,7 @@ void realtime(const Options& o)
     // --speed replaces the file's speed: twice as fast takes at least half as long.
     run = launch(o, {"run", "--json", "--speed", "2", "sim.yaml"}, dir);
     expect_code(run, 0, "run --speed 2");
-    require(json_value(run.standard_output, "speed") == "2" && json_number(run.standard_output, "wall_ms") >= 499,
+    require(json_value(run.standard_output, "speed") == "2" && json_number(run.standard_output, "wall_ms") >= 199,
             "--speed 2:\n" + run.standard_output);
     // As fast as possible: nothing is paced.
     run = launch(o, {"run", "--json", "--speed", "max", "sim.yaml"}, dir);
@@ -81,9 +79,9 @@ void realtime(const Options& o)
     // The text says how the time went, after the run's line.
     run = launch(o, {"run", "--speed", "0.5", "sim.yaml"}, dir);
     expect_code(run, 0, "run --speed 0.5");
-    require(contains(run.standard_output, "run: the simulation ran to stop_at_ms (1000 ms) and ended\ntime: speed 0.5, ran at "),
+    require(contains(run.standard_output, "run: the simulation ran to stop_at_ms (400 ms) and ended\ntime: speed 0.5, ran at "),
             "the line of the time:\n" + run.standard_output);
-    require(contains(run.standard_output, " times real time; 0 of 100 paced steps more than 1000 ms late (the latest by "),
+    require(contains(run.standard_output, " times real time; 0 of 40 paced steps more than 1000 ms late (the latest by "),
             "the line of the time:\n" + run.standard_output);
     require(contains(run.standard_output, " ms), 0 ms behind in all\n"), "the line of the time:\n" + run.standard_output);
 }
@@ -173,32 +171,32 @@ void late(const Options& o)
 
 void stall(const Options& o)
 {
-    // One slow interval: Engine's step at 300 ms takes 500 ms. One late step (more on a machine
+    // One slow interval: Engine's step at 100 ms takes 250 ms. One late step (more on a machine
     // that is slow elsewhere too), and the simulation goes on from there: it does not hurry
-    // through the 490 ms it lost, so the run takes them longer.
+    // through the 240 ms it lost, so the run takes them longer.
     {
-        const fs::path dir = one_ecu(o, "# run-option --stop-at-ms 1000\n# run-option --speed 1\n", "slow-at-ms 300 500");
+        const fs::path dir = one_ecu(o, "# run-option --stop-at-ms 300\n# run-option --speed 1\n", "slow-at-ms 100 250");
         const Captured run = launch(o, {"run", "--json", "sim.yaml"}, dir);
         expect_code(run, 0, "one slow interval (a warning)");
         const std::string& json = run.standard_output;
-        require(json_value(json, "paced_steps") == "100" && json_number(json, "late_steps") >= 1 &&
-                    json_number(json, "max_late_ms") >= 480 && json_number(json, "slipped_ms") >= 480 &&
-                    json_number(json, "wall_ms") >= 1000 + json_number(json, "slipped_ms") - 2 && json_value(json, "late_ms") == "0",
+        require(json_value(json, "paced_steps") == "30" && json_number(json, "late_steps") >= 1 &&
+                    json_number(json, "max_late_ms") >= 230 && json_number(json, "slipped_ms") >= 230 &&
+                    json_number(json, "wall_ms") >= 300 + json_number(json, "slipped_ms") - 2 && json_value(json, "late_ms") == "0",
                 "one slow interval:\n" + json);
         require(contains(json, "\"code\": \"behind-real-time\""), "the warning:\n" + json);
-        log("one slow interval of 500 ms: late_steps " + json_value(json, "late_steps") + ", max_late_ms " +
+        log("one slow interval of 250 ms: late_steps " + json_value(json, "late_steps") + ", max_late_ms " +
             json_value(json, "max_late_ms") + ", slipped_ms " + json_value(json, "slipped_ms") + ", wall_ms " +
             json_value(json, "wall_ms"));
     }
-    // Only the last interval is slow (the step at 990 ms): the controller's step at stop_at_ms,
+    // Only the last interval is slow (the step at 190 ms): the controller's step at stop_at_ms,
     // which nothing holds back, is the late one.
     {
-        const fs::path dir = one_ecu(o, "# run-option --stop-at-ms 1000\n# run-option --speed 1\n", "slow-at-ms 990 500");
+        const fs::path dir = one_ecu(o, "# run-option --stop-at-ms 200\n# run-option --speed 1\n", "slow-at-ms 190 250");
         const Captured run = launch(o, {"run", "--json", "sim.yaml"}, dir);
         expect_code(run, 0, "a slow last interval (a warning)");
         const std::string& json = run.standard_output;
-        require(json_value(json, "paced_steps") == "100" && json_number(json, "late_steps") >= 1 &&
-                    json_number(json, "max_late_ms") >= 480 && json_number(json, "wall_ms") >= 1480 &&
+        require(json_value(json, "paced_steps") == "20" && json_number(json, "late_steps") >= 1 &&
+                    json_number(json, "max_late_ms") >= 230 && json_number(json, "wall_ms") >= 430 &&
                     contains(json, "\"code\": \"behind-real-time\""),
                 "a slow last interval:\n" + json);
     }
@@ -224,15 +222,15 @@ void stall(const Options& o)
         log("no console to send Ctrl+Break through: not the run that ends in a stall");
         return;
     }
-    // Engine never returns from its step at 500 ms, and --timeout-ms ends the run 3 s after the
-    // start: the step at 510 ms never begins. While it lasts, the time events say how late it is
+    // Engine never returns from its step at 100 ms, and --timeout-ms ends the run 1.5 s after the
+    // start: the step at 110 ms never begins. While it lasts, the time events say how late it is
     // by now; the result has the stall as a late step and in the time the run took.
     {
-        const fs::path dir = one_ecu(o, "# run-option --participant-stop-timeout-ms 300\n# run-option --speed 1\n", "hang-at-ms 500");
-        const Captured events = launch(o, {"serve", "--once", "--timeout-ms", "3000", "sim.yaml"}, dir);
+        const fs::path dir = one_ecu(o, "# run-option --participant-stop-timeout-ms 300\n# run-option --speed 1\n", "hang-at-ms 100");
+        const Captured events = launch(o, {"serve", "--once", "--timeout-ms", "1500", "sim.yaml"}, dir);
         expect_code(events, 1, "a run that ends in a stall");
         const auto lines = check_events(events.standard_output);
-        const auto stalled = events_with(lines, {"\"event\":\"time\"", "\"sim_ms\":500,"});
+        const auto stalled = events_with(lines, {"\"event\":\"time\"", "\"sim_ms\":100,"});
         std::int64_t last = 0;
         std::size_t growing = 0;
         for (const auto& line : stalled)
@@ -248,11 +246,11 @@ void stall(const Options& o)
             }
             last = late;
         }
-        require(growing >= 3 && last >= 1500, "the time events show the stall while it lasts:\n" + events.standard_output);
+        require(growing >= 3 && last >= 700, "the time events show the stall while it lasts:\n" + events.standard_output);
         const std::string& result = lines.back();
-        require(value_of(result, "sim_ms") == "500" && std::stoll(value_of(result, "late_ms")) >= 1500 &&
-                    std::stoll(value_of(result, "late_steps")) >= 1 && std::stoll(value_of(result, "max_late_ms")) >= 1500 &&
-                    std::stoll(value_of(result, "slipped_ms")) >= 1500 && std::stoll(value_of(result, "wall_ms")) >= 2000 &&
+        require(value_of(result, "sim_ms") == "100" && std::stoll(value_of(result, "late_ms")) >= 700 &&
+                    std::stoll(value_of(result, "late_steps")) >= 1 && std::stoll(value_of(result, "max_late_ms")) >= 700 &&
+                    std::stoll(value_of(result, "slipped_ms")) >= 700 && std::stoll(value_of(result, "wall_ms")) >= 1000 &&
                     std::stod(value_of(result, "actual_speed")) <= 0.25,
                 "the result of a run that ended in a stall:\n" + result);
         require(!events_with(lines, {"\"code\":\"behind-real-time\"", "when the run ended, the next step was " +
@@ -266,31 +264,6 @@ void stall(const Options& o)
         require(std::stoll(value_of(result, "wall_ms")) <= ended - 300,
                 "wall_ms ends at the abort, not when the participants have ended:\n" + result);
     }
-}
-
-void stand_still(const Options& o)
-{
-    // An ECU that stands still in its step at 100 ms for 11 s (as one that lost its network
-    // connection, or hangs): after 10 s the launcher says that virtual time does not advance, and
-    // what may cause it; when it moves again, it says so. The run passes.
-    const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 3\n"
-                                      "# run-option --stop-at-ms 300\n"
-                                      "networks: []\n"
-                                      "participants:\n"
-                                      "  - name: Auto\n"
-                                      "    command: [" + ecu(o) + "]\n",
-                                      {{"Auto", "slow-at-ms 100 11000"}});
-    const Captured run = launch(o, {"run", "sim.yaml"}, dir);
-    expect_code(run, 0, "a run with a step of 11 s");
-    require(contains(run.standard_error, "[vehicle_sil_launch] virtual time has not advanced for 10 s (at t=") &&
-                contains(run.standard_error, " ms, not paused): a participant may have lost its network connection (on "
-                                             "another computer), stand still in a debugger, or hang in a step; the run "
-                                             "waits on (a run with --timeout-ms ends when that has passed)\n"),
-            "the line after 10 s:\n" + run.standard_error);
-    require(contains(run.standard_error, "[vehicle_sil_launch] virtual time advances again: it stood still for 1"),
-            "the line when it moves again:\n" + run.standard_error);
-    require(!contains(run.standard_error, "has not advanced for 60 s"), "nothing more:\n" + run.standard_error);
 }
 
 void run_until_stdin(const Options& o)

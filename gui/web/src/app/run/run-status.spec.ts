@@ -133,57 +133,6 @@ class FakeRunStatusBackend {
 })
 class Host {
   readonly backend = inject(FakeRunStatusBackend);
-  get session() {
-    return this.backend.session;
-  }
-  get currentTarget() {
-    return this.backend.currentTarget;
-  }
-  get ready() {
-    return this.backend.ready;
-  }
-  get starting() {
-    return this.backend.starting;
-  }
-  get stopping() {
-    return this.backend.stopping;
-  }
-  get stopWhileStarting() {
-    return this.backend.stopWhileStarting;
-  }
-  get otherSelection() {
-    return this.backend.otherSelection;
-  }
-  get clockGiven() {
-    return this.backend.clockGiven;
-  }
-  get statusGiven() {
-    return this.backend.statusGiven;
-  }
-  get clock() {
-    return this.backend.clock;
-  }
-  get controls() {
-    return this.backend.controls;
-  }
-  get status() {
-    return this.backend.status;
-  }
-  get target() {
-    return this.backend.target;
-  }
-  set target(value: { run_id: string; instance: string }) {
-    this.backend.target = value;
-  }
-  get starts() {
-    return this.backend.starts;
-  }
-  get stops() {
-    return this.backend.stops;
-  }
-  get forces() {
-    return this.backend.forces;
-  }
 }
 
 const okAllow = { ok: true, reason: null, message: null };
@@ -231,16 +180,19 @@ function summary(extra: Partial<SessionSummary> = {}): SessionSummary {
   };
 }
 
+/** ランチャーが終わった（プロセスは無い）。 */
+const exited = (exit_code: number): SessionSummary['launcher'] => ({
+  mode: 'cold',
+  running: false,
+  process_alive: false,
+  exit_code,
+  signal: null,
+  silent_s: null,
+});
+
 const ENDED = {
   state: 'ended',
-  launcher: {
-    mode: 'cold' as const,
-    running: false,
-    process_alive: false,
-    exit_code: 0,
-    signal: null,
-    silent_s: null,
-  },
+  launcher: exited(0),
   result: {
     result: 'passed',
     end: 'completed',
@@ -253,7 +205,7 @@ const ENDED = {
 
 describe('RunStatus', () => {
   let fixture: ComponentFixture<Host>;
-  let host: Host;
+  let backend: FakeRunStatusBackend;
 
   beforeEach(async () => {
     vi.useFakeTimers();
@@ -327,7 +279,7 @@ describe('RunStatus', () => {
       ],
     });
     fixture = TestBed.createComponent(Host);
-    host = fixture.componentInstance;
+    backend = TestBed.inject(FakeRunStatusBackend);
     await settle();
   });
 
@@ -351,7 +303,7 @@ describe('RunStatus', () => {
   }
 
   async function show(session: SessionView | null): Promise<void> {
-    host.session.set(session);
+    backend.session.set(session);
     await settle();
   }
 
@@ -373,13 +325,13 @@ describe('RunStatus', () => {
     expect(start.getAttribute('aria-disabled')).toBe('true');
     expect(stop.getAttribute('aria-disabled')).not.toBe('true');
     start.click();
-    expect(host.starts).toBe(0);
+    expect(backend.starts).toBe(0);
     stop.click();
-    expect(host.stops).toBe(1);
+    expect(backend.stops).toBe(1);
   });
 
   it('marks newly enabled start and stop buttons aria-disabled while keeping them focusable during ACTION_GUARD_MS', async () => {
-    host.session.set(sessionViewFrom(summary()));
+    backend.session.set(sessionViewFrom(summary()));
     TestBed.tick();
     // 停止は押せるようになったばかり: disabledInteractive で aria-disabled="true"、フォーカス可能で押しても何もしない
     expect(stopButton().getAttribute('aria-disabled')).toBe('true');
@@ -388,19 +340,19 @@ describe('RunStatus', () => {
     stopButton().focus();
     expect(document.activeElement).toBe(stopButton());
     stopButton().click();
-    expect(host.stops).toBe(0);
+    expect(backend.stops).toBe(0);
     await vi.advanceTimersByTimeAsync(GUARD_MS);
     TestBed.tick();
     expect(stopButton().getAttribute('aria-disabled')).not.toBe('true');
     expect(stopButton().getAttribute('data-armed')).toBe('true');
     stopButton().click();
-    expect(host.stops).toBe(1);
+    expect(backend.stops).toBe(1);
   });
 
   it('does not start a run with a click meant for stop just as the run ends', async () => {
     const running = sessionViewFrom(summary());
     await show(running);
-    host.session.set(sessionViewFrom(summary(), summary(ENDED)));
+    backend.session.set(sessionViewFrom(summary(), summary(ENDED)));
     TestBed.tick();
     // 利用者は同じ位置（停止）を押す: 停止は押せない。開始は別の位置にあり、ACTION_GUARD_MS の間は aria-disabled="true"
     expect(startButton().getAttribute('aria-disabled')).toBe('true');
@@ -410,15 +362,15 @@ describe('RunStatus', () => {
     expect(document.activeElement).toBe(startButton());
     stopButton().click();
     startButton().click();
-    expect(host.stops).toBe(0);
-    expect(host.starts).toBe(0);
+    expect(backend.stops).toBe(0);
+    expect(backend.starts).toBe(0);
     expect(startButton().textContent).toContain('開始');
     await vi.advanceTimersByTimeAsync(GUARD_MS);
     TestBed.tick();
     expect(startButton().getAttribute('aria-disabled')).not.toBe('true');
     expect(startButton().getAttribute('data-armed')).toBe('true');
     startButton().click();
-    expect(host.starts).toBe(1);
+    expect(backend.starts).toBe(1);
   });
 
   it('syncs --app-sticky-top to the sticky status bar height and clears it on destroy', () => {
@@ -439,15 +391,15 @@ describe('RunStatus', () => {
     } as never);
     await show(sessionViewFrom(summary(), summary({ stop: 'requested' })));
     (query('force-stop') as HTMLButtonElement).click();
-    host.target = { run_id: '1', instance: 'two' };
+    backend.target = { run_id: '1', instance: 'two' };
     answer.next(true);
     answer.complete();
-    expect(host.forces).toBe(0);
+    expect(backend.forces).toBe(0);
   });
 
   it('does not show the previous run stop while a new run starts', async () => {
     await show(sessionViewFrom(summary({ ...ENDED, stop: 'requested' })));
-    host.starting.set(true);
+    backend.starting.set(true);
     await settle();
     expect(stopButton().textContent).not.toContain('止めています');
     expect(query('outcome')?.textContent).toContain('始めています');
@@ -458,14 +410,14 @@ describe('RunStatus', () => {
     const running = sessionViewFrom(summary());
     await show(running);
     stopButton().click();
-    host.stopping.set('stop');
+    backend.stopping.set('stop');
     TestBed.tick();
     stopButton().click();
     // 停止を受け付けた要約が当たった後の 2 回目のクリック
-    host.stopping.set(null);
+    backend.stopping.set(null);
     await show(sessionViewFrom(summary(), summary({ stop: 'requested' })));
     stopButton().click();
-    expect(host.stops).toBe(1);
+    expect(backend.stops).toBe(1);
     expect(stopButton().textContent).toContain('停止');
     expect(stopButton().textContent).not.toContain('止めています');
     expect(stopButton().getAttribute('title')).toMatch(/停止を要求しました|止めています/);
@@ -482,14 +434,7 @@ describe('RunStatus', () => {
         summary({
           ...ENDED,
           stop: 'requested',
-          launcher: {
-            mode: 'cold',
-            running: false,
-            process_alive: false,
-            exit_code: 130,
-            signal: null,
-            silent_s: null,
-          },
+          launcher: exited(130),
         }),
       ),
     );
@@ -578,7 +523,7 @@ describe('RunStatus', () => {
     expect(query('late')?.textContent).toContain('実時間に遅れました');
     expect(query('header-speed-max')?.getAttribute('aria-pressed')).toBe('true');
     // 時刻と速さは正面の口の `clock` のもの（時刻のカードと同じ値）
-    host.clockGiven.set({ sim_ms: 1500, speed: 2, actual_speed: null, pacing: 'on-time' });
+    backend.clockGiven.set({ sim_ms: 1500, speed: 2, actual_speed: null, pacing: 'on-time' });
     await settle();
     expect(query('header-speed-2')?.getAttribute('aria-pressed')).toBe('true');
     expect(query('sim-time')?.textContent).toContain('1.500');
@@ -597,28 +542,30 @@ describe('RunStatus', () => {
   });
 
   it('can be asked to stop while the start waits for its answer', async () => {
-    host.starting.set(true);
+    backend.starting.set(true);
     await settle();
     expect(query('outcome')?.textContent).toContain('始めています');
     expect(startButton().getAttribute('aria-disabled')).toBe('true');
     stopButton().click();
-    expect(host.stops).toBe(1);
-    host.stopWhileStarting.set(true);
+    expect(backend.stops).toBe(1);
+    backend.stopWhileStarting.set(true);
     await settle();
     expect(query('outcome')?.textContent).toContain('開始をやめます');
     expect(stopButton().textContent).toContain('停止');
     expect(stopButton().getAttribute('title')).toMatch(/停止を要求しました|止めています/);
   });
 
-  it('can stop a running launcher while the WebSocket is down, and says what it does not see', async () => {
-    host.ready.set(false);
+  it('can stop a running launcher while the WebSocket is down, says what it does not see, and does not start until in step with the server', async () => {
+    backend.ready.set(false);
     await show(sessionViewFrom(summary()));
     expect(query('blocked')?.textContent).toContain('最新の状態は見えていませんが');
     stopButton().click();
-    expect(host.stops).toBe(1);
+    expect(backend.stops).toBe(1);
     // 開始は、揃うまでできない
     await show(sessionViewFrom(summary(ENDED)));
     expect(startButton().getAttribute('aria-disabled')).toBe('true');
+    startButton().click();
+    expect(backend.starts).toBe(0);
     expect(query('blocked')?.textContent).toContain('サーバーと揃うまで');
   });
 
@@ -640,14 +587,7 @@ describe('RunStatus', () => {
         sessionViewFrom(
           summary({
             state: 'ended',
-            launcher: {
-              mode: 'cold',
-              running: false,
-              process_alive: false,
-              exit_code: 0,
-              signal: null,
-              silent_s: null,
-            },
+            launcher: exited(0),
             result: result as unknown as SessionSummary['result'],
           }),
         ),
@@ -665,14 +605,7 @@ describe('RunStatus', () => {
       sessionViewFrom(
         summary({
           state: 'ended',
-          launcher: {
-            mode: 'cold',
-            running: false,
-            process_alive: false,
-            exit_code: 1,
-            signal: null,
-            silent_s: null,
-          },
+          launcher: exited(1),
           result: {
             findings: [{ severity: 'error', code: 'participant-failed', message: 'it failed' }],
             participants: [],
@@ -701,11 +634,11 @@ describe('RunStatus', () => {
       expect(query('outcome')?.querySelector('[lang="en"]')?.textContent).toBe(message);
     }
     // 前の実行の文の中では、英語の部分だけに lang="en"
-    host.otherSelection.set(true);
+    backend.otherSelection.set(true);
     await settle();
     expect(query('outcome')?.textContent).toContain(`前の実行: ${message}`);
     expect(query('outcome')?.querySelector('[lang="en"]')?.textContent).toBe(message);
-    host.otherSelection.set(false);
+    backend.otherSelection.set(false);
     await show(ended({ result: 'passed', end: 'completed', ok: true, message: 'm' }));
     expect(query('outcome')?.getAttribute('data-tone')).toBe('good');
     expect(query('outcome')?.textContent).toContain('✓成功');
@@ -717,13 +650,13 @@ describe('RunStatus', () => {
     await show(sessionViewFrom(summary(ENDED)));
     expect(query('outcome')?.textContent).toContain('成功');
     // ほかの画面の開始が届くのを待つ間は、前の結果を出さない
-    host.statusGiven.set({ ...host.status(), run: 'starting', result: null });
+    backend.statusGiven.set({ ...backend.status(), run: 'starting', result: null });
     await settle();
     expect(query('outcome')?.textContent).toContain('始めています');
     expect(query('outcome')?.getAttribute('data-tone')).toBe('active');
     // ランチャーが自分で止めている間（stop_at_ms に着いた）は、止めるよう頼んでいないので実行中
     await show(sessionViewFrom(summary({ phase: 'stopping' })));
-    host.statusGiven.set({ ...host.status(), run: 'stopping' });
+    backend.statusGiven.set({ ...backend.status(), run: 'stopping' });
     await settle();
     expect(query('outcome')?.textContent).toContain('実行中');
   });
@@ -777,14 +710,7 @@ describe('RunStatus', () => {
       sessionViewFrom(
         summary({
           state: 'ended',
-          launcher: {
-            mode: 'cold',
-            running: false,
-            process_alive: false,
-            exit_code: 70,
-            signal: null,
-            silent_s: null,
-          },
+          launcher: exited(70),
         }),
       ),
     );
@@ -802,30 +728,15 @@ describe('RunStatus', () => {
       sessionViewFrom(
         summary({
           state: 'ended',
-          launcher: {
-            mode: 'cold',
-            running: false,
-            process_alive: false,
-            exit_code: 70,
-            signal: null,
-            silent_s: null,
-          },
+          launcher: exited(70),
         }),
       ),
     );
-    host.otherSelection.set(true);
+    backend.otherSelection.set(true);
     await settle();
     expect(startButton().textContent).toContain('開始');
     expect(startButton().textContent).not.toContain('もう一度');
     expect(query('outcome')?.textContent).toContain('前の実行: 異常終了（終了コード 70）');
-  });
-
-  it('does not start until it is in step with the server', async () => {
-    host.ready.set(false);
-    await settle();
-    startButton().click();
-    expect(host.starts).toBe(0);
-    expect(query('blocked')?.textContent).toContain('サーバーと揃うまで');
   });
 
   it('shows handover paused/running summary only when active and handed over, never when ended or failed', async () => {
@@ -895,14 +806,7 @@ describe('RunStatus', () => {
       sessionViewFrom(
         summary({
           state: 'ended',
-          launcher: {
-            mode: 'cold',
-            running: false,
-            process_alive: false,
-            exit_code: 1,
-            signal: null,
-            silent_s: null,
-          },
+          launcher: exited(1),
           launcher_state: handoverState(true),
           scenario: scenarioSummary('passed'),
         }),
@@ -925,7 +829,7 @@ describe('RunStatus', () => {
     // Selecting a Tier 2 idle speed overrides the highlighted speed
     (query('header-speed-2') as HTMLButtonElement).click();
     await settle();
-    expect(host.backend.draftSpeed()).toBe(2);
+    expect(backend.draftSpeed()).toBe(2);
     expect(query('header-speed-2')?.getAttribute('aria-pressed')).toBe('true');
     expect(query('header-speed-5')?.getAttribute('aria-pressed')).toBe('false');
   });

@@ -10,4 +10,5 @@ vehicle_sil_add_harness_tests(vehicle_sil_step_tests
 add_test(NAME step.boundary
          COMMAND ${CMAKE_COMMAND} -DDIR=${PROJECT_SOURCE_DIR}/libs/step
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckNoSilKit.cmake)
-set_tests_properties(step.boundary PROPERTIES LABELS "unit;step" TIMEOUT 60)
+_vehicle_sil_scaled_ctest_timeout(_step_check_timeout 60)
+set_tests_properties(step.boundary PROPERTIES LABELS "unit;step" TIMEOUT ${_step_check_timeout})

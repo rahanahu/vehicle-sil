@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=../../../schema/scenario.schema.json
+# Pattern 2 (variable recovery time): wait_until records Receiver.receiver.oil_temp's
+# availability history in --timeline, then check_first_active_sample.py inspects the
+# saved Timeline's inactive -> active transition timestamp and proves the value there.
+vehicle_sil_scenario: 2
+name: first cycle after recovery (variable time)
+params:
+  buggy_first_cycle: false
+steps:
+  - at_ms: 0
+    set:
+      Receiver.receiver.buggy_first_cycle: "${buggy_first_cycle}"
+      Sender.sender.oil_temp: 90
+  - wait_until: { Receiver.receiver.oil_temp: { availability: active } }
+    timeout_ms: 200
+  - after_ms: 100
+    set: { Sender.ecu.connected: false }
+  - wait_until: { Receiver.receiver.oil_temp: { availability: inactive } }
+    timeout_ms: 300
+  - after_ms: 200
+    set: { Sender.sender.oil_temp: 40 }
+  - after_ms: 10
+    set: { Sender.ecu.connected: true }
+  - wait_until: { Receiver.receiver.oil_temp: { availability: active } }
+    timeout_ms: 300

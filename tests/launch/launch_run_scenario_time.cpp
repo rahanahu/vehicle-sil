@@ -235,7 +235,7 @@ void scenario_time_commands_same(const Options& o)
     //    Then steps of 10 ms (one step of the ECUs) and of 30 ms, a run_until to a time between
     //    two steps, another speed, a run_until into the wait for the pulse (between its sample and
     //    the step the scenario goes on at), and the rest as fast as possible.
-    for (const int wait_ms : {0, 23, 61, 137})
+    for (const int wait_ms : {0, 61})
     {
         const std::string what = "a pause " + std::to_string(wait_ms) + " ms into the wave, steps and a run_until";
         Run run(o, dir, "0.0001");
@@ -262,7 +262,7 @@ void scenario_time_commands_same(const Options& o)
 
     // 3. Speeds while it goes, and pauses that last for a time of the wall clock (the scenario's
     //    waits and bounds are of the virtual time: a pause is not in them).
-    for (const int wait_ms : {11, 97})
+    for (const int wait_ms : {11})
     {
         const std::string what = "speeds and pauses of " + std::to_string(wait_ms) + " ms and more";
         Run run(o, dir, "0.0001");

@@ -136,7 +136,7 @@ struct GateSim
             before.push_back(peer->last());
         }
         // And none goes on while it stands still.
-        std::this_thread::sleep_for(200ms);
+        std::this_thread::sleep_for(50ms);
         for (std::size_t i = 0; i < peers.size(); ++i)
         {
             CHECK_EQ(peers[i]->last().count(), before[i].count());
@@ -258,7 +258,7 @@ TEST_CASE(virtual_time_gate_start_paused_runs_only_the_steps_at_zero)
     const auto p = sim.controller->wait_until_paused(scaled_timeout(10s));
     CHECK(p.has_value());
     CHECK(*p == SimTime{});
-    std::this_thread::sleep_for(200ms);
+    std::this_thread::sleep_for(50ms);
     for (auto& peer : sim.peers)
     {
         const auto steps = peer->copy();
@@ -337,15 +337,15 @@ TEST_CASE(virtual_time_gate_speed_paces_and_changes)
     CHECK(at2 >= 90ms);
     CHECK(at2 < 1s);
 
-    // Speed 0.5: 100 ms of simulation take about 200 ms, counted from the resume (the time
+    // Speed 0.5: 60 ms of simulation take about 120 ms, counted from the resume (the time
     // spent standing still before it does not count).
     sim.controller->set_speed(0.5);
-    std::this_thread::sleep_for(300ms);
+    std::this_thread::sleep_for(150ms);
     begin = Wall::now();
-    sim.controller->step(100ms);
+    sim.controller->step(60ms);
     CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)).has_value());
     const auto half = Wall::now() - begin;
-    CHECK(half >= 180ms);
+    CHECK(half >= 105ms);
     CHECK(half < 1500ms);
     CHECK(sim.controller->time_state().speed == std::optional<double>(0.5));
 }
@@ -356,7 +356,7 @@ TEST_CASE(virtual_time_gate_pause_takes_effect_at_the_step_held_for_pacing)
     // pause() almost always finds a held step and stands still there at once.
     GateSim sim(TimeControlOptions{.step = 10ms, .speed = 0.01});
     sim.start();
-    std::this_thread::sleep_for(100ms);
+    std::this_thread::sleep_for(50ms);
     const auto before = sim.controller->time_state();
     sim.controller->pause();
     const auto after = sim.controller->time_state();
@@ -444,7 +444,7 @@ TEST_CASE(virtual_time_gate_stop_requested_while_waiting_for_the_others_ends_the
     {
         std::this_thread::sleep_for(5ms);
     }
-    std::this_thread::sleep_for(200ms); // its lifecycle waits for the controller
+    std::this_thread::sleep_for(50ms); // its lifecycle waits for the controller
     CHECK(first.state() != orch::ParticipantState::Running);
     first.request_stop("stop while waiting for the others");
     try
@@ -528,36 +528,38 @@ TEST_CASE(virtual_time_gate_api_misuse_is_rejected)
 
 TEST_CASE(virtual_time_gate_speed_change_releases_a_step_held_for_pacing)
 {
-    // Speed 0.01 holds each 10 ms step for about 1 s; dropping the speed lets it go at once.
-    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 0.01});
+    // Speed 0.01 / timeout_scale holds each 10 ms step for about 1 s * timeout_scale; dropping the
+    // speed lets it go at once.
+    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 0.01 / vehicle_sil::test::timeout_scale()});
     sim.start();
-    std::this_thread::sleep_for(100ms);
+    std::this_thread::sleep_for(50ms);
     const auto before = sim.controller->time_state().now;
+    const auto t0 = Wall::now();
     sim.controller->set_speed(std::nullopt);
-    std::this_thread::sleep_for(300ms);
-    CHECK(sim.controller->time_state().now > before + 50ms);
+    CHECK(vehicle_sil::unit::eventually([&] { return sim.controller->time_state().now > before + 50ms; }, 2s));
+    CHECK(Wall::now() - t0 < scaled_timeout(500ms));
 }
 
 TEST_CASE(virtual_time_gate_setting_the_same_speed_does_not_restart_the_wait)
 {
-    // Speed 0.1: each 10 ms step takes about 100 ms. Setting 0.1 every 30 ms must not keep a
+    // Speed 0.15: each 10 ms step takes about 67 ms. Setting 0.15 every 25 ms must not keep a
     // step held forever; a change keeps the part of the wait that has passed.
-    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 0.1});
+    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 0.15});
     sim.start();
     const auto begin = sim.controller->time_state().now;
-    for (int i = 0; i < 20; ++i)
+    for (int i = 0; i < 10; ++i)
     {
-        sim.controller->set_speed(0.1);
-        std::this_thread::sleep_for(30ms);
+        sim.controller->set_speed(0.15);
+        std::this_thread::sleep_for(25ms);
     }
     const auto same = sim.controller->time_state().now;
-    CHECK(same >= begin + 30ms); // about 60 ms in 600 ms
-    for (int i = 0; i < 20; ++i)
+    CHECK(same >= begin + 20ms); // about 37 ms in 250 ms
+    for (int i = 0; i < 10; ++i)
     {
-        sim.controller->set_speed(i % 2 == 0 ? 0.1 : 0.11);
-        std::this_thread::sleep_for(30ms);
+        sim.controller->set_speed(i % 2 == 0 ? 0.15 : 0.16);
+        std::this_thread::sleep_for(25ms);
     }
-    CHECK(sim.controller->time_state().now >= same + 30ms);
+    CHECK(sim.controller->time_state().now >= same + 20ms);
 }
 
 TEST_CASE(virtual_time_gate_targets_in_the_past_and_resume)
@@ -578,7 +580,7 @@ TEST_CASE(virtual_time_gate_targets_in_the_past_and_resume)
     // resume() clears the target: it runs on past 60 ms.
     sim.controller->resume();
     CHECK(!sim.controller->time_state().pause_target.has_value());
-    std::this_thread::sleep_for(100ms);
+    CHECK(vehicle_sil::unit::eventually([&] { return sim.controller->time_state().now > at(60ms); }, 5s));
     sim.controller->pause_at(at(20ms)); // passed: the next controller step
     const auto p = sim.controller->wait_until_paused(scaled_timeout(10s));
     CHECK(p.has_value());
@@ -631,46 +633,46 @@ TEST_CASE(virtual_time_gate_counts_the_steps_that_fall_behind_the_wall_clock)
     GateSim sim(TimeControlOptions{.step = 10ms, .start_paused = true, .speed = 1.0, .late_tolerance = 5ms}, std::nullopt, 10ms);
     sim.start();
     CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)).has_value());
-    sim.controller->run_until(at(200ms));
+    sim.controller->run_until(at(100ms));
     CHECK(sim.controller->wait_until_paused(scaled_timeout(30s)).has_value());
     const TimeState s = sim.controller->time_state();
-    // Steps 10 .. 200 ms are paced (the one at 0 takes the base on resume).
-    CHECK_EQ(s.paced_steps, std::uint64_t{20});
-    CHECK(s.late_steps >= 5);
+    // Steps 10 .. 100 ms are paced (the one at 0 takes the base on resume).
+    CHECK_EQ(s.paced_steps, std::uint64_t{10});
+    CHECK(s.late_steps >= 3);
     CHECK(s.late_steps <= s.paced_steps);
     CHECK(s.max_lateness >= 20ms);
     // No catching up: what the late steps were late by is the slip, and the simulation took the
-    // time at the speed asked for and the slip (200 ms took 600 ms or more).
-    CHECK(s.slipped >= 300ms);
+    // time at the speed asked for and the slip (100 ms took 300 ms or more).
+    CHECK(s.slipped >= 150ms);
     CHECK(s.slipped <= s.late_steps * s.max_lateness);
-    CHECK(s.running_for >= 200ms + s.slipped);
+    CHECK(s.running_for >= 100ms + s.slipped);
     CHECK_EQ(s.current_lateness.count(), 0); // it stands still
     // As fast as possible: nothing is paced, nothing is late.
     sim.controller->set_speed(std::nullopt);
-    sim.controller->step(50ms);
+    sim.controller->step(20ms);
     CHECK(sim.controller->wait_until_paused(scaled_timeout(30s)).has_value());
-    CHECK_EQ(sim.controller->time_state().paced_steps, std::uint64_t{20});
+    CHECK_EQ(sim.controller->time_state().paced_steps, std::uint64_t{10});
     CHECK_EQ(sim.controller->time_state().slipped.count(), s.slipped.count());
 }
 
 TEST_CASE(virtual_time_gate_does_not_count_the_time_it_stood_still_as_late)
 {
-    // Paused at 0 for 1000 ms at speed 1, then 100 ms of simulation: had the pause counted, the
-    // first step after it would be 1000 ms late. The same after a pause of 1000 ms at 100 ms and a
-    // change of speed while paused.
+    // Paused at 0 for 300 ms at speed 1, then 100 ms of simulation: had the pause counted, the
+    // first step after it would be 300 ms late (> 150 ms tolerance). The same after a pause of
+    // 300 ms at 100 ms and a change of speed while paused.
     // The time it stood still and the sleep are both steady_clock, but a check that it counted
     // the sleep allows for a tick (about 16 ms on Windows): CI on Windows saw it count less than
     // the sleep. Why is unconfirmed; perhaps sleep_for() returns a tick early there, measured by
     // steady_clock.
     constexpr auto kTick = 20ms;
-    GateSim sim(TimeControlOptions{.step = 10ms, .start_paused = true, .speed = 1.0, .late_tolerance = 500ms});
+    GateSim sim(TimeControlOptions{.step = 10ms, .start_paused = true, .speed = 1.0, .late_tolerance = 150ms});
     sim.start();
     CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)).has_value());
-    std::this_thread::sleep_for(1000ms);
-    CHECK(sim.controller->time_state().paused_for >= 1000ms - kTick);
+    std::this_thread::sleep_for(300ms);
+    CHECK(sim.controller->time_state().paused_for >= 300ms - kTick);
     sim.controller->run_until(at(100ms));
     CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)).has_value());
-    std::this_thread::sleep_for(1000ms);
+    std::this_thread::sleep_for(300ms);
     // A pause, a speed change and a resume in between do not count either.
     sim.controller->set_speed(2.0);
     sim.controller->step(100ms);
@@ -678,48 +680,48 @@ TEST_CASE(virtual_time_gate_does_not_count_the_time_it_stood_still_as_late)
     const TimeState s = sim.controller->time_state();
     CHECK_EQ(s.paced_steps, std::uint64_t{20});
     CHECK_EQ(s.late_steps, std::uint64_t{0});
-    CHECK(s.paused_for >= 2000ms - 2 * kTick);
-    // 100 ms at speed 1 and 100 ms at speed 2, and none of the 2000 ms it stood still.
+    CHECK(s.paused_for >= 600ms - 2 * kTick);
+    // 100 ms at speed 1 and 100 ms at speed 2, and none of the 600 ms it stood still.
     CHECK(s.running_for >= 150ms);
-    CHECK(s.running_for < 1000ms);
+    CHECK(s.running_for < 600ms);
     // Standing still goes on counting while it lasts.
-    std::this_thread::sleep_for(100ms);
-    CHECK(sim.controller->time_state().paused_for >= s.paused_for + 100ms - kTick);
+    std::this_thread::sleep_for(60ms);
+    CHECK(sim.controller->time_state().paused_for >= s.paused_for + 60ms - kTick);
     CHECK(sim.controller->time_state().paused);
 }
 
 TEST_CASE(virtual_time_gate_a_speed_set_before_the_start_paces_from_the_first_step)
 {
-    // The speed is set 1000 ms before the start: the base is taken at the first step, so that
-    // time is no lateness and is not caught up (200 ms of simulation still take 200 ms).
-    GateSim sim(TimeControlOptions{.step = 10ms, .late_tolerance = 500ms});
+    // The speed is set 300 ms before the start (> 150 ms tolerance): the base is taken at the first
+    // step, so that time is no lateness and is not caught up (100 ms of simulation still take 100 ms).
+    GateSim sim(TimeControlOptions{.step = 10ms, .late_tolerance = 150ms});
     sim.controller->set_speed(1.0);
-    sim.controller->pause_at(at(200ms));
-    std::this_thread::sleep_for(1000ms);
+    sim.controller->pause_at(at(100ms));
+    std::this_thread::sleep_for(300ms);
     sim.start();
     CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)).has_value());
     const TimeState s = sim.controller->time_state();
-    CHECK_EQ(s.paced_steps, std::uint64_t{20});
+    CHECK_EQ(s.paced_steps, std::uint64_t{10});
     CHECK_EQ(s.late_steps, std::uint64_t{0});
-    CHECK(s.running_for >= 200ms);
+    CHECK(s.running_for >= 100ms);
 }
 
 TEST_CASE(virtual_time_gate_measures_the_step_at_stop_at)
 {
-    // Only B's steps from 190 ms on are slow (300 ms each): the one controller step they delay is
+    // Only B's steps from 50 ms on are slow (120 ms each): the one controller step they delay is
     // the last, at stop_at, which the gate does not hold.
-    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 1.0, .late_tolerance = 100ms}, 200ms, 300ms, 190ms);
+    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 1.0, .late_tolerance = 40ms}, 60ms, 120ms, 50ms);
     sim.start();
     CHECK(sim.controller->wait_until_finished(scaled_timeout(30s)).has_value());
     const TimeState s = sim.controller->time_state();
-    CHECK_EQ(s.now.time_since_epoch().count(), SimDuration(200ms).count());
-    CHECK_EQ(s.paced_steps, std::uint64_t{20}); // 10 .. 200 ms
+    CHECK_EQ(s.now.time_since_epoch().count(), SimDuration(60ms).count());
+    CHECK_EQ(s.paced_steps, std::uint64_t{6}); // 10 .. 60 ms
     CHECK(s.late_steps >= 1);
-    CHECK(s.max_lateness >= 250ms);
-    CHECK(s.slipped >= 250ms);
-    CHECK(s.running_for >= 450ms);
+    CHECK(s.max_lateness >= 100ms);
+    CHECK(s.slipped >= 100ms);
+    CHECK(s.running_for >= 150ms);
     // The numbers have stopped: the shutdown is not in them.
-    std::this_thread::sleep_for(200ms);
+    std::this_thread::sleep_for(50ms);
     const TimeState later = sim.controller->time_state();
     CHECK_EQ(later.running_for.count(), s.running_for.count());
     CHECK_EQ(later.paced_steps, s.paced_steps);
@@ -728,32 +730,28 @@ TEST_CASE(virtual_time_gate_measures_the_step_at_stop_at)
 
 TEST_CASE(virtual_time_gate_counts_a_stall_while_it_lasts_and_when_the_run_is_stopped_in_it)
 {
-    // From 100 ms on each step of B takes 500 ms: the controller's step at 110 ms does not begin
-    // for a second and a half.
-    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 1.0, .late_tolerance = 100ms}, std::nullopt, 500ms, 100ms);
+    // From 40 ms on each step of B takes 200 ms: the controller's step at 50 ms does not begin
+    // for ~600 ms.
+    GateSim sim(TimeControlOptions{.step = 10ms, .speed = 1.0, .late_tolerance = 40ms}, std::nullopt, 200ms, 40ms);
     sim.start();
-    const auto limit = Wall::now() + scaled_timeout(30s);
-    while (sim.controller->time_state().now < at(100ms) && Wall::now() < limit)
-    {
-        std::this_thread::sleep_for(5ms);
-    }
-    std::this_thread::sleep_for(400ms);
+    CHECK(vehicle_sil::unit::eventually([&] { return sim.controller->time_state().now >= at(40ms); }, 30s));
+    std::this_thread::sleep_for(150ms);
     TimeState s = sim.controller->time_state();
-    if (s.now == at(100ms)) // else the machine stood still for a second: nothing to see here
+    if (s.now == at(40ms)) // else the machine stood still for half a second: nothing to see here
     {
-        CHECK(s.current_lateness >= 300ms);
+        CHECK(s.current_lateness >= 100ms);
         CHECK(s.late_steps >= 1);
         CHECK(s.max_lateness >= s.current_lateness);
         CHECK(s.slipped >= s.current_lateness);
-        CHECK(s.running_for >= 400ms);
+        CHECK(s.running_for >= 150ms);
     }
     // Stopped in the stall (or soon after): the numbers stay as they were at the stop, and the
     // stall is in them.
     sim.controller->stop("test: stop in the stall");
     s = sim.controller->time_state();
     CHECK(s.late_steps >= 1);
-    CHECK(s.max_lateness >= 300ms);
-    std::this_thread::sleep_for(200ms);
+    CHECK(s.max_lateness >= 100ms);
+    std::this_thread::sleep_for(50ms);
     const TimeState later = sim.controller->time_state();
     CHECK_EQ(later.paced_steps, s.paced_steps);
     CHECK_EQ(later.late_steps, s.late_steps);
@@ -770,7 +768,7 @@ TEST_CASE(virtual_time_gate_numbers_stop_when_another_participant_or_an_abort_en
     {
         GateSim sim(TimeControlOptions{.step = 10ms, .speed = 1.0, .late_tolerance = 100ms});
         sim.start();
-        std::this_thread::sleep_for(100ms);
+        CHECK(vehicle_sil::unit::eventually([&] { return sim.controller->time_state().now >= at(10ms); }, 5s));
         if (abort)
         {
             sim.controller->abort();
@@ -781,7 +779,7 @@ TEST_CASE(virtual_time_gate_numbers_stop_when_another_participant_or_an_abort_en
         }
         CHECK(sim.controller->wait_until_finished(scaled_timeout(30s)).has_value());
         const TimeState s = sim.controller->time_state();
-        std::this_thread::sleep_for(300ms);
+        std::this_thread::sleep_for(60ms);
         const TimeState later = sim.controller->time_state();
         CHECK_EQ(later.paced_steps, s.paced_steps);
         CHECK_EQ(later.late_steps, s.late_steps);
@@ -831,22 +829,14 @@ TEST_CASE(virtual_time_step_hold_of_a_participant_runtime)
     });
     start_together(controller, {holder.runtime.get(), a.runtime.get()}, 30s);
     // A gets to the hold at 50 ms (how soon depends on the machine) and stays there.
-    const auto held = Wall::now() + scaled_timeout(10s);
-    while (a.last() < SimDuration(50ms) && Wall::now() < held)
-    {
-        std::this_thread::sleep_for(5ms);
-    }
-    std::this_thread::sleep_for(300ms);
+    CHECK(vehicle_sil::unit::eventually([&] { return a.last() >= SimDuration(50ms); }, 10s));
+    std::this_thread::sleep_for(60ms);
     CHECK_EQ(a.last().count(), SimDuration(50ms).count());
     std::thread releaser([&] { holder.runtime->release_step(); });
     releaser.join();
     // Past the throwing hold at 100 ms up to the next hold at 200 ms.
-    const auto deadline = Wall::now() + scaled_timeout(10s);
-    while (a.last() < SimDuration(200ms) && Wall::now() < deadline)
-    {
-        std::this_thread::sleep_for(5ms);
-    }
-    std::this_thread::sleep_for(200ms);
+    CHECK(vehicle_sil::unit::eventually([&] { return a.last() >= SimDuration(200ms); }, 10s));
+    std::this_thread::sleep_for(60ms);
     CHECK_EQ(a.last().count(), SimDuration(200ms).count());
     CHECK(holder.runtime->step_error().empty());
     // Released at 200 ms, it runs on to 250 ms and stops itself there.

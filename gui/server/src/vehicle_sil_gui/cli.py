@@ -65,7 +65,7 @@ as this user).
 examples:
   vehicle-sil-gui examples/simulation.yaml          # root: the file's directory
   vehicle-sil-gui --root examples --no-browser --json
-  vehicle-sil-gui --web my-screen/dist examples/simulation.yaml   # your own screen (docs/gui.md)""".replace(
+  vehicle-sil-gui --web my-screen/dist examples/simulation.yaml   # your own screen (docs/gui-custom-screen.md)""".replace(
     "{required}", ", ".join(launcher_module.REQUIRED_FEATURES))
 
 
@@ -82,8 +82,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="connect each run to a user-started SIL Kit registry at silkit://<loopback-host>:<port> "
                         "(e.g. official sil-kit-registry started with --dashboard-uri for Vector SIL Kit Dashboard)")
     p.add_argument("--web", metavar="DIR",
-                   help="serve your own screen: the directory of its built files, with index.html (default: the "
-                        "sample screen). Only the files in DIR are served, with the same checks and CSP")
+                   help="serve your own screen from DIR (must contain index.html; default: the sample screen). "
+                        "For screen assets, only files in DIR are served, with the same checks and CSP; built-in "
+                        "server routes (/api/, /ws, /vsil/, /timeline/, /panels/, /can-exports/) remain available")
     p.add_argument("--dev-origin", help="also accept requests from this development server, "
                                         "http://127.0.0.1:<port> (the proxy of ng serve, Vite and the like)")
     p.add_argument("--json", action="store_true",

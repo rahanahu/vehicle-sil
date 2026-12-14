@@ -5,7 +5,8 @@ import {
   analyzeLauncherReach,
   rawOf,
 } from '../testing/launcher-reach';
-import { httpExamples, protocolExamples, webSocketExamples } from '../testing/protocol-examples';
+import { httpExamples, webSocketExamples } from '../testing/protocol-examples';
+import { buildProtocolExample } from '../testing/protocol-fixtures';
 import { readCheckResult, readLauncherEvent, readRunResult } from './launcher';
 import { ProtocolError, Unreadable } from './read';
 
@@ -13,6 +14,57 @@ type Fields = Record<string, unknown>;
 
 const isObject = (value: unknown): value is Fields =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const minCheck = (overrides: Fields = {}): Fields => ({
+  vehicle_sil_check: 2,
+  file: 'sim.yaml',
+  result: 'passed',
+  errors: 0,
+  warnings: 0,
+  notes: 0,
+  stop_at_ms: null,
+  participants: [],
+  networks: [],
+  findings: [],
+  scenario: null,
+  ...overrides,
+});
+
+const minRunResult = (overrides: Fields = {}): Fields => ({
+  vehicle_sil_run: 3,
+  result: 'passed',
+  end: 'completed',
+  ok: true,
+  message: 'ok',
+  errors: 0,
+  warnings: 0,
+  notes: 0,
+  simulation: 'ended',
+  interrupted_by: null,
+  timing: null,
+  participants: [],
+  findings: [],
+  check: null,
+  scenario: null,
+  ...overrides,
+});
+
+const minStateEvent = (overrides: Fields = {}): Fields => ({
+  event: 'state',
+  seq: 5,
+  t_ms: 500,
+  rev: 3,
+  phase: 'running',
+  paused: false,
+  paused_at_ms: null,
+  holding: false,
+  speed: 1,
+  pacing: 'on-time',
+  stop: null,
+  scenario: false,
+  allowed: {},
+  ...overrides,
+});
 
 describe('the keys of the launcher objects', () => {
   it('all reach what the parsers return, as typed fields or in raw (the untyped ones are listed)', async () => {
@@ -48,8 +100,8 @@ describe('the keys of the launcher objects', () => {
 });
 
 /** The run result of the `result` event in an example. */
-async function exampleRunResult(name: string): Promise<Fields> {
-  const example = (await protocolExamples()).get(name) as { server: unknown[] };
+function exampleRunResult(name: string): Fields {
+  const example = buildProtocolExample(name) as { server: unknown[] };
   for (const message of example.server) {
     if (isObject(message) && isObject(message['event']) && message['event']['event'] === 'result') {
       return message['event']['result'] as Fields;
@@ -59,8 +111,8 @@ async function exampleRunResult(name: string): Promise<Fields> {
 }
 
 describe('raw of the launcher objects', () => {
-  it('holds a key the library does not know, and stays out of JSON, keys and spreading', async () => {
-    const launcher = { ...(await exampleRunResult('ws-pass')), future: { kind: 'new', n: [1, 2] } };
+  it('holds a key the library does not know, and stays out of JSON, keys and spreading', () => {
+    const launcher = { ...exampleRunResult('ws-pass'), future: { kind: 'new', n: [1, 2] } };
     const result = readRunResult(launcher, 'result');
     expect(result.raw).toBe(launcher);
     expect(result.raw?.['future']).toEqual({ kind: 'new', n: [1, 2] });
@@ -72,8 +124,8 @@ describe('raw of the launcher objects', () => {
     }).toThrow(TypeError);
   });
 
-  it('types the traffic, the log file and the role', async () => {
-    const result = readRunResult(await exampleRunResult('ws-pass'), 'result');
+  it('types the traffic, the log file and the role', () => {
+    const result = readRunResult(exampleRunResult('ws-pass'), 'result');
     const network = result.traffic?.networks[0];
     expect(network?.name).toBe('J1939_CAN');
     expect(network?.delivered).toBe(true);
@@ -85,13 +137,13 @@ describe('raw of the launcher objects', () => {
       { participant: 'Logger', reason: 'no_control_link' },
     ]);
     expect(result.participants.map((p) => p.log)).toContain(null);
-    const checked = (await httpExamples()).find((e) => e.name === 'check-passed');
-    const check = readCheckResult((checked?.response as { check: Fields }).check, 'check');
+    const checked = buildProtocolExample('check-passed') as { response: { check: Fields } };
+    const check = readCheckResult(checked.response.check, 'check');
     expect(check.participants.map((p) => p.role)).toContain('ecu');
   });
 
-  it('reads the check of a run result, which has no participants and networks', async () => {
-    const launcher = await exampleRunResult('ws-pass');
+  it('reads the check of a run result, which has no participants and networks', () => {
+    const launcher = exampleRunResult('ws-pass');
     const raw = launcher['check'] as Fields;
     expect(raw).not.toHaveProperty('participants');
     expect(raw).not.toHaveProperty('networks');
@@ -105,15 +157,15 @@ describe('raw of the launcher objects', () => {
     expect(() => readCheckResult(raw, 'check')).toThrow(ProtocolError);
   });
 
-  it('is null for an older launcher that does not write the typed keys', async () => {
-    const older: Fields = { ...(await exampleRunResult('ws-pass')) };
+  it('is null for an older launcher that does not write the typed keys', () => {
+    const older: Fields = { ...exampleRunResult('ws-pass') };
     delete older['traffic'];
     const result = readRunResult(older, 'result');
     expect(result.traffic).toBeNull();
   });
 
-  it('does not loosen the typed keys: a typed key of the wrong type is still an error', async () => {
-    const launcher = await exampleRunResult('ws-pass');
+  it('does not loosen the typed keys: a typed key of the wrong type is still an error', () => {
+    const launcher = exampleRunResult('ws-pass');
     const traffic = launcher['traffic'] as Fields;
     const network = (traffic['networks'] as Fields[])[0];
     expect(() => readRunResult({ ...launcher, traffic: 'none' }, 'result')).toThrow(ProtocolError);
@@ -129,10 +181,9 @@ describe('raw of the launcher objects', () => {
     expect(u.parts).toEqual(['traffic']);
   });
 
-  it('types step, description and enum items on check variables, and handles older or nullable inputs', async () => {
-    const checkExample = (await httpExamples()).find((e) => e.name === 'check-text');
-    const checkRaw = (checkExample?.response as { check: Fields }).check;
-    const parsed = readCheckResult(checkRaw, 'check');
+  it('types step, description and enum items on check variables, and handles older or nullable inputs', () => {
+    const checkExample = buildProtocolExample('check-text') as { response: { check: Fields } };
+    const parsed = readCheckResult(checkExample.response.check, 'check');
     const engine = parsed.participants.find((p) => p.name === 'Engine');
     const mode = engine?.variables?.find((v) => v.name === 'engine.mode');
     expect(mode).toMatchObject({
@@ -145,15 +196,8 @@ describe('raw of the launcher objects', () => {
     expect(mode?.items?.[0]).toEqual({ name: 'off', value: 0 });
     expect(mode?.items?.[0]?.raw).toEqual({ name: 'off', value: 0 });
 
-    const withStep = readCheckResult(
-      {
-        vehicle_sil_check: 2,
-        file: 'sim.yaml',
-        result: 'passed',
-        errors: 0,
-        warnings: 0,
-        notes: 0,
-        stop_at_ms: null,
+    const withVars = (variables: unknown[]) =>
+      minCheck({
         participants: [
           {
             name: 'Engine',
@@ -162,44 +206,36 @@ describe('raw of the launcher objects', () => {
             enabled: true,
             step_ms: 10,
             status: 'described',
-            variables: [
-              {
-                name: 'engine.throttle',
-                type: 'real',
-                causality: 'input',
-                unit: '%',
-                min: 0,
-                max: 100,
-                step: 0.5,
-                description: 'throttle pedal',
-                items: [],
-                builtin: false,
-              },
-              {
-                // Optional step, description and items omitted; builtin is required
-                name: 'engine.legacy',
-                type: 'integer',
-                causality: 'output',
-                builtin: false,
-              },
-              {
-                // Explicit nulls
-                name: 'engine.nullable',
-                type: 'enum',
-                causality: 'input',
-                step: null,
-                description: null,
-                items: null,
-                builtin: true,
-              },
-            ],
+            variables,
             control: null,
           },
         ],
-        networks: [],
-        findings: [],
-        scenario: null,
-      },
+      });
+    const withStep = readCheckResult(
+      withVars([
+        {
+          name: 'engine.throttle',
+          type: 'real',
+          causality: 'input',
+          unit: '%',
+          min: 0,
+          max: 100,
+          step: 0.5,
+          description: 'throttle pedal',
+          items: [],
+          builtin: false,
+        },
+        { name: 'engine.legacy', type: 'integer', causality: 'output', builtin: false },
+        {
+          name: 'engine.nullable',
+          type: 'enum',
+          causality: 'input',
+          step: null,
+          description: null,
+          items: null,
+          builtin: true,
+        },
+      ]),
       'check',
     );
     expect(withStep.participants[0]?.variables).toEqual([
@@ -243,37 +279,14 @@ describe('raw of the launcher objects', () => {
 
     expect(() =>
       readCheckResult(
-        {
-          vehicle_sil_check: 2,
-          file: 'sim.yaml',
-          result: 'passed',
-          errors: 0,
-          warnings: 0,
-          notes: 0,
-          stop_at_ms: null,
-          participants: [
-            {
-              name: 'Engine',
-              line: 1,
-              required: true,
-              enabled: true,
-              step_ms: 10,
-              status: 'described',
-              variables: [
-                {
-                  name: 'engine.mode',
-                  type: 'enum',
-                  causality: 'input',
-                  items: [{ name: 'off', value: 1.5 }],
-                },
-              ],
-              control: null,
-            },
-          ],
-          networks: [],
-          findings: [],
-          scenario: null,
-        },
+        withVars([
+          {
+            name: 'engine.mode',
+            type: 'enum',
+            causality: 'input',
+            items: [{ name: 'off', value: 1.5 }],
+          },
+        ]),
         'check',
       ),
     ).toThrow(ProtocolError);
@@ -281,50 +294,24 @@ describe('raw of the launcher objects', () => {
 
   it('reads handed_over, scenario_over_at_ms, and scenario end_ms with fallback for older launchers', () => {
     const state = readLauncherEvent(
-      {
-        event: 'state',
-        seq: 5,
-        t_ms: 500,
-        rev: 3,
-        phase: 'running',
+      minStateEvent({
         paused: true,
         paused_at_ms: 500,
-        holding: false,
-        speed: 1,
         pacing: 'not-paced',
         stop: { requests: 0, by: null },
         scenario: true,
         handed_over: true,
         scenario_over_at_ms: 500,
-        allowed: {},
         outside: [],
-      },
+      }),
       'event',
       true,
     );
-    expect(state).toMatchObject({
-      event: 'state',
-      handed_over: true,
-      scenario_over_at_ms: 500,
-    });
+    expect(state).toMatchObject({ event: 'state', handed_over: true, scenario_over_at_ms: 500 });
     expect(state?.unreadable).toBeUndefined();
 
     const legacyState = readLauncherEvent(
-      {
-        event: 'state',
-        seq: 6,
-        t_ms: 600,
-        rev: 4,
-        phase: 'running',
-        paused: false,
-        paused_at_ms: null,
-        holding: false,
-        speed: 1,
-        pacing: 'on-time',
-        stop: null,
-        scenario: false,
-        allowed: {},
-      },
+      minStateEvent({ seq: 6, t_ms: 600, rev: 4 }),
       'event',
       true,
     );
@@ -336,23 +323,14 @@ describe('raw of the launcher objects', () => {
     expect(legacyState?.unreadable).toBeUndefined();
 
     const badState = readLauncherEvent(
-      {
-        event: 'state',
+      minStateEvent({
         seq: 7,
         t_ms: 700,
         rev: 5,
-        phase: 'running',
-        paused: false,
-        paused_at_ms: null,
-        holding: false,
-        speed: 1,
-        pacing: 'on-time',
-        stop: null,
         scenario: true,
         handed_over: 'yes',
         scenario_over_at_ms: 'bad',
-        allowed: {},
-      },
+      }),
       'event',
       true,
     );
@@ -364,19 +342,7 @@ describe('raw of the launcher objects', () => {
 
     const uCheck = new Unreadable('check');
     const checkWithEndMs = readCheckResult(
-      {
-        vehicle_sil_check: 2,
-        file: 'sim.yaml',
-        result: 'passed',
-        errors: 0,
-        warnings: 0,
-        notes: 0,
-        stop_at_ms: null,
-        participants: [],
-        networks: [],
-        findings: [],
-        scenario: { file: 'scenarios/a.yaml', name: 'a', steps: 2, end_ms: 1500 },
-      },
+      minCheck({ scenario: { file: 'scenarios/a.yaml', name: 'a', steps: 2, end_ms: 1500 } }),
       'check',
       uCheck,
     );
@@ -385,21 +351,7 @@ describe('raw of the launcher objects', () => {
 
     const uResult = new Unreadable('result');
     const resultWithEndMs = readRunResult(
-      {
-        vehicle_sil_run: 3,
-        result: 'passed',
-        end: 'completed',
-        ok: true,
-        message: 'ok',
-        errors: 0,
-        warnings: 0,
-        notes: 0,
-        simulation: 'ended',
-        interrupted_by: null,
-        timing: null,
-        participants: [],
-        findings: [],
-        check: null,
+      minRunResult({
         scenario: {
           file: 'scenarios/a.yaml',
           name: 'a',
@@ -408,7 +360,7 @@ describe('raw of the launcher objects', () => {
           end_ms: 1500,
           steps: [],
         },
-      },
+      }),
       'result',
       uResult,
     );
@@ -456,39 +408,15 @@ describe('raw of the launcher objects', () => {
     expect(ev?.unreadable).toBeUndefined();
 
     const chk = readCheckResult(
-      {
-        vehicle_sil_check: 2,
-        file: 'sim.yaml',
-        result: 'passed',
-        errors: 0,
-        warnings: 0,
-        notes: 0,
-        stop_at_ms: null,
-        participants: [],
-        networks: [],
-        findings: [],
+      minCheck({
         scenario: { file: 'scenarios/cases.yaml', name: 'cases', case: '定格', steps: 1 },
-      },
+      }),
       'check',
     );
     expect(chk.scenario?.case).toBe('定格');
 
     const res = readRunResult(
-      {
-        vehicle_sil_run: 3,
-        result: 'passed',
-        end: 'completed',
-        ok: true,
-        message: 'ok',
-        errors: 0,
-        warnings: 0,
-        notes: 0,
-        simulation: 'ended',
-        interrupted_by: null,
-        timing: null,
-        participants: [],
-        findings: [],
-        check: null,
+      minRunResult({
         scenario: {
           file: 'scenarios/cases.yaml',
           name: 'cases',
@@ -497,7 +425,7 @@ describe('raw of the launcher objects', () => {
           over_at_ms: 100,
           steps: [{ index: 1, line: 5, kind: 'set', text: 'set', status: 'passed' }],
         },
-      },
+      }),
       'result',
     );
     expect(res.scenario?.case).toBe('上限直前');

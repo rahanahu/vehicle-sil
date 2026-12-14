@@ -151,6 +151,29 @@ def test_stop_session_rejects_during_startup_and_wrong_targets(tmp_path: Path) -
 
             await run.finish(returncode=0)
 
+            # Delayed stop targeting run 1 must not affect a subsequent run 2.
+            runtime.start_gate = None
+            st_run2, run2_body = await app.client.post("api/run", {"file": "simple.yaml"})
+            assert st_run2 == 200 and run2_body["run_id"] != run_body["run_id"]
+            st_stale, err_stale = await app.client.post(
+                "api/stop-session", {"run_id": run_body["run_id"], "instance": app.server.instance},
+            )
+            assert st_stale == 409 and err_stale["error"]["code"] == "session-changed"
+            assert runtime.runs[1].stops == []
+            await runtime.runs[1].finish(returncode=0)
+
+            # Invalid payloads and removed unscoped POST api/stop.
+            for bad in (
+                *({"run_id": v, "instance": "x"} for v in (None, 0, -1, True, "", 1.5)),
+                {"run_id": "inst-1"},
+                {"run_id": "inst-1", "instance": "x", "forse": True},
+                {"session": 1, "instance": "x"},
+            ):
+                st_bad, err_bad = await app.client.post("api/stop-session", bad)
+                assert st_bad == 400 and err_bad["error"]["code"] == "invalid-field", (bad, err_bad)
+            st_old, err_old = await app.client.post("api/stop", {})
+            assert st_old == 404 and err_old["error"]["code"] == "not-found"
+
     asyncio.run(main())
 
 

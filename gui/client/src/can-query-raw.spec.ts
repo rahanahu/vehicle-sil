@@ -1,6 +1,12 @@
 import { CanFrame, createLazyCanFrame } from './can';
 import { CanQueryClient, CanQueryProgress, createCanQueryController } from './can-query';
-import { makeQueryItem, makeRetention, makeSeedFrame } from './can-query-test-helpers';
+import {
+  flushMicrotasks,
+  makeFramesResp,
+  makeQueryItem,
+  makeRetention,
+  makeSeedFrame,
+} from './can-query-test-helpers';
 import { HttpError } from './http';
 import {
   CanFramesQueryResponse,
@@ -21,45 +27,27 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       queryCanFrames: async (_runId, params = {}) => {
         queryCalls.push({ ...params });
         if (params.direction === 'backward' && params.before_seq === 15) {
-          return {
-            retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }),
-            networks: ['J1939_CAN'],
-            items: [10, 11, 12, 13, 14].map((s) => makeQueryItem(s)),
-            has_more: true,
-            scan_limited: false,
-            cursor_seq: 10,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 2,
-            requested_evicted: false,
-          };
+          return makeFramesResp(
+            [10, 11, 12, 13, 14].map((s) => makeQueryItem(s)),
+            {
+              retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }),
+              has_more: true,
+              cursor_seq: 10,
+              total_chunks_in_range: 2,
+            },
+          );
         }
         if (params.direction === 'forward' && params.after_seq === 17) {
-          return {
-            retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }),
-            networks: ['J1939_CAN'],
-            items: [18, 19, 20].map((s) => makeQueryItem(s)),
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: 20,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
-            requested_evicted: false,
-          };
+          return makeFramesResp(
+            [18, 19, 20].map((s) => makeQueryItem(s)),
+            { retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }), cursor_seq: 20 },
+          );
         }
-        return {
+        return makeFramesResp([], {
           retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }),
-          networks: ['J1939_CAN'],
-          items: [],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
           scanned_chunks: 0,
-          skipped_chunks: 0,
           total_chunks_in_range: 0,
-          requested_evicted: false,
-        };
+        });
       },
       getCanBuckets: async () => ({
         retention: makeRetention(),
@@ -124,18 +112,17 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       queryCanFrames: (_runId, params = {}, options) => {
         hop += 1;
         if (hop === 1) {
-          return Promise.resolve({
-            retention: makeRetention({ dropped_frames: 50, oldest_seq: 51 }),
-            networks: ['J1939_CAN'],
-            items: [makeQueryItem(900)],
-            has_more: true,
-            scan_limited: true,
-            cursor_seq: 500,
-            scanned_chunks: 64,
-            skipped_chunks: 100,
-            total_chunks_in_range: 400,
-            requested_evicted: false,
-          });
+          return Promise.resolve(
+            makeFramesResp([makeQueryItem(900)], {
+              retention: makeRetention({ dropped_frames: 50, oldest_seq: 51 }),
+              has_more: true,
+              scan_limited: true,
+              cursor_seq: 500,
+              scanned_chunks: 64,
+              skipped_chunks: 100,
+              total_chunks_in_range: 400,
+            }),
+          );
         }
         return new Promise((resolve, reject) => {
           resolveHop2 = resolve;
@@ -193,31 +180,16 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       queryCanFrames: async (_runId, params = {}) => {
         calls.push(`${params.direction}:${params.from_ms ?? ''}:${params.to_ms ?? ''}`);
         if (params.direction === 'forward') {
-          return {
+          return makeFramesResp([], {
             retention: makeRetention({ oldest_seq: 21, latest_seq: 500, dropped_frames: 20 }),
-            networks: ['J1939_CAN'],
-            items: [],
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
             requested_evicted: true,
-          };
+          });
         }
-        return {
+        return makeFramesResp([makeQueryItem(498, 498), makeQueryItem(499, 499)], {
           retention: makeRetention({ oldest_seq: 21, latest_seq: 500, dropped_frames: 20 }),
-          networks: ['J1939_CAN'],
-          items: [makeQueryItem(498, 498), makeQueryItem(499, 499)],
           has_more: true,
-          scan_limited: false,
           cursor_seq: 498,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        };
+        });
       },
       getCanBuckets: async (_runId, params = {}) => {
         bucketHop += 1;
@@ -412,40 +384,31 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
         call += 1;
         // Call 1: initial CAN_A queryLatest
         if (call === 1) {
-          return {
-            retention: makeRetention(),
-            networks: ['CAN_A'],
-            items: [
+          return makeFramesResp(
+            [
               { ...makeQueryItem(10, 10), network: 'CAN_A' },
               { ...makeQueryItem(20, 20), network: 'CAN_A' },
             ],
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
-            requested_evicted: false,
-          };
+            { networks: ['CAN_A'] },
+          );
         }
         // Call 2: hop 1 of CAN_B queryLatest (scan_limited: true with 2 partial items)
         if (call === 2) {
           expect(params.networks).toEqual(['CAN_B']);
-          return {
-            retention: makeRetention(),
-            networks: ['CAN_B'],
-            items: [
+          return makeFramesResp(
+            [
               { ...makeQueryItem(50, 50), network: 'CAN_B' },
               { ...makeQueryItem(60, 60), network: 'CAN_B' },
             ],
-            has_more: true,
-            scan_limited: true,
-            cursor_seq: 49,
-            scanned_chunks: 2,
-            skipped_chunks: 0,
-            total_chunks_in_range: 5,
-            requested_evicted: false,
-          };
+            {
+              networks: ['CAN_B'],
+              has_more: true,
+              scan_limited: true,
+              cursor_seq: 49,
+              scanned_chunks: 2,
+              total_chunks_in_range: 5,
+            },
+          );
         }
         // Call 3: hop 2 of CAN_B queryLatest (hangs until cancel)
         if (call === 3) {
@@ -461,18 +424,9 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
         // Call 4: subsequent loadNewer() after cancel must use CAN_B filter and merge only CAN_B frames
         expect(params.networks).toEqual(['CAN_B']);
         expect(params.after_seq).toBe(60);
-        return {
-          retention: makeRetention(),
+        return makeFramesResp([{ ...makeQueryItem(70, 70), network: 'CAN_B' }], {
           networks: ['CAN_B'],
-          items: [{ ...makeQueryItem(70, 70), network: 'CAN_B' }],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        };
+        });
       },
     };
 
@@ -527,33 +481,16 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
         sentBeforeSeqs.push(params.before_seq);
         if (params.direction === 'backward') {
           // Return cursor_seq=0 on backward scan_limited: must stop without sending before_seq=0
-          return {
-            retention: makeRetention(),
-            networks: ['J1939_CAN'],
-            items: [makeQueryItem(1, 1)],
-            has_more: false,
-            scan_limited: true,
-            cursor_seq: 0,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
-            requested_evicted: false,
-          };
+          return makeFramesResp([makeQueryItem(1, 1)], { scan_limited: true, cursor_seq: 0 });
         }
         // Forward oscillating cursor: 100 -> 200 -> 100 -> must stop on call 3
         const oscillating = [100, 200, 100, 200];
-        return {
-          retention: makeRetention(),
-          networks: ['J1939_CAN'],
-          items: [],
+        return makeFramesResp([], {
           has_more: true,
           scan_limited: true,
           cursor_seq: oscillating[(frameCalls - 1) % oscillating.length],
-          scanned_chunks: 1,
-          skipped_chunks: 0,
           total_chunks_in_range: 10,
-          requested_evicted: false,
-        };
+        });
       },
       async getCanBuckets() {
         bucketCalls += 1;
@@ -609,18 +546,12 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       },
       async queryCanFrames() {
         monotonicCalls += 1;
-        return {
-          retention: makeRetention(),
-          networks: ['J1939_CAN'],
-          items: [],
+        return makeFramesResp([], {
           has_more: true,
           scan_limited: true,
           cursor_seq: monotonicCalls * 10,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
           total_chunks_in_range: 1000,
-          requested_evicted: false,
-        };
+        });
       },
     };
     const bounded = createCanQueryController(runawayClient, { maxScanHops: 4 });
@@ -643,37 +574,21 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       async queryCanFrames(_runId, params = {}) {
         receivedParams.push({ ...params });
         if (params.direction === 'forward') {
-          return {
-            retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
-            networks: ['CAN_A'],
-            items: [
+          return makeFramesResp(
+            [
               makeQueryItem(20, 500),
               makeQueryItem(21, 501),
               makeQueryItem(22, 502),
               makeQueryItem(23, 503),
               makeQueryItem(24, 504),
             ],
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
-            requested_evicted: false,
-          };
+            { retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }), networks: ['CAN_A'] },
+          );
         }
-        return {
+        return makeFramesResp([makeQueryItem(5, 50)], {
           retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
           networks: ['CAN_A'],
-          items: [makeQueryItem(5, 50)],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        };
+        });
       },
     };
 
@@ -731,31 +646,26 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       async queryCanFrames(_runId, params = {}) {
         receivedParams.push({ ...params });
         if (params.direction === 'forward') {
-          return {
-            retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
-            networks: ['J1939_CAN'],
-            items: [makeQueryItem(50, 50), makeQueryItem(51, 60), makeQueryItem(52, 70)],
-            has_more: true,
-            scan_limited: false,
-            cursor_seq: 52,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 4,
-            requested_evicted: false,
-          };
+          return makeFramesResp(
+            [makeQueryItem(50, 50), makeQueryItem(51, 60), makeQueryItem(52, 70)],
+            {
+              retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
+              has_more: true,
+              cursor_seq: 52,
+              total_chunks_in_range: 4,
+            },
+          );
         }
-        return {
-          retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
-          networks: ['J1939_CAN'],
-          items: [makeQueryItem(47, 20), makeQueryItem(48, 30), makeQueryItem(49, 40)],
-          has_more: true,
-          scan_limited: false,
-          cursor_seq: 47,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 4,
-          requested_evicted: true,
-        };
+        return makeFramesResp(
+          [makeQueryItem(47, 20), makeQueryItem(48, 30), makeQueryItem(49, 40)],
+          {
+            retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
+            has_more: true,
+            cursor_seq: 47,
+            total_chunks_in_range: 4,
+            requested_evicted: true,
+          },
+        );
       },
     };
 
@@ -825,88 +735,43 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
           limit: params.limit,
         });
         if (mode === 'at-oldest') {
-          return {
+          return makeFramesResp([makeQueryItem(10, 50), makeQueryItem(11, 60)], {
             retention: makeRetention({ oldest_seq: 10, latest_seq: 30 }),
             networks: ['CAN0'],
-            items: [makeQueryItem(10, 50), makeQueryItem(11, 60)],
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
-            requested_evicted: false,
-          };
+          });
         }
         if (mode === 'empty-forward') {
           if (params.direction === 'forward') {
-            return {
+            return makeFramesResp([], {
               retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }),
               networks: ['CAN0'],
-              items: [],
-              has_more: false,
-              scan_limited: false,
-              cursor_seq: null,
-              scanned_chunks: 1,
-              skipped_chunks: 0,
-              total_chunks_in_range: 1,
-              requested_evicted: false,
-            };
+            });
           }
-          return {
+          return makeFramesResp([makeQueryItem(19, 190), makeQueryItem(20, 200)], {
             retention: makeRetention({ oldest_seq: 1, latest_seq: 20 }),
             networks: ['CAN0'],
-            items: [makeQueryItem(19, 190), makeQueryItem(20, 200)],
             has_more: true,
-            scan_limited: false,
             cursor_seq: 19,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
             total_chunks_in_range: 2,
-            requested_evicted: false,
-          };
+          });
         }
         if (mode === 'omitted') {
-          return {
+          return makeFramesResp([makeQueryItem(50, 50), makeQueryItem(51, 60)], {
             retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
             networks: ['CAN0'],
-            items: [makeQueryItem(50, 50), makeQueryItem(51, 60)],
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
-            requested_evicted: false,
-          };
+          });
         }
         // window-cap: maxWindowRows=3, pageSize=5, contextBefore=4 -> beforeBudget clamped to 2, forwardPageSize=3
         if (params.direction === 'forward') {
-          return {
-            retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
-            networks: ['CAN0'],
-            items: [makeQueryItem(20, 50), makeQueryItem(21, 60), makeQueryItem(22, 70)],
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 1,
-            requested_evicted: false,
-          };
+          return makeFramesResp(
+            [makeQueryItem(20, 50), makeQueryItem(21, 60), makeQueryItem(22, 70)],
+            { retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }), networks: ['CAN0'] },
+          );
         }
-        return {
+        return makeFramesResp([makeQueryItem(18, 30), makeQueryItem(19, 40)], {
           retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
           networks: ['CAN0'],
-          items: [makeQueryItem(18, 30), makeQueryItem(19, 40)],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        };
+        });
       },
     };
 
@@ -1107,7 +972,7 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       total_chunks_in_range: 4,
       requested_evicted: false,
     });
-    await new Promise((r) => setTimeout(r, 0));
+    await flushMicrotasks();
 
     // Hop 2 should advance to before_seq=60 without consuming the predicate page budget (maxPredicatePages=1).
     expect(pendingResolvers).toHaveLength(2);
@@ -1340,7 +1205,7 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
             : allFrames;
         const slice = eligible.slice(0, limit);
         const hasMore = eligible.length > slice.length;
-        return {
+        return makeFramesResp(slice, {
           retention: makeRetention({
             oldest_seq: 1,
             latest_seq: 520,
@@ -1348,15 +1213,9 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
             retained_frames: 520,
           }),
           networks: ['CAN0'],
-          items: slice,
           has_more: hasMore,
-          scan_limited: false,
           cursor_seq: hasMore && slice.length > 0 ? slice[slice.length - 1].seq : null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        };
+        });
       },
     };
 
@@ -1406,18 +1265,10 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       },
       async queryCanFrames(_runId, params) {
         seenFrameFilters.push(params?.can_id_prefix);
-        return {
+        return makeFramesResp([makeQueryItem(1, 10.0), makeQueryItem(2, 20.0)], {
           retention: makeRetention({ retained_frames: 2, total_frames: 2, latest_seq: 2 }),
           networks: ['CAN0'],
-          items: [makeQueryItem(1, 10.0), makeQueryItem(2, 20.0)],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        };
+        });
       },
       async getCanBuckets(_runId, params) {
         seenBucketFilters.push(params?.can_id_prefix);

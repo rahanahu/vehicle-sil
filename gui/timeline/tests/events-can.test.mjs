@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { URLSearchParams } from 'node:url';
 import {
   decodeJ1939Id,
   filterCanFrames,
@@ -10,10 +7,8 @@ import {
   formatCanDataHex,
   formatCanIdHex,
 } from '../src/events-can.ts';
-import { pickLanguage, text } from '../src/i18n.ts';
-import { LANGUAGES, MESSAGES } from '../src/messages.ts';
 import { modelMetadata } from '../src/model.ts';
-import { TIMELINE_DIR, findNodes, fixture, model, reference, withMockDom } from './support.mjs';
+import { findNodes, fixture, flush, model, mount, reference, withMockDom } from './support.mjs';
 
 test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinCursor(), and events_dropped banner', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
@@ -46,15 +41,57 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     const meta = modelMetadata(m, 'ecu_events.timeline.json');
     assert.equal(meta.eventCount, 5);
 
-    // Legacy v1 timeline without events has 0 events, no events lane, and hidden #ecu-events
-    const legacyTl = reference('waits');
-    assert.equal(modelMetadata(model(legacyTl), 'waits.timeline.json').eventCount, 0);
+    // Timeline with recording.events=false shows disabled status banner, 0 events, and no events lane
+    const disabledTl = reference('waits');
+    const disabledMeta = modelMetadata(model(disabledTl), 'waits.timeline.json');
+    assert.equal(disabledMeta.eventCount, 0);
+    assert.equal(disabledMeta.eventsRecording, 'disabled');
     const Element = MockElement;
-    const elLegacy = new Element();
-    elLegacy.data = legacyTl;
-    elLegacy.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
-    assert.equal(elLegacy._shadow.getElementById('ecu-events').hidden, true);
+    const elDisabled = await mount(Element, disabledTl);
+    assert.equal(elDisabled._shadow.getElementById('ecu-events').hidden, false);
+    const disabledBanner = elDisabled._shadow.querySelectorAll(
+      '[data-testid=events-status-banner]',
+    )[0];
+    assert.ok(disabledBanner, 'recording disabled should render status banner');
+    assert.equal(disabledBanner.attrs['data-events-recording'], 'disabled');
+    assert.match(disabledBanner.textContent, /recording disabled/i);
+    assert.equal(elDisabled._shadow.querySelectorAll('[data-testid=ecu-event-tick]').length, 0);
+
+    // Enabled with 0 events is distinguished from disabled and legacy unknown
+    const enabledEmptyTl = {
+      ...JSON.parse(JSON.stringify(disabledTl)),
+      recording: { events: true },
+      events: [],
+      limits: {
+        ...disabledTl.limits,
+        events_per_participant: 2000,
+        events_total: 5000,
+        events_dropped: [],
+      },
+    };
+    const elEnabledEmpty = await mount(Element, enabledEmptyTl);
+    const enabledBanner = elEnabledEmpty._shadow.querySelectorAll(
+      '[data-testid=events-status-banner]',
+    )[0];
+    assert.ok(enabledBanner, 'recording enabled with 0 events should render status banner');
+    assert.equal(enabledBanner.attrs['data-events-recording'], 'enabled');
+    assert.match(enabledBanner.textContent, /recording was enabled/i);
+    assert.equal(elEnabledEmpty._shadow.querySelectorAll('[data-testid=ecu-event-tick]').length, 0);
+
+    // Legacy timeline without recording metadata and without events preserves uncertainty (unknown)
+    const legacyUnknownTl = JSON.parse(JSON.stringify(disabledTl));
+    delete legacyUnknownTl.recording;
+    const elLegacy = await mount(Element, legacyUnknownTl);
+    assert.equal(
+      modelMetadata(model(legacyUnknownTl), 'legacy.timeline.json').eventsRecording,
+      'unknown',
+    );
+    const unknownBanner = elLegacy._shadow.querySelectorAll(
+      '[data-testid=events-status-banner]',
+    )[0];
+    assert.ok(unknownBanner, 'legacy timeline should render unknown recording status banner');
+    assert.equal(unknownBanner.attrs['data-events-recording'], 'unknown');
+    assert.match(unknownBanner.textContent, /cannot be determined/i);
     assert.equal(elLegacy._shadow.querySelectorAll('[data-testid=ecu-event-tick]').length, 0);
 
     // Render ecu_events fixture even with hide="header summary help tables toolbar" (embedded mode)
@@ -64,7 +101,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     const cursorEvents = [];
     el.addEventListener('cursorchange', (e) => cursorEvents.push(e.detail.cursor));
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     assert.equal(el._shadow.getElementById('ecu-events').hidden, false);
     const ticks = el._shadow.querySelectorAll('[data-testid=ecu-event-tick]');
@@ -100,7 +137,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     el.from = 0;
     el.to = 100;
     assert.equal(el.pinCursor(520), true);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.cursor, 520);
     assert.ok(el.from <= 520 && el.to >= 520, `expected 520 inside [${el.from}, ${el.to}]`);
 
@@ -115,7 +152,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     el.from = 0;
     el.to = 100;
     assert.equal(el.pinCursor(50), true);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.cursor, 50);
     assert.equal(el.from, 0);
     assert.equal(el.to, 100);
@@ -136,24 +173,21 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     // Synchronous el.cursor = null / el.cursor = 100 + el.pinCursor() must remain pinned after microtask flush
     el.cursor = null;
     assert.equal(el.pinCursor(300), true);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.cursor, 300);
 
     el.cursor = 100;
     assert.equal(el.pinCursor(300), true);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.cursor, 300);
     el.resetView();
 
     // Empty manual --record-events timeline (0 signals, 0 events, recorded_to_ms != null) shows neutral EN & JA summary
-    const emptyEventsManual = JSON.parse(JSON.stringify(fixture('manual_run')));
+    const emptyEventsManual = fixture('manual_run');
     emptyEventsManual.variables = [];
     emptyEventsManual.series = [];
     emptyEventsManual.events = [];
-    const elEmptyEv = new Element();
-    elEmptyEv.data = emptyEventsManual;
-    elEmptyEv.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elEmptyEv = await mount(Element, emptyEventsManual);
     assert.ok(
       elEmptyEv._shadow
         .getElementById('summary')
@@ -162,7 +196,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     );
     elEmptyEv.setAttribute('lang', 'ja');
     elEmptyEv.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.ok(
       elEmptyEv._shadow
         .getElementById('summary')
@@ -183,13 +217,13 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
     visibleCb.dispatchEvent({ type: 'change', target: visibleCb });
     el.from = 250;
     el.to = 350;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const zoomedRows = el._shadow.querySelectorAll('[data-testid=ecu-event-row]');
     assert.equal(zoomedRows.length, 1);
     assert.equal(zoomedRows[0].attrs['data-event-at'], '300');
 
     // events_dropped honesty banner renders for both dropped and agent_dropped entries (EN & JA)
-    const droppedTl = JSON.parse(JSON.stringify(tl));
+    const droppedTl = globalThis.structuredClone(tl);
     droppedTl.limits.events_dropped = [
       {
         participant: 'Engine',
@@ -199,10 +233,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
         agent_dropped: 3,
       },
     ];
-    const elDrop = new Element();
-    elDrop.data = droppedTl;
-    elDrop.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elDrop = await mount(Element, droppedTl);
     const bannerEn = elDrop._shadow.querySelectorAll('[data-testid=events-dropped-banner]')[0];
     assert.ok(bannerEn, 'events_dropped honesty banner must render');
     assert.ok(
@@ -213,7 +244,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
 
     elDrop.setAttribute('lang', 'ja');
     elDrop.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const bannerJa = elDrop._shadow.querySelectorAll('[data-testid=events-dropped-banner]')[0];
     assert.ok(
       bannerJa.textContent.includes('一部の ECU イベントが欠けています。'),
@@ -330,15 +361,72 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: '00000EA00' }).length, 0);
     assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: 'ZZ' }).length, 0);
 
-    // 3. Legacy v1 timeline without can_frames remains unchanged (0 frames, hidden #can-frames)
+    // 3. Legacy timeline without can_frames or can_log remains unchanged (0 frames, hidden #can-frames)
     const legacyTl = reference('waits');
     assert.equal(modelMetadata(model(legacyTl), 'waits.timeline.json').canFrameCount, 0);
+    assert.equal(modelMetadata(model(legacyTl), 'waits.timeline.json').canLog, null);
     const Element = MockElement;
-    const elLegacy = new Element();
-    elLegacy.data = legacyTl;
-    elLegacy.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elLegacy = await mount(Element, legacyTl);
     assert.equal(elLegacy._shadow.getElementById('can-frames').hidden, true);
+
+    // 3b. Standalone JSON declaring external .canlog explicitly shows inline preview notice (never claims "missing")
+    const canLogMeta = {
+      format: 1,
+      max_bytes: 67108864,
+      total_frames: 500,
+      retained_frames: 500,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 500,
+      oldest_ms: 10,
+      latest_ms: 500,
+    };
+    const elPartialPreview = await mount(Element, {
+      ...JSON.parse(JSON.stringify(tl)),
+      can_log: canLogMeta,
+    });
+    assert.equal(elPartialPreview._shadow.getElementById('can-frames').hidden, false);
+    const partialBanner = elPartialPreview._shadow.querySelectorAll(
+      '[data-testid=can-log-preview-banner]',
+    )[0];
+    assert.ok(partialBanner, 'partial inline preview with can_log should show preview banner');
+    assert.match(partialBanner.textContent, /Inline preview only/i);
+    assert.match(partialBanner.textContent, /500/);
+    assert.match(partialBanner.textContent, /cannot inspect sibling/i);
+    assert.doesNotMatch(partialBanner.textContent, /\bmissing\b/i);
+
+    const elEmptyPreview = await mount(Element, {
+      ...JSON.parse(JSON.stringify(legacyTl)),
+      can_frames: [],
+      can_log: canLogMeta,
+    });
+    assert.equal(elEmptyPreview._shadow.getElementById('can-frames').hidden, false);
+    const emptyBanner = elEmptyPreview._shadow.querySelectorAll(
+      '[data-testid=can-log-preview-banner]',
+    )[0];
+    assert.ok(emptyBanner, 'empty inline preview with can_log should still show preview banner');
+    assert.match(emptyBanner.textContent, /Inline preview is empty/i);
+    assert.match(emptyBanner.textContent, /500/);
+    assert.doesNotMatch(emptyBanner.textContent, /\bmissing\b/i);
+
+    const elCompletePreview = await mount(Element, {
+      ...JSON.parse(JSON.stringify(tl)),
+      can_log: {
+        ...canLogMeta,
+        total_frames: tl.can_frames.length,
+        retained_frames: tl.can_frames.length,
+      },
+    });
+    const completeBanner = elCompletePreview._shadow.querySelectorAll(
+      '[data-testid=can-log-preview-banner]',
+    )[0];
+    assert.ok(
+      completeBanner,
+      'complete inline preview with can_log should still indicate inline preview',
+    );
+    assert.match(completeBanner.textContent, /Inline preview/i);
+    assert.doesNotMatch(completeBanner.textContent, /\bmissing\b/i);
 
     // 4. Embedded drawer rendering (even with hide="tables"), zero CAN SVG elements on chart, click-to-pin, Δt, nearest highlight
     const el = new Element();
@@ -347,7 +435,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     const cursorEvents = [];
     el.addEventListener('cursorchange', (e) => cursorEvents.push(e.detail.cursor));
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     assert.equal(el._shadow.getElementById('can-frames').hidden, false);
     const rows = el._shadow.querySelectorAll('[data-testid=can-frame-row]');
@@ -401,7 +489,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.ok(!rows[2].className.includes('selected'));
     assert.equal(rows[2].attrs['aria-selected'], 'false');
     el.cursor = null;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.cursor, null);
     assert.ok(!rows[3].className.includes('nearest-to-cursor'));
     assert.deepEqual(
@@ -429,19 +517,16 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     visibleCb.dispatchEvent({ type: 'change', target: visibleCb });
     el.from = 90;
     el.to = 260;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.deepEqual(
       el._shadow.querySelectorAll('[data-testid=can-frame-row]').map((n) => n.attrs['data-can-at']),
       ['100', '250'],
     );
 
     // 5. Mutual exclusion between ECU event selection and CAN frame selection
-    const bothTl = JSON.parse(JSON.stringify(tl));
+    const bothTl = globalThis.structuredClone(tl);
     bothTl.events = [{ at_ms: 20, participant: 'Engine', level: 'info', text: 'claimed' }];
-    const elBoth = new Element();
-    elBoth.data = bothTl;
-    elBoth.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elBoth = await mount(Element, bothTl);
     const evRow = elBoth._shadow.querySelectorAll('[data-testid=ecu-event-row]')[0];
     const canRow = elBoth._shadow.querySelectorAll('[data-testid=can-frame-row]')[2];
     canRow.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
@@ -454,7 +539,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.ok(!evRow.className.includes('selected'));
 
     // 6. can_dropped + untimed_dropped honesty banner (EN & JA), including empty can_frames with untimed_dropped > 0
-    const dropOnlyTl = JSON.parse(JSON.stringify(tl));
+    const dropOnlyTl = globalThis.structuredClone(tl);
     dropOnlyTl.can_frames = [];
     dropOnlyTl.limits.can_dropped = [
       {
@@ -465,10 +550,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
         untimed_dropped: 7,
       },
     ];
-    const elDrop = new Element();
-    elDrop.data = dropOnlyTl;
-    elDrop.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elDrop = await mount(Element, dropOnlyTl);
     assert.equal(elDrop._shadow.getElementById('can-frames').hidden, false);
     const bannerEn = elDrop._shadow.querySelectorAll('[data-testid=can-dropped-banner]')[0];
     assert.ok(bannerEn, 'can_dropped banner must render even when can_frames is empty');
@@ -483,7 +565,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
 
     elDrop.setAttribute('lang', 'ja');
     elDrop.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const bannerJa = elDrop._shadow.querySelectorAll('[data-testid=can-dropped-banner]')[0];
     assert.ok(
       bannerJa.textContent.includes('一部の CAN フレームが欠けています。'),
@@ -492,14 +574,11 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.ok(bannerJa.textContent.includes('仮想時刻なしの 7 件を除外'), bannerJa.textContent);
 
     // 7. Manual CAN-only and multi-stream summaries (EN & JA)
-    const manualCanTl = JSON.parse(JSON.stringify(fixture('manual_run')));
+    const manualCanTl = fixture('manual_run');
     manualCanTl.variables = [];
     manualCanTl.series = [];
     manualCanTl.can_frames = tl.can_frames.slice(0, 3);
-    const elManualCan = new Element();
-    elManualCan.data = manualCanTl;
-    elManualCan.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elManualCan = await mount(Element, manualCanTl);
     assert.ok(
       elManualCan._shadow
         .getElementById('summary')
@@ -508,7 +587,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     );
     elManualCan.setAttribute('lang', 'ja');
     elManualCan.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.ok(
       elManualCan._shadow
         .getElementById('summary')
@@ -517,7 +596,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     );
 
     // 8. 20,000 frames pagination caps initial DOM render at 500 rows with Show all button
-    const bigTl = JSON.parse(JSON.stringify(tl));
+    const bigTl = globalThis.structuredClone(tl);
     bigTl.can_frames = Array.from({ length: 20_000 }, (_, i) => ({
       at_ms: i * 0.1,
       network: 'J1939_CAN',
@@ -526,10 +605,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
       dlc: 8,
       data: '0000006009000000',
     }));
-    const elBig = new Element();
-    elBig.data = bigTl;
-    elBig.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elBig = await mount(Element, bigTl);
     assert.equal(elBig._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 500);
     const showAllBtn = elBig._shadow.querySelectorAll('[data-testid=can-frames-show-all]')[0];
     assert.ok(showAllBtn && showAllBtn.textContent.includes('20000'));
@@ -542,7 +618,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     );
 
     // 9. XSS safety: HTML tags in network / data stay plain text (zero injected elements)
-    const xssTl = JSON.parse(JSON.stringify(tl));
+    const xssTl = globalThis.structuredClone(tl);
     xssTl.can_frames = [
       {
         at_ms: 10,
@@ -553,10 +629,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
         data: '<script>alert(2)</script>',
       },
     ];
-    const elXss = new Element();
-    elXss.data = xssTl;
-    elXss.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elXss = await mount(Element, xssTl);
     const xssBox = elXss._shadow.getElementById('can-frames');
     assert.equal(findNodes(xssBox, (n) => n.tagName === 'img' || n.tagName === 'script').length, 0);
     assert.ok(xssBox.textContent.includes('<img src=x onerror=alert(1)>'));
@@ -565,7 +638,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
 
 test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusStep(), ArrowRight, and el.cursor = null with zero dual aria-selected', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(fixture('can_frames')));
+    const tl = fixture('can_frames');
     // Convert step 2 into a failed step at 300 ms so jumpToFailure() targets 300 ms while step 1 is at 0 ms
     tl.scenario.status = 'failed';
     tl.scenario.over_at_ms = 300;
@@ -586,10 +659,7 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
     ];
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(Element, tl);
 
     const canRows = () => el._shadow.querySelectorAll('[data-testid=can-frame-row]');
     const evRows = () => el._shadow.querySelectorAll('[data-testid=ecu-event-row]');
@@ -649,7 +719,7 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
     click(canRows()[2]);
     assert.ok(canRows()[2].className.includes('selected'));
     el.cursor = null;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.cursor, null);
     assert.equal(
       canRows().filter(
@@ -661,7 +731,7 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
     click(evRows()[0]);
     assert.ok(evRows()[0].className.includes('selected'));
     el.cursor = null;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(
       evRows().filter(
         (r) => r.className.includes('selected') || r.attrs['aria-selected'] === 'true',
@@ -673,7 +743,7 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
 
 test('CAN drawer explicit Raw CAN | J1939 toggle: columns, STD exclusion notice, and Specific (0x21/0x33) vs Global (0xFF) vs PDU2 (—) filters without DBC', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(fixture('can_frames')));
+    const tl = fixture('can_frames');
     tl.can_frames = [
       // Same PDU1 PGN 0xEF00 (Proprietary A), SA 0x10, Specific DA 0x21
       {
@@ -722,10 +792,7 @@ test('CAN drawer explicit Raw CAN | J1939 toggle: columns, STD exclusion notice,
       },
     ];
 
-    const el = new MockElement();
-    el.data = tl;
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(MockElement, tl);
 
     const click = (node) =>
       node.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
@@ -871,7 +938,7 @@ test('CAN drawer explicit Raw CAN | J1939 toggle: columns, STD exclusion notice,
     // Language switch to JA preserves J1939 mode and translates columns & excluded banner
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.deepEqual(
       el._shadow
         .querySelectorAll('[data-testid=can-frames-table]')[0]
@@ -890,303 +957,6 @@ test('CAN drawer explicit Raw CAN | J1939 toggle: columns, STD exclusion notice,
     assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 5);
     assert.equal(el._shadow.querySelectorAll('[data-testid=can-j1939-excluded]').length, 0);
   });
-});
-
-test('page.js ?at=<ms> deep link pins cursor once on first load and ignores invalid values', () => {
-  const pageCode = fs.readFileSync(path.join(TIMELINE_DIR, 'page.js'), 'utf8');
-
-  function runPageWithSearch(search) {
-    const pinned = [];
-    const loadListeners = [];
-    const makeEl = (id) => ({
-      id,
-      hidden: false,
-      textContent: '',
-      value: '',
-      dataset: {},
-      classList: { add() {}, remove() {} },
-      addEventListener() {},
-      replaceChildren() {},
-      click() {},
-    });
-    const byId = new Map([
-      ['load', makeEl('load')],
-      ['page-error', makeEl('page-error')],
-      ['open', makeEl('open')],
-      ['file', makeEl('file')],
-      ['timeline-data', makeEl('timeline-data')],
-    ]);
-    const timeline = {
-      lang: '',
-      messages: null,
-      token: null,
-      src: '',
-      data: null,
-      fileName: '',
-      addEventListener(type, fn) {
-        if (type === 'load') loadListeners.push(fn);
-      },
-      pinCursor(atMs) {
-        pinned.push(atMs);
-        return true;
-      },
-    };
-    const mockWindow = {
-      VehicleSilTimeline: { MESSAGES, LANGUAGES, pickLanguage, text },
-      sessionStorage: { getItem: () => null, setItem() {} },
-      addEventListener() {},
-    };
-    const mockDocument = {
-      documentElement: { lang: '' },
-      title: '',
-      body: { textContent: '', classList: { add() {}, remove() {} } },
-      getElementById: (id) => byId.get(id) ?? null,
-      querySelector: (sel) => (sel === 'vehicle-sil-timeline' ? timeline : null),
-      querySelectorAll: () => [],
-      createElement: () => ({ textContent: '' }),
-      addEventListener() {},
-    };
-    const mockLocation = { search, hash: '', pathname: '/timeline/' };
-    const mockCustomElements = { get: () => true };
-    const mockHistory = { state: null, replaceState() {} };
-    const mockNavigator = { languages: ['en'], language: 'en' };
-
-    new Function(
-      'window',
-      'document',
-      'location',
-      'customElements',
-      'history',
-      'navigator',
-      'URLSearchParams',
-      pageCode,
-    )(
-      mockWindow,
-      mockDocument,
-      mockLocation,
-      mockCustomElements,
-      mockHistory,
-      mockNavigator,
-      URLSearchParams,
-    );
-
-    const fireLoad = () => {
-      for (const fn of loadListeners) {
-        fn({ detail: { scenario: 'test', manual: false } });
-      }
-    };
-    return { pinned, fireLoad, timeline };
-  }
-
-  // Valid non-negative finite ms: pins once on initial load, not on subsequent file loads
-  const valid = runPageWithSearch('?src=%2Fapi%2Ftimeline%2Frun1&at=125.5');
-  assert.equal(valid.timeline.src, '/api/timeline/run1');
-  assert.deepEqual(valid.pinned, []);
-  valid.fireLoad();
-  assert.deepEqual(valid.pinned, [125.5]);
-  valid.fireLoad();
-  assert.deepEqual(valid.pinned, [125.5]);
-
-  // Zero ms is valid
-  const zero = runPageWithSearch('?src=%2Fapi%2Ftimeline%2Frun1&at=0');
-  zero.fireLoad();
-  assert.deepEqual(zero.pinned, [0]);
-
-  // Empty, whitespace, negative, NaN, Infinity, non-numeric are ignored
-  for (const badSearch of [
-    '?src=%2Fapi%2Ftimeline%2Frun1',
-    '?src=%2Fapi%2Ftimeline%2Frun1&at=',
-    '?src=%2Fapi%2Ftimeline%2Frun1&at=%20%20',
-    '?src=%2Fapi%2Ftimeline%2Frun1&at=-10',
-    '?src=%2Fapi%2Ftimeline%2Frun1&at=NaN',
-    '?src=%2Fapi%2Ftimeline%2Frun1&at=Infinity',
-    '?src=%2Fapi%2Ftimeline%2Frun1&at=abc',
-  ]) {
-    const run = runPageWithSearch(badSearch);
-    run.fireLoad();
-    assert.deepEqual(run.pinned, [], `expected no pinCursor for ${badSearch}`);
-  }
-});
-
-test('page.js requests auth token over same-origin BroadcastChannel when sessionStorage is empty', async () => {
-  const pageCode = fs.readFileSync(path.join(TIMELINE_DIR, 'page.js'), 'utf8');
-  const stored = new Map();
-  let posted = null;
-  let closed = false;
-  let listener = null;
-
-  class MockBroadcastChannel {
-    constructor(name) {
-      assert.equal(name, 'vehicle-sil-gui-auth');
-    }
-    addEventListener(type, fn) {
-      if (type === 'message') listener = fn;
-    }
-    postMessage(msg) {
-      posted = msg;
-      // Ignore mismatched nonce, then deliver matching nonce
-      listener?.({ data: { type: 'token', nonce: 'wrong-nonce', token: 'bad' } });
-      listener?.({ data: { type: 'token', nonce: msg.nonce, token: 'bc-secret' } });
-    }
-    close() {
-      closed = true;
-    }
-  }
-
-  const makeEl = (id) => ({
-    id,
-    hidden: false,
-    textContent: '',
-    value: '',
-    dataset: {},
-    classList: { add() {}, remove() {} },
-    addEventListener() {},
-    replaceChildren() {},
-    click() {},
-  });
-  const byId = new Map(
-    ['load', 'page-error', 'open', 'file', 'timeline-data'].map((id) => [id, makeEl(id)]),
-  );
-  const timeline = {
-    lang: '',
-    messages: null,
-    token: null,
-    src: '',
-    data: null,
-    fileName: '',
-    addEventListener() {},
-    pinCursor() {},
-  };
-  const mockWindow = {
-    VehicleSilTimeline: { MESSAGES, LANGUAGES, pickLanguage, text },
-    sessionStorage: {
-      getItem: (k) => stored.get(k) ?? null,
-      setItem: (k, v) => stored.set(k, v),
-    },
-    BroadcastChannel: MockBroadcastChannel,
-    crypto: { randomUUID: () => 'nonce-uuid-1' },
-    setTimeout: globalThis.setTimeout,
-    clearTimeout: globalThis.clearTimeout,
-    addEventListener() {},
-  };
-  const mockDocument = {
-    documentElement: { lang: '' },
-    title: '',
-    body: { textContent: '', classList: { add() {}, remove() {} } },
-    getElementById: (id) => byId.get(id) ?? null,
-    querySelector: (sel) => (sel === 'vehicle-sil-timeline' ? timeline : null),
-    querySelectorAll: () => [],
-    createElement: () => ({ textContent: '' }),
-    addEventListener() {},
-  };
-
-  new Function(
-    'window',
-    'document',
-    'location',
-    'customElements',
-    'history',
-    'navigator',
-    'URLSearchParams',
-    pageCode,
-  )(
-    mockWindow,
-    mockDocument,
-    { search: '?src=%2Fapi%2Ftimeline%2Frun2', hash: '', pathname: '/timeline/' },
-    { get: () => true },
-    { state: null, replaceState() {} },
-    { languages: ['en'], language: 'en' },
-    URLSearchParams,
-  );
-
-  await new Promise((r) => globalThis.setTimeout(r, 0));
-  assert.deepEqual(posted, { type: 'need-token', nonce: 'nonce-uuid-1' });
-  assert.equal(closed, true);
-  assert.equal(stored.get('vehicle-sil-gui-token'), 'bc-secret');
-  assert.equal(timeline.token, 'bc-secret');
-  assert.equal(timeline.src, '/api/timeline/run2');
-});
-
-test('page.js loads static non-/api/ ?src= synchronously without waiting on BroadcastChannel', () => {
-  const pageCode = fs.readFileSync(path.join(TIMELINE_DIR, 'page.js'), 'utf8');
-  let channelConstructed = 0;
-
-  class FailIfConstructedChannel {
-    constructor() {
-      channelConstructed += 1;
-    }
-  }
-
-  const makeEl = (id) => ({
-    id,
-    hidden: false,
-    textContent: '',
-    value: '',
-    dataset: {},
-    classList: { add() {}, remove() {} },
-    addEventListener() {},
-    replaceChildren() {},
-    click() {},
-  });
-  const byId = new Map(
-    ['load', 'page-error', 'open', 'file', 'timeline-data'].map((id) => [id, makeEl(id)]),
-  );
-  const timeline = {
-    lang: '',
-    messages: null,
-    token: null,
-    src: '',
-    data: null,
-    fileName: '',
-    addEventListener() {},
-    pinCursor() {},
-  };
-  const mockWindow = {
-    VehicleSilTimeline: { MESSAGES, LANGUAGES, pickLanguage, text },
-    sessionStorage: { getItem: () => null, setItem() {} },
-    BroadcastChannel: FailIfConstructedChannel,
-    setTimeout: globalThis.setTimeout,
-    clearTimeout: globalThis.clearTimeout,
-    addEventListener() {},
-  };
-  const mockDocument = {
-    documentElement: { lang: '' },
-    title: '',
-    body: { textContent: '', classList: { add() {}, remove() {} } },
-    getElementById: (id) => byId.get(id) ?? null,
-    querySelector: (sel) => (sel === 'vehicle-sil-timeline' ? timeline : null),
-    querySelectorAll: () => [],
-    createElement: () => ({ textContent: '' }),
-    addEventListener() {},
-  };
-
-  new Function(
-    'window',
-    'document',
-    'location',
-    'customElements',
-    'history',
-    'navigator',
-    'URLSearchParams',
-    pageCode,
-  )(
-    mockWindow,
-    mockDocument,
-    {
-      href: 'http://127.0.0.1:4173/timeline.html?src=tests%2Ffixtures%2Fdropped_ramp.timeline.json',
-      search: '?src=tests%2Ffixtures%2Fdropped_ramp.timeline.json',
-      hash: '',
-      pathname: '/timeline.html',
-    },
-    { get: () => true },
-    { state: null, replaceState() {} },
-    { languages: ['en'], language: 'en' },
-    URLSearchParams,
-  );
-
-  assert.equal(channelConstructed, 0);
-  assert.equal(timeline.src, 'tests/fixtures/dropped_ramp.timeline.json');
-  assert.equal(timeline.token, null);
 });
 
 test('filterCanFrames Raw mode enforces 3-rule CAN ID prefix matching while preserving network, flags, payload, and J1939 search', async () => {
@@ -1278,16 +1048,13 @@ test('filterCanFrames Raw mode enforces 3-rule CAN ID prefix matching while pres
 
   // Drawer DOM integration: #can-frames-search applies 3-rule Raw CAN ID prefix search
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(fixture('can_frames')));
+    const tl = fixture('can_frames');
     tl.can_frames = [
       { at_ms: 10, network: 'CAN1', id: 0x123, extended: false, dlc: 4, data: 'DEADBEEF' },
       { at_ms: 20, network: 'CAN1', id: 0x5123, extended: true, dlc: 4, data: 'AABBCCDD' },
       { at_ms: 30, network: 'CAN1', id: 0x00123456, extended: true, dlc: 4, data: '11223344' },
     ];
-    const el = new MockElement();
-    el.data = tl;
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(MockElement, tl);
 
     const searchInput = el._shadow.getElementById('can-frames-search');
     const visibleIds = () =>
@@ -1319,7 +1086,7 @@ test('filterCanFrames Raw mode enforces 3-rule CAN ID prefix matching while pres
 
 test('J1939 frames mode: EN/JA button label, 1-frame=1-row invariance, and TP (0xEC00 / 0xEB00) raw-frame notice banner', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(fixture('manual_run')));
+    const tl = fixture('manual_run');
     tl.vehicle_sil_timeline = 2;
     tl.can_frames = [
       // BAM TP.CM (PGN 0xEC00, DA 0xFF, SA 0x00) + 2 TP.DT frames (PGN 0xEB00, DA 0xFF, SA 0x00)
@@ -1348,10 +1115,7 @@ test('J1939 frames mode: EN/JA button label, 1-frame=1-row invariance, and TP (0
         data: '028899AABBCCDDEE',
       },
     ];
-    const el = new MockElement();
-    el.data = tl;
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(MockElement, tl);
 
     const click = (node) =>
       node.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
@@ -1376,7 +1140,7 @@ test('J1939 frames mode: EN/JA button label, 1-frame=1-row invariance, and TP (0
     // Switch to Japanese -> button says 'J1939 フレーム' and TP banner localizes cleanly
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const modeBtnJa = el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0];
     assert.equal(modeBtnJa.textContent, 'J1939 フレーム');
     const tpBannerJa = el._shadow.querySelectorAll('[data-testid=can-j1939-tp-notice]')[0];

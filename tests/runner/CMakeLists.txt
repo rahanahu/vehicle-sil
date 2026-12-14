@@ -13,6 +13,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_run_can_recorder.cpp
     test_run_controls.cpp
     test_run_participants_parallel.cpp
+    test_run_watch_wiring.cpp
     test_stop_requests.cpp
     test_traffic.cpp
   SOURCES
@@ -23,6 +24,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_run_outside.cpp
     test_run_participants_parallel.cpp
     test_run_plan.cpp
+    test_run_watch_wiring.cpp
     test_stop_requests.cpp
     test_traffic.cpp
   LINK vehicle_sil::runner vehicle_sil::core # core: the time commands with a controller (test_control_rules.cpp)

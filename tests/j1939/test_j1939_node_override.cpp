@@ -54,19 +54,6 @@ constexpr std::uint64_t kAacNameSecond = 0xA0008200FE000002u;
 
 const std::string kWho = "vehicle_sil::j1939::Network: ";
 
-Bytes name_bytes(std::uint64_t name)
-{
-    Bytes out;
-    for (int i = 0; i < 8; ++i)
-    {
-        out.push_back(static_cast<std::uint8_t>(name >> (8 * i)));
-    }
-    return out;
-}
-
-J1939Frame claim(Address sa, std::uint64_t name) { return frame(6, kPgnAddressClaim, sa, kGlobal, name_bytes(name)); }
-J1939Frame req(Address from, Address to, std::uint32_t pgn) { return frame(6, kPgnRequest, from, to, request(pgn)); }
-
 /// An entry: `from`, `address`, and the fields of the NAME.
 NodeOverride entry(std::optional<Address> from, std::optional<Address> address,
                    std::optional<std::uint32_t> identity_number = std::nullopt,

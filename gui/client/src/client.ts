@@ -711,6 +711,7 @@ export function buildClient(options: ClientOptions): ClientParts {
       ready: session.ready,
       allowed: session.allowed,
       runtime: session.runtime,
+      timelines: session.timelines,
       lastEventAt: session.lastEventAt,
       notices: session.notices,
       rejected: session.rejected,

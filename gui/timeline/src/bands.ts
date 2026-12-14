@@ -1,6 +1,7 @@
-import { compareText, fmtNum } from './format.ts';
+import { compareText, conditionText, fmtNum } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
+import { availabilitySinceAt } from './reader.ts';
 import { KNOWN, compareTarget, isNum, isObject, knows, stepFailureOf } from './types.ts';
 import type {
   BandSlice,
@@ -11,6 +12,7 @@ import type {
   RawVariable,
   ResolvedComparison,
   ScalarValue,
+  TimelineAvailabilityState,
   ValueAtResult,
   VariableModel,
   WatchBand,
@@ -396,6 +398,8 @@ export function watchBands(
       targetVar && targetVar.info,
       byName,
     );
+    const availability =
+      typeof c.availability === 'string' ? (c.availability as TimelineAvailabilityState) : null;
     bands.push({
       step: step.index,
       condition: index,
@@ -406,6 +410,7 @@ export function watchBands(
       limit,
       limitValue: resolveLimitValue(compare, slices),
       compare,
+      availability,
       dynamic,
       slices,
       status: knows(KNOWN.stepStatus, step.status) ? step.status : 'unknown',
@@ -469,6 +474,19 @@ export interface ExpectedReadout {
   status: 'ok' | 'bad' | 'neutral';
 }
 
+function latestSampleTimeAt(v: VariableModel, at: number): number | null {
+  const s = v.sampled;
+  if (!s || s.t.length === 0) return null;
+  let lo = 0;
+  let hi = s.t.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (s.t[mid] <= at + TIME_EPS) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > 0 ? s.t[lo - 1] : null;
+}
+
 /**
  * Computes a concise expected-vs-actual readout for a variable at virtual time `at`.
  * Returns null when no watch band covers `at`.
@@ -478,6 +496,7 @@ export function expectedAt(
   at: number,
   actual: ValueAtResult | null,
   tr: Translator = t,
+  recordedTo: number | null = null,
 ): ExpectedReadout | null {
   const active = v.bands.filter((b) => at >= b.from - TIME_EPS && at <= b.to + TIME_EPS);
   if (!active.length) return null;
@@ -491,29 +510,87 @@ export function expectedAt(
   );
   for (const b of active) {
     const sl = activeBandSlice(b, at);
-    const expected =
-      b.dynamic && sl ? compareText(sl.resolved, v.info, tr) : compareText(b.compare, v.info, tr);
+    const hasValCmp = b.compare.length > 0;
+    const hasAvail = b.availability !== null && b.availability !== undefined;
+    const expected = hasAvail
+      ? conditionText(b.dynamic && sl ? sl.resolved : b.compare, b.availability, v.info, tr)
+      : b.dynamic && sl
+        ? compareText(sl.resolved, v.info, tr)
+        : compareText(b.compare, v.info, tr);
     if (!expected) continue;
-    if (!sl || !hasActual) {
-      if (b.failed && Math.abs(at - b.to) <= TIME_EPS) {
-        elevate('bad');
-        parts.push(tr('readout.expectNg', { expected, delta: '' }));
-      } else {
+    const atFailedEnd = b.failed && Math.abs(at - b.to) <= TIME_EPS;
+
+    if (!hasAvail) {
+      if (!sl || !hasActual) {
+        if (atFailedEnd) {
+          elevate('bad');
+          parts.push(tr('readout.expectNg', { expected, delta: '' }));
+        } else {
+          elevate('neutral');
+          parts.push(tr('readout.expectPending', { expected }));
+        }
+        continue;
+      }
+      const ok = sliceMatchesValue(sl, actual?.value);
+      if (ok) {
+        parts.push(tr('readout.expectOk', { expected }));
+      } else if (b.mode === 'once' && !b.failed) {
         elevate('neutral');
         parts.push(tr('readout.expectPending', { expected }));
+      } else {
+        elevate('bad');
+        let delta = '';
+        if (!sl.discrete) {
+          const d = numericSliceDelta(sl, actual?.value);
+          if (d !== null) {
+            const rounded = Number(d.toPrecision(6));
+            delta = `${rounded > 0 ? '+' : ''}${fmtNum(rounded)}`;
+          }
+        }
+        parts.push(tr('readout.expectNg', { expected, delta }));
       }
       continue;
     }
-    const ok = sliceMatchesValue(sl, actual?.value);
-    if (ok) {
-      parts.push(tr('readout.expectOk', { expected }));
-    } else if (b.mode === 'once' && !b.failed) {
-      elevate('neutral');
-      parts.push(tr('readout.expectPending', { expected }));
+
+    let valState: 'ok' | 'bad' | 'pending' = 'ok';
+    if (hasValCmp) {
+      if (!sl || !hasActual) {
+        valState = atFailedEnd ? 'bad' : 'pending';
+      } else if (sliceMatchesValue(sl, actual?.value)) {
+        valState = 'ok';
+      } else if (b.mode === 'once' && !b.failed) {
+        valState = 'pending';
+      } else {
+        valState = 'bad';
+      }
+    }
+
+    let availState: 'ok' | 'bad' | 'pending';
+    const availObs = availabilitySinceAt(
+      v.sampled?.availability,
+      at,
+      recordedTo,
+      v.availabilityGaps,
+    );
+    if (!availObs || availObs.state === null) {
+      availState = atFailedEnd ? 'bad' : 'pending';
+    } else if (availObs.state !== b.availability) {
+      availState = b.mode === 'once' && !b.failed ? 'pending' : 'bad';
+    } else if (hasValCmp) {
+      const sampleTime = latestSampleTimeAt(v, at);
+      if (sampleTime === null || sampleTime < availObs.atMs - TIME_EPS) {
+        availState = atFailedEnd ? 'bad' : 'pending';
+      } else {
+        availState = 'ok';
+      }
     } else {
+      availState = 'ok';
+    }
+
+    if (valState === 'bad' || availState === 'bad' || atFailedEnd) {
       elevate('bad');
       let delta = '';
-      if (!sl.discrete) {
+      if (hasValCmp && valState === 'bad' && sl && !sl.discrete && hasActual) {
         const d = numericSliceDelta(sl, actual?.value);
         if (d !== null) {
           const rounded = Number(d.toPrecision(6));
@@ -521,6 +598,11 @@ export function expectedAt(
         }
       }
       parts.push(tr('readout.expectNg', { expected, delta }));
+    } else if (valState === 'pending' || availState === 'pending') {
+      elevate('neutral');
+      parts.push(tr('readout.expectPending', { expected }));
+    } else {
+      parts.push(tr('readout.expectOk', { expected }));
     }
   }
   if (!parts.length) return null;

@@ -3,7 +3,6 @@ import {
   ANSWER_MS,
   alreadyRunning,
   commandEvent,
-  defaultRuntime,
   notRunning,
   pausedState,
   serverAllowed,
@@ -12,6 +11,7 @@ import {
   summary,
   timeEvent,
   useFrontHarness,
+  helloMsg,
 } from './testing/front-harness';
 
 describe('the front door: time operations', () => {
@@ -131,19 +131,11 @@ describe('the front door: time operations', () => {
 
     it('refuses a time command when there is no identified run', async () => {
       const rig = await open();
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       expect(rig.front.controls.get().step.ok).toBe(false);
       await expect(rig.front.time.step(10)).rejects.toMatchObject({
         code: 'not-running',
@@ -321,16 +313,7 @@ describe('the front door: time operations', () => {
       const rig = await open();
       // The start of a run: the launcher runs, its first state has not come yet
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: summary(),
-          allowed: serverAllowed(3, alreadyRunning),
-          replay: null,
-        },
+        helloMsg({ session: summary(), allowed: serverAllowed(3, alreadyRunning) }),
         { type: 'synced', run_id: '1', last_seq: 40 },
       );
       const notYet = {
@@ -346,19 +329,11 @@ describe('the front door: time operations', () => {
 
     it('refuses a second start while the first is on its way, and a start with the token refused', async () => {
       const rig = await open();
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       void rig.front.run.start(undefined, { file: 'sim.yaml' }).catch(() => undefined);
       await expect(rig.front.run.start(undefined, { file: 'sim.yaml' })).rejects.toMatchObject({
         code: 'busy',
@@ -369,19 +344,11 @@ describe('the front door: time operations', () => {
 
     it('refuses a start with a field it does not know, without sending', async () => {
       const rig = await open();
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       const misspelt = { scenaro: 'drive' } as unknown as Parameters<typeof rig.front.run.start>[0];
       await expect(rig.front.run.start(misspelt, { file: 'sim.yaml' })).rejects.toMatchObject({
         code: 'unknown-field',
@@ -533,16 +500,10 @@ describe('the front door: time operations', () => {
       seenOnStatus.length = 0;
       seenOnControls.length = 0;
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
+        helloMsg({
           session: summary({ phase: 'starting' }, 3),
           allowed: serverAllowed(4, alreadyRunning),
-          replay: null,
-          runtime: defaultRuntime,
-        },
+        }),
         { type: 'synced', run_id: '3', last_seq: null },
       );
       expect(rig.front.clock.get().sim_ms).toBeNull();

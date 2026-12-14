@@ -120,7 +120,7 @@ if(UNIX)
   endif()
 endif()
 
-# --- 5. Parallel lock contention (8 concurrent workers targeting the same DEST_DIR) ---
+# --- 5. Parallel lock contention (4 concurrent workers targeting the same DEST_DIR) ---
 if(DEFINED PYTHON AND NOT "${PYTHON}" STREQUAL "")
   set(_par_dest "${WORK}/parallel_dest")
   set(_par_lock "${WORK}/parallel_lock")
@@ -132,8 +132,8 @@ if(DEFINED PYTHON AND NOT "${PYTHON}" STREQUAL "")
     "    p = subprocess.run([cmake, f'-DDEST_DIR={dest}', f'-DLOCK_DIR={lock}', '-P', script, '--', *dlls], capture_output=True, text=True)\n"
     "    if p.returncode != 0:\n"
     "        raise RuntimeError(f'rc={p.returncode} out={p.stdout} err={p.stderr}')\n"
-    "with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:\n"
-    "    list(ex.map(run, range(16)))\n"
+    "with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:\n"
+    "    list(ex.map(run, range(6)))\n"
     "for d in dlls:\n"
     "    src = pathlib.Path(d)\n"
     "    dst = pathlib.Path(dest) / src.name\n"

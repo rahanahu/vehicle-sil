@@ -6,7 +6,17 @@ import { isHolding } from './session-state';
 import { FakeHttp } from './testing/fake-http';
 import { FakeSocket, FakeWebSockets } from './testing/fake-web-socket';
 import { alreadyRunning, defaultRuntime, serverAllowed } from './testing/front-harness';
-import { WebSocketExample, httpExamples, webSocketExamples } from './testing/protocol-examples';
+import { WebSocketExample, httpExample, webSocketExamples } from './testing/protocol-examples';
+import {
+  HOLDING_STATE,
+  createStreamDeliver,
+  makeOperationMsg,
+  makeValuesMsg,
+  makeVarDef,
+  makeVarHello,
+  makeVarSession,
+  makeVariablesSummary,
+} from './testing/variables-harness';
 import {
   HISTORY_MAX,
   HISTORY_TOTAL_MAX,
@@ -16,6 +26,7 @@ import {
   readOperation,
   readVariables,
 } from './variables';
+import { HistoryStore } from './variables-history';
 import { WatchRegistry } from './variables-watches';
 
 const ENGINE = { peer: 'Engine', name: 'engine.demand' };
@@ -36,130 +47,35 @@ function setup() {
   client.connect();
   const socket = () => sockets.sockets[sockets.sockets.length - 1];
   socket().open();
-  let nextStreamSeq = 1;
-  /** Delivers a notification from the server (waits until the batch is passed on). */
-  const deliver = async (...messages: unknown[]) => {
-    for (const message of messages) {
-      if (message && typeof message === 'object' && !('stream_seq' in message)) {
-        const t = (message as { type?: string }).type;
-        if (
-          t === 'hello' ||
-          t === 'runtime' ||
-          t === 'allowed' ||
-          t === 'event' ||
-          t === 'synced' ||
-          t === 'session' ||
-          t === 'variables' ||
-          t === 'operation' ||
-          t === 'availability'
-        ) {
-          socket().send({ ...(message as object), stream_seq: nextStreamSeq++ });
-          continue;
-        }
-      }
-      socket().send(message);
-    }
-    await vi.advanceTimersByTimeAsync(BATCH_MS);
-  };
+  const deliver = createStreamDeliver(socket);
   /** The watch and unwatch the client sent (authentication excluded). */
   const sent = (s: FakeSocket = socket()) =>
     s.sent.filter((m) => (m as { type: string }).type !== 'auth');
   return { client, sockets, socket, http, errors, deliver, sent };
 }
 
-/** The launcher's state of a run that waits before its first step (as the summary carries it). */
-const holdingState = {
-  seq: 5,
-  rev: 5,
-  phase: 'waiting',
-  paused: true,
-  holding: true,
-  speed: 'max',
-  pacing: 'not-paced',
-  stop: { requests: 0, by: null },
-  scenario: false,
-  allowed: {},
-  outside: [],
-};
-
-const summary = (id: string | number, variables?: unknown) => ({
-  id: String(id),
-  state: 'running',
-  launcher: {
-    mode: 'cold',
-    pid: 1,
-    running: true,
-    process_alive: true,
-    exit_code: null,
-    signal: null,
-    silent_s: null,
-  },
-  stop: 'none',
-  allowed: serverAllowed(1, alreadyRunning),
-  timeline_url: null,
-  intent: {},
-  ...(variables === undefined ? {} : { variables }),
-});
-const hello = (id: string | number | null, variables?: unknown) => ({
-  type: 'hello',
-  vehicle_sil_gui: 5,
-  version: '0.1.0',
-  instance: 'x',
-  runtime: defaultRuntime,
-  allowed: serverAllowed(1, alreadyRunning),
-  session: id === null ? null : summary(id, variables),
-  replay: null,
-});
-const ready = (operations: unknown[] = [], more: object = {}) => ({
-  state: 'ready',
-  reason: null,
-  peers: [
-    {
-      name: 'Engine',
-      connected: true,
-      variables: [
-        {
-          name: 'engine.demand',
-          type: 'real',
-          role: 'input',
-          writable: true,
-          builtin: false,
-          availability: 'active',
-          unit: '%',
-          min: 0,
-          max: 100,
-          step: null,
-          description: '',
-          enum: null,
-        },
-      ],
-    },
-  ],
-  peers_omitted: 0,
-  variables_omitted: 0,
-  operations,
-  operations_from_seq: 0,
-  ...more,
-});
-/** One entry of operations in a summary (an operation notification without type and session). */
+const holdingState = { ...HOLDING_STATE, allowed: {} };
+const summary = (id: string | number, variables?: unknown) =>
+  makeVarSession(id, variables === undefined ? {} : { variables });
+const hello = (id: string | number | null, variables?: unknown) =>
+  makeVarHello(id === null ? null : summary(id, variables));
+const ready = (operations: unknown[] = [], more: object = {}) =>
+  makeVariablesSummary(
+    [
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 })],
+      },
+    ],
+    'ready',
+    { operations, ...more },
+  );
 const listed = (seq: number, state: string, done: boolean) => {
   const sent = operation(seq, state, done);
   return { seq, state: sent.state, done: sent.done, peers: sent.peers };
 };
-const values = (
-  id: number,
-  simMs: number,
-  paused: boolean,
-  peers: Record<string, unknown>,
-  session: string | number = '1',
-) => ({
-  type: 'values',
-  watch_id: id,
-  run_id: String(session),
-  sim_ms: simMs,
-  paused,
-  peers,
-});
+const values = makeValuesMsg;
 const engine = (sampleMs: number, demand: unknown, speed?: unknown) => ({
   Engine: {
     sample_ms: sampleMs,
@@ -172,14 +88,7 @@ const operation = (
   done: boolean,
   peer: object = {},
   session: string | number = '1',
-) => ({
-  type: 'operation',
-  run_id: String(session),
-  seq,
-  state,
-  done,
-  peers: { Engine: { state, applied_at_ms: null, late: false, reason: null, ...peer } },
-});
+) => makeOperationMsg(seq, state, done, peer as Record<string, unknown>, session);
 
 describe('readOperation', () => {
   it('says which writes took effect, and null for what is absent or not a position', () => {
@@ -662,7 +571,7 @@ describe('variables', () => {
   it('rejects a write that was refused, not applied, or not answered, and says which', async () => {
     const { client, http, deliver } = setup();
     await deliver(hello(1, ready()));
-    const refusedExample = (await httpExamples()).find((e) => e.name === 'error-not-writable');
+    const refusedExample = httpExample('error-not-writable');
     const refused = client.variables.write({ Engine: { 'engine.speed': 900 } });
     http
       .expectOne('api/write')
@@ -907,7 +816,7 @@ describe('variables', () => {
 
   it('calls a run holding while it stands still before its first step, as the launcher says', async () => {
     const { client, http, deliver } = setup();
-    const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+    const app = httpExample('app').response;
     const loading = client.loadApp();
     http.expectOne('api/app').flush(app);
     await loading;
@@ -1084,32 +993,26 @@ describe('variables: what the review found', () => {
     expect(HISTORY_TOTAL_MAX).toBeGreaterThan(HISTORY_MAX);
   });
 
-  it('keeps fewer points than asked once the histories together are at their total', async () => {
-    const { client, deliver } = setup();
-    await deliver(hello(1, ready()));
-    // Full-size histories for 40 variables: 4 million points requested, but only up to the overall limit is taken
-    const refs = Array.from({ length: 40 }, (_, n) => ({ peer: 'Engine', name: `v${n}` }));
-    const watch = client.variables.watch(refs, { history: HISTORY_MAX });
-    const steps = HISTORY_MAX + 10;
-    const entry: Record<string, number> = {};
-    for (const ref of refs) entry[ref.name] = 0;
-    for (let step = 0; step < steps; step += 5000) {
-      const batch = [];
-      for (let n = step; n < Math.min(step + 5000, steps); n++) {
-        batch.push(values(1, n, false, { Engine: { sample_ms: n, values: entry } }));
-      }
-      await deliver(...batch);
+  it('keeps fewer points than asked once the histories together are at their total', () => {
+    // 1,000 variables each requesting HISTORY_MAX: exceeds HISTORY_TOTAL_MAX (2M) once buffers try to grow past 1,024 -> 2,048
+    const store = new HistoryStore();
+    const keys = Array.from({ length: 1000 }, (_, n) => `Engine\0v${n}`);
+    store.syncDemands(0, new Map(keys.map((k) => [k, HISTORY_MAX])));
+    const steps = 2100;
+    for (let n = 0; n < steps; n++) {
+      for (const key of keys) store.record(key, n, n);
     }
-    const sizes = refs.map((ref) => watch.history(ref).length);
+    const sizes = keys.map((key) => store.last(key, HISTORY_MAX).length);
     expect(sizes.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(HISTORY_TOTAL_MAX);
-    expect(Math.max(...sizes)).toBeLessThanOrEqual(HISTORY_MAX);
-    expect(Math.min(...sizes)).toBeGreaterThan(1000); // Every variable keeps its newest points
-    for (const ref of refs.slice(0, 3)) {
-      const points = watch.history(ref);
+    expect(Math.max(...sizes)).toBeLessThan(HISTORY_MAX);
+    expect(Math.min(...sizes)).toBeGreaterThanOrEqual(1024); // Every variable keeps its newest points
+    for (const key of keys.slice(0, 3)) {
+      const points = store.last(key, HISTORY_MAX);
       expect(points[points.length - 1]?.sampleMs).toBe(steps - 1);
     }
-    watch.close();
-  }, 60_000);
+    store.syncDemands(0, new Map());
+    expect(store.last(keys[0], HISTORY_MAX)).toEqual([]);
+  });
 
   it('widens a small history when a watch of everything asks for more, and takes odd sizes as none', async () => {
     const { client, deliver } = setup();
@@ -1161,7 +1064,7 @@ describe('variables: what the review found', () => {
 
   it('tells when the server refused a watch, and keeps to the period the server takes', async () => {
     const { client, http, deliver } = setup();
-    const app = (await httpExamples()).find((e) => e.name === 'app')?.response as {
+    const app = httpExample('app').response as {
       limits: Record<string, number>;
     };
     const loading = client.loadApp();
@@ -1194,7 +1097,7 @@ describe('variables: what the review found', () => {
 
   it('does not call a run that ended before its first step one that waits to be resumed', async () => {
     const { client, http, deliver } = setup();
-    const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+    const app = httpExample('app').response;
     const loading = client.loadApp();
     http.expectOne('api/app').flush(app);
     await loading;

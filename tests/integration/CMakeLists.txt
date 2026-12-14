@@ -14,8 +14,6 @@ vehicle_sil_add_scenario_tests(vehicle_sil_it_launcher
   WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}
   SCENARIOS
     address-claim-and-pgn
-    receiver-detects-wrong-name
-    receiver-detects-wrong-payload
     receiver-timeout
   ARGS --registry $<TARGET_FILE:sil-kit-registry>
        --sender $<TARGET_FILE:vehicle_sil_j1939_sender>

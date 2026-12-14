@@ -93,6 +93,17 @@ const char* compare_name(Compare op)
     return "eq";
 }
 
+const char* availability_name(control::Availability availability)
+{
+    switch (availability)
+    {
+    case control::Availability::Active: return "active";
+    case control::Availability::Inactive: return "inactive";
+    case control::Availability::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
 std::string value_text(const control::Value& value, const ScenarioVariable* variable)
 {
     if (const auto* b = std::get_if<bool>(&value))

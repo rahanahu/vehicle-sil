@@ -2,10 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { callStackFrames, lineFile, lineTitle, stepFile, stepTitle } from '../src/format.ts';
 import { setLanguage } from '../src/i18n.ts';
-import { findNodes, makeSeries, model, reference, withMockDom } from './support.mjs';
+import {
+  findNodes,
+  flush,
+  makeSeries,
+  makeStep,
+  model,
+  mount,
+  reference,
+  withMockDom,
+} from './support.mjs';
 
 test('provenance helpers resolve scenario case, step file/name/call_stack, and line file in EN and JA', () => {
-  const data = JSON.parse(JSON.stringify(reference('fails_beside')));
+  const data = reference('fails_beside');
   data.scenario.case = '上限直前';
   data.steps[1].file = 'templates/init.yaml';
   data.steps[1].name = '通信確立';
@@ -56,7 +65,7 @@ test('provenance helpers resolve scenario case, step file/name/call_stack, and l
 });
 
 test('provenance helpers guard empty or absent case, file, name, and call_stack', () => {
-  const data = JSON.parse(JSON.stringify(reference('fails_beside')));
+  const data = reference('fails_beside');
   data.scenario.case = '';
   data.steps[0].file = '';
   data.steps[0].name = '';
@@ -132,7 +141,7 @@ test('stepTitle, lineTitle, and callStackFrames handle line == null without "lin
 test('DOM rendering handles non-string step.file, line == null, lines[].file, and escapes XSS payloads', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
-    const tl = JSON.parse(JSON.stringify(reference('fails_beside')));
+    const tl = reference('fails_beside');
     tl.scenario.case = '<script>window.__xss=1</script>';
     tl.steps[0].file = 123;
     tl.steps[0].line = null;
@@ -154,7 +163,7 @@ test('DOM rendering handles non-string step.file, line == null, lines[].file, an
 
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const shadow = el._shadow;
     const summaryText = shadow.getElementById('summary').textContent;
@@ -179,7 +188,7 @@ test('DOM rendering handles non-string step.file, line == null, lines[].file, an
 test('element DOM escapes XSS in scenario.case facts, multiline step.name, and multi-frame call_stack with empty params', async () => {
   await withMockDom(async ({ Element }) => {
     const el = new Element();
-    const tl = JSON.parse(JSON.stringify(reference('fails_beside')));
+    const tl = reference('fails_beside');
     tl.scenario.case = '<b>case&xss</b><script>alert(1)</script>';
     tl.steps[0].name = 'Line1\n<img src=x onerror="alert(2)">';
     tl.steps[0].file = 'templates/inner.yaml';
@@ -193,7 +202,7 @@ test('element DOM escapes XSS in scenario.case facts, multiline step.name, and m
 
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const shadow = el._shadow;
     // No raw <script> or <img> elements were ever constructed in the shadow DOM (and innerHTML throws).
@@ -247,7 +256,7 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
         },
       ],
       steps: [
-        {
+        makeStep({
           index: 2,
           file: 'scenarios/templates/inner.yaml',
           line: 5,
@@ -275,7 +284,6 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
               params: { min_speed: 999 },
             },
           ],
-          lines: [],
           watch: {
             mode: 'at',
             from_ms: 20,
@@ -291,7 +299,7 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -310,10 +318,7 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
     };
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(Element, tl);
     const banner = el._shadow.querySelectorAll('[data-testid=failure]')[0];
     assert.ok(banner, 'failure banner should render');
     const bannerText = banner.textContent;

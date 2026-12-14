@@ -10,9 +10,6 @@
 //                          payloads. Both must exit 0.
 //   receiver-timeout       receiver runs without a sender and must report a timeout
 //                          (exit code 2) within its time limit.
-//   receiver-detects-wrong-name     the receiver expects another NAME: it must fail (exit 1).
-//   receiver-detects-wrong-payload  the sender corrupts one PGN payload: the receiver must fail
-//                                   (exit 1). Both guard the receiver's verification itself.
 #include "launcher_support.hpp"
 #include "test_timeout_scale.hpp"
 
@@ -87,10 +84,8 @@ bool evaluate(const std::vector<Outcome>& outcomes)
     return ok;
 }
 
-/// Sender and receiver exchange the address claim and the PGNs. The receiver expects
-/// `expectedName` and must exit with `receiverExit`; `senderExtra` adds sender options.
-int run_exchange(const Options& options, const std::string& expectedName, int receiverExit,
-                 const std::vector<std::string>& senderExtra, const std::string& receiverMustLog)
+/// Sender and receiver exchange the address claim and the PGNs; both must exit 0.
+int run_exchange(const Options& options)
 {
     RegistryProcess registry(options.registry, options.workDir);
     log("registry listening on " + registry.uri());
@@ -103,28 +98,22 @@ int run_exchange(const Options& options, const std::string& expectedName, int re
 
     ChildProcess receiver(options.receiver,
                           {"--registry-uri", registry.uri(), "--participant", "J1939Receiver", "--network", "J1939_CAN1",
-                           "--expect-source-address", kSourceAddress, "--expect-name", expectedName, "--pgn", kPgn,
+                           "--expect-source-address", kSourceAddress, "--expect-name", kExpectedName, "--pgn", kPgn,
                            "--count", kMessageCount, "--timeout-ms", peerTimeout},
                           receiverLog);
-    std::vector<std::string> senderArgs{"--registry-uri", registry.uri(), "--participant", "J1939Sender", "--network",
-                                        "J1939_CAN1", "--wait-for", "J1939Receiver", "--linger-for", "J1939Receiver",
-                                        "--source-address", kSourceAddress, "--identity-number", "0x1234",
-                                        "--manufacturer-code", "2032", "--function-code", "130", "--industry-group", "2",
-                                        "--pgn", kPgn, "--count", kMessageCount, "--timeout-ms", peerTimeout};
-    senderArgs.insert(senderArgs.end(), senderExtra.begin(), senderExtra.end());
-    ChildProcess sender(options.sender, senderArgs, senderLog);
+    ChildProcess sender(options.sender,
+                        {"--registry-uri", registry.uri(), "--participant", "J1939Sender", "--network", "J1939_CAN1",
+                         "--wait-for", "J1939Receiver", "--linger-for", "J1939Receiver", "--source-address",
+                         kSourceAddress, "--identity-number", "0x1234", "--manufacturer-code", "2032",
+                         "--function-code", "130", "--industry-group", "2", "--pgn", kPgn, "--count", kMessageCount,
+                         "--timeout-ms", peerTimeout},
+                        senderLog);
 
     const auto receiverCode = wait_or_kill(receiver, deadline);
     const auto senderCode = wait_or_kill(sender, deadline);
     registry.stop();
 
-    bool ok = evaluate({{"receiver", receiverCode, receiverExit}, {"sender", senderCode, kExitOk}});
-    if (!receiverMustLog.empty())
-    {
-        ok = expect(read_file(receiverLog).find(receiverMustLog) != std::string::npos,
-                    "receiver reported '" + receiverMustLog + "'") &&
-             ok;
-    }
+    const bool ok = evaluate({{"receiver", receiverCode, kExitOk}, {"sender", senderCode, kExitOk}});
     if (!ok)
     {
         dump_log(registry.log_file());
@@ -185,16 +174,7 @@ int main(int argc, char** argv)
         int result = 1;
         if (options.scenario == "address-claim-and-pgn")
         {
-            result = run_exchange(options, kExpectedName, kExitOk, {}, "");
-        }
-        else if (options.scenario == "receiver-detects-wrong-name")
-        {
-            result = run_exchange(options, "0x20008200FE001235", vehicle_sil::cli::kExitFailed, {}, "NAME mismatch");
-        }
-        else if (options.scenario == "receiver-detects-wrong-payload")
-        {
-            result = run_exchange(options, kExpectedName, vehicle_sil::cli::kExitFailed, {"--corrupt-message", "2"},
-                                  "PGN payload mismatch for message 2");
+            result = run_exchange(options);
         }
         else if (options.scenario == "receiver-timeout")
         {

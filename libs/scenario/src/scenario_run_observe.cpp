@@ -25,12 +25,20 @@ struct TakenSample
     std::shared_ptr<const control::Snapshot> sample;
 };
 
+enum class EventKind : std::uint8_t
+{
+    ValueSample = 0,
+    Availability = 1,
+    Disconnect = 2,
+};
+
 struct TakenEvent
 {
     SimTime time;
-    bool is_disconnect = false; ///< samples at time `t` are applied before disconnects at time `t`
+    EventKind kind = EventKind::ValueSample; ///< ValueSample -> Availability -> Disconnect at same `t`
     std::size_t participant = 0;
     std::shared_ptr<const control::Snapshot> sample{};
+    std::shared_ptr<const control::AvailabilitySnapshot> availability{};
 };
 
 bool taken_before(const TakenSample& a, const TakenSample& b) noexcept
@@ -44,9 +52,9 @@ bool taken_event_before(const TakenEvent& a, const TakenEvent& b) noexcept
     {
         return a.time < b.time;
     }
-    if (a.is_disconnect != b.is_disconnect)
+    if (a.kind != b.kind)
     {
-        return !a.is_disconnect && b.is_disconnect;
+        return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
     }
     return a.participant < b.participant;
 }
@@ -69,6 +77,19 @@ std::optional<control::Value> finite_value(const std::optional<control::Value>& 
 void ScenarioEngine::evaluate(Watch& watch, SimTime t)
 {
     const ScenarioStep& step = scenario_.steps[watch.step];
+    if (watch.until && !watch.hold)
+    {
+        const std::string impossible = unmet_not_reported(step);
+        if (!impossible.empty())
+        {
+            const std::size_t index = watch.step;
+            TimelineFailure failure = unmet_not_reported_values(step);
+            watch.step = run_.steps.size();
+            fail(index, t, "scenario-failed", "cannot be satisfied at " + ms_text(t) + " ms: " + impossible,
+                 std::move(failure), true);
+            return;
+        }
+    }
     const std::string unmetNow = unmet(step, watch.beside ? std::optional<SimTime>(watch.from) : std::nullopt);
     const bool ok = unmetNow.empty();
     if (!watch.until)
@@ -122,6 +143,11 @@ void ScenarioEngine::close(Watch& watch, SimTime t)
             return !variables_[v].disconnected_at && variables_[v].value.has_value() && variables_[v].value_time &&
                    *variables_[v].value_time >= watch.from;
         };
+        const auto step_seen_in_window = [&](std::size_t v) {
+            return !variables_[v].disconnected_at &&
+                   ((variables_[v].value_time && *variables_[v].value_time >= watch.from) ||
+                    (variables_[v].availability_time && *variables_[v].availability_time >= watch.from));
+        };
         std::vector<std::size_t> unseenVars;
         const auto note_unseen = [&](std::size_t v) {
             if (std::find(unseenVars.begin(), unseenVars.end(), v) == unseenVars.end())
@@ -133,11 +159,9 @@ void ScenarioEngine::close(Watch& watch, SimTime t)
         for (std::size_t c = 0; c < step.conditions.size(); ++c)
         {
             const ScenarioCondition& condition = step.conditions[c];
-            const bool lhsSeen = seen_in_window(condition.variable);
-            if (!lhsSeen)
-            {
-                note_unseen(condition.variable);
-            }
+            const Variable& lhs = variables_[condition.variable];
+            const bool lhsValSeen = seen_in_window(condition.variable);
+            const bool lhsStepSeen = step_seen_in_window(condition.variable);
             std::vector<std::size_t> rhsVars;
             bool anyRhsUnseen = false;
             for (const ScenarioComparison& comp : condition.all)
@@ -147,24 +171,96 @@ void ScenarioEngine::close(Watch& watch, SimTime t)
                     rhsVars.push_back(*comp.rhs_variable);
                     if (!seen_in_window(*comp.rhs_variable))
                     {
-                        note_unseen(*comp.rhs_variable);
                         anyRhsUnseen = true;
                     }
                 }
             }
-            if (!lhsSeen || anyRhsUnseen)
+            // Exclusive branches for conditions reaching window end U without immediate violation:
+            // 1. availability set && !step_seen_in_window(L) -> no_sample_in_window
+            // 2. availability set && !all.empty() && !has_sample_since(L, T) ->
+            //    no_value_since_availability if no value since availability_since_time, else missing value in window (reason=null)
+            // 3. value-only !lhsValSeen, or compound/value-only anyRhsUnseen -> missing value in window
+            if (condition.availability.has_value() && !lhsStepSeen)
             {
-                const Variable& lhs = variables_[condition.variable];
-                const std::optional<control::Value> lhsVal = lhsSeen ? finite_value(lhs.value) : std::nullopt;
+                note_unseen(condition.variable);
+                for (const std::size_t rhsIdx : rhsVars)
+                {
+                    if (!seen_in_window(rhsIdx))
+                    {
+                        note_unseen(rhsIdx);
+                    }
+                }
+                TimelineFailedCondition failed{c, std::nullopt, std::nullopt};
+                failed.expected_availability = condition.availability;
+                failed.availability_reason = AvailabilityReason::NoSampleInWindow;
+                for (const std::size_t rhsIdx : rhsVars)
+                {
+                    const bool rhsSeen = seen_in_window(rhsIdx);
+                    const Variable& rhs = variables_[rhsIdx];
+                    const std::optional<control::Value> rhsVal = rhsSeen ? finite_value(rhs.value) : std::nullopt;
+                    failed.compared.push_back(TimelineComparedValue{rhsIdx, rhsVal, rhsVal ? rhs.value_time : std::nullopt});
+                }
+                notSeen.conditions.push_back(std::move(failed));
+            }
+            else if (condition.availability.has_value() && !condition.all.empty() && !lhsValSeen)
+            {
+                note_unseen(condition.variable);
+                for (const std::size_t rhsIdx : rhsVars)
+                {
+                    if (!seen_in_window(rhsIdx))
+                    {
+                        note_unseen(rhsIdx);
+                    }
+                }
+                const bool simOk = lhs.value.has_value() && lhs.value_time && lhs.availability_since_time &&
+                                   *lhs.value_time >= *lhs.availability_since_time;
+                TimelineFailedCondition failed{c, std::nullopt, std::nullopt};
+                failed.expected_availability = condition.availability;
+                failed.actual_availability = lhs.observed_availability;
+                failed.availability_ms = lhs.availability_time;
+                failed.availability_since_ms = lhs.availability_since_time;
+                failed.availability_reason =
+                    simOk ? std::nullopt : std::optional<AvailabilityReason>(AvailabilityReason::NoValueSinceAvailability);
+                for (const std::size_t rhsIdx : rhsVars)
+                {
+                    const bool rhsSeen = seen_in_window(rhsIdx);
+                    const Variable& rhs = variables_[rhsIdx];
+                    const std::optional<control::Value> rhsVal = rhsSeen ? finite_value(rhs.value) : std::nullopt;
+                    failed.compared.push_back(TimelineComparedValue{rhsIdx, rhsVal, rhsVal ? rhs.value_time : std::nullopt});
+                }
+                notSeen.conditions.push_back(std::move(failed));
+            }
+            else if ((!condition.availability.has_value() && !lhsValSeen) || (!condition.all.empty() && anyRhsUnseen))
+            {
+                if (!lhsValSeen)
+                {
+                    note_unseen(condition.variable);
+                }
+                for (const std::size_t rhsIdx : rhsVars)
+                {
+                    if (!seen_in_window(rhsIdx))
+                    {
+                        note_unseen(rhsIdx);
+                    }
+                }
+                const std::optional<control::Value> lhsVal = lhsValSeen ? finite_value(lhs.value) : std::nullopt;
                 TimelineFailedCondition failed{
                     c,
                     lhsVal,
                     lhsVal ? lhs.value_time : std::nullopt,
                 };
+                if (condition.availability.has_value())
+                {
+                    failed.expected_availability = condition.availability;
+                    failed.actual_availability = lhs.observed_availability;
+                    failed.availability_ms = lhs.availability_time;
+                    failed.availability_since_ms = lhs.availability_since_time;
+                    failed.availability_reason = std::nullopt;
+                }
                 for (const std::size_t rhsIdx : rhsVars)
                 {
                     const bool rhsSeen = seen_in_window(rhsIdx);
-                    if (lhsSeen && rhsSeen)
+                    if (lhsValSeen && rhsSeen)
                     {
                         continue;
                     }
@@ -229,6 +325,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
     {
         if (i >= participants_read_.size() || !participants_read_[i])
         {
+            while (i < availabilities_.size() && !availabilities_[i].empty() && availabilities_[i].front()->time < p)
+            {
+                availabilities_[i].pop_front();
+            }
             while (i < disconnects_.size() && !disconnects_[i].empty() && disconnects_[i].front() < p)
             {
                 disconnects_[i].pop_front();
@@ -237,12 +337,20 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         }
         while (!samples_[i].empty() && samples_[i].front()->time < p)
         {
-            batch.push_back(TakenEvent{samples_[i].front()->time, false, i, std::move(samples_[i].front())});
+            batch.push_back(TakenEvent{samples_[i].front()->time, EventKind::ValueSample, i,
+                                       std::move(samples_[i].front()), {}});
             samples_[i].pop_front();
+        }
+        while (uses_availability_ && i < availabilities_.size() && !availabilities_[i].empty() &&
+               availabilities_[i].front()->time < p)
+        {
+            batch.push_back(TakenEvent{availabilities_[i].front()->time, EventKind::Availability, i, {},
+                                       std::move(availabilities_[i].front())});
+            availabilities_[i].pop_front();
         }
         while (i < disconnects_.size() && !disconnects_[i].empty() && disconnects_[i].front() < p)
         {
-            batch.push_back(TakenEvent{disconnects_[i].front(), true, i, {}});
+            batch.push_back(TakenEvent{disconnects_[i].front(), EventKind::Disconnect, i, {}, {}});
             disconnects_[i].pop_front();
         }
     }
@@ -329,16 +437,29 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
             for (; next < batch.size() && batch[next].time == t; ++next)
             {
                 const TakenEvent& taken = batch[next];
-                if (taken.is_disconnect)
+                if (taken.kind == EventKind::Disconnect)
                 {
                     for (std::size_t v = 0; v < variables_.size(); ++v)
                     {
                         Variable& variable = variables_[v];
-                        if (scenario_.variables[v].participant == taken.participant &&
-                            (!variable.value_time || *variable.value_time <= t))
+                        if (scenario_.variables[v].participant != taken.participant)
+                        {
+                            continue;
+                        }
+                        const bool clearValue = !variable.value_time || *variable.value_time <= t;
+                        const bool clearAvail = !variable.availability_time || *variable.availability_time <= t;
+                        if (clearValue && clearAvail)
                         {
                             variable.value.reset();
                             variable.value_time.reset();
+                            if (uses_availability_ && variable.observed_availability.has_value() && record_ != nullptr)
+                            {
+                                record_->availability(v, t, std::nullopt);
+                                last_seen_ = last_seen_ ? std::max(*last_seen_, t) : t;
+                            }
+                            variable.observed_availability.reset();
+                            variable.availability_time.reset();
+                            variable.availability_since_time.reset();
                             if (!variable.disconnected_at || t > *variable.disconnected_at)
                             {
                                 variable.disconnected_at = t;
@@ -347,7 +468,42 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                     }
                     continue;
                 }
-                last_seen_ = t;
+                if (taken.kind == EventKind::Availability)
+                {
+                    last_seen_ = last_seen_ ? std::max(*last_seen_, t) : t;
+                    const control::AvailabilitySnapshot& snap = *taken.availability;
+                    for (std::size_t v = 0; v < variables_.size(); ++v)
+                    {
+                        Variable& variable = variables_[v];
+                        if (scenario_.variables[v].participant == taken.participant && variable.availability_supported &&
+                            variable.index && *variable.index < snap.states.size())
+                        {
+                            const std::size_t idx = *variable.index;
+                            const control::Availability state = snap.states[idx];
+                            if (!variable.disconnected_at || t > *variable.disconnected_at)
+                            {
+                                variable.disconnected_at.reset();
+                                std::optional<SimTime> since =
+                                    idx < snap.since.size() ? snap.since[idx] : std::nullopt;
+                                if (!since)
+                                {
+                                    since = (!variable.observed_availability || *variable.observed_availability != state)
+                                                ? t
+                                                : variable.availability_since_time.value_or(t);
+                                }
+                                variable.observed_availability = state;
+                                variable.availability_time = t;
+                                variable.availability_since_time = since;
+                                if (record_ != nullptr)
+                                {
+                                    record_->availability(v, t, state);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                last_seen_ = last_seen_ ? std::max(*last_seen_, t) : t;
                 for (std::size_t v = 0; v < variables_.size(); ++v)
                 {
                     Variable& variable = variables_[v];
@@ -470,25 +626,41 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
     }
     if (phase_ == Phase::FailingTail)
     {
-        // Restore unconsumed batch samples (< p) to the front of each participant's deque
+        // Restore unconsumed batch events (< p) to the front of each participant's deque
         // in chronological order so observe_tail() drains them without loss.
         for (std::size_t idx = batch.size(); idx > next; --idx)
         {
             TakenEvent& item = batch[idx - 1];
-            if (!item.is_disconnect)
+            if (item.kind == EventKind::ValueSample)
             {
                 samples_[item.participant].push_front(std::move(item.sample));
+            }
+            else if (item.kind == EventKind::Availability)
+            {
+                availabilities_[item.participant].push_front(std::move(item.availability));
+            }
+            else
+            {
+                disconnects_[item.participant].push_front(item.time);
             }
         }
     }
     else if (phase_ == Phase::Over && record_ != nullptr && !record_closed_)
     {
-        // Taken out of samples_ above and not looked at: for the record, as finish() does.
+        // Taken out of samples_/availabilities_/disconnects_ above and not looked at: for the record, as finish() does.
         for (; next < batch.size(); ++next)
         {
-            if (!batch[next].is_disconnect)
+            if (batch[next].kind == EventKind::ValueSample)
             {
                 left_.emplace_back(batch[next].participant, std::move(batch[next].sample));
+            }
+            else if (batch[next].kind == EventKind::Availability && uses_availability_)
+            {
+                avail_left_.emplace_back(batch[next].participant, std::move(batch[next].availability));
+            }
+            else if (batch[next].kind == EventKind::Disconnect && uses_availability_)
+            {
+                disconnect_left_.emplace_back(batch[next].participant, batch[next].time);
             }
         }
     }

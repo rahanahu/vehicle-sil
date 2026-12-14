@@ -1,0 +1,41 @@
+# yaml-language-server: $schema=../../../schema/scenario.schema.json
+# Anti-pattern: demonstrates why BOTH (1) wait_until followed by immediate expect and
+# (2) expect with within_ms falsely PASS even when Receiver.receiver.buggy_first_cycle=true
+# publishes stale 90 degC on the first active cycle (810 ms) and 40 degC only at 820 ms.
+vehicle_sil_scenario: 2
+name: first cycle after recovery (anti-pattern false pass)
+params:
+  buggy_first_cycle: true
+steps:
+  - at_ms: 0
+    set:
+      Receiver.receiver.buggy_first_cycle: "${buggy_first_cycle}"
+      Sender.sender.oil_temp: 90
+  - at_ms: 100
+    expect: { Receiver.receiver.oil_temp: { availability: active, eq: 90 } }
+  - at_ms: 200
+    set: { Sender.ecu.connected: false }
+  - wait_until: { Receiver.receiver.oil_temp: { availability: inactive } }
+    timeout_ms: 300
+  - after_ms: 470
+    set: { Sender.sender.oil_temp: 40 }
+  - after_ms: 10
+    set: { Sender.ecu.connected: true }
+  # Anti-pattern 1: wait_until becomes true on the first active sample (t), but ends at
+  # P + time_step_ms (here +20 ms). Immediate expect checks that later step and misses the
+  # stale 90 degC at t.
+  - wait_until: { Receiver.receiver.oil_temp: { availability: active } }
+    timeout_ms: 300
+  - expect: { Receiver.receiver.oil_temp: 40 }
+  # Anti-pattern 2: within_ms only checks "eventually active and 55 degC", skipping the
+  # stale 40 degC on the first active cycle and passing one cycle later.
+  - after_ms: 100
+    set: { Sender.ecu.connected: false }
+  - wait_until: { Receiver.receiver.oil_temp: { availability: inactive } }
+    timeout_ms: 300
+  - after_ms: 200
+    set: { Sender.sender.oil_temp: 55 }
+  - after_ms: 10
+    set: { Sender.ecu.connected: true }
+  - expect: { Receiver.receiver.oil_temp: { availability: active, eq: 55 } }
+    within_ms: 300

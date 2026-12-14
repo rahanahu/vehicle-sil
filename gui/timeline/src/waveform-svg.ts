@@ -5,6 +5,7 @@ import type { PinCursorCallback } from './drawers.ts';
 import {
   callStackFrames,
   compareText,
+  conditionText,
   fmtMs,
   fmtNum,
   fmtValue,
@@ -42,6 +43,7 @@ import { statusClass } from './summary-tables.ts';
 import {
   BAND_HEIGHT,
   COMPACT_NUMBER_HEIGHT,
+  COMPARE_BAND_EXTRA,
   FAULT_ROW,
   KNOWN,
   LANE_NUMBER_HEIGHT,
@@ -215,10 +217,38 @@ export function commonBack(svg: SVGElement, m: TimelineModel, scale: Scale, heig
     s('rect', { class: 'unrecorded', x: 0, y: 0, width: scale.width, height }, svg);
 }
 
-export function commonFront(svg: SVGElement, m: TimelineModel, scale: Scale, height: number): void {
+export function commonFront(
+  svg: SVGElement,
+  m: TimelineModel,
+  scale: Scale,
+  height: number,
+  divergenceAt?: number | null,
+): void {
   if (m.failure && isNum(m.failure.at) && m.failure.at >= scale.t0 && m.failure.at <= scale.t1) {
     const x = scale.x(m.failure.at);
     s('line', { class: 'fail-line', x1: x, x2: x, y1: 0, y2: height }, svg);
+  }
+  if (
+    divergenceAt !== null &&
+    divergenceAt !== undefined &&
+    isNum(divergenceAt) &&
+    divergenceAt >= 0 &&
+    divergenceAt >= scale.t0 &&
+    divergenceAt <= scale.t1
+  ) {
+    const x = scale.x(divergenceAt);
+    s(
+      'line',
+      {
+        class: 'divergence-line',
+        'data-part': 'divergence-line',
+        x1: x,
+        x2: x,
+        y1: 0,
+        y2: height,
+      },
+      svg,
+    );
   }
 }
 
@@ -377,7 +407,7 @@ export function faultsLane(
       }
     });
   });
-  commonFront(svg, m, scale, height);
+  commonFront(svg, m, scale, height, c.options.divergenceAt);
   return lane;
 }
 
@@ -650,7 +680,7 @@ export function stepLane(
       tooltip(g, lines.join('\n'));
     }
   });
-  commonFront(svg, m, scale, height);
+  commonFront(svg, m, scale, height, c.options.divergenceAt);
   return lane;
 }
 
@@ -730,7 +760,7 @@ export function eventsLane(
       }
     });
   }
-  commonFront(svg, m, scale, height);
+  commonFront(svg, m, scale, height, c.options.divergenceAt);
   return lane;
 }
 
@@ -764,11 +794,79 @@ export function variableLane(
   onRedraw: () => void,
 ): HTMLElement {
   const kind = laneKind(v);
+  const cm = c.state.compareModel;
+  const rawCompareV = cm?.byName.get(v.name) ?? null;
+  const compareKind = rawCompareV ? laneKind(rawCompareV) : null;
+  const compareV =
+    rawCompareV && compareKind !== null && (kind === 'number') === (compareKind === 'number')
+      ? rawCompareV
+      : null;
   const both = Boolean(v.written && v.sampled);
   const strip = v.lines.length ? STRIP_HEIGHT : 0;
-  const bandCount = both ? 2 : 1;
   const numberHeight = c.options.compact ? COMPACT_NUMBER_HEIGHT : LANE_NUMBER_HEIGHT;
-  const plotH = kind === 'number' ? numberHeight : BAND_HEIGHT * bandCount + 8;
+  const compareWrittenEnd =
+    cm && compareV?.written
+      ? (cm.recordedTo ??
+        (compareV.written.t.length ? compareV.written.t[compareV.written.t.length - 1] : null))
+      : null;
+  const compareSampledEnd =
+    cm && compareV?.sampled
+      ? isNum(compareV.sampled.lastMs) && isNum(cm.recordedTo)
+        ? Math.min(compareV.sampled.lastMs, cm.recordedTo)
+        : (compareV.sampled.lastMs ?? cm.recordedTo)
+      : null;
+  const discreteBands: {
+    cls: 'sent' | 'seen';
+    series: SeriesModel | null;
+    end: number | null;
+    gap: SeriesGap | undefined;
+    compareSeries: SeriesModel | null;
+    compareEnd: number | null;
+    compareGap: SeriesGap | undefined;
+    slotHeight: number;
+  }[] = [];
+  if (kind !== 'number') {
+    if (v.written || compareV?.written) {
+      const hasPrimary = Boolean(v.written);
+      const hasCompare = Boolean(compareV?.written);
+      discreteBands.push({
+        cls: 'sent',
+        series: v.written,
+        end:
+          m.recordedTo ??
+          (v.written && v.written.t.length ? v.written.t[v.written.t.length - 1] : null),
+        gap: v.gaps.written,
+        compareSeries: compareV?.written ?? null,
+        compareEnd: compareWrittenEnd,
+        compareGap: compareV?.gaps.written,
+        slotHeight: hasPrimary
+          ? BAND_HEIGHT + (hasCompare ? COMPARE_BAND_EXTRA : 0)
+          : COMPARE_BAND_EXTRA + 4,
+      });
+    }
+    if (v.sampled || compareV?.sampled) {
+      const hasPrimary = Boolean(v.sampled);
+      const hasCompare = Boolean(compareV?.sampled);
+      discreteBands.push({
+        cls: 'seen',
+        series: v.sampled,
+        end: v.sampled ? (v.sampled.lastMs ?? m.recordedTo) : null,
+        gap: v.gaps.sampled,
+        compareSeries: compareV?.sampled ?? null,
+        compareEnd: compareSampledEnd,
+        compareGap: compareV?.gaps.sampled,
+        slotHeight: hasPrimary
+          ? BAND_HEIGHT + (hasCompare ? COMPARE_BAND_EXTRA : 0)
+          : COMPARE_BAND_EXTRA + 4,
+      });
+    }
+  }
+  const plotH =
+    kind === 'number'
+      ? numberHeight
+      : (discreteBands.length
+          ? discreteBands.reduce((acc, b) => acc + b.slotHeight, 0)
+          : BAND_HEIGHT) + 8;
   const height = strip + plotH;
   const info = v.info;
   const range =
@@ -784,7 +882,7 @@ export function variableLane(
   ]
     .filter(Boolean)
     .join(' · ');
-  const fit = defaultFit(v) !== c.state.fit.has(v.name);
+  const fit = defaultFit(v, compareV) !== c.state.fit.has(v.name);
   const labels = c.options.labels;
   const label =
     labels &&
@@ -802,7 +900,7 @@ export function variableLane(
       writtenStates.add(pointState(v.written, i));
     if (keptValue(v.written, writtenEnd)) writtenStates.add('held');
   }
-  const [fitLo, fitHi] = kind === 'number' ? laneRange(v, true) : [0, 1];
+  const [fitLo, fitHi] = kind === 'number' ? laneRange(v, true, compareV) : [0, 1];
   const fitLabels = axisLabels(info.type, fitLo, fitHi);
   const split = splitVariableName(v.name);
   const varNameEl = split
@@ -879,6 +977,9 @@ export function variableLane(
       writtenStates.has('held') ? h('span', { class: 'key held' }, c.t('legend.held')) : null,
       v.written && v.written.base ? h('span', { class: 'key base' }, c.t('legend.base')) : null,
       v.bands.length ? h('span', { class: 'key expect' }, c.t('legend.expect')) : null,
+      compareV && (compareV.written || compareV.sampled)
+        ? h('span', { class: 'key ghost' }, c.t('legend.baseline'))
+        : null,
       kind === 'number' && isNum(info.min) && isNum(info.max)
         ? h('button', {
             type: 'button',
@@ -946,7 +1047,7 @@ export function variableLane(
   }
   const sampledEnd = v.sampled ? (v.sampled.lastMs ?? m.recordedTo) : null;
   if (kind === 'number') {
-    const [lo, hi] = laneRange(v, fit);
+    const [lo, hi] = laneRange(v, fit, compareV);
     const y = (val: number) => area.y1 - ((val - lo) / (hi - lo || 1)) * (area.y1 - area.y0);
     const yOfMark = (val: ScalarValue) =>
       isNum(val) ? y(Math.min(hi, Math.max(lo, val))) : (area.y0 + area.y1) / 2;
@@ -969,6 +1070,30 @@ export function variableLane(
     }
     const ngBadgeBoxes = collectNgBadgeBoxes(c, v, scale, yOfMark, area, m);
     drawBandsNumber(c, svg, v, scale, y, area, lo, hi, rangeBoxes, ngBadgeBoxes);
+    if (cm && compareV?.sampled) {
+      drawGhostNumberSeries(
+        svg,
+        compareV.sampled,
+        compareSampledEnd,
+        compareV.gaps.sampled,
+        cm.recordedTo,
+        scale,
+        y,
+        'seen',
+      );
+    }
+    if (cm && compareV?.written) {
+      drawGhostNumberSeries(
+        svg,
+        compareV.written,
+        compareWrittenEnd,
+        compareV.gaps.written,
+        cm.recordedTo,
+        scale,
+        y,
+        'sent',
+      );
+    }
     if (v.sampled)
       drawNumberSeries(
         c,
@@ -985,9 +1110,6 @@ export function variableLane(
     }
     drawMarks(c, svg, v, scale, yOfMark, area, m);
   } else {
-    const bands: [string, SeriesModel, number | null, SeriesGap | undefined][] = [];
-    if (v.written) bands.push(['sent', v.written, writtenEnd, v.gaps.written]);
-    if (v.sampled) bands.push(['seen', v.sampled, sampledEnd, v.gaps.sampled]);
     // A write of the failed step has its mark with its words; its band does not say them again.
     const marked = new Set(v.marks.filter((mk) => mk.kind === 'write').map((mk) => mk.at));
     const condMarked = new Set(
@@ -1005,30 +1127,56 @@ export function variableLane(
         return { x0: mx - 7, y0: my - 7, x1: mx + 7, y1: my + 7 };
       });
     const discreteReservedBoxes: LabelBox[] = [...ngBadgeBoxes, ...markCircleBoxes];
-    bands.forEach(([cls, series, end, gap], i) => {
-      const y0 = area.y0 + i * BAND_HEIGHT;
-      drawStateBand(
-        c,
-        svg,
-        mergeEqual(holdSegments(series, end, gap)),
-        scale,
-        y0,
-        BAND_HEIGHT - 4,
-        cls,
-        kind,
-        info,
-        cls === 'sent' ? marked : new Set(),
-        condMarked,
-        discreteReservedBoxes,
-      );
-    });
+    const ghostDiscreteKind: 'bool' | 'enum' =
+      compareKind === 'bool' || compareKind === 'enum' ? compareKind : kind;
+    let curY = area.y0;
+    for (const band of discreteBands) {
+      const primaryH = BAND_HEIGHT - 4;
+      if (band.series) {
+        drawStateBand(
+          c,
+          svg,
+          mergeEqual(holdSegments(band.series, band.end, band.gap)),
+          scale,
+          curY,
+          primaryH,
+          band.cls,
+          kind,
+          info,
+          band.cls === 'sent' ? marked : new Set(),
+          condMarked,
+          discreteReservedBoxes,
+        );
+      }
+      if (cm && band.compareSeries) {
+        const ghostY = band.series ? curY + primaryH + 1 : curY;
+        drawGhostStateStrip(
+          svg,
+          band.compareSeries,
+          band.compareEnd,
+          band.compareGap,
+          cm.recordedTo,
+          scale,
+          ghostY,
+          5,
+          band.cls,
+          ghostDiscreteKind,
+        );
+      }
+      curY += band.slotHeight;
+    }
     drawBandsState(c, svg, v, scale, area, info, discreteReservedBoxes);
     drawMarks(c, svg, v, scale, yOfMark, area, m);
   }
-  if (!v.written && !v.sampled && !v.notes.length) {
+  if (
+    !v.written &&
+    !v.sampled &&
+    !(compareV && (compareV.written || compareV.sampled)) &&
+    !v.notes.length
+  ) {
     s('text', { class: 'empty-label', x: 6, y: height / 2 + 4, text: c.t('lane.noValues') }, svg);
   }
-  commonFront(svg, m, scale, height);
+  commonFront(svg, m, scale, height, c.options.divergenceAt);
   return lane;
 }
 
@@ -1078,6 +1226,113 @@ const STATE_TITLES: Record<string, string> = {
   'not-known': 'state.notKnown',
   held: 'state.held',
 };
+
+function clippedCompareSegments(
+  series: SeriesModel,
+  end: number | null,
+  gap: SeriesGap | undefined,
+  recordedTo: number | null,
+): HoldSegment[] {
+  const segs = holdSegments(series, end, gap);
+  const out: HoldSegment[] = [];
+  for (const seg of segs) {
+    if (seg.state === 'held') continue;
+    if (isNum(recordedTo)) {
+      if (seg.from > recordedTo) continue;
+      if (seg.to > recordedTo) {
+        out.push({ ...seg, to: recordedTo });
+        continue;
+      }
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
+function drawGhostNumberSeries(
+  svg: SVGElement,
+  series: SeriesModel,
+  end: number | null,
+  gap: SeriesGap | undefined,
+  recordedTo: number | null,
+  scale: Scale,
+  y: (val: number) => number,
+  cls: 'sent' | 'seen',
+): void {
+  const shown = decimate(clippedCompareSegments(series, end, gap, recordedTo), scale);
+  const parts: string[] = [];
+  let prev: { x: number; y: number; to: number } | null = null;
+  for (const seg of shown) {
+    if (!isNum(seg.v) || (gap && seg.from >= gap.from && seg.from < gap.before)) {
+      prev = null;
+      continue;
+    }
+    const x0 = scale.x(seg.from);
+    const x1 = scale.x(seg.to);
+    let d = '';
+    if (prev && Math.abs(prev.to - seg.from) <= 1e-9 && Math.abs(prev.x - x0) < 0.5) {
+      d += `M${x0} ${prev.y}L${x0} ${y(seg.v)}`;
+    }
+    if (seg.min !== seg.max && isNum(seg.min) && isNum(seg.max)) {
+      d += `M${x0} ${y(seg.min)}L${x0} ${y(seg.max)}`;
+    }
+    d += `M${x0} ${y(seg.v)}L${Math.max(x1, x0 + 0.5)} ${y(seg.v)}`;
+    parts.push(d);
+    prev = seg.state === 'alone' ? null : { x: x1, y: y(seg.v), to: seg.to };
+  }
+  if (parts.length) {
+    s(
+      'path',
+      {
+        class: `ghost-line ghost-${cls}`,
+        d: parts.join(''),
+        'stroke-dasharray': '4 3',
+        'pointer-events': 'none',
+        'aria-hidden': 'true',
+      },
+      svg,
+    );
+  }
+}
+
+function drawGhostStateStrip(
+  svg: SVGElement,
+  series: SeriesModel,
+  end: number | null,
+  gap: SeriesGap | undefined,
+  recordedTo: number | null,
+  scale: Scale,
+  y: number,
+  height: number,
+  cls: 'sent' | 'seen',
+  kind: 'bool' | 'enum',
+): void {
+  const segs = decimate(mergeEqual(clippedCompareSegments(series, end, gap, recordedTo)), scale);
+  for (const seg of segs) {
+    if (seg.v === undefined || (gap && seg.from >= gap.from && seg.from < gap.before)) continue;
+    const x0 = Math.max(-1, scale.x(seg.from));
+    const x1 = Math.min(scale.width + 1, scale.x(seg.to));
+    const w = Math.max(seg.to === seg.from || unapplied(seg.state) ? 3 : 0.5, x1 - x0);
+    let fillCls: string;
+    if (seg.v === null) fillCls = 'null';
+    else if (seg.min !== seg.max) fillCls = 'mixed';
+    else if (kind === 'bool') fillCls = seg.v ? 'true' : 'false';
+    else fillCls = `e${Math.abs(Number(seg.v)) % 3}`;
+    s(
+      'rect',
+      {
+        class: `state ghost-state ghost-${cls} v-${fillCls}`,
+        x: x0,
+        y,
+        width: w,
+        height,
+        'pointer-events': 'none',
+        'aria-hidden': 'true',
+      },
+      svg,
+    );
+  }
+}
 
 function drawNumberSeries(
   c: TimelineContext,
@@ -1304,7 +1559,7 @@ function bandTitle(c: TimelineContext, b: WatchBand, info: RawVariable): string 
   return c.t('band.title', {
     step: b.step,
     mode: b.mode,
-    compare: compareText(b.compare, info, c.t),
+    compare: conditionText(b.compare, b.availability, info, c.t),
     range,
     limit,
     result,
@@ -1468,7 +1723,7 @@ function drawBandsNumber(
         (mk) =>
           mk.kind === 'condition' && isNum(mk.at) && mk.at >= b.from - 1e-6 && mk.at <= b.to + 1e-6,
       );
-    const compareStr = compareText(b.compare, v.info, c.t);
+    const compareStr = conditionText(b.compare, b.availability, v.info, c.t);
     if (!coveredByNgBadge && compareStr && visX1 > 0 && visX0 < scale.width) {
       const fullLabel = c.t('band.expect', { compare: compareStr });
       const maxLabelPx = Math.max(48, Math.min(220, scale.width - 16));
@@ -1564,7 +1819,9 @@ function drawBandsState(
       );
       const visX0 = Math.max(0, x0);
       const visX1 = Math.min(scale.width, x1);
-      const textVal = c.t('band.expect', { compare: compareText(b.compare, info, c.t) });
+      const textVal = c.t('band.expect', {
+        compare: conditionText(b.compare, b.availability, info, c.t),
+      });
       const textW = estimateTextWidth(textVal);
       if (visX1 - visX0 > textW + 6) {
         const lx = placeDiscreteLabelX(visX0, visX1, textW, area.y1 - 12, area.y1 + 2, placedBoxes);
@@ -1651,10 +1908,10 @@ function expectedForConditionMark(
   if (failedBand) {
     const sl = activeBandSlice(failedBand, at);
     if (failedBand.dynamic && sl) {
-      const resolved = compareText(sl.resolved, v.info, c.t);
+      const resolved = conditionText(sl.resolved, failedBand.availability, v.info, c.t);
       if (resolved) return resolved;
     }
-    const raw = compareText(failedBand.compare, v.info, c.t);
+    const raw = conditionText(failedBand.compare, failedBand.availability, v.info, c.t);
     if (raw) return raw;
   }
   const fConds = m?.failure?.conditions;
@@ -1663,7 +1920,7 @@ function expectedForConditionMark(
       fConds.find(
         (fc) =>
           fc.variable === v.name &&
-          (fc.sampleMs ?? m?.failure?.at) === at &&
+          (fc.sampleMs ?? fc.availabilityMs ?? m?.failure?.at) === at &&
           fc.value === value &&
           fc.compare,
       ) ?? fConds.find((fc) => fc.variable === v.name && fc.compare);

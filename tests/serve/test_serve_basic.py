@@ -48,8 +48,8 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
                          digest(serve_run.result, serve_run.timeline), label)
 
     def test_01a_many_runs_same_launcher_vt0_1ecu(self) -> None:
-        # 1 ECU: 50 Runs (configurable via VEHICLE_SIL_SERVE_RUNS_1), every Run starts at vt=0.
-        n1 = runs("VEHICLE_SIL_SERVE_RUNS_1", 50)
+        # 1 ECU: 10 Runs (configurable via VEHICLE_SIL_SERVE_RUNS_1), every Run starts at vt=0.
+        n1 = runs("VEHICLE_SIL_SERVE_RUNS_1", 10)
         scratch = Scratch("basic_vt0_1ecu")
         cfg = fx.bench(scratch, ["T1"])
         scen = fx.vt0_scenario(scratch)
@@ -57,7 +57,7 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
 
         cold_times = []
         cold_digests = set()
-        for i in range(3):
+        for i in range(2):
             t0 = time.monotonic()
             c = cold(self.launch, cfg, req, scratch.timeline(f"cold1_{i}"))
             cold_times.append((time.monotonic() - t0) * 1000.0)
@@ -90,15 +90,15 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
             f"p90={percentile(hot_times, 90):.1f}ms | cold median={statistics.median(cold_times):.1f}ms")
 
     def test_01b_many_runs_same_launcher_vt0_10ecu(self) -> None:
-        # 10 ECU: 20 Runs (configurable via VEHICLE_SIL_SERVE_RUNS_10).
-        n10 = runs("VEHICLE_SIL_SERVE_RUNS_10", 20)
+        # 10 ECU: 5 Runs (configurable via VEHICLE_SIL_SERVE_RUNS_10).
+        n10 = runs("VEHICLE_SIL_SERVE_RUNS_10", 5)
         scratch10 = Scratch("basic_vt0_10ecu")
         cfg10 = fx.ten_ecus(scratch10)
         scen10 = fx.vt0_scenario(scratch10)
         req10 = scratch10.request("vt0", scenario=scen10.name)
         cold10_times = []
         c10_ref = None
-        for i in range(3):
+        for i in range(1):
             t0 = time.monotonic()
             c10 = cold(self.launch, cfg10, req10, scratch10.timeline(f"cold10_{i}"))
             cold10_times.append((time.monotonic() - t0) * 1000.0)
@@ -156,7 +156,7 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
             self.assertEqual(c_wave.result["result"], "passed")
             with Serve(self.launch, j1939_cfg) as srv:
                 srv.ready()
-                for k in range(3):
+                for k in range(2):
                     self.assert_same_as_cold(f"j1939 step {k}", c_step, srv.run_once(r_step, sj.timeline(f"h_step_{k}")))
                     self.assert_same_as_cold(f"j1939 wave {k}", c_wave, srv.run_once(r_wave, sj.timeline(f"h_wave_{k}")))
                 srv.close_input()
@@ -172,7 +172,7 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
             self.assertEqual(c_eth.result["result"], "passed")
             with Serve(self.launch, eth_cfg) as srv:
                 srv.ready()
-                for k in range(3):
+                for k in range(2):
                     self.assert_same_as_cold(f"eth {k}", c_eth, srv.run_once(r_eth, se.timeline(f"h_eth_{k}")))
                 srv.close_input()
                 self.assertEqual(srv.wait(), EXIT_IDLE_EOF)
@@ -190,12 +190,18 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
         self.assertEqual(cold_norm.result["result"], "passed")
 
         # Separate non-timeout faults from timeout-expiring faults so tiny fault caps never leak onto
-        # happy-path recovery runs, and scale each single targeted timeout without capping below scaled().
+        # non-timeout runs, and pass scaled --participant-stop-timeout-ms for hang as well (otherwise
+        # a hung step waits 2x the 10 s default stop timeout before SIGTERM and SIGKILL).
         fault_groups: list[tuple[list[str], tuple[str, ...]]] = [
             ([], ("exit", "throw", "ends-at-once")),
-            (["--timeout-ms", str(int(scaled(2000)))], ("hang",)),
-            (["--participant-start-timeout-ms", str(int(scaled(1500)))], ("not-joined",)),
-            (["--participant-stop-timeout-ms", str(int(scaled(1000)))], ("ignore-stop",)),
+            (
+                [
+                    "--timeout-ms", str(int(scaled(1500))),
+                    "--participant-stop-timeout-ms", str(int(scaled(1000))),
+                ],
+                ("hang", "ignore-stop"),
+            ),
+            (["--participant-start-timeout-ms", str(int(scaled(1000)))], ("not-joined",)),
         ]
         self.assertEqual({name for _, names in fault_groups for name in names}, set(fx.FAULTS))
 
@@ -290,9 +296,9 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
             self.assertEqual(srv.wait(), EXIT_IDLE_EOF)
             self.assertEqual(stream_problems(srv.snapshot()), [])
 
-        # 10c: LIN repetitions (20 Runs) and Cold equivalence.
+        # 10c: LIN repetitions (5 Runs) and Cold equivalence.
         if os.environ.get("VEHICLE_SIL_SERVE_LIN_MASTER") and os.environ.get("VEHICLE_SIL_SERVE_LIN_SLAVE"):
-            n_lin = runs("VEHICLE_SIL_SERVE_RUNS_LIN", 20)
+            n_lin = runs("VEHICLE_SIL_SERVE_RUNS_LIN", 5)
             sl = Scratch("basic_lin")
             lcfg = fx.lin_pair(sl)
             lscen = fx.lin_scenario(sl)

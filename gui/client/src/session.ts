@@ -4,6 +4,7 @@ import {
   LauncherEvent,
   PROTOCOL_VERSION,
   ProtocolError,
+  RetainedTimelineSummary,
   RuntimeStatus,
   ServerAllowed,
   ServerMessage,
@@ -77,6 +78,8 @@ export interface ClientSession {
   readonly allowed: Readable<ServerAllowed | null>;
   /** Persistent launcher status reported on hello and runtime notifications. */
   readonly runtime: Readable<RuntimeStatus | null>;
+  /** Retained timelines currently held by the GUI server (oldest first; empty until received). */
+  readonly timelines: Readable<readonly RetainedTimelineSummary[]>;
   /** When an event was last applied (Date.now()). The starting point for advancing elapsed time with the clock. */
   readonly lastEventAt: Readable<number>;
   /**
@@ -123,6 +126,50 @@ export interface ClientSession {
  * - Requests to the connection (disconnect after a refusal, restart) are made before subscribers are notified (so
  *   they happen even if a subscriber throws).
  */
+function sameTimelineParams(
+  left: Record<string, string | number | boolean> | null,
+  right: Record<string, string | number | boolean> | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(
+    (k) => Object.prototype.hasOwnProperty.call(right, k) && Object.is(left[k], right[k]),
+  );
+}
+
+function sameTimelines(
+  left: readonly RetainedTimelineSummary[],
+  right: readonly RetainedTimelineSummary[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i];
+    const b = right[i];
+    if (
+      a.run_id !== b.run_id ||
+      a.timeline_url !== b.timeline_url ||
+      a.file !== b.file ||
+      a.variant !== b.variant ||
+      a.scenario !== b.scenario ||
+      a.scenario_name !== b.scenario_name ||
+      a.case !== b.case ||
+      a.status !== b.status ||
+      a.started_at !== b.started_at ||
+      a.ended_at !== b.ended_at ||
+      a.ended_sim_ms !== b.ended_sim_ms ||
+      a.has_can_log !== b.has_can_log ||
+      !sameTimelineParams(a.params, b.params)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class SessionFeed implements ClientSession {
   private readonly rawListeners = new Set<
     (batch: readonly unknown[], current: () => boolean) => void
@@ -136,6 +183,7 @@ export class SessionFeed implements ClientSession {
   private readonly readyValue: Writable<boolean>;
   private readonly allowedValue: Writable<ServerAllowed | null>;
   private readonly runtimeValue: Writable<RuntimeStatus | null>;
+  private readonly timelinesValue: Writable<readonly RetainedTimelineSummary[]>;
   private readonly receivedAt: Writable<number>;
   private readonly noticeList: Writable<readonly Notice[]>;
   private readonly rejectedValue: Writable<boolean>;
@@ -148,6 +196,7 @@ export class SessionFeed implements ClientSession {
   readonly ready: Readable<boolean>;
   readonly allowed: Readable<ServerAllowed | null>;
   readonly runtime: Readable<RuntimeStatus | null>;
+  readonly timelines: Readable<readonly RetainedTimelineSummary[]>;
   readonly lastEventAt: Readable<number>;
   readonly notices: Readable<readonly Notice[]>;
   readonly rejected: Readable<boolean>;
@@ -178,6 +227,12 @@ export class SessionFeed implements ClientSession {
     this.allowed = this.allowedValue.readonly();
     this.runtimeValue = new Writable<RuntimeStatus | null>(null, Object.is, onError);
     this.runtime = this.runtimeValue.readonly();
+    this.timelinesValue = new Writable<readonly RetainedTimelineSummary[]>(
+      [],
+      sameTimelines,
+      onError,
+    );
+    this.timelines = this.timelinesValue.readonly();
     this.receivedAt = new Writable<number>(0, Object.is, onError);
     this.noticeList = new Writable<readonly Notice[]>([], Object.is, onError);
     this.rejectedValue = new Writable<boolean>(false, Object.is, onError);
@@ -345,6 +400,7 @@ export class SessionFeed implements ClientSession {
     let syncReset = false;
     let allowedNow = this.allowedValue.get();
     let runtimeNow = this.runtimeValue.get();
+    let timelinesNow = this.timelinesValue.get();
     const takeAllowed = (incoming: ServerAllowed | null | undefined) => {
       if (incoming) {
         allowedNow = incoming;
@@ -389,6 +445,7 @@ export class SessionFeed implements ClientSession {
           streamSeq = message.stream_seq;
           takeAllowed(message.allowed);
           runtimeNow = message.runtime;
+          timelinesNow = message.timelines ?? [];
           const prevId = session?.id ?? null;
           const switchedInstance = instance !== null && instance !== message.instance;
           instance = message.instance;
@@ -444,6 +501,9 @@ export class SessionFeed implements ClientSession {
         case 'session': {
           const prevId = session?.id ?? null;
           takeAllowed(message.session.allowed);
+          if (message.timelines !== undefined) {
+            timelinesNow = message.timelines;
+          }
           session =
             session?.id === message.session.id
               ? applySummary(session, message.session)
@@ -551,6 +611,7 @@ export class SessionFeed implements ClientSession {
     const instanceChanged =
       instance !== null && beforeInstance !== null && instance !== beforeInstance;
     const committed = runInBatch(() => {
+      const notifyTimelines = this.timelinesValue.setDeferred(timelinesNow);
       const notifySession = this.current.setDeferred(session);
       const notifyAllowed = this.allowedValue.setDeferred(allowedNow);
       const notifyRuntime = this.runtimeValue.setDeferred(runtimeNow);
@@ -573,6 +634,7 @@ export class SessionFeed implements ClientSession {
           ? selectedRaw.slice(lastSwitchRawIndex)
           : selectedRaw;
       const notifyBatchStage = this.hooks?.stageBatch?.(rawToDeliver, sessionId);
+      notifyTimelines();
       notifySession();
       notifyAllowed();
       notifyRuntime();

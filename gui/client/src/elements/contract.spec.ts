@@ -1,3 +1,4 @@
+import { settle } from '../testing/elements-harness';
 import type { VehicleSilTimelineContract } from '../../../timeline/vehicle-sil-timeline';
 import { fakeFront, viewOf } from './fake-front';
 import './index';
@@ -7,8 +8,6 @@ import type {
   WriteOutcome,
   WriteQueuedInfo,
 } from './index';
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const toCamel = (attr: string): string =>
   attr.replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
@@ -166,13 +165,17 @@ const _writableTimeline = (
 ) => {
   el.src = p.src;
   el.fileName = p.fileName;
+  el.compareSrc = p.compareSrc;
+  el.compareFileName = p.compareFileName;
   el.data = p.data;
+  el.compareData = p.compareData;
   el.token = p.token;
   el.headers = p.headers;
   el.cursor = p.cursor;
   el.step = p.step;
   el.from = p.from;
   el.to = p.to;
+  el.divergenceAt = p.divergenceAt;
   el.variables = p.variables;
   el.labels = p.labels;
   el.hide = p.hide;
@@ -180,6 +183,9 @@ const _writableTimeline = (
   el.theme = p.theme;
   el.lang = p.lang;
   el.messages = p.messages;
+  const _loaded = el.loadedTimeline;
+  const _loadedCompare = el.loadedCompareTimeline;
+  void [_loaded, _loadedCompare];
 };
 
 const _sliderEventsMatch: AssertExact<

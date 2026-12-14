@@ -1,6 +1,6 @@
 {
   "vehicle_sil_timeline": 3,
-  "vehicle_sil": "0.10.0-rc.2",
+  "vehicle_sil": "0.12.0-rc.1",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],
@@ -244,5 +244,8 @@
     "points_per_series": 100000,
     "points_total": 1000000,
     "dropped": []
+  },
+  "recording": {
+    "events": false
   }
 }

@@ -11,68 +11,19 @@ import { COMPACT_NUMBER_HEIGHT, LANE_NUMBER_HEIGHT } from '../src/types.ts';
 import {
   REPO_ROOT,
   TIMELINE_DIR,
+  flush,
   makeDynamicTimeline,
   makeSeries,
+  makeVariable,
+  wireObservedAttributes,
   withMockDom,
 } from './support.mjs';
 
 const fromWeb = createRequire(path.join(REPO_ROOT, 'gui', 'web', 'package.json'));
 
-/**
- * Wraps a mock element instance so `setAttribute` and `removeAttribute` invoke
- * `attributeChangedCallback` synchronously for observed attributes, matching browser CE semantics.
- */
-function wireObservedAttributes(el, observed) {
-  const observedSet = new Set(observed);
-  const calls = [];
-  const origSet = el.setAttribute.bind(el);
-  const origRemove = el.removeAttribute.bind(el);
-  const origCallback = el.attributeChangedCallback.bind(el);
-
-  el.attributeChangedCallback = (name, before, after) => {
-    calls.push([name, before, after]);
-    assert.ok(calls.length < 50, `attributeChangedCallback loop detected on ${name}`);
-    return origCallback(name, before, after);
-  };
-
-  el.setAttribute = (name, value) => {
-    const before = el.getAttribute(name);
-    const next = String(value);
-    origSet(name, next);
-    if (observedSet.has(name)) {
-      el.attributeChangedCallback(name, before, next);
-    }
-  };
-
-  el.removeAttribute = (name) => {
-    const had = el.hasAttribute(name);
-    const before = el.getAttribute(name);
-    origRemove(name);
-    if (had && observedSet.has(name)) {
-      el.attributeChangedCallback(name, before, null);
-    }
-  };
-
-  return calls;
-}
-
 function makeSampleTimeline() {
   return makeDynamicTimeline({
-    variables: [
-      {
-        name: 'Engine.speed',
-        participant: 'Engine',
-        type: 'real',
-        causality: 'output',
-        unit: 'rpm',
-        min: 0,
-        max: 6000,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-    ],
+    variables: [makeVariable('Engine.speed', { unit: 'rpm', min: 0, max: 6000 })],
     steps: [
       {
         index: 1,
@@ -166,7 +117,7 @@ test('TL-1: compact="false" removes attribute, prevents inversion, toggles clean
     const calls = wireObservedAttributes(el, Element.observedAttributes);
     el.data = makeSampleTimeline();
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     const firstLaneHeight = () => {
       const svg = el._shadow
@@ -206,7 +157,7 @@ test('TL-1: compact="false" removes attribute, prevents inversion, toggles clean
     el.setAttribute('compact', '');
     assert.equal(el.hasAttribute('compact'), true);
     assert.equal(el.compact, true);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const compactHeight = firstLaneHeight();
     assert.equal(compactHeight, COMPACT_NUMBER_HEIGHT);
 
@@ -219,20 +170,20 @@ test('TL-1: compact="false" removes attribute, prevents inversion, toggles clean
       ['compact', '', 'false'],
       ['compact', 'false', null],
     ]);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(firstLaneHeight(), normalHeight);
 
     // JS property setter/getter stay synchronized with attribute presence.
     el.compact = true;
     assert.equal(el.compact, true);
     assert.equal(el.hasAttribute('compact'), true);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(firstLaneHeight(), compactHeight);
 
     el.compact = false;
     assert.equal(el.compact, false);
     assert.equal(el.hasAttribute('compact'), false);
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(firstLaneHeight(), normalHeight);
 
     // Even if raw attribute is still "false"/"FALSE" (e.g., before upgrade callback), getter returns false.
@@ -262,6 +213,7 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
         buildModel,
         decodeJ1939Id,
         diffTimelines,
+        earliestDivergenceMs,
         filterCanFrames,
         filterEcuEvents,
         isFaultActiveAt,
@@ -282,6 +234,7 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
       assert.equal(globalThis.VehicleSilTimeline?.buildModel, buildModel);
       assert.equal(globalThis.VehicleSilTimeline?.isFaultActiveAt, isFaultActiveAt);
       assert.equal(globalThis.VehicleSilTimeline?.diffTimelines, diffTimelines);
+      assert.equal(globalThis.VehicleSilTimeline?.earliestDivergenceMs, earliestDivergenceMs);
       assert.equal(globalThis.VehicleSilTimeline?.isWallClockVariable, isWallClockVariable);
       assert.equal(globalThis.VehicleSilTimeline?.WALL_CLOCK_VARIABLES, WALL_CLOCK_VARIABLES);
       assert.equal(globalThis.VehicleSilTimelineMessages, TIMELINE_MESSAGES);
@@ -449,11 +402,15 @@ test('TL-1 & TL-2: vehicle-sil-timeline.d.ts type-checks standalone (nodenext & 
       `
 import {
   TIMELINE_MESSAGES,
+  WALL_CLOCK_VARIABLES,
   buildModel,
   decodeJ1939Id,
+  diffTimelines,
+  earliestDivergenceMs,
   filterCanFrames,
   filterEcuEvents,
   isFaultActiveAt,
+  isWallClockVariable,
   modelMetadata,
   readFaults,
   readTimeline,
@@ -461,19 +418,32 @@ import {
 } from './vehicle-sil-timeline.js';
 import type {
   CanFrameFilterOptions,
+  EarliestDivergenceOptions,
   EcuEventFilterOptions,
   J1939Decoded,
   ReadTimelineResult,
   TimelineCanFrame,
+  TimelineDiffOptions,
+  TimelineDiffResult,
   TimelineDocument,
+  TimelineDocumentCanEvidence,
+  TimelineDocumentCanEvidenceSignal,
   TimelineEcuEvent,
   TimelineModel,
+  TimelineScenarioFailureDiff,
   TimelineSeries,
   TimelineSeriesGap,
+  TimelineStepCanEvidenceDiff,
+  TimelineStepCanSignalDiff,
+  TimelineStepConditionDiff,
+  TimelineStepDiff,
+  TimelineStepWriteDiff,
   TimelineValueAtResult,
   TimelineVariable,
   VehicleSilTimelineAttributes,
+  VehicleSilTimelineCompareLoadDetail,
   VehicleSilTimelineElement,
+  VehicleSilTimelineErrorDetail,
   VehicleSilTimelineFault,
   VehicleSilTimelineLoadDetail,
   VehicleSilTimelineMessages,
@@ -516,24 +486,91 @@ if (parsed.timeline) {
   el.data = '{}';
   el.data = { vehicle_sil_timeline: 2 };
   el.data = null;
+  el.compareSrc = '/api/timeline/before';
+  el.compareSrc = null;
+  el.compareSrc = undefined;
+  const cmpSrcStr: string = el.compareSrc;
+  el.compareFileName = 'before.timeline.json';
+  el.compareFileName = null;
+  el.compareFileName = undefined;
+  const cmpFileStr: string = el.compareFileName;
+  el.compareData = doc;
+  el.compareData = null;
+  el.divergenceAt = 42.5;
+  el.divergenceAt = null;
+  const loadedMain: TimelineDocument | null = el.loadedTimeline;
+  const loadedCmp: TimelineDocument | null = el.loadedCompareTimeline;
   el.compact = false;
   el.messages = msgs;
 
-  const attrsOk1: VehicleSilTimelineAttributes = { compact: true, lang: 'ja' };
+  const attrsOk1: VehicleSilTimelineAttributes = {
+    compact: true,
+    lang: 'ja',
+    'compare-src': '/api/timeline/b',
+    'compare-file-name': 'b.json',
+    'divergence-at': 25,
+  };
   const attrsOk2: VehicleSilTimelineAttributes = { compact: '', lang: 'de-DE' };
   // @ts-expect-error compact HTML attribute does not accept boolean false
   const attrsBad: VehicleSilTimelineAttributes = { compact: false };
-  const propsOk: VehicleSilTimelineProperties = { compact: false, lang: 'en', data: doc };
+  const propsOk: VehicleSilTimelineProperties = {
+    compact: false,
+    lang: 'en',
+    data: doc,
+    compareData: doc,
+    compareSrc: null,
+    compareFileName: null,
+    divergenceAt: 25,
+  };
   const faultList: VehicleSilTimelineFault[] = readFaults(doc.faults);
   const faultActive: boolean = faultList.some((f) => isFaultActiveAt(f, 10));
   const metaFaults: VehicleSilTimelineFault[] | undefined = meta.faults;
   const faultPart: VehicleSilTimelinePart = 'faults';
+  el.addEventListener('compareload', (ev) => {
+    const detail: VehicleSilTimelineCompareLoadDetail = ev.detail;
+    void detail.file;
+  });
+  el.addEventListener('compareerror', (ev) => {
+    const detail: VehicleSilTimelineErrorDetail = ev.detail;
+    void [detail.message, detail.status];
+  });
   el.addEventListener('opencan', (ev) => {
     const detail: VehicleSilTimelineOpenCanDetail = ev.detail;
     void [detail.atMs, detail.fault.placement, detail.fault.dropCounts.txCanceled];
   });
 
-  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, faultActive, metaFaults, faultPart];
+  const diffOpts: TimelineDiffOptions = { atol: 1e-9, rtol: 0, excludeWallClock: true };
+  const diffRes: TimelineDiffResult = diffTimelines(doc, doc, diffOpts);
+  const divOpts: EarliestDivergenceOptions = { atol: 1e-9, rtol: 0 };
+  const firstDiv: number | null = earliestDivergenceMs(diffRes, divOpts);
+  const scFailDiff: TimelineScenarioFailureDiff | null = diffRes.scenarioFailureDiff;
+  const firstStepDiff: TimelineStepDiff | undefined = diffRes.stepDiffs[0];
+  const stepTexts: [string | null | undefined, string | null | undefined] = [
+    firstStepDiff?.beforeText,
+    firstStepDiff?.afterText,
+  ];
+  const firstVarDiff = diffRes.variables.items[0];
+  const lastObs: [
+    number | boolean | null | undefined,
+    number | null | undefined,
+    number | boolean | null | undefined,
+    number | null | undefined,
+  ] = [
+    firstVarDiff?.lastBefore,
+    firstVarDiff?.lastBeforeMs,
+    firstVarDiff?.lastAfter,
+    firstVarDiff?.lastAfterMs,
+  ];
+  const condDiff: TimelineStepConditionDiff | undefined = firstStepDiff?.conditionDiffs[0];
+  const writeDiff: TimelineStepWriteDiff | undefined = firstStepDiff?.writeDiffs[0];
+  const canEvDiff: TimelineStepCanEvidenceDiff | null | undefined = firstStepDiff?.canEvidenceDiff;
+  const canSigDiff: TimelineStepCanSignalDiff | undefined = canEvDiff?.signalDiffs[0];
+  const canEvDoc: TimelineDocumentCanEvidence | undefined = doc.steps[0]?.can_evidence;
+  const canSigDoc: TimelineDocumentCanEvidenceSignal | undefined = canEvDoc?.signals[0];
+  const wallVars: readonly ['peer.speed', 'peer.app_time_max_us'] = WALL_CLOCK_VARIABLES;
+  const isWall: boolean = isWallClockVariable('Engine.peer.speed');
+
+  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, faultActive, metaFaults, faultPart, scFailDiff, stepTexts, lastObs, condDiff, writeDiff, canSigDiff, canSigDoc, wallVars, isWall, cmpSrcStr, cmpFileStr, loadedMain, loadedCmp, firstDiv];
 }
 `,
     );
@@ -587,6 +624,10 @@ const check: {
   decodeJ1939Id: typeof Dts.decodeJ1939Id;
   filterCanFrames: typeof Dts.filterCanFrames;
   filterEcuEvents: typeof Dts.filterEcuEvents;
+  WALL_CLOCK_VARIABLES: typeof Dts.WALL_CLOCK_VARIABLES;
+  isWallClockVariable: typeof Dts.isWallClockVariable;
+  diffTimelines: typeof Dts.diffTimelines;
+  earliestDivergenceMs: typeof Dts.earliestDivergenceMs;
 } = impl;
 void check;
 `,

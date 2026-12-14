@@ -30,12 +30,14 @@ import { CanTraceMode } from './can-search';
       [decodeLoading]="decodeLoading()"
       [decodeError]="decodeError()"
       [codecCountForBus]="codecCountForBus()"
+      [j1939CodecCountForBus]="j1939CodecCountForBus()"
       [timelineUrl]="timelineUrl()"
       [canOpenInRunTimeline]="canOpenInRunTimeline()"
       [standaloneTimelineHref]="standaloneTimelineHref()"
       (closeInspector)="closedCount.update((n) => n + 1)"
       (openTimelineAt)="openedTimelineAt.set($event)"
       (jumpToRawFrame)="jumpedFrame.set($event)"
+      (switchMode)="switchedMode.set($event)"
     />
   `,
 })
@@ -51,6 +53,7 @@ class CanInspectorHost {
   readonly decodeLoading = signal(false);
   readonly decodeError = signal<string | null>(null);
   readonly codecCountForBus = signal(0);
+  readonly j1939CodecCountForBus = signal(0);
   readonly timelineUrl = signal<string | null>(null);
   readonly canOpenInRunTimeline = signal(false);
   readonly standaloneTimelineHref = signal<string | null>(null);
@@ -58,6 +61,7 @@ class CanInspectorHost {
   readonly closedCount = signal(0);
   readonly openedTimelineAt = signal<number | null>(null);
   readonly jumpedFrame = signal<CanJ1939ConstituentFrame | null>(null);
+  readonly switchedMode = signal<CanTraceMode | null>(null);
 }
 
 describe('CanInspector', () => {
@@ -75,6 +79,40 @@ describe('CanInspector', () => {
 
   const byId = (id: string) =>
     (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>(`[data-testid="${id}"]`);
+
+  const makeJ1939Message = (overrides: Partial<CanJ1939MessageItem> = {}): CanJ1939MessageItem => ({
+    seq: 12,
+    first_seq: 12,
+    last_seq: 12,
+    at_ns: 12_000_000,
+    at_ms: 12,
+    started_at_ns: 12_000_000,
+    started_at_ms: 12,
+    ack_at_ns: null,
+    ack_at_ms: null,
+    network: 'CAN1',
+    transport: 'single',
+    status: 'complete',
+    abort_reason: 0,
+    priority: 3,
+    pgn: 0xf004,
+    pgn_hex: '0xF004',
+    pdu1: false,
+    sa: 0,
+    sa_hex: '0x00',
+    da: null,
+    da_hex: null,
+    da_kind: 'none',
+    length: 8,
+    expected_length: 8,
+    packets_expected: 0,
+    packets_received: 0,
+    frame_count: 1,
+    retransmit_count: 0,
+    conflicting_packets: 0,
+    data: '000000E02E000000',
+    ...overrides,
+  });
 
   it('renders nothing when neither frame nor j1939Message is selected', () => {
     expect(byId('can-inspector')).toBeNull();
@@ -128,7 +166,7 @@ describe('CanInspector', () => {
   });
 
   it('renders reconstructed J1939 detail and emits jumpToRawFrame when clicking a constituent frame', () => {
-    const msg: CanJ1939MessageItem = {
+    const msg = makeJ1939Message({
       seq: 9,
       first_seq: 20,
       last_seq: 22,
@@ -138,14 +176,10 @@ describe('CanInspector', () => {
       started_at_ms: 20,
       ack_at_ns: 30_000_000,
       ack_at_ms: 30,
-      network: 'CAN1',
       transport: 'rts_cts',
-      status: 'complete',
-      abort_reason: 0,
       priority: 6,
       pgn: 0xfece,
       pgn_hex: '0xFECE',
-      pdu1: false,
       sa: 0x10,
       sa_hex: '0x10',
       da: 0x21,
@@ -156,10 +190,8 @@ describe('CanInspector', () => {
       packets_expected: 1,
       packets_received: 1,
       frame_count: 2,
-      retransmit_count: 0,
-      conflicting_packets: 0,
       data: '01020304',
-    };
+    });
     const constituent: CanJ1939ConstituentFrame = {
       frame: {
         seq: 21,
@@ -436,7 +468,7 @@ describe('CanInspector', () => {
   });
 
   it('guards Q3 J1939 incomplete/in_progress/aborted TP transfers and never renders physical signals', () => {
-    const baseMsg: CanJ1939MessageItem = {
+    const baseMsg = makeJ1939Message({
       seq: 5,
       first_seq: 10,
       last_seq: 11,
@@ -444,18 +476,11 @@ describe('CanInspector', () => {
       at_ms: 11,
       started_at_ns: 10_000_000,
       started_at_ms: 10,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
       transport: 'bam',
       status: 'in_progress',
-      abort_reason: 0,
       priority: 6,
       pgn: 0xfeca,
       pgn_hex: '0xFECA',
-      pdu1: false,
-      sa: 0x00,
-      sa_hex: '0x00',
       da: 0xff,
       da_hex: '0xFF',
       da_kind: 'global',
@@ -464,10 +489,8 @@ describe('CanInspector', () => {
       packets_expected: 2,
       packets_received: 1,
       frame_count: 2,
-      retransmit_count: 0,
-      conflicting_packets: 0,
       data: '',
-    };
+    });
 
     // Even if a stale/decoded response were passed, incomplete J1939 status MUST suppress signal table
     host.j1939Message.set(baseMsg);
@@ -584,38 +607,7 @@ describe('CanInspector', () => {
     expect(byId('inspector-signals-table')).not.toBeNull();
 
     // Reconstructed complete J1939 message also collapses payload disclosure when signals exist
-    const completeMsg: CanJ1939MessageItem = {
-      seq: 12,
-      first_seq: 12,
-      last_seq: 12,
-      at_ns: 12_000_000,
-      at_ms: 12,
-      started_at_ns: 12_000_000,
-      started_at_ms: 12,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
-      transport: 'single',
-      status: 'complete',
-      abort_reason: 0,
-      priority: 3,
-      pgn: 0xf004,
-      pgn_hex: '0xF004',
-      pdu1: false,
-      sa: 0,
-      sa_hex: '0x00',
-      da: null,
-      da_hex: null,
-      da_kind: 'none',
-      length: 8,
-      expected_length: 8,
-      packets_expected: 0,
-      packets_received: 0,
-      frame_count: 1,
-      retransmit_count: 0,
-      conflicting_packets: 0,
-      data: '000000E02E000000',
-    };
+    const completeMsg = makeJ1939Message();
     host.frame.set(null);
     host.j1939Message.set(completeMsg);
     fixture.detectChanges();
@@ -716,7 +708,7 @@ describe('CanInspector', () => {
     orderInBody(['inspector-signals', 'inspector-meta', 'inspector-payload-disclosure']);
 
     // Complete J1939 message: signals -> meta -> payload disclosure -> constituent frames
-    const completeMsg: CanJ1939MessageItem = {
+    const completeMsg = makeJ1939Message({
       seq: 14,
       first_seq: 14,
       last_seq: 14,
@@ -724,30 +716,7 @@ describe('CanInspector', () => {
       at_ms: 14,
       started_at_ns: 14_000_000,
       started_at_ms: 14,
-      ack_at_ns: null,
-      ack_at_ms: null,
-      network: 'CAN1',
-      transport: 'single',
-      status: 'complete',
-      abort_reason: 0,
-      priority: 3,
-      pgn: 0xf004,
-      pgn_hex: '0xF004',
-      pdu1: false,
-      sa: 0,
-      sa_hex: '0x00',
-      da: null,
-      da_hex: null,
-      da_kind: 'none',
-      length: 8,
-      expected_length: 8,
-      packets_expected: 0,
-      packets_received: 0,
-      frame_count: 1,
-      retransmit_count: 0,
-      conflicting_packets: 0,
-      data: '000000E02E000000',
-    };
+    });
     host.frame.set(null);
     host.j1939Message.set(completeMsg);
     fixture.detectChanges();
@@ -767,5 +736,102 @@ describe('CanInspector', () => {
       'inspector-meta',
       'inspector-j1939-frames',
     ]);
+  });
+
+  it('guides users to the J1939 tab on unmatched 29-bit Raw frames when J1939 codecs exist on the bus without claiming a match', () => {
+    const extFrame = createLazyCanFrame(
+      {
+        seq: 50,
+        atMs: 800,
+        deltaMs: 10,
+        netIdx: 0,
+        id: 0x18feee00,
+        flags: CAN_FLAG_EXTENDED,
+        dlc: 8,
+        dataHex: '5000000000000000',
+      },
+      ['J1939_CAN'],
+    );
+    const stdFrame = createLazyCanFrame(
+      {
+        seq: 51,
+        atMs: 800,
+        deltaMs: 10,
+        netIdx: 0,
+        id: 0x123,
+        flags: 0,
+        dlc: 8,
+        dataHex: '5000000000000000',
+      },
+      ['J1939_CAN'],
+    );
+    const fdExtFrame = createLazyCanFrame(
+      {
+        seq: 52,
+        atMs: 800,
+        deltaMs: 10,
+        netIdx: 0,
+        id: 0x18feee00,
+        flags: CAN_FLAG_EXTENDED | CAN_FLAG_FD,
+        dlc: 8,
+        dataHex: '5000000000000000',
+      },
+      ['J1939_CAN'],
+    );
+    const unmatched: CanCodecDecodeResponse = {
+      kind: 'raw',
+      network: 'J1939_CAN',
+      matched: false,
+      status: 'unmatched',
+      transfer_status: null,
+      source_id: null,
+      filename: null,
+      definition: null,
+      payload_length: 8,
+      expected_length: null,
+      reason: null,
+      signals: [],
+    };
+
+    // Raw mode + 29-bit extended frame + unmatched + J1939 codecs on bus -> shows non-overclaiming guidance + switch button
+    host.mode.set('raw');
+    host.frame.set(extFrame);
+    host.codecCountForBus.set(1);
+    host.j1939CodecCountForBus.set(2);
+    host.decodeResult.set(unmatched);
+    fixture.detectChanges();
+
+    const guidance = byId('inspector-j1939-decode-guidance');
+    expect(guidance).not.toBeNull();
+    expect(guidance!.textContent).toContain('J1939_CAN');
+    expect(guidance!.textContent).toContain('2');
+    expect(guidance!.textContent).toContain('J1939');
+    expect(guidance!.textContent).toContain('PGN');
+    expect(guidance!.textContent).toContain('TP');
+    expect(guidance!.textContent).not.toContain('一致しました');
+    byId('inspector-switch-j1939')!.click();
+    expect(host.switchedMode()).toBe('j1939');
+
+    // No J1939 codecs on bus -> hidden
+    host.j1939CodecCountForBus.set(0);
+    fixture.detectChanges();
+    expect(byId('inspector-j1939-decode-guidance')).toBeNull();
+
+    // Standard 11-bit frame -> hidden
+    host.j1939CodecCountForBus.set(2);
+    host.frame.set(stdFrame);
+    fixture.detectChanges();
+    expect(byId('inspector-j1939-decode-guidance')).toBeNull();
+
+    // CAN FD extended frame -> hidden
+    host.frame.set(fdExtFrame);
+    fixture.detectChanges();
+    expect(byId('inspector-j1939-decode-guidance')).toBeNull();
+
+    // Already in J1939 mode -> hidden
+    host.frame.set(extFrame);
+    host.mode.set('j1939');
+    fixture.detectChanges();
+    expect(byId('inspector-j1939-decode-guidance')).toBeNull();
   });
 });

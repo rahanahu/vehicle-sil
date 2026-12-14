@@ -1,11 +1,27 @@
 import { CanQueryClient, createCanQueryController } from './can-query';
-import { makeQueryItem, makeRetention } from './can-query-test-helpers';
-import { HttpError } from './http';
 import {
+  flushMicrotasks,
+  makeFramesResp,
+  makeJ1939MessagesResp,
+  makeQueryItem,
+  makeRetention,
+} from './can-query-test-helpers';
+import { createClient } from './client';
+import { HttpError, HttpRequest, HttpTransport } from './http';
+import { queryItemToCanFrame } from './index';
+import {
+  CanBucketsResponse,
   CanFramesQueryResponse,
   CanJ1939MessageItem,
   CanJ1939MessagesResponse,
   CanRetention,
+  CanRunSummaryResponse,
+  buildCanBucketsQueryPath,
+  buildCanFramesQueryPath,
+  buildCanSummaryPath,
+  readCanBuckets,
+  readCanFramesQuery,
+  readCanRunSummary,
 } from './protocol';
 
 describe('createCanQueryController — cross-mode lifetime, retention, and error guarantees', () => {
@@ -98,19 +114,15 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
     // 1. Raw multi-hop scan active -> setRun('run-2') -> late hop 2 resolution & error discarded
     const rawRun1 = ctrl.queryLatest();
     expect(rawPending).toHaveLength(1);
-    rawPending[0].resolve({
-      retention: makeRetention(),
-      networks: ['J1939_CAN'],
-      items: [makeQueryItem(50)],
-      has_more: true,
-      scan_limited: true,
-      cursor_seq: 50,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 4,
-      requested_evicted: false,
-    });
-    await new Promise((r) => setTimeout(r, 0));
+    rawPending[0].resolve(
+      makeFramesResp([makeQueryItem(50)], {
+        has_more: true,
+        scan_limited: true,
+        cursor_seq: 50,
+        total_chunks_in_range: 4,
+      }),
+    );
+    await flushMicrotasks();
     expect(rawPending).toHaveLength(2);
     expect(ctrl.state().progress?.active).toBe(true);
 
@@ -125,35 +137,13 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
     expect(rawPending[2].runId).toBe('run-2');
 
     // Resolve stale run-1 hop 2 late -> must NOT pollute run-2
-    rawPending[1].resolve({
-      retention: makeRetention(),
-      networks: ['J1939_CAN'],
-      items: [makeQueryItem(10)],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 4,
-      requested_evicted: false,
-    });
+    rawPending[1].resolve(makeFramesResp([makeQueryItem(10)], { total_chunks_in_range: 4 }));
     await rawRun1;
     expect(ctrl.state().frames).toEqual([]);
     expect(ctrl.state().loading).toBe(true);
 
     // Resolve run-2 cleanly
-    rawPending[2].resolve({
-      retention: makeRetention(),
-      networks: ['J1939_CAN'],
-      items: [makeQueryItem(200)],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-    });
+    rawPending[2].resolve(makeFramesResp([makeQueryItem(200)]));
     await rawRun2;
     expect(ctrl.state().frames.map((f) => f.seq)).toEqual([200]);
     expect(ctrl.state().error).toBeNull();
@@ -162,37 +152,23 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
     const jumpP = ctrl.jumpToTime(100, { contextBefore: 2 });
     expect(rawPending).toHaveLength(4);
     expect(rawPending[3].direction).toBe('forward');
-    rawPending[3].resolve({
-      retention: makeRetention({ oldest_seq: 1, latest_seq: 500 }),
-      networks: ['J1939_CAN'],
-      items: [makeQueryItem(100, 100)],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-    });
-    await new Promise((r) => setTimeout(r, 0));
+    rawPending[3].resolve(
+      makeFramesResp([makeQueryItem(100, 100)], {
+        retention: makeRetention({ oldest_seq: 1, latest_seq: 500 }),
+      }),
+    );
+    await flushMicrotasks();
     expect(rawPending).toHaveLength(5);
     expect(rawPending[4].direction).toBe('backward');
 
     ctrl.returnToLive();
     expect(ctrl.state().mode).toBe('live');
     expect(ctrl.state().frames).toEqual([]);
-    rawPending[4].resolve({
-      retention: makeRetention({ oldest_seq: 1, latest_seq: 500 }),
-      networks: ['J1939_CAN'],
-      items: [makeQueryItem(98, 98), makeQueryItem(99, 99)],
-      has_more: false,
-      scan_limited: false,
-      cursor_seq: null,
-      scanned_chunks: 1,
-      skipped_chunks: 0,
-      total_chunks_in_range: 1,
-      requested_evicted: false,
-    });
+    rawPending[4].resolve(
+      makeFramesResp([makeQueryItem(98, 98), makeQueryItem(99, 99)], {
+        retention: makeRetention({ oldest_seq: 1, latest_seq: 500 }),
+      }),
+    );
     await jumpP;
     expect(ctrl.state().mode).toBe('live');
     expect(ctrl.state().frames).toEqual([]);
@@ -209,7 +185,7 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
         cursor_seq: 80,
       }),
     );
-    await new Promise((r) => setTimeout(r, 0));
+    await flushMicrotasks();
     expect(j1939Pending).toHaveLength(2);
     expect(ctrl.state().j1939Progress?.active).toBe(true);
     expect(ctrl.state().j1939Messages.map((m) => m.seq)).toEqual([80]);
@@ -295,107 +271,70 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
         rawCalls.push({ ...params });
         if (seqFallbackMode) {
           if (params.direction === 'forward') {
-            return {
+            return makeFramesResp([], {
               retention: makeRetention({ oldest_seq: 1, latest_seq: 30 }),
-              networks: ['J1939_CAN'],
-              items: [],
-              has_more: false,
-              scan_limited: false,
-              cursor_seq: null,
-              scanned_chunks: 1,
-              skipped_chunks: 0,
-              total_chunks_in_range: 1,
-              requested_evicted: false,
-            };
+            });
           }
-          return {
-            retention: makeRetention({ oldest_seq: 1, latest_seq: 30 }),
-            networks: ['J1939_CAN'],
-            items: [makeQueryItem(28, 280), makeQueryItem(29, 290), makeQueryItem(30, 300)],
-            has_more: true,
-            scan_limited: false,
-            cursor_seq: 28,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 2,
-            requested_evicted: false,
-          };
+          return makeFramesResp(
+            [makeQueryItem(28, 280), makeQueryItem(29, 290), makeQueryItem(30, 300)],
+            {
+              retention: makeRetention({ oldest_seq: 1, latest_seq: 30 }),
+              has_more: true,
+              cursor_seq: 28,
+              total_chunks_in_range: 2,
+            },
+          );
         }
         if (params.direction === 'forward' && params.from_ms !== undefined) {
-          return {
-            retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
-            networks: ['J1939_CAN'],
-            items: [makeQueryItem(20, 500), makeQueryItem(21, 510), makeQueryItem(22, 520)],
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 2,
-            requested_evicted: false,
-          };
+          return makeFramesResp(
+            [makeQueryItem(20, 500), makeQueryItem(21, 510), makeQueryItem(22, 520)],
+            {
+              retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
+              total_chunks_in_range: 2,
+            },
+          );
         }
         if (params.direction === 'forward' && params.after_seq !== undefined) {
           // jumpToSeq(50, { contextBefore: 2 }) -> after_seq=47, returns 5 frames exceeding maxWindowRows=4
-          return {
-            retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
-            networks: ['J1939_CAN'],
-            items: [48, 49, 50, 51, 52].map((s) => makeQueryItem(s, s * 10)),
-            has_more: false,
-            scan_limited: false,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
-            total_chunks_in_range: 2,
-            requested_evicted: false,
-          };
+          return makeFramesResp(
+            [48, 49, 50, 51, 52].map((s) => makeQueryItem(s, s * 10)),
+            {
+              retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
+              total_chunks_in_range: 2,
+            },
+          );
         }
         // Backward contextBefore returns 5 items (> beforeBudget=3) to test target retention + bounding
-        return {
-          retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
-          networks: ['J1939_CAN'],
-          items: [15, 16, 17, 18, 19].map((s) => makeQueryItem(s, s * 20)),
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 2,
-          requested_evicted: false,
-        };
+        return makeFramesResp(
+          [15, 16, 17, 18, 19].map((s) => makeQueryItem(s, s * 20)),
+          {
+            retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
+            total_chunks_in_range: 2,
+          },
+        );
       },
       async queryCanJ1939Messages(_runId, params = {}) {
         j1939Calls.push({ ...params });
         if (params.direction === 'forward') {
-          return {
+          return makeJ1939MessagesResp(
+            [makeJ1939Item(20, 500), makeJ1939Item(21, 510), makeJ1939Item(22, 520)],
+            {
+              retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
+              networks: ['CAN0'],
+              total_chunks_in_range: 2,
+              skipped_non_j1939_frames: 1,
+            },
+          );
+        }
+        return makeJ1939MessagesResp(
+          [15, 16, 17, 18, 19].map((s) => makeJ1939Item(s, s * 20)),
+          {
             retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
             networks: ['CAN0'],
-            items: [makeJ1939Item(20, 500), makeJ1939Item(21, 510), makeJ1939Item(22, 520)],
-            has_more: false,
-            scan_limited: false,
-            cursor_at_ns: null,
-            cursor_seq: null,
-            scanned_chunks: 1,
-            skipped_chunks: 0,
             total_chunks_in_range: 2,
-            requested_evicted: false,
-            skipped_non_j1939_frames: 1,
-          };
-        }
-        return {
-          retention: makeRetention({ oldest_seq: 1, latest_seq: 200 }),
-          networks: ['CAN0'],
-          items: [15, 16, 17, 18, 19].map((s) => makeJ1939Item(s, s * 20)),
-          has_more: false,
-          scan_limited: false,
-          cursor_at_ns: null,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 2,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 2,
-        };
+            skipped_non_j1939_frames: 2,
+          },
+        );
       },
     };
 
@@ -459,69 +398,45 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
       },
       async queryCanFrames() {
         if (nextRawError !== null) throw nextRawError;
-        return {
-          retention: makeRetention(),
-          networks: ['CAN0'],
-          items: [makeQueryItem(1)],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        };
+        return makeFramesResp([makeQueryItem(1)], { networks: ['CAN0'] });
       },
       async queryCanJ1939Messages() {
         if (nextJ1939Outcome.kind === 'throw') throw nextJ1939Outcome.error;
         const seq = nextJ1939Outcome.seq;
-        return {
-          retention: makeRetention(),
-          networks: ['CAN1'],
-          items: [
-            {
-              seq,
-              first_seq: seq,
-              last_seq: seq,
-              at_ns: seq * 1_000_000,
-              at_ms: seq,
-              started_at_ns: seq * 1_000_000,
-              started_at_ms: seq,
-              ack_at_ns: null,
-              ack_at_ms: null,
-              network: 'CAN1',
-              transport: 'single',
-              status: 'complete',
-              abort_reason: 0,
-              priority: 3,
-              pgn: 0xf004,
-              pgn_hex: '0x0F004',
-              pdu1: false,
-              sa: 0,
-              sa_hex: '0x00',
-              da: null,
-              da_hex: null,
-              da_kind: 'none',
-              length: 8,
-              expected_length: 8,
-              packets_expected: 1,
-              packets_received: 1,
-              frame_count: 1,
-              retransmit_count: 0,
-              conflicting_packets: 0,
-              data: '0102030405060708',
-            },
-          ],
-          has_more: false,
-          scan_limited: false,
-          cursor_at_ns: null,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-          skipped_non_j1939_frames: 0,
-        };
+        return makeJ1939MessagesResp([
+          {
+            seq,
+            first_seq: seq,
+            last_seq: seq,
+            at_ns: seq * 1_000_000,
+            at_ms: seq,
+            started_at_ns: seq * 1_000_000,
+            started_at_ms: seq,
+            ack_at_ns: null,
+            ack_at_ms: null,
+            network: 'CAN1',
+            transport: 'single',
+            status: 'complete',
+            abort_reason: 0,
+            priority: 3,
+            pgn: 0xf004,
+            pgn_hex: '0x0F004',
+            pdu1: false,
+            sa: 0,
+            sa_hex: '0x00',
+            da: null,
+            da_hex: null,
+            da_kind: 'none',
+            length: 8,
+            expected_length: 8,
+            packets_expected: 1,
+            packets_received: 1,
+            frame_count: 1,
+            retransmit_count: 0,
+            conflicting_packets: 0,
+            data: '0102030405060708',
+          },
+        ]);
       },
     };
 
@@ -690,18 +605,10 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
         return { format: 1, retention: nextSummaryRetention, networks: [] };
       },
       async queryCanFrames() {
-        return {
+        return makeFramesResp([makeQueryItem(42, 42)], {
           retention: populatedRetention,
           networks: ['CAN0'],
-          items: [makeQueryItem(42, 42)],
-          has_more: false,
-          scan_limited: false,
-          cursor_seq: null,
-          scanned_chunks: 1,
-          skipped_chunks: 0,
-          total_chunks_in_range: 1,
-          requested_evicted: false,
-        };
+        });
       },
       async getCanBuckets() {
         throw new Error('unused');
@@ -734,5 +641,178 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
     expect(ctrl.state().retention).toEqual(closedZeroRetention);
 
     ctrl.dispose();
+  });
+});
+
+describe('queryItemToCanFrame & CAN REST protocol builders/readers', () => {
+  it('converts a CanQueryFrameItem into a lazy bit-packed CanFrame across standard, extended, RTR, FD, and empty-network cases', () => {
+    const ext = queryItemToCanFrame(makeQueryItem(42, 12.5));
+    expect(ext).toMatchObject({
+      seq: 42,
+      atMs: 12.5,
+      deltaMs: null,
+      network: 'J1939_CAN',
+      id: 0x0cf00400,
+      idHex: '0x0CF00400',
+      extended: true,
+      rtr: false,
+      fd: false,
+      dlc: 8,
+      dataHex: '0102030405060708',
+      dataSpaced: '01 02 03 04 05 06 07 08',
+    });
+    expect(ext.j1939?.pgn).toBe(0xf004);
+
+    const stdRtrFd = queryItemToCanFrame(
+      {
+        ...makeQueryItem(7, 3.0),
+        network: '',
+        id: 0x123,
+        id_hex: '0x123',
+        extended: false,
+        rtr: true,
+        fd: true,
+        dlc: 4,
+        data: 'AABB',
+        j1939: null,
+      },
+      { deltaMs: 1.5 },
+    );
+    expect(stdRtrFd).toMatchObject({
+      network: '',
+      deltaMs: 1.5,
+      idHex: '0x123',
+      extended: false,
+      rtr: true,
+      fd: true,
+      j1939: null,
+    });
+
+    const interned = queryItemToCanFrame(
+      { ...makeQueryItem(9, 4.0), network: 'CAN1' },
+      { deltaMs: 0.5, networkTable: ['CAN0', 'CAN1'], netIdx: 1 },
+    );
+    expect(interned).toMatchObject({ network: 'CAN1', deltaMs: 0.5 });
+  });
+
+  it('builds exact query paths matching GUI server parse_can_query_params', () => {
+    expect(buildCanSummaryPath('run/1')).toBe('api/runs/run%2F1/can/summary');
+    expect(
+      buildCanFramesQueryPath('run-1', {
+        networks: ['CAN_A', 'CAN_B'],
+        can_ids: [0x123, 0x0cf00400],
+        extended: true,
+        rtr: false,
+        fd: true,
+        pgns: [0xf004],
+        sas: [0x00],
+        das: [0x21],
+        da_kind: 'specific',
+        from_ms: 100,
+        to_ms: 500,
+        direction: 'backward',
+        before_seq: 1000,
+        limit: 250,
+        scan_limit_chunks: 32,
+      }),
+    ).toBe(
+      'api/runs/run-1/can/frames?network=CAN_A&network=CAN_B&can_id=291&can_id=217056256&extended=true&rtr=false&fd=true&pgn=61444&sa=0&da=33&da_kind=specific&from_ms=100&to_ms=500&direction=backward&before_seq=1000&limit=250&scan_limit_chunks=32',
+    );
+    expect(
+      buildCanBucketsQueryPath('run-1', {
+        networks: ['J1939_CAN'],
+        bucket_count: 120,
+        scan_limit_chunks: 64,
+        after_seq: 50,
+      }),
+    ).toBe(
+      'api/runs/run-1/can/buckets?network=J1939_CAN&bucket_count=120&scan_limit_chunks=64&after_seq=50',
+    );
+  });
+
+  it('strictly parses summary, frames, and buckets responses and forwards AbortSignal on GuiClient', async () => {
+    const requests: HttpRequest[] = [];
+    const summaryPayload: CanRunSummaryResponse = {
+      format: 1,
+      retention: makeRetention({ dropped_frames: 12, oldest_seq: 13 }),
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 1_000,
+          dropped_frames: 12,
+          untimed_dropped: 0,
+          dropped_from_ns: 0,
+          dropped_before_ns: 12_000_000,
+          dropped_from_ms: 0,
+          dropped_before_ms: 12,
+        },
+      ],
+    };
+    const framesPayload: CanFramesQueryResponse = makeFramesResp(
+      [makeQueryItem(10), makeQueryItem(11)],
+      { has_more: true, cursor_seq: 11, skipped_chunks: 4, total_chunks_in_range: 5 },
+    );
+    const bucketsPayload: CanBucketsResponse = {
+      retention: makeRetention(),
+      from_ns: 0,
+      to_ns: 1_000_000_000,
+      from_ms: 0,
+      to_ms: 1_000,
+      buckets: [
+        {
+          from_ns: 0,
+          to_ns: 499_999_999,
+          from_ms: 0,
+          to_ms: 499.999999,
+          count: 400,
+          first_seq: 1,
+          last_seq: 400,
+        },
+        {
+          from_ns: 500_000_000,
+          to_ns: 1_000_000_000,
+          from_ms: 500,
+          to_ms: 1_000,
+          count: 600,
+          first_seq: 401,
+          last_seq: 1_000,
+        },
+      ],
+      approximate: false,
+      complete: true,
+      cursor_seq: null,
+    };
+    const http: HttpTransport = (req, done) => {
+      requests.push(req);
+      if (req.path.includes('/can/summary')) done({ ok: true, body: summaryPayload });
+      else if (req.path.includes('/can/frames')) done({ ok: true, body: framesPayload });
+      else if (req.path.includes('/can/buckets')) done({ ok: true, body: bucketsPayload });
+      else done({ ok: false, error: new HttpError(404, 'Not Found', null) });
+    };
+    const client = createClient({ baseUrl: 'http://127.0.0.1:8765/', token: 'tok', http });
+    const ac = new AbortController();
+
+    expect(await client.getCanSummary('run-1', { signal: ac.signal })).toEqual(summaryPayload);
+    expect(
+      await client.queryCanFrames(
+        'run-1',
+        { direction: 'backward', limit: 2 },
+        { signal: ac.signal },
+      ),
+    ).toEqual(framesPayload);
+    expect(await client.getCanBuckets('run-1', { bucket_count: 2 }, { signal: ac.signal })).toEqual(
+      bucketsPayload,
+    );
+    expect(requests.map((r) => r.path)).toEqual([
+      'api/runs/run-1/can/summary',
+      'api/runs/run-1/can/frames?direction=backward&limit=2',
+      'api/runs/run-1/can/buckets?bucket_count=2',
+    ]);
+    expect(requests.every((r) => r.signal === ac.signal)).toBe(true);
+
+    expect(() => readCanRunSummary({ format: 1 })).toThrow();
+    expect(() => readCanFramesQuery({ items: 'bad' })).toThrow();
+    expect(() => readCanBuckets({ buckets: [] })).toThrow();
+    client.close();
   });
 });

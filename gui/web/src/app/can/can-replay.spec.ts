@@ -558,6 +558,49 @@ describe('can-replay', () => {
         retainedFrames: 25_000,
         latestMs: 2500.0,
       });
+
+      // Sidecar with total_frames > 0 and retained_frames == 0 (all evicted) is 'recorded', never 'empty'.
+      const evicted = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 100,
+          can_log: {
+            format: 1,
+            max_bytes: 1024,
+            total_frames: 50,
+            retained_frames: 0,
+            dropped_frames: 50,
+            untimed_dropped: 0,
+          },
+          can_frames: [],
+        }),
+      );
+      expect(evicted.ok).toBe(true);
+      if (!evicted.ok) return;
+      expect(evicted.model.recordingState).toBe('recorded');
+      expect(evicted.model.canLog).toMatchObject({
+        totalFrames: 50,
+        retainedFrames: 0,
+        droppedFrames: 50,
+      });
+
+      // Sidecar with total_frames == 0 and retained_frames == 0 and empty inline frames is 'empty'.
+      const trulyEmpty = parseCanReplayTimeline(
+        baseTimeline({
+          recorded_to_ms: 100,
+          can_log: {
+            format: 1,
+            max_bytes: 1024,
+            total_frames: 0,
+            retained_frames: 0,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+          },
+          can_frames: [],
+        }),
+      );
+      expect(trulyEmpty.ok).toBe(true);
+      if (!trulyEmpty.ok) return;
+      expect(trulyEmpty.model.recordingState).toBe('empty');
     });
 
     it('extracts authoritative scenario.failed_at_ms for post-steps and 0 ms failures without recorded_to_ms fallback', () => {
@@ -682,6 +725,21 @@ describe('can-replay', () => {
       expect(
         findNearestFrameMatch(frames, 190, { hasOlder: true, hasNewer: true })?.primaryIndex,
       ).toBe(1);
+      // Proximity guard: distant focus time beyond maxDistanceMs returns null instead of matching a frame from another time
+      expect(
+        findNearestFrameMatch(frames, 800, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        }),
+      ).toBeNull();
+      expect(
+        findNearestFrameMatch(frames, 500, {
+          hasOlder: false,
+          hasNewer: false,
+          maxDistanceMs: 250,
+        })?.primaryIndex,
+      ).toBe(2);
     });
 
     it('preserves networkKind on CanReplayFault and restricts tapAsymmetry to CAN or legacy null faults', () => {

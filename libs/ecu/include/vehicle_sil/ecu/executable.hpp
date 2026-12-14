@@ -47,6 +47,11 @@ inline constexpr std::string_view kFeatureJ1939Node = "j1939-node";
 inline constexpr std::string_view kSampleEveryStepArgument = "--sample-every-step";
 inline constexpr std::string_view kFeatureSampleEveryStep = "sample-every-step";
 
+/// An executable whose --describe writes "reports_availability": true on variables that report
+/// their availability (VariableOptions::availability) says so in "features":
+/// kFeatureDescribeAvailability.
+inline constexpr std::string_view kFeatureDescribeAvailability = "describe-availability";
+
 /// The exit codes of an ECU executable (the same as those of the other tools of vehicle-sil).
 inline constexpr int kExitOk = 0;
 inline constexpr int kExitFailed = 1;      ///< the ECU failed in the run

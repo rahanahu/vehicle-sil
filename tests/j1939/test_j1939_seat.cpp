@@ -153,16 +153,6 @@ struct LoggingObserver final : Observer
     std::vector<std::string>* log = nullptr;
 };
 
-Bytes name_bytes(std::uint64_t name)
-{
-    Bytes out;
-    for (int i = 0; i < 8; ++i)
-    {
-        out.push_back(static_cast<std::uint8_t>(name >> (8 * i)));
-    }
-    return out;
-}
-
 Node& add_claiming(Bench& bench, Address address, std::uint64_t name)
 {
     NodeOptions options;

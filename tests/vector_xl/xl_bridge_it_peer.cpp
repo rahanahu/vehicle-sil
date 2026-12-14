@@ -104,7 +104,10 @@ int run(const cli::Args& args)
     if (answers == "none")
     {
         // Time for the frames to reach the bridge, and for anything to come back that should not.
-        std::this_thread::sleep_for(500ms);
+        {
+            std::unique_lock lock(mutex);
+            cv.wait_for(lock, 150ms, [&] { return !inbox.empty(); });
+        }
         controller.RemoveFrameHandler(handler);
         const std::lock_guard lock(mutex);
         const bool quiet = inbox.empty();
@@ -122,9 +125,12 @@ int run(const cli::Args& args)
             std::printf("[peer] FAIL timeout: %zu of %zu answers\n", inbox.size(), matrix.size());
             result = cli::kExitTimeout;
         }
+        else
+        {
+            // Grace period: a forwarding loop would keep producing frames.
+            cv.wait_for(lock, 150ms, [&] { return inbox.size() > matrix.size(); });
+        }
     }
-    // Grace period: a forwarding loop would keep producing frames.
-    std::this_thread::sleep_for(500ms);
     // Stop receiving before taking the inbox lock: RemoveFrameHandler waits for a running handler,
     // which itself takes that lock.
     controller.RemoveFrameHandler(handler);

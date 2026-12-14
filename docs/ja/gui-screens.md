@@ -23,6 +23,7 @@ GUI サーバーの起動と設定、時間の操作、シナリオ、ECU の変
 | 変数の並べ方をファイルに書く | 設定ファイルの隣の `<name>.dashboard.yaml`（または `vehicle-sil.yaml` の `paths.dashboard`）に書くと、「変数」の画面がそのとおりに並べます（「[ダッシュボードのファイル](#ダッシュボードのファイル)」）。 |
 | 自分で書いたコンポーネントを置く | custom element を、ダッシュボードに置けます（「[カスタムパネル](#カスタムパネル)」）。 |
 | シナリオを選んで実行する | バリアント、設定ファイルの隣の `scenarios` の `.yaml`、名前付きケース、型付きパラメータ上書きを選ぶと、照合でこれらを確認し、実行では手順の表が進み、失敗時はカード内のタイムラインが失敗手順へ自動展開され、同じ条件で再実行できます（「[シナリオ](gui.md#シナリオ)」）。 |
+| 2 つの実行を比較する | サーバー保持中の実行またはローカル `.timeline.json` を Before（基準）× After（比較対象）として `/` 上で比較し、最初の乖離時刻・ステップ判定根拠差分・信号ジャンプ・基準波形ゴースト重畳を確認でき、そのまま `/can` へ遷移して 1 クリックで Before ⇄ After を往復できます（「[`/` と `/can` での 2 実行比較](#-と-can-での-2-実行比較)」）。 |
 | 操作をシナリオとして保存する | GUI で書き込んで反映された値を、シナリオの YAML としてブラウザで保存します（「[操作をシナリオとして保存する](gui.md#操作をシナリオとして保存する)」）。 |
 | ネットワークを外につなぐ | 次の実行で `can` か `ethernet` のネットワークをシミュレーションの外のどこにつなぐか（`--connect`）を選び、実行中はつないだネットワークを見ます（「[ネットワークを外につなぐ](#ネットワークを外につなぐ)」）。 |
 | ネットワークを設計する | 「ネットワークの設計」の画面で、設定ファイルの文の `networks` と participant の `network_names` を表で書き、その文の照合を隣で見ます（「[ネットワークの設計の画面](#ネットワークの設計の画面)」）。 |
@@ -45,6 +46,18 @@ ECU の変数の読み書きは、サーバーの API とクライアントの�
 - **落ちたログの行**: ランチャーが、読む側の遅さで書けなかったログの行（`log_dropped`）は、その位置に、落ちた行の数として表示します。
 - **ランチャーの異常終了**: ランチャーが結果を出さずに終わったら、異常終了と終了コード、ランチャーが標準エラーに書いた行（最初の 20 行と最後の 30 行）を表示します。終了を通知してこなかった participant の状態は「不明」になります（ランチャーが先に終わったので、その後どうなったかは画面にはわかりません）。
 - **ログの量**: ログは、participant ごとに直近の 2000 行（1 MiB まで）を見られます。それより古い行は、落とした行の数だけを表示します。
+
+### `/` と `/can` での 2 実行比較
+
+「実行」画面（`/`）の完了済みシナリオカードまたは手動タイムラインカードの **比較…** から、サーバー保持中の実行一覧（`front.timelines`。`Front.sweep()` や別タブで完了した実行も含む）またはローカルの `.timeline.json` ファイルを基準（**Before**）に選んで比較できます。
+
+- **両側 URL ピン留めと専用比較カード**: 比較を始めると URL クエリに `?timeline=<after>&compare=<before>` の両側が同時にピン留めされ（`api/timeline/<run_id>` およびメモリ限定の `local:after` / `local:before` のみ厳格受理し、`local:*` に対する HTTP 取得は一切発行しません）、現在のライブセッションの有無に依存しない専用比較カードへ切り替わります。比較中に別タブや `Front.sweep()` で別の実行が始まっても比較対象とカーソルを保ったままライブ実行バナー（**ライブ表示に戻る** 付き）のみを表示します。同じタブから新しく実行を開始したときはローカルスロットとクエリを解除してライブ追跡へ戻り、再読み込みで `local:*` スロットが空になった場合は HTTP 取得を行わず残存するサーバー実行またはライブ画面へ安全に縮退して再選択案内を表示します。
+- **構造化差分サマリ（`diffTimelines()` / `earliestDivergenceMs()`）**:
+  - **完全一致時**: 共通記録終端時刻付きの緑色一致バッジを表示します。
+  - **時刻付き乖離あり（`divergenceAt !== null`）**: **最初の乖離: `<t> ms`** ピル、**乖離箇所へズーム**、および **Before** / **After** 双方の **`<t> ms` の CAN を開く** ボタン（サーバー保持実行と `local:*` ファイルの両方で有効）を表示します。
+  - **非時刻差分のみ（`divergenceAt === null`）**: 記録終端の相違・追加/削除信号・CAN リング欠落・結果/メタデータ差分などの理由を明示し、壊れた時刻表示を出さずに時刻指定なしの Before / After CAN 遷移ボタンを有効化します。
+  - **ステップ判定根拠・信号・利用状態・Fault/イベント/CAN の内訳**: `scenarioFailureDiff` および `stepDiffs[]`（I/O 利用状態項目を含む `conditionDiffs`、`writeDiffs`、`beforeFailureWrite` / `afterFailureWrite`、デコード済み `signalDiffs` を含む `canEvidenceDiff`）、乖離した信号および I/O 利用状態履歴一覧（`availability.items[]`。クリックすると検索・プリセット・participant・非表示の絞り込みを解除して `firstDivergenceMs` 周辺へズーム＆カーソル固定）、および Fault・イベント・インライン CAN の差分と先頭時刻ジャンプを表示します。
+- **基準波形のゴースト重畳**: `<vehicle-sil-timeline>` は数値レーンに **Before** 基準波形を破線ゴーストとして重畳し（`written` / `sampled` 各系列独立）、離散レーンには基準ストリップを追加して、カーソル読み取りに `<before> → <after> (Δ <diff>)` を表示します。メモリ上のドキュメントを直接渡すためタイムラインの二重取得は発生しません。
 
 ## participant を自分で起動する
 
@@ -104,6 +117,7 @@ ECU の変数の読み書きは、サーバーの API とクライアントの�
 ### ID 別最新値（`ID 別最新値`）
 
 - **保持記録全体の ID 別固定行と集計対象の明示**: `(network, extended, id)` をキーに初回出現順で集計するため、複数バスで同じ CAN ID が流れても行の位置が安定します。`CanRingLog` 対応の実行中セッション（`ring_log_backed: true`）、終了後セッション、およびサーバー上のタイムラインリプレイ（`?timeline=api/timeline/<run_id>`）では、WebSocket の 4,000 件ライブ末尾だけでなく `GET api/runs/<run_id>/can/latest` で C++ `CanRingLog` / `.canlog` サイドカー全体を集計し、対象範囲バッジ（`対象: 保持リング全体`、`対象: 保持リング範囲（押し出し後）`、外部接続・非リング時の `対象: ライブ受信末尾（最大 4,000 件）`、ローカル `.timeline.json` 読み込み時の `対象: タイムライン内フレームのみ`）を明示します。
+- **独自画面・スクリプト向けの SDK 入口**: 独自の画面やスクリプトからライブ `CanRingLog` や保持済み `.canlog` の CAN・J1939 履歴を照会するには、`createCanQueryController()`（および `createCanRowDecodeCache()`）または `front.low.getCanSummary()`・`queryCanFrames()`・`getCanBuckets()`・`getCanLatest()`・`queryCanJ1939Messages()`・`getCanJ1939MessageDetail()` を使います（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollerfrontlowquerycanframes)）。
 - **変化バイト強調・間隔・仮想時刻ベースの停滞検知**: 前回フレームから変化したバイト（および DLC / CAN FD 拡張で増えたバイト）と DLC 変化（`prev_dlc`）を強調表示し、受信 `回数`、`間隔 (ms)`、`最終時刻 (ms)`、`状態`（`変化`・`受信中`・`停滞`）を表示します。停滞判定は仮想時刻の経過を `max(lastIntervalMs * 3, 500 ms)` と比較し、シミュレーション一時停止中や追従一時停止中は基準時刻を固定するため、一時停止中に健全な ID が誤って停滞扱いになりません。行をクリックすると、インスペクターに前回データ（16 進）、変化バイト数、DLC 変化の有無、受信回数、直近間隔が表示されます。
 
 ### シグナルデコード（`シグナル定義`）
@@ -122,8 +136,9 @@ ECU の変数の読み書きは、サーバーの API とクライアントの�
 - **Vector ASC エクスポート（`ASC エクスポート`）**: 所有権検証済みの `.canlog` サイドカーを持つ完了済み実行およびサーバーリプレイでは、`/can` ツールバーの **ASC エクスポート** から Vector ASC（`.asc`）を生成・ダウンロードできます（`POST api/runs/<run_id>/can/exports` + `GET can-exports/<ticket>/<filename>` によるストリーミングダウンロード。Bearer 認証付きのプログラム向け取得は `GET api/runs/<run_id>/can/exports/<export_id>`）。実行中・外部 CAN モニター接続・`.canlog` を持たないインライン／ローカルタイムラインではボタンを無効化し理由を表示します。パネル上では対象スコープ（実行 ID、Raw CAN ワイヤーフレームの `.asc` 出力、バス選択、**表示範囲を使用** / **全範囲にリセット** 付きの仮想時刻範囲、`on_unsupported` の `error`/`skip`）を明示します。**J1939** モードではバスのみを引き継ぎ、BAM / RTS/CTS の `TP.CM` / `TP.DT` フレームを欠落させないため PGN / Src / Dest / データ検索条件は引き継がず注意書きを表示します。完了後は 3 軸レポート（**実行サマリー**・**ソース記録の欠落**・**形式変換の忠実度**）と **.asc を再ダウンロード** リンクを表示し、`422 export-format-error` 等のエラー時は途中ファイルをダウンロードせずパネル内に表示します。
 - **タイムラインリプレイ（失敗時刻から構成生 CAN フレームまで追跡）**: CAN 録画を有効にした失敗シナリオの終了後、「実行」画面の埋め込みタイムライン失敗要約ストリップにある **失敗時刻の CAN を開く**（または操作バーの **CAN 記録を開く**／**この時刻の CAN を開く**、タイムライン上のフォールトバーや **CAN を開く**）を押すと、`/can?timeline=api/timeline/<run_id>&at=<ms>`（任意の `&view=trace|latest&mode=raw|j1939`）がその実行と失敗仮想時刻で開きます（`--record-after-fail-ms` で失敗後に録画が続いていても失敗時刻へ直接着地します）。**J1939** モードで再構成行をクリックすると J1939 メッセージ詳細インスペクターに全ペイロード・デコード済みシグナル・時系列の構成生フレーム一覧が表示され、任意の構成フレームをクリックすると **Raw CAN** モードの該当 `seq` へ直接ジャンプします。また **記録を開く** からローカルの形式 2 `.timeline.json` をブラウザで直接読み込め、**ライブへ戻る** でライブ表示に戻れます。
 - **リプレイカーソルとフォールトのクイックジャンプ**: タイムラインに `faults[]` が含まれる場合、`/can` のリプレイツールバーにフォールトのクイックジャンプチップ（`#<n> <network> <target> <direction> <window>`、未適用フォールトは破線枠）が並び、クリックすると `Trace` 表示の `effectiveStartMs ?? requestedStartMs` へ移動して最寄りフレームを選択し、リプレイカーソルを更新します。`Trace` / `Latest` で行を選ぶか **失敗時刻** を押したときもリプレイカーソルが更新されます（**ライブへ戻る** や別ファイル読み込みで解除）。
-- **アクティブフォールトとタップ観測位置の非対称性バナー**: 現在のリプレイカーソル時刻 `t`（`start == end` の瞬間フォールトは `t == start`、区間フォールトは `[effectiveStart, effectiveEnd)`）に重なる適用済みフォールトがある場合、バナーに配置（`can_bus_simulator` / `ecu_gate`）、ネットワーク、participant / コントローラー、方向、実効区間、`TX canceled` / `RX suppressed` ドロップ数が表示されます。`direction` が `rx` / `both` または `placement` が `ecu_gate` のフォールトが有効なときは、**Tap placement asymmetry (Bus Observer View)**（バス観測点と ECU 内部の差異）バナーで、`can_frames[]` が仮想バスタップ上の記録であり遮断対象 ECU に届かなかった他ノード送信フレームも表示され得ることを案内します。
-- **仮想時刻の最寄りフレームジャンプ**: `?at=<ms>`（または失敗シナリオのリプレイ上部にある **失敗時刻: ... ms** ボタン）は、必要に応じて描画ウィンドウを広げ、一致する最寄りフレームを強調・自動選択してスクロールします。インスペクターの **この時刻の Timeline を開く** から、「実行」画面の埋め込みタイムラインや別タブのスタンドアロン `timeline/` 画面へその仮想時刻で移動できます。
+- **アクティブフォールトとタップ観測位置の非対称性バナー**: 現在のリプレイカーソル時刻 `t`（`start == end` の瞬間フォールトは `t == start`、区間フォールトは `[effectiveStart, effectiveEnd)`）に重なる適用済みフォールトがある場合、バナーに配置（`can_bus_simulator` / `ecu_gate`）、ネットワーク、participant / コントローラー、方向、実効区間、`TX canceled` / `RX suppressed` ドロップ数（`ecu_gate` など件数を計測できない配置では `未計測`）が表示されます。`direction` が `rx` / `both` または `placement` が `ecu_gate` のフォールトが有効なときは、**Tap placement asymmetry (Bus Observer View)**（バス観測点と ECU 内部の差異）バナーで、`can_frames[]` が仮想バスタップ上の記録であり遮断対象 ECU に届かなかった他ノード送信フレームも表示され得ることを案内します。
+- **仮想時刻の最寄りフレームジャンプ**: `?at=<ms>`（または失敗シナリオのリプレイ上部にある **失敗時刻: ... ms** ボタン）は、必要に応じて描画ウィンドウを広げ、一致する最寄りフレームを強調・自動選択してスクロールします。インスペクターの **この時刻の Timeline を開く** から、有効な `api/timeline/<run_id>` または `local:after` / `local:before` スロットに対して「実行」画面の埋め込みタイムラインへ直接戻れるほか、サーバー保持実行では別タブのスタンドアロン `timeline/` 画面も開けます（サーバー実行同士の比較時は `&compare=/api/timeline/<peer>` を自動付与、`local:*` 時は非表示）。
+- **Before ⇄ After 比較切替と `/` 往復**: `/` の比較カードやタイムラインから `/can` へ遷移すると、`/can?timeline=<active>&compare=<peer>&compareRole=<after|before>&at=<ms>&mode=<raw|j1939>&view=<trace|latest>` が引き継がれます（`api/timeline/<run_id>` と `local:after` / `local:before` のみ厳格受理し、不正値は無視、HTTP 取得なし。`local:*` は `TimelineCompareStore` から直接解決し、再読み込み等で空のときは HTTP 取得せず残存サーバー実行またはライブ画面へ縮退して案内バナーを表示します）。リプレイ比較バーの **Before ⇄ After** 切替は現在の `mode`・`view` を明示付与し、バス・ID・PGN・SA/DA・データ絞り込みとインライン Codec デコードキャッシュを維持したまま切り替えます。**ID 別最新値** ビューで行選択中に切り替える場合は、Run 終端の最終フレーム時刻ではなく乖離フォーカス時刻（`focusAtMs`）を優先引き継ぎします。比較バーの **タイムライン比較へ戻る**（`at` 省略時でも動作）またはインスペクターから `/` へ戻るときは、Before 側を表示中でも After（`timeline`）× Before（`compare`）を反転させずに復元します。**ライブへ戻る** および単独の **記録を開く** では `timeline`・`compare`・`compareRole`・`at` を一括クリアします。
 - **オフライン CLI 抽出・ASC 書き出し**: 同じ `.timeline.json` / `.canlog` に対して gRPC パッケージ不要でコマンドライン解析・書き出しを行うには、`python -S -m vehicle_sil_control timeline can`、`timeline j1939`（`--pgn`、`--detail <FIRST_SEQ>`、`--codec`）、および `timeline export --format asc -o <out.asc> --json` を使います（`.dbc`/`.json` コーデックと ASC 書き出しは `python -S` 対応、`.yaml`/`.yml` コーデックは PyYAML を遅延読込。移動・共有時は `*.timeline.json` と `*.canlog` をペアで扱い、バイナリ `.canlog` と `--codec` には `vehicle_sil_can_log_c`（`tools` 同梱またはソースから単体ビルド）を使用。[CLI](control-api.md#cli)、[CAN / J1939・信号デコードの 4 データソース対応表](control-api.md#can--j1939信号デコードの-4-データソース対応表)、[ランタイム信号デコード](j1939-codec.md#ランタイム信号デコードyamldbcpython-sdkgui-rest-api)）。
 
 ### 外部 SIL Kit レジストリ接続（`外部接続`）
@@ -452,7 +467,7 @@ sections:
 
 サンプルの画面の機能です（ダッシュボードのファイルから使います）。
 
-自分で書いた画面のコンポーネントを、ダッシュボードに置けます。パネルは custom element を定義する ES モジュールで、設定ファイルの隣の `panels/` に置き、ダッシュボードのファイルの `panels:` に書きます（書いたものだけを読み込みます）。例は [examples/ecu_main/panels/rpm-bar.js](../../examples/ecu_main/panels/rpm-bar.js)（素の JavaScript。回転数を棒で表示する）です。
+自分で書いた画面のコンポーネントを、ダッシュボードに置けます。パネルは custom element を定義する ES モジュールで、設定ファイルの隣の `panels/` に置き、ダッシュボードのファイルの `panels:` に書きます（書いたものだけを読み込みます）。`definePanel` を使った動作例は [examples/ecu_main/panels/rpm-bar.js](../../examples/ecu_main/panels/rpm-bar.js)（ゼロビルドの JavaScript。回転数を棒で表示する）です。
 
 画面は、`panels:` のモジュールを全部読み込み終えてから、`panel:` の名前の要素を作り、次のプロパティを渡してから、ページに挿入します（`connectedCallback` で使えます）。
 
@@ -464,9 +479,57 @@ sections:
 | `variables` | 項目の `variables`（`[{peer, name}]`） |
 
 - **ホットリロード対応登録（`definePanel` / `mountPanel`）と `↻` ボタン**: カスタムパネルは `@vehicle-sil/gui-client/panel`（または `/vsil/vehicle-sil-gui-client.mjs`。型定義単体は `/vsil/panel.d.ts`）の `definePanel(tag, impl)` で登録してください。パネル枠ヘッダーの **`↻`** ボタンを押すと、同一オリジンかつキャッシュバスト付き URL（`/panels/<key>/<path>?v=<n>`、CSP `script-src 'self'` 準拠）でモジュールを再取得し、旧要素を破棄して新しい要素を再マウントします。`definePanel` は拡充された `PanelVariableHandle`（`enumLabel`・`items`・`lastWriteProblem`・Promise 返却型 `write()`）も提供します。既存の生 `customElements.define(tag, ...)` を使うパネルが再読込時に `NotSupportedError` を投げた場合も、他ウィジェットを壊さずに捕捉し、`definePanel` への移行案内をパネル枠内へ表示します。
-- TypeScript のカスタムパネルでは、`import type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'`（または `/vsil/panel.d.ts`）で `{ client, front, options, variables }` に型を付けられます。
-- パネルは自分で何も import せずに、`front`（例: `front.variable(ref)`）または `client`（`client.variables.watch(...)`、`client.variables.write(...)`）を使えます。
-- 要素がページから外れたら（画面を移動した、セクションを畳んだ、絞り込みで隠れた）、`disconnectedCallback` で watch を `close()` します。
+- **`styles` 指定時の安全な DOM 操作と最小動作例**: `definePanel` / `mountPanel` に `styles` を渡すと、`ctx.host` の先頭に `<style data-vsil-panel-style>` が挿入されます。`ctx.host.replaceChildren(...)` を直接呼ぶとこのスタイル要素ごと消えてしまうため、専用のコンテナ要素を `ctx.host.append(root)` で追加し、描画更新は `root.replaceChildren(...)` のように `root` の内側で行ってください。イベントリスナーに `{ signal: ctx.signal }` を渡し、変数購読に `PanelVariableHandle` を使うことで、ホットリロード時も表示・購読・書き込みが二重化しません。
+
+  ```js
+  /**
+   * @typedef {import('/vsil/panel.d.ts').PanelContext<{ step?: number }>} StepPanelContext
+   * @typedef {import('/vsil/panel.d.ts').PanelVariableSnapshot} PanelVariableSnapshot
+   */
+  import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+
+  definePanel('step-panel', {
+    styles: 'step-panel .body { display: flex; gap: 0.5rem; align-items: center; }',
+    /** @param {StepPanelContext} ctx */
+    mount(ctx) {
+      const handle = ctx.variable(0);
+      const root = document.createElement('div');
+      root.className = 'body';
+      ctx.host.append(root); // ctx.host 先頭の <style data-vsil-panel-style> を消さない
+      if (!handle) {
+        root.textContent = 'No variable bound';
+        return;
+      }
+      const valueEl = document.createElement('output');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '+10';
+      root.replaceChildren(valueEl, button);
+
+      /** @param {PanelVariableSnapshot} snap */
+      const render = (snap) => {
+        // snap.view.availability は 'unknown' | 'active' | 'inactive' に絞り込まれている
+        root.dataset.availability = snap.view.availability;
+        valueEl.textContent = snap.text ? `${snap.text} ${snap.unit}`.trim() : '—';
+        button.disabled = !snap.canWrite || snap.writing;
+      };
+      render(handle.get());
+      handle.subscribe(render, { periodMs: 100 }); // アンマウント・再読込時に自動解除
+      button.addEventListener(
+        'click',
+        () => {
+          const next = (typeof handle.value === 'number' ? handle.value : 0) + (ctx.options.step ?? 10);
+          void handle.write(next).catch(() => undefined);
+        },
+        { signal: ctx.signal },
+      );
+    },
+  });
+  ```
+
+- TypeScript のカスタムパネルでは、`import type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'` で型を付けられます。ゼロビルドの JavaScript パネルをローカルの `tsc --noEmit --checkJs` で型検査するには、`tsconfig.json` で `/vsil/panel.d.ts` と `/vsil/vehicle-sil-gui-client.mjs` の両方を `./tools/current/client/panel.d.ts` へ割り当ててください（`panel.d.ts` 先頭の `tsconfig.json` 例を参照）。
+- パネルは自分で何も import せずに、`front`（例: `front.variable(ref)`）または `client`（`client.variables.watch(...)`、`client.variables.write(...)`）を直接使うこともできます。
+- `definePanel` / `mountPanel` を使う場合、`PanelVariableHandle.subscribe()` と `ctx.signal` は要素がページから外れたり再読み込みされたりするときに自動解除されます。生の custom element で `client.variables.watch(...)` を直接使う場合は、`disconnectedCallback` で `close()` してください。
 - モジュールを読み込めない、`panel:` の名前の要素が定義されていない、要素を作れないときは、その場所に理由を表示します（ほかのコンポーネントは描きます）。
 - 別の設定ファイルの同じ名前のパネルを前に読み込んでいると、このファイルのモジュールは定義に失敗し、前の定義で描きます。そのときも、その場所に通知を表示します（ページを読み込み直すと、このファイルのモジュールで描きます）。
 - パネルの中で起きたエラーは、ブラウザの開発者ツールのコンソールに表示されます。

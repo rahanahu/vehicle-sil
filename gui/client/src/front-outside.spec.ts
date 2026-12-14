@@ -1,14 +1,14 @@
 import { ActionError } from './front-types';
-import { httpExamples } from './testing/protocol-examples';
+import { httpExample } from './testing/protocol-examples';
 import {
   alreadyRunning,
-  defaultRuntime,
   notRunning,
   serverAllowed,
   startOk,
   stateEvent,
   summary,
   useFrontHarness,
+  helloMsg,
 } from './testing/front-harness';
 
 describe('the front door: connecting outside', () => {
@@ -31,7 +31,7 @@ describe('the front door: connecting outside', () => {
 
     it('lists one network of the file when asked, as one list of every backend in the answer order', async () => {
       const rig = await open();
-      const example = (await httpExamples()).find((e) => e.name === 'connections')!;
+      const example = httpExample('connections');
       const list = rig.front.connections({ network: 'ETH_EXT' }, { file: 'connect.yaml' });
       const request = rig.http.expectOne('api/connections');
       expect(request.request).toMatchObject({
@@ -141,7 +141,7 @@ describe('the front door: connecting outside', () => {
 
     it('checks the intent as a start would send it, and leaves a refusal out of the problem', async () => {
       const rig = await open();
-      const example = (await httpExamples()).find((e) => e.name === 'check-connect')!;
+      const example = httpExample('check-connect');
       const check = rig.front.check(
         { connect: { ETH_EXT: 'fake0' }, time_policy: 'free' },
         { file: 'connect.yaml' },
@@ -174,7 +174,7 @@ describe('the front door: connecting outside', () => {
     it('sends one check at a time, shares a check of the same intent, and drops a waiting check that every caller aborted', async () => {
       const rig = await open();
       const file = { file: 'connect.yaml' };
-      const passed = (await httpExamples()).find((e) => e.name === 'check-connect')!.response;
+      const passed = httpExample('check-connect').response;
       const first = rig.front.check({ disable: ['A'], manual: ['M'] }, file);
       // The same intent and file, also with the fields in another order: the check on its way
       const same = rig.front.check({ manual: ['M'], disable: ['A'] }, file);
@@ -213,7 +213,7 @@ describe('the front door: connecting outside', () => {
     it('sends the next check after a refused one, checks again afresh when asked, and sends no waiting check after close', async () => {
       const rig = await open();
       const file = { file: 'connect.yaml' };
-      const passed = (await httpExamples()).find((e) => e.name === 'check-connect')!.response;
+      const passed = httpExample('check-connect').response;
       const busy = rig.front.check({ disable: ['A'] }, file).catch((e: unknown) => e);
       const going = rig.http.expectOne('api/check');
       // Asked again by the user: not the answer on its way (it may have read the file before it was fixed)
@@ -255,8 +255,7 @@ describe('the front door: connecting outside', () => {
     });
 
     describe('the text of a configuration file', () => {
-      const example = async (name: string) =>
-        (await httpExamples()).find((e) => e.name === name)!.response;
+      const example = async (name: string) => httpExample(name).response;
 
       it('reads the saved text, the start-up file by default, and leaves a refusal out of the problem', async () => {
         const rig = await open();
@@ -310,7 +309,7 @@ describe('the front door: connecting outside', () => {
         });
         rig.http.expectNone('api/config');
         // The server's refusal, with the launcher's findings
-        const refusal = (await httpExamples()).find((e) => e.name === 'error-commands-changed')!;
+        const refusal = httpExample('error-commands-changed');
         const refused = rig.front
           .saveConfig({ file: 'simulation.yaml', text: 'x', stamp: 'a'.repeat(64) })
           .then(
@@ -332,16 +331,11 @@ describe('the front door: connecting outside', () => {
           code: 'command-changes-allowed',
           message: 'the GUI server was started with --allow-command-changes',
         };
-        const hello = (save: object) => ({
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.7.0',
-          instance: 'x',
-          session: null,
-          allowed: { ...serverAllowed(1, startOk, notRunning), save },
-          replay: null,
-          runtime: defaultRuntime,
-        });
+        const hello = (save: object) =>
+          helloMsg({
+            version: '0.7.0',
+            allowed: { ...serverAllowed(1, startOk, notRunning), save },
+          });
         await rig.deliver(hello({ ...startOk, caution }), {
           type: 'synced',
           run_id: null,
@@ -556,16 +550,10 @@ describe('the front door: connecting outside', () => {
     it('reads the rows from the summary of a page that joins a run on its way', async () => {
       const rig = await open();
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
+        helloMsg({
           session: summary({ launcher_state: { ...stateEvent(4, { outside: [row()] }), seq: 14 } }),
           allowed: serverAllowed(3, alreadyRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 40 },
       );
       expect(rig.front.outside.get().map((o) => o.network)).toEqual(['ETH_EXT']);

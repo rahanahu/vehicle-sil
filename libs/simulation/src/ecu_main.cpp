@@ -420,7 +420,8 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
         // What this executable takes from whoever starts it (the same for every way to call it).
         description.features = {std::string(ecu_executable::kFeatureMapNetwork),
                                  std::string(ecu_executable::kFeatureJ1939Node),
-                                 std::string(ecu_executable::kFeatureSampleEveryStep)};
+                                 std::string(ecu_executable::kFeatureSampleEveryStep),
+                                 std::string(ecu_executable::kFeatureDescribeAvailability)};
         if (!describe_out->write(to_json(description)))
         {
             return fail(name, kExitSetupFailed, "could not write the description to stdout (is it closed?)");

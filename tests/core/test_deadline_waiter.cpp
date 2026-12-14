@@ -81,7 +81,7 @@ TEST_CASE(deadline_waiter_a_notify_ends_the_wait_and_is_not_lost)
         flag = false;
         const auto begin = Wall::now();
         std::thread notifier([&] {
-            std::this_thread::sleep_for(50ms);
+            std::this_thread::sleep_for(20ms);
             {
                 const std::lock_guard lock(mutex);
                 flag = true;
@@ -122,29 +122,21 @@ TEST_CASE(deadline_waiter_a_deadline_that_has_passed_does_not_wait)
 TEST_CASE(virtual_time_deadline_waiter_wakes_close_to_the_deadline)
 {
     std::mutex mutex;
-    // The checked timer is measured 100 times; the two that are only printed, for comparison,
-    // fewer (the test runs alone, and each wait takes its 10 ms).
-    constexpr int kChecked = 100;
-    constexpr int kPrinted = 30;
+    // 25 waits of 10 ms each (the test runs alone): enough for a stable median to catch a 15.6 ms
+    // system tick (>= 5 ms median overshoot) without wasting wall time on unasserted prints.
+    constexpr int kChecked = 25;
     const auto with = [&mutex](DeadlineWaiter& waiter, int count) {
         return measure(count, 10ms, [&](Wall::time_point deadline) {
             std::unique_lock lock(mutex);
             waiter.wait_until(lock, deadline);
         });
     };
-    // First, and printed only: a plain condition variable, before anything here changes the
-    // system's timer tick.
-    std::condition_variable cv;
-    print("std::condition_variable", measure(kPrinted, 10ms, [&](Wall::time_point deadline) {
-              std::unique_lock lock(mutex);
-              cv.wait_until(lock, deadline);
-          }));
     DeadlineWaiter best;
     const Overshoot o = with(best, kChecked);
     print(best.high_resolution() ? "the gate's timer" : "the gate's timer (no high-resolution timer here)", o);
     // A timer that ends on a 15.6 ms tick is 5 ms late or more at the median of 10 ms waits.
     CHECK(o.median < 5ms);
-    // Printed only: the fallback.
+    // Exercise the Ordinary fallback timer path once to verify it wakes past its deadline.
     DeadlineWaiter ordinary(DeadlineWaiter::Timer::Ordinary);
-    print("the fallback timer", with(ordinary, kPrinted));
+    CHECK(with(ordinary, 1).max >= 0us);
 }

@@ -4,7 +4,7 @@ import { STALE_EVENTS_NOTICE } from './session';
 import { runOutcome } from './session-state';
 import { FakeHttp } from './testing/fake-http';
 import { FakeSocket, FakeWebSockets } from './testing/fake-web-socket';
-import { WebSocketExample, httpExamples, webSocketExamples } from './testing/protocol-examples';
+import { WebSocketExample, httpExample, webSocketExamples } from './testing/protocol-examples';
 
 /** What the tests read (the readable values of the session copy, as functions that return the value). */
 function view(client: GuiClient) {
@@ -256,7 +256,7 @@ describe('SessionFeed', () => {
 
   it('sends instance, run_id, and after_stream_seq on reconnect and appends delta logs without duplicates', async () => {
     const { run, socket } = open();
-    const runningExample = (await httpExamples()).find((item) => item.name === 'session-running');
+    const runningExample = httpExample('session-running');
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
@@ -345,7 +345,7 @@ describe('SessionFeed', () => {
 
   it('keeps after_stream_seq unchanged when delayed values frames arrive outside stream_seq', async () => {
     const { socket } = open();
-    const runningExample = (await httpExamples()).find((item) => item.name === 'session-running');
+    const runningExample = httpExample('session-running');
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
@@ -386,7 +386,7 @@ describe('SessionFeed', () => {
 
   it('rebuilds from scratch when the server instance changes or on full replay after resync', async () => {
     const { run, socket } = open();
-    const runningExample = (await httpExamples()).find((item) => item.name === 'session-running');
+    const runningExample = httpExample('session-running');
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
@@ -436,7 +436,7 @@ describe('SessionFeed', () => {
 
   it('switches runs cleanly and computes elapsedMs from run_t0_ms', async () => {
     const { run, socket } = open();
-    const runningExample = (await httpExamples()).find((item) => item.name === 'session-running');
+    const runningExample = httpExample('session-running');
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
@@ -546,7 +546,7 @@ describe('SessionFeed', () => {
     const { socket } = open(http);
     play(socket, 'ws-pass', 0, 2);
     const client = clientsLast();
-    const example = (await httpExamples()).find((item) => item.name === 'session-running');
+    const example = httpExample('session-running');
     const response = example?.response as { session: Record<string, unknown> };
     const received: string[] = [];
     client.session.onMessages((batch) => received.push(...batch.map((message) => message.type)));

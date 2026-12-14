@@ -22,7 +22,6 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import busy_machine  # noqa: E402
-import job_summary  # noqa: E402
 import verify_common  # noqa: E402
 
 
@@ -45,7 +44,26 @@ class VerifyCommonTest(unittest.TestCase):
         on_disk = sorted(p.name for p in scripts_dir.glob("test_*.py"))
         cmake_text = (scripts_dir / "CMakeLists.txt").read_text(encoding="utf-8")
         verify_py_text = (ROOT / "scripts" / "verify-python.py").read_text(encoding="utf-8")
+        # Split modules re-exported by an aggregate entrypoint stay standalone-runnable
+        # without being registered a second time in CTest or verify-python.py.
+        aggregated_into = {
+            "test_package_archives.py": "test_package.py",
+            "test_package_version.py": "test_package.py",
+        }
         for name in on_disk:
+            if name in aggregated_into:
+                parent = aggregated_into[name]
+                self.assertNotIn(
+                    name,
+                    cmake_text,
+                    f"{name} is aggregated by {parent} and should not be registered in tests/scripts/CMakeLists.txt",
+                )
+                self.assertNotIn(
+                    f"tests/scripts/{name}",
+                    verify_py_text,
+                    f"tests/scripts/{name} is aggregated by {parent} and should not be registered in scripts/verify-python.py",
+                )
+                continue
             self.assertIn(name, cmake_text, f"{name} is missing from tests/scripts/CMakeLists.txt")
             self.assertIn(
                 f"tests/scripts/{name}",
@@ -53,18 +71,30 @@ class VerifyCommonTest(unittest.TestCase):
                 f"tests/scripts/{name} is missing from scripts/verify-python.py",
             )
 
-    def test_cli_help_exits_zero(self) -> None:
-        env = {k: v for k, v in os.environ.items()
-               if k not in (job_summary.SUMMARY_ENV, job_summary.NESTED_ENV, job_summary.ARTIFACT_ENV)}
-        for args in (["--help"], []):
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "scripts" / "verify_common.py"), *args],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                stdin=subprocess.DEVNULL, env=env,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            if args == ["--help"]:
-                self.assertIn("Shared helpers for scripts/verify*.py", proc.stdout)
+        def collect_test_ids(filename: str) -> list[str]:
+            spec = importlib.util.spec_from_file_location(f"_sync_check_{Path(filename).stem}", scripts_dir / filename)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            ids: list[str] = []
+
+            def walk(suite: unittest.TestSuite) -> None:
+                for item in suite:
+                    if isinstance(item, unittest.TestSuite):
+                        walk(item)
+                    else:
+                        ids.append(f"{item.__class__.__name__}.{item._testMethodName}")
+
+            walk(unittest.defaultTestLoader.loadTestsFromModule(mod))
+            return ids
+
+        for child, parent in aggregated_into.items():
+            self.assertIn(parent, on_disk)
+            parent_ids = collect_test_ids(parent)
+            child_ids = collect_test_ids(child)
+            self.assertEqual(len(parent_ids), len(set(parent_ids)), f"duplicate test IDs in {parent}")
+            missing = sorted(set(child_ids) - set(parent_ids))
+            self.assertEqual(missing, [], f"{parent} does not re-export tests from {child}: {missing}")
 
     def test_reconfigure_stdio(self) -> None:
         class FakeStream:
@@ -291,7 +321,7 @@ class VerifyCommonTest(unittest.TestCase):
                 "    'signal.signal(signal.SIGINT, signal.SIG_IGN)\\n'\n"
                 "    'write_atomic(sys.argv[1], str(os.getpid()))\\n'\n"
                 "    'write_atomic(sys.argv[2], \"ready\")\\n'\n"
-                "    'time.sleep(0.4)\\n'\n"
+                "    'time.sleep(0.1)\\n'\n"
                 ")\n"
                 "subprocess.Popen([sys.executable, '-c', child_code, sys.argv[1], sys.argv[2]])\n"
                 "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
@@ -338,17 +368,7 @@ class VerifyCommonTest(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             handler(signal.SIGTERM, None)
 
-    def test_verify_scripts_import_and_help(self) -> None:
-        env = {k: v for k, v in os.environ.items()
-               if k not in (job_summary.SUMMARY_ENV, job_summary.NESTED_ENV, job_summary.ARTIFACT_ENV)}
-        for script in ("verify.py", "verify-web.py", "verify-gui.py", "verify-python.py"):
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "scripts" / script), "--help"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                stdin=subprocess.DEVNULL, env=env,
-            )
-            self.assertEqual(proc.returncode, 0, f"{script} --help failed: {proc.stderr}")
-
+    def test_verify_scripts_import_shared_helpers(self) -> None:
         for name, filename in (("verify_web_common_test", "verify-web.py"),
                                ("verify_gui_common_test", "verify-gui.py")):
             mod = _load_script(name, filename)

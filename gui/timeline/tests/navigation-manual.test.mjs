@@ -15,19 +15,20 @@ import { modelMetadata } from '../src/model.ts';
 import {
   findNodes,
   fixture,
+  flush,
   makeDynamicTimeline,
   makeSeries,
+  makeStep,
+  makeVariable,
   model,
+  mount,
   reference,
   withMockDom,
 } from './support.mjs';
 
 test('logic analyzer: event lane sits below variable lanes and is omitted cleanly when steps is empty', async () => {
   await withMockDom(async ({ Element }) => {
-    const el = new Element();
-    el.data = reference('fails_beside');
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(Element, reference('fails_beside'));
 
     const chart = el._shadow.getElementById('chart');
     const laneClasses = chart.children
@@ -37,13 +38,10 @@ test('logic analyzer: event lane sits below variable lanes and is omitted cleanl
     assert.ok(laneClasses.at(-1).includes('steps'), 'steps lane is at the bottom below waveforms');
 
     // Eventless timeline omits the event lane completely and uses clean summary text.
-    const eventless = JSON.parse(JSON.stringify(reference('motions')));
+    const eventless = reference('motions');
     eventless.steps = [];
     eventless.lines = [];
-    const el2 = new Element();
-    el2.data = eventless;
-    el2.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el2 = await mount(Element, eventless);
     const chart2 = el2._shadow.getElementById('chart');
     const stepLanes2 = chart2.children.filter(
       (c) => typeof c.className === 'string' && c.className.split(' ').includes('steps'),
@@ -120,9 +118,9 @@ test('logic analyzer: pixel-width row packing prevents label overlap and labels 
 
 test('logic analyzer: simultaneous events render cluster badge and list all siblings with unordered wording', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = JSON.parse(JSON.stringify(reference('fails_beside')));
+    const tl = reference('fails_beside');
     tl.steps = [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'set',
@@ -132,12 +130,7 @@ test('logic analyzer: simultaneous events render cluster badge and list all sibl
         start_ms: 50,
         at_ms: 50,
         end_ms: 50,
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
+      }),
       {
         ...tl.steps[1],
         index: 2,
@@ -153,10 +146,7 @@ test('logic analyzer: simultaneous events render cluster badge and list all sibl
     );
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(Element, tl);
 
     const clusters = el._shadow.querySelectorAll('.sim-cluster');
     assert.equal(clusters.length, 1);
@@ -173,7 +163,7 @@ test('logic analyzer: simultaneous events render cluster badge and list all sibl
     // Japanese wording explicitly states non-causal order.
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const bannerJa = el._shadow.querySelectorAll('[data-testid=simultaneous-banner]');
     assert.equal(bannerJa.length, 1);
     assert.match(bannerJa[0].textContent, /表示順は因果関係を示しません/);
@@ -184,32 +174,8 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
   await withMockDom(async ({ Element: MockElement }) => {
     const tl = makeDynamicTimeline({
       variables: [
-        {
-          name: 'Brake.pressure',
-          participant: 'Brake',
-          type: 'real',
-          causality: 'output',
-          unit: 'bar',
-          min: 0,
-          max: 200,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Brake.fault_latch',
-          participant: 'Brake',
-          type: 'bool',
-          causality: 'output',
-          unit: '',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
+        makeVariable('Brake.pressure', { unit: 'bar', min: 0, max: 200 }),
+        makeVariable('Brake.fault_latch', { type: 'bool', unit: '', min: null, max: null }),
         {
           name: 'ADAS.aeb_state',
           participant: 'ADAS',
@@ -228,7 +194,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
         },
       ],
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 4,
           kind: 'set',
@@ -237,13 +203,8 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
           start_ms: 0,
           at_ms: 0,
           end_ms: 0,
-          code: null,
-          message: null,
-          lines: [],
-          watch: null,
-          failed: null,
-        },
-        {
+        }),
+        makeStep({
           index: 2,
           line: 8,
           kind: 'ramp',
@@ -255,7 +216,6 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
           end_ms: 940,
           code: 'scenario-failed',
           message: 'pressure dropped',
-          lines: [],
           watch: {
             mode: 'during',
             from_ms: 540,
@@ -271,7 +231,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -347,7 +307,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
     });
     el.data = tl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(loaded.failure.at, 640);
 
     // End-edge bool transition at recorded_to_ms (640 ms) draws crisp → true badge.
@@ -359,7 +319,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
 
     el.from = 150;
     el.to = 300;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
     assert.ok(Math.abs(el.to - el.from - 150) < 1e-6);
     assert.equal(el.cursor, 640);
@@ -367,13 +327,13 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
 
     // Filtering signals (including empty array) never resets zoom, cursor, or step.
     el.variables = ['Brake.pressure'];
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.ok(Math.abs(el.to - el.from - 150) < 1e-6);
     assert.equal(el.cursor, 640);
     assert.equal(el.step, 2);
 
     el.variables = [];
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const varNames = el._shadow.querySelectorAll('.var-name');
     assert.equal(varNames.length, 0, 'explicit empty variables array hides all variable lanes');
     assert.equal(el.cursor, 640);
@@ -394,48 +354,19 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
   await withMockDom(async ({ Element: MockElement }) => {
     const shortTl = makeDynamicTimeline({
       variables: [
-        {
-          name: 'Brake.pressure',
-          participant: 'Brake',
-          type: 'real',
-          causality: 'output',
-          unit: 'bar',
-          min: 0,
-          max: 180,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Brake.fault_latch',
-          participant: 'Brake',
-          type: 'bool',
-          causality: 'output',
-          unit: '',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'ADAS.override',
-          participant: 'ADAS',
+        makeVariable('Brake.pressure', { unit: 'bar', min: 0, max: 180 }),
+        makeVariable('Brake.fault_latch', { type: 'bool', unit: '', min: null, max: null }),
+        makeVariable('ADAS.override', {
           type: 'bool',
           causality: 'input',
           unit: '',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
           written: true,
-          watched: true,
-        },
+        }),
       ],
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 5,
           kind: 'set',
@@ -444,13 +375,8 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
           start_ms: 200,
           at_ms: 200,
           end_ms: 200,
-          code: null,
-          message: null,
-          lines: [],
-          watch: null,
-          failed: null,
-        },
-        {
+        }),
+        makeStep({
           index: 2,
           line: 8,
           kind: 'expect',
@@ -461,7 +387,6 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
           end_ms: 300,
           code: 'scenario-failed',
           message: 'fault latched',
-          lines: [],
           watch: {
             mode: 'during',
             from_ms: 200,
@@ -480,7 +405,7 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries('Brake.pressure', 'sampled', [[0, 100]], { last_ms: 250 }),
@@ -539,7 +464,7 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
     });
     el.data = shortTl;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     assert.ok(emitted.some(([type]) => type === 'cursorchange'));
     assert.ok(emitted.some(([type]) => type === 'stepselect'));
@@ -570,33 +495,19 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
     // Built-in #participants hides automatically when `variables` is host-managed.
     assert.equal(el._shadow.getElementById('participants').hidden, false);
     el.variables = ['Brake.fault_latch'];
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el._shadow.getElementById('participants').hidden, true);
     el.variables = null;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el._shadow.getElementById('participants').hidden, false);
   });
 });
 
 test('stepFocusView preserves whole-run view when selecting steps at domain edges d0 and d1', () => {
   const tl = makeDynamicTimeline({
-    variables: [
-      {
-        name: 'Brake.pressure',
-        participant: 'Brake',
-        type: 'real',
-        causality: 'output',
-        unit: 'bar',
-        min: 0,
-        max: 180,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-    ],
+    variables: [makeVariable('Brake.pressure', { unit: 'bar', min: 0, max: 180 })],
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 1,
         kind: 'set',
@@ -606,13 +517,8 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
         at_ms: 0,
         end_ms: 0,
         status: 'passed',
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
-      {
+      }),
+      makeStep({
         index: 2,
         line: 2,
         kind: 'wait',
@@ -622,13 +528,8 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
         at_ms: 940,
         end_ms: 940,
         status: 'passed',
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
-      {
+      }),
+      makeStep({
         index: 3,
         line: 3,
         kind: 'check',
@@ -638,12 +539,7 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
         at_ms: 940,
         end_ms: 940,
         status: 'passed',
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries(
@@ -679,49 +575,26 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
 test('modelMetadata keeps watched strictly from info.watched and exposes recorded for extra recorded signals', () => {
   const tl = makeDynamicTimeline({
     variables: [
-      {
-        name: 'Engine.engine.throttle',
-        participant: 'Engine',
-        type: 'real',
+      makeVariable('Engine.engine.throttle', {
         causality: 'input',
         unit: '%',
         min: 0,
         max: 100,
-        items: [],
-        ecu_step_ms: 10,
         written: true,
         watched: false,
-      },
-      {
-        name: 'Engine.engine.speed',
-        participant: 'Engine',
+      }),
+      makeVariable('Engine.engine.speed', { type: 'integer', unit: 'rpm', min: null, max: null }),
+      makeVariable('Dashboard.dashboard.engine_speed', {
         type: 'integer',
-        causality: 'output',
         unit: 'rpm',
         min: null,
         max: null,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
-        watched: true,
-      },
-      {
-        name: 'Dashboard.dashboard.engine_speed',
-        participant: 'Dashboard',
-        type: 'integer',
-        causality: 'output',
-        unit: 'rpm',
-        min: null,
-        max: null,
-        items: [],
-        ecu_step_ms: 10,
-        written: false,
         watched: false,
         recorded: true,
-      },
+      }),
     ],
     steps: [
-      {
+      makeStep({
         index: 1,
         line: 5,
         kind: 'set',
@@ -730,12 +603,7 @@ test('modelMetadata keeps watched strictly from info.watched and exposes recorde
         start_ms: 0,
         at_ms: 0,
         end_ms: 0,
-        code: null,
-        message: null,
-        lines: [],
-        watch: null,
-        failed: null,
-      },
+      }),
     ],
     series: [
       makeSeries('Engine.engine.throttle', 'written', [[0, 50]], { encoding: 'all' }),
@@ -793,50 +661,26 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
       },
       recorded_to_ms: 500,
       variables: [
-        {
-          name: 'Engine.engine.speed',
-          participant: 'Engine',
+        makeVariable('Engine.engine.speed', { type: 'integer', unit: 'rpm', min: null, max: null }),
+        makeVariable('Dashboard.dashboard.engine_speed', {
           type: 'integer',
-          causality: 'output',
           unit: 'rpm',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'Dashboard.dashboard.engine_speed',
-          participant: 'Dashboard',
-          type: 'integer',
-          causality: 'output',
-          unit: 'rpm',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
           watched: false,
           recorded: true,
-        },
-        {
-          name: 'Static.flag',
-          participant: 'Static',
+        }),
+        makeVariable('Static.flag', {
           type: 'bool',
-          causality: 'output',
           unit: '',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
           watched: false,
           recorded: true,
-        },
+        }),
       ],
       steps: [
-        {
+        makeStep({
           index: 1,
           line: 5,
           kind: 'wait_until',
@@ -847,7 +691,6 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
           end_ms: null,
           code: 'scenario-timeout',
           message: 'timed out at 200 ms',
-          lines: [],
           watch: {
             mode: 'once',
             from_ms: 0,
@@ -866,7 +709,7 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
             writes: [],
             write: null,
           },
-        },
+        }),
       ],
       series: [
         makeSeries(
@@ -916,21 +759,18 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
 
     // 3. Header fact displays post-failure recorded span in EN and JA.
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(Element, tl);
     const factsEn = el._shadow.getElementById('facts').textContent;
     assert.ok(factsEn.includes('recorded to 500 ms (+300 ms after failure)'), factsEn);
 
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const factsJa = el._shadow.getElementById('facts').textContent;
     assert.ok(factsJa.includes('記録の終わり 500 ms（失敗後 +300 ms）'), factsJa);
 
     // 4. Plain failed timeline (recorded_to_ms === failed.at_ms, no `recorded` key) shows plain recordedTo without post-failure suffix.
-    const legacy = JSON.parse(JSON.stringify(tl));
+    const legacy = globalThis.structuredClone(tl);
     legacy.recorded_to_ms = 200;
     legacy.variables = [legacy.variables[0]];
     legacy.series = [
@@ -944,10 +784,7 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
         { last_ms: 200 },
       ),
     ];
-    const elLegacy = new Element();
-    elLegacy.data = legacy;
-    elLegacy.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elLegacy = await mount(Element, legacy);
     const legacyFacts = elLegacy._shadow.getElementById('facts').textContent;
     assert.ok(legacyFacts.includes('recorded to 200 ms'), legacyFacts);
     assert.ok(!legacyFacts.includes('after failure'), legacyFacts);
@@ -985,10 +822,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     assert.equal(scenarioMeta.manual, false);
 
     const Element = MockElement;
-    const el = new Element();
-    el.data = tl;
-    el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const el = await mount(Element, tl);
 
     assert.equal(el._shadow.getElementById('title').textContent, 'Manual run (simulation.yaml)');
     const facts = el._shadow.getElementById('facts');
@@ -1020,7 +854,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     // Japanese locale renders neutral JA header, summary, and chart group label
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', null, 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el._shadow.getElementById('title').textContent, '手動実行（simulation.yaml）');
     assert.ok(
       el._shadow
@@ -1032,7 +866,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     assert.ok(!jaChartText.includes('シナリオ'), jaChartText);
 
     // Manual run with findings + dropped + late values keeps findings table and notices
-    const withNotices = JSON.parse(JSON.stringify(tl));
+    const withNotices = globalThis.structuredClone(tl);
     withNotices.findings = [
       {
         severity: 'warning',
@@ -1051,10 +885,7 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
         dropped_before_ms: 30,
       },
     ];
-    const elNotices = new Element();
-    elNotices.data = withNotices;
-    elNotices.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elNotices = await mount(Element, withNotices);
     assert.ok(
       elNotices._shadow.getElementById('summary').textContent.includes('Points are missing.'),
     );
@@ -1065,13 +896,10 @@ test('manual run timeline (scenario: null): neutral header & summary, no pass/fa
     assert.equal(elNotices._shadow.querySelectorAll('[data-testid=steps-table]').length, 0);
 
     // Manual run with recorded_to_ms: null (zero samples recorded)
-    const emptyManual = JSON.parse(JSON.stringify(tl));
+    const emptyManual = globalThis.structuredClone(tl);
     emptyManual.recorded_to_ms = null;
     emptyManual.series = [];
-    const elEmpty = new Element();
-    elEmpty.data = emptyManual;
-    elEmpty.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    const elEmpty = await mount(Element, emptyManual);
     assert.ok(
       elEmpty._shadow
         .getElementById('summary')
@@ -1252,7 +1080,7 @@ test('download JSON button and download() method save displayed timeline JSON wi
       assert.equal(downloads.length, 3);
 
       // Object URLs are scheduled for revocation
-      await new Promise((r) => globalThis.setTimeout(r, 10));
+      await new Promise((r) => globalThis.setTimeout(r, 0));
       assert.equal(revoked.length, 3);
     } finally {
       URL.createObjectURL = origCreate;
@@ -1273,19 +1101,14 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     scenario,
     recorded_to_ms: recordedTo,
     variables: [
-      {
-        name: 'Body.level',
-        participant: 'Body',
+      makeVariable('Body.level', {
         type: 'integer',
         causality: 'input',
         unit: '',
         min: 0,
         max: 100,
-        items: [],
-        ecu_step_ms: 10,
         written: true,
-        watched: true,
-      },
+      }),
     ],
     steps,
     series: [
@@ -1321,7 +1144,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
   });
 
   const passedSteps = [
-    {
+    makeStep({
       index: 1,
       line: 7,
       kind: 'set',
@@ -1330,12 +1153,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
       start_ms: 0,
       at_ms: 0,
       end_ms: 0,
-      code: null,
-      message: null,
-      lines: [],
-      watch: null,
-      failed: null,
-    },
+    }),
   ];
 
   // 1. Post-steps failure with failed_at_ms (120) != over_at_ms (130) != recorded_to_ms (200), CAN disabled.
@@ -1409,7 +1227,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     el.setAttribute('lang', 'en');
     el.data = postSteps;
     el.connectedCallback();
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
 
     assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
     assert.equal(el.cursor, 120);
@@ -1424,7 +1242,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     assert.equal(el._shadow.getElementById('show-failure').hidden, false);
 
     el.data = zeroFail;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
     assert.equal(el.cursor, 0);
     assert.equal(el.step, null);
@@ -1436,7 +1254,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     assert.match(zeroBanner.textContent, /Scenario failed at 0 ms/);
 
     el.data = legacyFail;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), false);
     assert.equal(el.cursor, null);
     assert.equal(el._shadow.getElementById('show-failure').hidden, true);
@@ -1454,7 +1272,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
       { file: 's.yaml', name: 'f5', status: 'failed', over_at_ms: 200, end_ms: 200 },
       [
         ...passedSteps,
-        {
+        makeStep({
           index: 2,
           line: 12,
           kind: 'wait_until',
@@ -1465,10 +1283,8 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
           end_ms: null,
           code: 'scenario-timeout',
           message: 'timed out',
-          lines: [],
-          watch: null,
           failed: { at_ms: null, code: 'scenario-timeout' },
-        },
+        }),
       ],
       200,
     );
@@ -1477,7 +1293,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     assert.equal(mF5.failure.step.index, 2);
     assert.equal(mF5.failure.at, null);
     el.data = legacyStartOnly;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), false);
     assert.equal(el.cursor, null);
     assert.equal(el._shadow.getElementById('show-failure').hidden, true);
@@ -1491,7 +1307,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
 
     el.setAttribute('lang', 'ja');
     el.attributeChangedCallback('lang', 'en', 'ja');
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const f5BannerJa = findNodes(
       el._shadow.getElementById('summary'),
       (n) => n.getAttribute('data-testid') === 'failure',
@@ -1513,7 +1329,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
         failed_at_ms: 40,
       },
       [
-        {
+        makeStep({
           index: 1,
           line: 8,
           kind: 'expect',
@@ -1524,17 +1340,15 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
           end_ms: 25,
           code: 'scenario-failed',
           message: 'mismatch',
-          lines: [],
-          watch: null,
           failed: { at_ms: 25, code: 'scenario-failed' },
-        },
+        }),
       ],
       100,
     );
     const mF6 = model(conflictDoc);
     assert.equal(mF6.failure.at, 40);
     el.data = conflictDoc;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     assert.equal(el.jumpToFailure({ preserveZoom: true }), true);
     assert.equal(el.cursor, 40);
 
@@ -1559,7 +1373,7 @@ test('scenario-level failure (post-steps, 0 ms, and legacy unknown): authoritati
     const ivF7 = initialView(mF7);
     assert.ok(ivF7[0] <= 200 && ivF7[1] >= 200, `initialView ${ivF7} must contain failure.at=200`);
     el.data = beyondRecorded;
-    await new Promise((r) => Promise.resolve().then(r));
+    await flush();
     const failLines = findNodes(el._shadow.getElementById('chart'), (n) =>
       (n.getAttribute('class') || '').split(' ').includes('fail-line'),
     );

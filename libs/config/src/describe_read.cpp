@@ -286,6 +286,10 @@ private:
             out.items.push_back(control::EnumItem{text(member(item, "name", itemAt), itemAt + ".name"),
                                                   integer(member(item, "value", itemAt), itemAt + ".value")});
         }
+        if (const auto reports = find(node, "reports_availability"); reports != ryml::NONE)
+        {
+            out.reports_availability = boolean(reports, at + ".reports_availability");
+        }
         return out;
     }
 

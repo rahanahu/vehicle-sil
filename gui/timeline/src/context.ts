@@ -2,6 +2,7 @@ import type { CanTraceMode, J1939DestFilterMode } from './events-can.ts';
 import { statusWord as statusWordImpl, text as textImpl } from './i18n.ts';
 import type { MessageArgs, MessagePart } from './messages.ts';
 import type {
+  RawTimeline,
   TimelineModel,
   TimelineView,
   VariableModel,
@@ -37,6 +38,8 @@ export interface CanFilterState {
 
 export interface TimelineState {
   model: TimelineModel | null;
+  compareModel: TimelineModel | null;
+  compareDoc: RawTimeline | null;
   view: TimelineView | null;
   fit: Set<string>;
   hidden: Set<string>;
@@ -63,6 +66,8 @@ export interface TimelineState {
   laneHeadWidth: number | null;
   /** The name of the file shown (null for data without a name, or none). */
   file: string | null;
+  /** The name of the baseline compare file shown (null for data without a name, or none). */
+  compareFile: string | null;
 }
 
 export interface TimelineOptions {
@@ -70,9 +75,11 @@ export interface TimelineOptions {
   step: number | null;
   from: number | null;
   to: number | null;
+  divergenceAt: number | null;
   variables: string[] | null;
   compact: boolean;
   data: string | object | null;
+  compareData: string | object | null;
   token: string | null;
   headers: Record<string, string> | null;
   labels: Record<string, string> | null;
@@ -82,6 +89,8 @@ export interface TimelineOptions {
 export interface TimelineHost extends HTMLElement {
   fileName: string;
   src: string;
+  compareFileName: string;
+  compareSrc: string;
 }
 
 export interface TimelineErrorRecord {
@@ -108,6 +117,13 @@ export interface TimelineContext {
   srcName: string | null;
   /** The refusal shown ({ say, status }), said again in another language. */
   error: TimelineErrorRecord | null;
+  /** Baseline compare load sequence, abort controller, cached input, and error record. */
+  compareLoadSeq: number;
+  compareAbort: AbortController | null;
+  compareInput: string | object | null;
+  compareInputName: string | null;
+  compareSrcName: string | null;
+  compareError: TimelineErrorRecord | null;
   /** The values already warned about. */
   warned: Set<string>;
   changes: Set<string>;
@@ -123,6 +139,8 @@ export interface TimelineContext {
 export function newState(): TimelineState {
   return {
     model: null,
+    compareModel: null,
+    compareDoc: null,
     view: null,
     fit: new Set(),
     hidden: new Set(),
@@ -151,7 +169,19 @@ export function newState(): TimelineState {
     width: 0,
     laneHeadWidth: null,
     file: null,
+    compareFile: null,
   };
+}
+
+/** Combined horizontal time domain across primary model and active compare baseline. */
+export function effectiveDomain(c: TimelineContext): TimelineView {
+  const m = c.state.model;
+  if (!m) return [0, 0];
+  const cm = c.state.compareModel;
+  return [
+    Math.min(m.domain[0], cm?.domain[0] ?? m.domain[0]),
+    Math.max(m.domain[1], cm?.domain[1] ?? m.domain[1]),
+  ];
 }
 
 export function createContext(host: TimelineHost, root: ShadowRoot): TimelineContext {
@@ -164,9 +194,11 @@ export function createContext(host: TimelineHost, root: ShadowRoot): TimelineCon
       step: null,
       from: null,
       to: null,
+      divergenceAt: null,
       variables: null,
       compact: false,
       data: null,
+      compareData: null,
       token: null,
       headers: null,
       labels: null,
@@ -180,8 +212,14 @@ export function createContext(host: TimelineHost, root: ShadowRoot): TimelineCon
     inputName: null,
     srcName: null,
     error: null,
+    compareLoadSeq: 0,
+    compareAbort: null,
+    compareInput: null,
+    compareInputName: null,
+    compareSrcName: null,
+    compareError: null,
     warned: new Set(),
-    changes: new Set(['source', 'language']),
+    changes: new Set(['source', 'compare-source', 'language']),
     scheduled: false,
     $: <T extends HTMLElement = HTMLElement>(id: string) => root.getElementById(id) as T | null,
     t: (key: string, args?: MessageArgs) =>
@@ -191,7 +229,14 @@ export function createContext(host: TimelineHost, root: ShadowRoot): TimelineCon
     emit: (type: string, detail: unknown, always?: boolean) => {
       if (c.quiet && !always) return;
       c.host.dispatchEvent(
-        new CustomEvent(type, { detail, bubbles: type !== 'load' && type !== 'error' }),
+        new CustomEvent(type, {
+          detail,
+          bubbles:
+            type !== 'load' &&
+            type !== 'error' &&
+            type !== 'compareload' &&
+            type !== 'compareerror',
+        }),
       );
     },
   };

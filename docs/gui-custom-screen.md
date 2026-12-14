@@ -48,6 +48,8 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
 | Reading a key of the launcher's results that the library's types do not name | "[Read the launcher's results](#read-the-launchers-results)" |
 | Rules that the library does not enforce for you | "[Rules for building a screen](#rules-for-building-a-screen)" |
 | Using the API without a screen | "[Use from tools without a screen](#use-from-tools-without-a-screen)" |
+| Opening an existing local timeline file in the browser | Open `/timeline/` on the running GUI server (`--web` included) and use **Open a file** (see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)") |
+| Querying live or retained CAN and J1939 history via the SDK | `createCanQueryController()` and `front.low.queryCanFrames()` / `queryCanJ1939Messages()` (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-frontlowquerycanframes)) |
 | Control `reason.code`, `caution.code`, and `--time-policy` | "[Control reason codes, caution codes, and `--time-policy`](#control-reason-codes-caution-codes-and---time-policy)" |
 
 ### Get the library
@@ -100,7 +102,7 @@ After opening a file, the server checks again that it is the same file it checke
 
 - Whether a request is a page load is decided by `Sec-Fetch-Mode: navigate`, or, for browsers that do not send it, by `text/html` in `Accept`.
 - Files without an extension are not served, even if they exist.
-- `api/`, `ws`, `panels/`, `timeline/` and `vsil/` directly under the root are the server's own, so screen paths cannot use them.
+- `api/`, `ws`, `panels/`, `timeline/`, `vsil/`, and `can-exports/` directly under the root are the server's own built-in routes, so screen paths cannot use them (and these built-in routes remain available when serving a custom screen with `--web`, including `/timeline/` for opening any existing local `.timeline.json` file).
 
 **Cache and Service Workers**: screen files get `Cache-Control: no-cache` (the browser revalidates every time, so after a rebuild, reloading the page shows the new files). Service Workers cannot be registered (requests with `Service-Worker: script` get 404). A registered Service Worker would keep showing an old screen even from a server started later on the same port, and that screen would receive the new token.
 
@@ -167,7 +169,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 While you build a screen, serve it from your own development server (Vite or similar, which updates the screen when you save) and forward only the API (`api/` and `ws`) to the GUI server. With `--dev-origin`, the GUI server also accepts requests from the development server (the development server's `Host` and `Origin`). Make the development server listen on `127.0.0.1` (`--dev-origin` accepts only the form `http://127.0.0.1:<port>`).
 
 ```js
-// vite.config.js
+// vite.config.js (or use `vehicleSilViteProxy()` from '@vehicle-sil/gui-client/vite')
 const gui = 'http://127.0.0.1:8765'; // --port of the GUI server
 export default {
   server: {
@@ -177,6 +179,9 @@ export default {
     proxy: {
       '/api/': { target: gui },
       '/vsil/': { target: gui }, // only for a screen that loads the library and the parts from the server
+      '/timeline/': { target: gui },
+      '/panels/': { target: gui },
+      '/can-exports/': { target: gui },
       '^/ws$': { target: gui, ws: true },
     },
   },
@@ -298,9 +303,10 @@ The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your o
 |---|---|
 | A screen that the GUI server serves (`--web`, custom panels) | `timeline/vehicle-sil-timeline.js` of the server (served without the token, as the screen's files) |
 | Prebuilt tools | `client/vehicle-sil-timeline.js`, with its types `client/vehicle-sil-timeline.d.ts` |
-| The npm package of the client library | `import '@vehicle-sil/gui-client/timeline'` (an ES module with its types; defines `<vehicle-sil-timeline>` when a DOM is present and exports headless analysis helpers `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, and `TIMELINE_MESSAGES` plus element, event, and model types) |
+| The npm package of the client library | `import '@vehicle-sil/gui-client/timeline'` (an ES module with its types; defines `<vehicle-sil-timeline>` when a DOM is present and exports headless analysis helpers `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `availabilityAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `diffTimelines`, `earliestDivergenceMs`, `isWallClockVariable`, `WALL_CLOCK_VARIABLES`, and `TIMELINE_MESSAGES` plus element, event, and model types) |
 | Repository | `build/gui-timeline/vehicle-sil-timeline.js` and `.d.ts` (built by `npm --prefix gui/web run bundle:timeline`). The smallest page is `build/gui-timeline/example.html` |
 
+- **Opening an existing local timeline file**: when `vehicle-sil-gui` is running (including with `--web`), you can also open `http://127.0.0.1:<port>/timeline/` directly in the browser and use **Open a file** (or drag-and-drop, and **Compare baseline…**) to inspect any saved `.timeline.json` file without a token.
 - The run of a GUI server: `src` is `/` and top-level `timeline_url` of the session summary (`front.timelineUrl` / `session.timelineUrl` in the library), or fetch the JSON directly with `await front.timeline()`. Without a script, put the element inside `<vsil-timeline>` (a part of the client library, as in `examples/gui_starter/index.html`): it fetches the timeline JSON through the authenticated client (`client.timeline()`) and assigns `data` (and `hidden`) on the inner `<vehicle-sil-timeline>`, aborts in-flight fetches and clears `data = null` when `client.timelineUrl` becomes `null`, and sets `data-timeline="missing-element"` with a one-time console warning if `<vehicle-sil-timeline>` has not been defined yet (switching to `shown` once defined). Other attributes remain yours.
 - Token: the element sends its `token` property, else the token that the GUI's screens keep in the tab (`takeToken` of the library keeps it there), with `Authorization: Bearer`. Without a token the server answers 401, and the element says so.
 - `src` must be on the page's own server (the same origin). The element does not follow a redirect, so that the token and the headers do not go to another address: it says that the address redirected. For a file from elsewhere, fetch it yourself and give it to `data`.
@@ -319,33 +325,39 @@ Every option below can be changed after the element is on the page. The element 
 |---|---|---|---|---|
 | `src` | `src` | string | none | Address of a timeline file on the page's own server. A change loads it |
 | `file-name` | `fileName` | string | The name the server gives, else the last part of `src` | The name shown for the file |
+| `compare-src` | `compareSrc` | string (`string \| null \| undefined` on setter) | none | Address of a baseline timeline file on the same origin to overlay as a ghost comparison waveform |
+| `compare-file-name` | `compareFileName` | string (`string \| null \| undefined` on setter) | The name the server gives, else the last part of `compare-src` | The name reported for the baseline file |
 | | `data` | object or string | `null` | The file itself (its parsed JSON or its text). While it is not `null`, it is shown instead of `src` |
-| | `token` | string | The GUI's token of the tab | The token sent with `src`. A property only, so that it stays out of the page's markup |
-| | `headers` | object | `null` | More request headers sent with `src` (string values), for a file behind your own server |
+| | `compareData` | object or string | `null` | The baseline comparison file (parsed JSON or text). While not `null`, it is overlaid instead of `compareSrc` |
+| | `token` | string | The GUI's token of the tab | The token sent with `src` and `compareSrc`. A property only, so that it stays out of the page's markup |
+| | `headers` | object | `null` | More request headers sent with `src` and `compareSrc` (string values), for a file behind your own server |
 | `lang` | `lang` | `'en'`, `'ja'`, or a language in `messages` | The browser's language, else `'en'` | The language of the texts (attribute and JS property) |
 | | `messages` | object | `null` | Texts to add or change: `{ <language>: { <key>: <text or function> } }`, with the keys of `VehicleSilTimeline.MESSAGES.en` (on `globalThis` once the script is loaded; the source is `gui/timeline/src/messages.ts`). A language here can be named in `lang`. A key it lacks comes in English |
 | `cursor` | `cursor` | number (ms) | none | The cursor time |
 | `step` | `step` | number | none | The chosen step (its `index`): marked on the chart and in the table, and shown |
 | `from`, `to` | `from`, `to` | number (ms) | Around the failure, else the whole run | The part of the run shown |
+| `divergence-at` | `divergenceAt` | number (ms) | `null` | Draws a dash-dot divergence marker at the given virtual timestamp (`>= 0`) and enables the **Show divergence** toolbar button |
 | `variables` | `variables` | Names separated by commas or spaces; an array of strings | All | The lanes to draw, in this order: a variable name, or a prefix ending in `*`. Without it, the inputs of the scenario come first, then the others |
 | | `labels` | object | `null` | A label for a variable, by its name, shown in its lane above the name |
 | `hide` | `hide` | Words separated by spaces (or commas) | none | The parts to leave out: `header`, `summary`, `toolbar`, `help`, `steps` (the lane of the steps), `events` (the ECU events strip and drawer), `can` (the CAN frames drawer), `faults` (the fault bands, Faults strip, summary, and drawer), `readout`, `legend`, `tables` |
 | `compact` | `compact` | boolean (presence enables; `compact="false"` disables and removes the attribute) | off | Narrower lane heads, lower number lanes and smaller text, for a small box |
 | `theme` | `theme` | `light`, `dark`, `auto` | `auto` | The colours. `auto` takes the `color-scheme` of the page around the element: with `light dark` (as the sample screens and the timeline page declare), the browser's light or dark setting; where the page declares none, light |
 
-The getters of `cursor`, `step`, `from` and `to` return what the element shows now, also after the user has changed it. The methods are `reload()` (loads `src` again), `jumpToFailure(options?)` (jumps to the failure timestamp, pins the cursor, selects the failed step, preserves current zoom span by default when zoomed in, or frames an explicit `leadMs` / `trailMs` window around failure without writing sticky `from`/`to`), `focusStep(index, options?)` (focuses a 1-based step index, pins the cursor to its virtual timestamp, and preserves the viewport when `{ preserveZoom: true }`), `resetView()` (shows the whole run), `pan(fraction)` (shifts the view horizontally by a fraction of its span), `zoomOut()` (widens the view around its midpoint), `pinCursor(atMs)` (clamps and pins the cursor at `atMs`, panning into view if needed, and emits `cursorchange`), and `unpinCursor()` (clears a pinned cursor and any `Δt` reference). When `variables` is set, the element hides its built-in participant checkboxes so host-managed filters never conflict.
+The getters of `cursor`, `step`, `from` and `to` return what the element shows now, also after the user has changed it. Read-only getters `loadedTimeline` and `loadedCompareTimeline` return the parsed primary and baseline `TimelineDocument` objects currently loaded (or `null`) so hosts can run `diffTimelines()` / `earliestDivergenceMs()` without a second fetch. The methods are `reload()` (loads `src` — and `compareSrc`, if set — again), `jumpToFailure(options?)` (jumps to the failure timestamp, pins the cursor, selects the failed step, preserves current zoom span by default when zoomed in, or frames an explicit `leadMs` / `trailMs` window around failure without writing sticky `from`/`to`), `focusStep(index, options?)` (focuses a 1-based step index, pins the cursor to its virtual timestamp, and preserves the viewport when `{ preserveZoom: true }`), `resetView()` (shows the whole run), `pan(fraction)` (shifts the view horizontally by a fraction of its span), `zoomOut()` (widens the view around its midpoint), `pinCursor(atMs)` (clamps and pins the cursor at `atMs`, panning into view if needed, and emits `cursorchange`), and `unpinCursor()` (clears a pinned cursor and any `Δt` reference). When `variables` is set, the element hides its built-in participant checkboxes so host-managed filters never conflict.
 
 | Event | When | `detail` |
 |---|---|---|
 | `load` | A file is shown | `{ file, manual, scenario, status, start, end, recordedTo, stepCount, eventCount, canFrameCount, failure, variables, faults }` (`status` as the file writes it; `start` and `end`: the whole run in ms; `variables`: metadata including `relatedToFailure` and `changedNearFailure`; `faults`: parsed `faults[]` entries, empty when absent) |
 | `error` | A file cannot be shown. The element shows the reason too | `{ message, status }` (`status`: the HTTP status, or `null`) |
+| `compareload` | A baseline comparison file is loaded and overlaid | `{ file }` |
+| `compareerror` | A baseline comparison file cannot be shown (the primary timeline stays visible and the reason appears in the dedicated comparison alert) | `{ message, status }` (`status`: the HTTP status, or `null`) |
 | `cursorchange` | The user moves or pins the cursor (the pointer, the arrow keys, jump methods) | `{ cursor }` |
 | `stepselect` | The user chooses a step (on the chart, its number in the table, or `jumpToFailure()` / `focusStep()`) | `{ step }` |
 | `viewchange` | The user zooms or moves the view (including `jumpToFailure()`, `focusStep()`, `resetView()`, `pan()`, `zoomOut()`) | `{ from, to }` |
 | `variablehide` | The user clicks a variable lane's hide (`×`) button (bubbles, cancelable; call `preventDefault()` when the host manages `variables`) | `{ variable }` |
 | `opencan` | The user activates a fault bar in the **Faults** strip or clicks **Open CAN** in the **Communication faults** drawer (pins cursor at fault start; standalone `page.js` navigates to `../can?timeline=api/timeline/<run_id>&at=<ms>` for same-origin `/api/timeline/<id>` sources) | `{ atMs, fault }` |
 
-- The events are `CustomEvent`. `load` and `error` do not bubble; the others do.
+- The events are `CustomEvent`. `load`, `error`, `compareload`, and `compareerror` do not bubble; the others do.
 - A change made through a property or an attribute raises no event. So a screen can keep two timelines, or a timeline and its own chart, in step without a loop: `a.addEventListener('viewchange', (e) => Object.assign(b, e.detail));`.
 - Size: the element is a block as wide as its container and as high as its contents. Give it a height (`max-height`, for example) and it scrolls inside.
 - The slot `actions` puts your own buttons at the right of its header (the timeline page puts **Open a file** there).
@@ -358,7 +370,7 @@ Its look is inside its shadow root: the CSS of your page does not reach in, and 
 | `--vst-bg`, `--vst-panel`, `--vst-fg`, `--vst-muted`, `--vst-border`, `--vst-grid` | The background, the panels, the text, the lines |
 | `--vst-sent`, `--vst-seen`, `--vst-base`, `--vst-true` | The values the scenario sent, the values seen, the base of a line, a true bool |
 | `--vst-ok`, `--vst-ok-fill`, `--vst-ok-bg`, `--vst-bad`, `--vst-bad-fill`, `--vst-bad-bg`, `--vst-warn`, `--vst-warn-fill`, `--vst-warn-bg`, `--vst-neutral`, `--vst-neutral-fill` | Passed, failed, warnings, and steps without a result |
-| `--vst-unrecorded`, `--vst-e0`, `--vst-e1`, `--vst-e2`, `--vst-cursor`, `--vst-selection` | The time after the record, the states of an enum, the cursor, a selection |
+| `--vst-unrecorded`, `--vst-e0`, `--vst-e1`, `--vst-e2`, `--vst-cursor`, `--vst-divergence`, `--vst-selection` | The time after the record, the states of an enum, the cursor, the earliest-divergence marker, a selection |
 
 In Angular, allow the element with `CUSTOM_ELEMENTS_SCHEMA`, import the script once, and bind properties to signals and events to methods. The working model is `gui/web/src/app/run/timeline-view.ts` (the **Show the timeline here** of the sample screens, which imports the script when it is first shown):
 
@@ -561,7 +573,7 @@ On variable writes (`front.variable(ref).get().why.code` / `state.allowed.write`
 | [gui.md](gui.md) | Starting and configuring the GUI server, CLI arguments, security, time control, scenarios, and ECU variables |
 | [gui-screens.md](gui-screens.md) | The sample screens (Run, Variables, Network design, CAN), dashboard files, and custom panels |
 | [Build your own screen for the browser GUI](howto/gui-screen.md) | How to build a screen that shows one variable, starting from the screen template |
-| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 17 parts, 5 frameworks) |
+| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 18 parts, 5 frameworks) |
 | [gui-client-low-level.md](gui-client-low-level.md) | Low-level `createClient()` API, full exports, `variables.bind()`, and lifecycle |
 | [gui/protocol/README.md](../gui/protocol/README.md) | The server's HTTP and WebSocket API |
 | [examples/gui_starter/README.md](../examples/gui_starter/README.md) | How to use the screen template |

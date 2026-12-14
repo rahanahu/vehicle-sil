@@ -18,9 +18,10 @@ import pathlib
 from typing import Any, Literal, Mapping, Sequence, Union
 
 from ._timeline_diff import (
+    _DiffReasons,
     _copy_fault,
-    _diff_timeline_pair,
-    _diff_timelines,
+    _diff_timeline_pair_with_reasons,
+    _diff_timelines_with_reasons as _diff_timelines_impl_with_reasons,
     _fault_overlaps_window,
 )
 from .can_log import (
@@ -42,6 +43,15 @@ TIMELINE_FORMAT = 3
 SUPPORTED_TIMELINE_FORMATS = (2, 3)
 _VALID_FAULT_DIRECTIONS = frozenset({"tx", "rx", "both"})
 _VALID_FAULT_NETWORK_KINDS = frozenset({"can", "lin", "ethernet"})
+_VALID_AVAILABILITY_STATES = frozenset({"active", "inactive", "unknown"})
+_VALID_AVAILABILITY_REASONS = frozenset({
+    "mismatch",
+    "not_reported",
+    "no_sample_yet",
+    "no_sample_in_window",
+    "no_value_since_availability",
+    "disconnected",
+})
 _KNOWN_TOP_KEYS = frozenset({
     "vehicle_sil_timeline",
     "vehicle_sil",
@@ -60,6 +70,7 @@ _KNOWN_TOP_KEYS = frozenset({
     "can_frames",
     "faults",
     "limits",
+    "recording",
     "can_log",
 })
 
@@ -139,6 +150,346 @@ def _validate_point_scalar(value: Any, label: str) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         raise TimelineError(f"{label} must not be a non-finite float, got {value!r}")
     return value
+
+
+def _validate_nullable_scalar(value: Any, label: str) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if _is_strict_int(value):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise TimelineError(f"{label} must be a finite number, boolean, or null, got {value!r}")
+        return 0.0 if value == 0.0 else value
+    raise TimelineError(f"{label} must be a finite number, boolean, or null, got {value!r}")
+
+
+def _normalize_comparisons(raw_list: list[Any], label: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for eidx, raw_exp in enumerate(raw_list):
+        if not isinstance(raw_exp, Mapping):
+            raise TimelineError(f"{label}[{eidx}] must be an object")
+        exp = dict(raw_exp)
+        op_raw = exp.get("op")
+        if "op" not in exp or not isinstance(op_raw, str):
+            raise TimelineError(f"{label}[{eidx}].op must be a string, got {op_raw!r}")
+        exp["value"] = _validate_nullable_scalar(exp.get("value", None), f"{label}[{eidx}].value")
+        tol_raw = exp.get("tolerance", None)
+        if tol_raw is None:
+            exp["tolerance"] = None
+        else:
+            exp["tolerance"] = _to_finite_float(tol_raw, f"{label}[{eidx}].tolerance")
+        if "variable" in exp:
+            if exp["variable"] is None:
+                del exp["variable"]
+            elif not isinstance(exp["variable"], str):
+                raise TimelineError(
+                    f"{label}[{eidx}].variable must be a string or null, got {exp['variable']!r}"
+                )
+        out.append(exp)
+    return out
+
+
+_CAN_EVIDENCE_TIME_KEYS = ("at_ms", "started_at_ms", "observable_at_ms", "ack_at_ms")
+_CAN_EVIDENCE_INT_BOUNDS = (
+    ("can_id", 0x1FFFFFFF),
+    ("pgn", 0x3FFFF),
+    ("sa", 255),
+    ("da", 255),
+)
+_CAN_EVIDENCE_SEQ_KEYS = ("seq", "first_seq", "last_seq")
+
+
+def _normalize_can_evidence(raw_ce: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw_ce, Mapping):
+        raise TimelineError(f"{label} must be an object")
+    ce = dict(raw_ce)
+    for req_str in ("network", "kind"):
+        if req_str not in ce or not isinstance(ce[req_str], str):
+            raise TimelineError(f"{label}.{req_str} must be a string, got {ce.get(req_str)!r}")
+    if "matched_count" not in ce or not _is_strict_int(ce["matched_count"]) or ce["matched_count"] < 0:
+        raise TimelineError(
+            f"{label}.matched_count must be a non-negative integer, got {ce.get('matched_count')!r}"
+        )
+    if "signals" not in ce or not isinstance(ce["signals"], list):
+        raise TimelineError(f"{label}.signals must be a list")
+
+    # Reader compat rule: explicit null on the 4 optional timing keys normalizes to omitted
+    # so canonical output (including Timeline.to_dict()) never emits null for them.
+    for tkey in _CAN_EVIDENCE_TIME_KEYS:
+        if tkey in ce:
+            if ce[tkey] is None:
+                del ce[tkey]
+            else:
+                ce[tkey] = _validate_non_negative_float(ce[tkey], f"{label}.{tkey}")
+    if "started_at_ms" in ce and "at_ms" in ce and ce["started_at_ms"] == ce["at_ms"]:
+        del ce["started_at_ms"]
+
+    if "message" in ce:
+        if ce["message"] is None:
+            del ce["message"]
+        elif not isinstance(ce["message"], str):
+            raise TimelineError(f"{label}.message must be a string or null, got {ce['message']!r}")
+    if "extended" in ce:
+        if ce["extended"] is None:
+            del ce["extended"]
+        elif not isinstance(ce["extended"], bool):
+            raise TimelineError(f"{label}.extended must be a boolean or null, got {ce['extended']!r}")
+    for ikey, max_val in _CAN_EVIDENCE_INT_BOUNDS:
+        if ikey in ce:
+            if ce[ikey] is None:
+                del ce[ikey]
+            elif not _is_strict_int(ce[ikey]) or ce[ikey] < 0 or ce[ikey] > max_val:
+                raise TimelineError(
+                    f"{label}.{ikey} must be an integer in 0..{max_val} or null, got {ce[ikey]!r}"
+                )
+    for skey in _CAN_EVIDENCE_SEQ_KEYS:
+        if skey in ce:
+            if ce[skey] is None:
+                del ce[skey]
+            elif not _is_strict_int(ce[skey]) or ce[skey] < 1:
+                raise TimelineError(
+                    f"{label}.{skey} must be a positive integer (>= 1) or null, got {ce[skey]!r}"
+                )
+
+    norm_signals: list[dict[str, Any]] = []
+    for sidx, raw_sig in enumerate(ce["signals"]):
+        if not isinstance(raw_sig, Mapping):
+            raise TimelineError(f"{label}.signals[{sidx}] must be an object")
+        sig = dict(raw_sig)
+        for sf in ("name", "expected", "actual", "state"):
+            if sf not in sig or not isinstance(sig[sf], str):
+                raise TimelineError(
+                    f"{label}.signals[{sidx}].{sf} must be a string, got {sig.get(sf)!r}"
+                )
+        if "matched" not in sig or not isinstance(sig["matched"], bool):
+            raise TimelineError(
+                f"{label}.signals[{sidx}].matched must be a boolean, got {sig.get('matched')!r}"
+            )
+        norm_signals.append(sig)
+    ce["signals"] = norm_signals
+    return ce
+
+
+def _normalize_step_failure(
+    fail_obj: dict[str, Any],
+    *,
+    watch_conds: list[Any],
+    step_idx: int,
+    written_applied_overrides: dict[str, dict[int, bool | None]],
+) -> dict[str, Any]:
+    if fail_obj.get("at_ms") is not None:
+        fail_obj["at_ms"] = _to_finite_float(fail_obj["at_ms"], f"steps[{step_idx}].failure.at_ms")
+    if "code" in fail_obj and fail_obj["code"] is not None and not isinstance(fail_obj["code"], str):
+        raise TimelineError(f"timeline 'steps[{step_idx}].failure.code' must be a string or null")
+
+    if "conditions" in fail_obj:
+        raw_conds = fail_obj["conditions"]
+        if not isinstance(raw_conds, list):
+            raise TimelineError(f"timeline 'steps[{step_idx}].failure.conditions' must be a list")
+        seen_cond_indices: set[int] = set()
+        norm_conds: list[dict[str, Any]] = []
+        for cidx, raw_fc in enumerate(raw_conds):
+            if not isinstance(raw_fc, Mapping):
+                raise TimelineError(
+                    f"timeline 'steps[{step_idx}].failure.conditions[{cidx}]' must be an object"
+                )
+            fc = dict(raw_fc)
+            if "condition" not in fc:
+                cond_idx = cidx
+                fc["condition"] = cond_idx
+            else:
+                cond_raw = fc["condition"]
+                if cond_raw is None or not _is_strict_int(cond_raw) or cond_raw < 0:
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].condition' "
+                        f"must be a non-negative integer, got {cond_raw!r}"
+                    )
+                cond_idx = cond_raw
+            if cond_idx in seen_cond_indices:
+                raise TimelineError(
+                    f"timeline 'steps[{step_idx}].failure.conditions' has duplicate condition index {cond_idx}"
+                )
+            seen_cond_indices.add(cond_idx)
+
+            wc = (
+                watch_conds[cond_idx]
+                if 0 <= cond_idx < len(watch_conds) and isinstance(watch_conds[cond_idx], Mapping)
+                else None
+            )
+            if "actual" not in fc:
+                raw_actual = fc.pop("value", None)
+            else:
+                raw_actual = fc["actual"]
+                fc.pop("value", None)
+            fc["actual"] = _validate_nullable_scalar(
+                raw_actual, f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].actual'"
+            )
+            if "variable" in fc and fc["variable"] is not None and not isinstance(fc["variable"], str):
+                raise TimelineError(
+                    f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].variable' must be a string"
+                )
+            if not isinstance(fc.get("variable"), str) and wc is not None and isinstance(wc.get("variable"), str):
+                fc["variable"] = wc["variable"]
+
+            if "expected" in fc:
+                if not isinstance(fc["expected"], list):
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].expected' must be a list"
+                    )
+                fc["expected"] = _normalize_comparisons(
+                    fc["expected"],
+                    f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].expected'",
+                )
+            elif wc is not None and isinstance(wc.get("compare"), list):
+                fc["expected"] = _normalize_comparisons(
+                    _clone_json(wc["compare"]),
+                    f"timeline 'steps[{step_idx}].watch.conditions[{cond_idx}].compare'",
+                )
+
+            if "sample_ms" in fc and fc["sample_ms"] is not None:
+                fc["sample_ms"] = _to_finite_float(
+                    fc["sample_ms"], f"steps[{step_idx}].failure.conditions[{cidx}].sample_ms"
+                )
+
+            if "expected_availability" in fc:
+                exp_av = fc["expected_availability"]
+                if not isinstance(exp_av, str) or exp_av not in _VALID_AVAILABILITY_STATES:
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].expected_availability' "
+                        f"must be one of 'active', 'inactive', 'unknown', got {exp_av!r}"
+                    )
+            elif wc is not None and isinstance(wc.get("availability"), str):
+                fc["expected_availability"] = wc["availability"]
+
+            if "actual_availability" in fc and fc["actual_availability"] is not None:
+                act_av = fc["actual_availability"]
+                if not isinstance(act_av, str) or act_av not in _VALID_AVAILABILITY_STATES:
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].actual_availability' "
+                        f"must be one of 'active', 'inactive', 'unknown', or null, got {act_av!r}"
+                    )
+
+            for av_tfield in ("availability_ms", "availability_since_ms"):
+                if av_tfield in fc and fc[av_tfield] is not None:
+                    fc[av_tfield] = _validate_non_negative_float(
+                        fc[av_tfield], f"steps[{step_idx}].failure.conditions[{cidx}].{av_tfield}"
+                    )
+
+            if "availability_reason" in fc and fc["availability_reason"] is not None:
+                av_reason = fc["availability_reason"]
+                if not isinstance(av_reason, str) or av_reason not in _VALID_AVAILABILITY_REASONS:
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].availability_reason' "
+                        f"must be a valid availability failure reason or null, got {av_reason!r}"
+                    )
+
+            if "compared" in fc:
+                raw_cmp = fc["compared"]
+                if raw_cmp is None:
+                    del fc["compared"]
+                elif not isinstance(raw_cmp, list):
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].compared' must be a list or null"
+                    )
+                elif not raw_cmp:
+                    del fc["compared"]
+                else:
+                    norm_cmp: list[dict[str, Any]] = []
+                    for cm_idx, raw_cm in enumerate(raw_cmp):
+                        if not isinstance(raw_cm, Mapping):
+                            raise TimelineError(
+                                f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].compared[{cm_idx}]' "
+                                "must be an object"
+                            )
+                        cm = dict(raw_cm)
+                        if not isinstance(cm.get("variable"), str):
+                            raise TimelineError(
+                                f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].compared[{cm_idx}].variable' "
+                                "must be a string"
+                            )
+                        cm["value"] = _validate_nullable_scalar(
+                            cm.get("value", None),
+                            f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].compared[{cm_idx}].value'",
+                        )
+                        if cm.get("sample_ms") is not None:
+                            cm["sample_ms"] = _to_finite_float(
+                                cm["sample_ms"],
+                                f"steps[{step_idx}].failure.conditions[{cidx}].compared[{cm_idx}].sample_ms",
+                            )
+                        else:
+                            cm["sample_ms"] = None
+                        norm_cmp.append(cm)
+                    fc["compared"] = norm_cmp
+
+            norm_conds.append(fc)
+        fail_obj["conditions"] = norm_conds
+
+    norm_writes: list[dict[str, Any]] = []
+    if "writes" in fail_obj:
+        raw_fw = fail_obj["writes"]
+        if not isinstance(raw_fw, list):
+            raise TimelineError(f"timeline 'steps[{step_idx}].failure.writes' must be a list")
+        for widx, raw_w in enumerate(raw_fw):
+            if not isinstance(raw_w, Mapping):
+                raise TimelineError(
+                    f"timeline 'steps[{step_idx}].failure.writes[{widx}]' must be an object"
+                )
+            fw = dict(raw_w)
+            if "variable" not in fw or not isinstance(fw["variable"], str):
+                raise TimelineError(
+                    f"timeline 'steps[{step_idx}].failure.writes[{widx}].variable' must be a string"
+                )
+            if "at_ms" in fw:
+                if fw["at_ms"] is None:
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.writes[{widx}].at_ms' must not be null"
+                    )
+                fw["at_ms"] = _to_finite_float(
+                    fw["at_ms"], f"steps[{step_idx}].failure.writes[{widx}].at_ms"
+                )
+            if "value" in fw:
+                fw["value"] = _validate_nullable_scalar(
+                    fw["value"], f"timeline 'steps[{step_idx}].failure.writes[{widx}].value'"
+                )
+            if "applied" in fw and fw["applied"] is not None and not isinstance(fw["applied"], bool):
+                raise TimelineError(
+                    f"timeline 'steps[{step_idx}].failure.writes[{widx}].applied' must be a boolean or null"
+                )
+            if "reason" not in fw:
+                fw["reason"] = None
+            elif fw["reason"] is not None and not isinstance(fw["reason"], str):
+                raise TimelineError(
+                    f"timeline 'steps[{step_idx}].failure.writes[{widx}].reason' must be a string or null"
+                )
+            if "point" in fw and fw["point"] is not None:
+                if not _is_strict_int(fw["point"]) or fw["point"] < 0:
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.writes[{widx}].point' "
+                        "must be a non-negative integer or null"
+                    )
+            w_var = fw["variable"]
+            w_pt = fw.get("point")
+            if _is_strict_int(w_pt) and w_pt >= 0 and "applied" in fw:
+                app_val = fw["applied"]
+                written_applied_overrides.setdefault(w_var, {})[w_pt] = (
+                    app_val if isinstance(app_val, bool) else None
+                )
+            norm_writes.append(fw)
+        fail_obj["writes"] = norm_writes
+
+    if "write" not in fail_obj or fail_obj["write"] is None:
+        fail_obj["write"] = None
+    else:
+        w_idx = fail_obj["write"]
+        if not _is_strict_int(w_idx) or w_idx < 0 or w_idx >= len(norm_writes):
+            raise TimelineError(
+                f"timeline 'steps[{step_idx}].failure.write' must be an integer in 0..{len(norm_writes) - 1} "
+                f"or null, got {w_idx!r}"
+            )
+    return fail_obj
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -264,6 +615,9 @@ class _ParsedSeries:
     samples: int | None
     dropped_gaps: tuple[_DroppedGap, ...] = ()
     applied_overrides: Mapping[int, bool | None] | None = None
+    availability_times: tuple[float, ...] | None = None
+    availability_states: tuple[str | None, ...] | None = None
+    availability_dropped_gaps: tuple[_DroppedGap, ...] = ()
 
     @property
     def applied_len(self) -> int:
@@ -470,10 +824,13 @@ class Timeline:
         faults: list[dict[str, Any]] | None = None,
         lines: list[dict[str, Any]] | None = None,
         source_path: pathlib.Path | None = None,
+        recording: Mapping[str, Any] | None = None,
+        events_recording: str | None = None,
         can_log: Mapping[str, Any] | None = None,
         has_can_key: bool | None = None,
         extra_top_keys: Mapping[str, Any] | None = None,
         present_optional_keys: frozenset[str] | None = None,
+        avail_gaps_by_var: Mapping[str, tuple[_DroppedGap, ...]] | None = None,
     ) -> None:
         """Create a Timeline from pre-validated data; prefer ``Timeline.load`` or ``Timeline.from_dict``."""
         fmt_val = raw.get("vehicle_sil_timeline", TIMELINE_FORMAT)
@@ -481,6 +838,9 @@ class Timeline:
         self._variables = variables
         self._var_map = var_map
         self._series_map = series_map
+        self._avail_gaps_by_var: dict[str, tuple[_DroppedGap, ...]] = (
+            dict(avail_gaps_by_var) if avail_gaps_by_var else {}
+        )
         self._steps = steps
         self._lines: list[dict[str, Any]] | None = lines
         self._events = events
@@ -488,6 +848,19 @@ class Timeline:
         self._faults: list[dict[str, Any]] = list(faults) if faults is not None else []
         self._findings = findings
         self._limits = limits
+        self._recording: dict[str, Any] | None = (
+            _clone_json(dict(recording)) if isinstance(recording, Mapping) else None
+        )
+        if events_recording is not None:
+            self._events_recording: str = events_recording
+        elif self._recording is not None and isinstance(self._recording.get("events"), bool):
+            self._events_recording = "enabled" if self._recording["events"] else "disabled"
+        elif ("events" in raw and raw["events"] is not None) or any(
+            k in limits for k in ("events_per_participant", "events_total", "events_dropped")
+        ):
+            self._events_recording = "enabled"
+        else:
+            self._events_recording = "unknown"
         self._source_path: pathlib.Path | None = source_path
         self._can_log: dict[str, Any] | None = (
             _clone_json(dict(can_log)) if isinstance(can_log, Mapping) else None
@@ -525,6 +898,10 @@ class Timeline:
         self._recorded_to_ms: float | None = _to_finite_float(rec, "recorded_to_ms") if rec is not None else None
         sc = raw.get("scenario")
         self._scenario: dict[str, Any] | None = _clone_json(sc) if isinstance(sc, Mapping) else None
+        if self._scenario is not None and self._scenario.get("failed_at_ms") is not None:
+            self._scenario["failed_at_ms"] = _to_finite_float(
+                self._scenario["failed_at_ms"], "timeline 'scenario.failed_at_ms'"
+            )
         raw_params = raw.get("params")
         self._params: list[dict[str, Any]] = (
             [_clone_json(p) for p in raw_params if isinstance(p, Mapping)]
@@ -677,6 +1054,24 @@ class Timeline:
             raise TimelineError("timeline 'limits' must be an object")
         limits = _clone_json(raw_limits) if isinstance(raw_limits, Mapping) else {}
 
+        raw_recording = data.get("recording")
+        if raw_recording is not None and not isinstance(raw_recording, Mapping):
+            raise TimelineError("timeline 'recording' must be an object or null")
+        recording_meta: dict[str, Any] | None = None
+        if isinstance(raw_recording, Mapping):
+            if "events" in raw_recording and not isinstance(raw_recording["events"], bool):
+                raise TimelineError("timeline 'recording.events' must be a boolean")
+            recording_meta = _clone_json(raw_recording)
+
+        if recording_meta is not None and "events" in recording_meta:
+            events_recording = "enabled" if recording_meta["events"] else "disabled"
+        elif ("events" in data and data["events"] is not None) or any(
+            k in limits for k in ("events_per_participant", "events_total", "events_dropped")
+        ):
+            events_recording = "enabled"
+        else:
+            events_recording = "unknown"
+
         raw_can_log = data.get("can_log")
         if raw_can_log is not None and not isinstance(raw_can_log, Mapping):
             raise TimelineError("timeline 'can_log' must be an object or null")
@@ -692,6 +1087,61 @@ class Timeline:
                 for idx, item in enumerate(lim_arr):
                     if not isinstance(item, Mapping):
                         raise TimelineError(f"timeline 'limits.{lim_key}[{idx}]' must be an object")
+
+        for av_lim_int_key in ("availability_per_series", "availability_total"):
+            if av_lim_int_key in limits:
+                limits[av_lim_int_key] = _validate_non_negative_int(
+                    limits[av_lim_int_key], f"timeline 'limits.{av_lim_int_key}'"
+                )
+
+        avail_gaps_by_var: dict[str, list[_DroppedGap]] = {}
+        if "availability_dropped" in limits:
+            raw_av_dropped = limits["availability_dropped"]
+            if not isinstance(raw_av_dropped, list):
+                raise TimelineError("timeline 'limits.availability_dropped' must be a list")
+            norm_av_dropped: list[dict[str, Any]] = []
+            for idx, d in enumerate(raw_av_dropped):
+                if not isinstance(d, Mapping):
+                    raise TimelineError(f"timeline 'limits.availability_dropped[{idx}]' must be an object")
+                d_copy = dict(d)
+                d_var = d_copy.get("variable")
+                if not isinstance(d_var, str) or not d_var:
+                    raise TimelineError(
+                        f"timeline 'limits.availability_dropped[{idx}].variable' must be a non-empty string"
+                    )
+                if "dropped" not in d_copy:
+                    raise TimelineError(
+                        f"timeline 'limits.availability_dropped[{idx}]' missing required key 'dropped'"
+                    )
+                d_cnt = _validate_non_negative_int(
+                    d_copy["dropped"], f"timeline 'limits.availability_dropped[{idx}].dropped'"
+                )
+                df_raw = d_copy.get("dropped_from_ms")
+                db_raw = d_copy.get("dropped_before_ms")
+                df_val = (
+                    _validate_non_negative_float(df_raw, f"limits.availability_dropped[{idx}].dropped_from_ms")
+                    if df_raw is not None
+                    else None
+                )
+                db_val = (
+                    _validate_non_negative_float(db_raw, f"limits.availability_dropped[{idx}].dropped_before_ms")
+                    if db_raw is not None
+                    else None
+                )
+                if df_val is not None and db_val is not None and db_val < df_val:
+                    raise TimelineError(
+                        f"timeline 'limits.availability_dropped[{idx}].dropped_before_ms' ({db_val}) "
+                        f"< dropped_from_ms ({df_val})"
+                    )
+                d_copy["dropped"] = d_cnt
+                d_copy["dropped_from_ms"] = df_val
+                d_copy["dropped_before_ms"] = db_val
+                norm_av_dropped.append(d_copy)
+                if d_cnt > 0 and df_val is not None:
+                    avail_gaps_by_var.setdefault(d_var, []).append(
+                        _DroppedGap(from_ms=df_val, before_ms=db_val, count=d_cnt)
+                    )
+            limits["availability_dropped"] = norm_av_dropped
 
         # Index per-series dropped intervals from limits.dropped.
         gaps_by_series: dict[tuple[str, str], list[_DroppedGap]] = {}
@@ -732,7 +1182,26 @@ class Timeline:
                     )
             for tfield in ("start_ms", "at_ms", "end_ms"):
                 if tfield in step_copy and step_copy[tfield] is not None:
-                    _to_finite_float(step_copy[tfield], f"steps[{idx}].{tfield}")
+                    step_copy[tfield] = _to_finite_float(step_copy[tfield], f"steps[{idx}].{tfield}")
+            watch_obj = step_copy.get("watch")
+            watch_conds = (
+                watch_obj.get("conditions")
+                if isinstance(watch_obj, Mapping) and isinstance(watch_obj.get("conditions"), list)
+                else []
+            )
+            for wci, wc in enumerate(watch_conds):
+                if isinstance(wc, Mapping):
+                    if isinstance(wc.get("compare"), list):
+                        wc["compare"] = _normalize_comparisons(
+                            wc["compare"], f"timeline 'steps[{idx}].watch.conditions[{wci}].compare'"
+                        )
+                    if "availability" in wc:
+                        wc_av = wc["availability"]
+                        if not isinstance(wc_av, str) or wc_av not in _VALID_AVAILABILITY_STATES:
+                            raise TimelineError(
+                                f"timeline 'steps[{idx}].watch.conditions[{wci}].availability' "
+                                f"must be one of 'active', 'inactive', 'unknown', got {wc_av!r}"
+                            )
             has_failure_key = "failure" in step_copy
             has_failure = has_failure_key and step_copy["failure"] is not None
             if has_failure and not isinstance(step_copy["failure"], Mapping):
@@ -747,59 +1216,18 @@ class Timeline:
             else:
                 fail_obj = None
             if fail_obj is not None:
-                if fail_obj.get("at_ms") is not None:
-                    _to_finite_float(fail_obj["at_ms"], f"steps[{idx}].failure.at_ms")
-                watch_obj = step_copy.get("watch")
-                watch_conds = (
-                    watch_obj.get("conditions")
-                    if isinstance(watch_obj, Mapping) and isinstance(watch_obj.get("conditions"), list)
-                    else []
+                step_copy["failure"] = _normalize_step_failure(
+                    fail_obj,
+                    watch_conds=watch_conds,
+                    step_idx=idx,
+                    written_applied_overrides=written_applied_overrides,
                 )
-                norm_conds: list[dict[str, Any]] = []
-                raw_conds = fail_obj.get("conditions")
-                if isinstance(raw_conds, list):
-                    for cidx, raw_fc in enumerate(raw_conds):
-                        if not isinstance(raw_fc, Mapping):
-                            continue
-                        fc = dict(raw_fc)
-                        cond_idx = fc.get("condition")
-                        wc = (
-                            watch_conds[cond_idx]
-                            if _is_strict_int(cond_idx) and 0 <= cond_idx < len(watch_conds)
-                            and isinstance(watch_conds[cond_idx], Mapping)
-                            else None
-                        )
-                        if "actual" not in fc:
-                            fc["actual"] = fc.pop("value", None)
-                        else:
-                            fc.pop("value", None)
-                        if not isinstance(fc.get("variable"), str) and wc is not None and isinstance(wc.get("variable"), str):
-                            fc["variable"] = wc["variable"]
-                        if not isinstance(fc.get("expected"), list) and wc is not None and isinstance(wc.get("compare"), list):
-                            fc["expected"] = _clone_json(wc["compare"])
-                        if fc.get("sample_ms") is not None:
-                            _to_finite_float(fc["sample_ms"], f"steps[{idx}].failure.conditions[{cidx}].sample_ms")
-                        norm_conds.append(fc)
-                    fail_obj["conditions"] = norm_conds
-                raw_fw = fail_obj.get("writes")
-                if isinstance(raw_fw, list):
-                    for widx, fw in enumerate(raw_fw):
-                        if not isinstance(fw, Mapping):
-                            continue
-                        if fw.get("at_ms") is not None:
-                            _to_finite_float(fw["at_ms"], f"steps[{idx}].failure.writes[{widx}].at_ms")
-                        if "reason" not in fw:
-                            fw["reason"] = None
-                        w_var = fw.get("variable")
-                        w_pt = fw.get("point")
-                        if isinstance(w_var, str) and _is_strict_int(w_pt) and w_pt >= 0 and "applied" in fw:
-                            app_val = fw["applied"]
-                            written_applied_overrides.setdefault(w_var, {})[w_pt] = (
-                                app_val if isinstance(app_val, bool) else None
-                            )
-                step_copy["failure"] = fail_obj
             elif has_failure_key or fmt == 2:
                 step_copy["failure"] = None
+            if "can_evidence" in step_copy:
+                step_copy["can_evidence"] = _normalize_can_evidence(
+                    step_copy["can_evidence"], f"timeline 'steps[{idx}].can_evidence'"
+                )
             steps.append(step_copy)
 
         # Parse variables.
@@ -948,9 +1376,54 @@ class Timeline:
                 samples = samples_raw
             encoding = rs.get("encoding") if isinstance(rs.get("encoding"), str) else ""
 
+            avail_times: tuple[float, ...] | None = None
+            avail_states: tuple[str | None, ...] | None = None
+            if "availability" in rs:
+                raw_avail = rs["availability"]
+                if not isinstance(raw_avail, list):
+                    raise TimelineError(f"timeline 'series[{idx}].availability' must be a list")
+                av_t: list[float] = []
+                av_s: list[str | None] = []
+                for aidx, entry in enumerate(raw_avail):
+                    if not isinstance(entry, Mapping):
+                        raise TimelineError(
+                            f"timeline 'series[{idx}].availability[{aidx}]' must be an object"
+                        )
+                    if "at_ms" not in entry:
+                        raise TimelineError(
+                            f"timeline 'series[{idx}].availability[{aidx}]' missing required key 'at_ms'"
+                        )
+                    if "state" not in entry:
+                        raise TimelineError(
+                            f"timeline 'series[{idx}].availability[{aidx}]' missing required key 'state'"
+                        )
+                    a_ms = _validate_non_negative_float(
+                        entry["at_ms"], f"timeline 'series[{idx}].availability[{aidx}].at_ms'"
+                    )
+                    if av_t and a_ms < av_t[-1]:
+                        raise TimelineError(
+                            f"timeline 'series[{idx}].availability[{aidx}].at_ms' {a_ms} "
+                            f"is earlier than previous {av_t[-1]}"
+                        )
+                    a_st = entry["state"]
+                    if a_st is not None and (not isinstance(a_st, str) or a_st not in _VALID_AVAILABILITY_STATES):
+                        raise TimelineError(
+                            f"timeline 'series[{idx}].availability[{aidx}].state' must be one of "
+                            f"'active', 'inactive', 'unknown', or null, got {a_st!r}"
+                        )
+                    av_t.append(a_ms)
+                    av_s.append(a_st)
+                avail_times = tuple(av_t)
+                avail_states = tuple(av_s)
+
             key = (var_name, source)
             if key not in series_map:
                 series_gaps = tuple(sorted(gaps_by_series.get(key, ()), key=lambda g: g.from_ms))
+                av_gaps = (
+                    tuple(sorted(avail_gaps_by_var.get(var_name, ()), key=lambda g: g.from_ms))
+                    if source == "sampled"
+                    else ()
+                )
                 app_ov = written_applied_overrides.get(var_name) if source == "written" else None
                 series_map[key] = _ParsedSeries(
                     variable=var_name,
@@ -965,6 +1438,9 @@ class Timeline:
                     samples=samples,
                     dropped_gaps=series_gaps,
                     applied_overrides=app_ov,
+                    availability_times=avail_times,
+                    availability_states=avail_states,
+                    availability_dropped_gaps=av_gaps,
                 )
 
         raw_lines = data.get("lines")
@@ -1151,12 +1627,29 @@ class Timeline:
                     raise TimelineError(
                         f"timeline 'faults[{idx}].drop_counts' missing required key {dc_key!r}"
                     )
-            tx_canceled = _validate_non_negative_int(
+            tx_int = _validate_non_negative_int(
                 raw_dc["tx_canceled"], f"faults[{idx}].drop_counts.tx_canceled"
             )
-            rx_suppressed = _validate_non_negative_int(
+            rx_int = _validate_non_negative_int(
                 raw_dc["rx_suppressed"], f"faults[{idx}].drop_counts.rx_suppressed"
             )
+            raw_measured = raw_dc.get("measured")
+            if "measured" in raw_dc and not isinstance(raw_measured, bool):
+                raise TimelineError(
+                    f"timeline 'faults[{idx}].drop_counts.measured' must be a boolean"
+                )
+            if raw_measured is False:
+                tx_canceled: int | None = None
+                rx_suppressed: int | None = None
+            elif raw_measured is True:
+                tx_canceled = tx_int
+                rx_suppressed = rx_int
+            elif raw_f["placement"] == "ecu_gate" and tx_int == 0 and rx_int == 0:
+                tx_canceled = None
+                rx_suppressed = None
+            else:
+                tx_canceled = tx_int
+                rx_suppressed = rx_int
             matched_ctrl = _validate_non_negative_int(
                 raw_f["matched_controllers"], f"faults[{idx}].matched_controllers"
             )
@@ -1195,16 +1688,26 @@ class Timeline:
             faults=faults,
             lines=lines,
             source_path=source_path,
+            recording=recording_meta,
+            events_recording=events_recording,
             can_log=can_log_meta,
             has_can_key=("can_frames" in data and data["can_frames"] is not None) or (can_log_meta is not None),
             extra_top_keys={k: _clone_json(v) for k, v in data.items() if k not in _KNOWN_TOP_KEYS},
             present_optional_keys=frozenset(k for k in data if k in _KNOWN_TOP_KEYS),
+            avail_gaps_by_var={
+                k: tuple(sorted(v, key=lambda g: g.from_ms)) for k, v in avail_gaps_by_var.items()
+            },
         )
 
     @property
     def faults(self) -> list[dict[str, Any]]:
         """Copy of normalized selective communication fault records (empty list if none)."""
         return [_copy_fault(f) for f in self._faults]
+
+    @property
+    def events_recording(self) -> str:
+        """ECU event recording state: ``"enabled"``, ``"disabled"``, or ``"unknown"`` (legacy timeline)."""
+        return self._events_recording
 
     @property
     def source_format(self) -> int:
@@ -1265,6 +1768,8 @@ class Timeline:
         for s in self._series_map.values():
             if s.times:
                 end = max(end, s.times[-1])
+            if s.availability_times:
+                end = max(end, s.availability_times[-1])
         for ev in self._events:
             end = max(end, ev["at_ms"])
         for fr in self._can_frames:
@@ -1342,7 +1847,7 @@ class Timeline:
             else:
                 cols = ["at_ms", "value"]
                 pts = [[t, v] for t, v in zip(s.times, s.values)]
-            series_out.append({
+            s_entry: dict[str, Any] = {
                 "variable": s.variable,
                 "source": s.source,
                 "encoding": s.encoding,
@@ -1352,7 +1857,13 @@ class Timeline:
                 "last_ms": s.last_ms,
                 "not_applied_from": s.not_applied_from,
                 "points": pts,
-            })
+            }
+            if s.availability_times is not None and s.availability_states is not None:
+                s_entry["availability"] = [
+                    {"at_ms": t, "state": st}
+                    for t, st in zip(s.availability_times, s.availability_states)
+                ]
+            series_out.append(s_entry)
         out["series"] = series_out
 
         if self._lines is not None:
@@ -1381,6 +1892,26 @@ class Timeline:
         if self._faults or "faults" in self._present_optional_keys:
             faults_out: list[dict[str, Any]] = []
             for f in self._faults:
+                dc = f["drop_counts"]
+                tx_val = dc["tx_canceled"]
+                rx_val = dc["rx_suppressed"]
+                if tx_val is None or rx_val is None:
+                    dc_out: dict[str, Any] = {
+                        "tx_canceled": 0 if tx_val is None else tx_val,
+                        "rx_suppressed": 0 if rx_val is None else rx_val,
+                        "measured": False,
+                    }
+                elif f["placement"] == "ecu_gate" and tx_val == 0 and rx_val == 0:
+                    dc_out = {
+                        "tx_canceled": 0,
+                        "rx_suppressed": 0,
+                        "measured": True,
+                    }
+                else:
+                    dc_out = {
+                        "tx_canceled": tx_val,
+                        "rx_suppressed": rx_val,
+                    }
                 fdict: dict[str, Any] = {
                     "index": f["index"],
                     "placement": f["placement"],
@@ -1392,7 +1923,7 @@ class Timeline:
                     "effective_start_ms": f["effective_start_ms"],
                     "effective_end_ms": f["effective_end_ms"],
                     "end_reason": f["end_reason"],
-                    "drop_counts": dict(f["drop_counts"]),
+                    "drop_counts": dc_out,
                     "matched_controllers": f["matched_controllers"],
                 }
                 if f.get("network_kind") is not None:
@@ -1403,6 +1934,8 @@ class Timeline:
             out["faults"] = faults_out
         if self._limits or "limits" in self._present_optional_keys:
             out["limits"] = _clone_json(self._limits)
+        if self._recording is not None or "recording" in self._present_optional_keys:
+            out["recording"] = _clone_json(self._recording)
         if self._can_log is not None or "can_log" in self._present_optional_keys:
             out["can_log"] = _clone_json(self._can_log)
         for k, v in self._extra_top_keys.items():
@@ -1489,7 +2022,37 @@ class Timeline:
                     expected_list.append(entry)
                     expected_parts.append(_format_compare_clause(cmp_item, var_info))
 
+                expected_avail = (
+                    fc.get("expected_availability")
+                    if isinstance(fc.get("expected_availability"), str)
+                    else (wc.get("availability") if wc is not None and isinstance(wc.get("availability"), str) else None)
+                )
+                if expected_avail is not None:
+                    expected_parts.append(f"availability {expected_avail}")
+
                 actual = fc["actual"] if "actual" in fc else fc.get("value")
+                actual_avail = fc.get("actual_availability") if isinstance(fc.get("actual_availability"), str) else None
+                avail_ms = float(fc["availability_ms"]) if _is_finite_number(fc.get("availability_ms")) else None
+                avail_since_ms = (
+                    float(fc["availability_since_ms"]) if _is_finite_number(fc.get("availability_since_ms")) else None
+                )
+                avail_reason = fc.get("availability_reason") if isinstance(fc.get("availability_reason"), str) else None
+                enum_actual_text = var_info.enum_text(actual) if var_info is not None else None
+                if enum_actual_text is not None:
+                    actual_text: str | None = enum_actual_text
+                elif expected_avail is not None and not expected_list and actual is None:
+                    if actual_avail is not None:
+                        actual_text = (
+                            f"availability {actual_avail} ({avail_reason})"
+                            if avail_reason is not None
+                            else f"availability {actual_avail}"
+                        )
+                    elif avail_reason is not None:
+                        actual_text = f"availability - ({avail_reason})"
+                    else:
+                        actual_text = "availability -"
+                else:
+                    actual_text = None
                 compared_list: list[dict[str, Any]] = []
                 if isinstance(fc.get("compared"), list):
                     for rhs in fc["compared"]:
@@ -1511,8 +2074,13 @@ class Timeline:
                     "expected": expected_list,
                     "expected_text": " and ".join(expected_parts) if expected_parts else None,
                     "actual": actual,
-                    "actual_text": var_info.enum_text(actual) if var_info is not None else None,
+                    "actual_text": actual_text,
                     "sample_ms": float(fc["sample_ms"]) if _is_finite_number(fc.get("sample_ms")) else None,
+                    "expected_availability": expected_avail,
+                    "actual_availability": actual_avail,
+                    "availability_ms": avail_ms,
+                    "availability_since_ms": avail_since_ms,
+                    "availability_reason": avail_reason,
                     "compared": compared_list,
                 })
 
@@ -1649,6 +2217,12 @@ class Timeline:
             )
         ]
 
+        availability_dropped = [
+            copy.deepcopy(dict(d))
+            for d in (self._limits.get("availability_dropped") or [])
+            if isinstance(d, Mapping) and _is_strict_int(d.get("dropped")) and d["dropped"] > 0
+        ]
+
         warnings_list: list[dict[str, Any]] = []
         for d in dropped:
             warnings_list.append({
@@ -1660,6 +2234,17 @@ class Timeline:
                 "dropped_before_ms": d.get("dropped_before_ms"),
                 "message": (
                     f"{d.get('variable')} ({d.get('source')}): {d.get('dropped')} points dropped"
+                ),
+            })
+        for d in availability_dropped:
+            warnings_list.append({
+                "kind": "availability_dropped",
+                "variable": d.get("variable"),
+                "dropped": d.get("dropped"),
+                "dropped_from_ms": d.get("dropped_from_ms"),
+                "dropped_before_ms": d.get("dropped_before_ms"),
+                "message": (
+                    f"{d.get('variable')} (availability): {d.get('dropped')} transitions dropped"
                 ),
             })
         for d in events_dropped:
@@ -1703,9 +2288,12 @@ class Timeline:
             "points_per_series": self._limits.get("points_per_series"),
             "points_total": self._limits.get("points_total"),
             "dropped": dropped,
+            "availability_per_series": self._limits.get("availability_per_series"),
+            "availability_total": self._limits.get("availability_total"),
+            "availability_dropped": availability_dropped,
             "events_dropped": events_dropped,
             "can_dropped": can_dropped,
-            "has_drops": bool(dropped or events_dropped or can_dropped),
+            "has_drops": bool(dropped or availability_dropped or events_dropped or can_dropped),
         }
         return limits_summary, warnings_list
 
@@ -1921,13 +2509,38 @@ class Timeline:
         applied_faults = 0
         total_tx_canceled = 0
         total_rx_suppressed = 0
+        measured_tx_faults = 0
+        measured_rx_faults = 0
+        unmeasured_tx_faults = 0
+        unmeasured_rx_faults = 0
+        unmeasured_drop_faults = 0
         for f in self._faults:
             pl = f["placement"]
             fault_by_placement[pl] = fault_by_placement.get(pl, 0) + 1
             if f["applied"]:
                 applied_faults += 1
-            total_tx_canceled += f["drop_counts"]["tx_canceled"]
-            total_rx_suppressed += f["drop_counts"]["rx_suppressed"]
+            dc = f["drop_counts"]
+            tx_val = dc["tx_canceled"]
+            rx_val = dc["rx_suppressed"]
+            if tx_val is None:
+                unmeasured_tx_faults += 1
+            else:
+                measured_tx_faults += 1
+                total_tx_canceled += tx_val
+            if rx_val is None:
+                unmeasured_rx_faults += 1
+            else:
+                measured_rx_faults += 1
+                total_rx_suppressed += rx_val
+            if tx_val is None or rx_val is None:
+                unmeasured_drop_faults += 1
+
+        summary_tx_canceled: int | None = (
+            0 if not self._faults else (total_tx_canceled if measured_tx_faults > 0 else None)
+        )
+        summary_rx_suppressed: int | None = (
+            0 if not self._faults else (total_rx_suppressed if measured_rx_faults > 0 else None)
+        )
 
         limits_summary, warnings_list = self._collect_limit_warnings()
         total_vars = len(self._variables)
@@ -1951,6 +2564,7 @@ class Timeline:
                 "truncated": total_vars > max_variables,
             },
             "events": {
+                "recording": self._events_recording,
                 "total": len(self._events),
                 "by_level": ev_by_level,
                 "by_participant": ev_by_participant,
@@ -1967,8 +2581,11 @@ class Timeline:
                 "total": len(self._faults),
                 "applied": applied_faults,
                 "unapplied": len(self._faults) - applied_faults,
-                "tx_canceled": total_tx_canceled,
-                "rx_suppressed": total_rx_suppressed,
+                "tx_canceled": summary_tx_canceled,
+                "rx_suppressed": summary_rx_suppressed,
+                "tx_canceled_unmeasured": unmeasured_tx_faults,
+                "rx_suppressed_unmeasured": unmeasured_rx_faults,
+                "unmeasured_drop_counts": unmeasured_drop_faults,
                 "by_placement": fault_by_placement,
                 "limit": max_faults,
                 "truncated": len(self._faults) > max_faults,
@@ -2003,6 +2620,36 @@ class Timeline:
         if idx < 0:
             return None
         return series.values[idx]
+
+    def availability_at(self, variable: str, at_ms: float) -> str | None:
+        """Return the piecewise-constant effective I/O availability state of ``variable`` at ``at_ms``.
+
+        Completely independent of ``series.last_ms``. Returns ``None`` if ``at_ms < 0``,
+        ``recorded_to_ms`` is set and ``at_ms > recorded_to_ms``, ``at_ms`` falls inside
+        a ``limits.availability_dropped`` eviction interval (including open-ended
+        ``dropped_before_ms is None``), the sampled series has no recorded availability
+        transitions, or ``at_ms`` precedes the first transition.
+        """
+        t = _validate_finite_float(at_ms, "at_ms")
+        if t < 0.0:
+            return None
+        if self._recorded_to_ms is not None and t > self._recorded_to_ms:
+            return None
+        for gap in self._avail_gaps_by_var.get(variable, ()):
+            if gap.count > 0 and t >= gap.from_ms and (gap.before_ms is None or t < gap.before_ms):
+                return None
+        series = self._series_map.get((variable, "sampled"))
+        if (
+            series is None
+            or series.availability_times is None
+            or series.availability_states is None
+            or not series.availability_times
+        ):
+            return None
+        if t < series.availability_times[0]:
+            return None
+        idx = bisect.bisect_right(series.availability_times, t) - 1
+        return series.availability_states[idx] if idx >= 0 else None
 
     def window(
         self,
@@ -2090,7 +2737,7 @@ class Timeline:
                     na_hi = bisect.bisect_right(s.times, end, s.applied_len, len(s.times))
                     not_applied_omitted = na_hi - na_lo
 
-                series_entries.append({
+                win_entry: dict[str, Any] = {
                     "variable": var.name,
                     "participant": var.participant,
                     "type": var.type,
@@ -2106,7 +2753,26 @@ class Timeline:
                     "not_applied_from": s.not_applied_from,
                     "not_applied_omitted": not_applied_omitted,
                     "dropped_gaps": s.overlapping_gaps(start, end),
-                })
+                }
+                if s.availability_times is not None and s.availability_states is not None:
+                    av_lo = bisect.bisect_left(s.availability_times, start)
+                    av_hi = bisect.bisect_right(s.availability_times, end)
+                    av_count = av_hi - av_lo
+                    av_capped_hi = min(av_hi, av_lo + limit)
+                    av_trunc = av_count > limit
+                    if av_trunc:
+                        any_truncated = True
+                    win_entry["initial_availability"] = self.availability_at(var.name, start)
+                    win_entry["availability"] = [
+                        {"at_ms": s.availability_times[i], "state": s.availability_states[i]}
+                        for i in range(av_lo, av_capped_hi)
+                    ]
+                    win_entry["availability_total"] = av_count
+                    win_entry["availability_truncated"] = av_trunc
+                    win_entry["availability_dropped_gaps"] = [
+                        g.to_dict() for g in s.availability_dropped_gaps if g.overlaps(start, end)
+                    ]
+                series_entries.append(win_entry)
 
         events_block: dict[str, Any] | None = None
         if include_events:
@@ -2120,6 +2786,7 @@ class Timeline:
             if ev_truncated:
                 any_truncated = True
             events_block = {
+                "recording": self._events_recording,
                 "items": matched_ev[:limit],
                 "total": len(matched_ev),
                 "limit": limit,
@@ -2278,6 +2945,7 @@ class Timeline:
 
         total = len(matched)
         return {
+            "recording": self._events_recording,
             "items": matched[:limit],
             "total": total,
             "limit": limit,
@@ -2912,6 +3580,39 @@ class Timeline:
             "requested_evicted": requested_evicted,
         }
 
+    def _diff_with_reasons(
+        self,
+        other: Timeline,
+        *,
+        atol: float = 1e-9,
+        rtol: float = 0.0,
+        variables: Union[str, Sequence[str], None] = None,
+        participants: Union[str, Sequence[str], None] = None,
+        exclude_wall_clock: bool = True,
+        max_variables: int = 50,
+        max_events: int = 20,
+        max_can: int = 20,
+        max_faults: int = 20,
+    ) -> tuple[dict[str, Any], _DiffReasons]:
+        if not isinstance(other, Timeline):
+            raise TimelineError(f"other must be a Timeline instance, got {type(other).__name__}")
+        return _diff_timeline_pair_with_reasons(
+            self,
+            other,
+            error_cls=TimelineError,
+            is_wall_clock=is_wall_clock_variable,
+            normalize_filter=_normalize_filter,
+            atol=_validate_non_negative_float(atol, "atol"),
+            rtol=_validate_non_negative_float(rtol, "rtol"),
+            variables=variables,
+            participants=participants,
+            exclude_wall_clock=exclude_wall_clock,
+            max_variables=_validate_non_negative_int(max_variables, "max_variables"),
+            max_events=_validate_non_negative_int(max_events, "max_events"),
+            max_can=_validate_non_negative_int(max_can, "max_can"),
+            max_faults=_validate_non_negative_int(max_faults, "max_faults"),
+        )
+
     def diff(
         self,
         other: Timeline,
@@ -2931,27 +3632,56 @@ class Timeline:
         Compares each ``(variable, source)`` series independently (``sampled`` and ``written``
         are never merged or cross-compared) on the union of timestamps, ``sampled.last_ms``
         horizons, and dropped-gap boundaries in ``[0, min(end_a, end_b)]`` using gap-aware
-        zero-order hold and ``atol``/``rtol``. Delegates CAN comparison to zero-dict
+        zero-order hold and ``atol``/``rtol``. Also compares scenario out-of-step failures
+        (``scenario_failure_diff``) and recorded step verdict evidence (``condition_diffs``,
+        ``write_diffs``, ``failure.write``, and ``can_evidence_diff``) regardless of
+        variable/participant filters. Delegates CAN comparison to zero-dict
         ``diff_can_logs()`` when sibling ``.canlog`` files exist and includes ``faults[]`` diffs.
         """
-        if not isinstance(other, Timeline):
-            raise TimelineError(f"other must be a Timeline instance, got {type(other).__name__}")
-        return _diff_timeline_pair(
-            self,
+        result, _ = self._diff_with_reasons(
             other,
-            error_cls=TimelineError,
-            is_wall_clock=is_wall_clock_variable,
-            normalize_filter=_normalize_filter,
-            atol=_validate_non_negative_float(atol, "atol"),
-            rtol=_validate_non_negative_float(rtol, "rtol"),
+            atol=atol,
+            rtol=rtol,
             variables=variables,
             participants=participants,
             exclude_wall_clock=exclude_wall_clock,
-            max_variables=_validate_non_negative_int(max_variables, "max_variables"),
-            max_events=_validate_non_negative_int(max_events, "max_events"),
-            max_can=_validate_non_negative_int(max_can, "max_can"),
-            max_faults=_validate_non_negative_int(max_faults, "max_faults"),
+            max_variables=max_variables,
+            max_events=max_events,
+            max_can=max_can,
+            max_faults=max_faults,
         )
+        return result
+
+
+def _diff_timelines_with_reasons(
+    before: Union[Timeline, _PathLike, Mapping[str, Any]],
+    after: Union[Timeline, _PathLike, Mapping[str, Any]],
+    *,
+    atol: float = 1e-9,
+    rtol: float = 0.0,
+    variables: Union[str, Sequence[str], None] = None,
+    participants: Union[str, Sequence[str], None] = None,
+    exclude_wall_clock: bool = True,
+    max_variables: int = 50,
+    max_events: int = 20,
+    max_can: int = 20,
+    max_faults: int = 20,
+) -> tuple[dict[str, Any], _DiffReasons]:
+    return _diff_timelines_impl_with_reasons(
+        before,
+        after,
+        timeline_cls=Timeline,
+        error_cls=TimelineError,
+        atol=atol,
+        rtol=rtol,
+        variables=variables,
+        participants=participants,
+        exclude_wall_clock=exclude_wall_clock,
+        max_variables=max_variables,
+        max_events=max_events,
+        max_can=max_can,
+        max_faults=max_faults,
+    )
 
 
 def diff_timelines(
@@ -2969,11 +3699,9 @@ def diff_timelines(
     max_faults: int = 20,
 ) -> dict[str, Any]:
     """Compare two timelines (each a ``Timeline``, file path, or parsed dict) via ``Timeline.diff``."""
-    return _diff_timelines(
+    result, _ = _diff_timelines_with_reasons(
         before,
         after,
-        timeline_cls=Timeline,
-        error_cls=TimelineError,
         atol=atol,
         rtol=rtol,
         variables=variables,
@@ -2984,3 +3712,4 @@ def diff_timelines(
         max_can=max_can,
         max_faults=max_faults,
     )
+    return result

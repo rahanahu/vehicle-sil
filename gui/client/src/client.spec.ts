@@ -4,7 +4,7 @@ import { DEFAULT_TIMEOUT_MS, HttpError, fetchTransport } from './http';
 import { normalizeCanMonitorRegistryUri } from './protocol';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
-import { httpExamples } from './testing/protocol-examples';
+import { httpExample } from './testing/protocol-examples';
 
 /** Fake fetch. Keeps the URLs and options it was called with, and returns the chosen answer. */
 function fakeFetch(answer: () => Promise<Response>) {
@@ -143,7 +143,7 @@ describe('fetchTransport', () => {
   });
 
   it('turns the server error form into an HttpError with its message, and a lost server into status 0', async () => {
-    const refused = (await httpExamples()).find((e) => e.name === 'error-already-running');
+    const refused = httpExample('error-already-running');
     const answers = [
       () => json(refused?.response, 409, 'Conflict'),
       () => Promise.resolve(new Response('not json', { status: 502, statusText: 'Bad Gateway' })),
@@ -175,8 +175,8 @@ describe('createClient', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it('outside a browser, sends the server origin itself (the server takes no other)', async () => {
-    const app = (await httpExamples()).find((example) => example.name === 'app')?.response;
-    const run = (await httpExamples()).find((example) => example.name === 'run')?.response;
+    const app = httpExample('app').response;
+    const run = httpExample('run').response;
     let call = 0;
     const { calls, fetch } = fakeFetch(() => json(call++ === 0 ? app : run));
     vi.stubGlobal('fetch', fetch);
@@ -200,7 +200,7 @@ describe('createClient', () => {
     expect(client.app.get()).toBeNull();
     expect(client.limits.get()).toEqual(DEFAULT_LIMITS);
     const loaded = client.loadApp();
-    const app = (await httpExamples()).find((e) => e.name === 'app')?.response as {
+    const app = httpExample('app').response as {
       limits: { speed_max: number; step_ms_max: number };
     };
     http.expectOne('api/app').flush(app);
@@ -458,7 +458,7 @@ describe('createClient', () => {
       await vi.advanceTimersByTimeAsync(0);
 
       // Server limits still clamp watchPeriodMs (e.g. server min 50 ms clamps 35 -> 50)
-      const app = (await httpExamples()).find((e) => e.name === 'app')?.response as {
+      const app = httpExample('app').response as {
         limits: Record<string, number>;
       };
       const load = client.loadApp();
@@ -505,7 +505,7 @@ describe('createClient', () => {
   });
 
   it('extracts #token= from baseUrl for HTTP and WebSocket, strips fragments, and checks conflicts', async () => {
-    const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+    const app = httpExample('app').response;
     const { calls, fetch } = fakeFetch(() => json(app));
     vi.stubGlobal('fetch', fetch);
 

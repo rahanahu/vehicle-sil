@@ -519,12 +519,13 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `variables[].initial` | The value when the ECU's declarations ended, before the first step: a boolean, an integer (an `"enum"`: its `value`) or a number. The ECU may set another value in its first step or start-up, so the value at 0 ms can differ. `null` if it could not be read |
 | `variables[].items` | Array of the values of an `"enum"` (`name` and a 64-bit integer `value`). Empty for other types |
 | `variables[].builtin` | `true`: a built-in variable that vehicle-sil adds (its name starts with `ecu.`, such as `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}`). `false`: a variable that the ECU declared |
+| `variables[].reports_availability` | Optional. `true` if the variable was declared with `VariableOptions::availability` (reports its availability while running); omitted otherwise. It states reporting capability only, never an initial availability state |
 | `control` | How this executable exposes its variables to the simulation under `--registry-uri`. `null` if it does not (`--no-control`) |
 | `control.transport` | The transport. Currently only `"silkit"` (SIL Kit publish/subscribe) |
 | `control.wire_version` | The message format version (an integer) |
 | `control.wire_revision` | The revision of that format the executable writes (an integer). A launcher of another revision of the same version reads and writes the variables as usual; the check notes an older executable (`control-link-revision`), because what later revisions added does not arrive from it (revision 1: the availability of the variables) |
 | `control.sample_period_ns` | How often the control agent samples its variables, in integer nanoseconds (`AgentOptions::sample_period`; `0`: every step; `null` if not reported). The check notes an ECU whose step is shorter than this positive period (`coarse-sample-period`) |
-| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. An `ecu_main` executable writes the same list whatever its arguments |
+| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. An `ecu_main` executable writes the same list whatever its arguments |
 
 How to read JSON in which a key is missing:
 
@@ -538,7 +539,7 @@ How to read JSON in which a key is missing:
 
 Screens and other tools use `variables[].builtin` to show these variables separately from the application's variables. If `control.wire_version` differs from that of `vehicle_sil_launch`, the variables cannot be read or written.
 
-The variables are the candidates the ECU declares, and say nothing of their availability. If the declarations depend on start-up settings such as the contents of an NVM, read them while the ECU is being set up: `--describe` runs no step, so what is decided in the steps is not among the candidates.
+The variables are the candidates the ECU declares, and say nothing of their run-time availability state (only whether each variable reports it via `reports_availability`). If the declarations depend on start-up settings such as the contents of an NVM, read them while the ECU is being set up: `--describe` runs no step, so what is decided in the steps is not among the candidates.
 
 Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_main.describe` compares the output of the executable with this block, byte for byte.
 
@@ -654,7 +655,8 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
   "features": [
     "map-network",
     "j1939-node",
-    "sample-every-step"
+    "sample-every-step",
+    "describe-availability"
   ]
 }
 ```

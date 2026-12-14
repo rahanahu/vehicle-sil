@@ -29,6 +29,7 @@ import {
   fixture,
   makeDynamicTimeline,
   makeSeries,
+  makeVariable,
   model,
   reference,
   series,
@@ -740,58 +741,28 @@ test('integer lanes render integer y-axis labels while keeping visual waveform p
   await withMockDom(async ({ Element }) => {
     const tl = makeDynamicTimeline({
       variables: [
-        {
-          name: 'ECU.mode',
-          participant: 'ECU',
+        makeVariable('ECU.mode', {
           type: 'integer',
-          causality: 'output',
           unit: '',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
           watched: false,
-        },
-        {
-          name: 'ECU.const_small',
-          participant: 'ECU',
+        }),
+        makeVariable('ECU.const_small', {
           type: 'integer',
-          causality: 'output',
           unit: '',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
           watched: false,
-        },
-        {
-          name: 'ECU.neg',
-          participant: 'ECU',
+        }),
+        makeVariable('ECU.neg', {
           type: 'integer',
-          causality: 'output',
           unit: '',
           min: null,
           max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
           watched: false,
-        },
-        {
-          name: 'ECU.real_sig',
-          participant: 'ECU',
-          type: 'real',
-          causality: 'output',
-          unit: '',
-          min: null,
-          max: null,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: false,
-        },
+        }),
+        makeVariable('ECU.real_sig', { unit: '', min: null, max: null, watched: false }),
       ],
       series: [
         makeSeries('ECU.mode', 'sampled', [
@@ -901,32 +872,14 @@ test('timeline renders split prefix/tail signal names and supports pointer + key
   await withMockDom(async ({ Element }) => {
     const tl = makeDynamicTimeline({
       variables: [
-        {
-          name: 'Dashboard.dash.display_speed_kph',
-          participant: 'Dashboard',
-          type: 'real',
-          causality: 'output',
-          unit: 'km/h',
-          min: 0,
-          max: 240,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
-        {
-          name: 'plain_counter',
+        makeVariable('Dashboard.dash.display_speed_kph', { unit: 'km/h', min: 0, max: 240 }),
+        makeVariable('plain_counter', {
           participant: 'Dashboard',
           type: 'integer',
-          causality: 'output',
           unit: '',
           min: 0,
           max: 10,
-          items: [],
-          ecu_step_ms: 10,
-          written: false,
-          watched: true,
-        },
+        }),
       ],
       series: [
         makeSeries('Dashboard.dash.display_speed_kph', 'sampled', [

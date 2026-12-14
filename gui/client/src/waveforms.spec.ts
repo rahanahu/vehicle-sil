@@ -1,4 +1,3 @@
-import { BATCH_MS } from './connection';
 import {
   ActionError,
   createFront,
@@ -9,89 +8,40 @@ import {
 } from './index';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
-import { alreadyRunning, defaultRuntime, serverAllowed } from './testing/front-harness';
-
-const variable = (name: string, fields: object = {}) => ({
-  name,
-  type: 'real',
-  role: 'input',
-  writable: true,
-  builtin: false,
-  availability: 'active',
-  unit: '',
-  min: null,
-  max: null,
-  step: null,
-  description: '',
-  enum: null,
-  ...fields,
-});
+import {
+  createStreamDeliver,
+  makeSynced,
+  makeValuesMsg,
+  makeVarDef,
+  makeVarHello,
+  makeVarSession,
+  makeVariablesSummary,
+} from './testing/variables-harness';
 
 const SCHEMA = [
-  variable('engine.demand', { unit: '%', min: 0, max: 100 }),
-  variable('engine.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
+  makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+  makeVarDef('engine.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
 ];
-
-const variablesSummary = (state = 'ready') => ({
-  state,
-  reason: null,
-  peers: [{ name: 'Engine', connected: true, variables: SCHEMA }],
-  peers_omitted: 0,
-  variables_omitted: 0,
-  operations: [],
-  operations_from_seq: 1,
-  operations_open_omitted: 0,
-});
-
-const hello = (runId = 1) => ({
-  type: 'hello',
-  vehicle_sil_gui: 5,
-  version: '0.1.0',
-  instance: 'x',
-  runtime: defaultRuntime,
-  allowed: serverAllowed(runId, alreadyRunning),
-  session: {
-    id: String(runId),
-    state: 'running',
-    launcher: {
-      mode: 'cold',
-      pid: runId,
-      running: true,
-      process_alive: true,
-      exit_code: null,
-      signal: null,
-      silent_s: null,
-    },
-    stop: 'none',
-    allowed: serverAllowed(runId, alreadyRunning),
-    timeline_url: null,
-    intent: {},
-    variables: variablesSummary('ready'),
-  },
-  replay: null,
-});
-
-const synced = (runId = 1) => ({ type: 'synced', run_id: String(runId), last_seq: null });
-
-const values = (sampleMs: number, map: Record<string, number | boolean>, runId = 1) => ({
-  type: 'values',
-  watch_id: 1,
-  run_id: String(runId),
-  sim_ms: sampleMs,
-  paused: false,
-  peers: { Engine: { sample_ms: sampleMs, values: map } },
-});
+const variablesSummary = (state = 'ready') =>
+  makeVariablesSummary([{ name: 'Engine', connected: true, variables: SCHEMA }], state, {
+    operations_from_seq: 1,
+    operations_open_omitted: 0,
+  });
+const hello = (runId = 1) =>
+  makeVarHello(makeVarSession(runId, { variables: variablesSummary('ready') }));
+const synced = (runId = 1) => makeSynced(runId);
+const values = (sampleMs: number, map: Record<string, number | boolean>, runId = 1) =>
+  makeValuesMsg(1, sampleMs, false, { Engine: { sample_ms: sampleMs, values: map } }, runId);
 
 describe('createWaveforms', () => {
   let http: FakeHttp;
   let sockets: FakeWebSockets;
   let front: Front;
   let client: GuiClient;
-  let nextStreamSeq = 1;
+  let deliver: (...messages: Record<string, unknown>[]) => Promise<void>;
 
   beforeEach(() => {
     vi.useFakeTimers();
-    nextStreamSeq = 1;
     http = new FakeHttp();
     sockets = new FakeWebSockets();
     front = createFront({
@@ -105,24 +55,13 @@ describe('createWaveforms', () => {
     client = front.low;
     client.connect();
     sockets.last().open();
+    deliver = createStreamDeliver(() => sockets.last());
   });
 
   afterEach(() => {
     front.close();
     vi.useRealTimers();
   });
-
-  const deliver = async (...messages: Record<string, unknown>[]) => {
-    for (const message of messages) {
-      const t = message['type'];
-      if (t === 'hello' || t === 'synced' || t === 'session' || t === 'variables') {
-        sockets.last().send({ ...message, stream_seq: nextStreamSeq++ });
-      } else {
-        sockets.last().send(message);
-      }
-    }
-    await vi.advanceTimersByTimeAsync(BATCH_MS);
-  };
 
   it('accepts either a Front or a GuiClient and rejects invalid targets', async () => {
     expect(() => createWaveforms(null as unknown as GuiClient)).toThrowError(ActionError);

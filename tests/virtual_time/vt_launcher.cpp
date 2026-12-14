@@ -8,19 +8,13 @@
 //   LinSensor       2 ms   LIN slave, reports a reading derived from the vehicle state
 //   BodyController  5 ms   LIN master (10 ms slots) + J1939 monitor
 //
-// Every scenario first runs the simulation as fast as possible (the reference run) and checks
-// the traces against each other: every peer executed exactly its steps, and every value crossed
-// from one peer to another at the virtual time the synchronisation rules predict. A scenario
-// with a different speed then runs the same simulation again and requires byte-identical
-// traces, plus a wall-clock duration that matches the speed:
-//
-//   fast        reference only: must run faster than real time
-//   slow-tick   the ECU's tick() takes 25 ms of wall time per 10 ms tick: everyone waits for the
-//               slowest peer, so the simulation runs slower than real time
-//   paced-fast  all peers paced to 4x real time
-//   paced-slow  only the LIN sensor paced to 0.5x real time: the others follow it
+// Scenarios:
+//   speeds        runs the reference simulation once (faster than real time) and checks all
+//                 cross-peer traces, then repeats the same simulation at 4x speed (all peers),
+//                 at 0.5x speed (LIN sensor only), and with a slow ECU tick() (15 ms wall time
+//                 per 10 ms tick), requiring byte-identical traces and matching wall-clock bounds
 //   peer-failure  the physics model throws at 300 ms: the controller aborts the stalled
-//               simulation and every process exits with 1
+//                 simulation and every process exits with 1
 #include "launcher_support.hpp"
 #include "simulation_run.hpp"
 #include "test_timeout_scale.hpp"
@@ -226,6 +220,17 @@ void check_wall(const std::string& label, long long wallUs, long long minUs, lon
     require(ok, "wall time of run '" + label + "' out of range");
 }
 
+void check_prefix_identical(const RunResult& reference, const RunResult& run, const std::string& label)
+{
+    for (const auto& [stem, text] : reference.traces)
+    {
+        const std::string& actual = run.traces.at(stem);
+        require(!actual.empty() && text.compare(0, actual.size(), actual) == 0,
+                "trace '" + stem + "' of run '" + label + "' differs from the prefix of the reference run");
+    }
+    log("CHECK traces of run '" + label + "' identical to the reference prefix -> ok");
+}
+
 SimulationSetup setup_of(const Options& o)
 {
     return {o.exe.at("registry"), o.exe.at("controller"), o.workDir, o.endMs, o.timeout};
@@ -242,26 +247,28 @@ std::vector<PeerSpec> peers(const Options& o, const std::vector<std::string>& ph
 
 int run_scenario(const Options& o)
 {
+    if (o.scenario == "peer-failure")
+    {
+        // The physics model throws at 300 ms. SIL Kit only stalls virtual time; the controller must
+        // notice the failed participant and abort, and every process must report the failure (the
+        // others because they did not reach --end-ms) instead of waiting for a timeout.
+        const RunResult failed = run_simulation(setup_of(o), "peer-failure", peers(o, {"--fail-at-ms", "300"}), 1);
+        check_wall("peer-failure", failed.wall_us, 0, 30'000'000);
+        return 0;
+    }
+
+    if (o.scenario != "speeds")
+    {
+        throw std::invalid_argument("unknown scenario " + o.scenario);
+    }
+
     const long long simUs = o.endMs * 1000;
+    // 1. Reference run as fast as possible: verify all cross-peer traces and faster-than-real-time speed.
     const RunResult reference = run_simulation(setup_of(o), "reference", peers(o));
     check_reference(o, reference);
+    check_wall("reference", reference.wall_us, 0, simUs - 1);
 
-    if (o.scenario == "fast")
-    {
-        // As fast as possible: faster than real time.
-        check_wall("reference", reference.wall_us, 0, simUs - 1);
-        return 0;
-    }
-    if (o.scenario == "slow-tick")
-    {
-        // 100 ticks of 25 ms each before `end`: at least 2.5 x the simulated time.
-        const RunResult slow = run_simulation(setup_of(o), "slow-tick", peers(o, {}, {"--tick-cost-us", "25000"}));
-        check_identical(reference, slow, "slow-tick");
-        check_wall("slow-tick", slow.wall_us, (o.endMs / 10) * 25000, simUs * 10);
-        require(slow.wall_us > simUs, "a slow tick() must make the simulation slower than real time");
-        return 0;
-    }
-    if (o.scenario == "paced-fast")
+    // 2. All peers paced to 4x real time: traces must match reference.
     {
         const std::vector<std::string> pace{"--real-time-factor", "4"};
         const RunResult paced = run_simulation(setup_of(o), "paced-fast", peers(o, pace, pace, pace, pace));
@@ -272,26 +279,36 @@ int run_scenario(const Options& o)
         // the simulated time without a pace (a sanitizer build on a slow machine) needs as long with one.
         const long long unhurried = std::max(simUs / 4, reference.wall_us);
         check_wall("paced-fast", paced.wall_us, simUs / 4 - 50000, unhurried + simUs / 16 + 200000);
-        return 0;
     }
-    if (o.scenario == "paced-slow")
+
+    // 3 & 4. Slower-than-real-time runs simulate 500 ms (past the 250 ms address claim and 2 CCVS
+    // frames) so RUN_SERIAL wall time stays short while verifying both full cross-peer consistency
+    // and byte-for-byte prefix identity against the 1000 ms reference run.
+    Options slowOpt = o;
+    slowOpt.endMs = std::min<long long>(o.endMs, 500);
+    const long long slowSimUs = slowOpt.endMs * 1000;
+
+    // 3. Only the LIN sensor paced to 0.5x real time: the others follow it and traces match.
     {
-        const RunResult paced = run_simulation(setup_of(o), "paced-slow", peers(o, {}, {}, {"--real-time-factor", "0.5"}));
-        check_identical(reference, paced, "paced-slow");
-        check_wall("paced-slow", paced.wall_us, simUs * 2 - 50000, simUs * 2 + simUs / 2 + 200000);
-        require(paced.wall_us > simUs, "pacing one peer to 0.5 x must make the simulation slower than real time");
-        return 0;
+        const RunResult paced = run_simulation(setup_of(slowOpt), "paced-slow", peers(slowOpt, {}, {}, {"--real-time-factor", "0.5"}));
+        check_reference(slowOpt, paced);
+        check_prefix_identical(reference, paced, "paced-slow");
+        check_wall("paced-slow", paced.wall_us, slowSimUs * 2 - 50000, slowSimUs * 2 + slowSimUs / 2 + 200000);
+        require(paced.wall_us > slowSimUs, "pacing one peer to 0.5 x must make the simulation slower than real time");
     }
-    if (o.scenario == "peer-failure")
+
+    // 4. Slow ECU tick() (15 ms wall time per 10 ms tick): everyone waits for the slowest peer.
     {
-        // The physics model throws at 300 ms. SIL Kit only stalls virtual time; the controller must
-        // notice the failed participant and abort, and every process must report the failure (the
-        // others because they did not reach --end-ms) instead of waiting for a timeout.
-        const RunResult failed = run_simulation(setup_of(o), "peer-failure", peers(o, {"--fail-at-ms", "300"}), 1);
-        check_wall("peer-failure", failed.wall_us, 0, 30'000'000);
-        return 0;
+        constexpr long long kTickCostUs = 15000;
+        const RunResult slow =
+            run_simulation(setup_of(slowOpt), "slow-tick", peers(slowOpt, {}, {"--tick-cost-us", std::to_string(kTickCostUs)}));
+        check_reference(slowOpt, slow);
+        check_prefix_identical(reference, slow, "slow-tick");
+        // Step 0 may finish before the controller starts its wall-clock timer, so bound by (ticks - 1).
+        check_wall("slow-tick", slow.wall_us, (slowOpt.endMs / 10 - 1) * kTickCostUs, slowSimUs * 10);
+        require(slow.wall_us > slowSimUs, "a slow tick() must make the simulation slower than real time");
     }
-    throw std::invalid_argument("unknown scenario " + o.scenario);
+    return 0;
 }
 
 } // namespace

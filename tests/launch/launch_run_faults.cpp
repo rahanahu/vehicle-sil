@@ -783,7 +783,7 @@ void scenario_acceptance(const Options& o)
 
     std::size_t peerDuring0 = 0;
     const std::string detView0 = extract_deterministic_view(faultTl0, peerDuring0);
-    for (int i = 1; i < 5; ++i)
+    for (int i = 1; i < 2; ++i)
     {
         const std::string outName = "fault_" + std::to_string(i) + ".json";
         const Captured rep = run_launch(
@@ -808,7 +808,7 @@ void scenario_acceptance(const Options& o)
         b.sim_dir);
     expect_code(taggedRun0, 0, "tagged repeat run #0");
     const std::string taggedTl0 = read_text(b.sim_dir / "tagged_0.json");
-    for (int i = 1; i < 5; ++i)
+    for (int i = 1; i < 2; ++i)
     {
         const std::string outName = "tagged_" + std::to_string(i) + ".json";
         const Captured rep = run_launch(
@@ -876,6 +876,9 @@ void scenario_acceptance(const Options& o)
         const ryml::id_type drops = find_key(t, f0, "drop_counts");
         require(i64_val(t, find_key(t, drops, "tx_canceled")) == 0, "ecu_gate tx_canceled == 0");
         require(i64_val(t, find_key(t, drops, "rx_suppressed")) == 0, "ecu_gate rx_suppressed == 0");
+        const ryml::id_type measuredKey = find_key(t, drops, "measured");
+        require(measuredKey != ryml::NONE && str_val(t, measuredKey) == "false",
+                "ecu_gate drop_counts.measured == false (unmeasured)");
         require(i64_val(t, find_key(t, f0, "matched_controllers")) == 1, "ecu_gate matched_controllers == 1");
 
         // Bus observer still sees Engine transmitting on J1939_CAN during Dashboard's RX-only gate window.

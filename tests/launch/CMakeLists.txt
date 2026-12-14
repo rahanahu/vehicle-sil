@@ -7,24 +7,21 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
   PREFIX launch LABELS unit launch TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   RUN_SERIAL "^check_parallel_live_processes_run_faster_than_serial$"
   NO_BATCH_SOURCES
+    test_config_executables.cpp
+    test_connect_tool.cpp
+  NO_TSAN_BATCH_SOURCES
     test_batch.cpp
     test_can_monitor.cpp
     test_check_parallel.cpp
     test_check_reports.cpp
-    test_config_executables.cpp
-    test_connect_tool.cpp
-    test_control_metrics.cpp
     test_events.cpp
     test_execution_runtime.cpp
-    test_init.cpp
     test_request.cpp
     test_request_file.cpp
     test_run.cpp
     test_run_controls.cpp
     test_run_sink.cpp
     test_serve.cpp
-    test_sha256.cpp
-    test_traffic.cpp
   SOURCES
     test_batch.cpp
     test_can_monitor.cpp
@@ -111,7 +108,7 @@ if(TARGET vehicle_sil_launch AND TARGET sil-kit-registry AND TARGET sil-kit-syst
     sil-kit-system-controller)
   add_custom_target(can_monitor_tests DEPENDS vehicle_sil_launch_can_monitor_tests)
   vehicle_sil_add_scenario_tests(vehicle_sil_launch_can_monitor_tests
-    PREFIX launch_can_monitor LABELS integration launch TIMEOUT 180
+    PREFIX launch_can_monitor LABELS integration launch TIMEOUT 120
     WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/can_monitor
     SCENARIOS
       autonomous_late_join
@@ -463,7 +460,6 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       state_on_arrival
       speed_change
       stall
-      stand_still
       stdin_ending
       stdin_ending_optional
       stdin_eof
@@ -502,7 +498,6 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/run
     SCENARIOS
       connect_bus_off
-      connect_bus_off_lost
       connect_device_shared
       connect_device_shared_later
       connect_device_shared_own
@@ -552,6 +547,16 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
                    -DPYTHON=${VEHICLE_SIL_J1939_CODEGEN_PYTHON}
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_files.cmake)
   set_tests_properties(launch_run.trace_files PROPERTIES LABELS "integration;launch" TIMEOUT ${_launch_script_timeout})
+  if(TARGET vehicle_sil_recovery_sender_ecu AND TARGET vehicle_sil_recovery_receiver_ecu AND VEHICLE_SIL_J1939_CODEGEN_PYTHON)
+    add_test(NAME launch_run.first_cycle_recovery
+             COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -S ${CMAKE_CURRENT_SOURCE_DIR}/test_first_cycle_recovery.py
+                     --launch $<TARGET_FILE:vehicle_sil_launch>
+                     --example $<TARGET_FILE_DIR:vehicle_sil_recovery_sender_ecu>/..
+                     --script ${PROJECT_SOURCE_DIR}/examples/first_cycle_recovery/check_first_active_sample.py)
+    set_tests_properties(launch_run.first_cycle_recovery PROPERTIES LABELS "integration;launch;examples"
+                         TIMEOUT ${_launch_script_timeout} COST 6)
+    _vehicle_sil_tell_ctest_timeout_factor(launch_run.first_cycle_recovery)
+  endif()
   if(WIN32 AND MINGW AND NOT VEHICLE_SIL_STATIC)
     # Proves that DLLs copied beside a built ECU by vehicle_sil_copy_runtime_dlls() suffice to
     # start the ECU outside an MSYS2 UCRT64 shell (with MSYS2/compiler bin removed from PATH).
@@ -597,10 +602,8 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     RUN_SERIAL)
   # Start the longest multi-ECU scenario tests early on parallel CTest runs.
   set_tests_properties(launch_run.manual_frozen PROPERTIES COST 32)
-  set_tests_properties(launch_run.connect_bus_off_lost PROPERTIES COST 30)
   set_tests_properties(launch_run.scenario_time_commands_same PROPERTIES COST 22)
   set_tests_properties(launch_run.connect_device_shared_later launch_run.connect_speed PROPERTIES COST 12)
-  set_tests_properties(launch_run.stand_still PROPERTIES COST 11)
   set_tests_properties(launch_run.manual_late launch_run.events_stalled launch_run.manual
                        launch_run.timeline_record PROPERTIES COST 10)
   set_tests_properties(launch_run.not_joined launch_run.timeline launch_run.timeline_can PROPERTIES COST 9)

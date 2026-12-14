@@ -1,4 +1,3 @@
-import { BATCH_MS } from './connection';
 import {
   ActionError,
   HttpError,
@@ -11,135 +10,69 @@ import {
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
+import { serverAllowed } from './testing/front-harness';
 import {
-  alreadyRunning,
-  defaultRuntime,
-  launcherAllowed,
-  serverAllowed,
-} from './testing/front-harness';
-
-const variable = (name: string, fields: object = {}) => ({
-  name,
-  type: 'bool',
-  role: 'input',
-  writable: true,
-  builtin: false,
-  availability: 'active',
-  unit: '',
-  min: null,
-  max: null,
-  step: null,
-  description: '',
-  enum: null,
-  ...fields,
-});
+  RUNNING_STATE,
+  type StreamDeliver,
+  createStreamDeliver,
+  makeStateEventMsg,
+  makeSynced,
+  makeValuesMsg,
+  makeVarDef,
+  makeVarHello,
+  makeVarSession,
+  makeVariablesSummary,
+} from './testing/variables-harness';
 
 const SCHEMA = [
-  variable('cab.horn', { type: 'bool' }),
-  variable('cab.pedal', { type: 'real', unit: '%', min: 0, max: 100 }),
-  variable('cab.mode', {
+  makeVarDef('cab.horn', { type: 'bool' }),
+  makeVarDef('cab.pedal', { type: 'real', unit: '%', min: 0, max: 100 }),
+  makeVarDef('cab.mode', {
     type: 'enum',
     enum: [
       { name: 'off', value: 0 },
       { name: 'on', value: 1 },
     ],
   }),
-  variable('cab.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
+  makeVarDef('cab.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
 ];
 
-const runningState = {
-  seq: 5,
-  rev: 5,
-  phase: 'running',
-  paused: false,
-  paused_at_ms: null,
-  holding: false,
-  speed: 1,
-  pacing: 'on-time',
-  stop: { requests: 0, by: null },
-  scenario: false,
-  allowed: launcherAllowed(),
-  outside: [],
-};
-
-const pausedState = {
-  ...runningState,
-  seq: 6,
-  rev: 6,
-  paused: true,
-  paused_at_ms: 120,
-};
-
-const variablesSummary = (state = 'ready', connected = true) => ({
-  state,
-  reason: null,
-  peers: [{ name: 'Cab', connected, variables: SCHEMA }],
-  peers_omitted: 0,
-  variables_omitted: 0,
-  operations: [],
-  operations_from_seq: 0,
-});
-
+const runningState = RUNNING_STATE;
+const pausedState = { ...runningState, seq: 6, rev: 6, paused: true, paused_at_ms: 120 };
+const variablesSummary = (state = 'ready', connected = true) =>
+  makeVariablesSummary([{ name: 'Cab', connected, variables: SCHEMA }], state);
 const hello = (
   runId = 1,
   launcherState: object = runningState,
   opts: { instance?: string; state?: string; connected?: boolean; result?: object | null } = {},
-) => ({
-  type: 'hello',
-  vehicle_sil_gui: 5,
-  version: '0.1.0',
-  instance: opts.instance ?? 'x',
-  runtime: defaultRuntime,
-  allowed: serverAllowed(runId, alreadyRunning),
-  session: {
-    id: String(runId),
-    state: opts.state ?? 'running',
-    launcher: {
-      mode: 'cold',
-      pid: runId,
-      running: (opts.state ?? 'running') === 'running',
-      process_alive: (opts.state ?? 'running') === 'running',
-      exit_code: opts.state === 'ended' ? 0 : opts.state === 'crashed' ? 1 : null,
-      signal: null,
-      silent_s: null,
-    },
-    stop: 'none',
-    allowed: serverAllowed(runId, alreadyRunning),
-    timeline_url: null,
-    intent: {},
-    launcher_state: launcherState,
-    result: opts.result ?? null,
-    variables: variablesSummary('ready', opts.connected ?? true),
-  },
-  replay: null,
-});
-
-const helloNoRun = (instance = 'x') => ({
-  type: 'hello',
-  vehicle_sil_gui: 5,
-  version: '0.1.0',
-  instance,
-  runtime: defaultRuntime,
-  allowed: serverAllowed(0, { ok: true, reason: null, message: null }),
-  session: null,
-  replay: null,
-});
-
-const synced = (runId: number | null = 1) => ({
-  type: 'synced',
-  run_id: runId === null ? null : String(runId),
-  last_seq: null,
-});
-
-const stateEvent = (launcherState: object, runId = 1) => ({
-  type: 'event',
-  run_id: String(runId),
-  event: {
-    event: 'state',
-    ...launcherState,
-  },
-});
-
+) => {
+  const runState = opts.state ?? 'running';
+  return makeVarHello(
+    makeVarSession(runId, {
+      state: runState,
+      launcher: {
+        mode: 'cold',
+        pid: runId,
+        running: runState === 'running',
+        process_alive: runState === 'running',
+        exit_code: runState === 'ended' ? 0 : runState === 'crashed' ? 1 : null,
+        signal: null,
+        silent_s: null,
+      },
+      launcher_state: launcherState,
+      result: opts.result ?? null,
+      variables: variablesSummary('ready', opts.connected ?? true),
+    }),
+    opts.instance !== undefined ? { instance: opts.instance } : {},
+  );
+};
+const helloNoRun = (instance = 'x') =>
+  makeVarHello(null, {
+    instance,
+    allowed: serverAllowed(0, { ok: true, reason: null, message: null }),
+  });
+const synced = (runId: number | null = 1) => makeSynced(runId);
+const stateEvent = (launcherState: object, runId = 1) => makeStateEventMsg(launcherState, runId);
 const resultEvent = (runId = 1) => ({
   type: 'event',
   run_id: String(runId),
@@ -161,15 +94,8 @@ const resultEvent = (runId = 1) => ({
     },
   },
 });
-
-const valuesMsg = (sampleMs: number, map: Record<string, number | boolean>, runId = 1) => ({
-  type: 'values',
-  watch_id: 1,
-  run_id: String(runId),
-  sim_ms: sampleMs,
-  paused: false,
-  peers: { Cab: { sample_ms: sampleMs, values: map } },
-});
+const valuesMsg = (sampleMs: number, map: Record<string, number | boolean>, runId = 1) =>
+  makeValuesMsg(1, sampleMs, false, { Cab: { sample_ms: sampleMs, values: map } }, runId);
 
 const expectActionError = (fn: () => unknown, code: string) => {
   try {
@@ -282,11 +208,10 @@ describe('createMomentary', () => {
   let sockets: FakeWebSockets;
   let front: Front;
   let sinkErrors: unknown[];
-  let nextStreamSeq = 1;
+  let deliver: StreamDeliver;
 
   beforeEach(() => {
     vi.useFakeTimers();
-    nextStreamSeq = 1;
     sinkErrors = [];
     http = new FakeHttp();
     sockets = new FakeWebSockets();
@@ -300,31 +225,13 @@ describe('createMomentary', () => {
     });
     front.low.connect();
     sockets.last().open();
+    deliver = createStreamDeliver(() => sockets.last());
   });
 
   afterEach(() => {
     front.close();
     vi.useRealTimers();
   });
-
-  const deliver = async (...messages: Record<string, unknown>[]) => {
-    for (const message of messages) {
-      const t = message['type'];
-      if (
-        t === 'hello' ||
-        t === 'synced' ||
-        t === 'session' ||
-        t === 'event' ||
-        t === 'variables' ||
-        t === 'operation'
-      ) {
-        sockets.last().send({ ...message, stream_seq: nextStreamSeq++ });
-      } else {
-        sockets.last().send(message);
-      }
-    }
-    await vi.advanceTimersByTimeAsync(BATCH_MS);
-  };
 
   const sentMessages = () => sockets.last().sent as Record<string, unknown>[];
   const watchMessages = () => sentMessages().filter((m) => m['type'] === 'watch');
@@ -334,7 +241,7 @@ describe('createMomentary', () => {
     sockets.last().close();
     await vi.advanceTimersByTimeAsync(2000);
     sockets.last().open();
-    nextStreamSeq = 1;
+    deliver.reset();
     await deliver(...messages);
   };
 
@@ -801,7 +708,7 @@ describe('createMomentary', () => {
     // Reconnect to exact same (instance: 'x', run_id: '1')
     await vi.advanceTimersByTimeAsync(2000);
     sockets.last().open();
-    nextStreamSeq = 1;
+    deliver.reset();
     await deliver(hello(1), synced(1));
 
     const compOff = http.expectOne('api/write');
@@ -833,7 +740,7 @@ describe('createMomentary', () => {
     // Reconnect same run -> compensating 'off' sent
     await vi.advanceTimersByTimeAsync(2000);
     sockets.last().open();
-    nextStreamSeq = 1;
+    deliver.reset();
     await deliver(hello(1), synced(1));
     const comp1 = http.expectOne('api/write');
     expect(comp1.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
@@ -1028,7 +935,7 @@ describe('createMomentary', () => {
     offlineCtrl.close();
     await vi.advanceTimersByTimeAsync(2000);
     sockets.last().open();
-    nextStreamSeq = 1;
+    deliver.reset();
     await deliver(hello(1), synced(1));
     http.expectNone('api/write');
   });
@@ -1152,7 +1059,7 @@ describe('createMomentary', () => {
     onReconnect = () => ctrl.press('reconnect-hold');
     await vi.advanceTimersByTimeAsync(2000);
     sockets.last().open();
-    nextStreamSeq = 1;
+    deliver.reset();
     await deliver(hello(1), synced(1));
 
     // Zero compensating 'off' writes sent; control stays pressed
@@ -1227,11 +1134,10 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
   let http: FakeHttp;
   let sockets: FakeWebSockets;
   let front: Front;
-  let nextStreamSeq = 1;
+  let deliver: StreamDeliver;
 
   beforeEach(() => {
     vi.useFakeTimers();
-    nextStreamSeq = 1;
     http = new FakeHttp();
     sockets = new FakeWebSockets();
     front = createFront({
@@ -1244,24 +1150,13 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
     });
     front.low.connect();
     sockets.last().open();
+    deliver = createStreamDeliver(() => sockets.last());
   });
 
   afterEach(() => {
     front.close();
     vi.useRealTimers();
   });
-
-  const deliver = async (...messages: Record<string, unknown>[]) => {
-    for (const message of messages) {
-      const t = message['type'];
-      if (t === 'hello' || t === 'synced' || t === 'event') {
-        sockets.last().send({ ...message, stream_seq: nextStreamSeq++ });
-      } else {
-        sockets.last().send(message);
-      }
-    }
-    await vi.advanceTimersByTimeAsync(BATCH_MS);
-  };
 
   it('validates arguments and options synchronously', async () => {
     await deliver(hello(1), synced(1));

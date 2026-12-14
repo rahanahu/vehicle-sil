@@ -6,6 +6,8 @@ const target = `http://127.0.0.1:${process.env.GUI_PORT ?? '8765'}`;
 export default {
   '/api/': { target },
   '/can-exports/': { target },
+  '/panels/': { target },
   '/timeline/': { target },
+  '/vsil/': { target },
   '^/ws$': { target, ws: true },
 };

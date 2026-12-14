@@ -228,7 +228,7 @@ delta = diff_timelines("fail.timeline.json", "fixed.timeline.json", atol=1e-6)
 print(delta["identical"], delta["variables"], delta["can"])
 ```
 
-Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`, `final_before`, `final_after`), `events`, `can`, and `faults` to confirm the fix resolved the failure without unintended regressions.
+Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`, `final_before`/`final_after` at `common_end_ms`, and `last_before`/`last_before_ms`/`last_after`/`last_after_ms` within `[0, common_end_ms]`), `step_diffs[]` (`before_text`/`after_text`, `before_at_ms`/`after_at_ms`), `events`, `can`, and `faults` to confirm the fix resolved the failure without unintended regressions.
 
 **Do not misinterpret uncomparable ranges in `timeline diff` as behavior changes:**
 - Check `can.requested_evicted_before`, `can.requested_evicted_after`, and `can.scan_limited`: if any is `true`, `identical` is forced `false` because CAN comparison was incomplete across evicted or un-scanned chunks.

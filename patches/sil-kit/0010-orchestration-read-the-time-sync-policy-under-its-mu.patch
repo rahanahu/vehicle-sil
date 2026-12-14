@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rahanahu <rahanahu@gmail.com>
+Date: Thu, 10 Dec 2026 17:00:00 +0900
+Subject: [PATCH] orchestration: read the time sync policy under its mutex on
+ peer removal
+
+When a synchronized participant leaves, the service discovery handler
+of TimeSyncService runs on the IO worker thread and checks
+`if (_timeSyncPolicy)` before it calls ProcessSimulationTimeUpdate().
+That check reads the shared_ptr without _timeSyncPolicyMx. The
+lifecycle sets the policy up on the user's thread
+(StartLifecycle() -> InitializeTimeSyncPolicy() -> SetupTimeSyncPolicy())
+under that mutex, and nothing else orders the two: a participant that
+starts its lifecycle while another one leaves races on the pointer.
+ThreadSanitizer reports it as a data race.
+
+Take the pointer under the mutex, as GetTimeSyncPolicy() does, and use
+it after releasing the lock (the policy is never replaced once set).
+Which branch a removal that overlaps with the setup takes is unchanged.
+---
+ .../orchestration/Test_TimeSyncService.cpp    | 33 +++++++++++++++++++
+ .../orchestration/TimeSyncService.cpp         | 11 +++++--
+ 2 files changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/SilKit/source/services/orchestration/Test_TimeSyncService.cpp b/SilKit/source/services/orchestration/Test_TimeSyncService.cpp
+index f58d6148..c7236396 100644
+--- a/SilKit/source/services/orchestration/Test_TimeSyncService.cpp
++++ b/SilKit/source/services/orchestration/Test_TimeSyncService.cpp
+@@ -2,11 +2,14 @@
+ //
+ // SPDX-License-Identifier: MIT
+ 
++#include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+ #include <functional>
+ #include <mutex>
+ #include <string>
++#include <thread>
+ 
+ #include "gmock/gmock.h"
+ #include "gtest/gtest.h"
+@@ -276,6 +279,36 @@ TEST_F(Test_TimeSyncService, hop_on_outside_simulation_step)
+     ASSERT_EQ(sentNextSimTasks[3].timePoint, 2ms);
+ }
+ 
++TEST_F(Test_TimeSyncService, peer_removal_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy)
++{
++    using SilKit::Core::Discovery::ServiceDiscoveryEvent;
++
++    ASSERT_EQ(serviceDiscoveryHandlers.size(), 1u);
++    timeSyncService->SetSimulationStepHandler([](auto, auto) {}, 1ms);
++
++    // A synchronized peer is discovered before this participant starts its lifecycle.
++    serviceDiscoveryHandlers[0](ServiceDiscoveryEvent::Type::ServiceCreated, MakeTimeSyncServiceDescriptor());
++
++    // The peer leaves on the I/O thread, then this thread starts the lifecycle, which sets up the time sync policy.
++    // In a participant nothing else orders the two. The relaxed flag only makes the removal come first; it orders no
++    // memory, so ThreadSanitizer reports an access to the policy that is not made under its mutex.
++    std::atomic<bool> removed{false};
++    std::thread ioWorker{[this, &removed] {
++        serviceDiscoveryHandlers[0](ServiceDiscoveryEvent::Type::ServiceRemoved, MakeTimeSyncServiceDescriptor());
++        removed.store(true, std::memory_order_relaxed);
++    }};
++    while (!removed.load(std::memory_order_relaxed))
++    {
++        std::this_thread::yield();
++    }
++    lifecycleService->SetTimeSyncActive(true);
++    (void)lifecycleService->StartLifecycle();
++    ioWorker.join();
++
++    const auto synchronized = timeSyncService->GetTimeConfiguration()->GetSynchronizedParticipantNames();
++    EXPECT_EQ(std::find(synchronized.begin(), synchronized.end(), "Hopper"), synchronized.end());
++}
++
+ // A remote TimeSyncService descriptor advertising (or not) that it requests dynamic simulation step
+ // sizes. timeSyncActive is intentionally left unset because the dynamic-step reaction is independent
+ // of the time-sync membership handling.
+diff --git a/SilKit/source/services/orchestration/TimeSyncService.cpp b/SilKit/source/services/orchestration/TimeSyncService.cpp
+index d643b4f5..86dab798 100644
+--- a/SilKit/source/services/orchestration/TimeSyncService.cpp
++++ b/SilKit/source/services/orchestration/TimeSyncService.cpp
+@@ -422,10 +422,17 @@ TimeSyncService::TimeSyncService(Core::IParticipantInternal* participant, ITimeP
+                                 .AddKeyValue(Logging::Keys::participantName, descriptorParticipantName)
+                                 .Dispatch();
+ 
+-                            if (_timeSyncPolicy)
++                            // The lifecycle may set up the time sync policy on another thread meanwhile (StartLifecycle()):
++                            // look at it under its mutex.
++                            ITimeSyncPolicy* timeSyncPolicy{nullptr};
++                            {
++                                std::lock_guard<decltype(_timeSyncPolicyMx)> lock{_timeSyncPolicyMx};
++                                timeSyncPolicy = _timeSyncPolicy.get();
++                            }
++                            if (timeSyncPolicy != nullptr)
+                             {
+                                 // _otherNextTasks has changed, check if our sim task is due
+-                                GetTimeSyncPolicy()->ProcessSimulationTimeUpdate();
++                                timeSyncPolicy->ProcessSimulationTimeUpdate();
+                             }
+                         }
+                     }

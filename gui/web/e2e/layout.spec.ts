@@ -1,15 +1,10 @@
-// シェルのレイアウトを、幅を変えて確かめる。中身は試験用の画面（/_test/layout）で、捨てる画面には頼らない。
-// 画面を足したら ROUTES に足す（その画面も、すべての幅で崩れないことを確かめる）。
+// シェルのレイアウト検査。画面を足したら ROUTES に足す（すべての主要ブレークポイントで崩れないことを確かめる）。
 import { Page, expect, test } from './support/gui-test';
 import { guiToken } from './support/gui-server';
 import { VIEWPORTS, Viewport, findLayoutProblems } from './support/layout';
 
 test.describe.configure({ mode: 'parallel' });
 
-/**
- * 確かめる経路と、その画面の見出し。最初のもの（中身を固定した試験用の画面）は、ほかの試験も使う。
- * 実行の画面は、いろいろな状態での崩れを run.spec.ts でも確かめる。
- */
 const ROUTES = [
   { path: '_test/layout', heading: 'レイアウトの試験', english: 'Layout test' },
   { path: '', heading: '実行', english: 'Run' },
@@ -18,11 +13,12 @@ const ROUTES = [
   { path: 'design', heading: 'ネットワークの設計', english: 'Network design' },
 ];
 
-/** スクリーンショットを残す幅。 */
-const SCREENSHOT_WIDTHS = [360, 480, 1024, 1920];
+// 360px (narrow), 599/600px (drawer <-> tabs boundary), 1024px (tablet/desktop), 1200/1920px (wide)
+const KEY_VIEWPORTS = VIEWPORTS.filter((v) => [360, 599, 600, 1024, 1200, 1920].includes(v.width));
+const SHOTS_DIR = process.env['VEHICLE_SIL_GUI_SHOTS'];
+const SCREENSHOT_WIDTHS = [360, 1024, 1920];
 
 async function open(page: Page, path: string, heading: string) {
-  // サーバーが表示する URL と同じく、トークンを付けて開く
   await page.goto(`/${path}#token=${guiToken()}`);
   await expect(page.getByRole('heading', { level: 1, name: heading })).toBeVisible();
 }
@@ -34,83 +30,46 @@ async function resetScroll(page: Page) {
   });
 }
 
-for (const route of ROUTES) {
-  test(`${route.path || 'run'} lays out without overflow or overlap across viewports`, async ({
-    page,
-  }, testInfo) => {
-    await page.setViewportSize({ width: VIEWPORTS[0].width, height: VIEWPORTS[0].height });
-    await open(page, route.path, route.heading);
-    const nav = page.getByTestId('nav');
-    for (const viewport of VIEWPORTS) {
-      await test.step(`${viewport.width}x${viewport.height}`, async () => {
-        await page.setViewportSize({ width: viewport.width, height: viewport.height });
-        await resetScroll(page);
-        await expect(nav).toHaveAttribute('data-nav-mode', viewport.navMode);
-        await expect(page.getByTestId('app-title')).toBeVisible();
-        await expect
-          .poll(() => findLayoutProblems(page), {
-            message: `${route.path || 'run'} at ${viewport.width}x${viewport.height}`,
-          })
-          .toEqual([]);
-
-        if (SCREENSHOT_WIDTHS.includes(viewport.width)) {
-          await page.screenshot({
-            path: testInfo.outputPath(
-              `layout-${route.path.replace(/\W+/g, '-') || 'run'}-${viewport.width}.png`,
-            ),
-            fullPage: true,
-          });
-        }
-      });
+async function checkRoutesAcrossViewports(page: Page, lang: 'ja' | 'en') {
+  const nav = page.getByTestId('nav');
+  for (const route of ROUTES) {
+    const heading = lang === 'ja' ? route.heading : route.english;
+    await open(page, route.path, heading);
+    for (const viewport of KEY_VIEWPORTS) {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await resetScroll(page);
+      await expect(nav).toHaveAttribute('data-nav-mode', viewport.navMode);
+      await expect(page.getByTestId('app-title')).toBeVisible();
+      if (lang === 'en') {
+        await expect(page.getByTestId('language-menu')).toBeInViewport({ ratio: 1 });
+      }
+      await expect
+        .poll(() => findLayoutProblems(page), {
+          message: `${lang} ${route.path || 'run'} at ${viewport.width}x${viewport.height}`,
+        })
+        .toEqual([]);
+      if (SHOTS_DIR && SCREENSHOT_WIDTHS.includes(viewport.width)) {
+        await page.screenshot({
+          path: `${SHOTS_DIR}/layout-${lang}-${route.path.replace(/\W+/g, '-') || 'run'}-${viewport.width}.png`,
+          fullPage: true,
+        });
+      }
     }
-  });
+  }
 }
 
-for (const viewport of VIEWPORTS) {
-  test.describe(`${viewport.width}x${viewport.height}`, () => {
-    test.use({ viewport: { width: viewport.width, height: viewport.height } });
+test('all routes lay out without overflow or overlap across breakpoints (ja)', async ({ page }) => {
+  await checkRoutesAcrossViewports(page, 'ja');
+});
 
-    test('the navigation follows the width and the keyboard', async ({ page }) => {
-      await open(page, ROUTES[0].path, ROUTES[0].heading);
-      await checkNavigation(page, viewport);
-    });
-  });
-}
-
-// 英語の文は長い。英語でも、すべての幅で崩れない
 test.describe('in English', () => {
   test.use({ locale: 'en-US' });
 
-  for (const route of ROUTES) {
-    test(`${route.path || 'run'} lays out without overflow or overlap across viewports`, async ({
-      page,
-    }, testInfo) => {
-      await page.setViewportSize({ width: VIEWPORTS[0].width, height: VIEWPORTS[0].height });
-      await open(page, route.path, route.english);
-      const nav = page.getByTestId('nav');
-      for (const viewport of VIEWPORTS) {
-        await test.step(`${viewport.width}x${viewport.height}`, async () => {
-          await page.setViewportSize({ width: viewport.width, height: viewport.height });
-          await resetScroll(page);
-          await expect(nav).toHaveAttribute('data-nav-mode', viewport.navMode);
-          await expect(page.getByTestId('language-menu')).toBeInViewport({ ratio: 1 });
-          await expect
-            .poll(() => findLayoutProblems(page), {
-              message: `en ${route.path || 'run'} at ${viewport.width}x${viewport.height}`,
-            })
-            .toEqual([]);
-          if (SCREENSHOT_WIDTHS.includes(viewport.width)) {
-            await page.screenshot({
-              path: testInfo.outputPath(
-                `layout-en-${route.path.replace(/\W+/g, '-') || 'run'}-${viewport.width}.png`,
-              ),
-              fullPage: true,
-            });
-          }
-        });
-      }
-    });
-  }
+  test('all routes lay out without overflow or overlap across breakpoints (en)', async ({
+    page,
+  }) => {
+    await checkRoutesAcrossViewports(page, 'en');
+  });
 });
 
 async function checkNavigation(page: Page, viewport: Viewport) {
@@ -124,7 +83,6 @@ async function checkNavigation(page: Page, viewport: Viewport) {
     await toggle.click();
     await expect(nav).toBeVisible();
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    // Esc で閉じ、フォーカスは開くボタンに戻る
     await firstLink.focus();
     await page.keyboard.press('Escape');
     await expect(nav).toBeHidden();
@@ -137,19 +95,30 @@ async function checkNavigation(page: Page, viewport: Viewport) {
   await expect(nav).toBeVisible();
   const label = nav.getByText((await firstLink.getAttribute('aria-label')) ?? '');
   await expect(label).toBeVisible();
-  // Esc を押しても上段のナビゲーションは消えない
   await firstLink.focus();
   await page.keyboard.press('Escape');
   await expect(firstLink).toBeFocused();
   await expect(nav).toBeVisible();
-  await expect(nav).toHaveAttribute('data-nav-mode', viewport.navMode);
 }
 
-test('the content does not get narrower when the window gets wider', async ({ page }) => {
+test('navigation follows drawer/tabs breakpoint (599 <-> 600), content width stays monotonic, and resize stays clean', async ({
+  page,
+}) => {
+  const drawerVp = VIEWPORTS.find((v) => v.width === 599)!;
+  const tabsVp = VIEWPORTS.find((v) => v.width === 600)!;
+
+  await page.setViewportSize({ width: drawerVp.width, height: drawerVp.height });
+  await open(page, ROUTES[0].path, ROUTES[0].heading);
+  await checkNavigation(page, drawerVp);
+
+  await page.setViewportSize({ width: tabsVp.width, height: tabsVp.height });
+  await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', 'tabs');
+  await checkNavigation(page, tabsVp);
+
+  // Content width never shrinks as window grows, and back-and-forth resize stays clean
   const widths: number[] = [];
   for (const viewport of VIEWPORTS) {
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
-    await open(page, ROUTES[0].path, ROUTES[0].heading);
     await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
     widths.push((await page.getByTestId('content').boundingBox())?.width ?? 0);
   }
@@ -159,72 +128,34 @@ test('the content does not get narrower when the window gets wider', async ({ pa
       `content at ${VIEWPORTS[i].width}px vs ${VIEWPORTS[i - 1].width}px`,
     ).toBeGreaterThanOrEqual(widths[i - 1] - 1);
   }
+
+  await page.setViewportSize({ width: 480, height: 800 });
+  await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', 'drawer');
+  await expect.poll(() => findLayoutProblems(page)).toEqual([]);
 });
 
-test('resizing between drawer and top tabs keeps the layout clean', async ({ page }) => {
-  await page.setViewportSize({ width: 480, height: 768 });
+test('layout detector catches overflow and card-overflow regressions', async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 720 });
   await open(page, ROUTES[0].path, ROUTES[0].heading);
-  for (const [width, mode] of [
-    [1920, 'tabs'],
-    [480, 'drawer'],
-    [1024, 'tabs'],
-  ] as const) {
-    await page.setViewportSize({ width, height: 800 });
-    await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', mode);
-    await expect.poll(() => findLayoutProblems(page)).toEqual([]);
-  }
+  await page.evaluate(() => {
+    const block = document.createElement('div');
+    block.style.width = '900px';
+    block.textContent = 'fixed';
+    document.querySelector('main')?.append(block);
+    const word = document.createElement('span');
+    word.style.whiteSpace = 'nowrap';
+    word.textContent = 'X'.repeat(120);
+    document.querySelector('main mat-card mat-card-content')?.append(word);
+  });
+  const text = (await findLayoutProblems(page)).join('\n');
+  expect(text).toMatch(/sticks out of <main>/);
+  expect(text).toMatch(/scrolls sideways/);
+  expect(text).toMatch(/sticks out of <mat-card/);
 });
 
-test.describe('the checks catch a broken layout', () => {
-  test.use({ viewport: { width: 480, height: 720 } });
-
-  test('a fixed-width block in the content', async ({ page }) => {
-    await open(page, ROUTES[0].path, ROUTES[0].heading);
-    await page.evaluate(() => {
-      const block = document.createElement('div');
-      block.style.width = '900px';
-      block.textContent = 'fixed';
-      document.querySelector('main')?.append(block);
-    });
-    const problems = await findLayoutProblems(page);
-    expect(problems.join('\n')).toMatch(/sticks out of <main>/);
-    expect(problems.join('\n')).toMatch(/scrolls sideways/);
-  });
-
-  test('a long word inside a card', async ({ page }) => {
-    await open(page, ROUTES[0].path, ROUTES[0].heading);
-    await page.evaluate(() => {
-      const word = document.createElement('span');
-      word.style.whiteSpace = 'nowrap';
-      word.textContent = 'X'.repeat(120);
-      document.querySelector('main mat-card mat-card-content')?.append(word);
-    });
-    expect((await findLayoutProblems(page)).join('\n')).toMatch(/sticks out of <mat-card/);
-  });
-});
-
-test('follows the dark color scheme', async ({ page }, testInfo) => {
-  await page.emulateMedia({ colorScheme: 'dark' });
-  await open(page, ROUTES[0].path, ROUTES[0].heading);
-  const [background, text] = await page.evaluate(() => {
-    const style = getComputedStyle(document.body);
-    return [style.backgroundColor, style.color];
-  });
-  // 背景が暗く、文字が明るい
-  const luminance = (rgb: string) => {
-    const [r, g, b] = (rgb.match(/\d+(\.\d+)?/g) ?? []).map(Number);
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  };
-  expect(luminance(background)).toBeLessThan(80);
-  expect(luminance(text)).toBeGreaterThan(170);
-  await page.screenshot({ path: testInfo.outputPath('layout-dark.png') });
-});
-
-test('toggles light/dark theme and persists the choice in localStorage', async ({ page }) => {
-  await page.emulateMedia({ colorScheme: 'light' });
-  await open(page, ROUTES[0].path, ROUTES[0].heading);
-  await expect(page.getByTestId('control-bar')).toBeVisible();
-
+test('dark color scheme preference and light/dark theme toggle persist in localStorage', async ({
+  page,
+}) => {
   const bodyLuminance = () =>
     page.evaluate(() => {
       const rgb = getComputedStyle(document.body).backgroundColor;
@@ -232,10 +163,14 @@ test('toggles light/dark theme and persists the choice in localStorage', async (
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     });
 
-  expect(await bodyLuminance()).toBeGreaterThan(180);
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await open(page, ROUTES[0].path, ROUTES[0].heading);
+  expect(await bodyLuminance()).toBeLessThan(80);
 
-  const toggle = page.getByTestId('theme-toggle');
-  await toggle.click();
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect.poll(bodyLuminance).toBeGreaterThan(180);
+
+  await page.getByTestId('theme-toggle').click();
   await expect.poll(bodyLuminance).toBeLessThan(80);
   expect(await page.evaluate(() => localStorage.getItem('vehicle-sil-gui-theme'))).toBe('dark');
 

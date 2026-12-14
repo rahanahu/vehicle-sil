@@ -45,7 +45,7 @@ Package subpaths (`package.json` `exports`):
 | `@vehicle-sil/gui-client/elements.css` | Optional zero-build baseline stylesheet (`[hidden]`, `:host([hidden])`, `.tabnum`, default `<vsil-*>` spacing, distinct `.vsil-caution` vs error styling, `@media (forced-colors: active)`); also served at `/vsil/vehicle-sil-elements.css`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `@vehicle-sil/gui-client/vite`         | Zero-dependency `vehicleSilViteProxy(targetOrOptions?)` returning a Vite `server.proxy` map forwarding `/api`, `/ws` (`ws: true`), `/vsil`, `/timeline`, `/panels`, and `/can-exports` to `vehicle-sil-gui`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `@vehicle-sil/gui-client/panel`        | Hot-reload-safe custom panel helpers (`definePanel`, `mountPanel`, `createPanelVariableHandle`) and enriched `PanelVariableHandle` (`enumLabel`, `items`, `lastWriteProblem`, Promise `write()`) types (standalone `/vsil/panel.d.ts` also bundled)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `@vehicle-sil/gui-client/timeline`     | Registers `<vehicle-sil-timeline>` (when a DOM is present) and exports headless timeline analysis functions (`readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `diffTimelines`, `isWallClockVariable`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`) plus element, event, and model types (Node-safe)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `@vehicle-sil/gui-client/timeline`     | Registers `<vehicle-sil-timeline>` (when a DOM is present) and exports headless timeline analysis functions (`readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `diffTimelines`, `earliestDivergenceMs`, `isWallClockVariable`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`) plus element, event, and model types (Node-safe)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `@vehicle-sil/gui-client/react`        | Type-only JSX intrinsic element types for React 18 and 19 (no runtime dependency on `react`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `@vehicle-sil/gui-client/vue`          | Type-only `GlobalComponents` types for Vue 3 (no runtime dependency on `vue`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `@vehicle-sil/gui-client/svelte`       | Type-only `SvelteHTMLElements` types for Svelte 5 (no runtime dependency on `svelte`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -126,7 +126,7 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
 - **`run.stop()` / `run.forceStop(target?)`**: stops the run. If called right after `await connect()` while `link === 'connecting'`, `run.stop()`, `run.forceStop()`, `time.*()`, and `variable().enqueue()` / `write()` automatically wait for the initial WebSocket sync (up to `answerTimeoutMs`) instead of failing on a not-yet-synced state.
 - **`time.pause()` / `resume()` / `step(ms)` / `runUntil(ms)` / `setSpeed(value)`**: `step` and `runUntil` resolve once virtual time reaches the target and the run is paused again; another sender's command before arrival rejects with `ActionError('interrupted', ..., 'unknown')`.
 - **`until(source, test, { timeoutMs?, signal?, failIf? })`**: resolves with the first value matching `test` (checking the current value immediately). When `failIf(value)` returns an `ActionError`, `Reason`, `string`, or `true`, the wait rejects immediately with an `ActionError` instead of waiting for `timeoutMs`. Otherwise rejects with `ActionError('timeout' | 'aborted', ..., 'unknown')` (including `(last observed: ...)` in timeout errors). Options are strictly camelCase (`timeoutMs`, `signal`, `failIf`); unknown keys reject with `unknown-field`.
-- **`timeline(options?)` and `timelineUrl` — inspecting completed or `--speed max` runs**: `client.timeline({ runId?, url?, signal? })` fetches the recorded timeline JSON over the authenticated transport (`GET api/timeline/<run_id>` or a relative `options.url`, defaulting to the current `client.timelineUrl.get()`, and rejecting with `no-timeline` when none is available yet; failures do not write to `status.problem`). `client.timelineUrl.get()` (and `session.timelineUrl`) points to `api/timeline/<run_id>` for both scenario runs and manual runs with `record`, `record_events`, or `record_can`. For completed runs and fast `--speed max` runs—where live variable polling skips intermediate steps—fetch the timeline JSON for every recorded virtual-time step sample (the server retains `--keep-runs N` timelines, default 4, keeping failed runs ahead of older passing ones).
+- **`timeline(options?)`, `timelineUrl`, and `timelines` — inspecting completed or `--speed max` runs**: `client.timeline({ runId?, url?, signal? })` fetches the recorded timeline JSON over the authenticated transport (`GET api/timeline/<run_id>` or a relative `options.url`, defaulting to the current `client.timelineUrl.get()`, and rejecting with `no-timeline` when none is available yet; failures do not write to `status.problem`). `client.timelineUrl.get()` (and `session.timelineUrl`) points to `api/timeline/<run_id>` for both scenario runs and manual runs with `record`, `record_events`, or `record_can`. `client.timelines` (`Readable<readonly RetainedTimelineSummary[]>`, aliasing `front.low.session.timelines`) tracks the server's retained timelines in oldest-first order and updates atomically before `status` / `session` subscribers observe `ended`. For completed runs and fast `--speed max` runs—where live variable polling skips intermediate steps—fetch the timeline JSON for every recorded virtual-time step sample (the server retains `--keep-runs N` timelines, default 4, keeping failed runs ahead of older passing ones).
 - **`dashboard(options?)`**: reads the dashboard file next to `options.file` (default: the start-up file) via `GET api/dashboard`, returning `Promise<DashboardResponse>`. Failures do not write to `status.problem`.
 - **`waitCanMonitorReady(options?)` and `saveScenario(request)`**: `front.waitCanMonitorReady(options?)` delegates to `GuiClient.waitCanMonitorReady()` to wait until CAN monitor discovery is ready; `front.saveScenario(request)` delegates to `GuiClient.saveScenario()` to validate and atomically save a scenario file via `POST /api/scenario` (mapping errors to `ActionError`).
 - **`problem` and `HttpError.detail`**: `ActionError` and `HttpError` both expose `code` (`string | undefined` on `HttpError`) and `detail` (`unknown`, returning `this.problem?.detail` on `HttpError` or `undefined` when omitted or when `problem === null`) for structured server error payloads.
@@ -187,7 +187,7 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
   - `'rx-cut'` (`{ connected: true, tx: true, rx: false }`, labeled `Cut RX (TX safe)`) blocks incoming frames while keeping `TX` active so receive-timeout tests do not stall sender `TxConfirmation` mailboxes. The other modes are `'connected'` (`connected=true, tx=true, rx=true`), `'tx-cut'` (`connected=true, tx=false, rx=true`), and `'disconnected'` (`connected=false, tx=true, rx=true`).
   - `computeBusGateState()` computes 3-valued `effectiveTx` / `effectiveRx`, sets `overriddenByEcu: ecuConnected === false` when the parent ECU-wide gate cuts all buses, and keeps `mode` reflecting the underlying `ecu.bus.<net>.*` configuration so UIs can warn about the parent override without hiding the per-bus setting.
 - **Custom dashboard panels (`@vehicle-sil/gui-client/panel`, `definePanel`, `mountPanel`, `PanelVariableHandle`, `/vsil/panel.d.ts`)**: custom panel elements loaded by `gui/web` from `panels/*.js` receive `{ client: GuiClient, front: Front, options: Options, variables: VariableRef[] }` (`DashboardPanelProps`). Register panels with `definePanel(tag, impl)` (or `mountPanel(host, impl)`) so hot-reloading a module never throws `NotSupportedError` when `customElements.get(tag)` is already defined, and read/write bound variables through `PanelVariableHandle` (`enumLabel`, `items`, `lastWriteProblem`, Promise-returning `write()`). Zero-build panels can import `definePanel` from `/vsil/vehicle-sil-gui-client.mjs` and reference `/vsil/panel.d.ts` for editor types.
-- **Headless timeline analysis and offline diffing (`@vehicle-sil/gui-client/timeline`)**: importing `@vehicle-sil/gui-client/timeline` defines `<vehicle-sil-timeline>` when a DOM is present and exports pure functions that also run in DOM-less Node.js: `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `diffTimelines`, `isWallClockVariable`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, and `TIMELINE_MESSAGES` (along with `TimelineDocument`, `TimelineModel`, `TimelineVariable`, `TimelineCanFrame`, `TimelineEcuEvent`, `TimelineDiffOptions`, `TimelineDiffResult`, `WALL_CLOCK_VARIABLES`, `VehicleSilTimelineElement`, and related types). `diffTimelines(before, after, options?)` compares two timelines (JSON string or parsed document, format 2 or 3) with Python `diff_timelines()` semantics (`{ atol?, rtol?, variables?, participants?, excludeWallClock?, maxVariables?, maxEvents?, maxCan?, maxFaults? }`), excluding `<Participant>.peer.speed` and `<Participant>.peer.app_time_max_us` by default (`excludeWallClock: true`, checked via `isWallClockVariable(fullName)`). On `<vehicle-sil-timeline>`, setting `compact="false"` disables compact mode and removes the attribute (matching `compact = false`), and `lang` (`'en' | 'ja'` or a language key in `messages`) is supported as both an HTML attribute and a JS property. Inside `<vehicle-sil-timeline>`, the CAN frames drawer switches between **Raw CAN** and **J1939 frames** (`mode: 'j1939'`, 1 frame = 1 row) and shows a 1-line notice banner when raw J1939 TP frames (`0xEC00` / `0xEB00`) are present.
+- **Headless timeline analysis and offline diffing (`@vehicle-sil/gui-client/timeline`)**: importing `@vehicle-sil/gui-client/timeline` defines `<vehicle-sil-timeline>` when a DOM is present and exports pure functions that also run in DOM-less Node.js: `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `diffTimelines`, `earliestDivergenceMs`, `isWallClockVariable`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, and `TIMELINE_MESSAGES` (along with `TimelineDocument`, `TimelineModel`, `TimelineVariable`, `TimelineCanFrame`, `TimelineEcuEvent`, `TimelineDiffOptions`, `TimelineDiffResult`, `TimelineScenarioFailureDiff`, `TimelineStepDiff`, `TimelineStepConditionDiff`, `TimelineStepWriteDiff`, `TimelineStepCanEvidenceDiff`, `TimelineStepCanSignalDiff`, `WALL_CLOCK_VARIABLES`, `VehicleSilTimelineElement`, and related types). `diffTimelines(before, after, options?)` compares two timelines (JSON string or parsed document, format 2 or 3) with Python `diff_timelines()` semantics (`{ atol?, rtol?, variables?, participants?, excludeWallClock?, maxVariables?, maxEvents?, maxCan?, maxFaults? }`), excluding `<Participant>.peer.speed` and `<Participant>.peer.app_time_max_us` from series comparisons by default (`excludeWallClock: true`, checked via `isWallClockVariable(fullName)`). Regardless of `variables` / `participants` / `excludeWallClock` filters, it reports both `finalBefore` / `finalAfter` at `commonEndMs` and `lastBefore` / `lastBeforeMs` / `lastAfter` / `lastAfterMs` (last observed value and timestamp within `[0, commonEndMs]`) on `variables.items[]`, and also compares out-of-step scenario failures (`scenarioFailureDiff`) and recorded step verdict evidence (`stepDiffs[]` with `beforeKind`, `beforeText` / `afterText`, `conditionDiffs`, `writeDiffs`, `beforeFailureWrite` / `afterFailureWrite` + variable names, and `canEvidenceDiff` + `signalDiffs`), applying `atol`/`rtol` only to observed values, virtual timestamps, and write values while comparing expected conditions, identifiers, counts, states, and decoded CAN signal strings strictly (distinguishing `boolean` vs `number`, normalizing `-0` to `0`, ignoring `writes[].point` and `can_evidence.{seq, first_seq, last_seq}`, with Python/TypeScript exact integer parity across `-(2^53 - 1) .. (2^53 - 1)`). `earliestDivergenceMs(diff, options?)` returns the earliest finite non-negative virtual timestamp (in ms) across variable series, changed step verdict evidence, out-of-step scenario failures, faults, events, and inline CAN diffs (or `null` when `diff.identical === true` or only non-timed differences such as recording end-time mismatch or added/removed variables exist). On `<vehicle-sil-timeline>`, baseline comparison is supported via `compareSrc` / `compare-src`, `compareData`, `compareFileName` / `compare-file-name`, and `divergenceAt` / `divergence-at` (with read-only getters `loadedTimeline` / `loadedCompareTimeline` and `compareload` / `compareerror` events), setting `compact="false"` disables compact mode and removes the attribute (matching `compact = false`), and `lang` (`'en' | 'ja'` or a language key in `messages`) is supported as both an HTML attribute and a JS property. Inside `<vehicle-sil-timeline>`, the CAN frames drawer switches between **Raw CAN** and **J1939 frames** (`mode: 'j1939'`, 1 frame = 1 row) and shows a 1-line notice banner when raw J1939 TP frames (`0xEC00` / `0xEB00`) are present.
 - **CAN query, scrollback, J1939 reconstruction, and row decode cache (`createCanQueryController`, `createCanRowDecodeCache`)**: use `front.low.getCanSummary(runId)`, `front.low.queryCanFrames(runId, params?)`, `front.low.getCanBuckets(runId, params?)`, `front.low.getCanLatest(runId, params?)`, `front.low.queryCanJ1939Messages(runId, params?)`, and `front.low.getCanJ1939MessageDetail(runId, seq)` to query live `CanRingLog` or retained `.canlog` history (including C++-reconstructed J1939 single-frame, BAM, and RTS/CTS messages and constituent frames) over HTTP, or wrap them with `createCanQueryController(client, options?)` (`MAX_WINDOW_ROWS` = `4_000`, `DEFAULT_CAN_QUERY_PAGE_SIZE`, `DEFAULT_CAN_SCAN_LIMIT_CHUNKS`, `DEFAULT_CAN_BUCKET_COUNT`). `CanQueryState` tracks symmetric J1939 scrollback and silent-refresh state via `j1939Mode` (`'live' | 'scrollback'`) and `j1939Refreshing` (`boolean`, active during `queryJ1939Latest()` including `silent: true` refreshes, cleared on completion, error, `cancelJ1939()`, or `returnToLive()`). On startup of a live run, `refreshSummary()` updates `summaryFormat` and `networkSummaries` while keeping `state().retention === null` on an initial 0-frame live summary so live WS frame counters are never shadowed at `0` (closed/ended 0-frame summaries still populate `retention`, and stale out-of-order regressions are ignored). Live-tail buffers also cap at `MAX_CLIENT_CAN_FRAMES` (`4_000`), with `createLazyCanFrame`, `decodeJ1939Cached`, `formatCanIdHexCached` (`J1939_DECODE_CACHE_CAPACITY` = `2_048`), and the canonical 3-rule hex prefix matchers `matchesRawCanId(id, extended, query)` and `matchesJ1939Pgn(pgn, pgnHex, query)` avoiding eager formatting and duplicate matching logic. To unify REST inline row summaries (`?decode=summary`) and WebSocket live-tail batch decodes (`POST api/can-codecs/decode-batch`) behind one revision-fenced LRU cache (the same cache used by `/can`), call `createCanRowDecodeCache(options?: { maxEntries?: number; onError?: (error: unknown) => void }): CanRowDecodeCache` (`DEFAULT_DECODE_CACHE_MAX_ENTRIES = 8_192`, `MAX_DECODE_BATCH_ITEMS = 500`): call `cache.syncCodecs(list)`, ingest REST pages via `cache.ingestFramesResponse(resp)` / `cache.ingestLatestResponse(resp)` / `cache.ingestJ1939Response(resp)`, fetch uncached live misses via `await cache.ensureBatch(candidates, front, { maxSignals? })`, read summaries via `cache.getFrame(frame)` / `cache.getJ1939Message(item)` (or keyed with `canFrameRowDecodeKey` / `j1939ItemRowDecodeKey`), and clean up with `cache.clear()` / `cache.dispose()`.
 - **CAN/J1939 runtime signal codecs (`Front.decodeCanBatch` & `GuiClient`)**: manage per-network YAML/DBC/JSON signal definitions and decode single rows or batches on `front` / `front.low` (all methods accept `CanRequestOptions`: `{ signal?, timeoutMs? }`):
   - `listCanCodecs(network?, options?)` (`GET api/can-codecs` via `buildCanCodecsListPath(network?)`) returns `CanCodecsListResponse` (`{ instance, available, reason, networks, items }`).
@@ -314,28 +314,94 @@ try {
 
 ### 5. Tune live polling cadence and watch variable groups (`watchVariables`, `periodMs`, `batchMs`)
 
-The default 100 ms polling and 100 ms batching keep background overhead low. When `batchMs` is omitted (including `await connect()` in `--web` screens), opening a shorter watch (`{ periodMs: 20 }`) automatically shrinks WebSocket batching to match and restores 100 ms when the watch closes. Use `watchVariables()` to observe multiple variables in one aligned snapshot per frame without tearing:
+The default 100 ms polling and 100 ms batching keep background overhead low. When `batchMs` is omitted (including `await connect()` in `--web` screens), opening a shorter watch (`{ periodMs: 20 }`) automatically shrinks WebSocket batching to match and restores 100 ms when the watch closes. Subscribe to **both** `watchVariables()` and `client.status.subscribe()` so the display updates on variable snapshots as well as run-status transitions that occur before the variable snapshot changes (such as `ended` -> next run `starting`), while clearly distinguishing **waiting for first sample**, **live**, **paused**, **stale** (e.g., ECU disconnected with a cached value), **final value of ended run**, **ended (no sample)**, and **next run** (treat `status.run_id` as an opaque string and compare/display it in full rather than truncating to a leading prefix, since consecutive runs can share the same prefix):
 
 ```ts
-import { connect, watchVariables } from '@vehicle-sil/gui-client';
+import { connect, watchVariables, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // Omitting batchMs automatically shrinks batching to 20 ms while the watch below is active
 const client = await connect();
 
-const stop = watchVariables(
-  client,
-  {
-    speed: 'Engine.engine.speed',
-    throttle: 'Engine.engine.throttle',
-  },
-  ({ sim_ms, paused, values, views }) => {
-    if (values.speed !== null) {
-      console.log(sim_ms, paused, views.speed.text, views.speed.unit, values.throttle);
+const SIGNALS = {
+  speed: 'Engine.engine.speed',
+  throttle: 'Engine.engine.throttle',
+} as const;
+
+let latestSnap: VariableGroupSnapshot<typeof SIGNALS> | null = null;
+const seenRuns: string[] = [];
+let lastLine = '';
+
+function render(): void {
+  if (!latestSnap) return;
+  const status = client.status.get();
+  const runId = status.run_id;
+  if (runId !== null && seenRuns.at(-1) !== runId) {
+    seenRuns.push(runId);
+  }
+  const isNextRun =
+    seenRuns.length > 1 || (seenRuns.length >= 1 && status.run === 'starting' && runId === null);
+
+  const { sim_ms, paused, values, views } = latestSnap;
+  const speedView = views.speed;
+  const condition = speedView.condition;
+  const runLabel = runId ?? 'no-run'; // Display full opaque run_id; do not prefix-truncate.
+  const speedText = speedView.text
+    ? speedView.unit
+      ? `${speedView.text} ${speedView.unit}`
+      : speedView.text
+    : '—';
+
+  let line: string;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    const label = isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (status.run === 'ended' || status.run === 'crashed' || condition.kind === 'ended') {
+    if (speedView.text) {
+      const label =
+        status.run === 'crashed' ? 'last value before crash' : 'final value of ended run';
+      line = `[${runLabel}] ${label}: ${speedText}`;
+    } else {
+      const label = status.run === 'crashed' ? 'crashed (no sample)' : 'ended (no sample)';
+      line = `[${runLabel}] ${label}: —`;
     }
+  } else if (condition.kind === 'waiting') {
+    const label = isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
+    line = `[${runLabel}] ${label}: —`;
+  } else if (condition.kind === 'stale') {
+    line = `[${runLabel}] stale (${condition.why}) at ${sim_ms ?? '—'} ms: ${speedText}`;
+  } else if (condition.kind === 'paused' || (paused && Boolean(speedView.text))) {
+    line = `[${runLabel}] paused at ${sim_ms ?? '—'} ms: ${speedText}`;
+  } else if (condition.kind === 'live') {
+    const label = isNextRun ? 'live (next run)' : 'live';
+    line = `[${runLabel}] ${label} at ${sim_ms ?? '—'} ms: ${speedText} (throttle=${String(values.throttle)})`;
+  } else if (status.run === 'none') {
+    line = `[${runLabel}] no run: —`;
+  } else {
+    line = `[${runLabel}] ${status.run} (${condition.kind}): —`;
+  }
+
+  if (line === lastLine) return;
+  lastLine = line;
+  console.log(line);
+}
+
+// Subscribe to BOTH watchVariables and client.status: transitions such as ended -> next run starting
+// update client.status immediately even while the variable snapshot has not changed yet.
+const stopWatch = watchVariables(
+  client,
+  SIGNALS,
+  (snap) => {
+    latestSnap = snap;
+    render();
   },
   { periodMs: 20 },
 );
-// Calling stop() unsubscribes and restores the default 100 ms batching automatically
+const stopStatus = client.status.subscribe(render);
+const stop = (): void => {
+  stopStatus();
+  stopWatch();
+};
+// Calling stop() unsubscribes both listeners and restores the default 100 ms batching automatically
 ```
 
 ### 6. Momentary UI buttons (`true -> false`) and `paused` vs `running`
@@ -375,6 +441,44 @@ async function pulseWhilePaused(stepMs: number): Promise<void> {
   await off.applied();
 }
 ```
+
+### 7. Query live or retained CAN and J1939 history (`createCanQueryController`, `front.low.queryCanFrames`)
+
+When a run records CAN traffic (`record_can: true`, backed by the C++ `CanRingLog` while live and the retained `.canlog` sidecar after the run), query raw CAN frames, per-ID latest values, buckets, or reconstructed J1939 messages directly through `front.low`, or manage live + scrollback state with `createCanQueryController()`:
+
+```ts
+import { connect, createCanQueryController } from '@vehicle-sil/gui-client';
+
+const front = await connect();
+const runId = front.status.get().run_id;
+if (runId) {
+  // One-shot REST history queries against live CanRingLog or retained .canlog
+  const summary = await front.low.getCanSummary(runId);
+  const page = await front.low.queryCanFrames(runId, { limit: 100 });
+  const j1939 = await front.low.queryCanJ1939Messages(runId, { limit: 50 });
+  const latest = await front.low.getCanLatest(runId);
+  console.log(
+    summary.retention.retained_frames,
+    page.items.length,
+    j1939.items.length,
+    latest.entries.length,
+  );
+
+  // Stateful live + scrollback controller (same model used by /can)
+  const canQuery = createCanQueryController(front.low, { liveFeed: front.low.can });
+  canQuery.setRun(runId);
+  await canQuery.refreshSummary();
+  await canQuery.queryLatest({}, { pageSize: 200 });
+  const stop = canQuery.subscribe((state) => {
+    console.log(state.mode, state.frames.length, state.j1939Mode);
+  });
+  // Clean up on unmount: stop(); canQuery.dispose();
+  stop();
+  canQuery.dispose();
+}
+```
+
+For inline/batch signal decoding behind one revision-fenced LRU cache, combine this with `createCanRowDecodeCache()` (see `front.low.getCanBuckets(runId, params?)` and `front.low.getCanJ1939MessageDetail(runId, seq)` in the API summary above).
 
 ## Parts (custom elements)
 
@@ -618,6 +722,7 @@ import {
   createFront,
   watchVariables,
   type Front,
+  type FrontStatus,
   type VariableGroupSnapshot,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/react';
@@ -633,6 +738,32 @@ const LABELS: Record<string, string> = {
   [SIGNALS.throttle]: 'Throttle',
 };
 
+function describeSampleState(
+  status: FrontStatus,
+  snap: VariableGroupSnapshot<typeof SIGNALS> | null,
+  isNextRun: boolean,
+): string {
+  const speedView = snap?.views.speed;
+  const condition = speedView?.condition;
+  const kind = condition?.kind;
+  if (status.run === 'starting' || status.run === 'waiting') {
+    return isNextRun ? 'next run starting (waiting for first sample)' : 'waiting for first sample';
+  }
+  if (status.run === 'ended' || status.run === 'crashed' || kind === 'ended') {
+    if (!speedView?.text) {
+      return status.run === 'crashed' ? 'crashed (no sample)' : 'ended (no sample)';
+    }
+    return status.run === 'crashed' ? 'last value before crash' : 'final value of ended run';
+  }
+  if (kind === 'waiting') {
+    return isNextRun ? 'next run: waiting for first sample' : 'waiting for first sample';
+  }
+  if (condition?.kind === 'stale') return `stale (${condition.why})`;
+  if (kind === 'paused' || (Boolean(snap?.paused) && Boolean(speedView?.text))) return 'paused';
+  if (kind === 'live') return isNextRun ? 'live (next run)' : 'live';
+  return status.run === 'none' ? 'no run' : status.run;
+}
+
 // In a browser page served by vehicle-sil-gui, createFront() auto-fills baseUrl and takeToken(window).
 export function LiveAndTimelineBench() {
   const [front] = useState<Front>(() => createFront({ watchPeriodMs: 20 }));
@@ -640,6 +771,7 @@ export function LiveAndTimelineBench() {
   const timelineUrl = useSyncExternalStore(front.timelineUrl.subscribe, front.timelineUrl.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
   const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+  const [runHistory, setRunHistory] = useState<string[]>([]);
 
   useEffect(() => {
     front.low.connect();
@@ -650,6 +782,12 @@ export function LiveAndTimelineBench() {
       front.close();
     };
   }, [front]);
+
+  useEffect(() => {
+    const id = status.run_id;
+    if (!id) return;
+    setRunHistory((prev) => (prev.at(-1) === id ? prev : [...prev, id]));
+  }, [status.run_id]);
 
   useEffect(() => {
     if (!timelineUrl) {
@@ -664,16 +802,31 @@ export function LiveAndTimelineBench() {
     return () => ac.abort();
   }, [front, timelineUrl]);
 
+  const isNextRun =
+    runHistory.length > 1 ||
+    (runHistory.length >= 1 &&
+      (status.run_id === null ? status.run === 'starting' : status.run_id !== runHistory[0]));
+  const speedView = snap?.views.speed;
+  const waitingForSample =
+    status.run === 'starting' ||
+    status.run === 'waiting' ||
+    speedView?.condition.kind === 'waiting';
+  const speedText =
+    !waitingForSample && speedView?.text
+      ? `${speedView.text}${speedView.unit ? ` ${speedView.unit}` : ''}`
+      : '—';
+  const sampleState = describeSampleState(status, snap, isNextRun);
   const throttleStatus = snap?.views.throttle.write_status;
   const queuedThrottle = throttleStatus?.kind === 'queued' ? throttleStatus.value : null;
 
   return (
     <section>
       <p>
-        Run {status.run_id ?? '—'} ({status.run}) · Speed: {snap?.views.speed.text ?? '—'}{' '}
-        {snap?.views.speed.unit}
+        {/* Display the full opaque status.run_id; never truncate to a prefix. */}
+        Run <code>{status.run_id ?? '—'}</code> ({sampleState}) · Speed: {speedText}
         {queuedThrottle !== null ? ` · Queued throttle: ${String(queuedThrottle)}` : ''}
       </p>
+      {!waitingForSample && speedView?.note && <p>{speedView.note}</p>}
       <button
         type="button"
         disabled={!snap?.views.throttle.can_write}

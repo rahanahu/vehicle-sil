@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import CONFIGS, REPOSITORY, Client, gui_server, is_ended, is_synced, is_variables, run_async
+from conftest import CONFIGS, REPOSITORY, Client, is_ended, is_synced, is_variables, run_stub_gui
 
 from vehicle_sil_gui import cli, config_save, dashboard, project, recording
 from vehicle_sil_gui.contracts import RecordingResponse, ScenariosResponse
@@ -68,15 +68,14 @@ def test_absent_project_config_preserves_legacy_resolution(tmp_path: Path) -> No
     assert recording.recordings_directory(cfg_root) is None
     assert recording.resolve_recordings_dir(cfg_root) is None
 
-    with gui_server(tmp_path, root=root) as gui:
-        async def talk(c: Client) -> None:
-            st, app = await c.get("api/app")
-            assert st == 200 and app["initial_file"] is None
-            st, sc = await c.get("api/scenarios?file=configs/a/sim.yaml")
-            assert st == 200 and "directories" not in sc
-            assert sc["directory"] == "configs/a/scenarios"
-            ScenariosResponse.model_validate(sc)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        st, app = await c.get("api/app")
+        assert st == 200 and app["initial_file"] is None
+        st, sc = await c.get("api/scenarios?file=configs/a/sim.yaml")
+        assert st == 200 and "directories" not in sc
+        assert sc["directory"] == "configs/a/scenarios"
+        ScenariosResponse.model_validate(sc)
+    run_stub_gui(talk, tmp_path, root=root)
 
 
 # ---------------------------------------------------------------- valid vehicle-sil.yaml parsing & multi-directory
@@ -216,81 +215,89 @@ def test_server_wires_project_scenarios_dashboard_recordings_and_simulation(
     assert recording.recordings_directory(ConfigRoot(root)) == "recordings"
     assert recording.resolve_recordings_dir(ConfigRoot(root)) == (root / "recordings").resolve()
 
-    with gui_server(tmp_path, root=root, env=control_env) as gui:
-        async def talk(c: Client) -> None:
-            # 1. Default simulation from vehicle-sil.yaml populates initial_file
-            st, app = await c.get("api/app")
-            assert st == 200 and app["initial_file"] == "configs/a/simulation.yaml"
+    async def talk(c: Client) -> None:
+        gui = c.gui
+        # 1. Default simulation from vehicle-sil.yaml populates initial_file
+        st, app = await c.get("api/app")
+        assert st == 200 and app["initial_file"] == "configs/a/simulation.yaml"
 
-            # 2. Multi-directory scenarios listing + check + run across both shared and dedicated dirs
-            st, sc = await c.get("api/scenarios?file=configs/a/simulation.yaml")
-            assert st == 200 and sc["found"] is True
-            assert sc["directory"] == "scenarios/common, configs/a/scenarios"
-            assert sc["directories"] == ["scenarios/common", "configs/a/scenarios"]
-            assert [f["path"] for f in sc["scenarios"]] == [
-                "scenarios/common/shared.yaml",
-                "configs/a/scenarios/local.yaml",
-            ]
-            ScenariosResponse.model_validate(sc)
+        # 2. Multi-directory scenarios listing + check + run across both shared and dedicated dirs
+        st, sc = await c.get("api/scenarios?file=configs/a/simulation.yaml")
+        assert st == 200 and sc["found"] is True
+        assert sc["directory"] == "scenarios/common, configs/a/scenarios"
+        assert sc["directories"] == ["scenarios/common", "configs/a/scenarios"]
+        assert [f["path"] for f in sc["scenarios"]] == [
+            "scenarios/common/shared.yaml",
+            "configs/a/scenarios/local.yaml",
+        ]
+        ScenariosResponse.model_validate(sc)
 
-            for sc_path in ("scenarios/common/shared.yaml", "configs/a/scenarios/local.yaml"):
-                st, chk = await c.post("api/check", {"file": "configs/a/simulation.yaml", "scenario": sc_path})
-                assert st == 200 and chk["scenario"] == sc_path and chk["check"]["result"] == "passed", (sc_path, chk)
+        for sc_path in ("scenarios/common/shared.yaml", "configs/a/scenarios/local.yaml"):
+            st, chk = await c.post("api/check", {"file": "configs/a/simulation.yaml", "scenario": sc_path})
+            assert st == 200 and chk["scenario"] == sc_path and chk["check"]["result"] == "passed", (sc_path, chk)
 
-            st, bad_sc = await c.post("api/check", {
-                "file": "configs/a/simulation.yaml", "scenario": "unlisted/other.yaml",
-            })
-            assert (st, bad_sc["error"]["code"]) == (400, "scenario-not-listed")
+        st, bad_sc = await c.post("api/check", {
+            "file": "configs/a/simulation.yaml", "scenario": "unlisted/other.yaml",
+        })
+        assert (st, bad_sc["error"]["code"]) == (400, "scenario-not-listed")
 
-            # Run using shared scenario outside config's directory
-            ws = await c.ws()
-            await ws.until(is_synced)
-            st, started = await c.post("api/run", {
-                "file": "configs/a/simulation.yaml", "scenario": "scenarios/common/shared.yaml",
-            })
-            assert st == 200 and started["run_id"], started
-            got = await ws.until(is_ended)
-            assert got[-1]["session"]["scenario"]["file"] == "scenarios/common/shared.yaml"
-            assert got[-1]["session"]["scenario"]["status"] == "passed"
+        # Run using shared scenario outside config's directory
+        ws = await c.ws()
+        await ws.until(is_synced)
+        st, started = await c.post("api/run", {
+            "file": "configs/a/simulation.yaml", "scenario": "scenarios/common/shared.yaml",
+        })
+        assert st == 200 and started["run_id"], started
+        got = await ws.until(is_ended)
+        assert got[-1]["session"]["scenario"]["file"] == "scenarios/common/shared.yaml"
+        assert got[-1]["session"]["scenario"]["status"] == "passed"
 
-            # 3. Configured dashboard + its sibling panel module
-            st, dash = await c.get("api/dashboard?file=configs/a/simulation.yaml")
-            assert st == 200 and dash["found"] is True and not dash["errors"], dash
-            assert dash["path"] == "dashboards/bench.dashboard.yaml"
-            assert dash["dashboard"]["title"] == "Project Dashboard"
-            panel_url = dash["dashboard"]["panels"][0]["url"]
-            assert panel_url.endswith("/dashboards/panels/rpm-bar.js")
-            async with c.http.get(f"{gui.base}/{panel_url}") as resp:
-                assert resp.status == 200
-                assert await resp.read() == (root / "dashboards" / "panels" / "rpm-bar.js").read_bytes()
+        # 3. Configured dashboard + its sibling panel module
+        st, dash = await c.get("api/dashboard?file=configs/a/simulation.yaml")
+        assert st == 200 and dash["found"] is True and not dash["errors"], dash
+        assert dash["path"] == "dashboards/bench.dashboard.yaml"
+        assert dash["dashboard"]["title"] == "Project Dashboard"
+        panel_url = dash["dashboard"]["panels"][0]["url"]
+        assert panel_url.endswith("/dashboards/panels/rpm-bar.js")
+        async with c.http.get(f"{gui.base}/{panel_url}") as resp:
+            assert resp.status == 200
+            assert await resp.read() == (root / "dashboards" / "panels" / "rpm-bar.js").read_bytes()
 
-            # 4. Configured recordings directory exposed on GET api/recording
-            st, run2 = await c.post("api/run", {"file": "configs/a/forever.yaml", "start_paused": True})
-            assert st == 200, run2
-            await ws.until(is_variables("ready"))
-            st, rec = await c.get("api/recording")
-            assert st == 200 and rec["recording"]["directory"] == "recordings", rec
-            RecordingResponse.model_validate(rec)
-            await c.post("api/stop-session", {"run_id": run2["run_id"], "instance": run2["instance"], "force": False})
-            await ws.until(is_ended)
-            await ws.close()
+        # 4. Configured recordings directory exposed on GET api/recording
+        st, run2 = await c.post("api/run", {"file": "configs/a/forever.yaml", "start_paused": True})
+        assert st == 200, run2
+        await ws.until(is_variables("ready"))
+        st, rec = await c.get("api/recording")
+        assert st == 200 and rec["recording"]["directory"] == "recordings", rec
+        RecordingResponse.model_validate(rec)
+        await c.post("api/stop-session", {"run_id": run2["run_id"], "instance": run2["instance"], "force": False})
+        await ws.until(is_ended)
+        await ws.close()
 
-        run_async(talk, gui)
+    run_stub_gui(talk, tmp_path, root=root, env=control_env)
 
 
-def test_cli_config_argument_takes_precedence_over_project_simulation(tmp_path: Path) -> None:
+def test_cli_config_argument_takes_precedence_over_project_simulation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conftest import REPLAY
     root = tmp_path / "root"
     _write_sim(root / "default.yaml")
     _write_sim(root / "explicit.yaml")
     (root / "vehicle-sil.yaml").write_text(
         "vehicle_sil_project: 2\nsimulation: default.yaml\n", encoding="utf-8",
     )
-
-    with gui_server(tmp_path, root=root, args=(str(root / "explicit.yaml"),)) as gui:
-        async def talk(c: Client) -> None:
-            st, app = await c.get("api/app")
-            assert st == 200 and app["initial_file"] == "explicit.yaml"
-        run_async(talk, gui)
+    seen: list[str | None] = []
+    async def fake_serve(_args, _root, initial, _launcher, _web_dir) -> int:
+        seen.append(initial)
+        return 0
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    rc = cli.main(["--root", str(root), "--launcher", str(REPLAY), "--no-browser", str(root / "explicit.yaml")])
+    assert rc == 0 and seen == ["explicit.yaml"]
+    async def talk(c: Client) -> None:
+        st, app = await c.get("api/app")
+        assert st == 200 and app["initial_file"] == "explicit.yaml"
+    run_stub_gui(talk, tmp_path, root=root, initial_file="explicit.yaml")
 
     # Direct GuiServer options also respect explicit initial_file over vehicle-sil.yaml
     srv_default = GuiServer(Options(root=root, launcher=Launcher(tmp_path / "vehicle_sil_launch"), port=0, token="t"))
@@ -662,34 +669,33 @@ def test_runtime_tampering_of_project_file_is_rejected_over_http(tmp_path: Path)
         "vehicle_sil_project: 2\npaths:\n  scenarios: [sc]\n", encoding="utf-8",
     )
 
-    with gui_server(tmp_path, root=root) as gui:
-        async def talk(c: Client) -> None:
-            st, body = await c.get("api/scenarios?file=simulation.yaml")
-            assert st == 200 and [f["path"] for f in body["scenarios"]] == ["sc/a.yaml"]
+    async def talk(c: Client) -> None:
+        st, body = await c.get("api/scenarios?file=simulation.yaml")
+        assert st == 200 and [f["path"] for f in body["scenarios"]] == ["sc/a.yaml"]
 
-            # Tamper: overwrite with escaping path
-            (root / "vehicle-sil.yaml").write_text(
-                "vehicle_sil_project: 2\npaths:\n  scenarios: ['../outside']\n", encoding="utf-8",
-            )
-            for ep in ("api/scenarios?file=simulation.yaml", "api/dashboard?file=simulation.yaml", "api/recording"):
-                st, err = await c.get(ep)
-                assert (st, err["error"]["code"]) == (400, "outside-root"), (ep, st, err)
-            st, err = await c.post("api/check", {"file": "simulation.yaml", "scenario": "sc/a.yaml"})
-            assert (st, err["error"]["code"]) == (400, "outside-root"), err
+        # Tamper: overwrite with escaping path
+        (root / "vehicle-sil.yaml").write_text(
+            "vehicle_sil_project: 2\npaths:\n  scenarios: ['../outside']\n", encoding="utf-8",
+        )
+        for ep in ("api/scenarios?file=simulation.yaml", "api/dashboard?file=simulation.yaml", "api/recording"):
+            st, err = await c.get(ep)
+            assert (st, err["error"]["code"]) == (400, "outside-root"), (ep, st, err)
+        st, err = await c.post("api/check", {"file": "simulation.yaml", "scenario": "sc/a.yaml"})
+        assert (st, err["error"]["code"]) == (400, "outside-root"), err
 
-            # Tamper: replace vehicle-sil.yaml with symlink escaping root
-            (root / "vehicle-sil.yaml").unlink()
-            os.symlink(outside / "secret.yaml", root / "vehicle-sil.yaml")
-            st, err = await c.get("api/scenarios?file=simulation.yaml")
-            assert (st, err["error"]["code"]) == (400, "outside-root"), err
+        # Tamper: replace vehicle-sil.yaml with symlink escaping root
+        (root / "vehicle-sil.yaml").unlink()
+        os.symlink(outside / "secret.yaml", root / "vehicle-sil.yaml")
+        st, err = await c.get("api/scenarios?file=simulation.yaml")
+        assert (st, err["error"]["code"]) == (400, "outside-root"), err
 
-            # Tamper: non-UTF-8 vehicle-sil.yaml returns 422 config-unreadable on all three routes
-            (root / "vehicle-sil.yaml").unlink()
-            (root / "vehicle-sil.yaml").write_bytes(b"vehicle_sil_project: 2\n# \xff\n")
-            for ep in ("api/scenarios?file=simulation.yaml", "api/dashboard?file=simulation.yaml", "api/recording"):
-                st, err = await c.get(ep)
-                assert (st, err["error"]["code"]) == (422, "config-unreadable"), (ep, st, err)
-        run_async(talk, gui)
+        # Tamper: non-UTF-8 vehicle-sil.yaml returns 422 config-unreadable on all three routes
+        (root / "vehicle-sil.yaml").unlink()
+        (root / "vehicle-sil.yaml").write_bytes(b"vehicle_sil_project: 2\n# \xff\n")
+        for ep in ("api/scenarios?file=simulation.yaml", "api/dashboard?file=simulation.yaml", "api/recording"):
+            st, err = await c.get(ep)
+            assert (st, err["error"]["code"]) == (422, "config-unreadable"), (ep, st, err)
+    run_stub_gui(talk, tmp_path, root=root)
 
 
 def test_project_simulation_must_be_a_simulation_configuration(
@@ -760,16 +766,15 @@ def test_symlinked_config_parent_blocks_scenario_escape_and_misdirection(tmp_pat
             relative_to_config(linked_cfg, "scenarios/common/shared.yaml", cfg_root)
         assert exc_rel.value.code == "outside-root", linked_rel
 
-    with gui_server(tmp_path, root=root) as gui:
-        async def talk(c: Client) -> None:
-            for linked_rel in ("a/b/link_up/simulation.yaml", "shallow_link/simulation.yaml"):
-                st, sc = await c.get(f"api/scenarios?file={linked_rel}")
-                assert st == 200 and sc["found"] is False and sc["scenarios"] == [], (linked_rel, sc)
-                ScenariosResponse.model_validate(sc)
-                for ep in ("api/check", "api/run"):
-                    st_e, err = await c.post(ep, {"file": linked_rel, "scenario": "scenarios/common/shared.yaml"})
-                    assert (st_e, err["error"]["code"]) == (400, "scenario-not-listed"), (ep, linked_rel, st_e, err)
-        run_async(talk, gui)
+    async def talk(c: Client) -> None:
+        for linked_rel in ("a/b/link_up/simulation.yaml", "shallow_link/simulation.yaml"):
+            st, sc = await c.get(f"api/scenarios?file={linked_rel}")
+            assert st == 200 and sc["found"] is False and sc["scenarios"] == [], (linked_rel, sc)
+            ScenariosResponse.model_validate(sc)
+            for ep in ("api/check", "api/run"):
+                st_e, err = await c.post(ep, {"file": linked_rel, "scenario": "scenarios/common/shared.yaml"})
+                assert (st_e, err["error"]["code"]) == (400, "scenario-not-listed"), (ep, linked_rel, st_e, err)
+    run_stub_gui(talk, tmp_path, root=root)
 
 
 @pytest.mark.skipif(not SYMLINKS, reason="symbolic links")
@@ -805,24 +810,23 @@ def test_config_save_blocks_symlink_bypasses_for_project_and_dashboard(tmp_path:
 
     # HTTP POST /api/config cannot overwrite real_project.yaml or real_dash.yaml even with --allow-command-changes
     text_launcher = Path(__file__).resolve().parent / "text_launcher.py"
-    with gui_server(tmp_path, root=root, launcher=text_launcher, args=("--allow-command-changes",)) as gui:
-        async def talk_existing(c: Client) -> None:
-            for target_name, orig_text in (
-                ("real_project.yaml", real_project_text),
-                ("alias_project.yaml", real_project_text),
-                ("real_dash.yaml", real_dash_text),
-                ("alias_dash.yaml", real_dash_text),
-            ):
-                stamp = config_save.stamp_of(orig_text.encode("utf-8"))
-                st, err = await c.post("api/config", {
-                    "file": target_name,
-                    "text": "vehicle_sil_simulation: 3\nparticipants: []\n",
-                    "stamp": stamp,
-                })
-                assert (st, err["error"]["code"]) == (400, "not-a-configuration"), (target_name, st, err)
-            assert real_project.read_text(encoding="utf-8") == real_project_text
-            assert real_dash.read_text(encoding="utf-8") == real_dash_text
-        run_async(talk_existing, gui)
+    async def talk_existing(c: Client) -> None:
+        for target_name, orig_text in (
+            ("real_project.yaml", real_project_text),
+            ("alias_project.yaml", real_project_text),
+            ("real_dash.yaml", real_dash_text),
+            ("alias_dash.yaml", real_dash_text),
+        ):
+            stamp = config_save.stamp_of(orig_text.encode("utf-8"))
+            st, err = await c.post("api/config", {
+                "file": target_name,
+                "text": "vehicle_sil_simulation: 3\nparticipants: []\n",
+                "stamp": stamp,
+            })
+            assert (st, err["error"]["code"]) == (400, "not-a-configuration"), (target_name, st, err)
+        assert real_project.read_text(encoding="utf-8") == real_project_text
+        assert real_dash.read_text(encoding="utf-8") == real_dash_text
+    run_stub_gui(talk_existing, tmp_path, root=root, launcher=text_launcher, command_changes_allowed=True)
 
     # Not-yet-created paths.dashboard under a symlinked parent directory: POST /api/config creation is blocked
     (root / "real_dash_dir").mkdir()
@@ -840,13 +844,12 @@ def test_config_save_blocks_symlink_bypasses_for_project_and_dashboard(tmp_path:
 
     create_dir = tmp_path / "create"
     create_dir.mkdir()
-    with gui_server(create_dir, root=root, launcher=text_launcher, args=("--allow-command-changes",)) as gui:
-        async def talk_create(c: Client) -> None:
-            st, err = await c.post("api/config", {
-                "file": "real_dash_dir/future_dash.yaml",
-                "text": "vehicle_sil_simulation: 3\nparticipants: []\n",
-                "stamp": None,
-            })
-            assert (st, err["error"]["code"]) == (400, "not-a-configuration"), (st, err)
-            assert not (root / "real_dash_dir" / "future_dash.yaml").exists()
-        run_async(talk_create, gui)
+    async def talk_create(c: Client) -> None:
+        st, err = await c.post("api/config", {
+            "file": "real_dash_dir/future_dash.yaml",
+            "text": "vehicle_sil_simulation: 3\nparticipants: []\n",
+            "stamp": None,
+        })
+        assert (st, err["error"]["code"]) == (400, "not-a-configuration"), (st, err)
+        assert not (root / "real_dash_dir" / "future_dash.yaml").exists()
+    run_stub_gui(talk_create, create_dir, root=root, launcher=text_launcher, command_changes_allowed=True)

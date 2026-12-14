@@ -2,7 +2,9 @@
 """Unit tests for offline `timeline j1939` and `--codec` CLI (PR A1, `python -S` safe)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -208,13 +210,25 @@ def _tp_dt_frames(payload: bytes) -> list[bytes]:
 class TestCliJ1939AndCodecOffline(unittest.TestCase):
     """End-to-end tests for `timeline j1939` and `--codec` on `timeline can`/`timeline j1939`."""
 
-    def _run_cli(self, *args: str, isolated: bool = True) -> subprocess.CompletedProcess[str]:
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        """Runs the CLI in-process; the real `python -S` process is the smoke test below."""
+        from vehicle_sil_control.__main__ import main
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = main(list(args))
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+        return subprocess.CompletedProcess(
+            args=["python", "-m", "vehicle_sil_control", *args], returncode=rc, stdout=out_buf.getvalue(), stderr=err_buf.getvalue()
+        )
+
+    def _run_cli_python_s(self, *args: str) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ, PYTHONPATH=str(_PYTHON_DIR))
-        cmd = [sys.executable]
-        if isolated:
-            cmd.append("-S")
-        cmd.extend(["-m", "vehicle_sil_control", *args])
-        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run(
+            [sys.executable, "-S", "-m", "vehicle_sil_control", *args], env=env, capture_output=True, text=True, timeout=30
+        )
 
     def _make_recording(self, tmp_dir: pathlib.Path) -> dict[str, Any]:
         """Create a paired `.canlog` + `.timeline.json` with raw, single, 20 B BAM, and aborted RTS/CTS."""
@@ -431,10 +445,14 @@ class TestCliJ1939AndCodecOffline(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+        # One real `python -S` process (no site-packages) must serve the CLI; the rest run in-process.
+        r_s = self._run_cli_python_s("timeline", "j1939", "--help")
+        self.assertEqual(r_s.returncode, 0, r_s.stderr)
+        self.assertEqual(r_s.stdout, self._run_cli("timeline", "j1939", "--help").stdout)
+
         for help_args in (
             ("timeline", "--help"),
             ("timeline", "can", "--help"),
-            ("timeline", "j1939", "--help"),
         ):
             r = self._run_cli(*help_args)
             self.assertEqual(r.returncode, 0, f"{help_args}: {r.stderr}")
@@ -604,7 +622,6 @@ class TestCliJ1939AndCodecOffline(unittest.TestCase):
                 "--codec",
                 f"CAN1={_CODEC_TEST_YAML}",
                 "--json",
-                isolated=False,
             )
             self.assertEqual(r_wide.returncode, 0, r_wide.stderr)
             det_wide = json.loads(r_wide.stdout)
@@ -627,7 +644,6 @@ class TestCliJ1939AndCodecOffline(unittest.TestCase):
                 "--codec",
                 f"CAN1={_CODEC_TEST_YAML}",
                 "--json",
-                isolated=False,
             )
             self.assertEqual(r_inv.returncode, 0, r_inv.stderr)
             det_inv = json.loads(r_inv.stdout)
@@ -1185,7 +1201,7 @@ messages:
             )
 
             # 1. Offline Trace CLI decodes the 4-frame BAM 18-byte payload identically to C++/SDK/GUI.
-            r_j = self._run_cli("timeline", "j1939", str(canlog_path), "--codec", f"CAN1={codec_path}", "--json", isolated=False)
+            r_j = self._run_cli("timeline", "j1939", str(canlog_path), "--codec", f"CAN1={codec_path}", "--json")
             self.assertEqual(r_j.returncode, 0, r_j.stderr)
             j_out = json.loads(r_j.stdout)
             items = [it for it in j_out["items"] if it["pgn"] == 0xFF0A]
@@ -1200,7 +1216,7 @@ messages:
             self.assertEqual(sigs["be_scaled"]["physical"], 2.0)
 
             # 2. Offline Trace CLI distinguishes Raw CAN 11-bit vs 29-bit for same numeric can_id 0x123.
-            r_c = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={codec_path}", "--json", isolated=False)
+            r_c = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={codec_path}", "--json")
             self.assertEqual(r_c.returncode, 0, r_c.stderr)
             c_out = json.loads(r_c.stdout)
             raw_frames = [f for f in c_out["items"] if f["id"] == 0x123]
@@ -1212,7 +1228,7 @@ messages:
             self.assertEqual(by_ext[True]["signals"][0]["physical"], 20.0)
 
             # 3. Legacy unheadered YAML is rejected with migration hint.
-            r_old = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={legacy_path}", "--json", isolated=False)
+            r_old = self._run_cli("timeline", "can", str(canlog_path), "--codec", f"CAN1={legacy_path}", "--json")
             self.assertEqual(r_old.returncode, 1)
             self.assertIn("vehicle_sil_control migrate-check", r_old.stderr)
 

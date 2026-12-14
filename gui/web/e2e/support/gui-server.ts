@@ -7,7 +7,6 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { FullConfig } from '@playwright/test';
 import { scaled } from './timeouts';
 
 /**
@@ -90,7 +89,7 @@ async function stop(server: ChildProcess): Promise<void> {
     clearTimeout(timer);
   }
   while (groupAlive(pid) && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
   if (groupAlive(pid)) process.kill(-pid, 'SIGKILL');
 }
@@ -119,9 +118,41 @@ export interface GuiServer {
   stop: () => Promise<void>;
 }
 
+/** Resolve and cache the uv-managed Python executable once so repeated server spawns bypass `uv run`. */
+function resolveGuiPython(): string | undefined {
+  const existing = process.env['VEHICLE_SIL_GUI_E2E_PYTHON'];
+  if (existing && existsSync(existing)) return undefined;
+  try {
+    const exe = execFileSync(
+      'uv',
+      [
+        'run',
+        ...uvNoSyncArgs(),
+        '--project',
+        REPOSITORY,
+        'python',
+        '-c',
+        'import sys; print(sys.executable)',
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim();
+    if (exe && existsSync(exe)) {
+      process.env['VEHICLE_SIL_GUI_E2E_PYTHON'] = exe;
+      return exe;
+    }
+  } catch {
+    // Fall back to `uv run` in launchGuiServer.
+  }
+  return undefined;
+}
+
 export function prepareControlStubs(): () => void {
+  const resolvedPython = resolveGuiPython();
   const madeStubs = makeControlStubs();
   return () => {
+    if (resolvedPython) {
+      delete process.env['VEHICLE_SIL_GUI_E2E_PYTHON'];
+    }
     if (madeStubs) {
       delete process.env['VEHICLE_SIL_CONTROL_STUBS'];
       rmSync(madeStubs, { recursive: true, force: true });
@@ -129,18 +160,9 @@ export function prepareControlStubs(): () => void {
   };
 }
 
-export default async function startFakeGuiServer(config: FullConfig): Promise<() => Promise<void>> {
-  const devOrigin = config.metadata['devOrigin'] as string | undefined;
-  if (!devOrigin) {
-    const cleanupStubs = prepareControlStubs();
-    return async () => cleanupStubs();
-  }
-  return startGuiServer({
-    launcher: REPLAY_LAUNCHER,
-    root: CONFIGS,
-    devOrigin,
-    env: { REPLAY_TICK_MS: '20' },
-  });
+export default async function startFakeGuiServer(): Promise<() => Promise<void>> {
+  const cleanupStubs = prepareControlStubs();
+  return async () => cleanupStubs();
 }
 
 /** verify-gui.py が事前に uv sync 済み（または --no-sync 指定）のときだけ uv run の再同期を省く。 */
@@ -221,34 +243,32 @@ export async function launchGuiServer(options: GuiServerOptions): Promise<GuiSer
   );
   const defaultEnv: Record<string, string> =
     launcher === REPLAY_LAUNCHER ? { REPLAY_NO_SLEEPERS: '1' } : {};
-  const server = spawn(
-    'uv',
-    [
-      'run',
-      ...uvNoSyncArgs(),
-      '--project',
-      REPOSITORY,
-      'vehicle-sil-gui',
-      '--no-browser',
-      '--json',
-      '--port',
-      String(port),
-      '--launcher',
-      launcher,
-      '--root',
-      root,
-      ...(devOrigin ? ['--dev-origin', devOrigin] : []),
-      ...(web ? ['--web', web] : []),
-      ...(options.args ?? []),
-      ...(config ? [config] : []),
-    ],
-    {
-      cwd: REPOSITORY,
-      detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'inherit'],
-      env: { ...process.env, ...defaultEnv, REPLAY_REPORT: report, ...options.env },
-    },
-  );
+  const guiArgs = [
+    '--no-browser',
+    '--json',
+    '--port',
+    String(port),
+    '--launcher',
+    launcher,
+    '--root',
+    root,
+    ...(devOrigin ? ['--dev-origin', devOrigin] : []),
+    ...(web ? ['--web', web] : []),
+    ...(options.args ?? []),
+    ...(config ? [config] : []),
+  ];
+  const pythonExe = process.env['VEHICLE_SIL_GUI_E2E_PYTHON']?.trim();
+  const useDirectPython = Boolean(pythonExe && existsSync(pythonExe));
+  const command = useDirectPython ? pythonExe! : 'uv';
+  const commandArgs = useDirectPython
+    ? ['-m', 'vehicle_sil_gui', ...guiArgs]
+    : ['run', ...uvNoSyncArgs(), '--project', REPOSITORY, 'vehicle-sil-gui', ...guiArgs];
+  const server = spawn(command, commandArgs, {
+    cwd: REPOSITORY,
+    detached: process.platform !== 'win32',
+    stdio: ['ignore', 'pipe', 'inherit'],
+    env: { ...process.env, ...defaultEnv, REPLAY_REPORT: report, ...options.env },
+  });
   const lines = createInterface({ input: server.stdout! });
   const startTimeout = scaled(120_000);
   const first = await Promise.race([

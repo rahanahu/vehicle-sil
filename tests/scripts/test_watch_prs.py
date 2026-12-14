@@ -15,6 +15,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "watch-prs.py"
 
@@ -472,9 +473,11 @@ class WatchPrs(unittest.TestCase):
         self.assertFalse((self.d / "state" / "pr8.pid").exists())
 
     def test_usage(self):
-        p = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=self.env)
-        self.assertEqual(p.returncode, 2)
-        self.assertIn("name the pull requests", p.stderr)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            WATCH_PRS.main([])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("name the pull requests", err.getvalue())
 
     def test_cli_subprocess_with_fake_gh(self):
         (self.d / "scenario.json").write_text(json.dumps({"prs": {"7": [pr(checks=GREEN, ms="CLEAN")]}}))
@@ -484,13 +487,6 @@ class WatchPrs(unittest.TestCase):
         )
         self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
         self.assertIn("#7 passed", p_ok.stdout)
-
-        p_missing = subprocess.run(
-            [sys.executable, str(SCRIPT), "7", "99", "--interval", "0.01", "--limit", "30"],
-            capture_output=True, text=True, env=self.env, timeout=30,
-        )
-        self.assertEqual(p_missing.returncode, 2, p_missing.stderr)
-        self.assertIn("no pull request #99", p_missing.stdout)
 
 
 class WatchPrsCrossPlatform(unittest.TestCase):
@@ -550,9 +546,6 @@ class WatchPrsCrossPlatform(unittest.TestCase):
             "joblog": "2026-12-06T00:00:00Z ##[error]boom\n",
         }), encoding="utf-8")
 
-        p_help = self._run_without_fcntl(["--help"])
-        self.assertEqual(p_help.returncode, 0, p_help.stderr)
-
         p_once = self._run_without_fcntl(["--once", "7"])
         self.assertEqual(p_once.returncode, 0, p_once.stderr)
         self.assertIn("#7", p_once.stdout)
@@ -561,26 +554,30 @@ class WatchPrsCrossPlatform(unittest.TestCase):
         self.assertEqual(p_log.returncode, 0, p_log.stderr)
         self.assertIn("boom", p_log.stdout)
 
-        # Reset fake gh call counter and verify --stop and watch modes fail fast with 0 gh calls.
+        # Verify real subprocess non-POSIX fail-fast invokes 0 gh calls, plus all fail-fast modes in-process.
         cnt_file = self.d / "count.json"
         cnt_file.unlink(missing_ok=True)
-        for args, expected in (
-            (["--stop", "7"], "--stop requires POSIX"),
-            (["7"], "watch mode requires POSIX"),
-            (["--main"], "watch mode requires POSIX"),
-            (["--main", "abcdef1"], "watch mode requires POSIX"),
-        ):
-            with self.subTest(args=args):
-                p = self._run_without_fcntl(args)
-                self.assertEqual(p.returncode, 2, p.stderr)
-                self.assertIn(expected, p.stderr)
+        p_watch = self._run_without_fcntl(["7"])
+        self.assertEqual(p_watch.returncode, 2, p_watch.stderr)
+        self.assertIn("watch mode requires POSIX", p_watch.stderr)
         self.assertFalse(cnt_file.exists(), "non-POSIX fail-fast must not invoke gh")
 
+        with mock.patch.object(WATCH_PRS, "fcntl", None), \
+             mock.patch.object(WATCH_PRS, "gh", side_effect=AssertionError("non-POSIX fail-fast must not invoke gh")):
+            for args, expected in (
+                (["--stop", "7"], "--stop requires POSIX"),
+                (["--main"], "watch mode requires POSIX"),
+                (["--main", "abcdef1"], "watch mode requires POSIX"),
+            ):
+                with self.subTest(args=args):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc = WATCH_PRS.main(args)
+                    self.assertEqual(rc, 2, err.getvalue())
+                    self.assertIn(expected, err.getvalue())
+
     def test_default_state_dir_override_worktree_and_nongit(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("watch_prs_mod", SCRIPT)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = WATCH_PRS
 
         # 1. Explicit WATCH_PRS_STATE override
         old_env = os.environ.get("WATCH_PRS_STATE")

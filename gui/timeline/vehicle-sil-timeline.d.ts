@@ -130,10 +130,29 @@ export interface VehicleSilTimelineFocusOptions {
 /** Bus kind of a faulted network. */
 export type TimelineNetworkKind = 'can' | 'lin' | 'ethernet';
 
-/** Drop counts reported for a selective CAN fault rule. */
+/** ECU event recording state determined from timeline metadata (`unknown` for legacy timelines without recording metadata). */
+export type TimelineEventsRecording = 'enabled' | 'disabled' | 'unknown';
+
+/** Metadata for a declared external binary `.canlog` sidecar in `timeline.can_log`. */
+export interface VehicleSilTimelineCanLogMeta {
+  format: number;
+  maxBytes: number;
+  totalFrames: number;
+  retainedFrames: number;
+  droppedFrames: number;
+  untimedDropped: number;
+  oldestSeq: number;
+  latestSeq: number;
+  oldestMs: number | null;
+  latestMs: number | null;
+  bytes: number | null;
+  sha256: string | null;
+}
+
+/** Drop counts reported for a selective communication fault (`null` when unmeasured, e.g., `ecu_gate`). */
 export interface VehicleSilTimelineFaultDropCounts {
-  txCanceled: number;
-  rxSuppressed: number;
+  txCanceled: number | null;
+  rxSuppressed: number | null;
 }
 
 /** Parsed selective communication fault telemetry entry in `TimelineModel`, `load`, and `opencan` events. */
@@ -181,14 +200,23 @@ export interface VehicleSilTimelineLoadDetail {
   stepCount: number;
   /** Number of recorded virtual-time ECU events in the loaded timeline. */
   eventCount: number;
+  /** ECU event recording state (`'enabled' | 'disabled' | 'unknown'`). */
+  eventsRecording: TimelineEventsRecording;
   /** Number of recorded virtual-time CAN frames in the loaded timeline. */
   canFrameCount: number;
+  /** Declared external `.canlog` sidecar metadata, or `null` when absent. */
+  canLog: VehicleSilTimelineCanLogMeta | null;
   /** Failure summary when the scenario failed, else null. */
   failure: VehicleSilTimelineLoadFailure | null;
   /** Variables present in the timeline with failure-relevance and activity flags. */
   variables: VehicleSilTimelineLoadVariable[];
   /** Parsed selective communication fault telemetry entries (empty array when absent). */
   faults?: VehicleSilTimelineFault[];
+}
+
+export interface VehicleSilTimelineCompareLoadDetail {
+  /** The baseline file's name (compare-file-name, or the name the server gives), or null. */
+  file: string | null;
 }
 
 export interface VehicleSilTimelineErrorDetail {
@@ -201,6 +229,8 @@ export interface VehicleSilTimelineErrorDetail {
 export interface VehicleSilTimelineEventMap {
   load: CustomEvent<VehicleSilTimelineLoadDetail>;
   error: CustomEvent<VehicleSilTimelineErrorDetail>;
+  compareload: CustomEvent<VehicleSilTimelineCompareLoadDetail>;
+  compareerror: CustomEvent<VehicleSilTimelineErrorDetail>;
   cursorchange: CustomEvent<{ cursor: number | null }>;
   stepselect: CustomEvent<{ step: number | null }>;
   viewchange: CustomEvent<{ from: number; to: number }>;
@@ -213,11 +243,19 @@ export interface VehicleSilTimelineElement extends HTMLElement {
   src: string;
   /** The name shown for the file (attribute file-name). */
   fileName: string;
+  /** The address of a baseline timeline file to overlay for comparison (attribute compare-src). */
+  get compareSrc(): string;
+  set compareSrc(value: string | null | undefined);
+  /** The name shown for the baseline comparison file (attribute compare-file-name). */
+  get compareFileName(): string;
+  set compareFileName(value: string | null | undefined);
   /** The file itself: its text or its parsed JSON. Shown instead of src while it is not null. */
   data: string | TimelineDocument | Record<string, unknown> | null;
-  /** The token sent with src (Authorization: Bearer). Default: the one the GUI's screens keep in the tab. */
+  /** The baseline comparison file itself: its text or its parsed JSON. Shown instead of compareSrc while not null. */
+  compareData: string | TimelineDocument | Record<string, unknown> | null;
+  /** The token sent with src and compareSrc (Authorization: Bearer). Default: the one the GUI's screens keep in the tab. */
   token: string | null;
-  /** More headers sent with src. */
+  /** More headers sent with src and compareSrc. */
   headers: Record<string, string> | null;
   /** The cursor, in virtual ms (attribute cursor), or null. */
   cursor: number | null;
@@ -226,6 +264,12 @@ export interface VehicleSilTimelineElement extends HTMLElement {
   /** The part of the run shown, in virtual ms (attributes from and to). */
   from: number | null;
   to: number | null;
+  /** Earliest divergence marker timestamp in virtual ms (attribute divergence-at), or null. */
+  divergenceAt: number | null;
+  /** The parsed primary timeline document currently loaded, or null. */
+  readonly loadedTimeline: TimelineDocument | null;
+  /** The parsed baseline comparison timeline document currently loaded, or null. */
+  readonly loadedCompareTimeline: TimelineDocument | null;
   /** The variables to draw, in this order: names, or prefixes ending in '*' (attribute variables). */
   variables: string[] | null;
   /** A label for a variable, by its name, shown in its lane. */
@@ -286,10 +330,13 @@ export interface VehicleSilTimelineElement extends HTMLElement {
 export interface VehicleSilTimelineAttributes {
   src?: string;
   'file-name'?: string;
+  'compare-src'?: string;
+  'compare-file-name'?: string;
   cursor?: string | number;
   step?: string | number;
   from?: string | number;
   to?: string | number;
+  'divergence-at'?: string | number;
   variables?: string;
   hide?: string;
   compact?: true | '';
@@ -301,13 +348,17 @@ export interface VehicleSilTimelineAttributes {
 export interface VehicleSilTimelineProperties {
   src?: string;
   fileName?: string;
+  compareSrc?: string | null;
+  compareFileName?: string | null;
   data?: string | TimelineDocument | Record<string, unknown> | null;
+  compareData?: string | TimelineDocument | Record<string, unknown> | null;
   token?: string | null;
   headers?: Record<string, string> | null;
   cursor?: number | null;
   step?: number | null;
   from?: number | null;
   to?: number | null;
+  divergenceAt?: number | null;
   variables?: string[] | null;
   labels?: Record<string, string> | null;
   hide?: string;
@@ -365,10 +416,29 @@ export interface TimelineDocumentComparison {
   [key: string]: unknown;
 }
 
+/** I/O availability state reported by an ECU or expected by a scenario condition. */
+export type TimelineAvailabilityState = 'active' | 'inactive' | 'unknown';
+
+/** Structured failure reason for an availability condition in `steps[].failure.conditions[]`. */
+export type TimelineAvailabilityReason =
+  | 'mismatch'
+  | 'not_reported'
+  | 'no_sample_yet'
+  | 'no_sample_in_window'
+  | 'no_value_since_availability'
+  | 'disconnected';
+
+/** Serialized availability transition entry in `series[].availability[]`. */
+export interface TimelineDocumentAvailabilityEntry {
+  at_ms: number;
+  state: TimelineAvailabilityState | null;
+}
+
 /** Variable condition inside a serialized step watch block. */
 export interface TimelineDocumentWatchCondition {
   variable: string;
   compare: TimelineDocumentComparison[];
+  availability?: TimelineAvailabilityState;
   [key: string]: unknown;
 }
 
@@ -396,6 +466,11 @@ export interface TimelineDocumentFailedCondition {
   actual?: number | boolean | null;
   value?: number | boolean | null;
   sample_ms?: number | null;
+  expected_availability?: TimelineAvailabilityState;
+  actual_availability?: TimelineAvailabilityState | null;
+  availability_ms?: number | null;
+  availability_since_ms?: number | null;
+  availability_reason?: TimelineAvailabilityReason | null;
   compared?: TimelineDocumentFailedCompared[];
 }
 
@@ -416,6 +491,38 @@ export interface TimelineDocumentFailed {
   write?: number | null;
   conditions?: TimelineDocumentFailedCondition[];
   writes?: TimelineDocumentFailedWrite[];
+}
+
+/** Per-signal decode result inside `steps[].can_evidence.signals[]`. */
+export interface TimelineDocumentCanEvidenceSignal {
+  name: string;
+  expected: string;
+  actual: string;
+  state: string;
+  matched: boolean;
+  [key: string]: unknown;
+}
+
+/** CAN or J1939 assertion evidence recorded on a decided `expect_can` step. */
+export interface TimelineDocumentCanEvidence {
+  network: string;
+  kind: string;
+  message?: string;
+  can_id?: number;
+  extended?: boolean;
+  pgn?: number;
+  sa?: number;
+  da?: number;
+  at_ms?: number;
+  started_at_ms?: number;
+  observable_at_ms?: number;
+  ack_at_ms?: number;
+  seq?: number;
+  first_seq?: number;
+  last_seq?: number;
+  matched_count: number;
+  signals: TimelineDocumentCanEvidenceSignal[];
+  [key: string]: unknown;
 }
 
 /** Scenario call-stack frame inside a serialized step. */
@@ -445,6 +552,7 @@ export interface TimelineStep {
   watch?: TimelineDocumentWatch | null;
   failure?: TimelineDocumentFailed | null;
   failed?: TimelineDocumentFailed | null;
+  can_evidence?: TimelineDocumentCanEvidence;
   call_stack?: TimelineCallStackFrame[] | null;
   [key: string]: unknown;
 }
@@ -483,6 +591,7 @@ export interface TimelineDocumentSeries {
   first_ms?: number | null;
   last_ms?: number | null;
   samples?: number | null;
+  availability?: TimelineDocumentAvailabilityEntry[];
   [key: string]: unknown;
 }
 
@@ -514,11 +623,23 @@ export interface TimelineDroppedCan {
   dropped_before_ms?: number;
 }
 
+/** Dropped availability transitions summary in `limits.availability_dropped`. */
+export interface TimelineDroppedAvailability {
+  variable: string;
+  dropped: number;
+  dropped_from_ms?: number | null;
+  dropped_before_ms?: number | null;
+  [key: string]: unknown;
+}
+
 /** Recorder limit metadata inside a timeline document. */
 export interface TimelineDocumentLimits {
   dropped?: TimelineDroppedSeries[];
   events_dropped?: TimelineDroppedEvents[];
   can_dropped?: TimelineDroppedCan[];
+  availability_per_series?: number;
+  availability_total?: number;
+  availability_dropped?: TimelineDroppedAvailability[];
   [key: string]: unknown;
 }
 
@@ -558,10 +679,11 @@ export interface TimelineDocumentCanFrame {
   fd?: boolean;
 }
 
-/** Serialized drop counts inside a timeline fault entry. */
+/** Serialized drop counts inside a timeline fault entry (`measured: false` when unmeasured). */
 export interface TimelineDocumentFaultDropCounts {
   tx_canceled?: number;
   rx_suppressed?: number;
+  measured?: boolean;
 }
 
 /** Serialized selective communication fault telemetry entry in a timeline document. */
@@ -578,7 +700,7 @@ export interface TimelineDocumentFault {
   effective_start_ms?: number | null;
   effective_end_ms?: number | null;
   end_reason?: string;
-  drop_counts?: TimelineDocumentFaultDropCounts | null;
+  drop_counts?: TimelineDocumentFaultDropCounts;
   matched_controllers?: number;
   [key: string]: unknown;
 }
@@ -617,8 +739,10 @@ export interface TimelineDocument {
   series: TimelineDocumentSeries[];
   findings?: TimelineFinding[];
   limits?: TimelineDocumentLimits;
+  recording?: { events?: boolean; [key: string]: unknown } | null;
   events?: TimelineDocumentEcuEvent[];
   can_frames?: TimelineDocumentCanFrame[];
+  can_log?: Record<string, unknown> | null;
   faults?: TimelineDocumentFault[];
   [key: string]: unknown;
 }
@@ -631,6 +755,13 @@ export type ReadTimelineResult =
 export interface TimelineSeriesGap {
   from: number;
   before: number;
+  dropped: number;
+}
+
+/** Interval where availability transitions were evicted due to recorder limits (`before: null` = open-ended). */
+export interface TimelineAvailabilityGap {
+  from: number;
+  before: number | null;
   dropped: number;
 }
 
@@ -647,6 +778,7 @@ export interface TimelineSeries {
   firstMs: number | null;
   lastMs: number | null;
   samples: number | null;
+  availability?: TimelineDocumentAvailabilityEntry[] | null;
 }
 
 /** Comparison resolved to a concrete value over one band slice. */
@@ -694,6 +826,7 @@ export interface TimelineWatchBand {
   limit: number | null;
   limitValue: number | null;
   compare: TimelineDocumentComparison[];
+  availability: TimelineAvailabilityState | null;
   dynamic: boolean;
   slices: TimelineBandSlice[];
   status: string;
@@ -716,6 +849,11 @@ export interface TimelineFailureCondition {
   valueText: string | null;
   sampleMs: number | null;
   mode: string | null;
+  expectedAvailability?: TimelineAvailabilityState | null;
+  actualAvailability?: TimelineAvailabilityState | null;
+  availabilityMs?: number | null;
+  availabilitySinceMs?: number | null;
+  availabilityReason?: TimelineAvailabilityReason | null;
   compared?: TimelineFailureCompared[];
 }
 
@@ -791,6 +929,7 @@ export interface TimelineVariable {
     sampled?: TimelineSeriesGap;
     [key: string]: TimelineSeriesGap | undefined;
   };
+  availabilityGaps?: TimelineAvailabilityGap[];
   failing: boolean;
 }
 
@@ -868,8 +1007,10 @@ export interface TimelineModel {
   events: TimelineEcuEvent[];
   eventGroups: TimelineEcuEventGroup[];
   eventsDropped: TimelineDroppedEvents[];
+  eventsRecording: TimelineEventsRecording;
   canFrames: TimelineCanFrame[];
   canDropped: TimelineDroppedCan[];
+  canLog: VehicleSilTimelineCanLogMeta | null;
   faults: VehicleSilTimelineFault[];
   late: boolean;
   domain: TimelineView;
@@ -933,18 +1074,124 @@ export interface TimelineDiffOptions {
   maxFaults?: number;
 }
 
+/** Out-of-step scenario failure difference reported by `diffTimelines()`. */
+export interface TimelineScenarioFailureDiff {
+  readonly beforeFailedAtMs: number | null;
+  readonly afterFailedAtMs: number | null;
+  readonly beforeCode: string | null;
+  readonly afterCode: string | null;
+}
+
+/** Per-condition failure evidence difference inside `TimelineStepDiff.conditionDiffs`. */
+export interface TimelineStepConditionDiff {
+  readonly condition: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeVariable: string | null;
+  readonly afterVariable: string | null;
+  readonly beforeExpected: TimelineDocumentComparison[] | null;
+  readonly afterExpected: TimelineDocumentComparison[] | null;
+  readonly beforeActual: TimelineScalarValue;
+  readonly afterActual: TimelineScalarValue;
+  readonly beforeSampleMs: number | null;
+  readonly afterSampleMs: number | null;
+  readonly beforeExpectedAvailability: TimelineAvailabilityState | null;
+  readonly afterExpectedAvailability: TimelineAvailabilityState | null;
+  readonly beforeActualAvailability: TimelineAvailabilityState | null;
+  readonly afterActualAvailability: TimelineAvailabilityState | null;
+  readonly beforeAvailabilityMs: number | null;
+  readonly afterAvailabilityMs: number | null;
+  readonly beforeAvailabilitySinceMs: number | null;
+  readonly afterAvailabilitySinceMs: number | null;
+  readonly beforeAvailabilityReason: TimelineAvailabilityReason | null;
+  readonly afterAvailabilityReason: TimelineAvailabilityReason | null;
+  readonly beforeCompared: TimelineDocumentFailedCompared[] | null;
+  readonly afterCompared: TimelineDocumentFailedCompared[] | null;
+}
+
+/** Per-write failure evidence difference inside `TimelineStepDiff.writeDiffs`. */
+export interface TimelineStepWriteDiff {
+  readonly index: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeVariable: string | null;
+  readonly afterVariable: string | null;
+  readonly beforeAtMs: number | null;
+  readonly afterAtMs: number | null;
+  readonly beforeValue: TimelineScalarValue;
+  readonly afterValue: TimelineScalarValue;
+  readonly beforeApplied: boolean | null;
+  readonly afterApplied: boolean | null;
+  readonly beforeReason: string | null;
+  readonly afterReason: string | null;
+}
+
+/** Per-signal CAN/J1939 assertion evidence difference inside `TimelineStepCanEvidenceDiff.signalDiffs`. */
+export interface TimelineStepCanSignalDiff {
+  readonly name: string;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeExpected: string | null;
+  readonly afterExpected: string | null;
+  readonly beforeActual: string | null;
+  readonly afterActual: string | null;
+  readonly beforeState: string | null;
+  readonly afterState: string | null;
+  readonly beforeMatched: boolean | null;
+  readonly afterMatched: boolean | null;
+}
+
+/** CAN/J1939 assertion evidence difference inside `TimelineStepDiff.canEvidenceDiff`. */
+export interface TimelineStepCanEvidenceDiff {
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly beforeNetwork: string | null;
+  readonly afterNetwork: string | null;
+  readonly beforeKind: string | null;
+  readonly afterKind: string | null;
+  readonly beforeMessage: string | null;
+  readonly afterMessage: string | null;
+  readonly beforeCanId: number | null;
+  readonly afterCanId: number | null;
+  readonly beforeExtended: boolean | null;
+  readonly afterExtended: boolean | null;
+  readonly beforePgn: number | null;
+  readonly afterPgn: number | null;
+  readonly beforeSa: number | null;
+  readonly afterSa: number | null;
+  readonly beforeDa: number | null;
+  readonly afterDa: number | null;
+  readonly beforeAtMs: number | null;
+  readonly afterAtMs: number | null;
+  readonly beforeStartedAtMs: number | null;
+  readonly afterStartedAtMs: number | null;
+  readonly beforeObservableAtMs: number | null;
+  readonly afterObservableAtMs: number | null;
+  readonly beforeAckAtMs: number | null;
+  readonly afterAckAtMs: number | null;
+  readonly beforeMatchedCount: number | null;
+  readonly afterMatchedCount: number | null;
+  readonly signalDiffs: TimelineStepCanSignalDiff[];
+}
+
 /** Step-level difference reported by `diffTimelines()`. */
 export interface TimelineStepDiff {
   readonly index: number;
   readonly change: 'added' | 'removed' | 'changed';
   readonly kind: string | null;
+  readonly beforeKind: string | null;
   readonly text: string | null;
+  readonly beforeText: string | null;
+  readonly afterText: string | null;
   readonly beforeStatus: string | null;
   readonly afterStatus: string | null;
   readonly beforeAtMs: number | null;
   readonly afterAtMs: number | null;
   readonly beforeCode: string | null;
   readonly afterCode: string | null;
+  readonly beforeFailureWrite: number | null;
+  readonly afterFailureWrite: number | null;
+  readonly beforeFailureWriteVariable: string | null;
+  readonly afterFailureWriteVariable: string | null;
+  readonly conditionDiffs: TimelineStepConditionDiff[];
+  readonly writeDiffs: TimelineStepWriteDiff[];
+  readonly canEvidenceDiff: TimelineStepCanEvidenceDiff | null;
 }
 
 /** Variable series divergence reported by `diffTimelines()`. */
@@ -958,6 +1205,22 @@ export interface TimelineVariableDiff {
   readonly maxDiffMs: number | null;
   readonly finalBefore: TimelineScalarValue;
   readonly finalAfter: TimelineScalarValue;
+  readonly lastBefore: TimelineScalarValue;
+  readonly lastBeforeMs: number | null;
+  readonly lastAfter: TimelineScalarValue;
+  readonly lastAfterMs: number | null;
+}
+
+/** I/O availability history divergence reported by `diffTimelines()`. */
+export interface TimelineAvailabilityDiff {
+  readonly variable: string;
+  readonly firstDivergenceMs: number;
+  readonly beforeAtFirst: TimelineAvailabilityState | null;
+  readonly afterAtFirst: TimelineAvailabilityState | null;
+  readonly finalBefore: TimelineAvailabilityState | null;
+  readonly finalAfter: TimelineAvailabilityState | null;
+  readonly transitionsBefore: number;
+  readonly transitionsAfter: number;
 }
 
 /** Event entry inside `TimelineDiffResult.events`. */
@@ -990,11 +1253,18 @@ export interface TimelineDiffResult {
   readonly endTimeDiffMs: number;
   readonly beforeStatus: string | null;
   readonly afterStatus: string | null;
+  readonly scenarioFailureDiff: TimelineScenarioFailureDiff | null;
   readonly stepDiffs: TimelineStepDiff[];
   readonly addedVariables: string[];
   readonly removedVariables: string[];
   readonly variables: {
     readonly items: TimelineVariableDiff[];
+    readonly total: number;
+    readonly limit: number;
+    readonly truncated: boolean;
+  };
+  readonly availability: {
+    readonly items: TimelineAvailabilityDiff[];
     readonly total: number;
     readonly limit: number;
     readonly truncated: boolean;
@@ -1039,12 +1309,31 @@ export declare const WALL_CLOCK_VARIABLES: readonly ['peer.speed', 'peer.app_tim
 /** Returns `true` if `fullName` is a participant-prefixed wall-clock metric (`<Participant>.peer.{speed,app_time_max_us}`). */
 export declare function isWallClockVariable(fullName: string): boolean;
 
+/** Options for `earliestDivergenceMs()`. */
+export interface EarliestDivergenceOptions {
+  /** Absolute numeric tolerance for comparing timestamp pairs (default `1e-9`). */
+  atol?: number;
+  /** Relative numeric tolerance for comparing timestamp pairs (default `0`). */
+  rtol?: number;
+}
+
 /** Compares two timelines (JSON string or parsed document, format 2 or 3) with Python `diff_timelines()` semantics. */
 export declare function diffTimelines(
   before: unknown,
   after: unknown,
   options?: TimelineDiffOptions,
 ): TimelineDiffResult;
+
+/**
+ * Returns the earliest finite non-negative virtual timestamp (`ms`) across all diverged categories
+ * in a `TimelineDiffResult`, or `null` when `diff.identical` is `true` or no timestamped divergence
+ * candidate exists. When `diffTimelines()` was called with `max* = 0`, only retained diff entries
+ * are considered.
+ */
+export declare function earliestDivergenceMs(
+  diff: TimelineDiffResult,
+  options?: EarliestDivergenceOptions,
+): number | null;
 
 /** Built-in English and Japanese message dictionaries used by `<vehicle-sil-timeline>`. */
 export declare const TIMELINE_MESSAGES: VehicleSilTimelineMessages;
@@ -1063,6 +1352,14 @@ export declare function modelMetadata(
   model: TimelineModel,
   file?: string | null,
 ): VehicleSilTimelineLoadDetail;
+
+/** Evaluates piecewise-constant effective I/O availability state at virtual time `atMs` (independent of `lastMs`). */
+export declare function availabilityAt(
+  entries: readonly TimelineDocumentAvailabilityEntry[] | null | undefined,
+  atMs: number,
+  recordedTo: number | null,
+  gaps?: readonly TimelineAvailabilityGap[] | null,
+): TimelineAvailabilityState | null;
 
 /** Evaluates the held value and application state of a series at virtual time `atMs`. */
 export declare function valueAt(

@@ -164,33 +164,51 @@ export function parseCanModeParam(raw: string | null | undefined): 'raw' | 'j193
   return raw === 'raw' || raw === 'j1939' ? raw : null;
 }
 
+/** `/can` 比較リプレイでの現在表示ロール（After 主 / Before 基準）。 */
+export type CanCompareRole = 'after' | 'before';
+
+/** クエリ引数 `compareRole` を検証する。 */
+export function parseCanCompareRole(raw: string | null | undefined): CanCompareRole | null {
+  return raw === 'after' || raw === 'before' ? raw : null;
+}
+
 /**
- * 別タブで開くスタンドアロン時間の軸ページ（`timeline/?src=...&at=...&lang=...`）の URL を組み立てる。
+ * 別タブで開くスタンドアロン時間の軸ページ（`timeline/?src=...&compare=...&at=...&lang=...`）の URL を組み立てる。
  * トークンは URL に入れず、`rel="opener"` による sessionStorage 継承を使う。
  */
 export function buildStandaloneTimelineUrl(
   timelineUrl: string | null | undefined,
   language: string,
   atMs?: number | null,
+  compareUrl?: string | null,
 ): string | null {
   const normalized = normalizeTimelineApiPath(timelineUrl);
   if (!normalized) return null;
+  const compareNormalized = normalizeTimelineApiPath(compareUrl);
+  const comparePart = compareNormalized
+    ? `&compare=${encodeURIComponent(`/${compareNormalized}`)}`
+    : '';
   const atPart =
     atMs !== null && atMs !== undefined && Number.isFinite(atMs) && atMs >= 0
       ? `&at=${encodeURIComponent(String(atMs))}`
       : '';
-  return `timeline/?src=${encodeURIComponent(`/${normalized}`)}${atPart}&lang=${encodeURIComponent(language)}`;
+  return `timeline/?src=${encodeURIComponent(`/${normalized}`)}${comparePart}${atPart}&lang=${encodeURIComponent(language)}`;
 }
 
-/** サーバーウィンドウの前後ページ有無（ウィンドウ外フォーカス時刻への誤ハイライト抑止用）。 */
+/** リプレイのフォーカス時刻（`?at=<ms>`）近傍とみなす最大時間差（ms）。これより遠い別時刻のフレームへ飛ばさない。 */
+export const FOCUS_NEAREST_MAX_DISTANCE_MS = 250;
+
+/** サーバーウィンドウの前後ページ有無および近傍許容幅（ウィンドウ外・遠距離フォーカスへの誤ハイライト抑止用）。 */
 export interface CanFocusWindowBounds {
   readonly hasOlder?: boolean;
   readonly hasNewer?: boolean;
+  readonly maxDistanceMs?: number;
 }
 
 /**
  * 表示中フレーム列から `targetMs` に最も近いフレーム（同距離の同時刻フレームをすべて含む）を求める。
- * `bounds` に前後ページあり（`hasOlder` / `hasNewer`）が指定され、`targetMs` が現在ウィンドウ外にあるときは `null` を返す。
+ * `bounds` に前後ページあり（`hasOlder` / `hasNewer`）が指定され、`targetMs` が現在ウィンドウ外にあるとき、
+ * または `maxDistanceMs` を超えて離れているときは `null` を返す。
  */
 export function findNearestFrameMatch(
   frames: readonly CanFrame[],
@@ -234,6 +252,13 @@ export function findNearestFrameMatch(
     }
   }
   if (primaryIndex < 0) return null;
+  if (
+    bounds?.maxDistanceMs !== undefined &&
+    Number.isFinite(bounds.maxDistanceMs) &&
+    bestDist > bounds.maxDistanceMs + 1e-9
+  ) {
+    return null;
+  }
   const nearestSeqs = new Set<number>();
   for (const frame of frames) {
     if (frame.atMs === null || !Number.isFinite(frame.atMs)) continue;
@@ -579,7 +604,8 @@ export function parseCanReplayTimeline(
   const recordingState: CanReplayRecordingState =
     !hasCanFramesProp && canLog === null
       ? 'not-recorded'
-      : frames.length === 0 && (canLog === null || canLog.retainedFrames === 0)
+      : frames.length === 0 &&
+          (canLog === null || (canLog.totalFrames === 0 && canLog.retainedFrames === 0))
         ? 'empty'
         : 'recorded';
 

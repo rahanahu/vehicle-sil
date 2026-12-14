@@ -1,13 +1,16 @@
 import { Component, computed, inject, input, output, viewChild } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
+import { MatMenuModule } from '@angular/material/menu';
 import {
   CheckScenarioParam,
+  RetainedTimelineSummary,
   ScenarioCallFrame,
   ScenarioStep,
   ScenarioView,
   formatParamValue,
   normalizeProvenance,
 } from '@vehicle-sil/gui-client';
+import { normalizeTimelineApiPath } from '../can/can-replay';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { paramProvenanceLabel, scenarioOutcomeLabel, stepStateLabel } from './labels';
 import { TimelineView } from './timeline-view';
@@ -21,13 +24,28 @@ export const timelinePageUrl = (
   timelineUrl: string,
   language: string,
   atMs?: number | null,
+  compareUrl?: string | null,
 ): string => {
+  const normalizedCompare = normalizeTimelineApiPath(compareUrl);
+  const comparePart = normalizedCompare
+    ? `&compare=${encodeURIComponent(`/${normalizedCompare}`)}`
+    : '';
   const atPart =
     atMs !== null && atMs !== undefined && Number.isFinite(atMs) && atMs >= 0
       ? `&at=${encodeURIComponent(String(atMs))}`
       : '';
-  return `timeline/?src=${encodeURIComponent(`/${timelineUrl}`)}${atPart}&lang=${encodeURIComponent(language)}`;
+  return `timeline/?src=${encodeURIComponent(`/${timelineUrl}`)}${comparePart}${atPart}&lang=${encodeURIComponent(language)}`;
 };
+
+/** Format a compact label for a retained server timeline entry in comparison menus and pickers. */
+export function formatRetainedTimelineOption(item: RetainedTimelineSummary): string {
+  const mark = item.status === 'passed' ? '✓' : item.status === 'failed' ? '✕' : '■';
+  const title = item.scenario_name ?? item.scenario ?? item.file;
+  const casePart = item.case ? ` [${item.case}]` : '';
+  const variantPart = item.variant ? ` (${item.variant})` : '';
+  const simPart = item.ended_sim_ms !== null ? ` · ${item.ended_sim_ms} ms` : '';
+  return `${mark} ${title}${casePart}${variantPart}${simPart} (#${item.run_id})`;
+}
 
 /** テンプレート呼び出しフレーム 1 段分の表示テキスト。 */
 export function formatCallFrame(frame: ScenarioCallFrame): string {
@@ -49,7 +67,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
  */
 @Component({
   selector: 'app-scenario-panel',
-  imports: [MatButtonModule, TimelineView],
+  imports: [MatButtonModule, MatMenuModule, TimelineView],
   template: `
     @let s = scenario();
     <div class="top-row">
@@ -75,6 +93,48 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
             i18n
             >時間の軸</a
           >
+        }
+        @if (timelineUrl()) {
+          <button
+            matButton="outlined"
+            type="button"
+            class="compare-btn"
+            data-testid="scenario-compare-btn"
+            [matMenuTriggerFor]="compareMenu"
+            i18n
+          >
+            比較…
+          </button>
+          <mat-menu #compareMenu="matMenu" xPosition="before">
+            @for (item of compareCandidates(); track item.run_id) {
+              <button
+                mat-menu-item
+                type="button"
+                data-testid="scenario-compare-option"
+                [attr.data-run-id]="item.run_id"
+                (click)="compareWithServer.emit(item.timeline_url)"
+              >
+                {{ formatCandidate(item) }}
+              </button>
+            }
+            <button
+              mat-menu-item
+              type="button"
+              data-testid="scenario-compare-local-file"
+              (click)="compareFileInput.click()"
+              i18n
+            >
+              ローカル .timeline.json を選ぶ…
+            </button>
+          </mat-menu>
+          <input
+            #compareFileInput
+            type="file"
+            [attr.accept]="'.json,.timeline.json,application/json'"
+            hidden
+            data-testid="scenario-compare-file-input"
+            (change)="onCompareFileSelected($event)"
+          />
         }
         @if (recordAfterFailRerunMs(); as tailMs) {
           @if (rerunAllowed() !== null && !running() && s.status === 'failed') {
@@ -420,10 +480,22 @@ export class ScenarioPanel {
   readonly rerunAllowed = input<boolean | null>(null);
   /** 失敗後の追加記録を付けて再実行する既定時間（ms。null のときはボタンを出さない）。 */
   readonly recordAfterFailRerunMs = input<number | null>(null);
+  /** サーバーに保持されている比較候補のタイムライン一覧。 */
+  readonly retainedTimelines = input<readonly RetainedTimelineSummary[]>([]);
   /** 「同じ条件で再実行」が押された。 */
   readonly rerun = output();
   /** 「失敗後も +N ms 記録して再実行」が押された。 */
   readonly rerunWithTail = output<number>();
+  /** 比較対象の基準（Before）としてサーバー保持 Run が選ばれた。 */
+  readonly compareWithServer = output<string>();
+  /** 比較対象の基準（Before）としてローカル `.timeline.json` が選ばれた。 */
+  readonly compareWithFile = output<File>();
+
+  /** 現在表示中以外の保持タイムライン（新しい順）。 */
+  protected readonly compareCandidates = computed(() => {
+    const current = this.timelineUrl();
+    return [...this.retainedTimelines()].reverse().filter((item) => item.timeline_url !== current);
+  });
 
   protected readonly handoverBadge = computed(() => {
     const s = this.scenario();
@@ -485,6 +557,19 @@ export class ScenarioPanel {
 
   protected jumpToStep(index: number): void {
     this.timeline()?.showStep(index);
+  }
+
+  protected formatCandidate(item: RetainedTimelineSummary): string {
+    return formatRetainedTimelineOption(item);
+  }
+
+  protected onCompareFileSelected(event: Event): void {
+    const inputEl = event.target as HTMLInputElement;
+    const file = inputEl.files?.[0] ?? null;
+    inputEl.value = '';
+    if (file) {
+      this.compareWithFile.emit(file);
+    }
   }
 
   protected formatFrame(frame: ScenarioCallFrame): string {

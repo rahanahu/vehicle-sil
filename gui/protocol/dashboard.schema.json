@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "vehicle-sil GUI dashboard file (<configuration>.dashboard.yaml), format 2",
-  "description": "Which ECU variables the browser GUI shows, with which widget, in which order. The GUI server checks the same rules under the vehicle-sil YAML 1.2 Core input contract (single document, no anchors/aliases/merge/explicit tags/tabs/duplicate keys, decimal or 0x integers only, finite numbers only, integer vs real distinction) and reports the line and column of each mistake (docs/gui.md).",
+  "description": "Which ECU variables the browser GUI shows, with which widget, in which order. The GUI server checks the same rules under the vehicle-sil YAML 1.2 Core input contract (single document, no anchors/aliases/merge/explicit tags/tabs/duplicate keys, decimal or 0x integers only, finite numbers only, integer vs real distinction) and reports the line and column of each mistake (docs/gui-screens.md#dashboard-files).",
   "type": "object",
   "additionalProperties": false,
   "required": ["vehicle_sil_dashboard", "sections"],

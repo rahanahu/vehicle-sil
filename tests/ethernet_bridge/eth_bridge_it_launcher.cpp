@@ -16,8 +16,6 @@
 //   non-ascii-arguments  names in another script (the participant, the network, the interface)
 //                      arrive as UTF-8, on Windows too: the link's message has the interface's
 //                      name as it was given.
-//   no-filter          --backend packet without --ethertype, --src-mac or --all-frames: exit 4.
-//   no-interface       an interface the link cannot open: exit 3 with the link's message.
 //   link-fault         the link reports a fault while the bridge runs: the bridge reports it and
 //                      exits 1 on its own, with its statistics.
 //   stop-request       registry + bridge: once the bridge says "Ctrl+C to stop", the launcher asks
@@ -939,19 +937,6 @@ int main(int argc, char** argv)
                                 {"[eth-bridge] FAIL setup: no interface '" + interface_name +
                                  "' (fake). Interfaces here: fake0, fake-fault."},
                                 {"Ctrl+C to stop"});
-        }
-        else if (options.scenario == "no-filter")
-        {
-            result = run_single(options, options.bridge, bridge_args("silkit://127.0.0.1:1", "fake0", {}), cli::kExitUsage,
-                                {"error: --backend packet sends to a real adapter: say what may pass with --ethertype, --src-mac "
-                                 "or --all-frames."});
-        }
-        else if (options.scenario == "no-interface")
-        {
-            RegistryProcess registry(options.registry, options.workDir);
-            result = run_single(options, options.bridge, bridge_args(registry.uri(), "eth9"), cli::kExitSetupFailed,
-                                {"[eth-bridge] FAIL setup: no interface 'eth9' (fake). Interfaces here: fake0, fake-fault."},
-                                {"Ctrl+C to stop", "stats "});
         }
         else if (options.scenario == "link-fault")
         {

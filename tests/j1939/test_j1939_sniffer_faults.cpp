@@ -52,13 +52,6 @@ constexpr Address kC = 0x30; // sends broadcasts
 constexpr std::uint32_t kPgn = 0xEF00;
 constexpr std::uint32_t kOther = 0xD300;
 
-NetworkOptions quiet()
-{
-    NetworkOptions options;
-    options.warning = [](std::string_view) {};
-    return options;
-}
-
 [[nodiscard]] bool is_dt(const TimedFrame& f, int sequence = -1)
 {
     return ((f.frame.id >> 8) & 0x3FF00u) == kPgnTpDt && (sequence < 0 || f.frame.data[0] == sequence);

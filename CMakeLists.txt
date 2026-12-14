@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
   vehicle_sil
-  VERSION 0.11.0
+  VERSION 0.12.0
   DESCRIPTION "Vehicle network SIL simulation peers on Vector SIL Kit"
   LANGUAGES C CXX)
 
@@ -141,6 +141,7 @@ add_subdirectory(tools/sim_controller ${_vehicle_sil_exclude})
 
 if(VEHICLE_SIL_BUILD_EXAMPLES)
   add_subdirectory(examples/ecu_main)
+  add_subdirectory(examples/first_cycle_recovery)
   add_subdirectory(examples/integrate_ecus)
   add_subdirectory(examples/ethernet)
   add_subdirectory(examples/fault_injection)

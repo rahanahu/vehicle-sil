@@ -41,8 +41,9 @@ vehicle_sil_add_harness_tests(vehicle_sil_param_service_tests
 add_test(NAME param_service.boundary
          COMMAND ${CMAKE_COMMAND} -DPARTS_DIR=${PROJECT_SOURCE_DIR}/examples/j1939/param_service -DSOURCES_ONLY=ON
                  -DFORBID_OBSERVER=ON -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckJ1939Parts.cmake)
-set_tests_properties(param_service.boundary PROPERTIES LABELS "unit;testkit;j1939" TIMEOUT 60)
+_vehicle_sil_scaled_ctest_timeout(_testkit_check_timeout 60)
+set_tests_properties(param_service.boundary PROPERTIES LABELS "unit;testkit;j1939" TIMEOUT ${_testkit_check_timeout})
 if(TARGET vehicle_sil_j1939_param_service)
   add_test(NAME param_service.demo COMMAND vehicle_sil_j1939_param_service)
-  set_tests_properties(param_service.demo PROPERTIES LABELS "unit;testkit;j1939" TIMEOUT 60)
+  set_tests_properties(param_service.demo PROPERTIES LABELS "unit;testkit;j1939" TIMEOUT ${_testkit_check_timeout})
 endif()

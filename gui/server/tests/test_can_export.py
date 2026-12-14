@@ -642,6 +642,16 @@ def test_can_export_cancellation_closes_reader_off_loop_and_leaves_no_orphan(
                 "run-cancel",
                 frames=[(1_000_000, 0, 0x100, 0, b"\x01\x02")],
             )
+            cleanup_done = threading.Event()
+            orig_discard = env.server.runs.can_exports.discard_path
+
+            def tracked_discard(path: Path) -> None:
+                try:
+                    orig_discard(path)
+                finally:
+                    cleanup_done.set()
+
+            monkeypatch.setattr(env.server.runs.can_exports, "discard_path", tracked_discard)
             task = asyncio.create_task(
                 env.server.runs.create_can_export("run-cancel", CanExportCreateRequest())
             )
@@ -655,16 +665,13 @@ def test_can_export_cancellation_closes_reader_off_loop_and_leaves_no_orphan(
                 await asyncio.wait_for(task, timeout=1.0)
             assert close_thread_ids == []
 
-            # Let the worker finish writing staged_path; it must close reader on the worker thread
-            # and unlink staged_path rather than registering or leaving an orphan on disk.
+            # Let the worker finish writing staged_path; wait until discard_path() has actually returned
+            # on the worker thread before asserting the staging directory is empty.
             release_ev.set()
             assert await asyncio.to_thread(worker_done_ev.wait, 5.0)
-            # Yield briefly so the worker thread's outer finally finishes unlinking staged_path.
-            for _ in range(50):
-                export_dir = env.server.runs.can_exports.directory
-                if export_dir is None or list(export_dir.iterdir()) == []:
-                    break
-                await asyncio.sleep(0.01)
+            assert await asyncio.to_thread(cleanup_done.wait, 5.0), (
+                "cancelled export worker did not call discard_path"
+            )
 
             assert close_thread_ids and close_thread_ids[0] != loop_thread_id
             export_dir = env.server.runs.can_exports.directory

@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -67,6 +68,15 @@ public:
         SimTime at{};                ///< controller virtual time when the disconnect was observed
     };
 
+    /// Samples, availability snapshots, and peer disconnect events drained atomically under one
+    /// mutex_ acquisition so a disconnect can never be observed ahead of an earlier snapshot.
+    struct ScenarioEvents
+    {
+        std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> samples{};
+        std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> availability{};
+        std::vector<DisconnectEvent> disconnects{};
+    };
+
     /// `names`: the participants in the order of the configuration (the places the samples are
     /// given under). `plan`: who is counted where. `keep_history`: keep a 2-slot `(prev, curr)`
     /// snapshot cache per participant for dynamic scenario seeding (`allow_scenarios`).
@@ -86,17 +96,22 @@ public:
     /// A tap is set (between tap() and untap()). Main thread.
     [[nodiscard]] bool tapped() const { return tapped_ || events_tapped_; }
 
-    /// From here on the scenario gets samples: those the tap takes after this call, of the
-    /// control agents `incarnations` names (per participant of the configuration; "": none of it).
-    void scenario_begins(std::vector<std::string> incarnations);
+    /// From here on the scenario gets samples (and, when `capture_availability` is true,
+    /// availability snapshots): those the tap takes after this call, of the control agents
+    /// `incarnations` names (per participant of the configuration; "": none of it).
+    void scenario_begins(std::vector<std::string> incarnations, bool capture_availability = false);
     /// Starts sample collection for a dynamic scenario anchored at guard step `p`:
-    /// - Sets `scenario_` to `incarnations` and resets `scenario_queue_`.
+    /// - Sets `scenario_` to `incarnations` and resets `scenario_queue_` (and `availability_queue_`).
     /// - For each active participant whose cached `incarnation` matches `incarnations[i]`:
     ///   - If `curr->time < p`, returns `curr` as the seed snapshot for `begin_at(p)`.
     ///   - If `curr->time >= p`, queues `curr` into `scenario_queue_` so `drain(p)` sees it, and
     ///     returns `prev` (if `prev && prev->time < p`) as the seed snapshot.
+    /// - When `availability_seeds` is non-null, also enables availability capture for this scenario,
+    ///   populates `*availability_seeds` with the latest cached `AvailabilitySnapshot` strictly `< p`
+    ///   per participant, and queues any cached snapshots `>= p` into `availability_queue_`.
     [[nodiscard]] std::vector<std::shared_ptr<const control::Snapshot>> dynamic_scenario_begins(
-        std::vector<std::string> incarnations, SimTime p);
+        std::vector<std::string> incarnations, SimTime p,
+        std::vector<std::shared_ptr<const control::AvailabilitySnapshot>>* availability_seeds = nullptr);
     /// The scenario gets no sample any more; what it has not taken is dropped. Does not affect
     /// timeline recording (`recorder_`, `events_recording_`).
     void scenario_ends();
@@ -111,8 +126,13 @@ public:
     /// The scenario's samples since the last call, in the order taken: the participant's place in
     /// the configuration, the sample.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take();
+    /// The scenario's availability snapshots since the last call, in the order taken.
+    [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> take_availability();
     /// Peer disconnect events observed for the active scenario since the last call, in arrival order.
     [[nodiscard]] std::vector<DisconnectEvent> take_disconnects();
+    /// Atomically drains scenario samples, availability snapshots, and peer disconnect events under
+    /// a single lock acquisition.
+    [[nodiscard]] ScenarioEvents take_scenario_events();
     /// The manual timeline recorder's samples since the last call.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded();
     /// Atomically returns all remaining queued recorder samples and stops queueing new ones.
@@ -135,7 +155,14 @@ private:
         /// 2-slot recent history when `keep_history_` is true (allow_scenarios). Cleared on incarnation change.
         std::shared_ptr<const control::Snapshot> prev;
         std::shared_ptr<const control::Snapshot> curr;
+        /// Bounded recent availability history when `keep_history_` is true (allow_scenarios).
+        /// Cleared on incarnation change or disconnect.
+        std::deque<std::shared_ptr<const control::AvailabilitySnapshot>> avail_history;
+        /// Latest step virtual time seen from values_tap or availability_tap on this incarnation.
+        SimTime last_step_time{};
     };
+
+    static void switch_incarnation_locked(Kept& kept, const std::string& incarnation);
 
     const std::vector<std::string> names_;
     const TrafficPlan plan_;
@@ -147,7 +174,9 @@ private:
     // Guarded by mutex_:
     std::vector<Kept> kept_;
     std::vector<std::string> scenario_; ///< per participant: the agent whose samples the scenario gets; empty: no scenario runs
+    bool scenario_availability_ = false;
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> scenario_queue_;
+    std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> availability_queue_;
     std::vector<DisconnectEvent> disconnect_queue_;
     std::vector<std::string> recorder_; ///< per participant: the agent whose samples RunRecorder gets; empty: not recording
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> recorder_queue_;

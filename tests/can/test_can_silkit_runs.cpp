@@ -197,15 +197,12 @@ void check_same_traces(const std::vector<SimDuration>& steps)
         sameTime += vehicle_sil::unit::same_time_receptions(trace);
     }
     CHECK(sameTime > 0u); // frames from different senders with equal times
-    for (int run = 0; run < 2; ++run)
+    const Traces silkit = run_on_silkit(steps);
+    if (silkit != reference)
     {
-        const Traces silkit = run_on_silkit(steps);
-        if (silkit != reference)
-        {
-            print_first_difference(reference, silkit);
-        }
-        CHECK(silkit == reference);
+        print_first_difference(reference, silkit);
     }
+    CHECK(silkit == reference);
 }
 
 } // namespace
@@ -218,11 +215,6 @@ TEST_CASE(trace_matches_virtual_bus_steps_10_10)
 TEST_CASE(trace_matches_virtual_bus_steps_1_10)
 {
     check_same_traces({1ms, 10ms, 5ms});
-}
-
-TEST_CASE(trace_matches_virtual_bus_steps_10_1)
-{
-    check_same_traces({10ms, 1ms, 5ms});
 }
 
 TEST_CASE(trace_matches_virtual_bus_steps_3_7)

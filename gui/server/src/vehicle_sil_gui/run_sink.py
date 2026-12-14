@@ -15,7 +15,8 @@ from .hub import Hub
 from .launcher import hide_request
 from .recording import Recording
 from .runtime_handle import LauncherRuntime, RunHandle
-from .session import Session
+from .session import Session, now_iso
+from .timelines import Timelines
 from .variables import Variables
 
 MAX_LINE = 16 * 1024 * 1024  # one line of the launcher's events (a check with many variables is long)
@@ -49,6 +50,7 @@ class _RunSinkHost(Protocol):
     """Narrow RunManager surface consumed by `_RunSink`."""
 
     runtime: LauncherRuntime
+    timelines: Timelines
     _hub: Hub
     _runs: set[Run]
 
@@ -154,10 +156,13 @@ class _RunSink:
         if not run.request_gone:
             run.request_gone = control.remove(run.request)
         await self._runs._close_variables(run)  # before the end: the summary sent with it has their last state
+        if run.session.ended_at is None:
+            run.session.ended_at = now_iso()
         await self._runs._keep_timeline(run)  # before the end too: the summary says where the file is
         self._runs._hub.broadcast(run.session.ended(
             output_cut=output_cut, launcher_alive=launcher_alive,
             facts=self._runs.facts(), execution_status=self._runs.runtime.execution_status(),
+            timelines=self._runs.timelines.summaries(),
         ))
         self._runs._wake_can()
 

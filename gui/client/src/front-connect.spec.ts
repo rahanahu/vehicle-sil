@@ -3,12 +3,11 @@ import { connect, createFront, until, watch } from './front';
 import { ActionError } from './front-types';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
-import { httpExamples } from './testing/protocol-examples';
+import { httpExample } from './testing/protocol-examples';
 import {
   ANSWER_MS,
   alreadyRunning,
   commandEvent,
-  defaultRuntime,
   notRunning,
   serverAllowed,
   startOk,
@@ -16,6 +15,7 @@ import {
   summary,
   timeEvent,
   useFrontHarness,
+  helloMsg,
 } from './testing/front-harness';
 
 describe('the front door: connect, watch, until, and initial sync', () => {
@@ -291,7 +291,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
     });
 
     it('connect({ waitForSync: true }) without baseUrl resolves page defaults in a browser and supports overrides', async () => {
-      const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+      const app = httpExample('app').response;
       const store = new Map<string, string>();
       const fakeWindow = {
         location: {
@@ -328,17 +328,13 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         expect(fake.last().url).toBe('ws://127.0.0.1:8765/ws');
         fake.last().open();
         expect(fake.last().greeting).toEqual([{ type: 'auth', token: 'page-secret' }]);
-        fake.last().send({
-          type: 'hello',
-          stream_seq: 1,
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'i1',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        });
+        fake.last().send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'i1',
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+        );
         fake.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
         const front = await attempt;
         expect(front.status.get().link).toBe('online');
@@ -385,7 +381,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
     it('connects with options without a token (for --no-auth servers)', async () => {
       const http = new FakeHttp();
       const fake = new FakeWebSockets();
-      const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+      const app = httpExample('app').response;
       const attempt = connect({
         baseUrl: 'http://127.0.0.1:1/',
         http: http.transport,
@@ -400,7 +396,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
     });
 
     it('connect(url, options) extracts #token=, supports waitForSync, and closes on sync failure', async () => {
-      const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+      const app = httpExample('app').response;
 
       // 1. connect(serverUrl, { waitForSync: true }) extracts #token= and waits until WS synced
       const http1 = new FakeHttp();
@@ -422,17 +418,13 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       expect(fake1.last().url).toBe('ws://127.0.0.1:8765/ws');
       fake1.last().open();
       expect(fake1.last().greeting).toEqual([{ type: 'auth', token: 'url-secret' }]);
-      fake1.last().send({
-        type: 'hello',
-        stream_seq: 1,
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'i1',
-        runtime: defaultRuntime,
-        session: null,
-        allowed: serverAllowed(1, startOk, notRunning),
-        replay: null,
-      });
+      fake1.last().send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'i1',
+          allowed: serverAllowed(1, startOk, notRunning),
+        }),
+      );
       fake1.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
       const front1 = await attempt1;
       expect(resolved).toBe(true);
@@ -520,17 +512,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const rig = await open();
       expect(rig.front.status.get().link).toBe('connecting');
       const syncing = rig.front.synced();
-      rig.socket.send({
-        type: 'hello',
-        stream_seq: 1,
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'x',
-        runtime: defaultRuntime,
-        session: null,
-        allowed: serverAllowed(1, startOk, notRunning),
-        replay: null,
-      });
+      rig.socket.send(helloMsg({ stream_seq: 1, allowed: serverAllowed(1, startOk, notRunning) }));
       rig.socket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
       const status = await syncing;
       expect(status.link).toBe('online');
@@ -626,17 +608,14 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       rig.http.expectNone('api/stop-session');
 
       // Push hello + synced without advancing fake timers by BATCH_MS: immediate microtask flush!
-      rig.socket.send({
-        type: 'hello',
-        stream_seq: 1,
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'inst-1',
-        runtime: defaultRuntime,
-        session: summary({}, '42'),
-        allowed: serverAllowed(1, alreadyRunning),
-        replay: null,
-      });
+      rig.socket.send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'inst-1',
+          session: summary({}, '42'),
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+      );
       rig.socket.send({ ...event(stateEvent(1), '42'), stream_seq: 2 });
       rig.socket.send({ type: 'synced', stream_seq: 3, run_id: '42', last_seq: 11 });
       await Promise.resolve();
@@ -655,17 +634,14 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       rig2.http.expectNone('api/time');
       rig2.http.expectNone('api/stop-session');
 
-      rig2.socket.send({
-        type: 'hello',
-        stream_seq: 1,
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'inst-1',
-        runtime: defaultRuntime,
-        session: summary({}, '42'),
-        allowed: serverAllowed(2, alreadyRunning),
-        replay: null,
-      });
+      rig2.socket.send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'inst-1',
+          session: summary({}, '42'),
+          allowed: serverAllowed(2, alreadyRunning),
+        }),
+      );
       rig2.socket.send({ ...event(stateEvent(2), '42'), stream_seq: 2 });
       rig2.socket.send({ type: 'synced', stream_seq: 3, run_id: '42', last_seq: 12 });
       await Promise.resolve();
@@ -692,48 +668,45 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const rig3 = await open();
       const writePromise = rig3.front.variable('Engine.engine.offset').write(25);
       rig3.http.expectNone('api/write');
-      rig3.socket.send({
-        type: 'hello',
-        stream_seq: 1,
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'inst-1',
-        runtime: defaultRuntime,
-        session: {
-          ...summary({}, '42'),
-          variables: {
-            state: 'ready',
-            reason: null,
-            peers: [
-              {
-                name: 'Engine',
-                connected: true,
-                variables: [
-                  {
-                    name: 'engine.offset',
-                    type: 'real',
-                    role: 'input',
-                    writable: true,
-                    availability: 'active',
-                    unit: 'rpm',
-                    min: null,
-                    max: null,
-                    step: null,
-                    description: '',
-                    enum: null,
-                  },
-                ],
-              },
-            ],
-            peers_omitted: 0,
-            variables_omitted: 0,
-            operations: [],
-            operations_from_seq: 0,
+      rig3.socket.send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'inst-1',
+          session: {
+            ...summary({}, '42'),
+            variables: {
+              state: 'ready',
+              reason: null,
+              peers: [
+                {
+                  name: 'Engine',
+                  connected: true,
+                  variables: [
+                    {
+                      name: 'engine.offset',
+                      type: 'real',
+                      role: 'input',
+                      writable: true,
+                      availability: 'active',
+                      unit: 'rpm',
+                      min: null,
+                      max: null,
+                      step: null,
+                      description: '',
+                      enum: null,
+                    },
+                  ],
+                },
+              ],
+              peers_omitted: 0,
+              variables_omitted: 0,
+              operations: [],
+              operations_from_seq: 0,
+            },
           },
-        },
-        allowed: serverAllowed(3, alreadyRunning),
-        replay: null,
-      });
+          allowed: serverAllowed(3, alreadyRunning),
+        }),
+      );
       rig3.socket.send({ ...event(stateEvent(3), '42'), stream_seq: 2 });
       rig3.socket.send({ type: 'synced', stream_seq: 3, run_id: '42', last_seq: 13 });
       await Promise.resolve();
@@ -770,17 +743,9 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       // 1. Server has had no run yet (session: null)
       const rig = await open();
       const stopWhileConnecting = rig.front.run.stop().catch((e: unknown) => e as ActionError);
-      rig.socket.send({
-        type: 'hello',
-        stream_seq: 1,
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'x',
-        runtime: defaultRuntime,
-        session: null,
-        allowed: serverAllowed(1, startOk, notRunning, notRunning),
-        replay: null,
-      });
+      rig.socket.send(
+        helloMsg({ stream_seq: 1, allowed: serverAllowed(1, startOk, notRunning, notRunning) }),
+      );
       rig.socket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
       const err1 = await stopWhileConnecting;
       expect(err1).toBeInstanceOf(ActionError);
@@ -800,29 +765,25 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       // 2. Previous run has already ended (session.state === 'ended', launcher not running)
       const rigEnded = await open();
       const stopEnded = rigEnded.front.run.stop().catch((e: unknown) => e as ActionError);
-      rigEnded.socket.send({
-        type: 'hello',
-        stream_seq: 1,
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'x',
-        runtime: defaultRuntime,
-        session: summary({
-          state: 'ended',
-          launcher: {
-            mode: 'direct',
-            pid: 1,
-            running: false,
-            process_alive: false,
-            exit_code: 0,
-            signal: null,
-            silent_s: null,
-          },
+      rigEnded.socket.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({
+            state: 'ended',
+            launcher: {
+              mode: 'direct',
+              pid: 1,
+              running: false,
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            allowed: serverAllowed(2, startOk, notRunning, notRunning),
+          }),
           allowed: serverAllowed(2, startOk, notRunning, notRunning),
         }),
-        allowed: serverAllowed(2, startOk, notRunning, notRunning),
-        replay: null,
-      });
+      );
       rigEnded.socket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 10 });
       expect(await stopEnded).toMatchObject({ code: 'not-running', outcome: 'refused' });
       rigEnded.http.expectNone('api/stop-session');
@@ -834,17 +795,9 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const s2 = rig.front.run.stop();
       expect(s1).toBe(s2);
 
-      rig.socket.send({
-        type: 'hello',
-        stream_seq: 1,
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'x',
-        runtime: defaultRuntime,
-        session: summary(),
-        allowed: serverAllowed(1, alreadyRunning),
-        replay: null,
-      });
+      rig.socket.send(
+        helloMsg({ stream_seq: 1, session: summary(), allowed: serverAllowed(1, alreadyRunning) }),
+      );
       rig.socket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
       await Promise.resolve();
       await Promise.resolve();
@@ -982,11 +935,8 @@ describe('the front door: connect, watch, until, and initial sync', () => {
     it('forwards case in check/start, exposes scenario case/params, and re-runs from session.intent in one call', async () => {
       const rig = await open();
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
           session: summary({
             file: 'sub/simulation.yaml',
             state: 'ended',
@@ -1028,9 +978,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
             },
           }),
           allowed: serverAllowed(4, startOk, notRunning),
-          replay: null,
-          runtime: defaultRuntime,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
 

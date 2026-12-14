@@ -273,10 +273,9 @@ export async function expectHandoverPausedSession(
 
 /** 前の試験のセッションが動いていたら止め（サーバーの API で）、画面がそれを映すまで待つ。 */
 export async function stopIfRunning(page: Page, language: Language = 'ja'): Promise<void> {
-  await expect(page.getByTestId('connection')).toHaveText('', { timeout: scaled(10_000) });
   if ((await serverSession(page))?.state === 'running') await stopOnServer(page);
+  await inSync(page, language);
   await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true', {
     timeout: RUN_TIMEOUT,
   });
-  await inSync(page, language);
 }

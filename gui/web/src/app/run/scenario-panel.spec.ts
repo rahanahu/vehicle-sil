@@ -1,7 +1,7 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import { FrontResult, RunResult, ScenarioView } from '@vehicle-sil/gui-client';
+import { FrontResult, RunResult, ScenarioStep, ScenarioView } from '@vehicle-sil/gui-client';
 import { ResultPanel } from './result-panel';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';
 
@@ -18,6 +18,52 @@ function scenario(extra: Partial<ScenarioView> = {}): ScenarioView {
     ...extra,
   };
 }
+
+/** 既定は、シナリオ自身のファイルの、通った `set` の手順。差分だけ書く。 */
+function step(extra: Partial<ScenarioStep> = {}): ScenarioStep {
+  return {
+    index: 1,
+    file: 'scenarios/cases.yaml',
+    line: 10,
+    kind: 'set',
+    name: null,
+    text: 'set Engine.engine.throttle = 50',
+    status: 'passed',
+    start_ms: 0,
+    at_ms: 0,
+    end_ms: 0,
+    code: null,
+    message: null,
+    call_stack: null,
+    ...extra,
+  };
+}
+
+/** 別ファイルの雛形から呼ばれ、失敗した行が手順の行と違い、呼び出し元が 2 段ある（ファイル名に括弧）。 */
+const NESTED_FAILED_STEP = step({
+  index: 2,
+  file: 'scenarios/templates/inner.yaml',
+  line: 5,
+  failed_line: 9,
+  kind: 'expect',
+  name: 'check pair',
+  text: 'expect Body.level eq 5; Body.body.speed ge 999',
+  status: 'failed',
+  start_ms: 20,
+  at_ms: 20,
+  end_ms: null,
+  code: 'scenario-failed',
+  message: 'Body.body.speed ge 999 (line 9)',
+  call_stack: [
+    { file: 'scenarios/test (cold).yaml', line: 4, name: 'call outer', params: { target: 999 } },
+    {
+      file: 'scenarios/templates/outer (stage 1).yaml',
+      line: 5,
+      name: 'call inner',
+      params: { min_speed: 999 },
+    },
+  ],
+});
 
 @Component({
   imports: [ScenarioPanel],
@@ -51,14 +97,12 @@ class Host {
 
 describe('ScenarioPanel', () => {
   let fixture: ComponentFixture<Host>;
-  const link = () =>
-    (fixture.nativeElement as HTMLElement).querySelector<HTMLAnchorElement>(
-      '[data-testid="scenario-timeline"]',
-    );
-  const handover = () =>
-    (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>(
-      '[data-testid="scenario-handover"]',
-    );
+  const host = () => fixture.componentInstance;
+  const root = () => fixture.nativeElement as HTMLElement;
+  const tid = <T extends HTMLElement = HTMLElement>(id: string) =>
+    root().querySelector<T>(`[data-testid="${id}"]`);
+  const link = () => tid<HTMLAnchorElement>('scenario-timeline');
+  const handover = () => tid('scenario-handover');
 
   beforeEach(async () => {
     fixture = TestBed.createComponent(Host);
@@ -67,8 +111,8 @@ describe('ScenarioPanel', () => {
 
   it('links the timeline page once the run has left a timeline file, in a new tab with the opener', async () => {
     expect(link()).toBeNull();
-    fixture.componentInstance.scenario.set(scenario({ status: 'failed' }));
-    fixture.componentInstance.timelineUrl.set('api/timeline/3');
+    host().scenario.set(scenario({ status: 'failed' }));
+    host().timelineUrl.set('api/timeline/3');
     await fixture.whenStable();
     const a = link();
     expect(a?.getAttribute('href')).toBe('timeline/?src=%2Fapi%2Ftimeline%2F3&lang=ja');
@@ -87,91 +131,67 @@ describe('ScenarioPanel', () => {
   });
 
   it('auto-expands embedded timeline when initialCursor is provided even for a passed scenario', async () => {
-    fixture.componentInstance.scenario.set(scenario({ status: 'passed' }));
-    fixture.componentInstance.timelineUrl.set('api/timeline/7');
-    fixture.componentInstance.initialCursor.set(40);
+    host().scenario.set(scenario({ status: 'passed' }));
+    host().timelineUrl.set('api/timeline/7');
+    host().initialCursor.set(40);
     await fixture.whenStable();
-
-    const toggle = (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>(
-      '[data-testid="timeline-toggle"]',
-    );
-    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+    expect(tid('timeline-toggle')?.getAttribute('aria-expanded')).toBe('true');
   });
 
   it('shows the handover badge only for an active non-crashed passed handover run', async () => {
     expect(handover()).toBeNull();
 
-    fixture.componentInstance.running.set(true);
-    fixture.componentInstance.paused.set(true);
-    fixture.componentInstance.scenario.set(
-      scenario({ status: 'passed', handedOver: true, overAtMs: 500 }),
-    );
+    host().running.set(true);
+    host().paused.set(true);
+    host().scenario.set(scenario({ status: 'passed', handedOver: true, overAtMs: 500 }));
     await fixture.whenStable();
     expect(handover()?.textContent).toContain('500 ms');
     expect(handover()?.textContent).toContain('一時停止しています');
 
     // Resumed after handover
-    fixture.componentInstance.paused.set(false);
+    host().paused.set(false);
     await fixture.whenStable();
     expect(handover()?.textContent).toContain('500 ms');
     expect(handover()?.textContent).toContain('引き継ぎました');
 
     // Hidden when crashed, ended (running=false), or failed/incomplete/non-handedOver
-    fixture.componentInstance.crashed.set(true);
+    host().crashed.set(true);
     await fixture.whenStable();
     expect(handover()).toBeNull();
 
-    fixture.componentInstance.crashed.set(false);
-    fixture.componentInstance.running.set(false);
+    host().crashed.set(false);
+    host().running.set(false);
     await fixture.whenStable();
     expect(handover()).toBeNull();
 
-    fixture.componentInstance.running.set(true);
+    host().running.set(true);
     for (const bad of [
       { status: 'failed' as const, handedOver: true },
       { status: 'incomplete' as const, handedOver: true },
       { status: 'passed' as const, handedOver: false },
     ]) {
-      fixture.componentInstance.scenario.set(scenario({ ...bad, overAtMs: 500 }));
+      host().scenario.set(scenario({ ...bad, overAtMs: 500 }));
       await fixture.whenStable();
       expect(handover()).toBeNull();
     }
   });
 
   it('renders template file:line provenance, step name, call_stack, case, and skipped state', async () => {
-    fixture.componentInstance.scenario.set(
+    host().scenario.set(
       scenario({
         file: 'scenarios/cases.yaml',
         name: 'load cases',
         case: '定格',
         status: 'failed',
         steps: [
-          {
-            index: 1,
-            file: 'scenarios/cases.yaml',
-            line: 12,
-            kind: 'set',
-            name: null,
-            text: 'set Engine.engine.throttle = 50',
-            status: 'passed',
-            start_ms: 0,
-            at_ms: 0,
-            end_ms: 0,
-            code: null,
-            message: null,
-            call_stack: null,
-          },
-          {
+          step({ line: 12 }),
+          step({
             index: 2,
             file: 'scenarios/templates/check.yaml',
             line: 22,
             kind: 'expect',
             name: '定格: speed check',
-            text: 'expect Engine.engine.speed ge 1700',
             status: 'failed',
-            start_ms: 50,
-            at_ms: 250,
-            end_ms: 250,
             code: 'scenario-failed',
             message: 'too slow',
             call_stack: [
@@ -182,80 +202,76 @@ describe('ScenarioPanel', () => {
                 params: { throttle: 50, label: '定格' },
               },
             ],
-          },
-          {
+          }),
+          step({
             index: 3,
             file: null,
             line: null,
             kind: 'expect',
-            name: null,
-            text: 'expect Engine.engine.turbo le 0.1',
             status: 'skipped',
             start_ms: null,
             at_ms: null,
             end_ms: null,
             code: 'scenario-skipped',
             message: 'absent variable',
-            call_stack: null,
-          },
+          }),
         ],
       }),
     );
     await fixture.whenStable();
 
-    const root = fixture.nativeElement as HTMLElement;
-    const nameSpan = root.querySelector('.file > span:not(.case):not(.variant-badge)');
+    const nameSpan = root().querySelector('.file > span:not(.case):not(.variant-badge)');
     expect(nameSpan?.textContent).toBe('（load cases）');
     expect(nameSpan?.querySelector('span[lang="en"]')?.textContent).toBe('load cases');
-    expect(root.querySelector('[data-testid="scenario-case"]')?.textContent).toContain('定格');
+    expect(tid('scenario-case')?.textContent).toContain('定格');
 
-    const rows = root.querySelectorAll<HTMLTableRowElement>('[data-testid="scenario-step"]');
+    const rows = root().querySelectorAll<HTMLTableRowElement>('[data-testid="scenario-step"]');
     expect(rows.length).toBe(3);
+    const lineOf = (i: number) => rows[i]?.querySelector('.line')?.textContent?.trim();
+    const inRow = (i: number, id: string) => rows[i]?.querySelector(`[data-testid="${id}"]`);
 
     // Same file as root scenario -> line number only, no step name or call stack
-    expect(rows[0]?.querySelector('.line')?.textContent?.trim()).toBe('12');
-    expect(rows[0]?.querySelector('[data-testid="scenario-step-name"]')).toBeNull();
-    expect(rows[0]?.querySelector('[data-testid="scenario-step-call-stack"]')).toBeNull();
+    expect(lineOf(0)).toBe('12');
+    expect(inRow(0, 'scenario-step-name')).toBeNull();
+    expect(inRow(0, 'scenario-step-call-stack')).toBeNull();
 
     // Template file -> file:line, step name, and call_stack summary
-    expect(rows[1]?.querySelector('.line')?.textContent?.trim()).toBe(
-      'scenarios/templates/check.yaml:22',
-    );
-    expect(rows[1]?.querySelector('[data-testid="scenario-step-name"]')?.textContent).toBe(
-      '定格: speed check',
-    );
-    const stackEl = rows[1]?.querySelector<HTMLElement>('[data-testid="scenario-step-call-stack"]');
-    expect(stackEl?.textContent).toContain('scenarios/cases.yaml:31');
-    expect(stackEl?.textContent).toContain('run load check');
-    expect(stackEl?.textContent).toContain('throttle=50');
+    expect(lineOf(1)).toBe('scenarios/templates/check.yaml:22');
+    expect(inRow(1, 'scenario-step-name')?.textContent).toBe('定格: speed check');
+    const stack = inRow(1, 'scenario-step-call-stack')?.textContent;
+    expect(stack).toContain('scenarios/cases.yaml:31');
+    expect(stack).toContain('run load check');
+    expect(stack).toContain('throttle=50');
 
     // Null line -> em-dash, skipped state -> localized label
-    expect(rows[2]?.querySelector('.line')?.textContent?.trim()).toBe('—');
+    expect(lineOf(2)).toBe('—');
     expect(rows[2]?.querySelector('.state')?.textContent).toContain('飛ばした');
   });
 
-  it('renders 500+ steps with long provenance strings and skipped status cleanly', async () => {
+  it('renders every one of 500+ steps, with long provenance strings, and the last one skipped', async () => {
     const longFile = `scenarios/templates/${'nested_'.repeat(20)}step.yaml`;
     const longName = `手順_${'長い名前_'.repeat(20)}`;
-    const steps = Array.from({ length: 520 }, (_, i) => ({
-      index: i + 1,
-      file: i % 2 === 0 ? longFile : 'scenarios/large.yaml',
-      line: i + 10,
-      kind: 'set' as const,
-      name: i === 0 ? longName : `step ${i + 1}`,
-      text: `set Body.level = ${i % 100}`,
-      status: i === 519 ? ('skipped' as const) : ('passed' as const),
-      start_ms: i,
-      at_ms: i,
-      end_ms: i,
-      code: i === 519 ? 'scenario-skipped' : null,
-      message: i === 519 ? 'absent variable' : null,
-      call_stack:
-        i === 0
-          ? [{ file: 'scenarios/large.yaml', line: 5, name: 'call', params: { p: 'x'.repeat(80) } }]
-          : null,
-    }));
-    fixture.componentInstance.scenario.set(
+    const steps = Array.from({ length: 520 }, (_, i) =>
+      step({
+        index: i + 1,
+        file: i % 2 === 0 ? longFile : 'scenarios/large.yaml',
+        line: i + 10,
+        name: i === 0 ? longName : `step ${i + 1}`,
+        status: i === 519 ? 'skipped' : 'passed',
+        call_stack:
+          i === 0
+            ? [
+                {
+                  file: 'scenarios/large.yaml',
+                  line: 5,
+                  name: 'call',
+                  params: { p: 'x'.repeat(80) },
+                },
+              ]
+            : null,
+      }),
+    );
+    host().scenario.set(
       scenario({
         file: 'scenarios/large.yaml',
         name: 'large',
@@ -267,8 +283,7 @@ describe('ScenarioPanel', () => {
     );
     await fixture.whenStable();
 
-    const root = fixture.nativeElement as HTMLElement;
-    const rows = root.querySelectorAll<HTMLTableRowElement>('[data-testid="scenario-step"]');
+    const rows = root().querySelectorAll<HTMLTableRowElement>('[data-testid="scenario-step"]');
     expect(rows.length).toBe(520);
     expect(rows[0]?.querySelector('.line')?.textContent?.trim()).toBe(`${longFile}:10`);
     expect(rows[0]?.querySelector('[data-testid="scenario-step-name"]')?.textContent).toBe(
@@ -278,9 +293,9 @@ describe('ScenarioPanel', () => {
   });
 
   it('auto-expands timeline to failed step, jumps to clicked step, renders params, and emits rerun', async () => {
-    fixture.componentInstance.rerunAllowed.set(true);
-    fixture.componentInstance.timelineUrl.set('api/timeline/9');
-    fixture.componentInstance.scenario.set(
+    host().rerunAllowed.set(true);
+    host().timelineUrl.set('api/timeline/9');
+    host().scenario.set(
       scenario({
         case: '定格',
         params: [
@@ -289,22 +304,8 @@ describe('ScenarioPanel', () => {
         ],
         status: 'failed',
         steps: [
-          {
-            index: 1,
-            file: 'scenarios/cases.yaml',
-            line: 10,
-            kind: 'set',
-            name: null,
-            text: 'set Engine.engine.throttle = 50',
-            status: 'passed',
-            start_ms: 0,
-            at_ms: 0,
-            end_ms: 0,
-            code: null,
-            message: null,
-            call_stack: null,
-          },
-          {
+          step(),
+          step({
             index: 2,
             file: 'scenarios/templates/check.yaml',
             line: 18,
@@ -325,135 +326,82 @@ describe('ScenarioPanel', () => {
                 params: { throttle: 50 },
               },
             ],
-          },
+          }),
         ],
       }),
     );
     await fixture.whenStable();
 
-    const root = fixture.nativeElement as HTMLElement;
-    expect(root.querySelector('[data-testid="scenario-params"]')?.textContent).toContain(
-      'min_speed',
-    );
-    expect(root.querySelector('[data-testid="scenario-params"]')?.textContent).toContain('上書き');
-    const toggle = root.querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!;
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-
-    const details = root.querySelector<HTMLDetailsElement>(
-      '[data-testid="scenario-step-call-stack"]',
-    )!;
-    expect(details.open).toBe(true);
+    expect(tid('scenario-params')?.textContent).toContain('min_speed');
+    expect(tid('scenario-params')?.textContent).toContain('上書き');
+    expect(tid('timeline-toggle')?.getAttribute('aria-expanded')).toBe('true');
+    expect(tid<HTMLDetailsElement>('scenario-step-call-stack')?.open).toBe(true);
 
     // Wait for the lazily imported <vehicle-sil-timeline> element to register and render
     await customElements.whenDefined('vehicle-sil-timeline');
     await vi.waitFor(async () => {
       await fixture.whenStable();
-      expect(root.querySelector('[data-testid="timeline-readout"]')?.textContent).toContain(
-        '選んだ手順: 2',
-      );
+      expect(tid('timeline-readout')?.textContent).toContain('選んだ手順: 2');
     });
 
     // Jump button exists per step and focuses the clicked step
-    const jump1 = root.querySelector<HTMLButtonElement>('[data-testid="scenario-step-jump-1"]')!;
-    jump1.click();
+    tid('scenario-step-jump-1')!.click();
     await fixture.whenStable();
-    expect(root.querySelector('[data-testid="timeline-readout"]')?.textContent).toContain(
-      '選んだ手順: 1',
-    );
+    expect(tid('timeline-readout')?.textContent).toContain('選んだ手順: 1');
 
     // Rerun button emits rerun event
-    root.querySelector<HTMLButtonElement>('[data-testid="scenario-rerun"]')?.click();
-    expect(fixture.componentInstance.reruns).toBe(1);
+    tid('scenario-rerun')?.click();
+    expect(host().reruns).toBe(1);
   });
 
   it('displays distinct failed_line instead of step.line and 2-frame nested call_stack with paren filenames', async () => {
-    fixture.componentInstance.scenario.set(
+    host().scenario.set(
       scenario({
         file: 'scenarios/test (cold).yaml',
         name: 'cold check',
         status: 'failed',
-        steps: [
-          {
-            index: 2,
-            file: 'scenarios/templates/inner.yaml',
-            line: 5,
-            failed_line: 9,
-            kind: 'expect',
-            name: 'check pair',
-            text: 'expect Body.level eq 5; Body.body.speed ge 999',
-            status: 'failed',
-            start_ms: 20,
-            at_ms: 20,
-            end_ms: null,
-            code: 'scenario-failed',
-            message: 'Body.body.speed ge 999 (line 9)',
-            call_stack: [
-              {
-                file: 'scenarios/test (cold).yaml',
-                line: 4,
-                name: 'call outer',
-                params: { target: 999 },
-              },
-              {
-                file: 'scenarios/templates/outer (stage 1).yaml',
-                line: 5,
-                name: 'call inner',
-                params: { min_speed: 999 },
-              },
-            ],
-          },
-        ],
+        steps: [NESTED_FAILED_STEP],
       }),
     );
     await fixture.whenStable();
 
-    const root = fixture.nativeElement as HTMLElement;
-    const row = root.querySelector<HTMLTableRowElement>('[data-testid="scenario-step"]')!;
-    expect(row.querySelector('.line')?.textContent?.trim()).toBe(
+    expect(tid('scenario-step')?.querySelector('.line')?.textContent?.trim()).toBe(
       'scenarios/templates/inner.yaml:9',
     );
-    const stackText =
-      root.querySelector('[data-testid="scenario-step-call-stack"]')?.textContent ?? '';
+    const stackText = tid('scenario-step-call-stack')?.textContent ?? '';
     expect(stackText).toContain('scenarios/test (cold).yaml:4');
     expect(stackText).toContain('scenarios/templates/outer (stage 1).yaml:5');
   });
 
   it('displays variant badge and 1-click failure tail rerun CTA when provided', async () => {
-    const root = fixture.nativeElement as HTMLElement;
-    expect(root.querySelector('[data-testid="scenario-variant"]')).toBeNull();
-    expect(root.querySelector('[data-testid="rerun-with-tail"]')).toBeNull();
+    expect(tid('scenario-variant')).toBeNull();
+    expect(tid('rerun-with-tail')).toBeNull();
 
-    fixture.componentInstance.variant.set('big');
-    fixture.componentInstance.scenario.set(scenario({ status: 'failed' }));
-    fixture.componentInstance.rerunAllowed.set(true);
-    fixture.componentInstance.recordAfterFailRerunMs.set(500);
+    host().variant.set('big');
+    host().scenario.set(scenario({ status: 'failed' }));
+    host().rerunAllowed.set(true);
+    host().recordAfterFailRerunMs.set(500);
     await fixture.whenStable();
 
-    expect(root.querySelector('[data-testid="scenario-variant"]')?.textContent).toContain('big');
-    const tailBtn = root.querySelector<HTMLButtonElement>('[data-testid="rerun-with-tail"]');
-    expect(tailBtn).not.toBeNull();
-    expect(tailBtn?.textContent).toContain('+500 ms');
-    tailBtn?.click();
-    expect(fixture.componentInstance.tailReruns).toEqual([500]);
+    expect(tid('scenario-variant')?.textContent).toContain('big');
+    expect(tid('rerun-with-tail')?.textContent).toContain('+500 ms');
+    tid('rerun-with-tail')!.click();
+    expect(host().tailReruns).toEqual([500]);
 
     // Hidden when scenario passed or rerunAllowed is null
-    fixture.componentInstance.scenario.set(scenario({ status: 'passed' }));
+    host().scenario.set(scenario({ status: 'passed' }));
     await fixture.whenStable();
-    expect(root.querySelector('[data-testid="rerun-with-tail"]')).toBeNull();
+    expect(tid('rerun-with-tail')).toBeNull();
 
-    fixture.componentInstance.scenario.set(scenario({ status: 'failed' }));
-    fixture.componentInstance.rerunAllowed.set(null);
+    host().scenario.set(scenario({ status: 'failed' }));
+    host().rerunAllowed.set(null);
     await fixture.whenStable();
-    expect(root.querySelector('[data-testid="rerun-with-tail"]')).toBeNull();
+    expect(tid('rerun-with-tail')).toBeNull();
   });
 
-  it('keeps scenario table headers on a single line with white-space: nowrap', async () => {
-    const fixture = TestBed.createComponent(Host);
-    await fixture.whenStable();
+  it('keeps scenario table headers on a single line with white-space: nowrap', () => {
     const headers = [
-      ...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLTableCellElement>(
-        '[data-testid="scenario-steps"] th',
-      ),
+      ...root().querySelectorAll<HTMLTableCellElement>('[data-testid="scenario-steps"] th'),
     ];
     expect(headers.length).toBeGreaterThanOrEqual(4);
     for (const th of headers) {
@@ -489,37 +437,7 @@ class ResultHost {
       status: 'failed',
       over_at_ms: 20,
       end_ms: null,
-      steps: [
-        {
-          index: 2,
-          file: 'scenarios/templates/inner.yaml',
-          line: 5,
-          failed_line: 9,
-          kind: 'expect',
-          name: 'check pair',
-          text: 'expect Body.level eq 5; Body.body.speed ge 999',
-          status: 'failed',
-          start_ms: 20,
-          at_ms: 20,
-          end_ms: null,
-          code: 'scenario-failed',
-          message: 'Body.body.speed ge 999 (line 9)',
-          call_stack: [
-            {
-              file: 'scenarios/test (cold).yaml',
-              line: 4,
-              name: 'call outer',
-              params: { target: 999 },
-            },
-            {
-              file: 'scenarios/templates/outer (stage 1).yaml',
-              line: 5,
-              name: 'call inner',
-              params: { min_speed: 999 },
-            },
-          ],
-        },
-      ],
+      steps: [NESTED_FAILED_STEP],
     },
   });
   readonly outcome = signal<FrontResult>({

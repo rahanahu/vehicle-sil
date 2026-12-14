@@ -34,13 +34,6 @@ constexpr Address kTool = 0x90;
 constexpr std::uint32_t kPgn = 0xEF00; ///< PDU1 group to one destination
 constexpr std::uint64_t kAacName = 0x8000'1000'0000'0100u;
 
-NetworkOptions quiet()
-{
-    NetworkOptions options;
-    options.warning = [](std::string_view) {};
-    return options;
-}
-
 NetworkOptions with_timing(const std::function<void(ProtocolTiming&)>& change)
 {
     NetworkOptions options = quiet();

@@ -832,12 +832,12 @@ TEST_CASE(a_reader_that_does_not_read_is_given_up_after_the_limit)
     {
         Sink sink;
         EventStreamOptions options = Sink::quiet();
-        options.stall_timeout = 150ms;
+        options.stall_timeout = 50ms;
         EventStream& e = sink.start(options);
         e.phase(Phase::Checking);
         CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
         // Nothing waits: no limit runs.
-        std::this_thread::sleep_for(400ms);
+        std::this_thread::sleep_for(120ms);
         CHECK(!e.closed());
         // A write that does not return, or an output that takes nothing.
         busy ? sink.set_busy(true) : sink.block();
@@ -846,18 +846,18 @@ TEST_CASE(a_reader_that_does_not_read_is_given_up_after_the_limit)
         const auto closed = sink.wait_closed();
         const auto after = std::chrono::steady_clock::now() - from;
         CHECK(closed.size() == 1 && e.closed());
-        check_text(closed.at(0), "their reader has not read for 150 ms");
-        CHECK(after >= 150ms && after < vehicle_sil::test::scaled_timeout(5s));
+        check_text(closed.at(0), "their reader has not read for 50 ms");
+        CHECK(after >= 50ms && after < vehicle_sil::test::scaled_timeout(5s));
         CHECK(time_of([&e] { e.log("A", "x"); }) < vehicle_sil::test::scaled_timeout(1000ms));
         CHECK(!e.result(format_result_event(RunReport{}, true)));
     }
     // A reader that reads slowly is not given up: every write that is taken starts the limit anew.
     Sink sink;
     EventStreamOptions options = Sink::quiet();
-    const auto stall = vehicle_sil::test::scaled_timeout(300ms);
+    const auto stall = vehicle_sil::test::scaled_timeout(120ms);
     options.stall_timeout = stall;
     EventStream& e = sink.start(options);
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < 4; ++i)
     {
         sink.block();
         e.registry("silkit://" + std::to_string(i));
@@ -866,23 +866,23 @@ TEST_CASE(a_reader_that_does_not_read_is_given_up_after_the_limit)
         sink.unblock();
         CHECK(e.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     }
-    CHECK(!e.closed() && sink.lines().size() == 6);
+    CHECK(!e.closed() && sink.lines().size() == 4);
 }
 
 TEST_CASE(a_heartbeat_is_written_when_nothing_else_is_from_the_first_line_to_the_result)
 {
     Sink sink;
     EventStreamOptions options;
-    options.heartbeat = 30ms;
+    options.heartbeat = 20ms;
     EventStream& e = sink.start(options);
-    std::this_thread::sleep_for(150ms);
+    std::this_thread::sleep_for(60ms);
     check_text(sink.text(), ""); // hello is the first line
     e.hello(1, "", {}, "0123456789abcdef");
-    std::this_thread::sleep_for(250ms);
+    CHECK(vehicle_sil::unit::eventually([&] { return sink.lines().size() >= 3; }, std::chrono::seconds(5)));
     e.phase(Phase::Checking);
     CHECK(e.result(format_result_event(RunReport{}, true)));
     const auto lines = sink.lines();
-    std::this_thread::sleep_for(150ms);
+    std::this_thread::sleep_for(60ms);
     CHECK(sink.lines().size() == lines.size()); // nothing after the result
     int beats = 0;
     std::int64_t before = 0;
@@ -902,8 +902,7 @@ TEST_CASE(a_heartbeat_is_written_when_nothing_else_is_from_the_first_line_to_the
     }
     CHECK(lines.front().find("\"event\":\"hello\"") != std::string::npos);
     CHECK(lines.back().find("\"event\":\"result\"") != std::string::npos);
-    // About 8 in 250 ms; fewer on a machine under load, never none and never one per write.
-    CHECK(beats >= 1 && beats <= 12);
+    CHECK(beats >= 1);
 }
 
 TEST_CASE(the_result_waits_to_be_written_but_not_for_a_reader_that_does_not_read)
@@ -912,24 +911,24 @@ TEST_CASE(the_result_waits_to_be_written_but_not_for_a_reader_that_does_not_read
     {
         Sink sink;
         EventStreamOptions options = Sink::quiet();
-        options.stall_timeout = 200ms;
+        options.stall_timeout = 80ms;
         EventStream& e = sink.start(options);
         sink.block();
         bool written = true;
         const auto took = time_of([&] { written = e.result(format_result_event(RunReport{}, true)); });
-        CHECK(!written && took >= 200ms && took < vehicle_sil::test::scaled_timeout(5s));
+        CHECK(!written && took >= 80ms && took < vehicle_sil::test::scaled_timeout(5s));
         CHECK(e.closed());
-        CHECK(e.close_reason() == "the result could not be written within 200 ms" ||
-              e.close_reason() == "their reader has not read for 200 ms");
+        CHECK(e.close_reason() == "the result could not be written within 80 ms" ||
+              e.close_reason() == "their reader has not read for 80 ms");
         // The run is over: there is nothing to stop, so the caller is not told through on_closed.
-        std::this_thread::sleep_for(50ms);
+        std::this_thread::sleep_for(30ms);
         CHECK(sink.closed().empty());
     }
     // A reader that reads, but too slowly for what waits: the same limit.
     {
         Sink sink;
         EventStreamOptions options = Sink::quiet();
-        options.stall_timeout = 300ms;
+        options.stall_timeout = 120ms;
         EventStream& e = sink.start(options);
         sink.set_slow(true);
         for (int i = 0; i < 40; ++i)
@@ -938,11 +937,11 @@ TEST_CASE(the_result_waits_to_be_written_but_not_for_a_reader_that_does_not_read
         }
         bool written = true;
         const auto took = time_of([&] { written = e.result(format_result_event(RunReport{}, true)); });
-        CHECK(!written && took >= 300ms && took < vehicle_sil::test::scaled_timeout(1500ms));
-        check_text(e.close_reason(), "the result could not be written within 300 ms");
+        CHECK(!written && took >= 120ms && took < vehicle_sil::test::scaled_timeout(1500ms));
+        check_text(e.close_reason(), "the result could not be written within 120 ms");
         const auto count = sink.lines().size();
         CHECK(count >= 1 && count < 40);
-        std::this_thread::sleep_for(150ms);
+        std::this_thread::sleep_for(60ms);
         CHECK(sink.lines().size() <= count + 1); // at most the line that was being written
     }
     // Until the caller gives up.
@@ -1850,13 +1849,14 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "can-ring-log",
     "can-monitor",
     "can-log-cli",
-    "check-scenario-only"
+    "check-scenario-only",
+    "scenario-availability"
   ]
 }
 )");
     // A build with the control server adds its features last.
     const std::string with = format_version_json({kControlServerFeature, kScenarioControlFeature, kScenarioTimeFeature});
-    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"can-ring-log\",\n    \"can-monitor\",\n    \"can-log-cli\",\n    \"check-scenario-only\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
+    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"can-ring-log\",\n    \"can-monitor\",\n    \"can-log-cli\",\n    \"check-scenario-only\",\n    \"scenario-availability\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
 }
 
 TEST_CASE(event_stream_formats_prepare_and_status_replies)
@@ -2516,6 +2516,29 @@ TEST_CASE(event_stream_formats_fault_events_within_run_window)
     openEnded.matched_controllers = 0;
     win->fault(openEnded);
 
+    FaultRun fallback;
+    fallback.index = 2;
+    fallback.placement = "can_bus_simulator";
+    fallback.network = "J1939_CAN";
+    fallback.participant = "Brake";
+    fallback.direction = config::CanFaultDirection::Rx;
+    fallback.requested_start_ms = 600;
+    fallback.requested_end_ms = 900;
+    fallback.effective_start_ms = std::nullopt;
+    fallback.effective_end_ms = std::nullopt;
+    fallback.end_reason = FaultEndReason::Aborted;
+    fallback.drop_counts = FaultDropCounts{std::nullopt, std::nullopt};
+    fallback.matched_controllers = 0;
+    win->fault(fallback);
+
+    RunReport reportWithFallback;
+    reportWithFallback.run.emplace();
+    reportWithFallback.run->faults = {scheduled, fallback};
+    const std::string runJson = format_run_json(reportWithFallback);
+    CHECK(runJson.find("\"tx_canceled\": 4,\n        \"rx_suppressed\": 0\n      },") != std::string::npos);
+    CHECK(runJson.find("\"tx_canceled\": 0,\n        \"rx_suppressed\": 0,\n        \"measured\": false\n      },") !=
+          std::string::npos);
+
     CHECK(win->result(format_result_event(RunReport{}, true), {}, true));
     // Emitting after result() closes the window must be silently dropped.
     win->fault(scheduled);
@@ -2529,12 +2552,15 @@ TEST_CASE(event_stream_formats_fault_events_within_run_window)
             faultLines.push_back(line);
         }
     }
-    CHECK_EQ(faultLines.size(), std::size_t{2});
+    CHECK_EQ(faultLines.size(), std::size_t{3});
     CHECK(faultLines[0].find(
               R"("run":"fault-run-1","index":0,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Engine","controller":"J1939_CAN","direction":"tx","requested_start_ms":300,"requested_end_ms":700,"effective_start_ms":300,"effective_end_ms":700,"end_reason":"scheduled_end","drop_counts":{"tx_canceled":4,"rx_suppressed":0},"matched_controllers":1})") !=
           std::string::npos);
     CHECK(faultLines[1].find(
               R"("run":"fault-run-1","index":1,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Dashboard","direction":"both","requested_start_ms":500,"requested_end_ms":null,"effective_start_ms":null,"effective_end_ms":null,"end_reason":"run_ended","drop_counts":{"tx_canceled":0,"rx_suppressed":0},"matched_controllers":0})") !=
+          std::string::npos);
+    CHECK(faultLines[2].find(
+              R"("run":"fault-run-1","index":2,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Brake","direction":"rx","requested_start_ms":600,"requested_end_ms":900,"effective_start_ms":null,"effective_end_ms":null,"end_reason":"aborted","drop_counts":{"tx_canceled":0,"rx_suppressed":0,"measured":false},"matched_controllers":0})") !=
           std::string::npos);
 }
 

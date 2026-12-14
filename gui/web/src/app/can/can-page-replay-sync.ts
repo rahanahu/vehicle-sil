@@ -13,6 +13,12 @@ import { ActivatedRoute, Router } from '@angular/router';
 import { CanFrame, CanJ1939MessageItem, CanQueryState } from '@vehicle-sil/gui-client';
 import { EMPTY, Subject, map, switchMap, takeUntil } from 'rxjs';
 import {
+  TimelineCompareStore,
+  TimelineSourceToken,
+  isLocalTimelineSlot,
+  normalizeTimelineSourceToken,
+} from '../core/timeline-compare-store';
+import {
   CanSelection,
   CanTraceStreamMode,
   CanViewKind,
@@ -22,12 +28,15 @@ import {
 } from './can-page-helpers';
 import { CanPageQuerySyncController } from './can-page-query-sync';
 import {
+  CanCompareRole,
   CanReplayFault,
   CanReplayLoadResult,
   CanReplayLoader,
   CanReplayModel,
   CanReplayRawFetchResult,
+  extractTimelineRunId,
   normalizeTimelineApiPath,
+  parseCanCompareRole,
   parseCanModeParam,
   parseCanReplayTimeline,
   parseCanViewParam,
@@ -39,6 +48,8 @@ import { CanTraceScrollController } from './can-trace-scroll';
 export interface CanPageReplaySyncDeps {
   readonly destroyRef: DestroyRef;
   readonly replayLoader: CanReplayLoader;
+  readonly compareStore: TimelineCompareStore;
+  readonly sessionTimelineUrl: Signal<string | null>;
   readonly route: ActivatedRoute | null;
   readonly router: Router | null;
   readonly viewKind: WritableSignal<CanViewKind>;
@@ -73,6 +84,7 @@ export class CanPageReplaySyncController {
   private fileLoadSeq = 0;
   private focusAppliedKey: string | null = null;
   private focusRetiredRequestKey: string | null = null;
+  private focusAutoSelected = false;
   private probingReplayVersion: number | null = null;
   private runtime: CanPageReplaySyncRuntime | null = null;
 
@@ -83,6 +95,38 @@ export class CanPageReplaySyncController {
   readonly replayLoading = signal(false);
   readonly replayError = signal<string | null>(null);
   readonly replayVersion = signal(0);
+
+  /** URL クエリから厳格検証された現在リプレイ対象・比較相手・ロール。 */
+  readonly activeTimelineToken = signal<TimelineSourceToken | null>(null);
+  readonly comparePeerToken = signal<TimelineSourceToken | null>(null);
+  readonly compareRole = signal<CanCompareRole | null>(null);
+  readonly isCompareReplay = computed(
+    () => this.activeTimelineToken() !== null && this.comparePeerToken() !== null,
+  );
+  readonly activeCompareRole = computed<CanCompareRole>(() => this.compareRole() ?? 'after');
+  readonly compareAfterToken = computed<TimelineSourceToken | null>(() => {
+    if (!this.isCompareReplay()) return null;
+    return this.activeCompareRole() === 'before'
+      ? this.comparePeerToken()
+      : this.activeTimelineToken();
+  });
+  readonly compareBeforeToken = computed<TimelineSourceToken | null>(() => {
+    if (!this.isCompareReplay()) return null;
+    return this.activeCompareRole() === 'before'
+      ? this.activeTimelineToken()
+      : this.comparePeerToken();
+  });
+  readonly compareAfterLabel = computed(() => this.formatSlotLabel(this.compareAfterToken()));
+  readonly compareBeforeLabel = computed(() => this.formatSlotLabel(this.compareBeforeToken()));
+  readonly compareReloadNotice = signal<string | null>(null);
+  readonly canReturnToTimeline = computed(() => {
+    const token = this.activeTimelineToken();
+    if (token === null) return false;
+    if (isLocalTimelineSlot(token)) {
+      return this.deps.compareStore.getLocal(token) !== null;
+    }
+    return true;
+  });
 
   /** サーバー上の `.canlog` 経由でリプレイ中の実行 ID（ローカルファイル／フォールバック時は null）。 */
   readonly serverReplayRunId = signal<string | null>(null);
@@ -130,7 +174,7 @@ export class CanPageReplaySyncController {
       );
     }
 
-    // クエリ引数（?timeline=&at=&view=&mode=）からリプレイ表示・フォーカス・表示モードを復元する
+    // クエリ引数（?timeline=&compare=&compareRole=&at=&view=&mode=）からリプレイ表示・比較・フォーカス・表示モードを復元する
     this.deps.route?.queryParamMap
       .pipe(
         takeUntilDestroyed(this.deps.destroyRef),
@@ -142,6 +186,7 @@ export class CanPageReplaySyncController {
             this.deps.mode.set(modeParam);
             this.clearIncompatibleSelectionForMode(modeParam);
           }
+          const prevAt = untracked(() => this.focusAtMs());
           const nextAt = parseFiniteNonNegativeMs(params.get('at'));
           this.focusAtMs.set(nextAt);
           if (nextAt !== null) this.focusRequestSeq.update((v) => v + 1);
@@ -149,15 +194,119 @@ export class CanPageReplaySyncController {
 
           const rawTimeline = params.get('timeline');
           if (rawTimeline === null) {
+            this.activeTimelineToken.set(null);
+            this.comparePeerToken.set(null);
+            this.compareRole.set(null);
             if (this.replaySourceKind() === 'url') {
               this.clearReplayState();
             }
             return EMPTY;
           }
 
-          const normalized = normalizeTimelineApiPath(rawTimeline);
+          let activeToken = normalizeTimelineSourceToken(rawTimeline);
+          if (activeToken === null) {
+            this.activeTimelineToken.set(null);
+            this.comparePeerToken.set(null);
+            this.compareRole.set(null);
+            this.resetQueryForReplayTransition();
+            this.replaySourceKind.set('url');
+            this.replayModel.set(null);
+            this.replayLoading.set(false);
+            this.replayError.set(
+              replayErrorText({ ok: false, code: 'invalid-url', detail: rawTimeline }),
+            );
+            this.replayVersion.update((v) => v + 1);
+            this.focusAppliedKey = null;
+            this.focusRetiredRequestKey = null;
+            rt.traceScroll.clearScrollIntent();
+            return EMPTY;
+          }
+
+          let peerToken = normalizeTimelineSourceToken(params.get('compare'));
+          const activeLocalMissing =
+            isLocalTimelineSlot(activeToken) &&
+            this.deps.compareStore.getLocalCanReplay(activeToken) === null;
+          const peerLocalMissing =
+            peerToken !== null &&
+            isLocalTimelineSlot(peerToken) &&
+            this.deps.compareStore.getLocalCanReplay(peerToken) === null;
+
+          if (activeLocalMissing) {
+            this.compareReloadNotice.set(
+              $localize`:@@canCompareLocalReloadNotice:ローカルのタイムラインファイルは再読み込み後に保持されないため、実行画面から比較するファイルをもう一度選択してください。`,
+            );
+            if (peerToken !== null && !peerLocalMissing) {
+              activeToken = peerToken;
+              peerToken = null;
+              void this.deps.router?.navigate(['/can'], {
+                queryParams: { timeline: activeToken, compare: null, compareRole: null },
+                queryParamsHandling: 'merge',
+                replaceUrl: true,
+              });
+            } else {
+              this.clearReplayState();
+              void this.deps.router?.navigate(['/can'], {
+                queryParams: { timeline: null, compare: null, compareRole: null, at: null },
+                queryParamsHandling: 'merge',
+                replaceUrl: true,
+              });
+              return EMPTY;
+            }
+          } else if (peerLocalMissing) {
+            this.compareReloadNotice.set(
+              $localize`:@@canCompareLocalReloadNotice:ローカルのタイムラインファイルは再読み込み後に保持されないため、実行画面から比較するファイルをもう一度選択してください。`,
+            );
+            peerToken = null;
+            void this.deps.router?.navigate(['/can'], {
+              queryParams: { compare: null, compareRole: null },
+              queryParamsHandling: 'merge',
+              replaceUrl: true,
+            });
+          }
+
+          const parsedRole = parseCanCompareRole(params.get('compareRole'));
+          this.activeTimelineToken.set(activeToken);
+          this.comparePeerToken.set(peerToken);
+          this.compareRole.set(peerToken !== null ? (parsedRole ?? 'after') : null);
+
+          if (isLocalTimelineSlot(activeToken)) {
+            const localModel = this.deps.compareStore.getLocalCanReplay(activeToken);
+            if (!localModel) {
+              this.clearReplayState();
+              return EMPTY;
+            }
+            if (
+              this.replaySourceKind() === 'url' &&
+              this.replayModel() === localModel &&
+              !this.replayLoading() &&
+              this.replayError() === null
+            ) {
+              this.focusAppliedKey = null;
+              this.focusRetiredRequestKey = null;
+              if (this.focusAutoSelected || nextAt !== prevAt) {
+                rt.selection.set(null);
+                rt.querySync.clearJ1939Detail();
+              }
+              this.focusAutoSelected = false;
+              if (nextAt !== null) rt.traceScroll.requestFocusTimeScroll();
+              else rt.traceScroll.clearScrollIntent();
+              return EMPTY;
+            }
+            this.resetQueryForReplayTransition();
+            this.replaySourceKind.set('url');
+            this.replayLoading.set(false);
+            this.replayError.set(null);
+            this.replayModel.set(localModel);
+            this.replayVersion.update((v) => v + 1);
+            this.focusAppliedKey = null;
+            this.focusRetiredRequestKey = null;
+            if (nextAt !== null) rt.traceScroll.requestFocusTimeScroll();
+            else rt.traceScroll.clearScrollIntent();
+            return EMPTY;
+          }
+
+          const normalized = activeToken;
           if (
-            normalized !== null &&
             this.replaySourceKind() === 'url' &&
             this.replayModel()?.sourceUrl === normalized &&
             !this.replayLoading() &&
@@ -165,6 +314,11 @@ export class CanPageReplaySyncController {
           ) {
             this.focusAppliedKey = null;
             this.focusRetiredRequestKey = null;
+            if (this.focusAutoSelected || nextAt !== prevAt) {
+              rt.selection.set(null);
+              rt.querySync.clearJ1939Detail();
+            }
+            this.focusAutoSelected = false;
             if (nextAt !== null) rt.traceScroll.requestFocusTimeScroll();
             else rt.traceScroll.clearScrollIntent();
             if (this.isServerReplay()) {
@@ -198,19 +352,20 @@ export class CanPageReplaySyncController {
           this.focusRetiredRequestKey = null;
           if (nextAt !== null) rt.traceScroll.requestFocusTimeScroll();
           else rt.traceScroll.clearScrollIntent();
-          return this.deps.replayLoader.fetchRawFromUrl(rawTimeline).pipe(
+          return this.deps.replayLoader.fetchRawFromUrl(normalized).pipe(
             takeUntil(this.cancelUrlLoad$),
-            map((raw) => ({ raw, version })),
+            map((raw) => ({ raw, version, token: normalized })),
           );
         }),
       )
-      .subscribe(({ raw, version }) => {
-        this.handleRawUrlReplay(raw, version);
+      .subscribe(({ raw, version, token }) => {
+        this.handleRawUrlReplay(raw, version, token);
       });
 
-    // リプレイ時に ?at=<ms> が指定されている場合、最寄りフレーム／J1939 メッセージが描画範囲に入るよう拡張し自動選択する
+    // リプレイ時に ?at=<ms> が指定されている場合、Trace ビューでのみ最寄りフレーム／J1939 メッセージが描画範囲に入るよう拡張し自動選択する
     effect(() => {
       if (!this.isReplay()) return;
+      if (this.deps.viewKind() !== 'trace') return;
       if (rt.traceScroll.hasPendingRawJump()) return;
       const atMs = this.focusAtMs();
       const model = this.replayModel();
@@ -225,7 +380,8 @@ export class CanPageReplaySyncController {
         const match = rt.focusJ1939Match();
         if (!match) {
           const sel = untracked(() => rt.selection());
-          if (sel?.kind === 'trace-frame') {
+          if (sel?.kind === 'trace-frame' || (this.focusAutoSelected && sel !== null)) {
+            this.focusAutoSelected = false;
             rt.selection.set(null);
             rt.querySync.clearJ1939Detail();
             if (!focusRetired) {
@@ -238,6 +394,7 @@ export class CanPageReplaySyncController {
         const key = this.buildFocusKey('j1939', currentMode, atMs, reqSeq);
         if (this.focusAppliedKey !== key) {
           this.focusAppliedKey = key;
+          this.focusAutoSelected = true;
           untracked(() => rt.selectJ1939Message(msgs[match.primaryIndex], { fromFocus: true }));
           rt.traceScroll.requestFocusTimeScroll();
         }
@@ -247,14 +404,16 @@ export class CanPageReplaySyncController {
       const filtered = rt.filteredFrames();
       const match = rt.focusMatch();
       if (!match) {
-        if (currentMode === 'j1939') {
-          const sel = untracked(() => rt.selection());
-          if (sel?.kind === 'trace-frame' && !sel.frame.extended) {
-            rt.selection.set(null);
-            rt.querySync.clearJ1939Detail();
-            if (!focusRetired) {
-              this.focusAppliedKey = null;
-            }
+        const sel = untracked(() => rt.selection());
+        if (
+          (this.focusAutoSelected && sel !== null) ||
+          (currentMode === 'j1939' && sel?.kind === 'trace-frame' && !sel.frame.extended)
+        ) {
+          this.focusAutoSelected = false;
+          rt.selection.set(null);
+          rt.querySync.clearJ1939Detail();
+          if (!focusRetired) {
+            this.focusAppliedKey = null;
           }
         }
         return;
@@ -268,6 +427,7 @@ export class CanPageReplaySyncController {
           rt.renderWindow.set(needed);
         }
         this.focusAppliedKey = key;
+        this.focusAutoSelected = true;
         rt.querySync.clearJ1939Detail();
         rt.selection.set({ kind: 'trace-frame', frame: filtered[match.primaryIndex] });
         rt.traceScroll.requestFocusTimeScroll();
@@ -283,6 +443,10 @@ export class CanPageReplaySyncController {
 
     this.cancelUrlLoad$.next();
     this.resetQueryForReplayTransition();
+    this.activeTimelineToken.set(null);
+    this.comparePeerToken.set(null);
+    this.compareRole.set(null);
+    this.compareReloadNotice.set(null);
     const seq = ++this.fileLoadSeq;
     this.replaySourceKind.set('file');
     this.replayModel.set(null);
@@ -292,11 +456,27 @@ export class CanPageReplaySyncController {
     this.replayVersion.update((v) => v + 1);
     this.focusAppliedKey = null;
     this.focusRetiredRequestKey = null;
+    this.focusAutoSelected = false;
     this.runtime?.traceScroll.clearScrollIntent();
 
-    if (this.deps.route?.snapshot.queryParamMap.has('timeline')) {
+    const qpm = this.deps.route?.snapshot.queryParamMap;
+    if (
+      qpm?.has('timeline') ||
+      qpm?.has('compare') ||
+      qpm?.has('compareRole') ||
+      qpm?.has('at') ||
+      qpm?.has('mode') ||
+      qpm?.has('view')
+    ) {
       void this.deps.router?.navigate(['/can'], {
-        queryParams: { timeline: null, at: null },
+        queryParams: {
+          timeline: null,
+          compare: null,
+          compareRole: null,
+          at: null,
+          mode: null,
+          view: null,
+        },
         queryParamsHandling: 'merge',
         replaceUrl: true,
       });
@@ -310,12 +490,76 @@ export class CanPageReplaySyncController {
   returnToLive(): void {
     this.cancelUrlLoad$.next();
     this.fileLoadSeq += 1;
+    this.compareReloadNotice.set(null);
     this.clearReplayState();
     void this.deps.router?.navigate(['/can'], {
-      queryParams: { timeline: null, at: null },
+      queryParams: {
+        timeline: null,
+        compare: null,
+        compareRole: null,
+        at: null,
+        mode: null,
+        view: null,
+      },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
+  }
+
+  dismissReloadNotice(): void {
+    this.compareReloadNotice.set(null);
+  }
+
+  /**
+   * Before ⇄ After 切替やリプレイバーからの `/` 復帰で引き継ぐ仮想時刻（ms）を算出する。
+   * - `Latest` ビューでは、Run 終端時刻や近傍フレームへのドリフトを避けるため `focusAtMs() ?? replayCursorAtMs()` を優先する。
+   * - `Trace` ビューで `?at=` 自動選択のまま未操作のときは `focusAtMs()` を優先し、比較切替のたびに時刻がドリフトするのを防ぐ。
+   * - 利用者が手動で別の行を選択したときは `selectedAt` を引き継ぐ。
+   */
+  computeCarryAtMs(): number | null {
+    const view = untracked(() => this.deps.viewKind());
+    const sel = this.runtime ? untracked(() => this.runtime!.selection()) : null;
+    let rawAt: number | null;
+    if (view === 'latest') {
+      rawAt = untracked(() => this.focusAtMs()) ?? untracked(() => this.replayCursorAtMs());
+    } else {
+      const selectedAt =
+        sel === null ? null : sel.kind === 'j1939-message' ? sel.message.at_ms : sel.frame.atMs;
+      rawAt = this.focusAutoSelected
+        ? (untracked(() => this.focusAtMs()) ??
+          selectedAt ??
+          untracked(() => this.replayCursorAtMs()))
+        : (selectedAt ??
+          untracked(() => this.replayCursorAtMs()) ??
+          untracked(() => this.focusAtMs()));
+    }
+    return rawAt !== null && Number.isFinite(rawAt) && rawAt >= 0 ? rawAt : null;
+  }
+
+  /**
+   * 比較リプレイで Before ⇄ After を切り替える。
+   * 現在の `mode`・`view` を明示付与し、フィルタ・Codec キャッシュと引き継ぎ時刻を保持する。
+   */
+  switchCompareSide(targetRole?: CanCompareRole): void {
+    const active = untracked(() => this.activeTimelineToken());
+    const peer = untracked(() => this.comparePeerToken());
+    if (!active || !peer) return;
+    const currentRole: CanCompareRole = untracked(() => this.compareRole()) ?? 'after';
+    if (targetRole !== undefined && targetRole === currentRole) return;
+    const flipped: CanCompareRole = currentRole === 'after' ? 'before' : 'after';
+    const carryAt = this.computeCarryAtMs();
+    this.compareReloadNotice.set(null);
+    const queryParams: Record<string, string | number> = {
+      timeline: peer,
+      compare: active,
+      compareRole: flipped,
+      mode: untracked(() => this.deps.mode()),
+      view: untracked(() => this.deps.viewKind()),
+    };
+    if (carryAt !== null) {
+      queryParams['at'] = carryAt;
+    }
+    void this.deps.router?.navigate(['/can'], { queryParams });
   }
 
   focusAtFailure(): void {
@@ -327,38 +571,85 @@ export class CanPageReplaySyncController {
     this.focusReplayAt(fault.effectiveStartMs ?? fault.requestedStartMs);
   }
 
+  /**
+   * リプレイバーおよびインスペクターから SPA 内の `/`（タイムライン比較またはピン留め／ライブ）へ戻る。
+   * `atMs === null` でも動作し、`compareRole` に応じて After（主）× Before（基準）を反転させずに復元する。
+   */
+  returnToTimeline(atMs: number | null): void {
+    const validAt = atMs !== null && Number.isFinite(atMs) && atMs >= 0 ? atMs : null;
+    const active = untracked(() => this.activeTimelineToken());
+    const peer = untracked(() => this.comparePeerToken());
+    if (active !== null && peer !== null) {
+      const role: CanCompareRole = untracked(() => this.compareRole()) ?? 'after';
+      const afterParam = role === 'before' ? peer : active;
+      const beforeParam = role === 'before' ? active : peer;
+      const queryParams: Record<string, string | number> = {
+        timeline: afterParam,
+        compare: beforeParam,
+      };
+      if (validAt !== null) queryParams['at'] = validAt;
+      void this.deps.router?.navigate(['/'], { queryParams });
+      return;
+    }
+    if (active !== null) {
+      const sessionUrl = normalizeTimelineApiPath(untracked(() => this.deps.sessionTimelineUrl()));
+      if (sessionUrl !== null && active === sessionUrl) {
+        const queryParams: Record<string, number> = {};
+        if (validAt !== null) queryParams['at'] = validAt;
+        void this.deps.router?.navigate(['/'], { queryParams });
+        return;
+      }
+      const queryParams: Record<string, string | number> = { timeline: active };
+      if (validAt !== null) queryParams['at'] = validAt;
+      void this.deps.router?.navigate(['/'], { queryParams });
+      return;
+    }
+    if (validAt === null) return;
+    void this.deps.router?.navigate(['/'], { queryParams: { at: validAt } });
+  }
+
   openTimelineAt(atMs: number | null): void {
     if (atMs === null || !Number.isFinite(atMs) || atMs < 0) return;
-    void this.deps.router?.navigate(['/'], { queryParams: { at: atMs } });
+    this.returnToTimeline(atMs);
+  }
+
+  isFocusAutoSelected(): boolean {
+    return this.focusAutoSelected;
   }
 
   retireCurrentFocus(): void {
+    this.focusAutoSelected = false;
     const focusAt = untracked(() => this.focusAtMs());
     if (focusAt === null) return;
     const reqSeq = untracked(() => this.focusRequestSeq());
     this.focusRetiredRequestKey = this.buildFocusRequestKey(focusAt, reqSeq);
   }
 
+  focusAtTime(atMs: number): void {
+    this.focusReplayAt(atMs);
+  }
+
   clearIncompatibleSelectionForMode(nextMode: CanTraceMode): void {
-    if (nextMode !== 'j1939') return;
     const rt = this.runtime;
     if (!rt) return;
     const sel = untracked(() => rt.selection());
+    if (sel === null) return;
+    const incompatible =
+      nextMode === 'j1939'
+        ? (sel.kind === 'trace-frame' && (rt.useReconstructedJ1939() || !sel.frame.extended)) ||
+          (sel.kind === 'latest-row' && (rt.useReconstructedJ1939() || !sel.frame.extended))
+        : sel.kind === 'j1939-message';
+    if (!incompatible) return;
+    this.focusAutoSelected = false;
+    rt.selection.set(null);
+    rt.querySync.clearJ1939Detail();
+    const focusAt = untracked(() => this.focusAtMs());
+    const reqSeq = untracked(() => this.focusRequestSeq());
     if (
-      sel !== null &&
-      (sel.kind === 'trace-frame' || sel.kind === 'latest-row') &&
-      !sel.frame.extended
+      focusAt !== null &&
+      this.focusRetiredRequestKey !== this.buildFocusRequestKey(focusAt, reqSeq)
     ) {
-      rt.selection.set(null);
-      rt.querySync.clearJ1939Detail();
-      const focusAt = untracked(() => this.focusAtMs());
-      const reqSeq = untracked(() => this.focusRequestSeq());
-      if (
-        focusAt !== null &&
-        this.focusRetiredRequestKey !== this.buildFocusRequestKey(focusAt, reqSeq)
-      ) {
-        this.focusAppliedKey = null;
-      }
+      this.focusAppliedKey = null;
     }
   }
 
@@ -391,6 +682,9 @@ export class CanPageReplaySyncController {
     this.deps.viewKind.set('trace');
     this.focusAppliedKey = null;
     this.focusRetiredRequestKey = null;
+    this.focusAutoSelected = false;
+    rt?.selection.set(null);
+    rt?.querySync.clearJ1939Detail();
     rt?.traceScroll.requestFocusTimeScroll();
     this.focusAtMs.set(atMs);
     this.focusRequestSeq.update((v) => v + 1);
@@ -423,9 +717,23 @@ export class CanPageReplaySyncController {
     );
   }
 
-  private handleRawUrlReplay(raw: CanReplayRawFetchResult, version: number): void {
+  private handleRawUrlReplay(
+    raw: CanReplayRawFetchResult,
+    version: number,
+    token: TimelineSourceToken,
+  ): void {
     if (this.replayVersion() !== version || this.replaySourceKind() !== 'url') return;
     if (!raw.ok) {
+      if (raw.code === 'http-error' && raw.status === 404) {
+        const cachedDoc = this.deps.compareStore.getCachedServer(token);
+        if (cachedDoc !== null) {
+          this.applyReplayLoadResult(
+            parseCanReplayTimeline(cachedDoc, { label: token, sourceUrl: token }),
+            'url',
+          );
+          return;
+        }
+      }
       this.applyReplayLoadResult(raw, 'url');
       return;
     }
@@ -517,6 +825,7 @@ export class CanPageReplaySyncController {
 
   private resetQueryForReplayTransition(): void {
     this.probingReplayVersion = null;
+    this.focusAutoSelected = false;
     this.runtime?.querySync.resetQueryTimersAndKeys();
     this.serverReplayRunId.set(null);
     this.runtime?.querySync.clearRun();
@@ -538,6 +847,9 @@ export class CanPageReplaySyncController {
   private clearReplayState(): void {
     this.replayVersion.update((v) => v + 1);
     this.resetQueryForReplayTransition();
+    this.activeTimelineToken.set(null);
+    this.comparePeerToken.set(null);
+    this.compareRole.set(null);
     this.replaySourceKind.set(null);
     this.replayModel.set(null);
     this.replayError.set(null);
@@ -545,6 +857,36 @@ export class CanPageReplaySyncController {
     this.focusAtMs.set(null);
     this.focusAppliedKey = null;
     this.focusRetiredRequestKey = null;
+    this.focusAutoSelected = false;
     this.runtime?.traceScroll.clearScrollIntent();
+  }
+
+  private formatSlotLabel(token: TimelineSourceToken | null): string {
+    if (token === null) return '';
+    if (isLocalTimelineSlot(token)) {
+      const local = this.deps.compareStore.getLocal(token);
+      if (local) return local.fileName;
+      if (token === this.activeTimelineToken()) {
+        return this.replayModel()?.title ?? token;
+      }
+      return token;
+    }
+    const retained = this.deps.compareStore.retainedTimelines();
+    const match = retained.find((item) => item.timeline_url === token);
+    if (match) {
+      const name = match.scenario_name ?? match.scenario ?? match.file;
+      return `${name} (#${match.run_id})`;
+    }
+    const runId = extractTimelineRunId(token);
+    if (token === this.activeTimelineToken()) {
+      const title = this.replayModel()?.title;
+      if (title) {
+        return runId && !title.includes(runId) ? `${title} (#${runId})` : title;
+      }
+    }
+    const cachedDoc = this.deps.compareStore.getCachedServer(token);
+    const docName = cachedDoc?.scenario?.name ?? cachedDoc?.scenario?.file ?? cachedDoc?.file;
+    if (docName && runId) return `${docName} (#${runId})`;
+    return runId ? `#${runId}` : token;
   }
 }

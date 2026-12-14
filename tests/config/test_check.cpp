@@ -34,6 +34,8 @@ using namespace vehicle_sil::config::test::check_setup;
 
 TEST_CASE(reads_what_to_json_writes)
 {
+    control::VariableInfo reporting = variable("y");
+    reporting.reports_availability = true;
     EcuDescription d{"Engine \xC3\xA9", 10ms,
                      {on_j1939("J1939_CAN", {node(0x00, kEngineName), node(j1939::kNullAddress, kEngineName | kArbitraryBit), node(0x28)}),
                       NetworkDescription{"J1939_CAN", NetworkUse::Raw, {}},
@@ -41,10 +43,12 @@ TEST_CASE(reads_what_to_json_writes)
                       NetworkDescription{"Seat", NetworkUse::LinSlave, {}},
                       NetworkDescription{"Eth", NetworkUse::Ethernet, {}, eth::MacAddress{{0x02, 0, 0, 0, 0, 0x01}}},
                       NetworkDescription{"Eth2", NetworkUse::Ethernet, {}}},
-                     {variable("x")}};
+                     {variable("x"), reporting}};
     const ReportedEcu read = read_description(to_json(d));
     CHECK(read.description == d);
     CHECK(read.variables_reported);
+    CHECK(!read.description.variables[0].reports_availability && !read.description.variables[0].availability.has_value());
+    CHECK(read.description.variables[1].reports_availability && !read.description.variables[1].availability.has_value());
     CHECK(read.vehicle_sil_version == version());
     // Real time: no step.
     d.step.reset();
@@ -148,6 +152,18 @@ TEST_CASE(refuses_what_is_not_a_description)
     CHECK(!none.description.variables[0].initial);
     check_text(refused(vars + "[" + var + R"("initial": true, "items": []}]})"),
                "variables[0].initial is not a number or null");
+    // "reports_availability": optional boolean; sets reports_availability only (availability stays empty).
+    const ReportedEcu reports_true = read_description(vars + "[" + var + R"("items": [], "reports_availability": true}]})");
+    CHECK(reports_true.description.variables[0].reports_availability);
+    CHECK(!reports_true.description.variables[0].availability.has_value());
+    const ReportedEcu reports_false = read_description(vars + "[" + var + R"("items": [], "reports_availability": false}]})");
+    CHECK(!reports_false.description.variables[0].reports_availability);
+    CHECK(!reports_false.description.variables[0].availability.has_value());
+    for (const std::string bad : {R"("true")", "1", "null"})
+    {
+        check_text(refused(vars + "[" + var + R"("items": [], "reports_availability": )" + bad + "}]}"),
+                   "variables[0].reports_availability is not true or false");
+    }
 }
 
 // --- what a run of --describe means ---------------------------------------------------------

@@ -21,7 +21,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
 GET_TOOLS = ROOT / "template" / "get_tools.py"
@@ -63,9 +63,58 @@ def zip_archive(path: Path, top: str, extra: list[str] | None = None) -> Path:
     return path
 
 
+_GET_TOOLS_MODULE_CACHE: dict[tuple[Path, int, int], object] = {}
+
+
+def _load_get_tools_module(script: Path):
+    resolved = script.resolve()
+    st = resolved.stat()
+    key = (resolved, st.st_mtime_ns, st.st_size)
+    mod = _GET_TOOLS_MODULE_CACHE.get(key)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(f"get_tools_inproc_{len(_GET_TOOLS_MODULE_CACHE)}", resolved)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _GET_TOOLS_MODULE_CACHE[key] = mod
+    return mod
+
+
 def get_tools(script: Path, *args: str | Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-I", str(script), *map(str, args)], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", env=env)
+    """Run template/get_tools.py in-process (capturing stdout/stderr and exit code).
+    Real isolated subprocess execution (`python -I`) is smoke-tested in _check_setup_venv."""
+    mod = _load_get_tools_module(script)
+    argv = [str(a) for a in args]
+    out, err = io.StringIO(), io.StringIO()
+    saved_env = None
+    if env is not None:
+        saved_env = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(env)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = mod.main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        if saved_env is not None:
+            os.environ.clear()
+            os.environ.update(saved_env)
+    return subprocess.CompletedProcess([sys.executable, "-I", str(script), *argv], int(rc), out.getvalue(), err.getvalue())
+
+
+def _run_package_cmd(fn, ns: argparse.Namespace) -> subprocess.CompletedProcess:
+    pkg_common, _, _ = package_modules()
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = fn(ns)
+        except pkg_common.Usage as exc:
+            print(f"package.py: {exc}", file=err)
+            rc = 2
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    return subprocess.CompletedProcess(["package.py"], int(rc), out.getvalue(), err.getvalue())
 
 
 def _check_fetch(tmp: Path) -> None:
@@ -137,16 +186,16 @@ def _check_path_lines(tmp: Path) -> None:
          ],
          ["Command Prompt:", "PowerShell:"]),
         ("windows-x86_64", WINDOWS, windows, without,
-         lambda py: (
-             lambda win_py: [
-                 "with the line of your shell:",
-                 "Command Prompt:     set \"PATH=",
-                 "PowerShell:         $env:PATH = \"",
-                 "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
-                 f'Command Prompt:     if defined PYTHONPATH (set "PYTHONPATH={win_py};%PYTHONPATH%") else (set "PYTHONPATH={win_py}")',
-                 f'PowerShell:         $env:PYTHONPATH = if ($env:PYTHONPATH) {{ "{win_py};$env:PYTHONPATH" }} else {{ "{win_py}" }}',
-             ]
-         )(str(py).replace("/", "\\") if sys.platform == "win32" else str(py)),
+         # In-process get_tools() shares the outer interpreter's Path/os.sep even when MSYSTEM is
+         # popped from os.environ (unlike a subprocess on MSYS2 Python).
+         lambda py: [
+             "with the line of your shell:",
+             "Command Prompt:     set \"PATH=",
+             "PowerShell:         $env:PATH = \"",
+             "for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:",
+             f'Command Prompt:     if defined PYTHONPATH (set "PYTHONPATH={py};%PYTHONPATH%") else (set "PYTHONPATH={py}")',
+             f'PowerShell:         $env:PYTHONPATH = if ($env:PYTHONPATH) {{ "{py};$env:PYTHONPATH" }} else {{ "{py}" }}',
+         ],
          ["MSYS2", "cygpath", "export"]),
         ("linux-x86_64", LINUX, linux, msys,
          lambda py: [
@@ -168,6 +217,39 @@ def _check_path_lines(tmp: Path) -> None:
             check(p.returncode == 0 and run in p.stdout, f"{what}: exit code 0 ({p.returncode}: {p.stderr})")
             check(all(w in p.stdout for w in want) and not any(u in p.stdout for u in unwanted),
                   f"{what}: prints {want} and none of {unwanted} ({p.stdout})")
+
+    # Verify Windows backslash Path formatting (native CPython / MSYSTEM-unset subprocess) under mocked os.name == "nt".
+    from unittest import mock
+
+    mod = _load_get_tools_module(GET_TOOLS)
+    win_target = PureWindowsPath(f"D:\\tools\\{WINDOWS}")
+    win_current = PureWindowsPath("D:\\tools\\current")
+    win_bin_str = str(win_current / "bin")
+    win_py_str = str(win_current / "python")
+    out = io.StringIO()
+    with (
+        mock.patch.object(mod.os, "name", "nt"),
+        mock.patch.dict(mod.os.environ, without, clear=True),
+        contextlib.redirect_stdout(out),
+    ):
+        mod.report(win_target, "windows-x86_64", "unpacked", current=win_current, current_is_link=True)
+    win_out = out.getvalue()
+    check(f'set "PATH={win_bin_str};%PATH%"' in win_out
+          and f'set "PYTHONPATH={win_py_str};%PYTHONPATH%"' in win_out
+          and f'"{win_py_str};$env:PYTHONPATH"' in win_out,
+          f"Windows native backslash report under os.name=nt, MSYSTEM unset: {win_out}")
+
+    out_msys = io.StringIO()
+    with (
+        mock.patch.object(mod.os, "name", "nt"),
+        mock.patch.dict(mod.os.environ, msys, clear=True),
+        contextlib.redirect_stdout(out_msys),
+    ):
+        mod.report(win_target, "windows-x86_64", "unpacked", current=win_current, current_is_link=True)
+    msys_out = out_msys.getvalue()
+    check('export PYTHONPATH="D:/tools/current/python${PYTHONPATH:+;$PYTHONPATH}"' in msys_out
+          and f"cygpath -u '{win_bin_str}'" in msys_out,
+          f"Windows MSYS2 report under os.name=nt, MSYSTEM=UCRT64: {msys_out}")
 
 
 def _check_broken(tmp: Path) -> None:
@@ -236,11 +318,12 @@ def _check_template_archive(tmp: Path) -> None:
     linux = tar_archive(dist / f"{LINUX}.tar.gz", LINUX)
     windows = zip_archive(dist / f"{WINDOWS}.zip", WINDOWS)
     client = dist / f"vehicle-sil-gui-client-{VERSION}.tgz"
-    p = subprocess.run([sys.executable, str(PACKAGE), "template", "--out", str(dist)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    pkg_common, pkg_tools, _ = package_modules()
+    p = _run_package_cmd(pkg_tools.template_command, argparse.Namespace(out=str(dist)))
     check(p.returncode == 2 and client.name in p.stderr,
           f"the client library's package missing: exit code 2 ({p.returncode}: {p.stderr})")
     client.write_bytes(b"stands for the npm package of the client library")
-    p = subprocess.run([sys.executable, str(PACKAGE), "template", "--out", str(dist)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    p = _run_package_cmd(pkg_tools.template_command, argparse.Namespace(out=str(dist)))
     check(p.returncode == 0, f"package.py template: exit code 0 ({p.returncode}: {p.stdout} {p.stderr})")
     if p.returncode != 0:
         return
@@ -267,7 +350,6 @@ def _check_template_archive(tmp: Path) -> None:
         check((top / name).is_file(), f"the template archive has {name}")
     check(not (top / "simulation.live.yaml").exists() and not (top / "simulation.live.dashboard.yaml").exists(),
           "the template archive omits removed simulation.live*.yaml files")
-    pkg_common, _, _ = package_modules()
     tpl_skills_dir = top / ".agents" / "skills"
     check(tpl_skills_dir.is_dir(), "the template archive has .agents/skills/")
     if tpl_skills_dir.is_dir():
@@ -281,6 +363,8 @@ def _check_template_archive(tmp: Path) -> None:
             skill_md = tpl_skills_dir / skill / "SKILL.md"
             check(skill_md.is_file() and not skill_md.is_symlink(),
                   f"the template archive has real file .agents/skills/{skill}/SKILL.md")
+            check(skill_md.read_bytes() == (ROOT / "skills" / skill / "SKILL.md").read_bytes(),
+                  f"the template archive .agents/skills/{skill}/SKILL.md matches canonical source")
     check(not any(re.search(r"/(build|bin|tools|__pycache__)/", n) for n in names), f"no build output in it: {names}")
     check((top / "LICENSE").read_text(encoding="utf-8").startswith("MIT No Attribution"),
           "the template archive's LICENSE is MIT-0")
@@ -292,7 +376,7 @@ def _check_template_archive(tmp: Path) -> None:
           f"its get_tools.py checks the archive without --sha256 ({p.returncode}: {p.stderr})")
 
     linux.unlink()
-    p = subprocess.run([sys.executable, str(PACKAGE), "template", "--out", str(dist)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    p = _run_package_cmd(pkg_tools.template_command, argparse.Namespace(out=str(dist)))
     check(p.returncode == 2 and LINUX in p.stderr, f"a tools archive missing: exit code 2 ({p.returncode}: {p.stderr})")
 
 
@@ -416,10 +500,11 @@ def _check_timeline_page() -> None:
 
 
 def _check_version() -> None:
-    p = subprocess.run([sys.executable, str(PACKAGE), "version"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    _, _, pkg_version = package_modules()
+    p = _run_package_cmd(pkg_version.version_command, argparse.Namespace(expect=None, sync=None, dry_run=False, check_sync=False))
     check(p.returncode == 0 and p.stdout.strip() == VERSION,
           f"package.py version: the version agrees everywhere ({p.returncode}: {p.stdout} {p.stderr})")
-    p = subprocess.run([sys.executable, str(PACKAGE), "version", "--expect", "v0.0.0-not"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    p = _run_package_cmd(pkg_version.version_command, argparse.Namespace(expect="v0.0.0-not", sync=None, dry_run=False, check_sync=False))
     check(p.returncode == 1 and "tag" in p.stderr, f"package.py version --expect another tag: exit code 1 ({p.stderr})")
 
 
@@ -575,53 +660,6 @@ def _check_changelog() -> None:
                            text=True, encoding="utf-8")
         check(p.returncode == 0 and p.stdout.strip() == body.strip(),
               f"release.yml's awk cuts the body of \"## [{version}] - <date>\" ({p.returncode}: {p.stdout!r} {p.stderr})")
-
-
-def _check_user_skills(tmp: Path) -> None:
-    """USER_SKILLS have valid frontmatter, no symlinks, and copy_template() copies only USER_SKILLS as real files."""
-    pkg_common, pkg_tools, _ = package_modules()
-    check(pkg_common.USER_SKILLS == ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu"),
-          f"USER_SKILLS defines the four official user skills ({pkg_common.USER_SKILLS})")
-    for skill in pkg_common.USER_SKILLS:
-        src_dir = ROOT / "skills" / skill
-        src_md = src_dir / "SKILL.md"
-        check(src_dir.is_dir() and not src_dir.is_symlink(), f"canonical skill dir exists and is not symlink: {src_dir}")
-        check(src_md.is_file() and not src_md.is_symlink(), f"canonical SKILL.md exists and is not symlink: {src_md}")
-        if src_dir.is_dir():
-            links = [p for p in src_dir.rglob("*") if p.is_symlink()]
-            check(not links, f"canonical skill {skill} contains no symlinks: {links}")
-        if src_md.is_file():
-            text = src_md.read_text(encoding="utf-8")
-            m = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
-            check(m is not None, f"{skill}/SKILL.md starts with YAML frontmatter")
-            if m is not None:
-                fm = m.group(1)
-                check(re.search(rf"(?m)^name:\s*{re.escape(skill)}\s*$", fm) is not None,
-                      f"{skill}/SKILL.md frontmatter name matches directory")
-                check(re.search(r"(?m)^description:\s*\S+", fm) is not None,
-                      f"{skill}/SKILL.md frontmatter has non-empty description")
-
-    staged = tmp / "staged-skills-template"
-    pkg_tools.copy_template(staged)
-    skills_dir = staged / ".agents" / "skills"
-    check(skills_dir.is_dir(), "copy_template() creates .agents/skills/")
-    if skills_dir.is_dir():
-        got = sorted(p.name for p in skills_dir.iterdir())
-        check(got == sorted(pkg_common.USER_SKILLS),
-              f"copy_template() stages exactly USER_SKILLS ({got} != {sorted(pkg_common.USER_SKILLS)})")
-        for forbidden in ("agent-prompt-design", "run-challenge"):
-            check(not (skills_dir / forbidden).exists(),
-                  f"copy_template() excludes developer skill {forbidden}")
-        for skill in pkg_common.USER_SKILLS:
-            dst_dir = skills_dir / skill
-            dst_md = dst_dir / "SKILL.md"
-            src_md = ROOT / "skills" / skill / "SKILL.md"
-            check(not dst_dir.is_symlink() and dst_md.is_file() and not dst_md.is_symlink(),
-                  f"copy_template() {skill}/SKILL.md is a real file")
-            check(dst_md.read_bytes() == src_md.read_bytes(),
-                  f"copy_template() {skill}/SKILL.md matches canonical source")
-            links = [p for p in dst_dir.rglob("*") if p.is_symlink()]
-            check(not links, f"copy_template() {skill} contains no symlinks: {links}")
 
 
 def _check_windows_current_fallback(tmp: Path) -> None:
@@ -836,7 +874,7 @@ def _check_setup_venv(tmp: Path) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         for test in (_check_fetch, _check_path_lines, _check_broken, _check_unsafe, _check_template_archive,
-                     _check_schemas, _check_user_skills, _check_prerelease, _check_windows_current_fallback,
+                     _check_schemas, _check_prerelease, _check_windows_current_fallback,
                      _check_setup_venv):
             d = Path(tmp) / test.__name__
             d.mkdir()

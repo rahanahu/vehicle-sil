@@ -38,9 +38,12 @@ const en: MessageDictionary = {
     `${label}: ${key}[${index}] is not an object, so the file cannot be read. ${how}`,
   'read.noName': ({ label, how }) =>
     `${label}: a variable has no "name", so the file cannot be read. ${how}`,
+  'read.invalidField': ({ label, field, how }) =>
+    `${label}: "${field}" has an invalid value, so the file cannot be read. ${how}`,
 
   // --- what the page says about parts it does not draw
   'compare.and': ' and ',
+  'compare.availability': ({ state }) => `availability ${state}`,
   'type.real': 'a number',
   'type.integer': 'an integer',
   'type.bool': 'true or false',
@@ -71,6 +74,9 @@ const en: MessageDictionary = {
   // --- the read-out beside a lane, and the states of sent values
   'word.sent': 'sent',
   'word.seen': 'seen',
+  'word.availability': 'availability',
+  'readout.availability': ({ state }) => `availability ${state}`,
+  'readout.availabilityNone': 'unobserved',
   'readout.missing': ({ word }) => `${word}: values dropped at the file's limits`,
   'readout.wrongType': ({ word }) => `${word}: a value that is not of the type (see the note)`,
   'readout.value': ({ word, value }) => `${word} ${value}`,
@@ -81,6 +87,10 @@ const en: MessageDictionary = {
   'readout.notApplied': ({ value, has }) => `${value} (not applied; the ECU has ${has})`,
   'readout.hasUnknown': 'a value that is not known',
   'readout.hasEarlier': 'its earlier value',
+  'readout.compare': ({ word, before, after }) => `${word} ${before} → ${after}`,
+  'readout.compareDelta': ({ word, before, after, delta }) =>
+    `${word} ${before} → ${after} (Δ ${delta})`,
+  'readout.compareMissing': 'dropped',
   'readout.expectOk': ({ expected }) => `expected ${expected} (OK)`,
   'readout.expectNg': ({ expected, delta }) =>
     delta ? `expected ${expected} (NG, ${delta})` : `expected ${expected} (NG)`,
@@ -110,6 +120,9 @@ const en: MessageDictionary = {
   'page.titleOf': ({ name }) => `${name} - timeline`,
   'page.scenario': 'Scenario',
   'page.open': 'Open a file',
+  'page.openCompare': 'Compare baseline…',
+  'page.openCompareLabel': 'Open a baseline timeline file to compare',
+  'page.clearCompare': 'Clear comparison',
   'page.drop': [
     ['strong', 'Drop a timeline file here'],
     ', or choose one with ',
@@ -122,6 +135,7 @@ const en: MessageDictionary = {
     ' writes. Nothing leaves this computer: the page reads the file in the browser.',
   ],
   'page.showFailure': 'Show the failure',
+  'page.showDivergence': 'Show divergence',
   'page.whole': 'Whole run',
   'page.zoomOut': 'Zoom out',
   'page.panLeft': 'Pan left',
@@ -213,6 +227,20 @@ const en: MessageDictionary = {
   'conditions.sampleOf': ({ at }) => ` (sample of ${at})`,
   'conditions.noSample': 'no sample came in the interval',
   'conditions.noValue': 'it had no value yet',
+  'conditions.availTimes': ({ since, seen }) => `since ${since}, last seen at ${seen}`,
+  'conditions.availSince': ({ since }) => `since ${since}`,
+  'conditions.availSeenAt': ({ seen }) => `last seen at ${seen}`,
+  'conditions.availWas': ({ state, times }) =>
+    times ? `availability was ${state} (${times})` : `availability was ${state}`,
+  'conditions.availNoValueSince': ({ state, times }) =>
+    times
+      ? `availability was ${state} (${times}), but no value sample arrived after it became ${state}`
+      : `availability was ${state}, but no value sample arrived after it became ${state}`,
+  'conditions.availNotReported': 'availability is not reported by the ECU',
+  'conditions.availNoSampleYet': 'availability was not reported yet',
+  'conditions.availNoSampleInWindow': 'no availability report arrived in the interval',
+  'conditions.availDisconnected': 'participant was disconnected',
+  'conditions.availSep': '; ',
   'conditions.while': '; while ',
   'conditions.comparedSep': ', ',
   'conditions.comparedValue': ({ value }) => ` was ${value}`,
@@ -256,6 +284,9 @@ const en: MessageDictionary = {
   'chart.recorded': 'Recorded variables',
   'chart.noMatch': ({ names, have }) =>
     `No variable of this file matches ${names} (the variables option), so it has no lane. The file has ${have}.`,
+  'compare.cannotShow': 'Cannot show baseline timeline: ',
+  'compare.baselineOnlyVars': ({ count, names }) =>
+    `Baseline has ${count} additional variable${count === 1 ? '' : 's'} not in this timeline: ${names}.`,
   'chart.showing': ({ from, to, start, end }) => `Showing ${from} to ${to} of ${start} to ${end}`,
   'chart.virtualTime': 'Virtual time',
   'chart.cursor': ({ at }) => `Cursor ${at}`,
@@ -306,6 +337,7 @@ const en: MessageDictionary = {
   'legend.held': 'kept in the ECU',
   'legend.base': 'base',
   'legend.expect': 'expect',
+  'legend.baseline': 'baseline',
   'fit.toDeclared': ({ min, max }) => `Scale to declared range (${min} to ${max})`,
   'fit.toValues': ({ min, max }) => `Scale to fit values (${min} to ${max})`,
   'fit.declared': 'Y: Declared',
@@ -425,6 +457,11 @@ const en: MessageDictionary = {
   'events.droppedTimelineNoRange': ({ participant, count }) => `${participant}: ${count} dropped`,
   'events.droppedAgent': ({ participant, count }) =>
     `${participant}: ${count} dropped in ECU queue`,
+  'events.enabledEmpty': 'ECU events (0): recording was enabled, and 0 ECU events were emitted.',
+  'events.recordingDisabled':
+    'ECU events: recording disabled (run with --record-events to capture ECU events).',
+  'events.recordingUnknown':
+    'ECU events: not included (recording state cannot be determined for this legacy timeline).',
 
   // --- virtual-time CAN frames
   'can.count': ({ shown, total }) =>
@@ -475,6 +512,12 @@ const en: MessageDictionary = {
   'can.droppedTimelineNoRange': ({ network, count }) => `${network}: ${count} dropped`,
   'can.droppedUntimed': ({ network, count }) =>
     `${network}: ${count} untimed frame${count === 1 ? '' : 's'} dropped (no virtual timestamp)`,
+  'can.externalLogPreviewEmpty': ({ total, retained }) =>
+    `Inline preview is empty: this timeline declares ${total} CAN frames (${retained} retained) in an external .canlog file, with 0 inline preview frames in this JSON. Standalone browser view cannot inspect sibling files; use a server-hosted replay or CLI (vehicle_sil_control timeline can) to read the .canlog.`,
+  'can.externalLogPreviewPartial': ({ inline, total, retained }) =>
+    `Inline preview only: showing ${inline} inline frames from this JSON out of ${total} CAN frames declared in external .canlog (${retained} retained). Standalone browser view cannot inspect sibling files; use a server-hosted replay or CLI (vehicle_sil_control timeline can) for full .canlog queries.`,
+  'can.externalLogPreviewComplete': ({ inline, total, retained }) =>
+    `Inline preview (${inline} frames): this timeline also declares an external .canlog (${total} total, ${retained} retained). Standalone browser view displays inline JSON frames only and cannot inspect sibling .canlog files.`,
 
   // --- selective communication faults
   'faults.stripLabel': 'Faults',
@@ -497,6 +540,9 @@ const en: MessageDictionary = {
   'faults.openEnded': ({ start }) => `${start} to ∞`,
   'faults.window': ({ start, end }) => `${start} to ${end}`,
   'faults.drops': ({ tx, rx }) => `TX ${tx} / RX ${rx}`,
+  'faults.dropsUnmeasured': 'Unmeasured',
+  'faults.dropsUnmeasuredShort': 'unmeasured',
+  'faults.dropsReadoutUnmeasured': 'Drops: unmeasured',
   'faults.matched': ({ count }) => `matched ${count}`,
   'faults.barAriaLabel': ({
     index,
@@ -562,9 +608,12 @@ const ja: MessageDictionary = {
     `${label}: ${key}[${index}] がオブジェクトではないので、ファイルを読めません。${how}`,
   'read.noName': ({ label, how }) =>
     `${label}: "name" のない変数があるので、ファイルを読めません。${how}`,
+  'read.invalidField': ({ label, field, how }) =>
+    `${label}: "${field}" の値が不正なので、ファイルを読めません。${how}`,
 
   // --- 描かない部分について
   'compare.and': ' かつ ',
+  'compare.availability': ({ state }) => `利用状態 ${state}`,
   'type.real': '数',
   'type.integer': '整数',
   'type.bool': 'true か false',
@@ -593,6 +642,9 @@ const ja: MessageDictionary = {
   // --- 段の横の読み値と、送った値の状態
   'word.sent': '送った値',
   'word.seen': '見た値',
+  'word.availability': '利用状態',
+  'readout.availability': ({ state }) => `利用状態 ${state}`,
+  'readout.availabilityNone': '未観測',
   'readout.missing': ({ word }) => `${word}: ファイルの上限で捨てた値`,
   'readout.wrongType': ({ word }) => `${word}: 型に合わない値（注記を見てください）`,
   'readout.value': ({ word, value }) => `${word} ${value}`,
@@ -603,6 +655,10 @@ const ja: MessageDictionary = {
   'readout.notApplied': ({ value, has }) => `${value}（入らなかった。ECU の値は ${has}）`,
   'readout.hasUnknown': 'わからない値',
   'readout.hasEarlier': '前の値',
+  'readout.compare': ({ word, before, after }) => `${word} ${before} → ${after}`,
+  'readout.compareDelta': ({ word, before, after, delta }) =>
+    `${word} ${before} → ${after} (Δ ${delta})`,
+  'readout.compareMissing': '欠落',
   'readout.expectOk': ({ expected }) => `期待 ${expected}（OK）`,
   'readout.expectNg': ({ expected, delta }) =>
     delta ? `期待 ${expected}（NG、${delta}）` : `期待 ${expected}（NG）`,
@@ -632,6 +688,9 @@ const ja: MessageDictionary = {
   'page.titleOf': ({ name }) => `${name} - 時間の軸`,
   'page.scenario': 'シナリオ',
   'page.open': 'ファイルを開く',
+  'page.openCompare': '基準と比較…',
+  'page.openCompareLabel': '比較する基準タイムラインを選択',
+  'page.clearCompare': '比較を解除',
   'page.drop': [
     ['strong', '時間の軸のファイルをここに落とす'],
     'か、',
@@ -644,6 +703,7 @@ const ja: MessageDictionary = {
     ' が書く JSON です。ページはファイルをブラウザの中で読み、このコンピューターの外に何も送りません。',
   ],
   'page.showFailure': '失敗の所',
+  'page.showDivergence': '乖離を見る',
   'page.whole': '実行の全体',
   'page.zoomOut': '縮小',
   'page.panLeft': '左へ移動',
@@ -731,6 +791,20 @@ const ja: MessageDictionary = {
   'conditions.sampleOf': ({ at }) => `（${at} のサンプル）`,
   'conditions.noSample': '区間の中にサンプルが来なかった',
   'conditions.noValue': 'まだ値がなかった',
+  'conditions.availTimes': ({ since, seen }) => `${since} から、最終確認 ${seen}`,
+  'conditions.availSince': ({ since }) => `${since} から`,
+  'conditions.availSeenAt': ({ seen }) => `最終確認 ${seen}`,
+  'conditions.availWas': ({ state, times }) =>
+    times ? `利用状態は ${state}（${times}）` : `利用状態は ${state}`,
+  'conditions.availNoValueSince': ({ state, times }) =>
+    times
+      ? `利用状態は ${state}（${times}）だが、遷移後の値サンプルがまだない`
+      : `利用状態は ${state} だが、遷移後の値サンプルがまだない`,
+  'conditions.availNotReported': 'ECU が利用状態を報告していない',
+  'conditions.availNoSampleYet': '利用状態がまだ報告されていない',
+  'conditions.availNoSampleInWindow': '区間の中に利用状態の報告が来なかった',
+  'conditions.availDisconnected': 'participant が切断された',
+  'conditions.availSep': '。',
   'conditions.while': '。比較対象の ',
   'conditions.comparedSep': '、',
   'conditions.comparedValue': ({ value }) => ` は ${value}`,
@@ -774,6 +848,9 @@ const ja: MessageDictionary = {
   'chart.recorded': '記録した変数',
   'chart.noMatch': ({ names, have }) =>
     `${names} に当たる変数がこのファイルにないので（variables の設定）、そのレーンはありません。ファイルの変数: ${have}。`,
+  'compare.cannotShow': '基準タイムラインを表示できません: ',
+  'compare.baselineOnlyVars': ({ count, names }) =>
+    `基準タイムラインにのみ存在する変数が ${count} 件あります: ${names}。`,
   'chart.showing': ({ from, to, start, end }) =>
     `${start} から ${end} のうち、${from} から ${to} を表示`,
   'chart.virtualTime': '仮想時刻',
@@ -823,6 +900,7 @@ const ja: MessageDictionary = {
   'legend.held': 'ECU に残った値',
   'legend.base': '基準',
   'legend.expect': '期待値',
+  'legend.baseline': '基準',
   'fit.toDeclared': ({ min, max }) => `宣言の範囲（${min} 〜 ${max}）に切替`,
   'fit.toValues': ({ min, max }) => `値に合わせた範囲（${min} 〜 ${max}）に切替`,
   'fit.declared': 'Y: 範囲',
@@ -942,6 +1020,12 @@ const ja: MessageDictionary = {
   'events.droppedTimelineNoRange': ({ participant, count }) => `${participant}: ${count} 件欠落`,
   'events.droppedAgent': ({ participant, count }) =>
     `${participant}: ECU 側キューで ${count} 件欠落`,
+  'events.enabledEmpty':
+    'ECU イベント（0 件）: イベント記録は有効でしたが、記録された ECU イベントは 0 件です。',
+  'events.recordingDisabled':
+    'ECU イベント: 記録無効（取得するには --record-events を指定して実行してください）。',
+  'events.recordingUnknown':
+    'ECU イベント: 未収録（このレガシータイムラインでは記録の有効／無効を判別できません）。',
 
   // --- 仮想時刻付き CAN フレーム
   'can.count': ({ shown, total }) =>
@@ -992,6 +1076,12 @@ const ja: MessageDictionary = {
     `${network}: ${count} 件欠落（${from}〜${to}）`,
   'can.droppedTimelineNoRange': ({ network, count }) => `${network}: ${count} 件欠落`,
   'can.droppedUntimed': ({ network, count }) => `${network}: 仮想時刻なしの ${count} 件を除外`,
+  'can.externalLogPreviewEmpty': ({ total, retained }) =>
+    `インラインプレビューは 0 件です: このタイムラインは外部 .canlog に全 ${total} 件（保持 ${retained} 件）の CAN フレームを宣言していますが、この JSON 内にインラインプレビューはありません。ブラウザ単体表示では隣接ファイルの有無や内容を参照できないため、サーバー経由または CLI（vehicle_sil_control timeline can）で確認してください。`,
+  'can.externalLogPreviewPartial': ({ inline, total, retained }) =>
+    `インラインプレビュー表示: 外部 .canlog に宣言された全 ${total} 件（保持 ${retained} 件）のうち、この JSON 内のインライン収録分 ${inline} 件のみを表示しています。ブラウザ単体表示では隣接ファイルの有無や内容を参照できないため、全件確認はサーバー経由または CLI（vehicle_sil_control timeline can）を使用してください。`,
+  'can.externalLogPreviewComplete': ({ inline, total, retained }) =>
+    `インラインプレビュー表示（${inline} 件）: このタイムラインは外部 .canlog（全 ${total} 件、保持 ${retained} 件）を宣言しています。ブラウザ単体表示では JSON 内のインライン収録分のみを表示し、隣接 .canlog ファイルの有無や内容は参照しません。`,
 
   // --- 選択的通信フォールト
   'faults.stripLabel': 'フォールト',
@@ -1014,6 +1104,9 @@ const ja: MessageDictionary = {
   'faults.openEnded': ({ start }) => `${start} 〜 ∞`,
   'faults.window': ({ start, end }) => `${start} 〜 ${end}`,
   'faults.drops': ({ tx, rx }) => `TX ${tx} / RX ${rx}`,
+  'faults.dropsUnmeasured': '未計測',
+  'faults.dropsUnmeasuredShort': '未計測',
+  'faults.dropsReadoutUnmeasured': 'ドロップ: 未計測',
   'faults.matched': ({ count }) => `一致 ${count}`,
   'faults.barAriaLabel': ({
     index,

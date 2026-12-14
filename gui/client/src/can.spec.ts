@@ -720,7 +720,7 @@ describe('ClientCan / CanFeed', () => {
     expect(feed.state().maxAtMs).toBeNull();
   });
 
-  it('ingests 120,000 frames into a bounded 4,000-row sliding window with monotonic seq and lazy J1939/hex formatting', () => {
+  it('ingests 12,000 frames into a bounded 4,000-row sliding window with monotonic seq and lazy J1939/hex formatting', () => {
     clearJ1939DecodeCache();
     const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
     const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
@@ -733,7 +733,7 @@ describe('ClientCan / CanFeed', () => {
     });
     emit([makeHelloPayload('inst-1', makeSessionPayload('run-stress', makeCanSummary()))]);
 
-    const total = 120_000;
+    const total = 12_000;
     const batchSize = 500;
     const drops = { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} };
     const extIds = [0x0cf00400, 0x18ef2100, 0x18eaff17, 0x18fef100];

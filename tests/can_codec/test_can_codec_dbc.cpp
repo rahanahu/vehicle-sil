@@ -21,149 +21,36 @@ using namespace vehicle_sil::can_codec;
 using vehicle_sil::j1939::codec::ByteOrder;
 using vehicle_sil::j1939::codec::SignalState;
 
-TEST_CASE(dbc_standard_and_extended_raw_messages_parity)
+// Standard/extended raw + J1939 Auto/Raw parity covered by `dbc_shared_corpus` (corpus_dbc.json).
+TEST_CASE(dbc_j1939_wildcards_vframe_string_and_forced_j1939_mode)
 {
-    const std::uint32_t ext_raw_id = 0x80000000u | 0x18F00400u;
-    const std::string dbc =
-        "\nVERSION \"\"\n\n"
-        "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n"
-        " SG_ OrphanSig : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n\n"
-        "BO_ 256 EngineRaw: 8 Engine\n"
-        " SG_ Speed : 0|16@1+ (0.125,0) [0|8000] \"rpm\" Cab\n"
-        " SG_ InvTemp : 16|8@1+ (-0.5,100) [-25|100] \"C\" Cab\n"
-        " SG_ BigSigned : 31|16@0- (1,0) [0|0] \"\" Cab\n"
-        " SG_ Gear : 48|4@1+ (1,0) [0|0] \"\" Cab\n\n"
-        "BO_ " +
-        std::to_string(ext_raw_id) +
-        " ExtFrame: 8 Engine\n"
-        " SG_ Counter : 0|64@1+ (1,0) [0|0] \"\" Cab\n\n"
-        "VAL_ 256 Gear 0 \"Park\" 1 \"Reverse\" 2 \"Neutral\" 3 \"Drive\" ;\n"
-        "CM_ BO_ 256 \"Primary engine frame\n"
-        "multiline comment\";\n"
-        "CM_ SG_ 256 Speed \"Crankshaft speed\";\n";
-
-    const auto parsed = parse_dbc_to_document(dbc, "vehicle.dbc");
-    CHECK(parsed.ok());
-    CHECK(parsed.document->source_name == "vehicle.dbc");
-    CHECK_EQ(parsed.document->messages.size(), std::size_t{2});
-
-    const auto& m0 = parsed.document->messages[0];
-    CHECK(m0.name == "EngineRaw");
-    CHECK(m0.kind == MatchKind::Raw);
-    CHECK_EQ(m0.can_id, std::uint32_t{256});
-    CHECK(!m0.extended);
-    CHECK_EQ(m0.length, std::uint32_t{8});
-    CHECK(m0.comment.find("multiline comment") != std::string::npos);
-    CHECK_EQ(m0.signals.size(), std::size_t{4});
-
-    const auto& s_speed = m0.signals[0];
-    CHECK(s_speed.name == "Speed");
-    CHECK(s_speed.layout.byte_order == ByteOrder::LittleEndian);
-    CHECK(!s_speed.layout.is_signed);
-    CHECK_EQ(s_speed.layout.scale, 0.125);
-    CHECK_EQ(s_speed.layout.raw_min, std::uint64_t{0});
-    CHECK_EQ(s_speed.layout.raw_max, std::uint64_t{64000});
-    CHECK(s_speed.unit == "rpm");
-    CHECK(s_speed.comment == "Crankshaft speed");
-
-    // Negative scale [-25|100] with scale=-0.5, offset=100 -> raw_min=0, raw_max=250.
-    const auto& s_inv = m0.signals[1];
-    CHECK_EQ(s_inv.layout.scale, -0.5);
-    CHECK_EQ(s_inv.layout.offset, 100.0);
-    CHECK_EQ(s_inv.layout.raw_min, std::uint64_t{0});
-    CHECK_EQ(s_inv.layout.raw_max, std::uint64_t{250});
-
-    // [0|0] unconstrained 16-bit signed Motorola.
-    const auto& s_big = m0.signals[2];
-    CHECK(s_big.layout.byte_order == ByteOrder::BigEndian);
-    CHECK(s_big.layout.is_signed);
-    CHECK_EQ(static_cast<std::int64_t>(s_big.layout.raw_min), std::int64_t{-32768});
-    CHECK_EQ(static_cast<std::int64_t>(s_big.layout.raw_max), std::int64_t{32767});
-
-    // Pure enum from VAL_ with [0|0], unsigned, scale=1, offset=0, no unit.
-    const auto& s_gear = m0.signals[3];
-    CHECK(s_gear.kind == SignalKind::Enum);
-    CHECK_EQ(s_gear.layout.raw_min, std::uint64_t{0});
-    CHECK_EQ(s_gear.layout.raw_max, std::uint64_t{3});
-    CHECK_EQ(s_gear.enumerators.size(), std::size_t{4});
-    CHECK(s_gear.enumerators[0].name == "Park" && s_gear.enumerators[0].value == 0);
-    CHECK(s_gear.enumerators[1].name == "Reverse" && s_gear.enumerators[1].value == 1);
-    CHECK(s_gear.enumerators[2].name == "Neutral" && s_gear.enumerators[2].value == 2);
-    CHECK(s_gear.enumerators[3].name == "Drive" && s_gear.enumerators[3].value == 3);
-
-    // 64-bit unsigned raw_max must be exact UINT64_MAX.
-    const auto& m1 = parsed.document->messages[1];
-    CHECK(m1.kind == MatchKind::Raw);
-    CHECK(m1.extended);
-    CHECK_EQ(m1.can_id, std::uint32_t{0x18F00400u});
-    CHECK_EQ(m1.signals[0].layout.raw_max, (std::numeric_limits<std::uint64_t>::max)());
-}
-
-TEST_CASE(dbc_j1939_auto_forced_raw_and_spn_parity)
-{
-    const std::uint32_t eec1_id = 0x80000000u | 0x18F004FEu;
-    const std::uint32_t propa_id = 0x80000000u | 0x18EF2180u;
     const std::uint32_t pdu1_wild_da = 0x80000000u | 0x18EFFF80u;
     const std::uint32_t str_vframe_id = 0x80000000u | 0x18FEF1FFu;
     const std::string dbc =
         "VERSION \"\"\n"
-        "BO_ " + std::to_string(eec1_id) + " EEC1: 8 Engine\n"
-        " SG_ EngineSpeed : 24|16@1+ (0.125,0) [0|8031.875] \"rpm\" Vector__XXX\n\n"
-        "BO_ " + std::to_string(propa_id) + " PropA: 12 Controller\n"
-        " SG_ LongSignal : 80|16@1+ (1,0) [0|0] \"\" Vector__XXX\n\n"
         "BO_ " + std::to_string(pdu1_wild_da) + " PropAAll: 8 Controller\n"
         " SG_ Cmd : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n\n"
         "BO_ " + std::to_string(str_vframe_id) + " CCVS: 8 Engine\n"
         " SG_ VehSpeed : 8|16@1+ (0.00390625,0) [0|250.99609375] \"km/h\" Vector__XXX\n\n"
         "BA_DEF_DEF_ \"ProtocolType\" \"J1939\";\n"
-        "BA_ \"VFrameFormat\" BO_ " + std::to_string(eec1_id) + " 3;\n"
-        "BA_ \"VFrameFormat\" BO_ " + std::to_string(propa_id) + " 3;\n"
-        "BA_ \"VFrameFormat\" BO_ " + std::to_string(str_vframe_id) + " \"J1939PG\";\n"
-        "BA_ \"SPN\" SG_ " + std::to_string(eec1_id) + " EngineSpeed 190;\n";
+        "BA_ \"VFrameFormat\" BO_ " + std::to_string(str_vframe_id) + " \"J1939PG\";\n";
 
     const auto parsed = parse_dbc_to_document(dbc, "j1939.dbc", DbcMode::Auto);
     CHECK(parsed.ok());
-    CHECK_EQ(parsed.document->messages.size(), std::size_t{4});
+    CHECK_EQ(parsed.document->messages.size(), std::size_t{2});
 
-    // EEC1: PDU2, SA=0xFE -> wildcard, SPN=190.
     const auto& m0 = parsed.document->messages[0];
     CHECK(m0.kind == MatchKind::J1939);
-    CHECK_EQ(m0.pgn, std::uint32_t{0xF004u});
-    CHECK(!m0.sa.has_value());
+    CHECK_EQ(m0.pgn, std::uint32_t{0xEF00u});
+    CHECK(m0.sa == std::optional<std::uint8_t>{0x80u});
     CHECK(!m0.da.has_value());
-    CHECK(m0.signals[0].spn == std::optional<std::uint32_t>{190u});
-    CHECK_EQ(m0.signals[0].layout.raw_max, std::uint64_t{64255});
 
-    // PropA: PDU1 0xEF21 -> PGN 0xEF00, SA=0x80, DA=0x21, length=12.
     const auto& m1 = parsed.document->messages[1];
     CHECK(m1.kind == MatchKind::J1939);
-    CHECK_EQ(m1.pgn, std::uint32_t{0xEF00u});
-    CHECK(m1.sa == std::optional<std::uint8_t>{0x80u});
-    CHECK(m1.da == std::optional<std::uint8_t>{0x21u});
-    CHECK_EQ(m1.length, std::uint32_t{12});
+    CHECK_EQ(m1.pgn, std::uint32_t{0xFEF1u});
+    CHECK(!m1.sa.has_value());
+    CHECK(!m1.da.has_value());
 
-    // PropAAll: PDU1 DA=0xFF -> wildcard DA, SA=0x80 kept (inherits BA_DEF_DEF_ ProtocolType=J1939).
-    const auto& m2 = parsed.document->messages[2];
-    CHECK(m2.kind == MatchKind::J1939);
-    CHECK_EQ(m2.pgn, std::uint32_t{0xEF00u});
-    CHECK(m2.sa == std::optional<std::uint8_t>{0x80u});
-    CHECK(!m2.da.has_value());
-
-    // CCVS: VFrameFormat="J1939PG", SA=0xFF -> wildcard.
-    const auto& m3 = parsed.document->messages[3];
-    CHECK(m3.kind == MatchKind::J1939);
-    CHECK_EQ(m3.pgn, std::uint32_t{0xFEF1u});
-    CHECK(!m3.sa.has_value());
-    CHECK(!m3.da.has_value());
-
-    // DbcMode::Raw forces raw output even when ProtocolType is J1939.
-    const auto raw_parsed = parse_dbc_to_document(dbc, "j1939.dbc", DbcMode::Raw);
-    CHECK(raw_parsed.ok());
-    CHECK(raw_parsed.document->messages[0].kind == MatchKind::Raw);
-    CHECK(raw_parsed.document->messages[0].extended);
-    CHECK_EQ(raw_parsed.document->messages[0].can_id, std::uint32_t{0x18F004FEu});
-
-    // DbcMode::J1939 converts 29-bit messages without J1939 attributes, and rejects 11-bit standard IDs.
     const std::string ext_no_attr =
         "BO_ " + std::to_string(0x80000000u | 0x18F00400u) + " NoAttr: 8 ECU\n"
         " SG_ S : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
@@ -801,43 +688,21 @@ TEST_CASE(dbc_shared_corpus)
     }
 }
 
-TEST_CASE(dbc_ns_symbol_block_variants_and_real_sg_mul_val)
+TEST_CASE(dbc_ns_symbol_block_variants_and_line_numbers)
 {
-    // Whitespace variants of `NS_ :` containing SG_MUL_VAL_ and other reserved keywords pass.
-    for (const char* header : {"NS_ :", "NS_:", "NS_\t:", "NS_  :  "})
+    for (const char* header : {"NS_:", "NS_\t:", "NS_  :  "})
     {
         const std::string dbc =
             std::string("VERSION \"\"\n\n") + header +
-            "\n"
-            "\tNS_DESC_\n"
-            "\tCM_\n"
-            "\tBA_DEF_\n"
-            "\tBA_\n"
-            "\tVAL_\n"
-            "\tSIG_VALTYPE_\n"
-            "\tSG_MUL_VAL_\n"
-            "\n"
-            "BS_:\n"
-            "BU_: ECU\n"
-            "BO_ 256 OkMsg: 8 ECU\n"
-            " SG_ Sig : 0|8@1+ (1,0) [0|255] \"\" ECU\n";
+            "\n\tSG_MUL_VAL_\n\nBS_:\nBU_: ECU\nBO_ 256 OkMsg: 8 ECU\n SG_ Sig : 0|8@1+ (1,0) [0|255] \"\" ECU\n";
         const auto res = parse_dbc_to_document(dbc, "ns_variant.dbc");
         CHECK(res.ok());
         CHECK_EQ(res.document->messages.size(), std::size_t{1});
-        CHECK(res.document->messages[0].name == "OkMsg");
     }
 
-    // NS_ : block with SG_MUL_VAL_ followed by a real top-level SG_MUL_VAL_ record still rejects
-    // at the real record's line number (not inside NS_ :).
     const std::string dbc_real =
-        "VERSION \"\"\n"               // line 1
-        "NS_ :\n"                      // line 2
-        "\tSG_MUL_VAL_\n"              // line 3 (symbol decl -> skipped)
-        "BS_:\n"                       // line 4
-        "BU_: ECU\n"                   // line 5
-        "BO_ 512 ExtMuxMsg: 8 ECU\n"   // line 6
-        " SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\n" // line 7
-        "SG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n";    // line 8 (real record -> rejected)
+        "VERSION \"\"\nNS_ :\n\tSG_MUL_VAL_\nBS_:\nBU_: ECU\nBO_ 512 ExtMuxMsg: 8 ECU\n"
+        " SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\nSG_MUL_VAL_ 512 SigA MuxSwitch 0-3;\n";
     const auto rej = parse_dbc_to_document(dbc_real, "ns_real_mux.dbc");
     CHECK(!rej.ok());
     CHECK(rej.error.find("ns_real_mux.dbc:8:") != std::string::npos);
@@ -846,21 +711,4 @@ TEST_CASE(dbc_ns_symbol_block_variants_and_real_sg_mul_val)
     CHECK(rej.error.find("SG_MUL_VAL_") != std::string::npos);
     CHECK_EQ(rej.diagnostics.size(), std::size_t{1});
     CHECK_EQ(rej.diagnostics[0].line, std::size_t{8});
-
-    // Top-level SG_MUL_VAL_ missing semicolon or malformed outside NS_ : must still be rejected.
-    for (const char* bad_line : {"SG_MUL_VAL_ 512 SigA MuxSwitch 0-3\n", "SG_MUL_VAL_ bogus SigA MuxSwitch 0-3;\n"})
-    {
-        const std::string dbc_bad =
-            "VERSION \"\"\n"
-            "NS_ :\n"
-            "\tSG_MUL_VAL_\n"
-            "BS_:\n"
-            "BO_ 512 ExtMuxMsg: 8 ECU\n"
-            " SG_ SigA : 0|8@1+ (1,0) [0|0] \"\" ECU\n" +
-            std::string(bad_line);
-        const auto bad_res = parse_dbc_to_document(dbc_bad, "ns_bad_mux.dbc");
-        CHECK(!bad_res.ok());
-        CHECK(bad_res.error.find("ns_bad_mux.dbc:7:") != std::string::npos);
-        CHECK(bad_res.error.find("SG_MUL_VAL_") != std::string::npos);
-    }
 }

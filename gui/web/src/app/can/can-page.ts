@@ -39,7 +39,13 @@ import { CanMonitor } from '../core/session/can-monitor';
 import { GUI_CLIENT, readableSignal } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
+import {
+  TimelineCompareStore,
+  isLocalTimelineSlot,
+  normalizeTimelineSourceToken,
+} from '../core/timeline-compare-store';
 import { CanCodecPanel } from './can-codec-panel';
+import { CanCompareBar } from './can-compare-bar';
 import { CanDecodeCell } from './can-decode-cell';
 import { CanDensityBar } from './can-density-bar';
 import { CanExportPanel } from './can-export-panel';
@@ -84,8 +90,10 @@ import {
 import { CanPageQuerySyncController } from './can-page-query-sync';
 import { CanPageReplaySyncController } from './can-page-replay-sync';
 import {
+  CanCompareRole,
   CanReplayFault,
   CanReplayLoader,
+  FOCUS_NEAREST_MAX_DISTANCE_MS,
   activeFaultsAt,
   buildStandaloneTimelineUrl,
   findNearestFrameMatch,
@@ -96,6 +104,7 @@ import { CanRowDecodeController } from './can-row-decode';
 import {
   CanFormatFilter,
   CanJ1939QueryPlan,
+  CanJ1939SwitchPreference,
   CanSearchCriteria,
   CanServerQueryPlan,
   CanTraceMode,
@@ -104,11 +113,13 @@ import {
   buildCanJ1939QueryPlan,
   buildCanServerQueryPlan,
   buildSearchCriteriaKey,
+  findJ1939MessageIndexForSwitch,
   findNearestJ1939MessageMatch,
   hasActiveCanFilters,
   matchesJ1939MessageDataOrText,
   matchesJ1939Pgn,
   matchesRawCanId,
+  resolveJ1939MessageForSwitch,
 } from './can-search';
 import { CanTraceScrollController } from './can-trace-scroll';
 
@@ -157,6 +168,7 @@ export {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     CanCodecPanel,
+    CanCompareBar,
     CanDecodeCell,
     CanDensityBar,
     CanExportPanel,
@@ -182,9 +194,13 @@ export class CanPage {
   private readonly destroyRef = inject(DestroyRef);
   private readonly language = inject(LanguageChoice);
   private readonly replayLoader = inject(CanReplayLoader);
+  private readonly compareStore = inject(TimelineCompareStore);
   private readonly route = inject(ActivatedRoute, { optional: true });
   private readonly router = inject(Router, { optional: true });
   private readonly variablesState = readableSignal(this.guiClient.variables.state);
+  private readonly sessionTimelineUrl = computed<string | null>(
+    () => this.server.session()?.timelineUrl ?? null,
+  );
 
   protected readonly rowDecode = new CanRowDecodeController(this.guiClient);
   protected readonly latestDecodeLookup = (frame: CanFrame) =>
@@ -320,10 +336,12 @@ export class CanPage {
       this.dataFilter().trim().length > 0,
   );
 
-  // --- 局所コントローラ 1: リプレイ状態・URL 復元・フォーカス調停 ---
+  // --- 局所コントローラ 1: リプレイ状態・URL 復元・比較切替・フォーカス調停 ---
   private readonly replaySync = new CanPageReplaySyncController({
     destroyRef: this.destroyRef,
     replayLoader: this.replayLoader,
+    compareStore: this.compareStore,
+    sessionTimelineUrl: this.sessionTimelineUrl,
     route: this.route,
     router: this.router,
     viewKind: this.viewKind,
@@ -338,6 +356,13 @@ export class CanPage {
   protected readonly isServerReplay = this.replaySync.isServerReplay;
   protected readonly focusAtMs = this.replaySync.focusAtMs;
   protected readonly replayCursorAtMs = this.replaySync.replayCursorAtMs;
+  protected readonly isCompareReplay = this.replaySync.isCompareReplay;
+  protected readonly activeCompareRole = this.replaySync.activeCompareRole;
+  protected readonly comparePeerToken = this.replaySync.comparePeerToken;
+  protected readonly compareAfterLabel = this.replaySync.compareAfterLabel;
+  protected readonly compareBeforeLabel = this.replaySync.compareBeforeLabel;
+  protected readonly compareReloadNotice = this.replaySync.compareReloadNotice;
+  protected readonly canReturnToTimeline = this.replaySync.canReturnToTimeline;
 
   /** ライブ実行またはリプレイ切替を識別するキー。 */
   private readonly activeSourceKey = computed(() =>
@@ -361,6 +386,27 @@ export class CanPage {
     source: this.activeSourceKey,
     computation: () => null,
   });
+
+  /**
+   * Raw CAN インスペクターの「J1939 タブへ切替」で開始した再構成 J1939 ジャンプの保留ターゲット。
+   * サーバーリプレイ・ライブ／終了済みリング双方で非同期クエリ完了後に同一バス・同一フレームの
+   * J1939 メッセージへ自動選択・スクロールする。実行やリプレイが切り替わると自動リセットする。
+   */
+  private readonly pendingJ1939Switch = linkedSignal<
+    string,
+    {
+      readonly frame: CanFrame;
+      readonly atMs: number;
+      readonly preference: CanJ1939SwitchPreference;
+    } | null
+  >({
+    source: this.activeSourceKey,
+    computation: () => null,
+  });
+
+  /** 並行 TP 等で複数候補が重なった際の構成フレーム詳細照合の世代管理・中断制御。 */
+  private j1939SwitchResolveGen = 0;
+  private j1939SwitchResolveAbort: AbortController | null = null;
 
   /** 選択中の Raw / 最新値フレームの射影（`CanInspector`・表の選択表示用）。 */
   protected readonly selectedFrame = computed<CanFrame | null>(() => {
@@ -502,31 +548,95 @@ export class CanPage {
     Math.max(0, this.filteredFrames().length - this.renderedFrames().length),
   );
 
-  /** フォーカス時刻（`?at=<ms>`）に最も近い一致フレーム集合。 */
+  /** フォーカス時刻（`?at=<ms>`）に最も近い一致フレーム集合（遠距離フレームへの誤ジャンプを抑止）。 */
   protected readonly focusMatch = computed(() =>
     this.isReplay()
-      ? findNearestFrameMatch(
-          this.filteredFrames(),
-          this.focusAtMs(),
-          this.isServerReplay()
+      ? findNearestFrameMatch(this.filteredFrames(), this.focusAtMs(), {
+          ...(this.isServerReplay()
             ? { hasOlder: this.hasServerOlder(), hasNewer: this.hasServerNewer() }
-            : undefined,
-        )
+            : {}),
+          maxDistanceMs: FOCUS_NEAREST_MAX_DISTANCE_MS,
+        })
       : null,
   );
 
-  /** 再構成済み J1939 トレースでフォーカス時刻（`?at=<ms>`）に最も近いメッセージ集合。 */
+  /** 再構成済み J1939 トレースでフォーカス時刻（`?at=<ms>`）に最も近いメッセージ集合（遠距離メッセージへの誤ジャンプを抑止）。 */
   protected readonly focusJ1939Match = computed(() =>
     this.isReplay() && this.useReconstructedJ1939()
-      ? findNearestJ1939MessageMatch(
-          this.renderedJ1939Messages(),
-          this.focusAtMs(),
-          this.isServerReplay()
+      ? findNearestJ1939MessageMatch(this.renderedJ1939Messages(), this.focusAtMs(), {
+          ...(this.isServerReplay()
             ? { hasOlder: this.hasServerOlder(), hasNewer: this.hasServerNewer() }
-            : undefined,
-        )
+            : {}),
+          maxDistanceMs: FOCUS_NEAREST_MAX_DISTANCE_MS,
+        })
       : null,
   );
+
+  /** ローカルリプレイの `.canlog` サイドカーに対し、インライン収録分が未読込・部分収録・欠落しているか。 */
+  private readonly hasIncompleteLocalCanLog = computed<boolean>(() => {
+    if (!this.isReplay() || this.isServerReplay()) return false;
+    const model = this.replayModel();
+    if (!model || model.canLog === null) return false;
+    return (
+      model.frames.length < model.canLog.retainedFrames ||
+      model.frames.length < model.canLog.totalFrames ||
+      model.canLog.droppedFrames > 0
+    );
+  });
+
+  /** リプレイのフォーカス時刻付近に一致するフレーム／J1939 メッセージが存在しないか（未読込ページ外・部分収録は除外）。 */
+  protected readonly focusNoMatch = computed<boolean>(() => {
+    if (!this.isReplay() || this.viewKind() !== 'trace') return false;
+    const targetMs = this.focusAtMs();
+    if (targetMs === null) return false;
+    if (
+      this.replayLoading() ||
+      this.replayError() !== null ||
+      this.replayModel() === null ||
+      this.isTraceQueryLoading() ||
+      this.replayRecordingState() === 'not-recorded' ||
+      this.replayRecordingState() === 'empty' ||
+      this.hasIncompleteLocalCanLog()
+    ) {
+      return false;
+    }
+    const hasOlder = this.isServerReplay() && this.hasServerOlder();
+    const hasNewer = this.isServerReplay() && this.hasServerNewer();
+    if (this.useReconstructedJ1939()) {
+      if (this.j1939Error() !== null || this.focusJ1939Match() !== null) return false;
+      const msgs = this.renderedJ1939Messages();
+      if (msgs.length === 0) return false;
+      if (hasOlder && Number.isFinite(msgs[0].at_ms) && targetMs < msgs[0].at_ms - 1e-9) {
+        return false;
+      }
+      const last = msgs[msgs.length - 1];
+      if (hasNewer && Number.isFinite(last.at_ms) && targetMs > last.at_ms + 1e-9) {
+        return false;
+      }
+      return true;
+    }
+    if (this.rawQueryError() !== null || this.focusMatch() !== null) return false;
+    const frames = this.filteredFrames();
+    if (frames.length === 0) return false;
+    let firstAt: number | null = null;
+    let lastAt: number | null = null;
+    for (const f of frames) {
+      if (f.atMs !== null && Number.isFinite(f.atMs)) {
+        firstAt = f.atMs;
+        break;
+      }
+    }
+    for (let i = frames.length - 1; i >= 0; i--) {
+      const at = frames[i].atMs;
+      if (at !== null && Number.isFinite(at)) {
+        lastAt = at;
+        break;
+      }
+    }
+    if (hasOlder && firstAt !== null && targetMs < firstAt - 1e-9) return false;
+    if (hasNewer && lastAt !== null && targetMs > lastAt + 1e-9) return false;
+    return true;
+  });
 
   /** リプレイタイムラインに含まれる通信障害一覧。 */
   protected readonly replayFaults = computed<readonly CanReplayFault[]>(() =>
@@ -594,10 +704,11 @@ export class CanPage {
   });
 
   /**
-   * ローカル `.timeline.json` が隣接 `.canlog` サイドカーを持つため単体ファイル選択では
-   * 全フレームを読み込めていない状態（特にインライン `can_frames` が空の場合）。
+   * ローカル `.timeline.json` が外部 `.canlog` サイドカーを宣言しているときのインラインプレビュー情報。
+   * 単体ファイル選択では隣接 `.canlog` ファイルの有無や内容を参照できないため、常にプレビュー表示であることを明示する。
    */
   protected readonly localSidecarUnread = computed<{
+    readonly kind: 'empty' | 'partial' | 'preview';
     readonly totalFrames: number;
     readonly retainedFrames: number;
     readonly inlineFrames: number;
@@ -606,12 +717,25 @@ export class CanPage {
       return null;
     }
     const model = this.replayModel();
-    if (!model || model.canLog === null) return null;
-    if (model.frames.length >= model.canLog.retainedFrames) return null;
+    if (!model || model.canLog === null || this.replayRecordingState() !== 'recorded') {
+      return null;
+    }
+    const inlineFrames = model.frames.length;
+    const totalFrames = model.canLog.totalFrames;
+    const retainedFrames = model.canLog.retainedFrames;
+    const kind: 'empty' | 'partial' | 'preview' =
+      inlineFrames === 0 && totalFrames > 0
+        ? 'empty'
+        : inlineFrames < retainedFrames ||
+            inlineFrames < totalFrames ||
+            model.canLog.droppedFrames > 0
+          ? 'partial'
+          : 'preview';
     return {
-      totalFrames: model.canLog.totalFrames,
-      retainedFrames: model.canLog.retainedFrames,
-      inlineFrames: model.frames.length,
+      kind,
+      totalFrames,
+      retainedFrames,
+      inlineFrames,
     };
   });
 
@@ -626,7 +750,11 @@ export class CanPage {
 
   /** リプレイ時の実効 CAN 記録状態（`.canlog` にフレームがあれば `recorded` として扱う）。 */
   protected readonly replayRecordingState = computed(() => {
-    if (this.isServerReplay() && (this.serverRetention()?.retained_frames ?? 0) > 0) {
+    if (
+      this.isServerReplay() &&
+      ((this.serverRetention()?.total_frames ?? 0) > 0 ||
+        (this.serverRetention()?.retained_frames ?? 0) > 0)
+    ) {
       return 'recorded' as const;
     }
     return this.replayModel()?.recordingState ?? 'not-recorded';
@@ -833,10 +961,10 @@ export class CanPage {
     return 'other';
   });
 
-  /** 選択中フレームに対応するタイムライン API パス（リプレイ元 URL または現在の実行のタイムライン）。 */
+  /** 選択中フレームに対応するタイムライン識別子（`api/timeline/<id>` / `local:after` / `local:before` または現在の実行のタイムライン）。 */
   protected readonly inspectorTimelineUrl = computed<string | null>(() => {
     if (this.isReplay()) {
-      return this.replayModel()?.sourceUrl ?? null;
+      return normalizeTimelineSourceToken(this.replayModel()?.sourceUrl ?? null);
     }
     if (this.externalMonitor() !== null) {
       return null;
@@ -852,20 +980,29 @@ export class CanPage {
     return msg !== null ? msg.at_ms : null;
   });
 
-  /** Run 画面（`/`）のタイムラインへ直接 Router 遷移できるか（現在のセッションと一致する場合）。 */
+  /** Run 画面（`/`）のタイムラインへ直接 Router 遷移できるか（有効なサーバーパスまたは有効なローカルスロットで時刻選択済み）。 */
   protected readonly canOpenInRunTimeline = computed(() => {
     const target = this.inspectorTimelineUrl();
-    const sessionUrl = normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null);
     const atMs = this.selectedInspectorAtMs();
-    return target !== null && sessionUrl !== null && target === sessionUrl && atMs !== null;
+    if (target === null || atMs === null) return false;
+    if (isLocalTimelineSlot(target)) {
+      return this.compareStore.getLocal(target) !== null;
+    }
+    return normalizeTimelineApiPath(target) !== null;
   });
 
-  /** 選択中フレーム／メッセージの時刻を別タブのスタンドアロン時間の軸ページで開く URL。 */
+  /** 選択中フレーム／メッセージの時刻を別タブのスタンドアロン時間の軸ページで開く URL（サーバーパスのみ。比較相手もサーバーパスなら `compareRole` に応じて After/Before 順序を保って `&compare=` を付与）。 */
   protected readonly standaloneTimelineHref = computed<string | null>(() => {
     const atMs = this.selectedInspectorAtMs();
     const target = this.inspectorTimelineUrl();
     if (atMs === null || !target) return null;
-    return buildStandaloneTimelineUrl(target, this.language.current, atMs);
+    const serverTarget = normalizeTimelineApiPath(target);
+    if (!serverTarget) return null;
+    const serverPeer = this.isReplay() ? normalizeTimelineApiPath(this.comparePeerToken()) : null;
+    if (this.isReplay() && this.activeCompareRole() === 'before' && serverPeer !== null) {
+      return buildStandaloneTimelineUrl(serverPeer, this.language.current, atMs, serverTarget);
+    }
+    return buildStandaloneTimelineUrl(serverTarget, this.language.current, atMs, serverPeer);
   });
 
   protected readonly tableRegionLabel = computed(() =>
@@ -953,6 +1090,7 @@ export class CanPage {
   protected readonly exportRecordingTitle = this.codecExport.exportRecordingTitle;
   protected readonly activeConfigFile = this.codecExport.activeConfigFile;
   protected readonly selectedBusCodecCount = this.codecExport.selectedBusCodecCount;
+  protected readonly selectedBusJ1939CodecCount = this.codecExport.selectedBusJ1939CodecCount;
 
   protected readonly formatTime = formatTimeMs;
   protected readonly formatDelta = formatDeltaMs;
@@ -981,6 +1119,7 @@ export class CanPage {
       requestFocusTimeScroll: () => this.traceScroll.requestFocusTimeScroll(),
       clearScrollIntent: () => this.traceScroll.clearScrollIntent(),
       isProbingCurrentReplay: () => this.replaySync.isProbingCurrentReplay(),
+      isFocusAutoSelected: () => this.replaySync.isFocusAutoSelected(),
     });
     this.replaySync.attachRuntime({
       queryState: this.queryState,
@@ -998,6 +1137,7 @@ export class CanPage {
     });
 
     this.destroyRef.onDestroy(() => {
+      this.abortJ1939SwitchResolve();
       this.replaySync.dispose();
       this.querySync.stopSubscription();
       this.rowDecode.dispose();
@@ -1023,13 +1163,84 @@ export class CanPage {
     // 16–17: URL queryParamMap 復元 / ?at= 最寄り行自動選択
     this.replaySync.registerEffects();
 
+    // 17a: Run・リプレイ・フォーカス・検索条件・モード・ビュー切替時は進行中の J1939 候補詳細照合を即時中断し遅延応答の上書きを防ぐ
+    effect(() => {
+      this.activeSourceKey();
+      this.replaySync.focusRequestSeq();
+      this.searchCriteriaKey();
+      this.mode();
+      this.viewKind();
+      untracked(() => this.abortJ1939SwitchResolve());
+    });
+
+    // 17b: Raw -> 再構成 J1939 インスペクター切替時の対象メッセージ自動選択
+    effect(() => {
+      const pending = this.pendingJ1939Switch();
+      if (pending === null) return;
+      if (!this.useReconstructedJ1939()) {
+        if (
+          this.mode() === 'j1939' &&
+          this.viewKind() === 'trace' &&
+          this.queryState().j1939Unsupported
+        ) {
+          untracked(() => {
+            this.cancelPendingJ1939Switch();
+            if (this.selection() === null) {
+              this.selection.set({ kind: 'trace-frame', frame: pending.frame });
+            }
+          });
+        } else {
+          untracked(() => this.cancelPendingJ1939Switch());
+        }
+        return;
+      }
+      const qs = this.queryState();
+      if (qs.j1939Loading || this.j1939SearchPending()) return;
+      const msgs = this.renderedJ1939Messages();
+      const bounds = {
+        hasOlder: this.hasServerOlder(),
+        hasNewer: this.hasServerNewer(),
+        maxDistanceMs: FOCUS_NEAREST_MAX_DISTANCE_MS,
+      };
+      const resolution = resolveJ1939MessageForSwitch(
+        msgs,
+        pending.atMs,
+        pending.preference,
+        bounds,
+      );
+      untracked(() => {
+        if (resolution.kind === 'matched') {
+          this.cancelPendingJ1939Switch();
+          const matched = msgs[resolution.index];
+          this.selectJ1939Message(matched);
+          this.traceScroll.requestJ1939SeqScroll(matched.seq);
+          return;
+        }
+        if (resolution.kind === 'ambiguous') {
+          this.pendingJ1939Switch.set(null);
+          const candidates = resolution.candidateIndices.map((idx) => msgs[idx]);
+          void this.resolveAmbiguousJ1939Switch(
+            qs.runId,
+            pending.atMs,
+            pending.preference,
+            candidates,
+          );
+          return;
+        }
+        this.cancelPendingJ1939Switch();
+      });
+    });
+
     // 18–19: 仮想スクロール範囲監視 / 単一スクロール調停 afterRenderEffect
     this.traceScroll.registerEffects();
   }
 
   protected setViewKind(next: CanViewKind): void {
-    if (next !== 'trace' && this.traceScroll.hasPendingRawJump()) {
-      this.traceScroll.clearScrollIntent();
+    if (next !== 'trace') {
+      this.cancelPendingJ1939Switch();
+      if (this.traceScroll.hasPendingRawJump()) {
+        this.traceScroll.clearScrollIntent();
+      }
     }
     this.viewKind.set(next);
     if (next === 'latest') {
@@ -1042,11 +1253,52 @@ export class CanPage {
   }
 
   protected setMode(next: CanTraceMode): void {
+    this.cancelPendingJ1939Switch();
     if (this.mode() !== next && this.traceScroll.hasPendingRawJump()) {
       this.traceScroll.clearScrollIntent();
     }
     this.mode.set(next);
     this.replaySync.clearIncompatibleSelectionForMode(next);
+  }
+
+  protected switchModeFromInspector(next: CanTraceMode): void {
+    const selected = this.selectedFrame();
+    const atMs = selected?.atMs ?? null;
+    const isTpFrame =
+      selected?.j1939 !== null &&
+      selected?.j1939 !== undefined &&
+      (selected.j1939.pgn === 0xec00 || selected.j1939.pgn === 0xeb00);
+    if (next === 'j1939' && this.viewKind() === 'latest' && isTpFrame) {
+      this.viewKind.set('trace');
+    }
+    this.setMode(next);
+    if (next !== 'j1939' || selected === null) {
+      return;
+    }
+    if (this.useReconstructedJ1939() && atMs !== null && Number.isFinite(atMs)) {
+      if (this.isReplay()) {
+        this.replaySync.retireCurrentFocus();
+      }
+      this.pendingJ1939Switch.set({
+        frame: selected,
+        atMs,
+        preference: {
+          network: selected.network,
+          seq: selected.seq,
+          pgn: selected.j1939?.pgn ?? null,
+          sa: selected.j1939?.sa ?? null,
+          da: selected.j1939?.da ?? null,
+          isTpFrame,
+        },
+      });
+      if (!this.querySync.jumpJ1939ForSwitch(atMs)) {
+        this.cancelPendingJ1939Switch();
+      }
+      return;
+    }
+    if (!this.useReconstructedJ1939() && this.isReplay() && this.selection() !== null) {
+      this.replaySync.markCurrentFocusApplied();
+    }
   }
 
   protected openFilePicker(): void {
@@ -1062,15 +1314,33 @@ export class CanPage {
   }
 
   protected focusAtFailure(): void {
+    this.cancelPendingJ1939Switch();
     this.replaySync.focusAtFailure();
   }
 
   protected focusAtFault(fault: CanReplayFault): void {
+    this.cancelPendingJ1939Switch();
     this.replaySync.focusAtFault(fault);
   }
 
   protected openTimelineAt(atMs: number | null): void {
     this.replaySync.openTimelineAt(atMs);
+  }
+
+  protected returnToTimeline(atMs: number | null = this.replaySync.computeCarryAtMs()): void {
+    this.replaySync.returnToTimeline(atMs);
+  }
+
+  protected switchCompareRole(role: CanCompareRole): void {
+    this.replaySync.switchCompareSide(role);
+  }
+
+  protected swapCompareSide(): void {
+    this.replaySync.switchCompareSide();
+  }
+
+  protected dismissCompareReloadNotice(): void {
+    this.replaySync.dismissReloadNotice();
   }
 
   protected isFocusNearest(frame: CanFrame): boolean {
@@ -1118,6 +1388,7 @@ export class CanPage {
   }
 
   protected resumeFollow(): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.resumeFollow();
   }
 
@@ -1126,14 +1397,17 @@ export class CanPage {
   }
 
   protected returnToLiveTail(): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.returnToLiveTail();
   }
 
   protected clearBuffer(): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.clearBuffer();
   }
 
   protected clearFilters(): void {
+    this.cancelPendingJ1939Switch();
     this.busFilter.set('');
     this.dataFilter.set('');
     this.formatFilter.set('all');
@@ -1145,14 +1419,17 @@ export class CanPage {
   }
 
   protected loadEarlier(): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.loadEarlier(this.hiddenEarlierCount());
   }
 
   protected loadNewer(): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.loadNewer();
   }
 
   protected jumpToBucketMs(targetMs: number): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.jumpToBucketMs(targetMs);
   }
 
@@ -1173,6 +1450,7 @@ export class CanPage {
   }
 
   protected selectFrame(frame: CanFrame): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.clearJ1939Detail();
     this.selection.set({ kind: 'trace-frame', frame });
     if (this.isReplay()) {
@@ -1184,6 +1462,7 @@ export class CanPage {
   }
 
   protected selectLatestRow(row: CanLatestRow): void {
+    this.cancelPendingJ1939Switch();
     this.querySync.clearJ1939Detail();
     this.selection.set({
       kind: 'latest-row',
@@ -1209,18 +1488,20 @@ export class CanPage {
     msg: CanJ1939MessageItem,
     options: { fromFocus?: boolean } = {},
   ): void {
+    if (!options.fromFocus) {
+      this.cancelPendingJ1939Switch();
+    }
     this.querySync.recordSelectedJ1939Detail(msg);
     this.selection.set({ kind: 'j1939-message', message: msg });
-    if (this.isReplay()) {
-      if (!options.fromFocus) {
-        this.replaySync.retireCurrentFocus();
-      }
+    if (this.isReplay() && !options.fromFocus) {
+      this.replaySync.retireCurrentFocus();
       this.replayCursorAtMs.set(Number.isFinite(msg.at_ms) ? msg.at_ms : null);
     }
     this.querySync.loadJ1939Detail(msg.seq);
   }
 
   protected jumpToRawConstituentFrame(cf: CanJ1939ConstituentFrame): void {
+    this.cancelPendingJ1939Switch();
     const raw = cf.frame;
     const rawFrame = queryItemToCanFrame(raw);
     const commitBuckets = this.querySync.beginRawConstituentJump();
@@ -1230,10 +1511,10 @@ export class CanPage {
     this.querySync.resetJ1939DetailSyncAndClear();
     this.selection.set({ kind: 'trace-frame', frame: rawFrame });
     if (this.isReplay()) {
+      this.replaySync.retireCurrentFocus();
       this.replayCursorAtMs.set(
         raw.at_ms !== null && Number.isFinite(raw.at_ms) ? raw.at_ms : null,
       );
-      this.replaySync.markCurrentFocusApplied();
     }
     commitBuckets();
     if (this.isLiveRunning() && !this.pausedFollow()) {
@@ -1259,11 +1540,116 @@ export class CanPage {
   }
 
   protected closeInspector(): void {
+    this.cancelPendingJ1939Switch();
     if (this.isReplay()) {
       this.replaySync.retireCurrentFocus();
     }
     this.selection.set(null);
     this.querySync.clearJ1939Detail();
+  }
+
+  private abortJ1939SwitchResolve(): void {
+    this.j1939SwitchResolveGen += 1;
+    if (this.j1939SwitchResolveAbort !== null) {
+      this.j1939SwitchResolveAbort.abort();
+      this.j1939SwitchResolveAbort = null;
+    }
+  }
+
+  private cancelPendingJ1939Switch(): void {
+    this.abortJ1939SwitchResolve();
+    this.pendingJ1939Switch.set(null);
+  }
+
+  /**
+   * 複数の並行 J1939 TP 転送（または単一 TP 転送の中間 `seq`）が候補になった際、
+   * 既存の J1939 詳細 API の構成フレーム `seq` 列から所属転送を一意に確定する。
+   * 待機中に行選択・モード切替・Run/リプレイ切替が起きた場合は遅延応答を破棄する。
+   */
+  private async resolveAmbiguousJ1939Switch(
+    runId: string | null,
+    atMs: number,
+    preference: CanJ1939SwitchPreference,
+    candidates: readonly CanJ1939MessageItem[],
+  ): Promise<void> {
+    this.abortJ1939SwitchResolve();
+    const rawSeq = preference.seq;
+    if (
+      runId === null ||
+      rawSeq === undefined ||
+      !Number.isFinite(rawSeq) ||
+      candidates.length === 0 ||
+      typeof this.guiClient.getCanJ1939MessageDetail !== 'function'
+    ) {
+      return;
+    }
+
+    const gen = this.j1939SwitchResolveGen;
+    const expectedSourceKey = untracked(() => this.activeSourceKey());
+    const expectedFocusReqSeq = untracked(() => this.replaySync.focusRequestSeq());
+    const expectedCriteriaKey = untracked(() => this.searchCriteriaKey());
+    const ac = new AbortController();
+    this.j1939SwitchResolveAbort = ac;
+
+    const isStillCurrent = (): boolean =>
+      !ac.signal.aborted &&
+      this.j1939SwitchResolveGen === gen &&
+      untracked(() => this.activeSourceKey()) === expectedSourceKey &&
+      untracked(() => this.replaySync.focusRequestSeq()) === expectedFocusReqSeq &&
+      untracked(() => this.searchCriteriaKey()) === expectedCriteriaKey &&
+      untracked(() => this.queryState().runId) === runId &&
+      untracked(() => this.useReconstructedJ1939()) &&
+      untracked(() => this.mode()) === 'j1939' &&
+      untracked(() => this.viewKind()) === 'trace' &&
+      untracked(() => !this.queryState().j1939Loading && !this.j1939SearchPending()) &&
+      untracked(() => this.selection()) === null;
+
+    const constituentSeqsByMessageSeq = new Map<number, ReadonlySet<number>>();
+    const batchSize = 8;
+    try {
+      for (let start = 0; start < candidates.length; start += batchSize) {
+        if (!isStillCurrent()) return;
+        const batch = candidates.slice(start, start + batchSize);
+        const settled = await Promise.allSettled(
+          batch.map((cand) =>
+            this.guiClient.getCanJ1939MessageDetail(runId, cand.seq, { signal: ac.signal }),
+          ),
+        );
+        if (!isStillCurrent()) return;
+        for (let i = 0; i < batch.length; i++) {
+          const result = settled[i];
+          if (result.status === 'fulfilled' && result.value.found) {
+            constituentSeqsByMessageSeq.set(
+              batch[i].seq,
+              new Set(result.value.frames.map((cf) => cf.frame.seq)),
+            );
+          }
+        }
+      }
+
+      if (!isStillCurrent()) return;
+      const currentMsgs = untracked(() => this.renderedJ1939Messages());
+      const matchedIdx = findJ1939MessageIndexForSwitch(
+        currentMsgs,
+        atMs,
+        preference,
+        {
+          hasOlder: untracked(() => this.hasServerOlder()),
+          hasNewer: untracked(() => this.hasServerNewer()),
+          maxDistanceMs: FOCUS_NEAREST_MAX_DISTANCE_MS,
+        },
+        constituentSeqsByMessageSeq,
+      );
+      if (matchedIdx === null) return;
+      const matched = currentMsgs[matchedIdx];
+      this.j1939SwitchResolveAbort = null;
+      this.selectJ1939Message(matched);
+      this.traceScroll.requestJ1939SeqScroll(matched.seq);
+    } finally {
+      if (this.j1939SwitchResolveAbort === ac) {
+        this.j1939SwitchResolveAbort = null;
+      }
+    }
   }
 
   protected onRowKeydown(event: KeyboardEvent, frame: CanFrame): void {

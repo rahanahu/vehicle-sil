@@ -336,7 +336,8 @@ void events_usage(const Options& o)
 #endif
     const auto fastest_exit_ms = [&](bool open_stdin, const std::vector<std::string>& args,
                                      const std::string& initial_stdin, int expected_code,
-                                     const std::vector<std::pair<std::string, std::string>>& env) {
+                                     const std::vector<std::pair<std::string, std::string>>& env,
+                                     std::optional<std::chrono::milliseconds> early_ok = std::nullopt) {
         std::chrono::milliseconds best{999999};
         for (int attempt = 0; attempt < 3; ++attempt)
         {
@@ -358,10 +359,14 @@ void events_usage(const Options& o)
             require(status.has_value() && !status->signal && status->code == expected_code,
                     "clean exit status " + std::to_string(expected_code) + ", got " + code_text(status));
             best = std::min(best, elapsed);
+            if (early_ok.has_value() && best < *early_ok)
+            {
+                break;
+            }
         }
         return best;
     };
-    const auto baseline_ms = fastest_exit_ms(false, {"--version"}, "", 0, {});
+    const auto baseline_ms = fastest_exit_ms(false, {"--version"}, "", 0, {}, 500ms);
     const auto limit_ms =
         kUnderTsan ? std::max(std::chrono::milliseconds{2000}, baseline_ms + std::chrono::milliseconds{1800})
                    : std::max(scaled_timeout(2000ms), baseline_ms + scaled_timeout(1800ms));
@@ -378,10 +383,10 @@ void events_usage(const Options& o)
         tsan_opts += "atexit_sleep_ms=" + std::to_string(tsan_sleep_ms.count());
         child_env.emplace_back("TSAN_OPTIONS", std::move(tsan_opts));
     }
-    const auto devnull_ms = fastest_exit_ms(false, {"serve", "--once", "missing.yaml"}, "", 0, child_env);
+    const auto devnull_ms = fastest_exit_ms(false, {"serve", "--once", "missing.yaml"}, "", 0, child_env, limit_ms);
     const auto open_serve_ms =
-        fastest_exit_ms(true, {"serve", "--once", "missing.yaml"}, "{\"command\":\"run\"}\n", 3, child_env);
-    const auto open_run_ms = fastest_exit_ms(true, {"run", "--stdin-commands", "missing.yaml"}, "", 3, child_env);
+        fastest_exit_ms(true, {"serve", "--once", "missing.yaml"}, "{\"command\":\"run\"}\n", 3, child_env, limit_ms);
+    const auto open_run_ms = fastest_exit_ms(true, {"run", "--stdin-commands", "missing.yaml"}, "", 3, child_env, limit_ms);
     const auto limit_note =
         " ms (limit " + std::to_string(limit_ms.count()) + " ms, baseline " + std::to_string(baseline_ms.count()) + " ms)";
     require(devnull_ms < limit_ms,
@@ -745,13 +750,17 @@ void stop_once(const Options& o)
     const long deaf = read_pid((dir / "Deaf.pid").string(), 60s);
     live.write("{\"command\":\"stop\"}\n");
     live.wait_for({"\"phase\":\"stopping\""});
+    const std::size_t heartbeats_before_eof = events_with(live.lines(), {"\"event\":\"heartbeat\""}).size();
     live.process().close_input();
-    std::this_thread::sleep_for(1500ms);
+    // Wait for a post-EOF heartbeat (~1 s) to prove the launcher's event loop ticked after
+    // seeing stdin EOF without triggering a second stop or killing Deaf.
+    live.wait_for_count({"\"event\":\"heartbeat\""}, heartbeats_before_eof + 1);
     const bool waitsAfterEof = !live.process().poll().has_value() && process_alive(deaf) &&
                                events_with(live.lines(), {"\"state\":\"killed\""}).empty();
-    // A closed output is seen within a second (the heartbeat).
+    // A closed output is seen on the next 1 s heartbeat (just synchronized above); wait > 1 s
+    // so the heartbeat write fails with EPIPE and on_closed runs before asserting.
     live.process().finish_output(0ms);
-    std::this_thread::sleep_for(3000ms);
+    std::this_thread::sleep_for(1500ms);
     const bool waitsAfterClose = !live.process().poll().has_value() && process_alive(deaf);
     // The launcher's death ends Deaf.
     kill_one(live.process().id());

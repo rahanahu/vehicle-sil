@@ -233,6 +233,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 | 0007 | SIL Kit のヘッダーでコンパイルし、lifecycle を始めるすべてのプログラム（変更はヘッダーだけの C++ API にある）。`vehicle_sil_launch serve` のように participant を次々に作っては破棄するプロセスで問題になる | MinGW では、lifecycle を始めた participant 1 つごとに Win32 の `Event` ハンドルが 1 つ増える（「[MinGW GCC（`winpthreads`）: `std::recursive_mutex` の破棄で Win32 の `Event` ハンドルがリークする](#mingw-gccwinpthreads-stdrecursive_mutex-の破棄で-win32-の-event-ハンドルがリークする)」） |
 | 0008 | ネットワークシミュレーターを作る participant（`vehicle_sil_can_bus_simulator`） | `INetworkSimulator::GetControllerMetadata` がなく、シミュレーターが `ControllerDescriptor` から `(participantName, controllerName, networkName)` を解決できない（participant や controller 名で対象を絞る CAN 遮断ルールが一致しない） |
 | 0009 | `sil-kit-system-controller`（`launch_can_monitor.coordinated_sync` が起動する） | AddressSanitizer 有効時に、`WaitForFinalState()` が戻った直後に coordinated の peer が切断されると、`sil-kit-system-controller` が終了時に `stack-use-after-scope` で異常終了することがある |
+| 0010 | 仮想時間の同期をする participant（launcher のコントローラーと実行の ECU） | 同期している participant が抜けるのと同時に lifecycle を始めると、SIL Kit の時間同期のポリシーを共通のロックなしに読み書きする（データ競合。ThreadSanitizer が報告する） |
 
 `vehicle_sil_launch run` が立てる registry と、vehicle-sil のビルドで作った実行ファイルには、全部のパッチが適用されています。
 
@@ -521,7 +522,7 @@ required でない coordinated の participant が、この順になります。
 
 ## SIL Kit へのパッチ
 
-`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8`（固定コミット）に `git format-patch` で作ったもので、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008 は上流の単体テストを含みます。
+`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8`（固定コミット）に `git format-patch` で作ったもので、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008、0010 は上流の単体テストを含みます。
 
 | パッチ | 直すもの |
 |---|---|
@@ -534,8 +535,9 @@ required でない coordinated の participant が、この順になります。
 | [0007](#0007-c-api-の-startlifecycle-が始めるスレッドを-join-する) | C++ API の `StartLifecycle()` が始めるスレッドを join する |
 | [0008](#0008-ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する) | ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する |
 | [0009](#0009-sil-kit-system-controller-で-silkitcontroller-より先に-participant-を破棄する) | `sil-kit-system-controller` で `SilKitController` より先に participant を破棄する |
+| [0010](#0010-participant-が抜けるときに時間同期のポリシーを-mutex-の下で読む) | participant が抜けるときに、時間同期のポリシーを mutex の下で読む |
 
-**上流への報告**: いずれも未報告です。0001、0002、0004、0005 は上流の `main` でも同じコードです（0003、0006、0007、0008、0009 は上流の `main` を確認していません）。
+**上流への報告**: いずれも未報告です。0001、0002、0004、0005 は上流の `main` でも同じコードです（0003、0006、0007、0008、0009、0010 は上流の `main` を確認していません）。
 
 ### 0001: LIN の Master が dynamic response のノードを数えない
 
@@ -626,6 +628,16 @@ required でない coordinated の participant が、この順になります。
 **上流の再現テスト**: なし（AddressSanitizer 有効時の vehicle-sil の `launch_can_monitor.coordinated_sync` で再現する）。
 
 **検証**: `linux-clang-asan` で `launch_can_monitor.coordinated_sync` の 32 並列 × 100 回ストレステスト（計 3,200 回）を実行して確認しています（パッチ適用前は 32 ワーカー中 6 ワーカーで `stack-use-after-scope` が再現し、適用後は 32 ワーカーすべてで 0 回になりました）。あわせて `linux-clang-tsan` で `launch_can_monitor.*` を確認しています。
+
+### 0010: participant が抜けるときに時間同期のポリシーを mutex の下で読む
+
+**内容**: 仮想時間の同期をする participant が抜けると、`TimeSyncService` のサービス検出ハンドラーが I/O ワーカースレッドで動き、`ProcessSimulationTimeUpdate()` を呼ぶ前に `_timeSyncPolicy` を確かめます。この確認は `_timeSyncPolicyMx` を取らずに `shared_ptr` を読んでいました。一方、`StartLifecycle()` は呼び出し側のスレッドで、その mutex の下でポリシーを作ります（`InitializeTimeSyncPolicy()` → `SetupTimeSyncPolicy()`）。ハンドラーは、`GetTimeSyncPolicy()` と同じように mutex の下でポインターを取るようになりました。ポリシーは一度作られると置き換わらないので、ロックを放した後もポインターは有効です。
+
+**vehicle-sil が必要とする理由**: `SimulationController::start()` は、required の participant が全部参加したときにコントローラーの lifecycle を始めます。その瞬間に participant が抜けると（`launch_run.manual_stranger` では、名前を打ち間違えた participant がシミュレーションの開始時に抜けます）、ThreadSanitizer が `vehicle_sil_launch` でこの競合を報告し、実行が ThreadSanitizer の終了コードで終わっていました（`linux-clang-tsan`）。
+
+**上流の再現テスト**: `Test_TimeSyncService.peer_removal_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy`（パッチに含む）。修正がないと、ThreadSanitizer の下で毎回この競合を報告します。
+
+**検証**: ThreadSanitizer の下で上流の単体テストを実行して確認しています（新しいテストは、修正なしで 5 回中 5 回競合を報告し、修正ありで 10 回中 0 回。`Test_TimeSyncService.*` と `Test_LifecycleService.*` は成功）。あわせて vehicle-sil の `linux-clang-tsan` のテストを確認しています。
 
 ## 上流を更新する手順
 

@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { CheckResult, Front, Readable, VariableScalar } from '@vehicle-sil/gui-client';
+import { ActionError, CheckResult, Front, Readable, VariableScalar } from '@vehicle-sil/gui-client';
 import { GUI_FRONT } from './gui-client';
 import { RunCommands, extractTimeLock } from './run-commands';
 
@@ -279,5 +279,56 @@ describe('RunCommands', () => {
       raw: { time_lock: { locked: true, because: ['ETH_EXT', 'CanBridge'] } },
     } as unknown as CheckResult;
     expect(extractTimeLock(locked)).toEqual({ locked: true, because: ['ETH_EXT', 'CanBridge'] });
+  });
+
+  it('increments selfRunStartedSeq strictly after front.run.start resolves and never on refusal, 409 rejection, or starting()', async () => {
+    expect(commands.selfRunStartedSeq()).toBe(0);
+
+    // 1. Pre-validation refusal (staged params + scenario) must not increment
+    commands.stageParameters({ 'Engine.engine.mode': 1 });
+    commands.start({ scenario: 'scenarios/throttle.yaml' }, 'forever.yaml');
+    await Promise.resolve();
+    expect(commands.selfRunStartedSeq()).toBe(0);
+    commands.clearStagedParameters();
+
+    // 2. While starting() is true and POST /api/run is still pending, must not increment
+    let resolveStart!: () => void;
+    let rejectStart!: (err: unknown) => void;
+    startSpy.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          resolveStart = resolve;
+          rejectStart = reject;
+        }),
+    );
+    starting.set(true);
+    commands.start({ speed: 1 }, 'sim.yaml');
+    await Promise.resolve();
+    expect(commands.selfRunStartedSeq()).toBe(0);
+
+    // 3. HTTP 409 / ActionError rejection must not increment
+    rejectStart(new ActionError('already-running', 'a run is already running', 'refused'));
+    await Promise.resolve();
+    await Promise.resolve();
+    starting.set(false);
+    expect(commands.selfRunStartedSeq()).toBe(0);
+
+    // 4. Normal resolution increments selfRunStartedSeq exactly once
+    startSpy.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    starting.set(true);
+    commands.start({ speed: 1 }, 'sim.yaml');
+    await Promise.resolve();
+    expect(commands.selfRunStartedSeq()).toBe(0);
+
+    resolveStart();
+    await Promise.resolve();
+    await Promise.resolve();
+    starting.set(false);
+    expect(commands.selfRunStartedSeq()).toBe(1);
   });
 });

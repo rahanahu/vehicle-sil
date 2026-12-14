@@ -141,6 +141,30 @@ inline void check_frames(const std::vector<J1939Frame>& actual, const std::vecto
     return {static_cast<std::uint8_t>(v), static_cast<std::uint8_t>(v >> 8), static_cast<std::uint8_t>(v >> 16)};
 }
 [[nodiscard]] inline Bytes request(std::uint32_t pgn) { return le24(pgn); }
+[[nodiscard]] inline Bytes name_bytes(std::uint64_t name)
+{
+    Bytes out(8);
+    for (int i = 0; i < 8; ++i)
+    {
+        out[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(name >> (8 * i));
+    }
+    return out;
+}
+[[nodiscard]] inline J1939Frame claim(Address sa, std::uint64_t name)
+{
+    return frame(6, kPgnAddressClaim, sa, kGlobal, name_bytes(name));
+}
+[[nodiscard]] inline J1939Frame cannot_claim(std::uint64_t name) { return claim(kNull, name); }
+[[nodiscard]] inline J1939Frame req(Address from, Address to, std::uint32_t pgn)
+{
+    return frame(6, kPgnRequest, from, to, request(pgn));
+}
+[[nodiscard]] inline vehicle_sil::j1939::NetworkOptions quiet()
+{
+    vehicle_sil::j1939::NetworkOptions options;
+    options.warning = [](std::string_view) {};
+    return options;
+}
 /// Acknowledgement payload: control byte, 0xFF, two reserved 0xFF, requester address, PGN.
 [[nodiscard]] inline Bytes acknowledgement(std::uint8_t control, std::uint8_t requester, std::uint32_t pgn)
 {

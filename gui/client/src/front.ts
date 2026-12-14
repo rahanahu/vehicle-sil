@@ -313,6 +313,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     controls,
     scenario,
     timelineUrl,
+    timelines: low.session.timelines,
     runtime: low.session.runtime,
     stagedParameters: stagedController.stagedParameters,
     outside: outside.value,

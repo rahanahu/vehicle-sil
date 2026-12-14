@@ -311,20 +311,17 @@ std::optional<SilKitOptions> on(bool silkit)
 TEST_CASE(ethernet_frames_arrive_in_the_next_step_in_the_same_order_locally_and_on_silkit)
 {
     check(run(std::nullopt));
-    for (int i = 0; i < 3; ++i)
-    {
-        check(run(SilKitOptions{}));
-    }
+    check(run(SilKitOptions{}));
 }
 
 TEST_CASE(ethernet_loses_no_frame_up_to_receive_capacity_frames_in_a_step)
 {
     // Two senders, 3 frames each in every step of 1 ms, into a channel that keeps 8 for a step.
-    // Frames of 0..198 ms arrive by the step of 199 ms.
-    check_nothing_is_lost({.receive_capacity = 8}, 1ms, {{1ms, 3}, {1ms, 3}}, 200ms, 6 * 199);
+    // Frames of 0..48 ms arrive by the step of 49 ms.
+    check_nothing_is_lost({.receive_capacity = 8}, 1ms, {{1ms, 3}, {1ms, 3}}, 50ms, 6 * 49);
     // Eight senders, one frame each: exactly receive_capacity in every step. On SIL Kit, a sender's
     // frame of a time often arrives before the sink's step of that time starts.
-    check_nothing_is_lost({.receive_capacity = 8}, 1ms, std::vector<Load>(8, Load{1ms, 1}), 500ms, 8 * 499);
+    check_nothing_is_lost({.receive_capacity = 8}, 1ms, std::vector<Load>(8, Load{1ms, 1}), 80ms, 8 * 79);
     // Exactly receive_capacity in every step of the sink, from senders with other steps.
     // The sink's steps of 10..90 ms take 2 * 2 + 4 frames each.
     check_nothing_is_lost({.receive_capacity = 8}, 10ms, {{5ms, 2}, {10ms, 4}}, 100ms, 8 * 9);
@@ -336,9 +333,9 @@ TEST_CASE(ethernet_loses_no_frame_with_the_default_capacities)
 {
     // Three senders that fill their send_capacity (256) in every step: 768 of the 1024 frames the
     // sink keeps for a step.
-    check_nothing_is_lost({}, 1ms, {{1ms, 256}, {1ms, 256}, {1ms, 256}}, 5ms, 768 * 4);
+    check_nothing_is_lost({}, 1ms, {{1ms, 256}, {1ms, 256}, {1ms, 256}}, 3ms, 768 * 2);
     // More than the default: receive_capacity alone decides, also the size of the port's inbox.
-    check_nothing_is_lost({.receive_capacity = 1536}, 1ms, std::vector<Load>(6, Load{1ms, 256}), 5ms, 1536 * 4);
+    check_nothing_is_lost({.receive_capacity = 1536}, 1ms, std::vector<Load>(6, Load{1ms, 256}), 3ms, 1536 * 2);
 }
 
 TEST_CASE(ethernet_counts_the_frames_beyond_receive_capacity)

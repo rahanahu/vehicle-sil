@@ -146,9 +146,9 @@ private:
     /// Gives the engine the samples and peer disconnects (and the record any ECU events strictly
     /// before `before`, or all if `before` is empty) that have arrived since the last call.
     void drain(std::optional<SimTime> before);
-    /// Drains queued peer disconnects into pending_disconnects_ and delivers those with at < *before
+    /// Appends drained peer disconnects into pending_disconnects_ and delivers those with at < *before
     /// (or all pending disconnects if `before` is empty) to ScenarioEngine.
-    void drain_disconnects(std::optional<SimTime> before);
+    void drain_disconnects(std::vector<RunSamples::DisconnectEvent> taken, std::optional<SimTime> before);
     /// Drains queued structured ECU events into pending_events_ and flushes events with time < *before
     /// (or all pending events if `before` is empty) into the TimelineRecord (if enabled).
     void drain_events(std::optional<SimTime> before);
@@ -187,6 +187,7 @@ private:
     std::optional<scenario::CanCutoff> can_cutoff_{};
     bool can_handover_ = false;
     bool can_preview_populated_ = false;
+    bool uses_availability_ = false; ///< active scenario checks availability (gates AvailabilitySnapshot delivery)
     std::unique_ptr<RunScenarioCanBridge> can_bridge_; ///< touched as engine_ is (window/scenario/main)
     std::optional<SimTime> dynamic_origin_{};          ///< active dynamic scenario origin (worker/main)
     std::optional<SimTime> dynamic_tp_seeded_to_{};    ///< exclusive upper bound already seeded into can_bridge_

@@ -299,6 +299,68 @@ public:
                 ecu.output("nvm.decided", &nvm_decided_);
                 ecu.every(10ms, [this, &ecu](vehicle_sil::SimTime) { nvm_step(ecu); });
             }
+            else if (word == "availability-pulse" || word == "availability-pulse-silent")
+            {
+                pulse_report_ = word == "availability-pulse";
+                const std::optional<vehicle_sil::control::Availability> declared =
+                    pulse_report_ ? std::optional(vehicle_sil::control::Availability::Unknown) : std::nullopt;
+                vehicle_sil::control::AgentOptions opts;
+                opts.sample_period = 100ms;
+                ecu.set_agent_options(opts);
+                ecu.output("x", &pulse_x_, {.availability = declared});
+                ecu.every(10ms, [this, &ecu](vehicle_sil::SimTime now) {
+                    const long long ms = vehicle_sil::to_ns(now) / 1'000'000;
+                    if (ms == 30)
+                    {
+                        pulse_x_ = 0.0;
+                        if (pulse_report_)
+                        {
+                            ecu.set_availability("x", vehicle_sil::control::Availability::Active);
+                        }
+                    }
+                    else if (ms == 40)
+                    {
+                        pulse_x_ = 0.8;
+                    }
+                    else if (ms == 60 && pulse_report_)
+                    {
+                        ecu.set_availability("x", vehicle_sil::control::Availability::Inactive);
+                    }
+                });
+            }
+            else if (word == "aux-lever")
+            {
+                in >> aux_mode_;
+                ecu.input("raw_lever", &aux_lever_,
+                          {.min = 0.0, .max = 1.0, .availability = vehicle_sil::control::Availability::Unknown});
+                ecu.output("aux.valve_cmd", &aux_valve_,
+                           {.min = 0.0, .max = 1000.0, .availability = vehicle_sil::control::Availability::Unknown});
+                ecu.every(10ms, [this, &ecu](vehicle_sil::SimTime now) {
+                    const long long ms = vehicle_sil::to_ns(now) / 1'000'000;
+                    if (aux_mode_ == "fitted")
+                    {
+                        if (ms == 120)
+                        {
+                            ecu.set_availability("raw_lever", vehicle_sil::control::Availability::Active);
+                            ecu.set_availability("aux.valve_cmd", vehicle_sil::control::Availability::Active);
+                        }
+                        aux_valve_ = (ms >= 120 && aux_lever_ >= 0.5) ? 500.0 : 0.0;
+                    }
+                    else if (aux_mode_ == "unfitted" || aux_mode_ == "unfitted-stuck-active")
+                    {
+                        if (ms == 80)
+                        {
+                            ecu.set_availability("raw_lever", vehicle_sil::control::Availability::Inactive);
+                            ecu.set_availability("aux.valve_cmd", vehicle_sil::control::Availability::Inactive);
+                        }
+                        if (aux_mode_ == "unfitted-stuck-active" && ms == 150)
+                        {
+                            ecu.set_availability("raw_lever", vehicle_sil::control::Availability::Active);
+                        }
+                        aux_valve_ = 0.0;
+                    }
+                });
+            }
             else if (word == "request")
             {
                 ecu.input("request", [] { return false; }, [this](bool) { ++requests_; });
@@ -475,6 +537,11 @@ private:
     std::array<std::int64_t, 2> nvm_out_{};
     bool nvm_decided_ = false;
     int nvm_steps_ = 0;
+    bool pulse_report_ = false;
+    double pulse_x_ = 0.8;
+    std::string aux_mode_{};
+    double aux_lever_ = 0.0;
+    double aux_valve_ = 0.0;
     std::vector<vehicle_sil::can::RawChannel*> talk_{};
     std::vector<vehicle_sil::j1939::Node*> nodes_{};
     bool heard_ = false;

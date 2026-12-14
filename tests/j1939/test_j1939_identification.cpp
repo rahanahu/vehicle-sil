@@ -23,8 +23,6 @@ constexpr Address kUs = 0x20;
 constexpr Address kTool = 0x90;
 constexpr Address kOtherTool = 0x91;
 
-J1939Frame req(Address from, Address to, std::uint32_t pgn) { return frame(6, kPgnRequest, from, to, request(pgn)); }
-
 struct Ecu
 {
     Ecu() : node(bench.add_node(kUs)), id(node.attach<Identification>())

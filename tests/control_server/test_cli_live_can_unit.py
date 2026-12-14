@@ -123,8 +123,16 @@ def _run_cli_inprocess(argv: list[str]) -> tuple[int, str, str]:
     out_buf = io.StringIO()
     err_buf = io.StringIO()
     with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-        rc = main(argv)
+        try:
+            rc = main(argv)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
     return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+def _run_cli_inprocess_proc(*args: str) -> subprocess.CompletedProcess[str]:
+    rc, out, err = _run_cli_inprocess(list(args))
+    return subprocess.CompletedProcess(args=["python", "-m", "vehicle_sil_control", *args], returncode=rc, stdout=out, stderr=err)
 
 
 def _sample_retention(**overrides: Any) -> dict[str, Any]:
@@ -164,55 +172,41 @@ class TestCliLiveCanPythonSSafety(unittest.TestCase):
 
     def test_python_s_help_and_zero_grpc_imports(self) -> None:
         env = dict(os.environ, PYTHONPATH=str(_PYTHON_DIR))
-        # Importing CLI modules and validating invalid live args must NEVER import grpc or client.
+        # Importing CLI modules, printing --help, and validating invalid live args must NEVER import grpc or client.
+        script = (
+            "import contextlib, io, sys, vehicle_sil_control._cli_can, vehicle_sil_control.__main__ as m\n"
+            "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules "
+            "and 'vehicle_sil_control._native_can_log' not in sys.modules\n"
+            "def run_argv(argv):\n"
+            "    out, err = io.StringIO(), io.StringIO()\n"
+            "    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):\n"
+            "        try:\n"
+            "            rc = m.main(argv)\n"
+            "        except SystemExit as e:\n"
+            "            rc = e.code if isinstance(e.code, int) else 1\n"
+            "    return rc, out.getvalue(), err.getvalue()\n"
+            "assert run_argv(['can', '--summary', '--codec', 'CAN1=x.dbc'])[0] == 2\n"
+            "assert run_argv(['j1939', '--detail', '0'])[0] == 2\n"
+            "for h in (['--help'], ['can', '--help'], ['j1939', '--help'], ['timeline', '--help'], "
+            "['timeline', 'can', '--help'], ['timeline', 'j1939', '--help']):\n"
+            "    rc, out, err = run_argv(h)\n"
+            "    assert rc == 0, (h, err)\n"
+            "_, can_help, _ = run_argv(['can', '--help'])\n"
+            "for tok in ('j1939 --pgn', '0xEC00', '--latest', '--max-keys', '--rtr', '--fd', '--codec', '--dbc-mode'):\n"
+            "    assert tok in can_help, tok\n"
+            "_, j1939_help, _ = run_argv(['j1939', '--help'])\n"
+            "for tok in ('can --pgn', '--detail', '--full-data', '--codec', '--dbc-mode'):\n"
+            "    assert tok in j1939_help, tok\n"
+            "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules\n"
+        )
         proc = subprocess.run(
-            [
-                sys.executable,
-                "-S",
-                "-c",
-                "import contextlib, io, sys, vehicle_sil_control._cli_can, vehicle_sil_control.__main__ as m; "
-                "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules "
-                "and 'vehicle_sil_control._native_can_log' not in sys.modules; "
-                "err = io.StringIO(); "
-                "exec('with contextlib.redirect_stderr(err): rc1 = m.main([\"can\", \"--summary\", \"--codec\", \"CAN1=x.dbc\"])'); "
-                "exec('with contextlib.redirect_stderr(err): rc2 = m.main([\"j1939\", \"--detail\", \"0\"])'); "
-                "assert rc1 == 2 and rc2 == 2; "
-                "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules",
-            ],
+            [sys.executable, "-S", "-c", script],
             env=env,
             capture_output=True,
             text=True,
             timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-
-        for help_args in (
-            ("--help",),
-            ("can", "--help"),
-            ("j1939", "--help"),
-            ("timeline", "--help"),
-            ("timeline", "can", "--help"),
-            ("timeline", "j1939", "--help"),
-        ):
-            r = self._run_subprocess(*help_args)
-            self.assertEqual(r.returncode, 0, f"{help_args}: {r.stderr}")
-
-        can_help = self._run_subprocess("can", "--help").stdout
-        self.assertIn("j1939 --pgn", can_help)
-        self.assertIn("0xEC00", can_help)
-        self.assertIn("--latest", can_help)
-        self.assertIn("--max-keys", can_help)
-        self.assertIn("--rtr", can_help)
-        self.assertIn("--fd", can_help)
-        self.assertIn("--codec", can_help)
-        self.assertIn("--dbc-mode", can_help)
-
-        j1939_help = self._run_subprocess("j1939", "--help").stdout
-        self.assertIn("can --pgn", j1939_help)
-        self.assertIn("--detail", j1939_help)
-        self.assertIn("--full-data", j1939_help)
-        self.assertIn("--codec", j1939_help)
-        self.assertIn("--dbc-mode", j1939_help)
 
     def test_invalid_live_cli_flags_fail_exit_2_without_grpc(self) -> None:
         bad_invocations = (
@@ -261,7 +255,7 @@ class TestCliLiveCanPythonSSafety(unittest.TestCase):
             ("timeline", "can", "nonexistent.canlog", "--from-ms", "1e20"),
         )
         for argv in bad_invocations:
-            r = self._run_subprocess(*argv)
+            r = _run_cli_inprocess_proc(*argv)
             self.assertEqual(r.returncode, 2, f"{argv}: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
             self.assertEqual(r.stdout, "", f"{argv}: unexpected stdout")
             self.assertIn("error:", r.stderr, f"{argv}: missing error prefix")
@@ -952,6 +946,9 @@ class TestCliLiveCanRealGrpcParity(unittest.TestCase):
         return f"127.0.0.1:{port}"
 
     def _run_cli(self, *args: str, isolated: bool = False) -> subprocess.CompletedProcess[str]:
+        return _run_cli_inprocess_proc(*args)
+
+    def _run_cli_subprocess(self, *args: str, isolated: bool = False) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ, PYTHONPATH=str(_PYTHON_DIR))
         cmd = [sys.executable]
         if isolated:
@@ -986,8 +983,8 @@ class TestCliLiveCanRealGrpcParity(unittest.TestCase):
             self.assertEqual(r_bad_run.returncode, 1)
             self.assertIn("FAILED_PRECONDITION", r_bad_run.stderr)
 
-            # Valid token + valid --run -> exit 0, and open live ring does NOT emit spurious unclean-close warning.
-            r_ok = self._run_cli(
+            # Valid token + valid --run via real subprocess -> exit 0, and open live ring emits no unclean-close warning.
+            r_ok = self._run_cli_subprocess(
                 "--server", addr, "--token", "tok-live-1234567890", "--run", "run-live-7", "can", "--summary"
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)

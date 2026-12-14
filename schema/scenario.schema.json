@@ -969,6 +969,13 @@
                 { "type": "number", "minimum": 0 },
                 { "$ref": "#/definitions/parameter" }
               ]
+            },
+            "availability": {
+              "description": "Expected ECU-reported I/O availability: active, inactive, or unknown.",
+              "anyOf": [
+                { "type": "string", "enum": ["active", "inactive", "unknown"] },
+                { "$ref": "#/definitions/parameter" }
+              ]
             }
           },
           "allOf": [

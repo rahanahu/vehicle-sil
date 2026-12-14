@@ -25,6 +25,7 @@ For starting and configuring the GUI server, time control, scenarios, and ECU va
 | Monitor CAN / J1939 traffic | The CAN monitor screen (`/can`) shows opt-in live traces, per-ID latest values, server-backed scrollback and post-run timeline replays, and passive external SIL Kit registry attachments in Raw CAN or explicit J1939 mode (see "[The CAN monitor screen (`/can`)](#the-can-monitor-screen-can)"). |
 | Place widgets you wrote yourself | Place custom elements on the dashboard (see "[Custom panels](#custom-panels)"). |
 | Select and run a scenario | Select a variant, a `.yaml` from `scenarios` next to the configuration file, a named case, and typed parameter overrides: the check also covers them, the run advances the step table, a failed run auto-expands the embedded timeline to the failed step, and you can re-run with the same settings (see "[Scenarios](gui.md#scenarios)"). |
+| Compare two runs | Compare any two server-retained runs or local `.timeline.json` files (Before baseline × After target) on `/`: inspect earliest divergence, Step Evidence diffs, variable divergence jumps, and baseline ghost overlays, then round-trip to `/can` with one-click Before ⇄ After switching (see "[Comparing two runs on `/` and `/can`](#comparing-two-runs-on--and-can)"). |
 | Save your actions as a scenario | Save the values you wrote in the GUI that were applied as scenario YAML through the browser (see "[Save your actions as a scenario](gui.md#save-your-actions-as-a-scenario)"). |
 | Connect a network outside | Choose where the next run connects a `can` or `ethernet` network outside the simulation (`--connect`), and see the connected networks while it runs (see "[Connecting a network outside](#connecting-a-network-outside)"). |
 | Reopen the screen, open it in another tab | See the state of the same run. |
@@ -45,6 +46,18 @@ The server API and the client library can read and write ECU variables in the sa
 - **Dropped log lines**: log lines that the launcher could not write because its reader was slow (`log_dropped`) appear at their position as the number of lines dropped.
 - **Abnormal launcher exit**: if the launcher exits without a result, the screen shows the abnormal exit, the exit code and the lines the launcher wrote to stderr (the first 20 and the last 30). Participants that did not report their end show **Unknown** (the launcher ended first, so the screen cannot know what happened to them).
 - **Amount of log**: the log shows the last 2000 lines (up to 1 MiB) of each participant. For older lines, only the number of dropped lines is shown.
+
+### Comparing two runs on `/` and `/can`
+
+From a completed scenario card or manual timeline card on the Run screen (`/`), click **Compare…** to select a baseline (**Before**) from the server's retained runs (`front.timelines`, including `Front.sweep()` or other-tab runs) or a local `.timeline.json` file.
+
+- **Two-sided URL pinning and dedicated compare card**: starting a comparison pins both sides in the URL (`/?timeline=<after>&compare=<before>`, accepting strictly `api/timeline/<run_id>` or memory-only `local:after` / `local:before` tokens with zero HTTP requests for `local:*`) and switches to the dedicated pinned/comparison card independent of the live session. If another tab or `Front.sweep()` starts a new run while comparing, the screen keeps the pinned pair and cursor intact and displays a live-run notice banner with **Return to live view**. Starting a new run from the same tab clears local slots and returns to live tracking; hard-reloading a page with empty `local:*` slots degrades safely without HTTP fetches and displays a reselect notice.
+- **Structured diff summary (`diffTimelines()` / `earliestDivergenceMs()`)**:
+  - **Identical runs**: shows a green match badge with the common recorded end time.
+  - **Timestamped divergence (`divergenceAt !== null`)**: highlights **Earliest divergence: `<t> ms`** with **Zoom to divergence** and one-click **Open CAN at `<t> ms`** buttons for both **Before** and **After** (enabled for both server-retained runs and `local:*` files).
+  - **Non-timed differences (`divergenceAt === null`)**: lists the specific reason (recording end-time mismatch, added/removed variables, CAN ring eviction, or status/metadata difference) and enables timeless Before / After CAN jump buttons without broken timestamps.
+  - **Step Evidence, variable, availability, and Fault/Event/CAN breakdowns**: summarizes `scenarioFailureDiff` and `stepDiffs[]` (`conditionDiffs` including I/O availability fields, `writeDiffs`, `beforeFailureWrite` / `afterFailureWrite`, and `canEvidenceDiff` with decoded `signalDiffs`), diverged variables and diverged I/O availability histories (`availability.items[]`; clicking any variable clears blocking search/preset/participant/hidden filters, zooms around `firstDivergenceMs`, and pins the cursor), and Fault / event / inline CAN diffs.
+- **Baseline ghost overlay**: `<vehicle-sil-timeline>` overlays the **Before** baseline as dashed ghost lines on numeric lanes (independently for `written` and `sampled` series) and as a dedicated baseline strip on discrete lanes, updates cursor readouts to `<before> → <after> (Δ <diff>)`, and binds in-memory documents directly so there are no duplicate timeline fetches.
 
 ## Starting a participant yourself
 
@@ -104,6 +117,7 @@ Open **CAN monitor** from the navigation bar (or click **Open CAN monitor** on t
 ### Latest values (`Latest Values`)
 
 - **Authoritative per-ID rows and explicit scope**: aggregates frames by `(network, extended, id)` in first-seen order, keeping every row at a stable position even when multiple buses share CAN IDs. On `CanRingLog`-backed live runs (`ring_log_backed: true`), completed runs, and server-hosted timeline replays (`?timeline=api/timeline/<run_id>`), **Latest Values** queries `GET api/runs/<run_id>/can/latest` across the entire retained C++ `CanRingLog` / `.canlog` sidecar rather than only the 4,000-frame live WebSocket tail, and displays an explicit scope badge (`Scope: Full retained ring`, `Scope: Retained ring window (evicted)`, `Scope: Live stream tail (max 4,000 frames)` for external attach or non-ring fallback, or `Scope: Inline timeline frames only` for browser-loaded `.timeline.json` files without `.canlog`).
+- **SDK entry for custom screens and scripts**: to query live `CanRingLog` or retained `.canlog` CAN/J1939 history from your own UI or script without hand-writing REST pagination, use `createCanQueryController()` (plus `createCanRowDecodeCache()`) or `front.low.getCanSummary()`, `queryCanFrames()`, `getCanBuckets()`, `getCanLatest()`, `queryCanJ1939Messages()`, and `getCanJ1939MessageDetail()` (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-frontlowquerycanframes)).
 - **Change highlights, rates, and virtual-time stale status**: highlights bytes whose value changed since the previous frame (or were added by DLC / CAN FD payload growth) and marks DLC changes (`prev_dlc`), alongside RX `Count`, recent `Interval (ms)`, `Last time (ms)`, and status (`Changed`, `Active`, `Stale`). Staleness compares elapsed virtual time against `max(lastIntervalMs * 3, 500 ms)` and freezes while simulation time or UI follow is paused so healthy IDs never falsely appear stale while paused. Clicking a row opens the inspector with previous payload hex, changed-byte count, DLC-changed status, RX count, and latest interval.
 
 ### Signal decoding (`Signal definitions`)
@@ -122,8 +136,9 @@ Open **CAN monitor** from the navigation bar (or click **Open CAN monitor** on t
 - **Vector ASC export (`Export ASC`)**: for completed runs and server-hosted replays backed by an ownership-verified `.canlog` sidecar, click **Export ASC** in the `/can` toolbar (`POST api/runs/<run_id>/can/exports` + streamed `GET can-exports/<ticket>/<filename>` download; bearer-authenticated programmatic download is also available at `GET api/runs/<run_id>/can/exports/<export_id>`). The button is disabled with an explanatory tooltip while a run is still live, during standalone external monitor sessions, or on local/inline timelines without `.canlog`. The panel makes the export scope explicit (Run ID, raw CAN `.asc` wire frames, Bus selector, virtual time bounds with **Use visible window** / **Reset to full**, and `on_unsupported` policy `error` vs `skip`). In **J1939** mode, only the Bus filter is carried over (never J1939 PGN / Src / Dest / data filters), and a notice explains why so multi-frame BAM / RTS/CTS `TP.CM` / `TP.DT` frames remain intact. After export completes, the panel displays the 3-axis report (**Execution** written/matched/skipped counts and channel map, **Source gaps** eviction/unclean-close/untimed drops, and **Conversion fidelity** value losses, skipped reasons, omitted fields, and defaults) alongside a **Download .asc again** link; format errors (`422 export-format-error`) are shown in-panel without triggering a partial download.
 - **Timeline replay (from failure time down to constituent Raw CAN frames)**: after a failed scenario run with CAN recording enabled, click **Open CAN at failure** in the Run screen's embedded Timeline failure strip (or **Open CAN recording** / **Open CAN at this time** from the Timeline nav bar, or **Open CAN** on a Timeline fault bar) to open `/can?timeline=api/timeline/<run_id>&at=<ms>` (optional `&view=trace|latest&mode=raw|j1939`) landed directly on that Run and virtual failure time (even when `--record-after-fail-ms` recorded further frames afterward). In **J1939** mode, clicking a reconstructed row opens the J1939 message detail inspector with full payload, decoded signals, and all chronological constituent raw frames; clicking any constituent frame jumps straight to that exact frame `seq` in **Raw CAN** mode. You can also click **Open recording** to load any local format-2 `.timeline.json` file directly in the browser, or **Back to live** to return to the live stream.
 - **Replay cursor and fault quick-jump chips**: when a replayed timeline contains `faults[]`, compact fault quick-jump chips (`#<n> <network> <target> <direction> <window>`) appear above the trace table (dashed outline for unapplied faults). Clicking a chip jumps to `effectiveStartMs ?? requestedStartMs` in Trace view, selects the nearest frame, and updates the active replay cursor. Selecting a frame row in Trace or Latest view, or clicking **Failure time**, also updates the replay cursor (`returnToLive()` or loading another file clears it).
-- **Active faults and Tap placement asymmetry banner**: whenever one or more applied faults cover the current replay cursor (`[effectiveStartMs, effectiveEndMs)`, or `atMs === start` for zero-width point faults), a status banner lists each active fault's placement (`can_bus_simulator` or `ecu_gate`), network, participant/controller, direction, effective window, and `TX canceled` / `RX suppressed` drop counts. When any active fault has `direction: rx`, `direction: both`, or `placement: ecu_gate`, the banner displays a **Tap placement asymmetry (Bus Observer View)** warning explaining that `can_frames[]` is recorded at the virtual bus tap, so frames sent by other nodes may still appear even though they never reached the blocked ECU.
-- **Virtual-time nearest-frame jump**: `?at=<ms>` (and the **Failure at ... ms** button on failed-scenario replays) expands the render window if needed, highlights and selects the nearest matching frame(s), and scrolls to it. From the frame inspector, **Open Timeline at this time** jumps back to the Run screen's embedded timeline or opens the standalone `timeline/` viewer tab at that frame's virtual time.
+- **Active faults and Tap placement asymmetry banner**: whenever one or more applied faults cover the current replay cursor (`[effectiveStartMs, effectiveEndMs)`, or `atMs === start` for zero-width point faults), a status banner lists each active fault's placement (`can_bus_simulator` or `ecu_gate`), network, participant/controller, direction, effective window, and `TX canceled` / `RX suppressed` drop counts (`unmeasured` for placements such as `ecu_gate` that do not measure per-gate drop counts). When any active fault has `direction: rx`, `direction: both`, or `placement: ecu_gate`, the banner displays a **Tap placement asymmetry (Bus Observer View)** warning explaining that `can_frames[]` is recorded at the virtual bus tap, so frames sent by other nodes may still appear even though they never reached the blocked ECU.
+- **Virtual-time nearest-frame jump**: `?at=<ms>` (and the **Failure at ... ms** button on failed-scenario replays) expands the render window if needed, highlights and selects the nearest matching frame(s), and scrolls to it. From the frame inspector, **Open Timeline at this time** jumps back to the Run screen's embedded timeline (for any valid `api/timeline/<run_id>` or `local:after` / `local:before` slot) or opens the standalone `timeline/` viewer tab at that frame's virtual time (server paths only, appending `&compare=/api/timeline/<peer>` when comparing two server runs).
+- **Before ⇄ After comparison toggle and `/` roundtrip**: opening `/can` from `/` comparison mode passes `/can?timeline=<active>&compare=<peer>&compareRole=<after|before>&at=<ms>&mode=<raw|j1939>&view=<trace|latest>` (strictly white-boxed to `api/timeline/<run_id>` and `local:after` / `local:before`; invalid values are ignored with zero HTTP fetches, and `local:*` slots resolve directly from `TimelineCompareStore` with safe fallback and a reload notice if empty). The replay compare bar provides one-click **Before ⇄ After** switching that explicitly carries the current `mode` and `view`, preserves active Bus/ID/PGN/SA/DA/data filters and the inline Codec decode cache, and keeps the divergence `focusAtMs` when switching from a selected **Latest Values** row instead of jumping to the end-of-run latest timestamp. Returning to `/` from either the compare bar (**Back to timeline comparison**, which works even when `at` is absent) or the inspector preserves **After** (`timeline`) and **Before** (`compare`) without inverting them regardless of which side is currently viewed. Clicking **Back to live** or loading a standalone file via **Open recording** clears `timeline`, `compare`, `compareRole`, and `at` together.
 - **Offline CLI extraction and ASC export**: inspect the same `.timeline.json` / `.canlog` files from the terminal without gRPC packages (`python -S` safe for `.dbc`/`.json` codecs and ASC export; `.yaml`/`.yml` codecs import PyYAML lazily) using `python -S -m vehicle_sil_control timeline can`, `timeline j1939` (`--pgn`, `--detail <FIRST_SEQ>`, `--codec`), and `timeline export --format asc -o <out.asc> --json` (keep `*.timeline.json` and `*.canlog` paired when moving or sharing; binary `.canlog` and `--codec` lazily load `vehicle_sil_can_log_c`, bundled in prebuilt `tools` or built standalone from source; see "[CLI](control-api.md#cli)", "[CAN / J1939 and signal-decode capability matrix (4 data sources)](control-api.md#can--j1939-and-signal-decode-capability-matrix-4-data-sources)", and "[Runtime signal decoding](j1939-codec.md#runtime-signal-decoding-yaml-dbc-python-sdk-and-gui-rest-api)").
 
 ### External SIL Kit registry attach (`External attach`)
@@ -448,7 +463,7 @@ Each item has exactly one of `variable`, `panel` and `auto`. Unknown keys, value
 
 A feature of the sample screens (used from dashboard files).
 
-You can place widgets that you wrote yourself on the dashboard. A panel is an ES module that defines a custom element. Put it in `panels/` next to the configuration file and list it under `panels:` in the dashboard file (only listed modules are loaded). For an example, see [examples/ecu_main/panels/rpm-bar.js](../examples/ecu_main/panels/rpm-bar.js) (plain JavaScript; shows the engine speed as a bar).
+You can place widgets that you wrote yourself on the dashboard. A panel is an ES module that defines a custom element. Put it in `panels/` next to the configuration file and list it under `panels:` in the dashboard file (only listed modules are loaded). For a working example using `definePanel`, see [examples/ecu_main/panels/rpm-bar.js](../examples/ecu_main/panels/rpm-bar.js) (zero-build JavaScript showing engine speed as a bar).
 
 The screen loads all the modules in `panels:`, then creates an element with the name in `panel:`, sets the following properties, and inserts it into the page (they are usable in `connectedCallback`).
 
@@ -460,9 +475,57 @@ The screen loads all the modules in `panels:`, then creates an element with the 
 | `variables` | The item's `variables` (`[{peer, name}]`) |
 
 - **Hot-reload-safe registration (`definePanel` / `mountPanel`) and `↻` button**: register custom panels with `definePanel(tag, impl)` from `@vehicle-sil/gui-client/panel` (or `/vsil/vehicle-sil-gui-client.mjs`; standalone type definitions are served at `/vsil/panel.d.ts`). Clicking the **`↻`** button in a panel's header re-imports its module(s) from the same origin with a cache-busting query (`/panels/<key>/<path>?v=<n>`, preserving CSP `script-src 'self'`), tears down the old instance, and mounts the updated panel. `definePanel` also passes enriched `PanelVariableHandle` handles (`enumLabel`, `items`, `lastWriteProblem`, and Promise-returning `write()`). If a legacy panel uses raw `customElements.define(tag, ...)` and throws `NotSupportedError` on reload, the panel frame catches it cleanly without breaking sibling widgets and shows an actionable message recommending `definePanel`.
-- TypeScript custom panels can import `type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'` (or reference `/vsil/panel.d.ts`) to type `{ client, front, options, variables }`.
-- The panel can use `front` (for example `front.variable(ref)`) or `client` (`client.variables.watch(...)`, `client.variables.write(...)`) without importing anything itself.
-- When the element leaves the page (the screen changed, the section was collapsed, the filter hid it), `close()` the watch in `disconnectedCallback`.
+- **Safe DOM handling with `styles` and minimal working example**: when you pass `styles` to `definePanel` / `mountPanel`, the SDK prepends `<style data-vsil-panel-style>` into `ctx.host`. Always append a dedicated container (`ctx.host.append(root)`) and update children inside `root` (`root.replaceChildren(...)`) instead of calling `ctx.host.replaceChildren(...)`, which would wipe the injected stylesheet. Bind DOM event listeners with `{ signal: ctx.signal }` and subscribe through `PanelVariableHandle` so hot-reloading never duplicates listeners, subscriptions, or writes:
+
+  ```js
+  /**
+   * @typedef {import('/vsil/panel.d.ts').PanelContext<{ step?: number }>} StepPanelContext
+   * @typedef {import('/vsil/panel.d.ts').PanelVariableSnapshot} PanelVariableSnapshot
+   */
+  import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+
+  definePanel('step-panel', {
+    styles: 'step-panel .body { display: flex; gap: 0.5rem; align-items: center; }',
+    /** @param {StepPanelContext} ctx */
+    mount(ctx) {
+      const handle = ctx.variable(0);
+      const root = document.createElement('div');
+      root.className = 'body';
+      ctx.host.append(root); // Keep <style data-vsil-panel-style> intact on ctx.host.
+      if (!handle) {
+        root.textContent = 'No variable bound';
+        return;
+      }
+      const valueEl = document.createElement('output');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '+10';
+      root.replaceChildren(valueEl, button);
+
+      /** @param {PanelVariableSnapshot} snap */
+      const render = (snap) => {
+        // snap.view.availability is narrowed to 'unknown' | 'active' | 'inactive'.
+        root.dataset.availability = snap.view.availability;
+        valueEl.textContent = snap.text ? `${snap.text} ${snap.unit}`.trim() : '—';
+        button.disabled = !snap.canWrite || snap.writing;
+      };
+      render(handle.get());
+      handle.subscribe(render, { periodMs: 100 }); // Auto-cleaned on unmount/reload.
+      button.addEventListener(
+        'click',
+        () => {
+          const next = (typeof handle.value === 'number' ? handle.value : 0) + (ctx.options.step ?? 10);
+          void handle.write(next).catch(() => undefined);
+        },
+        { signal: ctx.signal },
+      );
+    },
+  });
+  ```
+
+- TypeScript custom panels can import `type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'`. Zero-build JavaScript panels can run local `tsc --noEmit --checkJs` against `/vsil/panel.d.ts` by mapping both `/vsil/panel.d.ts` and `/vsil/vehicle-sil-gui-client.mjs` to `./tools/current/client/panel.d.ts` in `tsconfig.json` (see the ready-to-use `tsconfig.json` example at the top of `panel.d.ts`).
+- The panel can also use `front` (for example `front.variable(ref)`) or `client` (`client.variables.watch(...)`, `client.variables.write(...)`) directly without importing anything.
+- When using `definePanel` / `mountPanel`, `PanelVariableHandle.subscribe()` and `ctx.signal` are cleaned up automatically when the element leaves the page or reloads; raw custom elements using `client.variables.watch(...)` directly must `close()` the watch in `disconnectedCallback`.
 - If a module cannot be loaded, no element named in `panel:` is defined, or the element cannot be created, the reason appears in that place (the other widgets are drawn).
 - If a panel of the same name from another configuration file was loaded earlier, this file's module fails to define it, and the earlier definition is used. A notice appears in that place in that case too (reload the page to draw it with this file's modules).
 - Errors inside a panel appear in the console of the browser's developer tools.

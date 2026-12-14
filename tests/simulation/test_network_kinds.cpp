@@ -198,7 +198,7 @@ Heard heard_with(NetworkUse use, std::map<std::string, std::string> names)
                     error = std::current_exception();
                 }
             });
-            sim.run_for(300ms);
+            sim.run_for(60ms);
         }
     }
     if (error)

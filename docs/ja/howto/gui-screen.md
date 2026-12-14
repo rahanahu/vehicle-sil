@@ -372,6 +372,7 @@ vehicle-sil-gui --web web simulation.live.yaml
 
 - スクリプトで、自分の表示、ボタン、ルールを足す → テンプレートの `main.js`、[gui/client/README.md](../../../gui/client/README.ja.md#正面の口connect) の「正面の口（`connect()`）」。スクリプトは部品と同じ接続を使います。
 - TypeScript とフレームワーク（React、Vue、Angular など）で作る（部品は custom element なので、どのテンプレートにも書けます） → [examples/gui_starter/README.md](../../../examples/gui_starter/README.ja.md#フレームワークのプロジェクト) の「フレームワークのプロジェクト」（正面の口だけでの実行の一巡と、Angular の signal があります）
-- シナリオの実行の時間の軸を自分の画面に出す（スクリプト 1 つとタグ 1 つ。フレームワークを選びません） → [gui-custom-screen.md](../gui-custom-screen.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」
+- シナリオの実行の時間の軸を自分の画面に出す（スクリプト 1 つとタグ 1 つ。フレームワークを選びません）、または起動中の GUI サーバーの `/timeline/` で既存の `.timeline.json` を開く → [gui-custom-screen.md](../gui-custom-screen.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」
+- 自分の画面から `createCanQueryController()` や `front.low.queryCanFrames()`・`queryCanJ1939Messages()` でライブ・保持済み CAN / J1939 履歴を照会する → [gui/client/README.ja.md のレシピ 7](../../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollerfrontlowquerycanframes)
 - 配信されるファイル、CSP、開発サーバー、守るルールを調べる → [gui-custom-screen.md](../gui-custom-screen.md#自分の画面のリファレンス) の「自分の画面のリファレンス」
 - サンプルの画面を残して部品を足す → [gui-screens.md](../gui-screens.md#カスタムパネル) の「カスタムパネル」

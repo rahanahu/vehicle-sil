@@ -673,6 +673,10 @@
                           }
                         }
                       }
+                    },
+                    "availability": {
+                      "type": "string",
+                      "description": "Expected ECU-reported I/O availability (\"active\", \"inactive\", or \"unknown\"); omitted when the condition does not check availability."
                     }
                   }
                 }
@@ -810,6 +814,38 @@
                           }
                         }
                       }
+                    },
+                    "expected_availability": {
+                      "type": "string",
+                      "description": "Expected ECU-reported I/O availability (\"active\", \"inactive\", or \"unknown\") when the condition specifies availability; omitted otherwise."
+                    },
+                    "actual_availability": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Observed ECU-reported I/O availability (\"active\", \"inactive\", or \"unknown\"); null when unavailable, not reported, or not yet observed. Omitted when the condition does not specify availability."
+                    },
+                    "availability_ms": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "description": "Virtual time in milliseconds of the last accepted complete availability report for this variable; null when none was observed or the participant disconnected. Omitted when the condition does not specify availability."
+                    },
+                    "availability_since_ms": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "description": "Virtual time in milliseconds at which this variable transitioned to actual_availability; null when actual_availability is null. Omitted when the condition does not specify availability."
+                    },
+                    "availability_reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Why the availability clause or simultaneous observation failed (\"mismatch\", \"not_reported\", \"no_sample_yet\", \"no_sample_in_window\", \"no_value_since_availability\", or \"disconnected\"); null when availability and simultaneous observation held and only a value comparison failed. Omitted when the condition does not specify availability."
                     }
                   }
                 }
@@ -966,6 +1002,31 @@
                   ]
                 }
               ]
+            }
+          },
+          "availability": {
+            "type": "array",
+            "description": "Piecewise-constant effective availability transitions for a sampled series watched by at least one availability condition; omitted otherwise.",
+            "items": {
+              "type": "object",
+              "required": [
+                "at_ms",
+                "state"
+              ],
+              "properties": {
+                "at_ms": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Virtual time in milliseconds at which this effective availability state began."
+                },
+                "state": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Effective availability state (\"active\", \"inactive\", or \"unknown\"), or null when the participant disconnected and availability became unobservable."
+                }
+              }
             }
           }
         }
@@ -1236,7 +1297,7 @@
           },
           "drop_counts": {
             "type": "object",
-            "description": "Counts of frame deliveries canceled or suppressed by this rule (reported by can_bus_simulator; always 0 for placement \"ecu_gate\").",
+            "description": "Counts of frame deliveries canceled or suppressed by this rule. Integer fields tx_canceled and rx_suppressed remain non-negative integers for format-3 compatibility; measured=false marks placements or fallback runs whose drop counts were not measured (e.g., ecu_gate or missing simulator report).",
             "required": [
               "tx_canceled",
               "rx_suppressed"
@@ -1245,12 +1306,16 @@
               "tx_canceled": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Number of transmit requests canceled for controllers matched by this rule."
+                "description": "Number of transmit requests canceled for controllers matched by this rule (0 when measured is false)."
               },
               "rx_suppressed": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Number of incoming frame deliveries suppressed for controllers matched by this rule."
+                "description": "Number of incoming frame deliveries suppressed for controllers matched by this rule (0 when measured is false)."
+              },
+              "measured": {
+                "type": "boolean",
+                "description": "Optional explicit flag indicating whether tx_canceled and rx_suppressed were measured. Emitted as false when unmeasured (e.g., ecu_gate or fallback fault runs); omitted or true when measured. Legacy ecu_gate entries with 0/0 and no measured flag are interpreted as unmeasured."
               }
             }
           },
@@ -1432,6 +1497,54 @@
             }
           }
         },
+        "availability_per_series": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Present when the scenario checks availability: the most availability transitions kept per watched series; omitted otherwise."
+        },
+        "availability_total": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Present when the scenario checks availability: the most availability transitions kept across all watched series together; omitted otherwise."
+        },
+        "availability_dropped": {
+          "type": "array",
+          "description": "Present when the scenario checks availability: watched series that lost older availability transitions at the timeline limits; empty if none did; omitted otherwise.",
+          "items": {
+            "type": "object",
+            "required": [
+              "variable",
+              "dropped",
+              "dropped_from_ms",
+              "dropped_before_ms"
+            ],
+            "properties": {
+              "variable": {
+                "type": "string",
+                "description": "The variable whose availability transitions were dropped."
+              },
+              "dropped": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How many older availability transitions were evicted."
+              },
+              "dropped_from_ms": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "The virtual time of the oldest availability transition evicted."
+              },
+              "dropped_before_ms": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "The virtual time of the oldest availability transition that stayed; null if none stayed."
+              }
+            }
+          }
+        },
         "events_per_participant": {
           "type": "integer",
           "minimum": 0,
@@ -1539,6 +1652,19 @@
               }
             }
           }
+        }
+      }
+    },
+    "recording": {
+      "type": "object",
+      "description": "Explicit flags indicating which opt-in recording streams were enabled for this run. Emitted by current vehicle_sil_launch; omitted in legacy timelines where recording disabled cannot be inferred from key absence alone.",
+      "required": [
+        "events"
+      ],
+      "properties": {
+        "events": {
+          "type": "boolean",
+          "description": "true when --record-events (or \"record_events\": true) was enabled for this run; false when ECU event recording was disabled."
         }
       }
     },

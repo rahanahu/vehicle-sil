@@ -13,7 +13,7 @@ from urllib.parse import unquote
 
 import aiohttp
 import pytest
-from conftest import CONFIGS, REPLAY, Client, Gui, gui_server, is_synced, read_line, run_async, stop_server, wait_until
+from conftest import CONFIGS, REPLAY, Client, Gui, gui_server, is_synced, read_line, run_async, run_stub_gui, stop_server, wait_until
 
 
 @pytest.fixture(scope="module")
@@ -144,51 +144,57 @@ def test_your_own_screen_is_served_from_its_directory_only(tmp_path: Path) -> No
         os.symlink(tmp_path / "outside.js", web / "out.js")
         os.symlink(web / "assets" / "app.js", web / "in.js")  # a link to a file of the screen is not served either
         os.symlink(tmp_path, web / "up")
-    with gui_server(tmp_path, args=("--web", str(web))) as gui:
-        async def main(c: Client) -> None:
-            navigate = {"Sec-Fetch-Mode": "navigate", "Accept": "text/html"}
-            for path in ("", "index.html", "some/route", "settings/foo"):
-                r = await request(c, "GET", path, navigate)
-                assert r.status == 200 and "<title>mine</title>" in await r.text(), path
-                assert "script-src 'self'" in r.headers["Content-Security-Policy"], path
-                assert r.headers["X-Content-Type-Options"] == "nosniff", path
-            # A route is the page only when the browser loads a page; a fetch whose base URL is a route (api/app
-            # under /settings/) gets a 404, not the page in place of JSON.
-            r = await request(c, "GET", "settings/foo", {"Accept": "text/html"})  # no Sec-Fetch-Mode: Accept
-            assert r.status == 200
-            for headers in ({"Sec-Fetch-Mode": "cors", "Accept": "*/*"}, {"Accept": "application/json"}, {}):
-                for path in ("settings/api/app", "settings/ws", "some/route"):
-                    r = await request(c, "GET", path, headers)
-                    assert r.status == 404, (path, headers)
-            r = await request(c, "GET", "sw.js", {"Service-Worker": "script"})
-            assert r.status == 404 and "service worker" in await r.text()
-            (web / "sw.js").write_text("self.addEventListener('fetch', () => {});")
-            r = await request(c, "GET", "sw.js", {"Service-Worker": "script"})
-            assert r.status == 404
-            r = await request(c, "GET", "assets/app.js", {})
-            assert r.status == 200 and r.headers["Content-Type"] == "text/javascript; charset=utf-8"
-            for path in (".env", "notes.md", "../outside.js", "%2e%2e/outside.js", "assets/../../outside.js",
-                         "missing.js", "out.js", "in.js", "up/outside.js", "panels/x.js",
-                         "can-exports/", "can-exports/some-ticket", "can-exports/some-ticket/sub/file.asc"):
-                r = await request(c, "GET", path, {})
-                assert r.status == 404, path
-                assert "secret" not in await r.text(), path
-            # The API still needs the token, and Host and Origin are checked.
-            r = await request(c, "GET", "api/app", {})
-            assert r.status == 401
-            r = await request(c, "GET", "", {"Host": "localhost:" + str(gui.port)})
-            assert r.status == 403
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        gui = c.gui
+        navigate = {"Sec-Fetch-Mode": "navigate", "Accept": "text/html"}
+        for path in ("", "index.html", "some/route", "settings/foo"):
+            r = await request(c, "GET", path, navigate)
+            assert r.status == 200 and "<title>mine</title>" in await r.text(), path
+            assert "script-src 'self'" in r.headers["Content-Security-Policy"], path
+            assert r.headers["X-Content-Type-Options"] == "nosniff", path
+        # A route is the page only when the browser loads a page; a fetch whose base URL is a route (api/app
+        # under /settings/) gets a 404, not the page in place of JSON.
+        r = await request(c, "GET", "settings/foo", {"Accept": "text/html"})  # no Sec-Fetch-Mode: Accept
+        assert r.status == 200
+        for headers in ({"Sec-Fetch-Mode": "cors", "Accept": "*/*"}, {"Accept": "application/json"}, {}):
+            for path in ("settings/api/app", "settings/ws", "some/route"):
+                r = await request(c, "GET", path, headers)
+                assert r.status == 404, (path, headers)
+        r = await request(c, "GET", "sw.js", {"Service-Worker": "script"})
+        assert r.status == 404 and "service worker" in await r.text()
+        (web / "sw.js").write_text("self.addEventListener('fetch', () => {});")
+        r = await request(c, "GET", "sw.js", {"Service-Worker": "script"})
+        assert r.status == 404
+        r = await request(c, "GET", "assets/app.js", {})
+        assert r.status == 200 and r.headers["Content-Type"] == "text/javascript; charset=utf-8"
+        for path in (".env", "notes.md", "../outside.js", "%2e%2e/outside.js", "assets/../../outside.js",
+                     "missing.js", "out.js", "in.js", "up/outside.js", "panels/x.js",
+                     "can-exports/", "can-exports/some-ticket", "can-exports/some-ticket/sub/file.asc"):
+            r = await request(c, "GET", path, {})
+            assert r.status == 404, path
+            assert "secret" not in await r.text(), path
+        # The API still needs the token, and Host and Origin are checked.
+        r = await request(c, "GET", "api/app", {})
+        assert r.status == 401
+        r = await request(c, "GET", "", {"Host": "localhost:" + str(gui.port)})
+        assert r.status == 403
+    run_stub_gui(main, tmp_path, web_dir=web)
     (tmp_path / "empty").mkdir()
     project = tmp_path / "project"  # a project, not its build: it would serve package.json and the sources
     project.mkdir()
     (project / "index.html").write_text("<!doctype html>")
     (project / "package.json").write_text("{}")
+    from vehicle_sil_gui import cli
+    import io
+    from contextlib import redirect_stderr
     for bad in (tmp_path / "missing", tmp_path / "empty", web / "index.html", project):
-        with gui_server(tmp_path, args=("--web", str(bad)), expect_start=False) as gui:
-            assert gui.proc.returncode == 2 and "--web" in gui.stderr_text(), bad
-            if bad == project:
-                assert "package.json" in gui.stderr_text() and "dist" in gui.stderr_text()
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            rc = cli.main(["--no-browser", "--launcher", str(REPLAY), "--root", str(CONFIGS), "--web", str(bad)])
+        err = buf.getvalue()
+        assert rc == 2 and "--web" in err, (bad, err)
+        if bad == project:
+            assert "package.json" in err and "dist" in err
 
 
 def test_paths_outside_the_root_are_refused(tmp_path: Path) -> None:
@@ -202,21 +208,20 @@ def test_paths_outside_the_root_are_refused(tmp_path: Path) -> None:
     if symlinks:
         os.symlink(tmp_path / "secret.yaml", root / "escape.yaml")
         os.symlink(tmp_path / "secretdir", root / "escapedir")
-    with gui_server(tmp_path, root=root) as gui:
-        async def main(c: Client) -> None:
-            cases = {"../secret.yaml": "outside-root", "sub/../../secret.yaml": "outside-root",
-                     str(tmp_path / "secret.yaml"): "outside-root", "..\\secret.yaml": "invalid-path",
-                     "notes.txt": "not-a-configuration", "missing.yaml": "file-not-found", "": "invalid-path"}
-            if symlinks:
-                cases.update({"escape.yaml": "outside-root", "escapedir/s.yaml": "outside-root"})
-            for file, code in cases.items():
-                for path in ("api/check", "api/run"):
-                    status, body = await c.post(path, {"file": file})
-                    assert body["error"]["code"] == code and status in (400, 404), (path, file, body)
-            status, body = await c.get("api/configs")
-            listed = [f["path"] for f in body["files"]]
-            assert "simulation.yaml" in listed and not any("escape" in p or "secret" in p for p in listed)
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        cases = {"../secret.yaml": "outside-root", "sub/../../secret.yaml": "outside-root",
+                 str(tmp_path / "secret.yaml"): "outside-root", "..\\secret.yaml": "invalid-path",
+                 "notes.txt": "not-a-configuration", "missing.yaml": "file-not-found", "": "invalid-path"}
+        if symlinks:
+            cases.update({"escape.yaml": "outside-root", "escapedir/s.yaml": "outside-root"})
+        for file, code in cases.items():
+            for path in ("api/check", "api/run"):
+                status, body = await c.post(path, {"file": file})
+                assert body["error"]["code"] == code and status in (400, 404), (path, file, body)
+        status, body = await c.get("api/configs")
+        listed = [f["path"] for f in body["files"]]
+        assert "simulation.yaml" in listed and not any("escape" in p or "secret" in p for p in listed)
+    run_stub_gui(main, tmp_path, root=root)
 
 
 def test_only_participants_of_the_file_can_be_disabled_or_manual(gui: Gui) -> None:
@@ -268,21 +273,26 @@ def test_websocket_needs_origin_and_token(gui: Gui) -> None:
 
 
 def test_dev_origin_is_accepted_only_when_given(tmp_path: Path) -> None:
+    import io
+    from contextlib import redirect_stderr
+    from vehicle_sil_gui import cli
+
     dev = "http://127.0.0.1:4200"
-    with gui_server(tmp_path, args=("--dev-origin", dev)) as gui:
-        async def main(c: Client) -> None:
-            # Through the dev server's proxy, Host and Origin are the dev server's.
-            status, _ = await c.post("api/check", {"file": "simulation.yaml"}, origin=dev, host="127.0.0.1:4200")
-            assert status == 200
-            ws = await c.http.ws_connect(f"ws://127.0.0.1:{gui.port}/ws", headers={"Origin": dev})
-            await ws.close()
-            status, _ = await c.post("api/check", {"file": "simulation.yaml"}, origin="http://127.0.0.1:4201")
-            assert status == 403
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        # Through the dev server's proxy, Host and Origin are the dev server's.
+        status, _ = await c.post("api/check", {"file": "simulation.yaml"}, origin=dev, host="127.0.0.1:4200")
+        assert status == 200
+        ws = await c.http.ws_connect(f"ws://127.0.0.1:{c.gui.port}/ws", headers={"Origin": dev})
+        await ws.close()
+        status, _ = await c.post("api/check", {"file": "simulation.yaml"}, origin="http://127.0.0.1:4201")
+        assert status == 403
+    run_stub_gui(main, tmp_path, dev_origin=dev)
     for bad in ("http://evil.example:4200", "https://127.0.0.1:4200", "http://127.0.0.1", "*",
                 "http://127.0.0.1:4200/", "http://localhost:4200"):
-        with gui_server(tmp_path, args=("--dev-origin", bad), expect_start=False) as gui:
-            assert gui.proc.returncode == 2 and "--dev-origin" in gui.stderr_text()
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            rc = cli.main(["--no-browser", "--launcher", str(REPLAY), "--root", str(CONFIGS), "--dev-origin", bad])
+        assert rc == 2 and "--dev-origin" in buf.getvalue(), bad
 
 
 def test_the_server_listens_on_loopback_only(gui: Gui) -> None:
@@ -401,34 +411,33 @@ def test_no_auth_browser_opens_url_directly_without_token(tmp_path: Path) -> Non
 
 
 def test_no_auth_allows_http_and_websocket_without_token(tmp_path: Path) -> None:
-    with gui_server(tmp_path, args=("--no-auth",)) as gui:
-        async def main(c: Client) -> None:
-            # HTTP API works without Authorization header (and ignores stale Authorization header).
-            for auth_header in (None, "stale-token"):
-                status, app = await c.get("api/app", token=auth_header)
-                assert status == 200 and app["vehicle_sil_gui"] == 5
-            status, configs = await c.get("api/configs", token=None)
-            assert status == 200 and any(f["path"] == "simulation.yaml" for f in configs["files"])
-            status, check = await c.post("api/check", {"file": "simulation.yaml"}, token=None)
-            assert status == 200 and check["check"]["result"] == "passed"
+    async def main(c: Client) -> None:
+        # HTTP API works without Authorization header (and ignores stale Authorization header).
+        for auth_header in (None, "stale-token"):
+            status, app = await c.get("api/app", token=auth_header)
+            assert status == 200 and app["vehicle_sil_gui"] == 5
+        status, configs = await c.get("api/configs", token=None)
+        assert status == 200 and any(f["path"] == "simulation.yaml" for f in configs["files"])
+        status, check = await c.post("api/check", {"file": "simulation.yaml"}, token=None)
+        assert status == 200 and check["check"]["result"] == "passed"
 
-            # Raw WebSocket without sending any auth message immediately receives hello + synced.
-            raw_ws = await c.ws(auth=False)
-            got = await raw_ws.until(is_synced)
-            assert got[0]["type"] == "hello" and got[0]["vehicle_sil_gui"] == 5
-            assert got[-1]["type"] == "synced"
-            await raw_ws.close()
+        # Raw WebSocket without sending any auth message immediately receives hello + synced.
+        raw_ws = await c.ws(auth=False)
+        got = await raw_ws.until(is_synced)
+        assert got[0]["type"] == "hello" and got[0]["vehicle_sil_gui"] == 5
+        assert got[-1]["type"] == "synced"
+        await raw_ws.close()
 
-            # Existing client sending {"type": "auth", "token": ""} or stale token also works without error.
-            for payload in ({"token": ""}, {"token": "stale-token"}):
-                sock = await c.ws(auth=payload)
-                got = await sock.until(is_synced)
-                assert got[0]["type"] == "hello" and not any(m["type"] == "error" for m in got)
-                await sock.close()
-        run_async(main, gui)
+        # Existing client sending {"type": "auth", "token": ""} or stale token also works without error.
+        for payload in ({"token": ""}, {"token": "stale-token"}):
+            sock = await c.ws(auth=payload)
+            got = await sock.until(is_synced)
+            assert got[0]["type"] == "hello" and not any(m["type"] == "error" for m in got)
+            await sock.close()
+    run_stub_gui(main, tmp_path, auth=False)
 
 
-def test_no_auth_preserves_all_other_security_boundaries(tmp_path: Path) -> None:
+def test_no_auth_preserves_all_other_security_boundaries(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root = tmp_path / "root"
     shutil.copytree(CONFIGS, root)
     (tmp_path / "secret.yaml").write_text("vehicle_sil_simulation: 3\nparticipants:\n  - name: Secret\n")
@@ -438,120 +447,133 @@ def test_no_auth_preserves_all_other_security_boundaries(tmp_path: Path) -> None
     (web / "sw.js").write_text("self.addEventListener('fetch', () => {});")
     dev = "http://127.0.0.1:4200"
 
-    with gui_server(tmp_path, root=root, args=("--no-auth", "--no-save", "--dev-origin", dev,
-                                               "--web", str(web))) as gui:
-        async def main(c: Client) -> None:
-            # 1. Host header check still enforced (including localhost and wrong port).
-            for host in ("evil.example", f"127.0.0.1:{gui.port + 1}", f"localhost:{gui.port}", f"[::1]:{gui.port}"):
-                r = await request(c, "GET", "api/app", {"Host": host})
-                assert r.status == 403, host
+    async def main(c: Client) -> None:
+        gui = c.gui
+        # 1. Host header check still enforced (including localhost and wrong port).
+        for host in ("evil.example", f"127.0.0.1:{gui.port + 1}", f"localhost:{gui.port}", f"[::1]:{gui.port}"):
+            r = await request(c, "GET", "api/app", {"Host": host})
+            assert r.status == 403, host
 
-            # 2. Origin header check still enforced on POST, GET with foreign Origin, and WebSocket.
-            for origin in (None, "null", "http://evil.example", "http://127.0.0.1:4201",
-                           f"http://localhost:{gui.port}"):
-                status, body = await c.post("api/check", {"file": "simulation.yaml"}, token=None, origin=origin)
-                assert status == 403 and body["error"]["code"] == "forbidden-origin", origin
-                if origin is not None:
-                    status, _ = await c.get("api/app", token=None, origin=origin)
-                    assert status == 403, origin
-                with pytest.raises(aiohttp.WSServerHandshakeError) as e:
-                    await c.ws(auth=False, origin=origin)
-                assert e.value.status == 403, origin
+        # 2. Origin header check still enforced on POST, GET with foreign Origin, and WebSocket.
+        for origin in (None, "null", "http://evil.example", "http://127.0.0.1:4201",
+                       f"http://localhost:{gui.port}"):
+            status, body = await c.post("api/check", {"file": "simulation.yaml"}, token=None, origin=origin)
+            assert status == 403 and body["error"]["code"] == "forbidden-origin", origin
+            if origin is not None:
+                status, _ = await c.get("api/app", token=None, origin=origin)
+                assert status == 403, origin
+            with pytest.raises(aiohttp.WSServerHandshakeError) as e:
+                await c.ws(auth=False, origin=origin)
+            assert e.value.status == 403, origin
 
-            # --dev-origin is accepted for both HTTP and WS (without token).
-            status, _ = await c.post("api/check", {"file": "simulation.yaml"}, token=None,
-                                     origin=dev, host="127.0.0.1:4200")
-            assert status == 200
-            ws = await c.ws(auth=False, origin=dev)
-            got = await ws.until(is_synced)
-            assert got[0]["type"] == "hello"
-            await ws.close()
+        # --dev-origin is accepted for both HTTP and WS (without token).
+        status, _ = await c.post("api/check", {"file": "simulation.yaml"}, token=None,
+                                 origin=dev, host="127.0.0.1:4200")
+        assert status == 200
+        ws = await c.ws(auth=False, origin=dev)
+        got = await ws.until(is_synced)
+        assert got[0]["type"] == "hello"
+        await ws.close()
 
-            # 3. CORS / preflight still forbidden and no Access-Control-* headers emitted.
-            r = await request(c, "OPTIONS", "api/run", {"Origin": gui.origin, "Access-Control-Request-Method": "POST"})
-            assert r.status == 403
-            r = await request(c, "GET", "api/app", {})
-            assert r.status == 200 and not any(h.lower().startswith("access-control-") for h in r.headers)
+        # 3. CORS / preflight still forbidden and no Access-Control-* headers emitted.
+        r = await request(c, "OPTIONS", "api/run", {"Origin": gui.origin, "Access-Control-Request-Method": "POST"})
+        assert r.status == 403
+        r = await request(c, "GET", "api/app", {})
+        assert r.status == 200 and not any(h.lower().startswith("access-control-") for h in r.headers)
 
-            # 4. CSP and security headers still enforced.
-            for path in ("api/app", "", "index.html"):
-                r = await request(c, "GET", path, {})
-                csp = r.headers.get("Content-Security-Policy", "")
-                assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp and "unsafe-eval" not in csp
-                assert r.headers["X-Content-Type-Options"] == "nosniff"
-                assert r.headers["Referrer-Policy"] == "no-referrer"
-                assert r.headers["X-Frame-Options"] == "DENY"
-                if path.startswith("api/"):
-                    assert r.headers["Cache-Control"] == "no-store"
+        # 4. CSP and security headers still enforced.
+        for path in ("api/app", "", "index.html"):
+            r = await request(c, "GET", path, {})
+            csp = r.headers.get("Content-Security-Policy", "")
+            assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp and "unsafe-eval" not in csp
+            assert r.headers["X-Content-Type-Options"] == "nosniff"
+            assert r.headers["Referrer-Policy"] == "no-referrer"
+            assert r.headers["X-Frame-Options"] == "DENY"
+            if path.startswith("api/"):
+                assert r.headers["Cache-Control"] == "no-store"
 
-            # 5. POST non-JSON Content-Type still refused (415).
-            status, _ = await c.post("api/check", raw=b"file=simulation.yaml",
-                                     content_type="application/x-www-form-urlencoded", token=None)
-            assert status == 415
+        # 5. POST non-JSON Content-Type still refused (415).
+        status, _ = await c.post("api/check", raw=b"file=simulation.yaml",
+                                 content_type="application/x-www-form-urlencoded", token=None)
+        assert status == 415
 
-            # 6. Path traversal / --root restriction still enforced.
-            status, body = await c.post("api/check", {"file": "../secret.yaml"}, token=None)
-            assert status == 400 and body["error"]["code"] == "outside-root"
+        # 6. Path traversal / --root restriction still enforced.
+        status, body = await c.post("api/check", {"file": "../secret.yaml"}, token=None)
+        assert status == 400 and body["error"]["code"] == "outside-root"
 
-            # 7. --no-save still enforced.
-            status, cfg = await c.get("api/config?file=simulation.yaml", token=None)
-            assert status == 200
-            status, body = await c.post("api/config", {"file": "simulation.yaml", "text": cfg["text"],
-                                                       "stamp": cfg["stamp"]}, token=None)
-            assert status == 403 and body["error"]["code"] == "save-disabled"
+        # 7. --no-save still enforced.
+        status, cfg = await c.get("api/config?file=simulation.yaml", token=None)
+        assert status == 200
+        status, body = await c.post("api/config", {"file": "simulation.yaml", "text": cfg["text"],
+                                                   "stamp": cfg["stamp"]}, token=None)
+        assert status == 403 and body["error"]["code"] == "save-disabled"
 
-            # 8. External connect target restriction still enforced.
-            status, body = await c.post("api/run", {"file": "connect.yaml", "connect": {"ETH_EXT": "fake0"}},
-                                        token=None)
-            assert status == 400 and body["error"]["code"] == "target-not-listed"
+        # 8. External connect target restriction still enforced.
+        status, body = await c.post("api/run", {"file": "connect.yaml", "connect": {"ETH_EXT": "fake0"}},
+                                    token=None)
+        assert status == 400 and body["error"]["code"] == "target-not-listed"
 
-            # 9. Panel key and Service-Worker refusal still enforced.
-            r = await request(c, "GET", "panels/wrong-key/panel.js", {})
-            assert r.status == 404
-            r = await request(c, "GET", "sw.js", {"Service-Worker": "script"})
-            assert r.status == 404
-        run_async(main, gui)
+        # 9. Panel key and Service-Worker refusal still enforced.
+        r = await request(c, "GET", "panels/wrong-key/panel.js", {})
+        assert r.status == 404
+        r = await request(c, "GET", "sw.js", {"Service-Worker": "script"})
+        assert r.status == 404
+    run_stub_gui(main, tmp_path, root=root, auth=False, save=False, dev_origin=dev, web_dir=web)
 
     # 10. --no-auth + --allow-command-changes: extra stderr warning and updated allowed.save.caution.
-    with gui_server(tmp_path, root=root, args=("--no-auth", "--allow-command-changes")) as gui:
-        err = gui.stderr_text()
-        assert "WARNING: --no-auth" in err
-        assert "WARNING: --allow-command-changes with --no-auth" in err
-        assert "any local process on this computer can run any command as this user" in err
+    import asyncio
+    from vehicle_sil_gui import cli
+    from vehicle_sil_gui.launcher import Launcher
+    orig_event = asyncio.Event
+    class _DoneEvent(orig_event):
+        def __init__(self):
+            super().__init__()
+            self.set()
+    args = cli.parse_args(["--no-browser", "--no-auth", "--allow-command-changes", "--root", str(root)])
+    async def check_warn() -> None:
+        mp = pytest.MonkeyPatch()
+        try:
+            mp.setattr(cli.asyncio, "Event", _DoneEvent)
+            assert await cli.serve(args, root, None, Launcher(REPLAY), None) == 0
+        finally:
+            mp.undo()
+    asyncio.run(check_warn())
+    err = capsys.readouterr().err
+    assert "WARNING: --no-auth" in err
+    assert "WARNING: --allow-command-changes with --no-auth" in err
+    assert "any local process on this computer can run any command as this user" in err
 
-        async def check_caution(c: Client) -> None:
-            status, body = await c.get("api/session", token=None)
-            assert status == 200
-            caution = body["allowed"]["save"]["caution"]
-            assert caution["code"] == "command-changes-allowed"
-            assert "any local process on this computer" in caution["message"]
-        run_async(check_caution, gui)
+    async def check_caution(c: Client) -> None:
+        status, body = await c.get("api/session", token=None)
+        assert status == 200
+        caution = body["allowed"]["save"]["caution"]
+        assert caution["code"] == "command-changes-allowed"
+        assert "any local process on this computer" in caution["message"]
+    run_stub_gui(check_caution, tmp_path, root=root, auth=False, command_changes_allowed=True)
 
     # 11. --no-auth without --allow-command-changes still refuses new files (stamp: null).
-    with gui_server(tmp_path, root=root, args=("--no-auth",)) as gui:
-        async def check_new_file_refused(c: Client) -> None:
-            status, body = await c.post("api/config", {"file": "new.yaml", "text": "vehicle_sil_simulation: 3\n",
-                                                       "stamp": None}, token=None)
-            assert status == 403 and body["error"]["code"] == "commands-changed"
-        run_async(check_new_file_refused, gui)
+    async def check_new_file_refused(c: Client) -> None:
+        status, body = await c.post("api/config", {"file": "new.yaml", "text": "vehicle_sil_simulation: 3\n",
+                                                   "stamp": None}, token=None)
+        assert status == 403 and body["error"]["code"] == "commands-changed"
+    run_stub_gui(check_new_file_refused, tmp_path, root=root, auth=False)
 
 
 def test_no_auth_keeps_grpc_control_api_authentication_intact(tmp_path: Path, control_env: dict) -> None:
     # Disabling GUI HTTP/WS auth must NOT disable the launcher's gRPC Control Server token authentication.
-    with gui_server(tmp_path, args=("--no-auth",), env=control_env) as gui:
-        async def main(c: Client) -> None:
-            ws = await c.ws(auth=False)
-            await ws.until(is_synced)
-            status, run = await c.post("api/run", {"file": "simulation.yaml", "start_paused": True}, token=None)
-            assert status == 200 and run["run_id"]
-            got = await ws.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
-            assert any(p["name"] == "Engine" for p in got[-1]["variables"]["peers"])
-            # Stop the run cleanly.
-            status, _ = await c.post("api/stop-session", {"run_id": run["run_id"], "instance": run["instance"],
-                                                          "force": True}, token=None)
-            assert status == 200
-            await ws.close()
-        run_async(main, gui)
+    async def main(c: Client) -> None:
+        ws = await c.ws(auth=False)
+        await ws.until(is_synced)
+        status, run = await c.post("api/run", {"file": "simulation.yaml", "start_paused": True}, token=None)
+        assert status == 200 and run["run_id"]
+        got = await ws.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+        assert any(p["name"] == "Engine" for p in got[-1]["variables"]["peers"])
+        # Stop the run cleanly.
+        status, _ = await c.post("api/stop-session", {"run_id": run["run_id"], "instance": run["instance"],
+                                                      "force": True}, token=None)
+        assert status == 200
+        await ws.close()
+    run_stub_gui(main, tmp_path, auth=False, env=control_env)
 
 
 def test_options_requires_non_empty_token_when_auth_is_enabled() -> None:

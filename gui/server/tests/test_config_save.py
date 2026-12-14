@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import CONFIGS, Client, gui_server, run_async
+from conftest import CONFIGS, Client, run_stub_gui
 from vehicle_sil_gui.config_save import (TEMP_PREFIX, check_text, check_unchanged, decide, existing_file, new_file,
                                          replace_file, save_request, variants_to_check)
 from vehicle_sil_gui.launcher import InvalidRequest
@@ -48,10 +48,15 @@ def log_of(path: Path) -> list[dict]:
     return [e for e in entries if e["argv"][:1] == ["check"]]
 
 
-def serve(tmp_path: Path, root: Path, args: tuple = (), replay_mistakes: bool = False):
+def serve(tmp_path: Path, root: Path, *, save: bool = True, command_changes_allowed: bool = False,
+          replay_mistakes: bool = False):
     log = tmp_path / "text-launcher.jsonl"
-    return gui_server(tmp_path, root=root, launcher=TEXT_LAUNCHER, env={"TEXT_LAUNCHER_LOG": str(log)},
-                      args=args, replay_mistakes=replay_mistakes), log
+    def run(main):
+        return run_stub_gui(main, tmp_path, root=root, launcher=TEXT_LAUNCHER,
+                            env={"TEXT_LAUNCHER_LOG": str(log)}, save=save,
+                            command_changes_allowed=command_changes_allowed,
+                            replay_mistakes=replay_mistakes)
+    return run, log
 
 
 def refused(status: int, reply: dict, expected: tuple[int, str]) -> str:
@@ -301,8 +306,7 @@ def test_an_edit_that_keeps_the_commands_is_saved(tmp_path: Path, root: Path) ->
         refused(*await c.post("api/config", {"file": FILE, "text": text, "stamp": sha(saved)}),
                 (409, "config-changed"))
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_an_edit_that_changes_the_commands_is_refused_by_default(tmp_path: Path, root: Path) -> None:
@@ -332,13 +336,12 @@ def test_an_edit_that_changes_the_commands_is_refused_by_default(tmp_path: Path,
         assert message.startswith("new.yaml would be a new file (stamp is null)")
         assert not (root / "new.yaml").exists() and len(log_of(log)) == 4
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
-def test_with_command_changes_allowed(tmp_path: Path, root: Path) -> None:
+def test_with_command_changes_allowed(tmp_path: Path, root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     saved = (root / FILE).read_bytes()
-    server, log = serve(tmp_path, root, args=("--allow-command-changes",))
+    server, log = serve(tmp_path, root, command_changes_allowed=True)
 
     async def main(c: Client) -> None:
         text = saved.decode() + "# stand-in: commands changed\n"
@@ -371,9 +374,26 @@ def test_with_command_changes_allowed(tmp_path: Path, root: Path) -> None:
         status, reply = await c.get("api/app")
         assert status == 200
 
-    with server as gui:
-        run_async(main, gui)
-        assert "--allow-command-changes: the screen can save edits that change the commands" in gui.stderr_text()
+    server(main)
+    # Verify CLI startup warning for --allow-command-changes without spawning a subprocess.
+    import asyncio
+    from vehicle_sil_gui import cli
+    from vehicle_sil_gui.launcher import Launcher
+    orig_event = asyncio.Event
+    class _DoneEvent(orig_event):
+        def __init__(self):
+            super().__init__()
+            self.set()
+    args = cli.parse_args(["--no-browser", "--allow-command-changes", "--root", str(root)])
+    async def check_warning() -> None:
+        mp = pytest.MonkeyPatch()
+        try:
+            mp.setattr(cli.asyncio, "Event", _DoneEvent)
+            assert await cli.serve(args, root, None, Launcher(TEXT_LAUNCHER), None) == 0
+        finally:
+            mp.undo()
+    asyncio.run(check_warning())
+    assert "--allow-command-changes: the screen can save edits that change the commands" in capsys.readouterr().err
 
 
 def test_files_that_are_not_saved(tmp_path: Path, root: Path) -> None:
@@ -384,7 +404,7 @@ def test_files_that_are_not_saved(tmp_path: Path, root: Path) -> None:
     for name, data in files.items():
         (root / name).parent.mkdir(exist_ok=True)
         (root / name).write_bytes(data)
-    server, log = serve(tmp_path, root, args=("--allow-command-changes",))
+    server, log = serve(tmp_path, root, command_changes_allowed=True)
 
     async def main(c: Client) -> None:
         text = "vehicle_sil_simulation: 3\n"
@@ -412,8 +432,7 @@ def test_files_that_are_not_saved(tmp_path: Path, root: Path) -> None:
                 (413, "text-too-large"))
         assert log_of(log) == [] and leftovers(root) == []  # none reached the launcher
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 @pytest.mark.skipif(not POSIX or ROOT_USER, reason="modes that this user cannot write (POSIX, not root)")
@@ -430,8 +449,7 @@ def test_a_file_that_cannot_be_replaced(tmp_path: Path, root: Path) -> None:
         assert (root / FILE).read_bytes() == saved and leftovers(root) == []
 
     try:
-        with server as gui:
-            run_async(main, gui)
+        server(main)
     finally:
         (root / FILE).chmod(0o644)
 
@@ -450,8 +468,7 @@ def test_a_file_that_changes_during_the_check_is_not_replaced(tmp_path: Path, ro
         assert (root / FILE).read_bytes() == saved + b"# changed by another program\n"
         assert leftovers(root) == []
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_a_saved_file_is_described_again(tmp_path: Path, root: Path) -> None:
@@ -473,13 +490,12 @@ def test_a_saved_file_is_described_again(tmp_path: Path, root: Path) -> None:
         await c.post("api/check", {"file": FILE, "text": text})
         assert "--write-descriptions" in log_of(log)[checks]["argv"]
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_no_save(tmp_path: Path, root: Path) -> None:
     saved = (root / FILE).read_bytes()
-    server, log = serve(tmp_path, root, args=("--no-save",))
+    server, log = serve(tmp_path, root, save=False)
 
     async def main(c: Client) -> None:
         message = refused(*await c.post("api/config", {"file": FILE, "text": saved.decode(), "stamp": sha(saved)}),
@@ -491,14 +507,13 @@ def test_no_save(tmp_path: Path, root: Path) -> None:
                                             "caution": None}
         assert log_of(log) == []
 
-    with server as gui:
-        run_async(main, gui)
+    server(main)
 
 
 def test_allowed_save(tmp_path: Path, root: Path) -> None:
     expected = {"ok": True, "reason": None, "message": None}
-    for args in ((), ("--allow-command-changes",)):
-        server, _ = serve(tmp_path, root, args=args)
+    for allow in (False, True):
+        server, _ = serve(tmp_path, root, command_changes_allowed=allow)
 
         async def main(c: Client) -> dict:
             status, reply = await c.get("api/session")
@@ -509,21 +524,21 @@ def test_allowed_save(tmp_path: Path, root: Path) -> None:
             assert hello["allowed"]["save"] == reply["allowed"]["save"]
             return reply["allowed"]["save"]
 
-        with server as gui:
-            save = run_async(main, gui)
+        save = server(main)
         caution = save.pop("caution")
         assert save == expected
-        if not args:
+        if not allow:
             assert caution is None
         else:
             assert caution["code"] == "command-changes-allowed"
             assert "whoever has its token can run any command as this user" in caution["message"]
 
 
-def test_the_two_options_together_are_a_usage_error(tmp_path: Path) -> None:
-    with gui_server(tmp_path, args=("--no-save", "--allow-command-changes"), expect_start=False) as gui:
-        assert gui.proc.returncode == 2
-        assert "--no-save and --allow-command-changes cannot be used together" in gui.stderr_text()
+def test_the_two_options_together_are_a_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
+    from vehicle_sil_gui import cli
+    rc = cli.main(["--no-save", "--allow-command-changes", "--no-browser"])
+    assert rc == cli.EXIT_USAGE == 2
+    assert "--no-save and --allow-command-changes cannot be used together" in capsys.readouterr().err
 
 
 def test_save_config_checks_every_variant_and_forgets_all_variant_descriptions(tmp_path: Path) -> None:

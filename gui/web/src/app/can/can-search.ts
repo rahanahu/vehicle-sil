@@ -65,6 +65,22 @@ export interface CanJ1939FocusMatch {
   readonly nearestSeqs: ReadonlySet<number>;
 }
 
+/** Raw フレームから再構成済み J1939 メッセージへ切り替える際の優先一致条件。 */
+export interface CanJ1939SwitchPreference {
+  readonly network: string;
+  readonly seq?: number | null;
+  readonly pgn?: number | null;
+  readonly sa?: number | null;
+  readonly da?: number | null;
+  readonly isTpFrame?: boolean;
+}
+
+/** Raw CAN インスペクターから再構成済み J1939 タブへ切り替えた際の候補解決結果。 */
+export type CanJ1939SwitchResolution =
+  | { readonly kind: 'matched'; readonly index: number }
+  | { readonly kind: 'ambiguous'; readonly candidateIndices: readonly number[] }
+  | { readonly kind: 'none' };
+
 const HEX_DIGITS_RE = /^(?:0[xX])?([0-9a-fA-F]+)$/;
 
 function normalizeHexQuery(input: string): string | null {
@@ -382,7 +398,11 @@ export function filterReconstructedJ1939Messages(
 export function findNearestJ1939MessageMatch(
   messages: readonly CanJ1939MessageItem[],
   targetMs: number | null,
-  bounds?: { readonly hasOlder?: boolean; readonly hasNewer?: boolean },
+  bounds?: {
+    readonly hasOlder?: boolean;
+    readonly hasNewer?: boolean;
+    readonly maxDistanceMs?: number;
+  },
 ): CanJ1939FocusMatch | null {
   if (targetMs === null || !Number.isFinite(targetMs) || messages.length === 0) return null;
   if (bounds?.hasOlder || bounds?.hasNewer) {
@@ -425,5 +445,180 @@ export function findNearestJ1939MessageMatch(
       nearestSeqs.add(messages[i].seq);
     }
   }
-  return primaryIndex >= 0 ? { primaryIndex, nearestSeqs } : null;
+  if (primaryIndex < 0) return null;
+  if (
+    bounds?.maxDistanceMs !== undefined &&
+    Number.isFinite(bounds.maxDistanceMs) &&
+    bestDiff > bounds.maxDistanceMs + 1e-9
+  ) {
+    return null;
+  }
+  return { primaryIndex, nearestSeqs };
+}
+
+/**
+ * Raw CAN インスペクターから再構成済み J1939 タブへ切り替えた際に、元の 29-bit フレームに
+ * 対応する再構成済み J1939 メッセージ候補を解決する。
+ *
+ * 1. `preference.seq` が指定されている場合は、`seq` ベースの一致のみを許可する:
+ *    - 同一バス上で `first_seq <= seq <= last_seq` を満たす候補を集める（非 TP フレームは単一フレーム行のみ）。
+ *    - `first_seq === seq` または `last_seq === seq` が 1 件に一意一致すれば即確定する
+ *      （単一フレーム・RTS/BAM 開始・EOMA/最終 DT など）。
+ *    - 複数転送が重複する区間やマルチパケットの中間 `seq` は `ambiguous` を返し、
+ *      呼び出し元が詳細 API の構成フレーム `seq` で所属転送を確定できるようにする
+ *      （CTS/EndOfMsgACK は SA/DA が反転するため、Raw SA/DA スコアで推測しない）。
+ *    - 一致候補が 0 件の場合（未読込ページや別観測）は、同時刻・同一 PGN/SA の別行へ
+ *      誤選択しないよう `none` を返す。
+ * 2. `preference.seq` が未指定（`undefined` / `null`）の場合のみ、同一バス内の `targetMs` 最寄り行から
+ *    PGN・SA・DA の一致度でタイブレークする。別バスへは誤フォールバックしない。
+ */
+export function resolveJ1939MessageForSwitch(
+  messages: readonly CanJ1939MessageItem[],
+  targetMs: number | null,
+  preference: CanJ1939SwitchPreference,
+  bounds?: {
+    readonly hasOlder?: boolean;
+    readonly hasNewer?: boolean;
+    readonly maxDistanceMs?: number;
+  },
+): CanJ1939SwitchResolution {
+  if (messages.length === 0) return { kind: 'none' };
+
+  if (typeof preference.seq === 'number' && Number.isFinite(preference.seq)) {
+    const rawSeq = preference.seq;
+    const seqCandidates: number[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg.network !== preference.network) continue;
+      if (rawSeq < msg.first_seq || rawSeq > msg.last_seq) continue;
+      if (preference.isTpFrame === false && msg.transport !== 'single') {
+        continue;
+      }
+      seqCandidates.push(i);
+    }
+    if (seqCandidates.length > 0) {
+      const endpointMatches = seqCandidates.filter(
+        (i) => messages[i].first_seq === rawSeq || messages[i].last_seq === rawSeq,
+      );
+      if (endpointMatches.length === 1) {
+        return { kind: 'matched', index: endpointMatches[0] };
+      }
+      if (endpointMatches.length > 1) {
+        return { kind: 'ambiguous', candidateIndices: endpointMatches };
+      }
+      return { kind: 'ambiguous', candidateIndices: seqCandidates };
+    }
+    return { kind: 'none' };
+  }
+
+  if (targetMs === null || !Number.isFinite(targetMs)) return { kind: 'none' };
+  if (bounds?.hasOlder || bounds?.hasNewer) {
+    let firstAtMs: number | null = null;
+    let lastAtMs: number | null = null;
+    for (const msg of messages) {
+      if (Number.isFinite(msg.at_ms)) {
+        firstAtMs = msg.at_ms;
+        break;
+      }
+    }
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (Number.isFinite(messages[i].at_ms)) {
+        lastAtMs = messages[i].at_ms;
+        break;
+      }
+    }
+    if (bounds.hasOlder && firstAtMs !== null && targetMs < firstAtMs - 1e-9) {
+      return { kind: 'none' };
+    }
+    if (bounds.hasNewer && lastAtMs !== null && targetMs > lastAtMs + 1e-9) {
+      return { kind: 'none' };
+    }
+  }
+
+  const scoreMessage = (msg: CanJ1939MessageItem): number => {
+    let score = 0;
+    if (preference.isTpFrame) {
+      if (msg.transport !== 'single') score += 4;
+      if (
+        Number.isFinite(msg.started_at_ms) &&
+        Number.isFinite(msg.at_ms) &&
+        msg.started_at_ms <= targetMs + 1e-9 &&
+        targetMs <= msg.at_ms + 1e-9
+      ) {
+        score += 4;
+      }
+    } else if (preference.pgn != null && msg.pgn === preference.pgn) {
+      score += 4;
+    }
+    if (preference.sa != null && msg.sa === preference.sa) score += 2;
+    if (preference.da != null && msg.da === preference.da) score += 1;
+    return score;
+  };
+
+  let bestIdx = -1;
+  let bestDiff = Number.POSITIVE_INFINITY;
+  let bestScore = -1;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.network !== preference.network) continue;
+    if (preference.isTpFrame === false && msg.transport !== 'single') continue;
+    const at = msg.at_ms;
+    if (!Number.isFinite(at)) continue;
+    const diff =
+      preference.isTpFrame &&
+      Number.isFinite(msg.started_at_ms) &&
+      msg.started_at_ms <= targetMs + 1e-9 &&
+      targetMs <= at + 1e-9
+        ? 0
+        : Math.abs(at - targetMs);
+    const score = scoreMessage(msg);
+    if (diff < bestDiff - 1e-9 || (Math.abs(diff - bestDiff) <= 1e-9 && score > bestScore)) {
+      bestDiff = diff;
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) return { kind: 'none' };
+  if (
+    bounds?.maxDistanceMs !== undefined &&
+    Number.isFinite(bounds.maxDistanceMs) &&
+    bestDiff > bounds.maxDistanceMs + 1e-9
+  ) {
+    return { kind: 'none' };
+  }
+  return { kind: 'matched', index: bestIdx };
+}
+
+/**
+ * Raw CAN インスペクターから再構成済み J1939 タブへ切り替えた際に、元の 29-bit フレームに
+ * 対応する再構成済み J1939 メッセージのインデックスを求める。
+ *
+ * 複数転送の `[first_seq, last_seq]` が重複する場合は `constituentSeqsByMessageSeq`（詳細 API の
+ * 構成フレーム `seq` 集合）で一意に所属するメッセージのみを返し、確定できない場合は `null` を返す。
+ */
+export function findJ1939MessageIndexForSwitch(
+  messages: readonly CanJ1939MessageItem[],
+  targetMs: number | null,
+  preference: CanJ1939SwitchPreference,
+  bounds?: {
+    readonly hasOlder?: boolean;
+    readonly hasNewer?: boolean;
+    readonly maxDistanceMs?: number;
+  },
+  constituentSeqsByMessageSeq?: ReadonlyMap<number, ReadonlySet<number>>,
+): number | null {
+  const resolution = resolveJ1939MessageForSwitch(messages, targetMs, preference, bounds);
+  if (resolution.kind === 'matched') return resolution.index;
+  if (resolution.kind === 'none') return null;
+
+  const rawSeq = preference.seq;
+  if (constituentSeqsByMessageSeq !== undefined) {
+    if (typeof rawSeq !== 'number' || !Number.isFinite(rawSeq)) return null;
+    const owners = resolution.candidateIndices.filter(
+      (idx) => constituentSeqsByMessageSeq.get(messages[idx].seq)?.has(rawSeq) === true,
+    );
+    return owners.length === 1 ? owners[0] : null;
+  }
+
+  return resolution.candidateIndices.length === 1 ? resolution.candidateIndices[0] : null;
 }

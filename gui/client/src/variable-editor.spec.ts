@@ -1,39 +1,27 @@
-import { BATCH_MS } from './connection';
 import { ActionError, createFront, createVariableEditor, type Front } from './index';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
+import { launcherAllowed, refusal } from './testing/front-harness';
 import {
-  alreadyRunning,
-  defaultRuntime,
-  launcherAllowed,
-  refusal,
-  serverAllowed,
-} from './testing/front-harness';
-
-const variable = (name: string, fields: object = {}) => ({
-  name,
-  type: 'real',
-  role: 'input',
-  writable: true,
-  builtin: false,
-  availability: 'active',
-  unit: '',
-  min: null,
-  max: null,
-  step: null,
-  description: '',
-  enum: null,
-  ...fields,
-});
+  RUNNING_STATE,
+  createStreamDeliver,
+  makeOperationMsg,
+  makeSynced,
+  makeValuesMsg,
+  makeVarDef,
+  makeVarHello,
+  makeVarSession,
+  makeVariablesSummary,
+} from './testing/variables-harness';
 
 const SCHEMA = [
-  variable('engine.demand', { unit: '%', min: 0, max: 100 }),
-  variable('engine.offset', { type: 'real', unit: 'ms' }),
-  variable('engine.count', { type: 'integer', unit: '' }),
-  variable('engine.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
-  variable('engine.enabled', { type: 'bool' }),
-  variable('engine.mode', {
+  makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+  makeVarDef('engine.offset', { type: 'real', unit: 'ms' }),
+  makeVarDef('engine.count', { type: 'integer', unit: '' }),
+  makeVarDef('engine.speed', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
+  makeVarDef('engine.enabled', { type: 'bool' }),
+  makeVarDef('engine.mode', {
     type: 'enum',
     enum: [
       { name: 'off', value: 0 },
@@ -42,96 +30,27 @@ const SCHEMA = [
   }),
 ];
 
-const runningState = {
-  seq: 5,
-  rev: 5,
-  phase: 'running',
-  paused: false,
-  paused_at_ms: null,
-  holding: false,
-  speed: 1,
-  pacing: 'on-time',
-  stop: { requests: 0, by: null },
-  scenario: false,
-  allowed: launcherAllowed(),
-  outside: [],
-};
-
-const variablesSummary = (state = 'ready', connected = true) => ({
-  state,
-  reason: null,
-  peers: [{ name: 'Engine', connected, variables: SCHEMA }],
-  peers_omitted: 0,
-  variables_omitted: 0,
-  operations: [],
-  operations_from_seq: 0,
-});
-
-const hello = (runId = 1, launcherState: object = runningState) => ({
-  type: 'hello',
-  vehicle_sil_gui: 5,
-  version: '0.1.0',
-  instance: 'x',
-  runtime: defaultRuntime,
-  allowed: serverAllowed(runId, alreadyRunning),
-  session: {
-    id: String(runId),
-    state: 'running',
-    launcher: {
-      mode: 'cold',
-      pid: runId,
-      running: true,
-      process_alive: true,
-      exit_code: null,
-      signal: null,
-      silent_s: null,
-    },
-    stop: 'none',
-    allowed: serverAllowed(runId, alreadyRunning),
-    timeline_url: null,
-    intent: {},
-    launcher_state: launcherState,
-    variables: variablesSummary('ready'),
-  },
-  replay: null,
-});
-
-const synced = (runId = 1) => ({ type: 'synced', run_id: String(runId), last_seq: null });
-
-const values = (sampleMs: number, map: Record<string, number | boolean>, runId = 1) => ({
-  type: 'values',
-  watch_id: 1,
-  run_id: String(runId),
-  sim_ms: sampleMs,
-  paused: false,
-  peers: { Engine: { sample_ms: sampleMs, values: map } },
-});
-
-const operation = (seq: number, state: string, done: boolean, runId = 1) => ({
-  type: 'operation',
-  run_id: String(runId),
-  seq,
-  state,
-  done,
-  peers: {
-    Engine: {
-      state,
-      applied_at_ms: state === 'applied' ? 20 : null,
-      late: false,
-      reason: null,
-    },
-  },
-});
+const runningState = RUNNING_STATE;
+const variablesSummary = (state = 'ready', connected = true) =>
+  makeVariablesSummary([{ name: 'Engine', connected, variables: SCHEMA }], state);
+const hello = (runId = 1, launcherState: object = runningState) =>
+  makeVarHello(
+    makeVarSession(runId, { launcher_state: launcherState, variables: variablesSummary('ready') }),
+  );
+const synced = (runId = 1) => makeSynced(runId);
+const values = (sampleMs: number, map: Record<string, number | boolean>, runId = 1) =>
+  makeValuesMsg(1, sampleMs, false, { Engine: { sample_ms: sampleMs, values: map } }, runId);
+const operation = (seq: number, state: string, done: boolean, runId = 1) =>
+  makeOperationMsg(seq, state, done, { applied_at_ms: state === 'applied' ? 20 : null }, runId);
 
 describe('createVariableEditor', () => {
   let http: FakeHttp;
   let sockets: FakeWebSockets;
   let front: Front;
-  let nextStreamSeq = 1;
+  let deliver: (...messages: Record<string, unknown>[]) => Promise<void>;
 
   beforeEach(() => {
     vi.useFakeTimers();
-    nextStreamSeq = 1;
     http = new FakeHttp();
     sockets = new FakeWebSockets();
     front = createFront({
@@ -144,30 +63,13 @@ describe('createVariableEditor', () => {
     });
     front.low.connect();
     sockets.last().open();
+    deliver = createStreamDeliver(() => sockets.last());
   });
 
   afterEach(() => {
     front.close();
     vi.useRealTimers();
   });
-
-  const deliver = async (...messages: Record<string, unknown>[]) => {
-    for (const message of messages) {
-      const t = message['type'];
-      if (
-        t === 'hello' ||
-        t === 'synced' ||
-        t === 'session' ||
-        t === 'variables' ||
-        t === 'operation'
-      ) {
-        sockets.last().send({ ...message, stream_seq: nextStreamSeq++ });
-      } else {
-        sockets.last().send(message);
-      }
-    }
-    await vi.advanceTimersByTimeAsync(BATCH_MS);
-  };
 
   const sentMessages = () => sockets.last().sent as Record<string, unknown>[];
 

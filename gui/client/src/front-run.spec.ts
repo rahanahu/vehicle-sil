@@ -14,6 +14,7 @@ import {
   stateEvent,
   summary,
   useFrontHarness,
+  helloMsg,
 } from './testing/front-harness';
 
 describe('the front door: run, scenarios, runtime, and handover', () => {
@@ -119,19 +120,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
 
     it('starts the run with what it was given, and says starting meanwhile', async () => {
       const rig = await open();
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       const start = rig.front.run.start(
         { speed: 'max', start_paused: true, disable: ['Logger'] },
         { file: 'sim.yaml' },
@@ -166,16 +159,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         allowed: serverAllowed(2, startOk, notRunning),
       });
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: ended,
-          allowed: serverAllowed(2, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ session: ended, allowed: serverAllowed(2, startOk, notRunning) }),
         { type: 'synced', run_id: '1', last_seq: 0 },
       );
       // A run that is over (without the launcher's end event it reads as crashed): both are what a wait for the end tests
@@ -190,19 +174,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
 
     it('sends the intent as the request file has it: every key it was given, and no null', async () => {
       const rig = await open();
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       const start = rig.front.run.start(
         {
           variant: 'small',
@@ -295,16 +271,13 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
   describe('runtime & prepare', () => {
     it('tracks hello runtime, runtime WS notifications, and front.prepare()', async () => {
       const rig = await open();
-      await rig.deliver({
-        type: 'hello',
-        vehicle_sil_gui: 5,
-        version: '0.1.0',
-        instance: 'i1',
-        session: null,
-        allowed: serverAllowed(1, startOk, notRunning),
-        replay: null,
-        runtime: { mode: 'hot', state: 'idle', config: null, reason: null, message: null },
-      });
+      await rig.deliver(
+        helloMsg({
+          instance: 'i1',
+          allowed: serverAllowed(1, startOk, notRunning),
+          runtime: { mode: 'hot', state: 'idle', config: null, reason: null, message: null },
+        }),
+      );
       expect(rig.front.runtime.get()).toMatchObject({ mode: 'hot', state: 'idle' });
 
       const prepPromise = rig.front.prepare({ file: 'b.yaml' });
@@ -383,19 +356,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         status: null,
         over_at_ms: null,
       };
-      await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.1.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
-        { type: 'synced', run_id: null, last_seq: null },
-      );
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
 
       const checkPromise = rig.front.check(
         {
@@ -647,16 +612,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
     it('fetches timeline by default timelineUrl, runId, or relative url, and does not write status.problem', async () => {
       const rig = await open();
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ version: '0.7.0', allowed: serverAllowed(1, startOk, notRunning) }),
         { type: 'synced', run_id: null, last_seq: null },
       );
 
@@ -934,16 +890,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       // 1. starting -> waiting -> running
       const rig = await open();
       await rig.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
           session: summary({ phase: 'starting' }),
           allowed: serverAllowed(1, notRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
       expect(rig.front.status.get().run).toBe('starting');
@@ -963,16 +914,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       // 3. Crashed during startup rejects immediately with launcher-crashed
       const rigCrash = await open();
       await rigCrash.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
           session: summary({ phase: 'starting' }),
           allowed: serverAllowed(1, notRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
       const crashP = rigCrash.front.run.ready().catch((e: unknown) => e as ActionError);
@@ -985,16 +931,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       // 4. Ended with ok:false -> run-failed; ended with ok:true -> ended
       const rigFail = await open();
       await rigFail.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
           session: summary({ phase: 'starting' }),
           allowed: serverAllowed(1, notRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
       const failP = rigFail.front.run.ready().catch((e: unknown) => e as ActionError);
@@ -1010,16 +951,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
 
       const rigOkEnd = await open();
       await rigOkEnd.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
           session: endedSummary(true, 'finished cleanly', 'stopped'),
           allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
       await expect(rigOkEnd.front.run.ready()).rejects.toMatchObject({
@@ -1031,16 +967,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       // 5. none -> not-running; stopping -> stopping
       const rigNone = await open();
       await rigNone.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ version: '0.7.0', allowed: serverAllowed(1, startOk, notRunning) }),
         { type: 'synced', run_id: null, last_seq: null },
       );
       await expect(rigNone.front.run.ready()).rejects.toMatchObject({
@@ -1058,16 +985,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       // 6. Link offline rejects immediately with 'offline'
       const rigOff = await open();
       await rigOff.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
           session: summary({ phase: 'starting' }),
           allowed: serverAllowed(1, notRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
       const offP = rigOff.front.run.ready().catch((e: unknown) => e as ActionError);
@@ -1077,16 +999,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       // 7. close() while waiting and after close rejects with 'closed' (refused), NEVER 'offline'
       const rigClose = await open();
       await rigClose.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
           session: summary({ phase: 'starting' }),
           allowed: serverAllowed(1, notRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
       const closeP = rigClose.front.run.ready().catch((e: unknown) => e as ActionError);
@@ -1100,16 +1017,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       // 8. Composes caller failIf and validates options
       const rigCallerFail = await open();
       await rigCallerFail.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
           session: summary({ phase: 'starting' }),
           allowed: serverAllowed(1, notRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
       const callerFailP = rigCallerFail.front.run
@@ -1153,16 +1065,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       // 3. Rejects immediately on run === 'none'
       const rigNone = await open();
       await rigNone.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ version: '0.7.0', allowed: serverAllowed(1, startOk, notRunning) }),
         { type: 'synced', run_id: null, last_seq: null },
       );
       await expect(rigNone.front.run.done()).rejects.toMatchObject({
@@ -1225,16 +1128,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       expect(rigWaitReady.front.status.get()).toMatchObject({ link: 'connecting', run: 'none' });
       const readyP = rigWaitReady.front.run.ready();
       await rigWaitReady.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
+        helloMsg({
           version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
           session: summary({ phase: 'running' }),
           allowed: serverAllowed(1, notRunning),
-          replay: null,
-        },
+        }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
       await expect(readyP).resolves.toMatchObject({ link: 'online', run: 'running' });
@@ -1242,16 +1140,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       const rigIdleDone = await open();
       const doneP = rigIdleDone.front.run.done().catch((e: unknown) => e as ActionError);
       await rigIdleDone.deliver(
-        {
-          type: 'hello',
-          vehicle_sil_gui: 5,
-          version: '0.7.0',
-          instance: 'x',
-          runtime: defaultRuntime,
-          session: null,
-          allowed: serverAllowed(1, startOk, notRunning),
-          replay: null,
-        },
+        helloMsg({ version: '0.7.0', allowed: serverAllowed(1, startOk, notRunning) }),
         { type: 'synced', run_id: null, last_seq: null },
       );
       expect(await doneP).toMatchObject({ code: 'not-running', outcome: 'refused' });

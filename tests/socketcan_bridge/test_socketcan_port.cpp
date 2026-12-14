@@ -445,7 +445,7 @@ TEST_CASE(port_transmit_timeout_drops_while_the_bus_takes_nothing)
 TEST_CASE(port_transmit_timeout_is_not_fooled_by_a_receipt_inside_write)
 {
     // On vcan the kernel gives the receipt back inside send(): the thread may handle it before transmit() returns.
-    Rig rig(with_timeout(100ms));
+    Rig rig(with_timeout(40ms));
     rig.start();
     rig.device.on_write = [&] { rig.device.push_frame(frame(1, {}, /*confirm=*/true)); };
     for (int i = 0; i < 10; ++i)
@@ -455,7 +455,7 @@ TEST_CASE(port_transmit_timeout_is_not_fooled_by_a_receipt_inside_write)
     }
     rig.device.on_write = nullptr;
     // Nothing is waiting for a receipt: after a long pause three frames in a row all go out.
-    std::this_thread::sleep_for(300ms);
+    std::this_thread::sleep_for(120ms);
     for (int i = 0; i < 3; ++i)
     {
         CHECK(rig.port.transmit(silkit_frame(1, 0, 0, {})) == TransmitResult::Ok);
@@ -466,10 +466,10 @@ TEST_CASE(port_transmit_timeout_forgets_a_receipt_that_never_came_after_a_pause)
 {
     // A frame the kernel lost (its queue was emptied by a bus-off, or the receipt overflowed): the next frames after a
     // pause are not dropped.
-    Rig rig(with_timeout(100ms));
+    Rig rig(with_timeout(40ms));
     rig.start();
     CHECK(rig.port.transmit(silkit_frame(1, 0, 0, {})) == TransmitResult::Ok);
-    std::this_thread::sleep_for(300ms);
+    std::this_thread::sleep_for(120ms);
     for (int i = 0; i < 3; ++i)
     {
         CHECK(rig.port.transmit(silkit_frame(1, 0, 0, {})) == TransmitResult::Ok);

@@ -141,6 +141,25 @@ struct WarningLogState
     std::vector<std::string> warnings;
 };
 
+/// Stops every runtime before scope exit (normal or exception unwind) destroys Host,
+/// RawChannel, SilKitCanPort, or callback-captured locals (see bind_host.hpp).
+struct StopRuntimesGuard
+{
+    std::vector<ParticipantRuntime*> runtimes;
+    void stop_all() noexcept
+    {
+        for (auto* rt : runtimes)
+        {
+            if (rt != nullptr)
+            {
+                rt->stop("test cleanup");
+            }
+        }
+        runtimes.clear();
+    }
+    ~StopRuntimesGuard() { stop_all(); }
+};
+
 struct StraddleCaseResult
 {
     std::vector<std::pair<int, std::int64_t>> dash_rx;
@@ -232,6 +251,7 @@ StraddleCaseResult run_straddle_case(const CanFaultRule& rule, SimTime burstAt =
     tapRt.set_step_handler([](SimTime, SimDuration) {});
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &dashRt, &tapRt};
+    StopRuntimesGuard stopGuard{runtimes};
     start_together(ctrl, runtimes, scaled_timeout(30s));
     ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
@@ -250,6 +270,7 @@ StraddleCaseResult run_straddle_case(const CanFaultRule& rule, SimTime burstAt =
     out.port_uncorrelated = engPort.statistics().tx_uncorrelated + dashPort.statistics().tx_uncorrelated;
     out.sim_stats = sim->statistics("CAN1");
 
+    stopGuard.stop_all();
     engPort.close();
     dashPort.close();
     CHECK(!engHost.failed());
@@ -542,6 +563,7 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
         tapRt.set_step_handler([](SimTime, SimDuration) {});
 
         std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &tapRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
         ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
@@ -555,6 +577,7 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
             tapState->closed = true;
             tapCount = tapState->frames.size();
         }
+        stopGuard.stop_all();
         engPort.close();
         CHECK(!engHost.failed());
 
@@ -648,6 +671,7 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
         tapRt.set_step_handler([](SimTime, SimDuration) {});
 
         std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &tapRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
         ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
@@ -666,6 +690,7 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
             const std::lock_guard lk(warnState->mutex);
             warnings = warnState->warnings;
         }
+        stopGuard.stop_all();
         engPort.close();
         CHECK(!engHost.failed());
 
@@ -778,6 +803,7 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
         bind_host(rxRt, rxHost);
 
         std::vector<ParticipantRuntime*> runtimes{&nsRt, &faultyRt, &healthyRt, &rxRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
         ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
@@ -788,6 +814,7 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
 
         CHECK_EQ(faultyPort.statistics().outstanding, 0u);
         CHECK_EQ(healthyPort.statistics().outstanding, 0u);
+        stopGuard.stop_all();
         faultyPort.close();
         healthyPort.close();
         rxPort.close();
@@ -858,6 +885,7 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
         bind_host(engRt, engHost);
 
         std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
         ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
@@ -867,6 +895,7 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
         }
         CHECK_EQ(engPort.statistics().outstanding, 0u);
         CHECK_EQ(engRaw.statistics().outstanding, 0u);
+        stopGuard.stop_all();
         engPort.close();
 
         CHECK_EQ(events.size(), 2u);
@@ -936,6 +965,7 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
         bind_host(engRt, engHost);
 
         std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
         ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
@@ -945,6 +975,7 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
         }
         CHECK_EQ(engPort.statistics().outstanding, 0u);
         CHECK_EQ(engRaw.statistics().outstanding, 0u);
+        stopGuard.stop_all();
         engPort.close();
 
         CHECK_EQ(events.size(), 25u);
@@ -1017,6 +1048,7 @@ TEST_CASE(rx_cutoff_suppresses_t2_straddling_frames_with_per_frame_tx_rx_both_sy
         bind_host(dashRt, dashHost);
 
         std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &dashRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
         ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
@@ -1024,6 +1056,7 @@ TEST_CASE(rx_cutoff_suppresses_t2_straddling_frames_with_per_frame_tx_rx_both_sy
             const auto state = rt->wait_until_finished(scaled_timeout(30s));
             CHECK(state && *state == orch::ParticipantState::Shutdown);
         }
+        stopGuard.stop_all();
         engPort.close();
         dashPort.close();
         return dashSentMs;
@@ -1138,6 +1171,7 @@ TEST_CASE(congested_pre_fault_queue_produces_zero_post_recovery_zombie_frames)
     bind_host(dashRt, dashHost);
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &hpRt, &dashRt};
+    StopRuntimesGuard stopGuard{runtimes};
     start_together(ctrl, runtimes, scaled_timeout(30s));
     ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
@@ -1151,6 +1185,7 @@ TEST_CASE(congested_pre_fault_queue_produces_zero_post_recovery_zombie_frames)
     CHECK_EQ(hpPort.statistics().outstanding, 0u);
     CHECK_EQ(dashPort.statistics().outstanding, 0u);
 
+    stopGuard.stop_all();
     engPort.close();
     hpPort.close();
     dashPort.close();
@@ -1288,6 +1323,7 @@ TEST_CASE(overlapping_rules_act_as_union_and_multi_controller_participant_isolat
     bind_host(rxRt, rxHost);
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &dualRt, &rxRt};
+    StopRuntimesGuard stopGuard{runtimes};
     start_together(ctrl, runtimes, scaled_timeout(30s));
     ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
@@ -1307,6 +1343,7 @@ TEST_CASE(overlapping_rules_act_as_union_and_multi_controller_participant_isolat
     CHECK_EQ(rPrimary.statistics().outstanding, 0u);
     CHECK_EQ(rBackup.statistics().outstanding, 0u);
 
+    stopGuard.stop_all();
     pPrimary.close();
     pBackup.close();
     rxPort.close();
@@ -1499,6 +1536,7 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
     bind_host(dashRt, dashHost);
 
     std::vector<ParticipantRuntime*> runtimes{&stdRt, &engRt, &dashRt};
+    StopRuntimesGuard stopGuard{runtimes};
     start_together(ctrl, runtimes, scaled_timeout(30s));
     ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
@@ -1522,6 +1560,7 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
 
     CHECK_EQ(engPort.statistics().outstanding, 0u);
     CHECK_EQ(engRaw.statistics().outstanding, 0u);
+    stopGuard.stop_all();
     engPort.close();
     dashPort.close();
 
@@ -1626,6 +1665,7 @@ TEST_CASE(unmatched_and_short_window_diagnostics_warn_once_and_tap_override_mode
     bind_host(engRt, engHost);
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt};
+    StopRuntimesGuard stopGuard{runtimes};
     start_together(ctrl, runtimes, scaled_timeout(30s));
     ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
@@ -1639,6 +1679,7 @@ TEST_CASE(unmatched_and_short_window_diagnostics_warn_once_and_tap_override_mode
         tapState->closed = true;
         tapCount = tapState->frames.size();
     }
+    stopGuard.stop_all();
     engPort.close();
 
     {
@@ -1726,6 +1767,7 @@ TEST_CASE(fault_reports_track_completed_run_ended_unmatched_aborted_and_overlapp
     bind_host(dashRt, dashHost);
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &dashRt};
+    StopRuntimesGuard stopGuard{runtimes};
     start_together(ctrl, runtimes, scaled_timeout(30s));
     ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
@@ -1733,6 +1775,7 @@ TEST_CASE(fault_reports_track_completed_run_ended_unmatched_aborted_and_overlapp
         const auto state = rt->wait_until_finished(scaled_timeout(30s));
         CHECK(state && *state == orch::ParticipantState::Shutdown);
     }
+    stopGuard.stop_all();
     engPort.close();
     dashPort.close();
 
@@ -1933,6 +1976,7 @@ TEST_CASE(standalone_fault_report_writes_deterministic_json_on_shutdown_sigterm_
         bind_host(dashRt, dashHost);
 
         std::vector<ParticipantRuntime*> runtimes{&engRt, &dashRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
         ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
@@ -1940,6 +1984,7 @@ TEST_CASE(standalone_fault_report_writes_deterministic_json_on_shutdown_sigterm_
             const auto state = rt->wait_until_finished(scaled_timeout(30s));
             CHECK(state && *state == orch::ParticipantState::Shutdown);
         }
+        stopGuard.stop_all();
         engPort.close();
         dashPort.close();
 
@@ -2066,9 +2111,11 @@ TEST_CASE(standalone_fault_report_writes_deterministic_json_on_shutdown_sigterm_
         engRt.set_step_handler([](SimTime, SimDuration) {});
 
         std::vector<ParticipantRuntime*> runtimes{&engRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
         ctrl.wait_until_finished(scaled_timeout(30s));
         const auto state = engRt.wait_until_finished(scaled_timeout(30s));
+        stopGuard.stop_all();
         CHECK(state && *state == orch::ParticipantState::Shutdown);
 
         const auto exitCode = simChild.wait_for(scaled_timeout(30s));
@@ -2157,6 +2204,7 @@ TEST_CASE(standalone_fault_report_writes_deterministic_json_on_shutdown_sigterm_
         bind_host(engRt, engHost);
 
         std::vector<ParticipantRuntime*> runtimes{&engRt};
+        StopRuntimesGuard stopGuard{runtimes};
         start_together(ctrl, runtimes, scaled_timeout(30s));
 
         const auto midDeadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
@@ -2175,6 +2223,7 @@ TEST_CASE(standalone_fault_report_writes_deterministic_json_on_shutdown_sigterm_
         ctrl.stop("sigterm test finished");
         ctrl.wait_until_finished(scaled_timeout(30s));
         engRt.wait_until_finished(scaled_timeout(30s));
+        stopGuard.stop_all();
         engPort.close();
 
         std::ifstream repIn(reportPath, std::ios::binary);
@@ -2189,5 +2238,64 @@ TEST_CASE(standalone_fault_report_writes_deterministic_json_on_shutdown_sigterm_
         CHECK(json.find("\"tx_canceled\": 1") != std::string::npos);
         CHECK(json.find("\"matched_controllers\": 1") != std::string::npos);
     }
+#endif
+}
+
+TEST_CASE(standalone_sigterm_before_start_exits_cleanly_without_signal_kill)
+{
+#ifndef _WIN32
+    const auto dir = fault_scratch_dir();
+    const auto configPath = dir / "netsim-early-sigterm.yaml";
+    std::ofstream(configPath) << "SchemaVersion: 1\n"
+                                 "SimulationStepSizeNanoseconds: 5000000\n"
+                                 "SimulatedNetworks:\n"
+                                 "  - Name: CAN1\n"
+                                 "    Type: CAN\n";
+    const std::string cfgArg = vehicle_sil::process::utf8_from_path(configPath);
+
+    InProcessRegistry reg;
+    std::mutex logMutex;
+    bool simReady = false;
+    vehicle_sil::process::ProcessOptions procOpts;
+    procOpts.on_line = [&](vehicle_sil::process::Stream, std::string_view line) {
+        if (line.find("waiting for the simulation to start") != std::string_view::npos)
+        {
+            const std::lock_guard lk(logMutex);
+            simReady = true;
+        }
+    };
+    vehicle_sil::process::Process simProc(
+        VEHICLE_SIL_CAN_BUS_SIMULATOR,
+        std::vector<std::string>{
+            "--connect-uri",
+            reg.uri,
+            "--log",
+            "info",
+            "--start-timeout-ms",
+            "60000",
+            cfgArg,
+        },
+        std::move(procOpts));
+
+    const auto readyDeadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+    while (true)
+    {
+        {
+            const std::lock_guard lk(logMutex);
+            if (simReady)
+            {
+                break;
+            }
+        }
+        CHECK(!simProc.poll().has_value());
+        CHECK(std::chrono::steady_clock::now() <= readyDeadline);
+        std::this_thread::sleep_for(5ms);
+    }
+
+    CHECK(simProc.request_stop());
+    const auto exitStatus = simProc.wait_for(scaled_timeout(30s));
+    CHECK(exitStatus.has_value());
+    CHECK(!exitStatus || !exitStatus->signal.has_value());
+    CHECK(exitStatus && exitStatus->code == 3);
 #endif
 }

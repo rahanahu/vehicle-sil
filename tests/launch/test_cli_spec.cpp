@@ -228,6 +228,37 @@ TEST_CASE(cli_spec_events_stall_timeout_and_version_args)
         const VersionArgs v = parse_version_args({"--strict"});
         check_text(v.error, "version takes only --json, not --strict");
     }
+    {
+        const VersionArgs v = parse_version_args({"--version"});
+        check_text(v.error, "version takes only --json, not --version");
+    }
+    // help_text ordering for `run` and per-command help prefixes without legacy --late-tolerance-ms.
+    {
+        const std::string_view run_help = help_text(Subcommand::Run, true);
+        const auto pos_quick = run_help.find("Quick start:\n");
+        const auto pos_common = run_help.find("Common options:\n");
+        const auto pos_adv = run_help.find("Advanced & host options:\n");
+        const auto pos_rec_events = run_help.find("--record-events[=true|false]");
+        const auto pos_rec_can = run_help.find("--record-can[=true|false]");
+        const auto pos_exit = run_help.find("Exit codes:\n");
+        const auto pos_docs = run_help.find("Docs: ");
+        CHECK(pos_quick != std::string_view::npos && pos_common != std::string_view::npos &&
+              pos_adv != std::string_view::npos && pos_rec_events != std::string_view::npos &&
+              pos_rec_can != std::string_view::npos && pos_exit != std::string_view::npos &&
+              pos_docs != std::string_view::npos);
+        CHECK(pos_quick < pos_common && pos_common < pos_adv && pos_adv < pos_rec_events &&
+              pos_rec_events < pos_rec_can && pos_rec_can < pos_exit && pos_exit < pos_docs);
+        CHECK(!contains(run_help, "--late-tolerance-ms"));
+        CHECK(!contains(run_help, "VEHICLE_SIL_BUILD_CONTROL_SERVER=ON"));
+        for (const Subcommand sub :
+             {Subcommand::Check, Subcommand::Init, Subcommand::Serve, Subcommand::Test, Subcommand::Connections,
+              Subcommand::Monitor, Subcommand::Version})
+        {
+            const std::string_view h = help_text(sub, false);
+            CHECK(h.rfind("Usage: vehicle_sil_launch ", 0) == 0);
+            CHECK(!contains(h, "--late-tolerance-ms"));
+        }
+    }
 }
 
 TEST_CASE(cli_spec_format_usage_stderr_lines_formats_usage_and_structured_findings)
