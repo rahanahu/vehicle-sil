@@ -2376,3 +2376,87 @@ TEST_CASE(control_hub_reconnect_tap_same_incarnation_replacement)
     engine_v2.connect();
     CHECK((reconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
 }
+
+TEST_CASE(control_hub_none_after_tracks_live_availability_time_for_virtual_time_peers)
+{
+    struct NoopLink final : AgentLink
+    {
+        bool send(const Command&) override { return true; }
+    };
+
+    Hub hub;
+    double x = 0.0;
+    Agent vt_agent(AgentOptions{.sample_period = 10ms});
+    vt_agent.output("mode", &x, {.availability = Availability::Unknown});
+    vt_agent.complete_schema();
+
+    PeerHello dash_hello{"Dash", "d1", vt_agent.schema(), 4};
+    dash_hello.virtual_time = true;
+    dash_hello.step = 5ms;
+    dash_hello.sample_period = 10ms;
+    const ConnectionId dash_conn = hub.agent_connected(dash_hello, std::make_shared<NoopLink>());
+
+    PeerHello rt_hello{"Device", "r1", vt_agent.schema(), 4};
+    rt_hello.virtual_time = false;
+    const ConnectionId rt_conn = hub.agent_connected(rt_hello, std::make_shared<NoopLink>());
+
+    // Declared availability before any live report has empty availability_time and is not after t = 0.
+    {
+        const auto all = hub.latest_of({});
+        CHECK_EQ(all.size(), std::size_t{2});
+        CHECK(!all[0].availability_time.has_value());
+        CHECK(none_after(all, at(0ms)));
+    }
+
+    // Sample and live availability at 10 ms are consistent with paused time 10 ms.
+    hub.agent_availability(dash_conn, at(10ms), 1, {Availability::Active});
+    hub.agent_values(dash_conn, Snapshot{at(10ms), 1, {Value{1.0}}});
+    CHECK(none_after(hub.latest_of({"Dash"}), at(10ms)));
+
+    // Out-of-sample-period availability update at 15 ms (while Snapshot stays at 10 ms) is after 10 ms.
+    hub.agent_availability(dash_conn, at(15ms), 2, {Availability::Inactive});
+    {
+        const auto named = hub.latest_of({"Dash"});
+        CHECK_EQ(named.size(), std::size_t{1});
+        CHECK(named[0].snapshot != nullptr && named[0].snapshot->time == at(10ms));
+        CHECK(named[0].availability == std::vector<Availability>{Availability::Inactive});
+        CHECK(named[0].availability_time == std::optional<SimTime>(at(15ms)));
+        CHECK(!none_after(named, at(10ms)));
+        CHECK(none_after(named, at(15ms)));
+        CHECK(!none_after(hub.latest_of({}), at(10ms)));
+        CHECK(none_after(hub.latest_of({}), at(15ms)));
+    }
+
+    // Real-time peer carries its own clock: a later availability timestamp does not fail none_after().
+    hub.agent_availability(rt_conn, at(5000ms), 1, {Availability::Active});
+    CHECK(none_after(hub.latest_of({"Dash", "Device"}), at(15ms)));
+
+    // Disconnected peer omits live availability (and availability_time) unless include_ended is true.
+    hub.agent_disconnected(dash_conn);
+    {
+        const auto live = hub.latest_of({"Dash"});
+        CHECK(live[0].availability.empty());
+        CHECK(!live[0].availability_time.has_value());
+        CHECK(none_after(live, at(10ms)));
+
+        const auto ended = hub.latest_of({"Dash"}, /*include_ended=*/true);
+        CHECK(ended[0].availability == std::vector<Availability>{Availability::Inactive});
+        CHECK(ended[0].availability_time == std::optional<SimTime>(at(15ms)));
+    }
+
+    // Same-incarnation reconnect retains the incarnation's last availability and its step timestamp;
+    // a new incarnation resets back to declared states with empty availability_time.
+    static_cast<void>(hub.agent_connected(dash_hello, std::make_shared<NoopLink>()));
+    CHECK(!none_after(hub.latest_of({"Dash"}), at(10ms)));
+    CHECK(none_after(hub.latest_of({"Dash"}), at(15ms)));
+
+    PeerHello dash_v2 = dash_hello;
+    dash_v2.incarnation = "d2";
+    static_cast<void>(hub.agent_connected(dash_v2, std::make_shared<NoopLink>()));
+    {
+        const auto reset = hub.latest_of({"Dash"});
+        CHECK(reset[0].availability == std::vector<Availability>{Availability::Unknown});
+        CHECK(!reset[0].availability_time.has_value());
+        CHECK(none_after(reset, at(0ms)));
+    }
+}

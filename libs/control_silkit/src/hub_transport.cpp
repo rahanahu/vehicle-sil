@@ -13,6 +13,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -76,6 +77,9 @@ struct HubTransport::State
         // The receive handlers only (one thread): a sample that arrives in parts.
         control::Snapshot partial;
         bool assembling = false;
+        // Held when one message completed `partial` and also started a multi-part availability
+        // list of the same step, until that availability list finishes or aborts.
+        std::optional<control::Snapshot> pending_sample;
         // The same for the availability of its variables, which arrives in parts too.
         std::vector<control::Availability> partial_states;
         SimTime partial_states_time{};
@@ -196,6 +200,15 @@ struct HubTransport::State
 
     /// Discards an unfinished multi-part availability list on `link` and counts it as unknown.
     /// Caller holds `handler_mutex` (or is `~HubTransport()` after `closed = true`).
+    void flush_pending_sample(Link& link)
+    {
+        if (link.pending_sample)
+        {
+            hub->agent_values(link.connection, std::move(*link.pending_sample));
+            link.pending_sample.reset();
+        }
+    }
+
     void discard_partial_availability(Link& link)
     {
         if (link.assembling_states)
@@ -225,6 +238,7 @@ struct HubTransport::State
                 names[link->info.participant].late_messages = link->info.late_messages;
             }
         }
+        link->pending_sample.reset();
         discard_partial_availability(*link);
         changed.notify_all();
         hub->agent_ended(link->connection, reason);
@@ -361,6 +375,7 @@ struct HubTransport::State
         }
         if (replaced)
         {
+            replaced->pending_sample.reset();
             discard_partial_availability(*replaced);
             // The same name again (the process was started anew): the hub has settled the old
             // incarnation's commands; its connection is only taken off the hub's books.
@@ -420,14 +435,21 @@ struct HubTransport::State
         if (link->assembling_states && step.time != link->partial_states_time)
         {
             discard_partial_availability(*link);
+            flush_pending_sample(*link);
         }
-        if (step.has_values)
-        {
-            take_values(*link, step.values);
-        }
+        // Apply availability before values so a completed sample never marks the step settled
+        // while the same step's availability is still unapplied.
         if (step.has_availability)
         {
             take_availability(*link, step.time, step.availability);
+        }
+        else if (link->pending_sample && (step.has_values || step.final))
+        {
+            flush_pending_sample(*link);
+        }
+        if (step.has_values)
+        {
+            take_values(*link, step.values, step.has_availability && link->assembling_states);
         }
         for (const auto& result : step.results)
         {
@@ -439,13 +461,14 @@ struct HubTransport::State
         }
         if (step.final)
         {
+            flush_pending_sample(*link);
             end(link, "the participant's control agent has ended");
             answer_last_word(step.session, link->commands);
         }
     }
 
     /// A part of a sample: the parts of one sample come one after the other, the first first.
-    void take_values(Link& link, wire::ValuesPart& part)
+    void take_values(Link& link, wire::ValuesPart& part, bool defer_for_availability)
     {
         bool fits = part.total == link.info.variables;
         // Each value of the type its variable has (the count was checked against the total).
@@ -463,6 +486,7 @@ struct HubTransport::State
         }
         if (part.first == 0)
         {
+            flush_pending_sample(link);
             link.partial.time = part.time;
             link.partial.sequence = part.sequence;
             link.partial.values.clear();
@@ -479,7 +503,15 @@ struct HubTransport::State
         if (link.partial.values.size() == part.total)
         {
             link.assembling = false;
-            hub->agent_values(link.connection, std::move(link.partial));
+            if (defer_for_availability)
+            {
+                link.pending_sample = std::move(link.partial);
+            }
+            else
+            {
+                flush_pending_sample(link);
+                hub->agent_values(link.connection, std::move(link.partial));
+            }
             link.partial = {};
         }
     }
@@ -494,6 +526,7 @@ struct HubTransport::State
             ++n_unknown;
             link.assembling_states = false;
             link.partial_states.clear();
+            flush_pending_sample(link);
             return;
         }
         if (part.first == 0)
@@ -514,6 +547,7 @@ struct HubTransport::State
             ++n_unknown;
             link.assembling_states = false;
             link.partial_states.clear();
+            flush_pending_sample(link);
             return;
         }
         link.partial_states.insert(link.partial_states.end(), part.states.begin(), part.states.end());
@@ -523,6 +557,7 @@ struct HubTransport::State
             hub->agent_availability(link.connection, link.partial_states_time, link.partial_states_version,
                                     std::move(link.partial_states));
             link.partial_states = {};
+            flush_pending_sample(link);
         }
     }
 

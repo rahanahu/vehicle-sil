@@ -486,6 +486,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
                     "the peer restarted");
         entry.latest.reset();
         entry.has_live_sample = false;
+        entry.availability_time.reset();
         entry.has_live_availability = false;
         entry.last_availability_time.reset();
         entry.availability_since.clear();
@@ -589,6 +590,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
             entry.reports_availability = entry.reports_availability || entry.info.schema[i].availability.has_value();
         }
         entry.availability_version = 0;
+        entry.availability_time.reset();
         announce_availability(entry);
     }
     values_changed_.notify_all();
@@ -884,6 +886,7 @@ void Hub::agent_availability(ConnectionId id, SimTime time, std::uint64_t versio
         }
     }
     entry.availability_version = version;
+    entry.availability_time = time;
     entry.has_live_availability = true;
     entry.last_availability_time = time;
     const bool changed = states != entry.availability;
@@ -1005,12 +1008,14 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
         {
             const auto live = (entry.info.connected || include_ended) && entry.has_live_sample ? entry.latest : nullptr;
             std::vector<Availability> availability;
+            std::optional<SimTime> availability_time;
             if ((entry.info.connected || include_ended) && entry.reports_availability)
             {
                 availability = entry.availability;
+                availability_time = entry.availability_time;
             }
             out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
-                                       entry.info.step, entry.info.sample_period, std::move(availability)});
+                                       entry.info.step, entry.info.sample_period, std::move(availability), availability_time});
         }
         return out;
     }
@@ -1029,6 +1034,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
             if ((it->second.info.connected || include_ended) && it->second.reports_availability)
             {
                 values.availability = it->second.availability;
+                values.availability_time = it->second.availability_time;
             }
         }
     }
@@ -1037,8 +1043,11 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
 
 bool none_after(const std::vector<LatestValues>& values, SimTime now) noexcept
 {
-    return std::none_of(values.begin(), values.end(),
-                        [&](const LatestValues& v) { return v.virtual_time && v.snapshot != nullptr && v.snapshot->time > now; });
+    return std::none_of(values.begin(), values.end(), [&](const LatestValues& v) {
+        return v.virtual_time &&
+               ((v.snapshot != nullptr && v.snapshot->time > now) ||
+                (v.availability_time.has_value() && *v.availability_time > now));
+    });
 }
 
 bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period) noexcept
