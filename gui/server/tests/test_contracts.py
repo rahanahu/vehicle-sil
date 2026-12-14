@@ -1964,7 +1964,7 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
 
     values_frame = {
         "type": "values", "watch_id": 1, "run_id": "inst-1-1",
-        "sim_ms": 10, "paused": True,
+        "sim_ms": 10, "sim_ns": 10_000_000, "time_epoch": 2, "paused": True,
         "peers": {
             "Engine": {
                 "sample_ms": 10, "sample_ns": 10_000_000, "sample_seq": 2,
@@ -1974,6 +1974,17 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
     }
     C.WsValuesMessage.model_validate(values_frame)
     ws_srv_v.validate(values_frame)
+    unconfirmed_values_frame = {
+        "type": "values", "watch_id": 1, "run_id": "inst-1-1",
+        "sim_ms": None, "sim_ns": None, "time_epoch": None, "paused": False,
+        "peers": {},
+    }
+    C.WsValuesMessage.model_validate(unconfirmed_values_frame)
+    ws_srv_v.validate(unconfirmed_values_frame)
+    with pytest.raises(ValidationError):
+        C.WsValuesMessage.model_validate({**values_frame, "time_epoch": -1})
+    with pytest.raises(ValidationError):
+        C.WsValuesMessage.model_validate({**values_frame, "sim_ns": "10000000"})
 
     # RunSnapshotResponse covers all 4 peer statuses and rejects unknown status or extra keys
     snap_payload = {
@@ -2019,6 +2030,8 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
     assert C.HTTP_ERROR_CODES[C.ErrorCode.NOT_PAUSED] == 409
     assert C.ErrorCode.SNAPSHOT_INCONSISTENT == "snapshot-inconsistent"
     assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_INCONSISTENT] == 409
+    assert C.ErrorCode.SNAPSHOT_UNAVAILABLE == "snapshot-unavailable"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_UNAVAILABLE] == 409
     assert C.ErrorCode.SNAPSHOT_FAILED == "snapshot-failed"
     assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_FAILED] == 502
     assert C.ErrorCode.SNAPSHOT_TIMEOUT == "snapshot-timeout"

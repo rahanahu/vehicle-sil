@@ -92,7 +92,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `POST api/time` `{command, ms, at_ms, value, id, run_id, instance}` | `{run_id, command}`（ランチャーに送ったコマンド。`id` があればそれも） | `time.json` |
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation}`（最終結果は WebSocket の `operation`） | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」、`timelines` は保持中の `RetainedTimelineSummary` 一覧・古い順） | `session-*.json` |
-| `GET api/runs/<run_id>/snapshot`（任意の `?instance=<id>&peer=<name>`） | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: 一時停止中の実行（走行中は `409 not-paused`、読取り中の時刻・世代遷移は `409 snapshot-inconsistent`、Control Server RPC 失敗は `502 snapshot-failed` / `504 snapshot-timeout`）または直近終了 1 Run キャッシュ（gRPC 0 回）の権威変数スナップショット | — |
+| `GET api/runs/<run_id>/snapshot`（任意の `?instance=<id>&peer=<name>`） | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: 一時停止中の実行（走行中は `409 not-paused`、読取り中の時刻・世代・スキーマ遷移は `409 snapshot-inconsistent`、Control Server RPC または Availability 射影の失敗は `502 snapshot-failed` / `504 snapshot-timeout`）または直近終了 1 Run の凍結最終スナップショット（gRPC 0 回、完全な最終読取りを取得できなかった場合は `409 snapshot-unavailable`）の権威変数スナップショット | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
 | `GET api/dashboard?file=<configuration file>` | 設定ファイルの隣のダッシュボードのファイル: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -282,7 +282,8 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 422 | `check-failed` | `api/run`: 実行を成す内容の照合が通らなかったので、実行を始めなかった（`detail` は `{result, findings}`。上の「照合と開始」）。例: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`、`api/write`: 動いている実行がない |
 | 409 | `not-paused` | `GET api/runs/<run_id>/snapshot`: 対象のアクティブ実行が走行中。スナップショット読取り前に一時停止が必要 |
-| 409 | `snapshot-inconsistent` | `GET api/runs/<run_id>/snapshot`: スナップショット読取り中に仮想時刻・世代・実行状態が遷移した。安定した一時停止点で再試行する |
+| 409 | `snapshot-inconsistent` | `GET api/runs/<run_id>/snapshot`: スナップショット読取り中に仮想時刻・世代・実行状態・peer スキーマ/incarnation が遷移した。安定した一時停止点で再試行する |
+| 409 | `snapshot-unavailable` | `GET api/runs/<run_id>/snapshot`: 実行は終了済みだが終了前の完全な最終スナップショットを凍結できなかった（終了後は gRPC 0 回） |
 | 409 | `launcher-unsupported` | ランチャー機能不一致向けにエラーコードのスキーマで予約（同一バージョンのランチャーは標準の `api/check`・`api/run` オプションをすべてサポート） |
 | 409 | `scenario-running` | `api/write`: 動いている実行が引き継ぎ前のシナリオを実行している（シナリオの結果を変えないため、書かない）。例 `error-scenario-running.json` |
 | 409 | `session-changed` | `api/stop-session`、`api/time`、`api/write`: サーバーの `instance` または現在の `run_id` が対象と一致しない。操作は送られていない。例 `error-session-changed.json` |
@@ -383,7 +384,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | `dropped` | `{run_id, reason, log, at_least, events}`。この画面に送らなかったものの数（`stream_seq` の対象外） | `ws-dropped.json`、`ws-slow-client.json` |
 | `resync` | `{reason, message}`。画面の受信が遅く、落とせない通知まであふれた。すぐ後に `hello` から送り直す | `ws-resync.json` |
 | `variables` | `{stream_seq, run_id, variables}`。その実行の変数の機能の状態か一覧（要約の `variables` と同じ形） | `ws-variables.json`、`ws-variables-failed.json` |
-| `values` | `{watch_id, run_id, sim_ms, paused, peers}`。watch している変数の最後の値（下の「ECU の変数」。`stream_seq` の対象外） | `ws-variables.json` |
+| `values` | `{watch_id, run_id, sim_ms, sim_ns, time_epoch, paused, holding?, peers}`。watch している変数の最後の値（下の「ECU の変数」。`stream_seq` の対象外） | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`。書き込みの結果が変わった（下の「ECU の変数」）。全部の接続へ送り、落とさない | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`。ECU が変数を使っているかが変わった（下の「ECU の変数」）。全部の接続へ送る | `ws-availability.json`（下の「利用状態」） |
 | `can_status` | `{stream_seq, run_id, can, monitor?}`。ライブ CAN トレースの状態かネットワーク一覧が変わった（下の「ライブ CAN トレース」。スタンドアロン外部 CAN モニターでは任意の `monitor` に `CanMonitorMeta` が入る）。全部の接続へ送る | `ws-can.json` |
@@ -614,7 +615,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 - 接続が切断されると、その接続の watch は全部なくなります（再接続したら送り直します）。
 - watch は実行をまたいで続きます。実行がないとき、変数の状態が `ready` と `ended` のどちらでもないとき、いまの実行にない変数（その分だけ）には、何も届きません。いまの実行にない名前を挙げてもエラーではありません（実行の前に watch できます）。
 
-サーバーは `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}` を送ります。
+サーバーは `{"type": "values", "watch_id", "run_id", "sim_ms", "sim_ns", "time_epoch", "paused", "holding"?, "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}` を送ります。
 
 **いつ届くか**
 
@@ -639,9 +640,9 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 | `true` | `sim_ms` で止まっている | その時刻の値。画面は「止まっている時刻の値」として見せられる | 止まっている時刻 |
 | `false` | 動いている、終わっている、読む間に進んだ、のどれか | 最後の値 | 値と一緒に読んだ仮想時間 |
 
-- `true` のとき、`sim_ms` より前に始まったステップの値は全部入っていて、`sim_ms` より後のステップの値は 1 つも入っていません。
-- `false` のとき、値は `sim_ms` より古くありません（値のほうが新しいことはあります）。まだ読んでいなければ、`sim_ms` はサーバーが最後に知った仮想時間です（わからなければ `null`）。
-- 最初のステップの前で止まっている間（`start_paused`）は、`sim_ms` 0、`paused` `true`、`holding` `true`（実行開始後または停止中でないときは省略）で、`peers` は空です。
+- `true` のとき、`sim_ns`（`sim_ms`）より前に始まったステップの値は全部入っていて、`sim_ns` より後のステップの値は 1 つも入っておらず、watch 対象の全 participant が同一の `(sim_ns, time_epoch, holding)` 読取り点を共有しています。
+- `false` のとき、watch 対象の全 participant が同一の `(sim_ns, time_epoch, holding)` で読まれていればその読取り時刻と世代を返します（値は `sim_ns` より古くありません）。未読の participant がある場合や異なる `(sim_ns, time_epoch, holding)` が混在する場合は未確定として `sim_ms`・`sim_ns`・`time_epoch` は `null`、`paused` は `false`、`holding` は省略します（セッション最新時刻の後付けは行いません）。
+- 最初のステップの前で止まっている間（`start_paused`）は、`sim_ms` 0、`sim_ns` 0、`time_epoch` は当該読取り世代、`paused` `true`、`holding` `true`（実行開始後または停止中でないときは省略）で、`peers` は空です。
 
 ちょうど `sim_ms` に始まるステップの値は、入っているかどうか決まりません（止まっている間に、後から届くことがあります）。届いたら、同じ `sim_ms`、`paused` `true` で、値の違う通知がもう 1 回届きます。止まっている間、サーバーが読み直すのは、watch の `period_ms` と約 0.25 秒の長いほうの間隔です。間隔の長い watch では、その分だけ後になります。入っているかは、participant ごとの `sample_ms` でわかります。
 

@@ -78,6 +78,7 @@ from .run_state import (
 from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
 from .source import Source, SourceError
+from .variables_state import SnapshotProjectionError
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, Rejected, Variables
 
@@ -380,8 +381,27 @@ class RunManager:
                     {"peer": name},
                 )
 
+    def _project_run_snapshot(
+        self,
+        run: Run,
+        *,
+        run_state: str,
+        peer_names: list[str] | None,
+        snapshot: Any = None,
+    ) -> dict[str, Any]:
+        try:
+            return run.variables.snapshot_payload(
+                instance=self.instance,
+                run_state=run_state,
+                peer_names=peer_names,
+                ended_sim_ms=run.session.ended_sim_ms,
+                snapshot=snapshot,
+            )
+        except SnapshotProjectionError as exc:
+            raise Refused(exc.http_status, exc.code, str(exc)) from None
+
     async def get_run_snapshot(self, run_id: str, raw_query: Any = None) -> dict[str, Any]:
-        """Returns the authoritative variable snapshot for a paused active run or retained ended run."""
+        """Returns the authoritative variable snapshot for a paused active run or frozen ended run."""
         self.not_closing()
         req_instance, req_peers = self._parse_snapshot_query(raw_query)
         if req_instance is not None and req_instance != self.instance:
@@ -396,12 +416,7 @@ class RunManager:
         self._require_variables_ready(run, run_id)
         self._require_snapshot_peers(run, run_id, req_peers)
         if run.session.state == "ended" or run.variables.state == "ended":
-            return run.variables.snapshot_payload(
-                instance=self.instance,
-                run_state="ended",
-                peer_names=req_peers,
-                ended_sim_ms=run.session.ended_sim_ms,
-            )
+            return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
         try:
             snapshot = await run.variables.read_snapshot_for_api(req_peers, settle=True)
         except SourceError as exc:
@@ -409,12 +424,7 @@ class RunManager:
             if run.session.state == "ended" or run.variables.state == "ended":
                 self._require_variables_ready(run, run_id)
                 self._require_snapshot_peers(run, run_id, req_peers)
-                return run.variables.snapshot_payload(
-                    instance=self.instance,
-                    run_state="ended",
-                    peer_names=req_peers,
-                    ended_sim_ms=run.session.ended_sim_ms,
-                )
+                return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
             self._require_variables_ready(run, run_id)
             self._require_snapshot_peers(run, run_id, req_peers)
             detail_msg = run.variables._clean(str(exc))
@@ -436,21 +446,14 @@ class RunManager:
         latest = snapshot.latest_time or snapshot.time
         all_ended = snapshot.all_ended if snapshot.latest_time is not None else snapshot.time.ended
         if run.session.state == "ended" or run.variables.state == "ended":
-            return run.variables.snapshot_payload(
-                instance=self.instance,
-                run_state="ended",
-                peer_names=req_peers,
-                ended_sim_ms=run.session.ended_sim_ms,
-                snapshot=snapshot if all_ended else None,
+            ended_snap = (
+                run.variables.final_snapshot
+                if run.variables.final_snapshot is not None
+                else (snapshot if all_ended else None)
             )
+            return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers, snapshot=ended_snap)
         if all_ended:
-            return run.variables.snapshot_payload(
-                instance=self.instance,
-                run_state="ended",
-                peer_names=req_peers,
-                ended_sim_ms=run.session.ended_sim_ms,
-                snapshot=snapshot,
-            )
+            return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers, snapshot=snapshot)
         if latest.ended:
             raise Refused(
                 409,
@@ -469,13 +472,7 @@ class RunManager:
                 "snapshot-inconsistent",
                 f"run {run_id!r} changed time or epoch while reading the snapshot: retry at a stable pause point",
             )
-        return run.variables.snapshot_payload(
-            instance=self.instance,
-            run_state="paused",
-            peer_names=req_peers,
-            ended_sim_ms=run.session.ended_sim_ms,
-            snapshot=snapshot,
-        )
+        return self._project_run_snapshot(run, run_state="paused", peer_names=req_peers, snapshot=snapshot)
 
     def get_recording(self, *, directory: str | None = None) -> dict:
         run = self.current

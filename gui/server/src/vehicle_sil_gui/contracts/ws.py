@@ -196,6 +196,8 @@ class WsValuesMessage(ContractModel):
     watch_id: CommandId
     run_id: NonEmptyStr
     sim_ms: StrictInt | None
+    sim_ns: StrictInt | None = None
+    time_epoch: NonNegInt | None = None
     paused: StrictBool
     holding: OmitOptionalBool = None
     peers: dict[StrictStr, PeerValuesSnapshot]
