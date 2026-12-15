@@ -392,4 +392,178 @@ describe('CanConcurrencyGate', () => {
     expect(gate.activeCount).toBe(0);
     expect(activeB2).toBe(0);
   });
+
+  it('B4a: Case B1, B2, and C signals on Q3 emit 0 fn calls and NEVER evict or abort active Q1/Q2', async () => {
+    const gate = createCanConcurrencyGate(2);
+    const d1 = deferred<string>();
+    const d2 = deferred<string>();
+    let s1!: AbortSignal;
+    let s2!: AbortSignal;
+
+    const p1 = gate.run((sig) => {
+      s1 = sig;
+      return d1.promise;
+    });
+    const p2 = gate.run((sig) => {
+      s2 = sig;
+      return d2.promise;
+    });
+    expect(gate.activeCount).toBe(2);
+
+    // Case B1 on Q3
+    const backing = new AbortController();
+    let activeB1 = 0;
+    const setB1 = new Set<EventListenerOrEventListenerObject>();
+    const sigB1 = {
+      get aborted() {
+        return backing.signal.aborted;
+      },
+      get reason() {
+        return backing.signal.reason;
+      },
+      addEventListener: (
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        opts?: AddEventListenerOptions,
+      ) => {
+        backing.abort(new DOMException('Q3 Case B1', 'AbortError'));
+        setB1.add(listener);
+        activeB1 += 1;
+        backing.signal.addEventListener(type, listener, opts);
+      },
+      removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => {
+        if (setB1.delete(listener)) activeB1 -= 1;
+        backing.signal.removeEventListener(type, listener);
+      },
+    } as unknown as AbortSignal;
+
+    let fnCalls = 0;
+    await expect(
+      gate.run(async () => {
+        fnCalls += 1;
+        return 'never';
+      }, sigB1),
+    ).rejects.toThrow();
+    expect(fnCalls).toBe(0);
+    expect(activeB1).toBe(0);
+    expect(gate.activeCount).toBe(2);
+    expect(s1.aborted).toBe(false);
+    expect(s2.aborted).toBe(false);
+
+    // Case B2 on Q3
+    let abortedB2 = false;
+    let activeB2 = 0;
+    const setB2 = new Set<() => void>();
+    const sigB2 = {
+      get aborted() {
+        return abortedB2;
+      },
+      reason: new DOMException('Q3 Case B2', 'AbortError'),
+      addEventListener: (_type: string, listener: () => void) => {
+        abortedB2 = true;
+        setB2.add(listener);
+        activeB2 += 1;
+        listener();
+      },
+      removeEventListener: (_type: string, listener: () => void) => {
+        if (setB2.delete(listener)) activeB2 -= 1;
+      },
+    } as unknown as AbortSignal;
+
+    await expect(
+      gate.run(async () => {
+        fnCalls += 1;
+        return 'never';
+      }, sigB2),
+    ).rejects.toThrow();
+    expect(fnCalls).toBe(0);
+    expect(activeB2).toBe(0);
+    expect(gate.activeCount).toBe(2);
+    expect(s1.aborted).toBe(false);
+    expect(s2.aborted).toBe(false);
+
+    // Case C on Q3 (throwing addEventListener)
+    const boom = new Error('Q3 Case C addEventListener boom');
+    const sigC = {
+      aborted: false,
+      reason: undefined,
+      addEventListener: () => {
+        throw boom;
+      },
+      removeEventListener: () => undefined,
+    } as unknown as AbortSignal;
+
+    await expect(
+      gate.run(async () => {
+        fnCalls += 1;
+        return 'never';
+      }, sigC),
+    ).rejects.toBe(boom);
+    expect(fnCalls).toBe(0);
+    expect(gate.activeCount).toBe(2);
+    expect(s1.aborted).toBe(false);
+    expect(s2.aborted).toBe(false);
+
+    d1.resolve('one');
+    d2.resolve('two');
+    await expect(p1).resolves.toBe('one');
+    await expect(p2).resolves.toBe('two');
+    expect(gate.activeCount).toBe(0);
+  });
+
+  it('B4b: re-entrant gate.run() inside Q2 addEventListener never overflows activeCount above limit', async () => {
+    const gate = createCanConcurrencyGate(2);
+    const d1 = deferred<string>();
+    const d2 = deferred<string>();
+    const d3 = deferred<string>();
+    let s1!: AbortSignal;
+    let s2!: AbortSignal;
+    let s3!: AbortSignal;
+    let maxObservedActive = 0;
+    const recordActive = () => {
+      if (gate.activeCount > maxObservedActive) maxObservedActive = gate.activeCount;
+    };
+
+    const p1 = gate.run((sig) => {
+      s1 = sig;
+      recordActive();
+      return d1.promise;
+    });
+    expect(gate.activeCount).toBe(1);
+
+    let p3!: Promise<string>;
+    const sigReentrant = {
+      aborted: false,
+      reason: undefined,
+      addEventListener: () => {
+        p3 = gate.run((sig) => {
+          s3 = sig;
+          recordActive();
+          return d3.promise;
+        });
+        recordActive();
+      },
+      removeEventListener: () => undefined,
+    } as unknown as AbortSignal;
+
+    const p2 = gate.run((sig) => {
+      s2 = sig;
+      recordActive();
+      return d2.promise;
+    }, sigReentrant);
+    recordActive();
+
+    expect(maxObservedActive).toBeLessThanOrEqual(2);
+    expect(gate.activeCount).toBe(2);
+    expect(s1.aborted).toBe(true);
+    expect(s2.aborted).toBe(false);
+    expect(s3.aborted).toBe(false);
+
+    await expect(p1).rejects.toBeInstanceOf(CanSupersededAbortError);
+    d2.resolve('two');
+    d3.resolve('three');
+    await expect(p2).resolves.toBe('two');
+    await expect(p3).resolves.toBe('three');
+    expect(gate.activeCount).toBe(0);
+  });
 });

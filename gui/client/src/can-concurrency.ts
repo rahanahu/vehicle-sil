@@ -91,12 +91,6 @@ export function createCanConcurrencyGate(
         return Promise.reject(createCallerAbortError(callerSignal));
       }
 
-      while (inFlight.length >= limit) {
-        const oldest = inFlight.shift()!;
-        oldest.superseded = true;
-        oldest.internalAc.abort(CAN_SUPERSEDED_ABORT);
-      }
-
       const internalAc = new AbortController();
       const combinedAc = new AbortController();
       const entry: GateEntry = {
@@ -155,13 +149,36 @@ export function createCanConcurrencyGate(
           queueMicrotask(settleOnAbort);
         };
 
-        callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+        try {
+          callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+        } catch (error) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(error);
+          }
+          return;
+        }
         if (settled || entry.callerAborted || callerSignal?.aborted) {
           entry.callerAborted = true;
           combinedAc.abort(callerSignal?.reason);
           settleOnAbort();
           return;
         }
+
+        while (inFlight.length >= limit) {
+          const oldest = inFlight.shift()!;
+          oldest.superseded = true;
+          oldest.internalAc.abort(CAN_SUPERSEDED_ABORT);
+        }
+
+        if (settled || entry.callerAborted || callerSignal?.aborted) {
+          entry.callerAborted = true;
+          combinedAc.abort(callerSignal?.reason);
+          settleOnAbort();
+          return;
+        }
+
         internalAc.signal.addEventListener('abort', onInternalAbort, { once: true });
         inFlight.push(entry);
 

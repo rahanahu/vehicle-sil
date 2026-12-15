@@ -1665,5 +1665,398 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       expect(ctx2.getCheckSends()).toBe(0);
       expect(active2).toBe(0);
     });
+
+    const okCheckResponse = (file = 'sim.yaml') => ({
+      check: {
+        vehicle_sil_check: 2,
+        file,
+        result: 'passed',
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        stop_at_ms: null,
+        participants: [],
+        networks: [],
+        findings: [],
+        scenario: null,
+      },
+    });
+
+    it('B1: check() Case C throwing addEventListener (new entry and coalesced addCaller) rejects cleanly without queue deadlock or unhandled rejections', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      const nodeProc = (
+        globalThis as {
+          process?: {
+            on?: (ev: string, fn: (reason: unknown) => void) => void;
+            off?: (ev: string, fn: (reason: unknown) => void) => void;
+          };
+        }
+      ).process;
+      nodeProc?.on?.('unhandledRejection', onUnhandled);
+      try {
+        // 1) New entry at head of queue with throwing addEventListener
+        const ctx1 = await setupPausedSpiedFront();
+        const boom1 = new Error('check head addEventListener boom');
+        const throwingSig1 = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: () => {
+            throw boom1;
+          },
+          removeEventListener: () => undefined,
+        } as unknown as AbortSignal;
+
+        const pBad1 = ctx1.front.check({}, { file: 'sim.yaml', signal: throwingSig1 });
+        await expect(pBad1).rejects.toBe(boom1);
+        expect(ctx1.getCheckSends()).toBe(0);
+
+        // Follow-up check() must not be deadlocked behind a wedged entry at this.checks[0].
+        const pGood1 = ctx1.front.check({}, { file: 'sim.yaml' });
+        expect(ctx1.getCheckSends()).toBe(1);
+        ctx1.http.expectOne('api/check').flush(okCheckResponse('sim.yaml'));
+        await expect(pGood1).resolves.toMatchObject({ result: 'passed' });
+        ctx1.front.close();
+
+        // 2) Coalesced addCaller on a queued entry with throwing addEventListener
+        const ctx2 = await setupPausedSpiedFront();
+        const pInFlight = ctx2.front.check({}, { file: 'a.yaml' });
+        expect(ctx2.getCheckSends()).toBe(1);
+        const reqA = ctx2.http.expectOne('api/check');
+
+        // Queue c1 for b.yaml behind in-flight a.yaml (so c1 is queued and not handedOff yet).
+        const c1Ac = new AbortController();
+        const pC1 = ctx2.front.check({}, { file: 'b.yaml', signal: c1Ac.signal });
+        expect(ctx2.getCheckSends()).toBe(1);
+
+        // Coalesced c2 joins c1 with throwing addEventListener -> c2 rejects boom2, c1 stays intact.
+        const boom2 = new Error('check coalesced addEventListener boom');
+        const throwingSig2 = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: () => {
+            throw boom2;
+          },
+          removeEventListener: () => undefined,
+        } as unknown as AbortSignal;
+        const pC2 = ctx2.front.check({}, { file: 'b.yaml', signal: throwingSig2 });
+        await expect(pC2).rejects.toBe(boom2);
+
+        // Complete a.yaml -> c1 must proceed and succeed cleanly.
+        reqA.flush(okCheckResponse('a.yaml'));
+        await expect(pInFlight).resolves.toMatchObject({ result: 'passed' });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(ctx2.getCheckSends()).toBe(2);
+        ctx2.http.expectOne('api/check').flush(okCheckResponse('b.yaml'));
+        await expect(pC1).resolves.toMatchObject({ result: 'passed' });
+        ctx2.front.close();
+
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(unhandled).toEqual([]);
+      } finally {
+        nodeProc?.off?.('unhandledRejection', onUnhandled);
+      }
+    });
+
+    it('B2: check() queued Case B1 signal aborts immediately and removes entry before later caller with same key joins', async () => {
+      const ctx = await setupPausedSpiedFront();
+
+      // c1 is in flight on a.yaml
+      const pC1 = ctx.front.check({}, { file: 'a.yaml' });
+      expect(ctx.getCheckSends()).toBe(1);
+      const reqA = ctx.http.expectOne('api/check');
+
+      // c2 is queued on b.yaml with a Case B1 signal (aborts backing controller inside addEventListener)
+      const backing = new AbortController();
+      let activeListeners = 0;
+      const listeners = new Set<EventListenerOrEventListenerObject>();
+      const sigB1 = {
+        get aborted() {
+          return backing.signal.aborted;
+        },
+        get reason() {
+          return backing.signal.reason;
+        },
+        addEventListener: (
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          opts?: AddEventListenerOptions,
+        ) => {
+          backing.abort(new DOMException('queued Case B1 abort', 'AbortError'));
+          listeners.add(listener);
+          activeListeners += 1;
+          backing.signal.addEventListener(type, listener, opts);
+        },
+        removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => {
+          if (listeners.delete(listener)) activeListeners -= 1;
+          backing.signal.removeEventListener(type, listener);
+        },
+      } as unknown as AbortSignal;
+
+      const pC2 = ctx.front.check({}, { file: 'b.yaml', signal: sigB1 });
+      // c2 must already reject aborted/refused immediately with 0 leaked listeners, BEFORE c1 finishes!
+      await expect(pC2).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+      expect(activeListeners).toBe(0);
+
+      // c3 joins later with the SAME key (b.yaml) -> must enqueue independently and resolve cleanly.
+      const pC3 = ctx.front.check({}, { file: 'b.yaml' });
+      expect(ctx.getCheckSends()).toBe(1);
+
+      reqA.flush(okCheckResponse('a.yaml'));
+      await expect(pC1).resolves.toMatchObject({ result: 'passed' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(ctx.getCheckSends()).toBe(2);
+      ctx.http.expectOne('api/check').flush(okCheckResponse('b.yaml'));
+      await expect(pC3).resolves.toMatchObject({ result: 'passed' });
+    });
+
+    it('B3: waitForSync() handles Case A, B1, B2, C, and D (on sync completion and close) with zero leaks or crashes', async () => {
+      async function setupConnectingSpiedFront() {
+        const fake = new FakeWebSockets();
+        const http = new FakeHttp();
+        let timeSends = 0;
+        const transport: HttpTransport = (req, done) => {
+          if (req.path === 'api/time') timeSends += 1;
+          http.transport(req, done);
+        };
+        const connectP = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          http: transport,
+          socket: fake.factory,
+          answerTimeoutMs: ANSWER_MS,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        http.expectOne('api/app').flush(app());
+        const front = await connectP;
+        const socket = fake.last();
+        socket.open();
+        track({
+          front,
+          http,
+          socket,
+          deliver: async (...messages) => {
+            for (const m of messages) socket.send(m);
+            await vi.advanceTimersByTimeAsync(BATCH_MS);
+          },
+          timeBody: () =>
+            http.expectOne('api/time').request.body as { command: string; id: number },
+          turn: async () => {
+            await vi.advanceTimersByTimeAsync(0);
+          },
+        });
+        expect(front.status.get().link).toBe('connecting');
+        return { front, http, socket, getTimeSends: () => timeSends };
+      }
+
+      // Case A: addEventListener calls front.close() -> closed/refused, 0 sends, 0 leaked listeners/timers
+      {
+        const ctx = await setupConnectingSpiedFront();
+        const timersBefore = vi.getTimerCount();
+        let active = 0;
+        const set = new Set<() => void>();
+        const sigA = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: (_type: string, listener: () => void) => {
+            set.add(listener);
+            active += 1;
+            ctx.front.close();
+          },
+          removeEventListener: (_type: string, listener: () => void) => {
+            if (set.delete(listener)) active -= 1;
+          },
+        } as unknown as AbortSignal;
+
+        await expect(ctx.front.time.pause({ signal: sigA })).rejects.toMatchObject({
+          code: 'closed',
+          outcome: 'refused',
+        });
+        expect(ctx.getTimeSends()).toBe(0);
+        expect(active).toBe(0);
+        expect(vi.getTimerCount()).toBeLessThanOrEqual(timersBefore);
+      }
+
+      // Case B1: silent abort before registering -> aborted/refused, 0 sends, 0 listeners/timers/subscriptions
+      {
+        const ctx = await setupConnectingSpiedFront();
+        const timersBefore = vi.getTimerCount();
+        const backing = new AbortController();
+        let active = 0;
+        const set = new Set<EventListenerOrEventListenerObject>();
+        const sigB1 = {
+          get aborted() {
+            return backing.signal.aborted;
+          },
+          get reason() {
+            return backing.signal.reason;
+          },
+          addEventListener: (
+            type: string,
+            listener: EventListenerOrEventListenerObject,
+            opts?: AddEventListenerOptions,
+          ) => {
+            backing.abort(new DOMException('waitForSync B1', 'AbortError'));
+            set.add(listener);
+            active += 1;
+            backing.signal.addEventListener(type, listener, opts);
+          },
+          removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => {
+            if (set.delete(listener)) active -= 1;
+            backing.signal.removeEventListener(type, listener);
+          },
+        } as unknown as AbortSignal;
+
+        await expect(ctx.front.time.pause({ signal: sigB1 })).rejects.toMatchObject({
+          code: 'aborted',
+          outcome: 'refused',
+        });
+        expect(ctx.getTimeSends()).toBe(0);
+        expect(active).toBe(0);
+        expect(vi.getTimerCount()).toBe(timersBefore);
+
+        // Even after sync arrives, the aborted op must emit 0 sends.
+        ctx.socket.send(
+          helloMsg({
+            stream_seq: 1,
+            session: summary({ launcher_state: pausedAt(1, 500, 1) }, '1'),
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+        );
+        ctx.socket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+        expect(ctx.getTimeSends()).toBe(0);
+      }
+
+      // Case B2: sync onAbort inside addEventListener -> aborted/refused once, 0 sends, 0 leaked listeners/timers
+      {
+        const ctx = await setupConnectingSpiedFront();
+        const timersBefore = vi.getTimerCount();
+        let aborted = false;
+        let active = 0;
+        const set = new Set<() => void>();
+        const sigB2 = {
+          get aborted() {
+            return aborted;
+          },
+          reason: undefined,
+          addEventListener: (_type: string, listener: () => void) => {
+            aborted = true;
+            set.add(listener);
+            active += 1;
+            listener();
+          },
+          removeEventListener: (_type: string, listener: () => void) => {
+            if (set.delete(listener)) active -= 1;
+          },
+        } as unknown as AbortSignal;
+
+        let settleCount = 0;
+        let caught: unknown;
+        await ctx.front.time.pause({ signal: sigB2 }).then(
+          () => {
+            settleCount += 1;
+          },
+          (err: unknown) => {
+            settleCount += 1;
+            caught = err;
+          },
+        );
+        expect(settleCount).toBe(1);
+        expect(caught).toMatchObject({ code: 'aborted', outcome: 'refused' });
+        expect(ctx.getTimeSends()).toBe(0);
+        expect(active).toBe(0);
+        expect(vi.getTimerCount()).toBe(timersBefore);
+      }
+
+      // Case C: throwing addEventListener -> rejects with boom, 0 leaked syncCancelers/timers, subsequent close & ops clean
+      {
+        const ctx = await setupConnectingSpiedFront();
+        const timersBefore = vi.getTimerCount();
+        const boom = new Error('waitForSync addEventListener boom');
+        let removeCalls = 0;
+        const sigC = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: () => {
+            throw boom;
+          },
+          removeEventListener: () => {
+            removeCalls += 1;
+          },
+        } as unknown as AbortSignal;
+
+        await expect(ctx.front.time.pause({ signal: sigC })).rejects.toBe(boom);
+        expect(ctx.getTimeSends()).toBe(0);
+        expect(vi.getTimerCount()).toBe(timersBefore);
+        // Closing must not invoke any leaked syncCanceler touching sigC.removeEventListener.
+        ctx.front.close();
+        expect(removeCalls).toBe(0);
+      }
+
+      // Case D1: removeEventListener throwing on sync completion -> op still sends and resolves cleanly
+      {
+        const ctx = await setupConnectingSpiedFront();
+        const sigD1 = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: () => undefined,
+          removeEventListener: () => {
+            throw new Error('removeEventListener boom on sync');
+          },
+        } as unknown as AbortSignal;
+
+        const pauseP = ctx.front.time.pause({ signal: sigD1 });
+        expect(ctx.getTimeSends()).toBe(0);
+
+        ctx.socket.send(
+          helloMsg({
+            stream_seq: 1,
+            session: summary({ launcher_state: pausedAt(1, 500, 1) }, '1'),
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+        );
+        ctx.socket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+        expect(ctx.getTimeSends()).toBe(1);
+        ctx.http.expectOne('api/time').flush(decisionAck('pause', { time_epoch: 2, at_ms: 500 }));
+        ctx.socket.send({
+          type: 'event',
+          run_id: '1',
+          stream_seq: 10,
+          event: pausedAt(2, 500, 2),
+        });
+        await expect(pauseP).resolves.toBeUndefined();
+      }
+
+      // Case D2: removeEventListener throwing on front.close() -> close() does NOT throw and ALL pending waiters settle cleanly
+      {
+        const ctx = await setupConnectingSpiedFront();
+        const sigD2 = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: () => undefined,
+          removeEventListener: () => {
+            throw new Error('removeEventListener boom on close');
+          },
+        } as unknown as AbortSignal;
+
+        const p1 = ctx.front.time.pause({ signal: sigD2 }).catch((e: unknown) => e);
+        const p2 = ctx.front.time.setSpeed(2).catch((e: unknown) => e);
+
+        expect(() => ctx.front.close()).not.toThrow();
+        expect(await p1).toMatchObject({ code: 'closed', outcome: 'refused' });
+        expect(await p2).toMatchObject({ code: 'closed', outcome: 'refused' });
+        expect(ctx.getTimeSends()).toBe(0);
+      }
+    });
   });
 });

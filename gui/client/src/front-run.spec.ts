@@ -1696,6 +1696,37 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         await expect(force2).resolves.toBeUndefined();
         ctx.front.close();
       });
+
+      it('1E-3: stop() and forceStop() during reconnect connecting reject rejected/refused (not session-changed) when hello(Run B) is followed by error: unauthorized', async () => {
+        const ctx = await setupReconnectingRun();
+        const stopP = ctx.front.run.stop().catch((e: unknown) => e);
+        const forceP = ctx.front.run.forceStop().catch((e: unknown) => e);
+        expect(ctx.getStopSends()).toBe(0);
+
+        // Reconnect delivers hello(Run B) before synced, then auth rejection error.
+        ctx.newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: summary({}, '2'),
+            allowed: serverAllowed(1, startOk, ok),
+          }),
+        );
+        ctx.newSocket.send({
+          type: 'error',
+          run_id: null,
+          code: 'unauthorized',
+          message: 'bad token',
+          detail: null,
+        });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await stopP).toMatchObject({ code: 'rejected', outcome: 'refused' });
+        expect(await forceP).toMatchObject({ code: 'rejected', outcome: 'refused' });
+        expect(ctx.getStopSends()).toBe(0);
+        ctx.http.expectNone('api/stop-session');
+        ctx.front.close();
+      });
     });
   });
 });

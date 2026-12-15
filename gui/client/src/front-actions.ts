@@ -262,7 +262,7 @@ interface QueuedCheck {
   /** Settles after physical HTTP work (or skip) for this slot is done, so the next queued check can start. */
   done: Promise<void>;
   /** Registers an additional shared caller signal so aborting all callers while queued aborts immediately. */
-  addCaller(signal: AbortSignal | null): void;
+  addCaller(signal: AbortSignal | null): Promise<CheckResult>;
   /** Called by dispose(): settles immediately with refused (before handoff) or unknown (after handoff). */
   cancelOnClose(): void;
 }
@@ -612,8 +612,7 @@ export class FrontActions {
         ? undefined
         : this.checks.find((c) => c.key === key && !(options.fresh && c === this.checks[0]));
     if (going) {
-      going.addCaller(signal);
-      return going.promise;
+      return going.addCaller(signal);
     }
     return this.enqueue(key, signal, (httpSignal) =>
       this.src.low.check(request, { signal: httpSignal }).then((result) => {
@@ -659,8 +658,7 @@ export class FrontActions {
     const key = `describe:${JSON.stringify(request)}`;
     const going = this.checks.find((c) => c.key === key);
     if (going) {
-      going.addCaller(null);
-      return going.promise;
+      return going.addCaller(null);
     }
     return this.enqueue(key, null, (httpSignal) =>
       this.src.low.describe(request, { signal: httpSignal }),
@@ -692,7 +690,13 @@ export class FrontActions {
     const cleanups: (() => void)[] = [];
     const removeListeners = () => {
       const list = cleanups.splice(0, cleanups.length);
-      for (const off of list) off();
+      for (const off of list) {
+        try {
+          off();
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+      }
     };
     const removeFromQueue = () => {
       const idx = this.checks.indexOf(entry);
@@ -735,6 +739,15 @@ export class FrontActions {
         }
         return;
       }
+      if (sig.aborted) {
+        try {
+          sig.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        checkAllAbortedWhileQueued();
+        return;
+      }
       cleanups.push(() => {
         try {
           sig.removeEventListener('abort', onAbort);
@@ -751,7 +764,23 @@ export class FrontActions {
       done,
       addCaller: (sig) => {
         callers.push(sig);
-        watchCaller(sig);
+        const cleanupStart = cleanups.length;
+        try {
+          watchCaller(sig);
+        } catch (err) {
+          const idx = callers.lastIndexOf(sig);
+          if (idx !== -1) callers.splice(idx, 1);
+          const added = cleanups.splice(cleanupStart, cleanups.length - cleanupStart);
+          for (const off of added) {
+            try {
+              off();
+            } catch {
+              // Ignore removeEventListener errors during cleanup.
+            }
+          }
+          return Promise.reject(err);
+        }
+        return promise;
       },
       cancelOnClose: () => {
         if (settled) return;
@@ -773,7 +802,30 @@ export class FrontActions {
     };
 
     this.checks.push(entry);
-    watchCaller(initialSignal);
+    try {
+      watchCaller(initialSignal);
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        removeListeners();
+        removeFromQueue();
+        if (before) before.then(resolveDone, resolveDone);
+        else resolveDone();
+        rejectPromise(err);
+        return promise;
+      }
+      promise.catch(() => undefined);
+      removeListeners();
+      removeFromQueue();
+      if (before) before.then(resolveDone, resolveDone);
+      else resolveDone();
+      return Promise.reject(err);
+    }
+    if (settled) {
+      if (before) before.then(resolveDone, resolveDone);
+      else resolveDone();
+      return promise;
+    }
 
     const startSend = () => {
       if (settled) {
@@ -964,9 +1016,15 @@ export class FrontActions {
         if (settled) return false;
         settled = true;
         clearTimeout(timer);
+        timer = undefined;
         this.syncCancelers.delete(onDispose);
-        signal?.removeEventListener('abort', onAbort);
-        for (const off of unsubscribes) off();
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        const offs = unsubscribes.splice(0, unsubscribes.length);
+        for (const off of offs) off();
         return true;
       };
       const onDispose = () => {
@@ -1001,8 +1059,58 @@ export class FrontActions {
         }
       };
 
+      // Attach caller abort listener FIRST before registering syncCancelers, watchSources, or timer.
+      try {
+        signal?.addEventListener('abort', onAbort, { once: true });
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+        return;
+      }
+      if (settled) {
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        return;
+      }
+      if (this.disposed) {
+        settled = true;
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        reject(
+          new ActionError('closed', `the client was closed before ${opLabel} was sent`, 'refused'),
+        );
+        return;
+      }
+      if (signal?.aborted) {
+        settled = true;
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        reject(abortedActionError(signal, `${opLabel} was aborted before it was sent`, 'refused'));
+        return;
+      }
+      if (isDone()) {
+        settled = true;
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        resolve();
+        return;
+      }
+
       this.syncCancelers.add(onDispose);
-      signal?.addEventListener('abort', onAbort, { once: true });
       const watchSources: Readable<unknown>[] = [
         this.src.low.connection.state,
         this.src.low.connection.failures,
@@ -1017,7 +1125,8 @@ export class FrontActions {
         unsubscribes.push(source.subscribe(check));
       }
       if (settled) {
-        for (const off of unsubscribes) off();
+        const offs = unsubscribes.splice(0, unsubscribes.length);
+        for (const off of offs) off();
         return;
       }
       timer = setTimeout(() => {
@@ -1138,6 +1247,19 @@ export class FrontActions {
       const pending = this.waitForSync('stop', true).then(
         () => {
           if (this.syncingStop?.promise === pending) this.syncingStop = null;
+          if (this.disposed) {
+            return Promise.reject(
+              new ActionError('closed', 'the client was closed before stop was sent', 'refused'),
+            );
+          }
+          const postSyncSnapshot = this.src.snapshot();
+          const postSyncLink = linkOf(postSyncSnapshot);
+          if (postSyncLink === 'rejected' || postSyncLink === 'incompatible') {
+            const why = linkProblem(postSyncSnapshot);
+            return this.fail(
+              new ActionError(postSyncLink, why?.message ?? postSyncLink, 'refused'),
+            );
+          }
           if (!target && this.startEpoch !== callStartEpoch) {
             return this.fail(
               new ActionError(
@@ -1229,6 +1351,23 @@ export class FrontActions {
       const pending = this.waitForSync('force_stop', true).then(
         () => {
           if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
+          if (this.disposed) {
+            return Promise.reject(
+              new ActionError(
+                'closed',
+                'the client was closed before force_stop was sent',
+                'refused',
+              ),
+            );
+          }
+          const postSyncSnapshot = this.src.snapshot();
+          const postSyncLink = linkOf(postSyncSnapshot);
+          if (postSyncLink === 'rejected' || postSyncLink === 'incompatible') {
+            const why = linkProblem(postSyncSnapshot);
+            return this.fail(
+              new ActionError(postSyncLink, why?.message ?? postSyncLink, 'refused'),
+            );
+          }
           if (!target && this.startEpoch !== callStartEpoch) {
             return this.fail(
               new ActionError(
