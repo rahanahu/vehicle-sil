@@ -754,9 +754,16 @@ function setOwnField<T>(target: Record<string, T>, key: string, value: T): void 
   });
 }
 
+const FORBIDDEN_WRITE_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
 /**
  * Validates and groups public `FlatVariableWrites` (`{ 'Peer.var': value }`) into peer-nested
- * wire batches. Rejects nested `{ [peer]: { [var]: value } }` objects at the public boundary.
+ * wire batches. Rejects nested `{ [peer]: { [var]: value } }` objects and prototype-pollution
+ * property segments (`__proto__`, `constructor`, `prototype`) at the public boundary.
  */
 export function normalizeFrontVariableWrites(
   writes: FlatVariableWrites,
@@ -787,6 +794,13 @@ export function normalizeFrontVariableWrites(
       throw new ActionError(
         'invalid-argument',
         'variable write requires non-empty peer and variable names',
+        'refused',
+      );
+    }
+    if (FORBIDDEN_WRITE_KEYS.has(ref.peer) || FORBIDDEN_WRITE_KEYS.has(ref.name)) {
+      throw new ActionError(
+        'invalid-argument',
+        `variable write key '${key}' uses a forbidden property name`,
         'refused',
       );
     }
@@ -1119,7 +1133,18 @@ export function makeVariable(
       }
     } else {
       count += 1;
-      syncWatchPeriod();
+      try {
+        syncWatchPeriod();
+      } catch (error) {
+        subPeriods.delete(subToken);
+        count -= 1;
+        try {
+          syncWatchPeriod();
+        } catch {
+          // Keep original error if rollback watch sync also throws.
+        }
+        throw error;
+      }
     }
     let done = false;
     const onAbort = () => unsub();
@@ -1233,7 +1258,7 @@ export function makeVariable(
     enqueue,
     write,
     bindRange: (input: RangeInputLike, bindOptions?: BindRangeOptions): (() => void) =>
-      bindRangeControl(handle, () => low.session.currentTarget(), input, bindOptions),
+      bindRangeControl(handle, () => low.session.currentTarget(), input, bindOptions, onError),
   };
 
   return handle;

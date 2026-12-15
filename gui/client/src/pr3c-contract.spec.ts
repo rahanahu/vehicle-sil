@@ -1,10 +1,16 @@
 import { clientVariableBinder } from './client';
 import { createFront, watch } from './front';
-import type { RangeInputLike, VariableGroupSnapshot } from './front-types';
+import type { FrontConnectionOptions, RangeInputLike, VariableGroupSnapshot } from './index';
 import { createPanelVariableHandle } from './panel';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
-import { summary, useFrontHarness } from './testing/front-harness';
+import {
+  helloMsg,
+  pausedState,
+  stateEvent,
+  summary,
+  useFrontHarness,
+} from './testing/front-harness';
 import { httpExample } from './testing/protocol-examples';
 import {
   makeOperationMsg,
@@ -13,6 +19,8 @@ import {
   makeVariablesSummary,
 } from './testing/variables-harness';
 import { Writable } from './values';
+import type { WriteAppliedWaitOptions, WriteWaitOptions } from './variables-types';
+import { normalizeOperationDetail } from './write-outcome';
 
 type FakeEventListener = EventListenerOrEventListenerObject;
 
@@ -101,7 +109,7 @@ function makeReadyVarsMsg(runId = '1') {
 }
 
 describe('PR3c contract reproducers and regressions', () => {
-  const { running } = useFrontHarness();
+  const { open, running } = useFrontHarness();
 
   describe('RC-09: Readable/Writable entry semantics, SubscribeOptions, and watch({ signal })', () => {
     it('supports independent duplicate function subscriptions and skips mid-round unsubscribed listeners', () => {
@@ -503,6 +511,502 @@ describe('PR3c contract reproducers and regressions', () => {
       if (ws.kind === 'applied') {
         expect(ws.at_ms).toBe(520);
       }
+    });
+  });
+
+  describe('PR3c Fix Round 1 regressions (C3C-B1..C3C-B8)', () => {
+    async function switchToRun2WithValue(
+      rig: Awaited<ReturnType<typeof running>>,
+      throttleValue = 25,
+    ): Promise<void> {
+      await rig.deliver(
+        { type: 'session', session: summary({ id: '2' }) },
+        {
+          type: 'event',
+          run_id: '2',
+          event: stateEvent(1, { seq: 1, time_epoch: 1 }),
+        },
+        makeReadyVarsMsg('2'),
+      );
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '2',
+        sim_ms: 100,
+        paused: false,
+        peers: { Engine: { sample_ms: 100, values: { throttle: throttleValue } } },
+      });
+    }
+
+    it('C3C-B1 (P2.2a): bindRange commitOn:"change" single-run drag commits dragged value 60 on faithful DOM', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      const thr = rig.front.variable('Engine.throttle');
+      const input = new FakeRangeInput();
+      const unbind = thr.bindRange(input, { commitOn: 'change' });
+      const writePosts = () => rig.http.requests.filter((r) => r.request.path === 'api/write');
+      try {
+        await rig.deliver(
+          makeValuesMsg(1, 500, false, { Engine: { sample_ms: 500, values: { throttle: 10 } } }, 1),
+        );
+        expect(input.value).toBe('10');
+
+        input.dispatch('pointerdown', { pointerId: 1 });
+        input.value = '60';
+        input.dispatch('input');
+        expect(writePosts()).toHaveLength(0);
+        input.dispatch('pointerup', { pointerId: 1 });
+        // Trailing change fires after pointerup (next microtask)
+        await Promise.resolve();
+        input.dispatch('change');
+
+        expect(writePosts()).toHaveLength(1);
+        expect((writePosts()[0].request.body as WriteBody).writes).toEqual({
+          Engine: { throttle: 60 },
+        });
+      } finally {
+        unbind();
+      }
+    });
+
+    it('C3C-B1 (P2.2b/P2.2c/P4.1/P4.2): bindRange mid-drag Run switch A->B with confirmed Run B value sends 0 writes to Run B across input/change/keyboard/blur', async () => {
+      const cases: readonly {
+        name: string;
+        commitOn: 'input' | 'change';
+        kind: 'pointer' | 'keyboard' | 'pointer-blur';
+      }[] = [
+        { name: 'P2.2b default commitOn:input', commitOn: 'input', kind: 'pointer' },
+        { name: 'P2.2c commitOn:change', commitOn: 'change', kind: 'pointer' },
+        { name: 'P4.1 keyboard commitOn:change', commitOn: 'change', kind: 'keyboard' },
+        { name: 'P4.2 pointer+blur commitOn:input', commitOn: 'input', kind: 'pointer-blur' },
+      ];
+
+      for (const tc of cases) {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const thr = rig.front.variable('Engine.throttle');
+        const input = new FakeRangeInput();
+        const unbind = thr.bindRange(input, { commitOn: tc.commitOn });
+        const writePosts = () => rig.http.requests.filter((r) => r.request.path === 'api/write');
+        try {
+          await rig.deliver(
+            makeValuesMsg(
+              1,
+              500,
+              false,
+              { Engine: { sample_ms: 500, values: { throttle: 10 } } },
+              1,
+            ),
+          );
+          expect(input.value, tc.name).toBe('10');
+
+          if (tc.kind === 'keyboard') {
+            input.dispatch('keydown', { key: 'ArrowRight', repeat: false });
+          } else {
+            input.dispatch('pointerdown', { pointerId: 1 });
+          }
+          input.value = '60';
+          input.dispatch('input');
+          if (tc.commitOn === 'input') {
+            writePosts().at(-1)?.flush({ run_id: '1', operation: 1 });
+            await Promise.resolve();
+          }
+          if (tc.kind === 'pointer-blur') {
+            input.dispatch('blur');
+          }
+
+          // Run switch A -> B with transient !can_write + Run B confirmed value 25 before release
+          await switchToRun2WithValue(rig, 25);
+
+          if (tc.kind === 'keyboard') {
+            input.dispatch('keyup', { key: 'ArrowRight' });
+          } else {
+            input.dispatch('pointerup', { pointerId: 1 });
+          }
+          await Promise.resolve();
+          input.dispatch('change');
+
+          const run2Posts = writePosts().filter(
+            (r) => (r.request.body as WriteBody).run_id === '2',
+          );
+          expect(run2Posts, tc.name).toHaveLength(0);
+          expect(input.value, tc.name).toBe('25');
+        } finally {
+          unbind();
+        }
+      }
+
+      // Also verify 0ms pendingCommitTimer snaps DOM value back when no trailing change fires
+      const rig2 = await running();
+      await rig2.deliver(makeReadyVarsMsg('1'));
+      const thr2 = rig2.front.variable('Engine.throttle');
+      const inputNoChange = new FakeRangeInput();
+      const unbindNoChange = thr2.bindRange(inputNoChange, { commitOn: 'change' });
+      try {
+        await rig2.deliver(
+          makeValuesMsg(1, 500, false, { Engine: { sample_ms: 500, values: { throttle: 10 } } }, 1),
+        );
+        inputNoChange.dispatch('pointerdown', { pointerId: 1 });
+        inputNoChange.value = '60';
+        inputNoChange.dispatch('input');
+        await switchToRun2WithValue(rig2, 25);
+        inputNoChange.dispatch('pointerup', { pointerId: 1 });
+        // Still holding '60' during trailing-change window before 0ms expiry
+        expect(inputNoChange.value).toBe('60');
+        await vi.advanceTimersByTimeAsync(1);
+        expect(inputNoChange.value).toBe('25');
+        // Subsequent idle AT change(80) commits to Run 2 cleanly
+        inputNoChange.value = '80';
+        inputNoChange.dispatch('change');
+        const run2Posts = rig2.http.requests.filter(
+          (r) => r.request.path === 'api/write' && (r.request.body as WriteBody).run_id === '2',
+        );
+        expect(run2Posts).toHaveLength(1);
+        expect((run2Posts[0].request.body as WriteBody).writes).toEqual({
+          Engine: { throttle: 80 },
+        });
+      } finally {
+        unbindNoChange();
+      }
+    });
+
+    it('C3C-B2 (P2.2d): bindRange drag started with no active run (gestureTarget === null) sends 0 writes to newly started Run B', async () => {
+      const rig = await open();
+      await rig.deliver(helloMsg({ session: null }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
+
+      const thr = rig.front.variable('Engine.throttle');
+      const input = new FakeRangeInput();
+      const unbind = thr.bindRange(input, { commitOn: 'input' });
+      const writePosts = () => rig.http.requests.filter((r) => r.request.path === 'api/write');
+      try {
+        // pointerdown while NO run is active -> pins gestureTarget = null
+        input.dispatch('pointerdown', { pointerId: 1 });
+
+        // Run B starts mid-drag and delivers confirmed value 25
+        await rig.deliver(
+          { type: 'session', session: summary({ id: 'run-B' }) },
+          {
+            type: 'event',
+            run_id: 'run-B',
+            event: stateEvent(1, { seq: 1, time_epoch: 1 }),
+          },
+          makeReadyVarsMsg('run-B'),
+        );
+        await rig.deliver({
+          type: 'values',
+          watch_id: 1,
+          run_id: 'run-B',
+          sim_ms: 100,
+          paused: false,
+          peers: { Engine: { sample_ms: 100, values: { throttle: 25 } } },
+        });
+
+        input.value = '60';
+        input.dispatch('input');
+        input.dispatch('pointerup', { pointerId: 1 });
+        await Promise.resolve();
+        input.dispatch('change');
+
+        expect(writePosts()).toHaveLength(0);
+        expect(input.value).toBe('25');
+      } finally {
+        unbind();
+      }
+    });
+
+    it('C3C-B3 (P2.2e): bindRange onInput reentrant unbind sends 0 writes and throwing onInput is isolated without dropping writeLatest', async () => {
+      const errors: unknown[] = [];
+      const http = new FakeHttp();
+      const fake = new FakeWebSockets();
+      const front = createFront({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: http.transport,
+        socket: fake.factory,
+        autoConnect: false,
+        onError: (err) => errors.push(err),
+      });
+      front.low.connect();
+      const sock = fake.sockets[0];
+      sock.open();
+      sock.send({ ...helloMsg({ session: summary({ id: '1' }) }), stream_seq: 1 });
+      sock.send({
+        type: 'event',
+        stream_seq: 2,
+        run_id: '1',
+        event: stateEvent(1, { seq: 1, time_epoch: 1 }),
+      });
+      sock.send({ ...makeReadyVarsMsg('1'), stream_seq: 3 });
+      sock.send({ type: 'synced', stream_seq: 4, run_id: '1', last_seq: 40 });
+      await vi.advanceTimersByTimeAsync(200);
+
+      const thr = front.variable('Engine.throttle');
+      const writePosts = () => http.requests.filter((r) => r.request.path === 'api/write');
+
+      try {
+        // Subtest 1: reentrant unbind() inside onInput sends 0 writes
+        const input1 = new FakeRangeInput();
+        let unbind1: () => void = () => undefined;
+        unbind1 = thr.bindRange(input1, {
+          commitOn: 'input',
+          onInput: () => {
+            unbind1();
+          },
+        });
+        input1.dispatch('pointerdown', { pointerId: 1 });
+        input1.value = '42';
+        input1.dispatch('input');
+        expect(writePosts()).toHaveLength(0);
+        expect(input1.listenerCount()).toBe(0);
+
+        // Subtest 2: throwing onInput routes error to onError and still sends writeLatest(55)
+        const input2 = new FakeRangeInput();
+        const unbind2 = thr.bindRange(input2, {
+          commitOn: 'input',
+          onInput: () => {
+            throw new Error('ui boom');
+          },
+        });
+        try {
+          input2.dispatch('pointerdown', { pointerId: 2 });
+          input2.value = '55';
+          expect(() => input2.dispatch('input')).not.toThrow();
+          expect(errors).toHaveLength(1);
+          expect((errors[0] as Error).message).toBe('ui boom');
+          expect(writePosts()).toHaveLength(1);
+          expect((writePosts()[0].request.body as WriteBody).writes).toEqual({
+            Engine: { throttle: 55 },
+          });
+        } finally {
+          unbind2();
+        }
+      } finally {
+        front.close();
+      }
+    });
+
+    it('C3C-B4 (P3.3a & P3.6): front.variables(refs) gates group.paused on pauseStopPoint.paused, subscribes to front.clock, and keeps group.get() side-effect-free', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      await rig.deliver({
+        type: 'event',
+        run_id: '1',
+        event: stateEvent(2, {
+          seq: 11,
+          paused: false,
+          paused_at_ms: null,
+          paused_at_ns: null,
+          time_epoch: 1,
+        }),
+      });
+
+      const refs = { thr: 'Engine.throttle', mode: 'Engine.mode' } as const;
+      const group = rig.front.variables(refs);
+      const notifications: VariableGroupSnapshot<typeof refs>[] = [];
+      const stop = group.subscribe((s) => notifications.push(s), { immediate: true });
+      try {
+        // P3.3a: Watch values(paused: true, time_epoch: 2) arrives BEFORE event(state: paused)
+        await rig.deliver({
+          type: 'values',
+          watch_id: 1,
+          run_id: '1',
+          sim_ms: 100,
+          sim_ns: 100_000_000,
+          time_epoch: 2,
+          paused: true,
+          holding: false,
+          peers: {
+            Engine: {
+              sample_ms: 100,
+              sample_ns: 100_000_000,
+              sample_seq: 10,
+              values: { throttle: 50, mode: 1 },
+            },
+          },
+        });
+        expect(group.get().run).toBe('running');
+        expect(group.get().paused).toBe(false);
+
+        // Once event(state: paused, paused_at_ns: 100_000_000, time_epoch: 2) arrives, group.paused flips true
+        await rig.deliver({
+          type: 'event',
+          run_id: '1',
+          event: {
+            ...pausedState(3, 100),
+            seq: 12,
+            paused_at_ns: 100_000_000,
+            time_epoch: 2,
+          },
+        });
+        expect(group.get().run).toBe('paused');
+        expect(group.get().paused).toBe(true);
+
+        // Resume and test P3.6: another variable's watch advances front.clock.sim_ms
+        await rig.deliver({
+          type: 'event',
+          run_id: '1',
+          event: stateEvent(4, {
+            seq: 13,
+            paused: false,
+            paused_at_ms: null,
+            paused_at_ns: null,
+            time_epoch: 3,
+          }),
+        });
+        const other = rig.front.variable('Engine.throttle');
+        const stopOther = other.subscribe(() => undefined);
+        try {
+          // Deliver values on watch_id 2 (or via time event) that advances front.clock.sim_ms
+          await rig.deliver({
+            type: 'event',
+            run_id: '1',
+            event: {
+              event: 'time',
+              seq: 14,
+              sim_ms: 777,
+              speed: 1,
+              actual_speed: 1,
+              pacing: 'on-time',
+            },
+          });
+          const beforeReadCount = notifications.length;
+          const snap = group.get();
+          expect(snap.sim_ms).toBe(777);
+          // Reading group.get() must NEVER synchronously fire subscriber notifications
+          expect(notifications.length).toBe(beforeReadCount);
+          expect(Object.is(group.get(), snap)).toBe(true);
+        } finally {
+          stopOther();
+        }
+      } finally {
+        stop();
+      }
+    });
+
+    it('C3C-B5 (P1.5 & NB-3): FrontVariable.subscribe({ signal }) releases activeVariables on abort and rolls back count on syncWatchPeriod throw', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+
+      // P1.5: subscribe solely with AbortSignal, discard unsub, abort -> activeVariables must release
+      const ac = new AbortController();
+      const v0 = rig.front.variable('Engine.leaked_target');
+      v0.subscribe(() => undefined, { signal: ac.signal });
+      ac.abort();
+
+      // Add >64 idle variables and switch runs to trigger prune of non-active entries
+      for (let i = 0; i < 70; i += 1) {
+        rig.front.variable(`Engine.pad_${i}`);
+      }
+      await switchToRun2WithValue(rig, 25);
+
+      const v1 = rig.front.variable('Engine.leaked_target');
+      expect(Object.is(v1, v0)).toBe(false);
+
+      // NB-3: count > 0 syncWatchPeriod throw rolls back count & subPeriods cleanly
+      const thr = rig.front.variable('Engine.throttle');
+      const stop1 = thr.subscribe(() => undefined, { periodMs: 100 });
+      await rig.turn();
+      const origWatch = rig.front.low.variables.watch.bind(rig.front.low.variables);
+      const watchSpy = vi
+        .spyOn(rig.front.low.variables, 'watch')
+        .mockImplementationOnce(() => {
+          throw new Error('watch boom');
+        })
+        .mockImplementation(origWatch);
+      try {
+        expect(() => thr.subscribe(() => undefined, { periodMs: 20 })).toThrow('watch boom');
+      } finally {
+        watchSpy.mockRestore();
+      }
+      // Unsubscribing the 1st subscriber must reach count === 0 and close the watch
+      const sentBefore = rig.socket.sent.length;
+      stop1();
+      await rig.turn();
+      const unwatchMsgs = rig.socket.sent
+        .slice(sentBefore)
+        .filter((m) => (m as { type?: string } | null)?.type === 'unwatch');
+      expect(unwatchMsgs.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('C3C-B6 (P1.6): PanelVariableHandle.get() returns Object.is-identical snapshot while unchanged', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      const handle = createPanelVariableHandle(rig.front, 'Engine.throttle');
+      const unsub = handle.subscribe(() => undefined);
+      try {
+        const snap1 = handle.get();
+        const snap2 = handle.get();
+        expect(Object.is(snap1, snap2)).toBe(true);
+
+        await rig.deliver(
+          makeValuesMsg(1, 500, false, { Engine: { sample_ms: 500, values: { throttle: 45 } } }, 1),
+        );
+        const snap3 = handle.get();
+        expect(Object.is(snap3, snap1)).toBe(false);
+        expect(Object.is(handle.get(), snap3)).toBe(true);
+      } finally {
+        unsub();
+      }
+    });
+
+    it('C3C-B7 (P3.4): FlatVariableWrites rejects prototype-pollution key segments with 0 HTTP POSTs', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      const forbiddenKeys = [
+        '__proto__.x',
+        'Engine.__proto__',
+        'constructor.x',
+        'Engine.constructor',
+        'prototype.x',
+        'Engine.prototype',
+      ];
+      for (const badKey of forbiddenKeys) {
+        const payload = Object.defineProperty({}, badKey, {
+          value: 1,
+          enumerable: true,
+          configurable: true,
+        }) as Record<string, number>;
+        await expect(rig.front.enqueueVariables(payload), badKey).rejects.toMatchObject({
+          code: 'invalid-argument',
+          outcome: 'refused',
+        });
+        await expect(rig.front.writeVariables(payload), badKey).rejects.toMatchObject({
+          code: 'invalid-argument',
+          outcome: 'refused',
+        });
+      }
+      expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+    });
+
+    it('C3C-B8: write-outcome normalizeOperationDetail checks boolean strictly and type aliases match contract', () => {
+      const connOpts: FrontConnectionOptions = { autoConnect: false };
+      const lowWait: WriteWaitOptions = { timeoutMs: 1000 };
+      const highWait: WriteAppliedWaitOptions = { ...lowWait, allowPausedWait: true };
+      expect(connOpts.autoConnect).toBe(false);
+      expect(highWait.allowPausedWait).toBe(true);
+
+      const op = normalizeOperationDetail({
+        run_id: '1',
+        seq: 1,
+        state: 'applied',
+        done: 'false',
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 100,
+            late: 'false',
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      expect(op?.done).toBe(false);
+      expect(op?.peers['Engine']?.late).toBe(false);
     });
   });
 });

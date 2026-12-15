@@ -73,7 +73,7 @@ export function normalizeOperationDetail(
         applied_at_ms:
           finiteNumberOrNull(rawPeer['applied_at_ms']) ??
           finiteNumberOrNull(rawPeer['appliedAtMs']),
-        late: Boolean(rawPeer['late']),
+        late: typeof rawPeer['late'] === 'boolean' ? rawPeer['late'] : false,
         reason: typeof rawPeer['reason'] === 'string' ? rawPeer['reason'] : null,
         applied_writes:
           finiteNumberOrNull(rawPeer['applied_writes']) ??
@@ -87,7 +87,7 @@ export function normalizeOperationDetail(
     run_id,
     seq,
     state,
-    done: Boolean(rawOp['done']),
+    done: typeof rawOp['done'] === 'boolean' ? rawOp['done'] : false,
     peers,
   };
 }

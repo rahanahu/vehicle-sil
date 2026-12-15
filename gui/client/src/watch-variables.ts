@@ -295,6 +295,8 @@ export function createVariableGroup<const M extends VariableRefMap>(
     let paused = false;
     if (
       activeRun &&
+      pauseStopPoint?.paused === true &&
+      !pauseStopPoint.holding &&
       relevantViews.length > 0 &&
       relevantViews.every((v) => v.condition.kind === 'paused')
     ) {
@@ -344,10 +346,16 @@ export function createVariableGroup<const M extends VariableRefMap>(
     };
   };
 
+  const publish = (): void => {
+    const next = compute();
+    peeked = null;
+    state.set(next);
+  };
+
   const flush = (): void => {
     if (activeCount === 0 || !dirty) return;
     dirty = false;
-    state.set(compute());
+    publish();
   };
 
   const refresh = (): void => {
@@ -357,11 +365,12 @@ export function createVariableGroup<const M extends VariableRefMap>(
       return;
     }
     dirty = false;
-    state.set(compute());
+    publish();
   };
 
   const teardownUpstream = (): void => {
     dirty = false;
+    peeked = null;
     const oldStops = stops;
     stops = [];
     for (const unsub of oldStops) unsub();
@@ -382,6 +391,9 @@ export function createVariableGroup<const M extends VariableRefMap>(
         low.variables.state.subscribe(refresh),
         front.status.subscribe(refresh),
       ];
+      if (front.clock?.subscribe) {
+        stops.push(front.clock.subscribe(refresh));
+      }
       if (low.session?.session) {
         stops.push(low.session.session.subscribe(refresh));
       }
@@ -397,7 +409,7 @@ export function createVariableGroup<const M extends VariableRefMap>(
           stops.push(binder.onChange(ref, refresh));
         }
       }
-      state.set(compute());
+      publish();
     } catch (error) {
       teardownUpstream();
       throw error;
@@ -405,14 +417,13 @@ export function createVariableGroup<const M extends VariableRefMap>(
   };
 
   const get = (): VariableGroupSnapshot<M> => {
+    const next = compute();
     if (activeCount > 0) {
-      const next = compute();
-      if (activeCount > 0) {
-        state.set(next);
-        return state.get() ?? next;
+      const current = state.get();
+      if (current !== null && sameData(current, next)) {
+        return current;
       }
     }
-    const next = compute();
     if (!peeked || !sameData(peeked, next)) peeked = next;
     return peeked;
   };

@@ -373,7 +373,7 @@ describe('watchVariables', () => {
     expect(latest().paused).toBe(false);
     expect(latest().views.points.stale).toBe(false);
 
-    // Paused readings mark paused: true even before state event
+    // Value-first paused readings BEFORE launcher state paused event must keep paused: false (04-unified-design §1.2 #11)
     await deliver({
       type: 'values',
       watch_id: 1,
@@ -385,9 +385,9 @@ describe('watchVariables', () => {
         Score: { sample_ms: 580, values: { 'score.points': 100 } },
       },
     });
-    expect(latest().paused).toBe(true);
+    expect(latest().paused).toBe(false);
 
-    // State paused keeps paused: true
+    // State paused confirms stop point -> paused flips true
     await deliver({
       type: 'event',
       stream_seq: streamSeq++,
@@ -1051,8 +1051,8 @@ describe('watchVariables', () => {
     const snaps: VariableGroupSnapshot<typeof refs>[] = [];
     const stop = rig.front.variables(refs).subscribe((s) => snaps.push(s), { immediate: true });
 
-    // Active run receives paused values at sim_ms 620 (ahead of session time 500)
-    await rig.deliver({
+    // Active run pauses and receives paused values at sim_ms 620 (ahead of session time 500)
+    await rig.deliver(event(pausedState(2, 500)), {
       type: 'values',
       watch_id: 1,
       run_id: '1',

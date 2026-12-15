@@ -753,21 +753,35 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
             retain();
             let unsubbed = false;
             let baseUnsub: (() => void) | undefined;
-            try {
-              baseUnsub = base.subscribe(listener, subOptions);
-            } catch (error) {
-              release();
-              throw error;
-            }
-            return () => {
+            const sig = validated.signal;
+            const onAbort = () => cleanup();
+            const cleanup = (): void => {
               if (unsubbed) return;
               unsubbed = true;
+              if (sig) {
+                try {
+                  sig.removeEventListener('abort', onAbort);
+                } catch {
+                  // Ignore removeEventListener errors during cleanup.
+                }
+              }
               try {
                 baseUnsub?.();
               } finally {
                 release();
               }
             };
+            sig?.addEventListener('abort', onAbort, { once: true });
+            try {
+              baseUnsub = base.subscribe(listener, subOptions);
+            } catch (error) {
+              cleanup();
+              throw error;
+            }
+            if (unsubbed) {
+              baseUnsub();
+            }
+            return cleanup;
           },
           writeLatest: (value, latestOptions?: VariableWriteLatestOptions) => {
             const validated = validateWriteLatestOptions(latestOptions);
@@ -799,7 +813,13 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
             });
           },
           bindRange: (input, bindOptions) =>
-            bindRangeControl(wrapped, () => low.session.currentTarget(), input, bindOptions),
+            bindRangeControl(
+              wrapped,
+              () => low.session.currentTarget(),
+              input,
+              bindOptions,
+              onError,
+            ),
         };
         variable = wrapped;
         variableRefs.set(key, new WeakRef(variable));
@@ -980,14 +1000,6 @@ async function open(rawOptions: unknown, onClose: () => void): Promise<Front> {
   return front;
 }
 
-/**
- * Makes the front door without connecting and without waiting for the server (as `createClient` does for the client
- * below it). For an app that must show its screens before the server answers, and while it cannot be reached: it calls
- * `front.low.connect()` and `front.low.loadApp()` itself, and reads `status` (the connection, `rejected`, `incompatible`)
- * meanwhile. Until `loadApp()` has answered, the front knows no start-up file, and the ranges in `controls` are the
- * defaults (`DEFAULT_LIMITS`).
- * Most code wants `connect()`.
- */
 function safeTakeToken(page: Window): string | null {
   if (typeof page.location?.hash !== 'string') return null;
   if (typeof page.history?.replaceState !== 'function') {
@@ -1110,6 +1122,13 @@ function resolveCreateFrontOptions(rawInput?: string | CreateFrontOptions): {
   return { clientOptions, autoConnect, signal };
 }
 
+/**
+ * Synchronously creates a `Front` handle for apps that need to render UI before the server answers or while offline.
+ * By default (`autoConnect: true`), it starts the WebSocket connection and loads `/api/app` in the background (retrying
+ * `/api/app` on reconnect if still unloaded). Pass `{ autoConnect: false }` to defer `front.low.connect()` and
+ * `front.low.loadApp()`, and pass `{ signal }` to close the `Front` automatically when aborted.
+ * For scripts that want to await `/api/app` (or initial sync), use `await connect()`.
+ */
 export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
   const { clientOptions, autoConnect, signal } = resolveCreateFrontOptions(urlOrOptions);
   let closed = false;

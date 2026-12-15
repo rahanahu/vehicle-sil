@@ -227,6 +227,8 @@ export function createPanelVariableHandle(
 
   let cachedEnumSource: readonly { name: string; value: number }[] | null | undefined = undefined;
   let cachedItems: readonly PanelEnumItem[] = [];
+  let cachedView: VariableView | undefined = undefined;
+  let cachedSnapshot: PanelVariableSnapshot | undefined = undefined;
 
   const itemsFor = (view: VariableView): readonly PanelEnumItem[] => {
     const raw = view.info?.enum ?? null;
@@ -237,6 +239,9 @@ export function createPanelVariableHandle(
   };
 
   const buildSnapshot = (view: VariableView): PanelVariableSnapshot => {
+    if (cachedSnapshot !== undefined && Object.is(view, cachedView)) {
+      return cachedSnapshot;
+    }
     const items = itemsFor(view);
     const enum_label =
       typeof view.value === 'number'
@@ -246,7 +251,8 @@ export function createPanelVariableHandle(
       typeof view.display_value === 'number'
         ? (items.find((item) => item.value === view.display_value)?.name ?? null)
         : null;
-    return {
+    cachedView = view;
+    cachedSnapshot = {
       ref: normalized,
       view,
       info: view.info,
@@ -263,6 +269,7 @@ export function createPanelVariableHandle(
       write_phase: view.write_phase,
       problem: view.problem,
     };
+    return cachedSnapshot;
   };
 
   const get = (): PanelVariableSnapshot => buildSnapshot(variable.get());

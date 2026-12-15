@@ -161,7 +161,11 @@ export interface PanelQueuedWrite {
   readonly peer: string;
   readonly name: string;
   readonly value: PanelVariableScalar;
-  applied(options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<PanelWriteResult>;
+  applied(options?: {
+    timeoutMs?: number;
+    readonly allowPausedWait?: boolean;
+    signal?: AbortSignal;
+  }): Promise<PanelWriteResult>;
 }
 
 export interface PanelVariableView {

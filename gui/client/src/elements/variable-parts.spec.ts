@@ -2077,8 +2077,8 @@ describe('<vsil-write>', () => {
         peers: {
           E: {
             state: 'rejected',
-            appliedWrites: null,
-            failedWrite: 1,
+            applied_writes: null,
+            failed_write: 1,
           },
         },
       },

@@ -17,8 +17,10 @@ import type {
   BusGateNetwork,
   BusGateTargetMode,
   Front,
+  FrontQueuedOperation,
   FrontStatus,
   Link,
+  OperationView,
   QueuedOperation,
   Reason,
   RunState,
@@ -424,16 +426,21 @@ export class VsilBusGatesElement extends Part {
 
       const eventName = `ecu.bus.${net.network}`;
       void (async () => {
-        let queued: QueuedOperation;
+        let queued: FrontQueuedOperation | QueuedOperation;
+        let awaitApplied: () => Promise<OperationView>;
         try {
           if (typeof client.enqueueVariables === 'function' && !net.peer.includes('.')) {
             const flat: Record<string, boolean> = {};
             for (const [varName, val] of Object.entries(writes)) {
               flat[`${net.peer}.${varName}`] = val;
             }
-            queued = await client.enqueueVariables(flat);
+            const frontQueued = await client.enqueueVariables(flat);
+            queued = frontQueued;
+            awaitApplied = () => frontQueued.applied({ allowPausedWait: true });
           } else {
-            queued = await varsApi.enqueue({ [net.peer]: writes });
+            const lowQueued = await varsApi.enqueue({ [net.peer]: writes });
+            queued = lowQueued;
+            awaitApplied = () => lowQueued.applied();
           }
         } catch (error: unknown) {
           if (rowDom.sending?.token === token) rowDom.sending = null;
@@ -477,7 +484,7 @@ export class VsilBusGatesElement extends Part {
         if (!alive()) return;
 
         try {
-          const operation = await queued.applied({ allowPausedWait: true });
+          const operation = await awaitApplied();
           if (!alive()) return;
           if (gen === boundaryGen) {
             removeQueued(rowDom, token);
@@ -637,13 +644,13 @@ export class VsilBusGatesElement extends Part {
     const render = (): void => {
       if (!alive()) return;
       const varsState: VariablesState = varsApi?.state.get() ?? {
-        session: null,
+        run_id: null,
         status: 'off',
         reason: null,
         peers: [],
         availability: new Map(),
-        peersOmitted: 0,
-        variablesOmitted: 0,
+        peers_omitted: 0,
+        variables_omitted: 0,
       };
       const s = client.status.get();
       const sessionView = sessionReadable?.get() ?? null;

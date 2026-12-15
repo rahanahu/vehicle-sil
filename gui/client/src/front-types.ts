@@ -121,6 +121,9 @@ export interface CreateFrontOptions extends Partial<ClientOptions> {
   readonly waitForSync?: never;
 }
 
+/** Alias for `CreateFrontOptions` aligned with the v0.13 connection options contract. */
+export type FrontConnectionOptions = CreateFrontOptions;
+
 /** What a screen shows as the state (discrete values only; the time is in `clock`). */
 export interface FrontStatus {
   link: Link;

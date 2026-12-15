@@ -180,7 +180,7 @@ export interface OperationView {
   readonly peers: Readonly<Record<string, OperationPeer>>;
 }
 
-/** Options of waiting for a queued write to settle (`queued.applied(options)`). */
+/** Options of waiting for a low-level queued write to settle (`client.variables.enqueue().applied(options)`). */
 export interface WriteWaitOptions {
   /**
    * Watchdog timeout budget (ms; default WRITE_TIMEOUT_MS). Must be a finite number greater than 0.
@@ -188,17 +188,18 @@ export interface WriteWaitOptions {
    * target ECU step period while advancing towards due; bounded across disconnect/non-sync or past due.
    */
   timeoutMs?: number;
+  /** Aborts the wait (`WriteError('no-answer', ..., 'aborted', lastKnownOperation)`). */
+  signal?: AbortSignalLike | undefined;
+}
+
+/** Options of waiting for a high-level queued write to settle (`queued.applied(options)`). */
+export interface WriteAppliedWaitOptions extends WriteWaitOptions {
   /**
    * On high-level `Front` writes/waits, allow waiting while the run is stationary paused instead of immediately
    * rejecting with `'run-paused'` (still bounded by real-time `timeoutMs` and WS disconnect).
    */
   allowPausedWait?: boolean;
-  /** Aborts the wait (`WriteError('no-answer', ..., 'aborted', lastKnownOperation)`). */
-  signal?: AbortSignalLike | undefined;
 }
-
-/** Alias for `WriteWaitOptions` aligned with the v0.13 write-applied wait options contract. */
-export type WriteAppliedWaitOptions = WriteWaitOptions;
 
 /**
  * Stages 1+2 result of `client.variables.enqueue`: the server accepted the write and every target ECU has queued it

@@ -40,6 +40,7 @@ export type {
   FlatVariableWrites,
   Front,
   FrontClock,
+  FrontConnectionOptions,
   FrontControls,
   FrontQueuedOperation,
   FrontResult,

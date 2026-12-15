@@ -9,6 +9,7 @@ import {
   type VariableView,
 } from './front-types';
 import { sameOptionalRunTarget, type RunTarget } from './session';
+import { rethrowLater, type ErrorSink } from './values';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN, isAbortSignalLike } from './variables';
 
 const BIND_RANGE_OPTION_FIELDS = new Set(['signal', 'periodMs', 'commitOn', 'onInput']);
@@ -84,6 +85,7 @@ export function bindRangeControl(
   currentTarget: () => RunTarget | null,
   input: RangeInputLike,
   rawOptions?: BindRangeOptions,
+  onError: ErrorSink = rethrowLater,
 ): () => void {
   if (
     typeof input !== 'object' ||
@@ -130,18 +132,23 @@ export function bindRangeControl(
     lastInputSent = null;
   };
 
+  const isDomValueLocked = (): boolean =>
+    knobLocked ||
+    gestureTarget !== undefined ||
+    activePointerId !== null ||
+    heldSliderKeys.size > 0 ||
+    pendingCommitTarget !== undefined;
+
   const syncDomFromView = (view: VariableView): void => {
     if (unbound) return;
     input.min = view.min !== null ? String(view.min) : '';
     input.max = view.max !== null ? String(view.max) : '';
     input.step = view.step !== null ? String(view.step) : '';
     input.disabled = !view.can_write;
-    // Unlock knob when writing becomes blocked, but NEVER clear `gestureTarget` from subscribe!
-    if (!view.can_write) {
-      knobLocked = false;
-    }
+    // Never overwrite input.value while a pointer/key gesture or pending trailing `change` window
+    // is active — even if `!view.can_write` toggles transiently during a Run switch.
     if (
-      !knobLocked &&
+      !isDomValueLocked() &&
       typeof view.display_value === 'number' &&
       Number.isFinite(view.display_value)
     ) {
@@ -149,14 +156,24 @@ export function bindRangeControl(
     }
   };
 
+  const schedulePendingCommitExpiry = (): void => {
+    clearTimeout(pendingCommitTimer);
+    pendingCommitTimer = setTimeout(() => {
+      clearPendingCommit();
+      if (!unbound && !isDomValueLocked()) {
+        syncDomFromView(variable.get());
+      }
+    }, 0);
+    (pendingCommitTimer as { unref?: () => void }).unref?.();
+  };
+
   const endGesture = (): void => {
     knobLocked = false;
     gestureTarget = undefined;
-    syncDomFromView(variable.get());
     if (pendingCommitTarget !== undefined) {
-      clearTimeout(pendingCommitTimer);
-      pendingCommitTimer = setTimeout(clearPendingCommit, 0);
-      (pendingCommitTimer as { unref?: () => void }).unref?.();
+      schedulePendingCommitExpiry();
+    } else {
+      syncDomFromView(variable.get());
     }
   };
 
@@ -229,14 +246,29 @@ export function bindRangeControl(
 
   const onInput = (): void => {
     if (unbound) return;
-    const t = gestureTarget !== undefined ? gestureTarget : snapshotTarget();
     const val = input.valueAsNumber;
-    if (t === null || !Number.isFinite(val)) return;
+    if (!Number.isFinite(val)) return;
+    const t = gestureTarget !== undefined ? gestureTarget : snapshotTarget();
     clearTimeout(pendingCommitTimer);
     pendingCommitTimer = undefined;
     pendingCommitTarget = t;
     pendingCommitValue = val;
-    onInputCb?.(val);
+    if (gestureTarget === undefined) {
+      schedulePendingCommitExpiry();
+    }
+    if (t === null) return;
+    if (onInputCb) {
+      try {
+        onInputCb(val);
+      } catch (error) {
+        try {
+          onError(error);
+        } catch (sinkError) {
+          rethrowLater(sinkError);
+        }
+      }
+      if (unbound) return;
+    }
     if (commitOn === 'input') {
       variable.writeLatest(val, { target: t });
       lastInputSent = { target: t, value: val };
@@ -248,6 +280,9 @@ export function bindRangeControl(
     const val = input.valueAsNumber;
     if (!Number.isFinite(val)) {
       clearPendingCommit();
+      if (!unbound && !isDomValueLocked()) {
+        syncDomFromView(variable.get());
+      }
       return;
     }
     if (pendingCommitTarget !== undefined && Object.is(val, pendingCommitValue)) {
@@ -261,12 +296,18 @@ export function bindRangeControl(
       if (!alreadySent && t !== null) {
         variable.writeLatest(val, { target: t });
       }
+      if (!unbound && !isDomValueLocked()) {
+        syncDomFromView(variable.get());
+      }
       return;
     }
     clearPendingCommit();
     const t = gestureTarget !== undefined ? gestureTarget : snapshotTarget();
     if (t !== null) {
       variable.writeLatest(val, { target: t });
+    }
+    if (!unbound && !isDomValueLocked()) {
+      syncDomFromView(variable.get());
     }
   };
 
