@@ -14,6 +14,7 @@ from aiohttp import web
 from conftest import CONFIGS, Client, Gui
 from fake_runtime import DEFAULT_FEATURES, FakeLauncher, FakeRun, FakeRuntime, default_check_result
 
+from vehicle_sil_gui import step_coordinator as step_coord_mod
 from vehicle_sil_gui.contracts import StepAndReadErrorDetail, StepAndReadResponse
 from vehicle_sil_gui.server import GuiServer, Options
 from vehicle_sil_gui.step_coordinator_payload import build_write_outcomes
@@ -2895,6 +2896,752 @@ def test_step_and_read_sent_write_projected_as_unknown_not_queued() -> None:
             assert b3["staged_writes"]["Engine"]["engine.throttle"]["status"] == "queued"
 
             await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 pre-dispatch write interrupt, disconnect, deadline, and post-dispatch
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def _separate_tcp_client(env: _TcpGuiEnv) -> AsyncIterator[Client]:
+    """Opens an independent real TCP ClientSession so concurrent HTTP requests never share a socket."""
+    session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(force_close=True))
+    try:
+        yield Client(env.client.gui, session)
+    finally:
+        await session.close()
+
+
+@asynccontextmanager
+async def _stage3_race_gate(
+    env: _TcpGuiEnv,
+) -> AsyncIterator[tuple[asyncio.Event, asyncio.Event]]:
+    """Pauses Stage 3 right before `_race_bounded` spawns the `Variables.write` child task."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    orig_race = step_coord_mod._race_bounded
+
+    async def _gated_race(coro, *, timeout_s: float, events: tuple[asyncio.Event, ...]):
+        step = env.server.runs.step_coord.active_step
+        if step is not None and step.stage == "write" and not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await orig_race(coro, timeout_s=timeout_s, events=events)
+
+    step_coord_mod._race_bounded = _gated_race  # type: ignore[assignment]
+    try:
+        yield entered, release
+    finally:
+        release.set()
+        step_coord_mod._race_bounded = orig_race  # type: ignore[assignment]
+
+
+async def _recording_write_count(env: _TcpGuiEnv) -> int:
+    st, body = await env.client.get("api/recording")
+    assert st == 200, (st, body)
+    return int(body["recording"]["writes"])
+
+
+def _spy_recording_wrote(run: Any) -> list[int]:
+    """Records every `seq` passed to `run.recording.wrote(...)` without changing its behavior."""
+    calls: list[int] = []
+    orig_wrote = run.recording.wrote
+
+    def _wrapped(seq: int, writes: list[tuple[str, str, object]], operation: dict | None) -> None:
+        calls.append(seq)
+        orig_wrote(seq, writes, operation)
+
+    run.recording.wrote = _wrapped
+    return calls
+
+
+def _step_commands(fake_run: FakeRun) -> list[dict[str, Any]]:
+    return [c for c in fake_run.time_commands if c.get("command") in ("step", "run_until")]
+
+
+def test_stage3_create_task_window_interrupts_block_write_and_report_unmutated() -> None:
+    """Pause/stop/forceStop/shutdown in Stage 3 create_task FIFO window never dispatch source.write and keep mutated=False."""
+
+    async def scenario() -> None:
+        cases = [
+            ("pause", False),
+            ("pause", True),
+            ("stop", False),
+            ("stop", True),
+            ("forceStop", False),
+            ("forceStop", True),
+            ("shutdown", False),
+            ("run-replaced", False),
+        ]
+        for kind, with_read in cases:
+            sources: list[_RegressionSource] = []
+            async with _tcp_gui(sources=sources) as env:
+                async with _separate_tcp_client(env) as peer_client:
+                    run_id, inst, fake_run, src = await _setup_run(
+                        env, sources, paused_at_ms=0, holding=False, time_epoch=1
+                    )
+                    run = env.server.runs.current
+                    assert run is not None
+                    recorded_seqs = _spy_recording_wrote(run)
+                    body: dict[str, Any] = {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 25}},
+                    }
+                    if with_read:
+                        body["read"] = {"rpm": "Engine.engine.speed"}
+
+                    async with _stage3_race_gate(env) as (entered, release):
+                        req = asyncio.create_task(
+                            env.client.post(f"api/runs/{run_id}/step-and-read", body)
+                        )
+                        await asyncio.wait_for(entered.wait(), timeout=2.0)
+                        assert src.write_calls == []
+                        assert _step_commands(fake_run) == []
+
+                        if kind == "pause":
+                            st_int, b_int = await peer_client.post(
+                                "api/time", {"run_id": run_id, "instance": inst, "command": "pause"}
+                            )
+                            assert st_int == 200, (kind, with_read, st_int, b_int)
+                        elif kind == "stop":
+                            st_int, b_int = await peer_client.post(
+                                "api/stop-session", {"run_id": run_id, "instance": inst, "force": False}
+                            )
+                            assert st_int == 200, (kind, with_read, st_int, b_int)
+                        elif kind == "forceStop":
+                            st_int, b_int = await peer_client.post(
+                                "api/stop-session", {"run_id": run_id, "instance": inst, "force": True}
+                            )
+                            assert st_int == 200, (kind, with_read, st_int, b_int)
+                        elif kind == "run-replaced":
+                            env.server.runs.current = None
+                        else:
+                            env.server.runs._closing = True
+                            env.server.runs.step_coord.on_shutdown()
+
+                        assert src.write_calls == []
+                        release.set()
+                        st, resp = await req
+
+                    if kind == "run-replaced":
+                        env.server.runs.current = run
+                    detail = resp["error"]["detail"]
+                    StepAndReadErrorDetail.model_validate(detail)
+                    if kind == "shutdown":
+                        assert st == 503 and resp["error"]["code"] == "shutting-down", (kind, st, resp)
+                    elif kind == "run-replaced":
+                        assert st == 409 and resp["error"]["code"] == "not-running", (kind, st, resp)
+                    else:
+                        expected_reason = "pause-interrupted" if kind == "pause" else "stop-requested"
+                        assert st == 409 and resp["error"]["code"] == "interrupted", (kind, with_read, st, resp)
+                        assert detail["reason"] == expected_reason, (kind, with_read, detail)
+                    assert detail["mutated"] is False, (kind, with_read, detail)
+                    assert detail["operation"] is None, (kind, with_read, detail)
+                    assert detail["phase"] == "write", (kind, with_read, detail)
+                    assert src.write_calls == [], (kind, with_read, src.write_calls)
+                    assert _step_commands(fake_run) == [], (kind, with_read, fake_run.time_commands)
+                    assert recorded_seqs == [] and run.recording._open == {}
+                    assert env.server.runs.step_coord.active_step is None
+                    assert not run.variables._writing.locked()
+                    assert not run.variables._write_slots.locked()
+                    if kind != "shutdown":
+                        assert await _recording_write_count(env) == 0
+                    await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_stage3_writing_lock_wait_interrupts_block_write_and_report_unmutated() -> None:
+    """Pause/stop/forceStop while waiting on `_writing.acquire()` (held or same-tick release) never dispatch write."""
+
+    async def scenario() -> None:
+        cases = [
+            ("pause", False),
+            ("stop-held", False),
+            ("forceStop-held", False),
+            ("stop-same-tick-release", True),
+            ("forceStop-same-tick-release", True),
+        ]
+        for kind, same_tick_release in cases:
+            sources: list[_RegressionSource] = []
+            async with _tcp_gui(sources=sources) as env:
+                async with _separate_tcp_client(env) as peer_client:
+                    run_id, inst, fake_run, src = await _setup_run(
+                        env, sources, paused_at_ms=0, holding=False, time_epoch=1
+                    )
+                    run = env.server.runs.current
+                    assert run is not None
+                    recorded_seqs = _spy_recording_wrote(run)
+                    await run.variables._writing.acquire()
+                    lock_held = True
+                    try:
+                        req = asyncio.create_task(
+                            env.client.post(
+                                f"api/runs/{run_id}/step-and-read",
+                                {
+                                    "instance": inst,
+                                    "step_ms": 10,
+                                    "writes": {"Engine": {"engine.throttle": 35}},
+                                },
+                            )
+                        )
+                        await _wait_for(
+                            lambda: env.server.runs.step_coord.active_step is not None
+                            and env.server.runs.step_coord.active_step.stage == "write"
+                            and run.variables._write_slots._value < run.variables.limits.writes_waiting
+                        )
+                        assert src.write_calls == []
+
+                        if kind == "pause":
+                            st_int, b_int = await peer_client.post(
+                                "api/time", {"run_id": run_id, "instance": inst, "command": "pause"}
+                            )
+                            assert st_int == 200, (kind, st_int, b_int)
+                            assert src.write_calls == []
+                            run.variables._writing.release()
+                            lock_held = False
+                        elif not same_tick_release:
+                            force = kind.startswith("forceStop")
+                            st_int, b_int = await peer_client.post(
+                                "api/stop-session", {"run_id": run_id, "instance": inst, "force": force}
+                            )
+                            assert st_int == 200, (kind, st_int, b_int)
+                        else:
+                            # Release _writing right ahead of stop_event.set() in the exact same event-loop turn so
+                            # the Variables.write task is queued ahead of stop_event's waiter on the ready queue.
+                            force = kind.startswith("forceStop")
+                            coord = env.server.runs.step_coord
+                            orig_on_stop = coord.on_stop_requested
+
+                            def _release_same_tick(rid: str, *, force: bool = False) -> None:
+                                nonlocal lock_held
+                                if lock_held:
+                                    run.variables._writing.release()
+                                    lock_held = False
+                                orig_on_stop(rid, force=force)
+
+                            coord.on_stop_requested = _release_same_tick  # type: ignore[method-assign]
+                            try:
+                                st_int, b_int = await peer_client.post(
+                                    "api/stop-session", {"run_id": run_id, "instance": inst, "force": force}
+                                )
+                                assert st_int == 200, (kind, st_int, b_int)
+                            finally:
+                                coord.on_stop_requested = orig_on_stop  # type: ignore[method-assign]
+
+                        st, resp = await req
+                    finally:
+                        if lock_held:
+                            run.variables._writing.release()
+
+                    detail = resp["error"]["detail"]
+                    StepAndReadErrorDetail.model_validate(detail)
+                    expected_reason = "pause-interrupted" if kind == "pause" else "stop-requested"
+                    assert st == 409 and resp["error"]["code"] == "interrupted", (kind, st, resp)
+                    assert detail["reason"] == expected_reason, (kind, detail)
+                    assert detail["mutated"] is False, (kind, detail)
+                    assert detail["operation"] is None, (kind, detail)
+                    assert detail["phase"] == "write", (kind, detail)
+                    assert src.write_calls == [], (kind, src.write_calls)
+                    assert _step_commands(fake_run) == [], (kind, fake_run.time_commands)
+                    assert recorded_seqs == [] and run.recording._open == {}
+                    assert await _recording_write_count(env) == 0
+                    assert env.server.runs.step_coord.active_step is None
+                    assert not run.variables._writing.locked()
+                    assert not run.variables._write_slots.locked()
+                    await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_stage3_pre_dispatch_real_tcp_disconnect_blocks_write_and_releases_slot() -> None:
+    """Real TCP close (handler_cancellation=False) in create_task window or _writing wait never dispatches write."""
+
+    async def scenario() -> None:
+        # 1. Disconnect during Stage 3 create_task window (both read=False and read=True)
+        for with_read in (False, True):
+            sources: list[_RegressionSource] = []
+            async with _tcp_gui(sources=sources) as env:
+                run_id, inst, fake_run, src = await _setup_run(
+                    env, sources, paused_at_ms=0, holding=False, time_epoch=1
+                )
+                run = env.server.runs.current
+                assert run is not None
+                recorded_seqs = _spy_recording_wrote(run)
+                body: dict[str, Any] = {
+                    "instance": inst,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 40}},
+                }
+                if with_read:
+                    body["read"] = {"rpm": "Engine.engine.speed"}
+
+                async with _stage3_race_gate(env) as (entered, release):
+                    _reader, writer, conns = await _open_raw_step_post(env, run_id, body)
+                    await asyncio.wait_for(entered.wait(), timeout=2.0)
+                    assert src.write_calls == []
+                    await _close_raw_and_wait_server_detect(writer, conns)
+                    release.set()
+
+                await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
+                assert src.write_calls == [], (with_read, src.write_calls)
+                assert fake_run.time_commands == []
+                assert recorded_seqs == [] and run.recording._open == {}
+                assert await _recording_write_count(env) == 0
+                assert not run.variables._writing.locked()
+                assert not run.variables._write_slots.locked()
+                await fake_run.finish()
+
+        # 2. Disconnect while parked on _writing.acquire() (zero monkeypatching)
+        sources2: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources2) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources2, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            run = env.server.runs.current
+            assert run is not None
+            recorded_seqs2 = _spy_recording_wrote(run)
+            await run.variables._writing.acquire()
+            try:
+                _reader, writer, conns = await _open_raw_step_post(
+                    env,
+                    run_id,
+                    {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 42}}},
+                )
+                await _wait_for(
+                    lambda: env.server.runs.step_coord.active_step is not None
+                    and env.server.runs.step_coord.active_step.stage == "write"
+                    and run.variables._write_slots._value < run.variables.limits.writes_waiting
+                )
+                assert src.write_calls == []
+                await _close_raw_and_wait_server_detect(writer, conns)
+            finally:
+                run.variables._writing.release()
+
+            await _wait_for(lambda: env.server.runs.step_coord.active_step is None)
+            assert src.write_calls == []
+            assert fake_run.time_commands == []
+            assert recorded_seqs2 == [] and run.recording._open == {}
+            assert await _recording_write_count(env) == 0
+            assert not run.variables._writing.locked()
+            assert not run.variables._write_slots.locked()
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_stage3_pre_dispatch_deadline_expiry_blocks_write_and_reports_unmutated() -> None:
+    """Deadline expiry during create_task delay or _writing wait returns 504 step-timeout with mutated=False and 0 writes."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            run = env.server.runs.current
+            assert run is not None
+            recorded_seqs = _spy_recording_wrote(run)
+            loop = asyncio.get_running_loop()
+
+            # 1. create_task scheduling delay past step.deadline (rem was still positive when passed to _race_bounded)
+            async with _stage3_race_gate(env) as (entered, release):
+                req1 = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {
+                            "instance": inst,
+                            "step_ms": 10,
+                            "writes": {"Engine": {"engine.throttle": 12}},
+                            "timeout_ms": 5000,
+                        },
+                    )
+                )
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+                active = env.server.runs.step_coord.active_step
+                assert active is not None
+                active.deadline = loop.time() - 0.01
+                release.set()
+                c1, b1 = await req1
+
+            StepAndReadErrorDetail.model_validate(b1["error"]["detail"])
+            assert c1 == 504 and b1["error"]["code"] == "step-timeout", (c1, b1)
+            assert b1["error"]["detail"]["mutated"] is False
+            assert b1["error"]["detail"]["operation"] is None
+            assert b1["error"]["detail"]["phase"] == "write"
+            assert src.write_calls == []
+            assert fake_run.time_commands == []
+            assert recorded_seqs == [] and run.recording._open == {}
+            assert await _recording_write_count(env) == 0
+            assert env.server.runs.step_coord.active_step is None
+            assert not run.variables._writing.locked()
+            assert not run.variables._write_slots.locked()
+
+            # 2. _writing held until step timeout expires (zero monkeypatching)
+            await run.variables._writing.acquire()
+            try:
+                c2, b2 = await env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 13}},
+                        "timeout_ms": 60,
+                    },
+                )
+            finally:
+                run.variables._writing.release()
+
+            StepAndReadErrorDetail.model_validate(b2["error"]["detail"])
+            assert c2 == 504 and b2["error"]["code"] == "step-timeout", (c2, b2)
+            assert b2["error"]["detail"]["mutated"] is False
+            assert b2["error"]["detail"]["operation"] is None
+            assert b2["error"]["detail"]["phase"] == "write"
+            assert src.write_calls == []
+            assert fake_run.time_commands == []
+            assert recorded_seqs == [] and run.recording._open == {}
+            assert await _recording_write_count(env) == 0
+            assert env.server.runs.step_coord.active_step is None
+            assert not run.variables._writing.locked()
+            assert not run.variables._write_slots.locked()
+
+            # 3. _writing released right after step.deadline expires (before_dispatch catches expiry before source.write)
+            await run.variables._writing.acquire()
+            try:
+                req3 = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {
+                            "instance": inst,
+                            "step_ms": 10,
+                            "writes": {"Engine": {"engine.throttle": 14}},
+                            "timeout_ms": 5000,
+                        },
+                    )
+                )
+                await _wait_for(
+                    lambda: env.server.runs.step_coord.active_step is not None
+                    and env.server.runs.step_coord.active_step.stage == "write"
+                    and run.variables._write_slots._value < run.variables.limits.writes_waiting
+                )
+                active3 = env.server.runs.step_coord.active_step
+                assert active3 is not None
+                active3.deadline = loop.time() - 0.01
+            finally:
+                run.variables._writing.release()
+            c3, b3 = await req3
+
+            StepAndReadErrorDetail.model_validate(b3["error"]["detail"])
+            assert c3 == 504 and b3["error"]["code"] == "step-timeout", (c3, b3)
+            assert b3["error"]["detail"]["mutated"] is False
+            assert b3["error"]["detail"]["operation"] is None
+            assert b3["error"]["detail"]["phase"] == "write"
+            assert src.write_calls == []
+            assert fake_run.time_commands == []
+            assert recorded_seqs == [] and run.recording._open == {}
+            assert await _recording_write_count(env) == 0
+            assert env.server.runs.step_coord.active_step is None
+            assert not run.variables._writing.locked()
+            assert not run.variables._write_slots.locked()
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_stage3_post_dispatch_interrupts_preserve_mutated_true_and_single_recording() -> None:
+    """Interrupts after source.write starts (seq unknown or during wait_queued) preserve mutated=True and 1 recording."""
+
+    async def scenario() -> None:
+        # 1. In-flight source.write (seq unknown) interrupted by stop
+        sources1: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources1) as env:
+            async with _separate_tcp_client(env) as peer_client:
+                run_id, inst, fake_run, src = await _setup_run(
+                    env, sources1, paused_at_ms=0, holding=False, time_epoch=1
+                )
+                run = env.server.runs.current
+                assert run is not None
+                recorded_seqs1 = _spy_recording_wrote(run)
+                src.write_entered = asyncio.Event()
+                src.write_gate = asyncio.Event()
+                req = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 50}}},
+                    )
+                )
+                await asyncio.wait_for(src.write_entered.wait(), timeout=2.0)
+                st_stop, _ = await peer_client.post(
+                    "api/stop-session", {"run_id": run_id, "instance": inst, "force": False}
+                )
+                assert st_stop == 200
+                c1, b1 = await req
+                src.write_gate.set()
+
+                StepAndReadErrorDetail.model_validate(b1["error"]["detail"])
+                assert c1 == 409 and b1["error"]["code"] == "interrupted", (c1, b1)
+                assert b1["error"]["detail"]["reason"] == "stop-requested"
+                assert b1["error"]["detail"]["mutated"] is True
+                assert b1["error"]["detail"]["operation"] is None
+                assert b1["error"]["detail"]["phase"] == "write"
+                assert len(src.write_calls) == 1
+                assert recorded_seqs1 == []
+                assert fake_run.time_commands == []
+                assert env.server.runs.step_coord.active_step is None
+                assert not run.variables._writing.locked()
+                assert not run.variables._write_slots.locked()
+                await fake_run.finish()
+
+        # 2. In-flight source.write (seq unknown) interrupted by timeout
+        sources2: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources2) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources2, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            run = env.server.runs.current
+            assert run is not None
+            recorded_seqs2 = _spy_recording_wrote(run)
+            src.write_entered = asyncio.Event()
+            src.write_gate = asyncio.Event()
+            req = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 51}},
+                        "timeout_ms": 80,
+                    },
+                )
+            )
+            await asyncio.wait_for(src.write_entered.wait(), timeout=2.0)
+            c2, b2 = await req
+            src.write_gate.set()
+
+            StepAndReadErrorDetail.model_validate(b2["error"]["detail"])
+            assert c2 == 504 and b2["error"]["code"] == "step-timeout", (c2, b2)
+            assert b2["error"]["detail"]["mutated"] is True
+            assert b2["error"]["detail"]["operation"] is None
+            assert b2["error"]["detail"]["phase"] == "write"
+            assert len(src.write_calls) == 1
+            assert recorded_seqs2 == []
+            assert fake_run.time_commands == []
+            assert env.server.runs.step_coord.active_step is None
+            assert not run.variables._writing.locked()
+            assert not run.variables._write_slots.locked()
+            await fake_run.finish()
+
+        # 3. Known seq during wait_queued interrupted by stop -> mutated=True, seq=1, 1 recording, 0 time commands
+        sources3: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources3) as env:
+            async with _separate_tcp_client(env) as peer_client:
+                run_id, inst, fake_run, src = await _setup_run(
+                    env, sources3, paused_at_ms=0, holding=False, time_epoch=1
+                )
+                run = env.server.runs.current
+                assert run is not None
+                recorded_seqs3 = _spy_recording_wrote(run)
+                src.wait_queued_entered = asyncio.Event()
+                src.wait_queued_gate = asyncio.Event()
+                req = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 52}}},
+                    )
+                )
+                await asyncio.wait_for(src.wait_queued_entered.wait(), timeout=2.0)
+                st_stop, _ = await peer_client.post(
+                    "api/stop-session", {"run_id": run_id, "instance": inst, "force": False}
+                )
+                assert st_stop == 200
+                c3, b3 = await req
+                src.wait_queued_gate.set()
+
+                StepAndReadErrorDetail.model_validate(b3["error"]["detail"])
+                assert c3 == 409 and b3["error"]["code"] == "interrupted", (c3, b3)
+                assert b3["error"]["detail"]["reason"] == "stop-requested"
+                assert b3["error"]["detail"]["mutated"] is True
+                assert b3["error"]["detail"]["operation"]["seq"] == 1
+                assert b3["error"]["detail"]["phase"] == "write"
+                assert len(src.write_calls) == 1
+                assert fake_run.time_commands == []
+                assert recorded_seqs3 == [1]
+                assert 1 in run.recording._open
+                assert src.sink is not None
+                src.sink.on_operations([OperationInfo(1, True, [TargetInfo("Engine", "applied", 0)])])
+                assert await _recording_write_count(env) == 1
+                assert env.server.runs.step_coord.active_step is None
+                assert not run.variables._writing.locked()
+                assert not run.variables._write_slots.locked()
+                await fake_run.finish()
+
+        # 4. Known seq during wait_queued interrupted by timeout -> mutated=True, seq=1, 1 recording, 0 time commands
+        sources4: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources4) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources4, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            run = env.server.runs.current
+            assert run is not None
+            recorded_seqs4 = _spy_recording_wrote(run)
+            src.wait_queued_entered = asyncio.Event()
+            src.wait_queued_gate = asyncio.Event()
+            req = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 53}},
+                        "timeout_ms": 80,
+                    },
+                )
+            )
+            await asyncio.wait_for(src.wait_queued_entered.wait(), timeout=2.0)
+            c4, b4 = await req
+            src.wait_queued_gate.set()
+
+            StepAndReadErrorDetail.model_validate(b4["error"]["detail"])
+            assert c4 == 504 and b4["error"]["code"] == "step-timeout", (c4, b4)
+            assert b4["error"]["detail"]["mutated"] is True
+            assert b4["error"]["detail"]["operation"]["seq"] == 1
+            assert b4["error"]["detail"]["phase"] == "write"
+            assert len(src.write_calls) == 1
+            assert fake_run.time_commands == []
+            assert recorded_seqs4 == [1]
+            assert 1 in run.recording._open
+            assert src.sink is not None
+            src.sink.on_operations([OperationInfo(1, True, [TargetInfo("Engine", "applied", 0)])])
+            assert await _recording_write_count(env) == 1
+            assert env.server.runs.step_coord.active_step is None
+            assert not run.variables._writing.locked()
+            assert not run.variables._write_slots.locked()
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_stage3_pre_dispatch_interrupt_recovery_and_bidirectional_write_exclusion() -> None:
+    """After a pre-dispatch interrupt, subsequent step-and-read and normal write succeed with mutual exclusion intact."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            async with _separate_tcp_client(env) as peer_client:
+                run_id, inst, fake_run, src = await _setup_run(
+                    env, sources, paused_at_ms=0, holding=False, time_epoch=1
+                )
+                run = env.server.runs.current
+                assert run is not None
+                recorded_seqs = _spy_recording_wrote(run)
+
+                # 1. Pre-dispatch pause interrupt during _writing wait
+                await run.variables._writing.acquire()
+                try:
+                    req_int = asyncio.create_task(
+                        env.client.post(
+                            f"api/runs/{run_id}/step-and-read",
+                            {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 10}}},
+                        )
+                    )
+                    await _wait_for(
+                        lambda: env.server.runs.step_coord.active_step is not None
+                        and env.server.runs.step_coord.active_step.stage == "write"
+                        and run.variables._write_slots._value < run.variables.limits.writes_waiting
+                    )
+                    st_p, _ = await peer_client.post(
+                        "api/time", {"run_id": run_id, "instance": inst, "command": "pause"}
+                    )
+                    assert st_p == 200
+                finally:
+                    run.variables._writing.release()
+                c_int, b_int = await req_int
+                assert c_int == 409 and b_int["error"]["detail"]["mutated"] is False
+                assert src.write_calls == []
+                assert recorded_seqs == [] and run.recording._open == {}
+
+                # 2. Follow-up step-and-read succeeds cleanly (and rejects concurrent normal write with 409 step-in-progress)
+                fake_run.time_commands.clear()
+                src.snapshot_entered = asyncio.Event()
+                src.snapshot_gate = asyncio.Event()
+                req_ok = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {
+                            "instance": inst,
+                            "step_ms": 10,
+                            "writes": {"Engine": {"engine.throttle": 25}},
+                            "read": {"rpm": "Engine.engine.speed"},
+                        },
+                    )
+                )
+                await asyncio.wait_for(src.snapshot_entered.wait(), timeout=2.0)
+                c_excl1, b_excl1 = await peer_client.post(
+                    "api/write",
+                    {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 99}}},
+                )
+                assert c_excl1 == 409 and b_excl1["error"]["code"] == "step-in-progress", (c_excl1, b_excl1)
+                src.snapshot_gate.set()
+                src.snapshot_entered = None
+                src.snapshot_gate = None
+
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                cmd = fake_run.time_commands[0]
+                src.operations[1] = OperationInfo(
+                    seq=1,
+                    done=True,
+                    targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=10 * MS)],
+                )
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=cmd["id"],
+                    accepted=True,
+                    ms=10,
+                    at_ms=10,
+                    time_epoch=2,
+                )
+                src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=2)
+                src.samples["Engine"] = ListSample("e1", 10 * MS, 2, [25.0, 950.0])
+                _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+                c_ok, b_ok = await req_ok
+                assert c_ok == 200, (c_ok, b_ok)
+                StepAndReadResponse.model_validate(b_ok)
+                assert b_ok["time"]["to_ns"] == 10 * MS
+                assert len(src.write_calls) == 1
+                assert recorded_seqs == [1]
+                assert await _recording_write_count(env) == 1
+
+                # 3. Follow-up normal POST /api/write succeeds and blocks concurrent step-and-read (409 write-in-progress)
+                src.write_entered = asyncio.Event()
+                src.write_gate = asyncio.Event()
+                req_w = asyncio.create_task(
+                    env.client.post(
+                        "api/write",
+                        {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 30}}},
+                    )
+                )
+                await asyncio.wait_for(src.write_entered.wait(), timeout=2.0)
+                c_excl2, b_excl2 = await peer_client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10},
+                )
+                assert c_excl2 == 409 and b_excl2["error"]["code"] == "write-in-progress", (c_excl2, b_excl2)
+                assert b_excl2["error"]["detail"]["mutated"] is False
+                src.write_gate.set()
+                c_w, b_w = await req_w
+                assert c_w == 200 and b_w["operation"] == 2, (c_w, b_w)
+                assert recorded_seqs == [1, 2]
+                assert src.sink is not None
+                src.sink.on_operations([OperationInfo(2, True, [TargetInfo("Engine", "applied", 10 * MS)])])
+                assert await _recording_write_count(env) == 2
+
+                await fake_run.finish()
 
     asyncio.run(scenario())
 

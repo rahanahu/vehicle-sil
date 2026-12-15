@@ -1550,10 +1550,14 @@ class Variables:
         )
 
     async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
-                    *, on_wrote: Callable[[int], None] | None = None, timeout_s: float | None = None) -> int:
+                    *, on_wrote: Callable[[int], None] | None = None,
+                    before_dispatch: Callable[[], None] | None = None,
+                    timeout_s: float | None = None) -> int:
         """Gives the source the write and waits until every target has left `sent` (`wait_queued`); returns the
         operation's number. `source.write` runs one at a time in the order asked so operation numbers follow FIFO
-        arrival order; `wait_queued` runs outside `_writing` so one slow or hung ECU never blocks other ECUs."""
+        arrival order; `wait_queued` runs outside `_writing` so one slow or hung ECU never blocks other ECUs.
+        When `before_dispatch` is given, it runs synchronously right before `source.write` while `_writing` is held;
+        if it raises, `source.write` is not called and both locks are released."""
         if self._write_slots.locked():
             raise Rejected(503, "write-busy", f"{self.limits.writes_waiting} writes are already waiting for the "
                                               "control server: wait for their answers, then write again")
@@ -1576,6 +1580,8 @@ class Variables:
                 if remaining <= 0:
                     raise Rejected(503, "write-busy", f"an earlier write has waited for the control server for more "
                                                       f"than {timeout:g} s: this one was not sent")
+                if before_dispatch is not None:
+                    before_dispatch()
                 try:
                     seq = await source.write(writes, at_ns, late, remaining)
                 except SourceError as e:

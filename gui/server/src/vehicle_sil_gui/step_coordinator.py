@@ -727,13 +727,30 @@ class StepCoordinator:
         late: str,
         timeout_ms: int,
     ) -> None:
-        rem = step.deadline - asyncio.get_running_loop().time()
+        loop = asyncio.get_running_loop()
+        rem = step.deadline - loop.time()
         if rem <= 0:
             self._fail_op(run, step, 504, "step-timeout",
                           f"step-and-read timed out after {timeout_ms} ms before submitting writes",
                           phase="write", mutated=False)
         step.stage = "write"
-        step.mutated = True
+
+        def _before_dispatch() -> None:
+            self._check_pre_step_interrupt(run, step, phase="write")
+            if (
+                self._host.current is not run
+                or run.session.state != "running"
+                or not run.session.launcher_running
+                or not run.handle.can_send()
+                or self._is_stopping_or_ended(run)
+            ):
+                self._fail_op(run, step, 409, "not-running", f"run {run.session.id!r} is no longer running",
+                              phase="write", mutated=False)
+            if step.deadline - loop.time() <= 0:
+                self._fail_op(run, step, 504, "step-timeout",
+                              f"step-and-read timed out after {timeout_ms} ms before submitting writes",
+                              phase="write", mutated=False)
+            step.mutated = True
 
         def _on_wrote(seq: int) -> None:
             step.operation_seq = seq
@@ -742,23 +759,36 @@ class StepCoordinator:
         assert step.stop_event is not None and step.shutdown_event is not None
         try:
             outcome, seq = await _race_bounded(
-                run.variables.write(parsed_writes, at_ns, late, on_wrote=_on_wrote, timeout_s=rem),
+                run.variables.write(
+                    parsed_writes,
+                    at_ns,
+                    late,
+                    on_wrote=_on_wrote,
+                    before_dispatch=_before_dispatch,
+                    timeout_s=rem,
+                ),
                 timeout_s=rem,
                 events=(step.stop_event, step.shutdown_event),
             )
         except Rejected as exc:
+            if not step.mutated and exc.code in ("write-busy", "variables-not-ready"):
+                self._check_pre_step_interrupt(run, step, phase="write")
+                if exc.code == "write-busy" and step.deadline - loop.time() <= 0:
+                    self._fail_op(run, step, 504, "step-timeout",
+                                  f"step-and-read timed out after {timeout_ms} ms before submitting writes",
+                                  phase="write", mutated=False)
             mutated = (step.operation_seq is not None) or (exc.code not in _PRE_REGISTRATION_REFUSAL_CODES)
             step.mutated = mutated
             self._fail_op(run, step, exc.status, exc.code, str(exc), phase="write", mutated=mutated)
         if outcome == "timeout":
             self._fail_op(run, step, 504, "step-timeout",
                           f"step-and-read timed out after {timeout_ms} ms while waiting for writes to queue",
-                          phase="write")
+                          phase="write", mutated=step.mutated)
         if outcome == "interrupted":
             self._check_pre_step_interrupt(run, step, phase="write")
             self._fail_op(run, step, 503 if self._host.closing else 409,
                           "shutting-down" if self._host.closing else "interrupted",
-                          "step-and-read interrupted while submitting writes", phase="write")
+                          "step-and-read interrupted while submitting writes", phase="write", mutated=step.mutated)
         step.operation_seq = seq
 
     async def _run_stage_step_and_wait(
