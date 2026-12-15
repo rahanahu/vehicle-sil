@@ -362,14 +362,30 @@ export class SessionFeed implements ClientSession {
         break;
       }
     }
-    // Make the requests to the connection before notifying subscribers. Set the stop flag before disconnecting (so a
-    // connect() called from within the disconnect notification does not connect)
+    // Make the requests to the connection before notifying subscribers. Set the stop flag and stage
+    // rejected/incompatible values (without notifying yet) before disconnecting so:
+    // - a connect() called from within the disconnect notification does not connect,
+    // - connection.close() still happens before rejected/incompatible subscribers run, and
+    // - subscribers notified synchronously by connection.close() (such as waitForSync and
+    //   front.status) already observe rejected/incompatible instead of a transient 'offline' link.
+    const prevStopped = this.stoppedFlag;
+    const prevRejected = this.rejectedValue.get();
+    const prevIncompatible = this.incompatibleValue.get();
+    let notifyRejected: (() => void) | undefined;
+    let notifyIncompatible: (() => void) | undefined;
     if (stop === 'unauthorized' || stop === 'incompatible') {
       this.stoppedFlag = true;
+      if (stop === 'unauthorized') notifyRejected = this.rejectedValue.setDeferred(true);
+      if (incompatible !== null)
+        notifyIncompatible = this.incompatibleValue.setDeferred(incompatible);
       this.connection.close();
     }
     if (!currentOrigin()) {
-      if (stop === 'unauthorized' || stop === 'incompatible') this.stoppedFlag = false;
+      if (stop === 'unauthorized' || stop === 'incompatible') {
+        this.stoppedFlag = prevStopped;
+        if (notifyRejected) this.rejectedValue.setDeferred(prevRejected);
+        if (notifyIncompatible) this.incompatibleValue.setDeferred(prevIncompatible);
+      }
       return;
     }
     if (stop === 'lost') this.connection.restart();
@@ -379,8 +395,8 @@ export class SessionFeed implements ClientSession {
     });
     if (!currentOrigin()) return;
     if (stop === 'lost' || stop === 'incompatible') this.setSyncedDeferred(false)();
-    if (stop === 'unauthorized') this.rejectedValue.set(true);
-    if (incompatible !== null) this.incompatibleValue.set(incompatible);
+    notifyRejected?.();
+    notifyIncompatible?.();
   }
 
   private apply(

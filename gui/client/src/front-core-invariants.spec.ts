@@ -2058,5 +2058,254 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         expect(ctx.getTimeSends()).toBe(0);
       }
     });
+
+    it('B-R5-1: two-batch hello(Run B) unsynced followed by unauthorized / incompatible rejects all 4 ops with rejected / incompatible (not session-changed), while plain offline drop still rejects session-changed', async () => {
+      const rpmVars = () =>
+        makeVariablesSummary([
+          { name: 'Engine', connected: true, variables: [makeVarDef('rpm', { unit: 'rpm' })] },
+        ]);
+
+      async function setupTwoBatchRunSwitch() {
+        const fake = new FakeWebSockets();
+        const http = new FakeHttp();
+        let opSends = 0;
+        const transport: HttpTransport = (req, done) => {
+          if (
+            req.path === 'api/stop-session' ||
+            req.path === 'api/time' ||
+            req.path === 'api/write'
+          ) {
+            opSends += 1;
+          }
+          http.transport(req, done);
+        };
+        const connectP = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          http: transport,
+          socket: fake.factory,
+          answerTimeoutMs: ANSWER_MS,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        http.expectOne('api/app').flush(app());
+        const front = await connectP;
+        const oldSocket = fake.last();
+        oldSocket.open();
+        oldSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: { ...summary({ launcher_state: stateEvent(1) }, '1'), variables: rpmVars() },
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+        );
+        oldSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+        expect(front.status.get().link).toBe('online');
+        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
+
+        // Drop WS #1 and open reconnect WS #2 (link === 'connecting', target still Run A)
+        oldSocket.close(1006, 'drop');
+        await vi.advanceTimersByTimeAsync(500);
+        const newSocket = fake.last();
+        expect(newSocket).not.toBe(oldSocket);
+        newSocket.open();
+        expect(front.status.get().link).toBe('connecting');
+        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
+
+        // Queue all 4 ops while connecting on Run A
+        const stopP = front.run.stop().catch((e: unknown) => e);
+        const forceP = front.run.forceStop().catch((e: unknown) => e);
+        const pauseP = front.time.pause().catch((e: unknown) => e);
+        const writeP = front
+          .variable('Engine.rpm')
+          .enqueue(500)
+          .catch((e: unknown) => e);
+        expect(opSends).toBe(0);
+
+        // Batch 1: hello(Run B) without synced -> still connecting, target is now Run B
+        newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: { ...summary({ launcher_state: stateEvent(1) }, '2'), variables: rpmVars() },
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+        expect(front.status.get().link).toBe('connecting');
+        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '2' });
+        expect(opSends).toBe(0);
+
+        return {
+          front,
+          http,
+          newSocket,
+          promises: { stopP, forceP, pauseP, writeP },
+          getOpSends: () => opSends,
+        };
+      }
+
+      // 1) Batch 2: error: unauthorized -> all 4 reject code: 'rejected', outcome: 'refused', 0 HTTP sends
+      {
+        const ctx = await setupTwoBatchRunSwitch();
+        ctx.newSocket.send({
+          type: 'error',
+          run_id: null,
+          code: 'unauthorized',
+          message: 'bad token',
+          detail: null,
+        });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+        expect(await ctx.promises.stopP).toMatchObject({ code: 'rejected', outcome: 'refused' });
+        expect(await ctx.promises.forceP).toMatchObject({ code: 'rejected', outcome: 'refused' });
+        expect(await ctx.promises.pauseP).toMatchObject({ code: 'rejected', outcome: 'refused' });
+        expect(await ctx.promises.writeP).toMatchObject({ code: 'rejected', outcome: 'refused' });
+        expect(ctx.getOpSends()).toBe(0);
+        ctx.http.expectNone('api/stop-session');
+        ctx.http.expectNone('api/time');
+        ctx.http.expectNone('api/write');
+        ctx.front.close();
+      }
+
+      // 2) Batch 2: incompatible hello(vehicle_sil_gui: 999) -> all 4 reject code: 'incompatible', outcome: 'refused', 0 HTTP sends
+      {
+        const ctx = await setupTwoBatchRunSwitch();
+        ctx.newSocket.send({
+          ...helloMsg({
+            stream_seq: 2,
+            instance: 'x',
+            session: summary({}, '2'),
+            allowed: serverAllowed(2, alreadyRunning, ok),
+          }),
+          vehicle_sil_gui: 999,
+        });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+        expect(await ctx.promises.stopP).toMatchObject({
+          code: 'incompatible',
+          outcome: 'refused',
+        });
+        expect(await ctx.promises.forceP).toMatchObject({
+          code: 'incompatible',
+          outcome: 'refused',
+        });
+        expect(await ctx.promises.pauseP).toMatchObject({
+          code: 'incompatible',
+          outcome: 'refused',
+        });
+        expect(await ctx.promises.writeP).toMatchObject({
+          code: 'incompatible',
+          outcome: 'refused',
+        });
+        expect(ctx.getOpSends()).toBe(0);
+        ctx.http.expectNone('api/stop-session');
+        ctx.http.expectNone('api/time');
+        ctx.http.expectNone('api/write');
+        ctx.front.close();
+      }
+
+      // 3) Control: plain offline socket drop close(1006) after Batch 1 hello(Run B) -> all 4 still reject session-changed/refused, 0 HTTP sends
+      {
+        const ctx = await setupTwoBatchRunSwitch();
+        ctx.newSocket.close(1006, 'drop');
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(await ctx.promises.stopP).toMatchObject({
+          code: 'session-changed',
+          outcome: 'refused',
+        });
+        expect(await ctx.promises.forceP).toMatchObject({
+          code: 'session-changed',
+          outcome: 'refused',
+        });
+        expect(await ctx.promises.pauseP).toMatchObject({
+          code: 'session-changed',
+          outcome: 'refused',
+        });
+        expect(await ctx.promises.writeP).toMatchObject({
+          code: 'session-changed',
+          outcome: 'refused',
+        });
+        expect(ctx.getOpSends()).toBe(0);
+        ctx.http.expectNone('api/stop-session');
+        ctx.http.expectNone('api/time');
+        ctx.http.expectNone('api/write');
+        ctx.front.close();
+      }
+    });
+
+    it('Note 1: enqueue registers initialSignal before pushing (no re-entrant coalescing onto doomed entry) and addCaller catch immediately aborts remaining queued caller', async () => {
+      // 1) Re-entrant same-key check() inside throwing initialSignal.addEventListener must NOT coalesce onto doomed entry
+      {
+        const ctx = await setupPausedSpiedFront();
+        const boom = new Error('initialSignal re-entrant boom');
+        let p2: Promise<unknown> | undefined;
+        const throwingReentrantSig = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: () => {
+            p2 = ctx.front.check({}, { file: 'sim.yaml' });
+            throw boom;
+          },
+          removeEventListener: () => undefined,
+        } as unknown as AbortSignal;
+
+        const p1 = ctx.front.check({}, { file: 'sim.yaml', signal: throwingReentrantSig });
+        await expect(p1).rejects.toBe(boom);
+        expect(p2).toBeDefined();
+        expect(ctx.getCheckSends()).toBe(1);
+        ctx.http.expectOne('api/check').flush(okCheckResponse('sim.yaml'));
+        await expect(p2).resolves.toMatchObject({ result: 'passed' });
+        ctx.front.close();
+      }
+
+      // 2) Coalesced addCaller throwing addEventListener that aborts existing queued caller c1 must abort c1 immediately
+      {
+        const ctx = await setupPausedSpiedFront();
+        const pHead = ctx.front.check({}, { file: 'a.yaml' });
+        expect(ctx.getCheckSends()).toBe(1);
+        const reqA = ctx.http.expectOne('api/check');
+
+        const c1Ac = new AbortController();
+        const pC1 = ctx.front.check({}, { file: 'b.yaml', signal: c1Ac.signal });
+        let c1Settled: unknown = null;
+        pC1.catch((e: unknown) => {
+          c1Settled = e;
+        });
+
+        const boom2 = new Error('coalesced addEventListener boom after aborting c1');
+        const throwingAbortingSig2 = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: () => {
+            c1Ac.abort(new DOMException('c1 aborted during c2 registration', 'AbortError'));
+            throw boom2;
+          },
+          removeEventListener: () => undefined,
+        } as unknown as AbortSignal;
+
+        const pC2 = ctx.front.check({}, { file: 'b.yaml', signal: throwingAbortingSig2 });
+        await expect(pC2).rejects.toBe(boom2);
+        await Promise.resolve();
+        // c1 must already be rejected BEFORE head check a.yaml finishes!
+        expect(c1Settled).toMatchObject({ code: 'aborted', outcome: 'refused' });
+        expect(ctx.getCheckSends()).toBe(1);
+
+        // A later check on b.yaml must enqueue independently and succeed after a.yaml completes.
+        const pC3 = ctx.front.check({}, { file: 'b.yaml' });
+        reqA.flush(okCheckResponse('a.yaml'));
+        await expect(pHead).resolves.toMatchObject({ result: 'passed' });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(ctx.getCheckSends()).toBe(2);
+        ctx.http.expectOne('api/check').flush(okCheckResponse('b.yaml'));
+        await expect(pC3).resolves.toMatchObject({ result: 'passed' });
+        ctx.front.close();
+      }
+    });
   });
 });

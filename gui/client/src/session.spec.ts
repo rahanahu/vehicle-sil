@@ -223,6 +223,44 @@ describe('SessionFeed', () => {
     expect(fake.sockets).toHaveLength(1);
   });
 
+  it('publishes rejected and incompatible before connection.state transitions to closed', () => {
+    // 1) unauthorized
+    {
+      const { socket } = open();
+      const client = clientsLast();
+      let rejectedAtClose: boolean | null = null;
+      let rejectedNotified = 0;
+      client.connection.state.subscribe((state) => {
+        if (state === 'closed') rejectedAtClose = client.session.rejected.get();
+      });
+      client.session.rejected.subscribe((v) => {
+        if (v) rejectedNotified += 1;
+      });
+      play(socket, 'ws-unauthorized');
+      expect(rejectedAtClose).toBe(true);
+      expect(rejectedNotified).toBe(1);
+    }
+
+    // 2) incompatible protocol version
+    {
+      const { socket } = open();
+      const client = clientsLast();
+      let incompatibleAtClose: string | null = null;
+      let incompatibleNotified = 0;
+      client.connection.state.subscribe((state) => {
+        if (state === 'closed') incompatibleAtClose = client.session.incompatible.get();
+      });
+      client.session.incompatible.subscribe((v) => {
+        if (v !== null) incompatibleNotified += 1;
+      });
+      const hello = examples.get('ws-replay')?.server[0] as Record<string, unknown>;
+      socket.send({ ...hello, vehicle_sil_gui: 999 });
+      vi.advanceTimersByTime(BATCH_MS);
+      expect(incompatibleAtClose).toContain('server speaks version 999');
+      expect(incompatibleNotified).toBe(1);
+    }
+  });
+
   it('says so when a message is not JSON, and builds the state again from hello', () => {
     const { run, socket } = open();
     play(socket, 'ws-pass', 0, 10);

@@ -672,7 +672,6 @@ export class FrontActions {
     run: (httpSignal: AbortSignal) => Promise<CheckResult>,
   ): Promise<CheckResult> {
     const callers: (AbortSignal | null)[] = [initialSignal];
-    const before = this.checks.at(-1)?.done ?? null;
     const httpAc = new AbortController();
     let handedOff = false;
     let settled = false;
@@ -719,7 +718,7 @@ export class FrontActions {
 
     const checkAllAbortedWhileQueued = () => {
       if (settled || handedOff) return;
-      if (callers.every((s) => s?.aborted)) {
+      if (callers.length > 0 && callers.every((s) => s?.aborted)) {
         const aborted = callers[0]!;
         finishErr(
           abortedActionError(aborted, 'the check was aborted before it was sent', 'refused'),
@@ -778,6 +777,7 @@ export class FrontActions {
               // Ignore removeEventListener errors during cleanup.
             }
           }
+          checkAllAbortedWhileQueued();
           return Promise.reject(err);
         }
         return promise;
@@ -801,31 +801,33 @@ export class FrontActions {
       },
     };
 
-    this.checks.push(entry);
     try {
       watchCaller(initialSignal);
     } catch (err) {
       if (!settled) {
         settled = true;
         removeListeners();
-        removeFromQueue();
-        if (before) before.then(resolveDone, resolveDone);
-        else resolveDone();
+        resolveDone();
         rejectPromise(err);
         return promise;
       }
       promise.catch(() => undefined);
       removeListeners();
-      removeFromQueue();
-      if (before) before.then(resolveDone, resolveDone);
-      else resolveDone();
+      resolveDone();
       return Promise.reject(err);
     }
     if (settled) {
-      if (before) before.then(resolveDone, resolveDone);
-      else resolveDone();
+      resolveDone();
       return promise;
     }
+    if (this.disposed) {
+      finishErr(closedCheck());
+      resolveDone();
+      return promise;
+    }
+
+    const before = this.checks.at(-1)?.done ?? null;
+    this.checks.push(entry);
 
     const startSend = () => {
       if (settled) {
