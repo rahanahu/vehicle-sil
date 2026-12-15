@@ -170,6 +170,9 @@ function sameTimelines(
   return true;
 }
 
+/** Maximum number of recently replaced/ended session snapshots kept by SessionFeed (O(1) bounded memory). */
+export const MAX_FROZEN_SESSIONS = 8;
+
 export class SessionFeed implements ClientSession {
   private readonly rawListeners = new Set<
     (batch: readonly unknown[], current: () => boolean) => void
@@ -179,6 +182,8 @@ export class SessionFeed implements ClientSession {
   private resyncing = false;
   private syncedFlag = false;
   private stopTarget: RunTarget | null = null;
+  private runSwitchCounter = 0;
+  private readonly frozenSessions = new Map<string, SessionView>();
   private readonly current: Writable<SessionView | null>;
   private readonly readyValue: Writable<boolean>;
   private readonly allowedValue: Writable<ServerAllowed | null>;
@@ -299,6 +304,33 @@ export class SessionFeed implements ClientSession {
     return this.stopTarget ? { ...this.stopTarget } : null;
   }
 
+  /** Monotonic counter incremented whenever a WS `hello` or `session` introduces a target `(instance, run_id)` change. */
+  runSwitchSeq(): number {
+    return this.runSwitchCounter;
+  }
+
+  /**
+   * Returns a frozen `SessionView` (including its `result`) for a run that was replaced or finalized
+   * (bounded to the most recent `MAX_FROZEN_SESSIONS` entries).
+   */
+  frozenSession(target: RunTarget): SessionView | null {
+    return this.frozenSessions.get(`${target.instance}\u0000${target.run_id}`) ?? null;
+  }
+
+  private recordFrozenSession(inst: string | null, view: SessionView | null): void {
+    if (!inst || !view) return;
+    const key = `${inst}\u0000${view.id}`;
+    if (this.frozenSessions.has(key)) {
+      this.frozenSessions.delete(key);
+    }
+    this.frozenSessions.set(key, view);
+    while (this.frozenSessions.size > MAX_FROZEN_SESSIONS) {
+      const oldest = this.frozenSessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.frozenSessions.delete(oldest);
+    }
+  }
+
   report(message: string, count = 1): void {
     this.notify(message, count);
   }
@@ -395,6 +427,8 @@ export class SessionFeed implements ClientSession {
     const selectedRaw: unknown[] = [];
     let firstSwitchRawIndex = -1;
     let lastSwitchRawIndex = -1;
+    let batchRunSwitches = 0;
+    const newlyFrozen: { instance: string; view: SessionView }[] = [];
     let applied = false;
     let synced = this.syncedFlag;
     let syncReset = false;
@@ -447,6 +481,8 @@ export class SessionFeed implements ClientSession {
           runtimeNow = message.runtime;
           timelinesNow = message.timelines ?? [];
           const prevId = session?.id ?? null;
+          const prevInstance = instance;
+          const prevSession = session;
           const switchedInstance = instance !== null && instance !== message.instance;
           instance = message.instance;
           if (!summary) {
@@ -457,6 +493,10 @@ export class SessionFeed implements ClientSession {
             session = sessionFromSummary(summary);
           }
           if (switchedInstance || (session?.id ?? null) !== prevId) {
+            batchRunSwitches += 1;
+            if (prevInstance && prevSession) {
+              newlyFrozen.push({ instance: prevInstance, view: prevSession });
+            }
             if (firstSwitchRawIndex < 0) firstSwitchRawIndex = selectedRaw.length;
             lastSwitchRawIndex = selectedRaw.length;
           }
@@ -500,6 +540,7 @@ export class SessionFeed implements ClientSession {
           break;
         case 'session': {
           const prevId = session?.id ?? null;
+          const prevSession = session;
           takeAllowed(message.session.allowed);
           if (message.timelines !== undefined) {
             timelinesNow = message.timelines;
@@ -509,6 +550,10 @@ export class SessionFeed implements ClientSession {
               ? applySummary(session, message.session)
               : sessionFromSummary(message.session);
           if (session.id !== prevId) {
+            batchRunSwitches += 1;
+            if (instance && prevSession) {
+              newlyFrozen.push({ instance, view: prevSession });
+            }
             if (firstSwitchRawIndex < 0) firstSwitchRawIndex = selectedRaw.length;
             lastSwitchRawIndex = selectedRaw.length;
           }
@@ -601,6 +646,13 @@ export class SessionFeed implements ClientSession {
     this.instanceId = instance;
     this.lastStreamSeq = streamSeq;
     this.resyncing = resyncing;
+    if (batchRunSwitches > 0) this.runSwitchCounter += batchRunSwitches;
+    for (const entry of newlyFrozen) {
+      this.recordFrozenSession(entry.instance, entry.view);
+    }
+    if (instance && session && (session.result !== null || session.state === 'ended')) {
+      this.recordFrozenSession(instance, session);
+    }
     commitOrigin(instance);
     this.stopTarget = session && instance ? { run_id: session.id, instance } : null;
     const sessionId = session?.id ?? null;

@@ -3,7 +3,6 @@ import { ActionError } from './front-types';
 import { HttpError, fetchTransport } from './http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
-  commandEvent,
   defaultRuntime,
   notRunning,
   ok,
@@ -497,6 +496,8 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             {
               paused: true,
               paused_at_ms: 500,
+              paused_at_ns: 500_000_000,
+              time_epoch: 1,
               pacing: 'not-paced',
               scenario: true,
               handed_over: true,
@@ -551,21 +552,37 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
 
       const stepPromise = rig.front.time.step(100);
       const stepReq = rig.http.expectOne('api/time');
-      const stepBody = stepReq.request.body as { id: number };
-      expect(stepBody).toMatchObject({
+      expect(stepReq.request.body).toMatchObject({
         run_id: '1',
         command: 'step',
         ms: 100,
+        if_time_epoch: 1,
+        wait: true,
       });
-      stepReq.flush({ instance: 'x', run_id: '1', id: stepBody.id });
+      stepReq.flush({
+        run_id: '1',
+        command: { command: 'step', ms: 100 },
+        decision: {
+          accepted: true,
+          command: 'step',
+          id: 1,
+          seq: 20,
+          reason: null,
+          message: null,
+          ms: 100,
+          at_ms: 600,
+          time_epoch: 2,
+        },
+      });
       await rig.deliver(
-        event(commandEvent(20, 'step', stepBody.id, { ms: 100, at_ms: 600 })),
         event(
           stateEvent(
             3,
             {
               paused: true,
               paused_at_ms: 600,
+              paused_at_ns: 600_000_000,
+              time_epoch: 2,
               pacing: 'not-paced',
               scenario: true,
               handed_over: true,
@@ -580,7 +597,14 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           ),
         ),
       );
-      await stepPromise;
+      await expect(stepPromise).resolves.toEqual({
+        from_ms: 500,
+        to_ms: 600,
+        delta_ms: 100,
+        from_ns: 500_000_000n,
+        to_ns: 600_000_000n,
+        initial_hold: false,
+      });
       expect(rig.front.clock.get().sim_ms).toBe(600);
 
       // Stale session summary after live handover must not clear front.scenario.handed_over

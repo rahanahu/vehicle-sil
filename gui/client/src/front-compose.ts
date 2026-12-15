@@ -11,6 +11,7 @@ import type {
   ServerAllowed,
   ServerAllowedItem,
 } from './protocol';
+import type { RunTarget } from './session';
 import { SessionView, isRunActive, launcherAnswer, runOutcome } from './session-state';
 import type {
   Control,
@@ -37,6 +38,8 @@ export interface Snapshot {
   incompatible: string | null;
   /** The session copy matches the server. */
   ready: boolean;
+  /** The last authenticated server instance (null until known). */
+  instance?: string | null;
   session: SessionView | null;
   /** What the GUI server accepts (null until it says). */
   allowed: ServerAllowed | null;
@@ -47,6 +50,8 @@ export interface Snapshot {
   awaitingRunSession?: boolean;
   /** Run id returned by `POST api/run` before the WebSocket session summary arrives. */
   startedRunId?: string | null;
+  /** Target `{ instance, run_id }` returned by `POST api/run` before the WebSocket session summary arrives. */
+  startedTarget?: RunTarget | null;
   /** A stop of this page for the current run was confirmed by `POST api/stop-session`. */
   stopConfirmed?: boolean;
   /** Latest virtual time reported by a `values` frame of the active run. */
@@ -154,12 +159,28 @@ export function runIdFor(s: Snapshot): string | null {
   return session.id;
 }
 
+export function targetFor(s: Snapshot): RunTarget | null {
+  if (s.startedTarget) return { ...s.startedTarget };
+  const session = s.session;
+  const instance = s.instance ?? null;
+  if (!session || !instance) return null;
+  const outcome = runOutcome(session);
+  if (
+    (outcome === 'crashed' || outcome === 'ended' || outcome === 'finishing') &&
+    startOnItsWay(s)
+  ) {
+    return null;
+  }
+  return { instance, run_id: session.id };
+}
+
 export function statusOf(s: Snapshot, initialFile: string | null): Omit<FrontStatus, 'problem'> {
   const run = runOf(s);
   return {
     link: linkOf(s),
     run,
     run_id: runIdFor(s),
+    target: targetFor(s),
     file: s.session?.file ?? initialFile,
     result: resultFor(s, run),
   };

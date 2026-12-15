@@ -1,10 +1,9 @@
-import { ActionError } from './front-types';
+import { ActionError, type StepWindow } from './front-types';
 import {
   ANSWER_MS,
   alreadyRunning,
-  commandEvent,
   notRunning,
-  pausedState,
+  ok,
   serverAllowed,
   startOk,
   stateEvent,
@@ -14,82 +13,156 @@ import {
   helloMsg,
 } from './testing/front-harness';
 
-describe('the front door: time operations', () => {
+function pausedAt(rev: number, atMs: number, epoch = rev, more: Record<string, unknown> = {}) {
+  return stateEvent(
+    rev,
+    {
+      paused: true,
+      paused_at_ms: atMs,
+      paused_at_ns: atMs * 1_000_000,
+      time_epoch: epoch,
+      ...more,
+    },
+    { pause: ok, resume: ok, step: { ...ok, min_ms: 10, max_ms: 5000 } },
+  );
+}
+
+function decisionAck(
+  command: 'pause' | 'resume' | 'step' | 'run_until' | 'speed',
+  decisionMore: Record<string, unknown> = {},
+  runId = '1',
+) {
+  return {
+    run_id: runId,
+    command: { command },
+    decision: {
+      accepted: true,
+      command,
+      id: 1,
+      seq: 60,
+      reason: null,
+      message: null,
+      ...decisionMore,
+    },
+  };
+}
+
+describe('the front door: time operations (Candidate 1)', () => {
   const { event, open, running } = useFrontHarness();
 
   describe('the time operations', () => {
     it('does not send a step from a rendered view of another run', async () => {
-      const rig = await running(pausedState(1));
+      const rig = await running(pausedAt(1, 500, 1));
       const shown = rig.front.low.session.currentTarget();
       await rig.deliver({ type: 'session', session: summary({}, 2) });
-      await expect(rig.front.time.step(10, shown)).rejects.toMatchObject({
+      await expect(rig.front.time.step(10, { target: shown })).rejects.toMatchObject({
         code: 'session-changed',
         outcome: 'refused',
       });
       rig.http.expectNone('api/time');
     });
 
-    it('ties the answer to the command by its id, and ignores the same name with another id', async () => {
-      const rig = await running();
+    it('rejects legacy bare { instance, run_id } target argument at runtime as refused', async () => {
+      const rig = await running(pausedAt(1, 500, 1));
+      const bare = rig.front.low.session.currentTarget() as unknown as Parameters<
+        typeof rig.front.time.pause
+      >[0];
+      await expect(rig.front.time.pause(bare)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(rig.front.time.step(10, bare)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/time');
+    });
+
+    it('sends Candidate 1 wait: true on pause() and resolves once WS state confirms pause', async () => {
+      const rig = await running(
+        stateEvent(1, { paused: false, paused_at_ns: null, time_epoch: 1 }),
+      );
       let done = false;
       const pause = rig.front.time.pause().then(() => (done = true));
-      const body = rig.timeBody();
-      expect(body).toMatchObject({ command: 'pause', run_id: '1', instance: 'x' });
-      expect(Number.isSafeInteger(body.id)).toBe(true);
-      // Another page's pause (another id) and a stdin line (no id) are not our answer
-      await rig.deliver(
-        event(commandEvent(60, 'pause', body.id + 1)),
-        event(commandEvent(61, 'pause', null)),
-      );
+      const req = rig.http.expectOne('api/time');
+      expect(req.request.body).toMatchObject({
+        command: 'pause',
+        run_id: '1',
+        instance: 'x',
+        wait: true,
+      });
+      req.flush(decisionAck('pause', { time_epoch: 2 }));
+      await Promise.resolve();
+      // Decision alone does NOT resolve pause(); WS state must confirm paused === true.
       expect(done).toBe(false);
-      await rig.deliver(event(commandEvent(62, 'pause', body.id)));
+      await rig.deliver(event(pausedAt(2, 500, 2)));
       await pause;
       expect(done).toBe(true);
     });
 
-    it('delivers an acknowledgement buffered before the socket closes', async () => {
-      const rig = await running();
+    it('always sends POST api/time for explicit pause() even when client already sees paused === true', async () => {
+      const rig = await running(pausedAt(1, 0, 1));
       const pause = rig.front.time.pause();
-      const id = rig.timeBody().id;
-      rig.socket.send(event(commandEvent(62, 'pause', id)));
+      const req = rig.http.expectOne('api/time');
+      expect(req.request.body).toMatchObject({
+        command: 'pause',
+        run_id: '1',
+        instance: 'x',
+        wait: true,
+      });
+      req.flush(decisionAck('pause', { time_epoch: 2 }));
+      await rig.deliver(event(pausedAt(2, 0, 2)));
+      await expect(pause).resolves.toBeUndefined();
+    });
+
+    it('allows pause() to resolve on pre-step phase (checking/starting/waiting) with paused_at_ns: null', async () => {
+      const rig = await running(
+        stateEvent(1, { phase: 'waiting', paused: false, paused_at_ns: null, time_epoch: 1 }),
+      );
+      const pause = rig.front.time.pause();
+      rig.http.expectOne('api/time').flush(decisionAck('pause', { time_epoch: 2 }));
+      await rig.deliver(
+        event(
+          stateEvent(2, {
+            phase: 'waiting',
+            paused: true,
+            paused_at_ms: null,
+            paused_at_ns: null,
+            time_epoch: 2,
+          }),
+        ),
+      );
+      await expect(pause).resolves.toBeUndefined();
+    });
+
+    it('delivers a proving state frame buffered before the socket closes', async () => {
+      const rig = await running(
+        stateEvent(1, { paused: false, paused_at_ns: null, time_epoch: 1 }),
+      );
+      const pause = rig.front.time.pause();
+      rig.http.expectOne('api/time').flush(decisionAck('pause', { time_epoch: 2 }));
+      rig.socket.send(event(pausedAt(2, 500, 2)));
       rig.socket.fail();
       await expect(pause).resolves.toBeUndefined();
     });
 
-    it('delivers a valid acknowledgement before a malformed message forces a reconnect', async () => {
+    it('resolves setSpeed() on decision.accepted === true and rejects refused decision', async () => {
       const rig = await running();
-      const pause = rig.front.time.pause();
-      const id = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(62, 'pause', id)), {
-        type: 'session',
-        session: { id: '' },
-      });
-      await expect(pause).resolves.toBeUndefined();
-    });
+      const s1 = rig.front.time.setSpeed(2);
+      const req1 = rig.http.expectOne('api/time');
+      expect(req1.request.body).toMatchObject({ command: 'speed', value: 2, wait: true });
+      req1.flush(decisionAck('speed'));
+      await expect(s1).resolves.toBeUndefined();
 
-    it('sends ids that differ between commands', async () => {
-      const rig = await running();
-      void rig.front.time.setSpeed(2).catch(() => undefined);
-      const first = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'speed', first)));
-      void rig.front.time.setSpeed('max').catch(() => undefined);
-      expect(rig.timeBody()).toMatchObject({ command: 'speed', value: 'max' });
-    });
-
-    it("rejects with the launcher's reason and sentence when it does not accept", async () => {
-      const rig = await running();
-      const resume = rig.front.time.setSpeed(1000).catch((e: unknown) => e as ActionError);
-      const id = rig.timeBody().id;
-      await rig.deliver(
-        event(
-          commandEvent(60, 'speed', id, {
-            accepted: false,
-            reason: 'out-of-range',
-            message: 'the speed is out of range',
-          }),
-        ),
+      const s2 = rig.front.time.setSpeed(1000).catch((e: unknown) => e as ActionError);
+      rig.http.expectOne('api/time').flush(
+        decisionAck('speed', {
+          accepted: false,
+          reason: 'out-of-range',
+          message: 'the speed is out of range',
+        }),
       );
-      expect(await resume).toMatchObject({
+      expect(await s2).toMatchObject({
         code: 'out-of-range',
         message: 'the speed is out of range',
         outcome: 'refused',
@@ -99,34 +172,60 @@ describe('the front door: time operations', () => {
     it('gives up after the answer time-out with no-answer, which may have been done', async () => {
       const rig = await running();
       const pause = rig.front.time.pause().catch((e: unknown) => e as ActionError);
-      rig.timeBody();
+      rig.http.expectOne('api/time');
       await vi.advanceTimersByTimeAsync(ANSWER_MS);
       expect(await pause).toMatchObject({ code: 'no-answer', outcome: 'unknown' });
-      // the control is free again
       expect(rig.front.controls.get().pause.ok).toBe(true);
     });
 
     it('refuses the same operation while its answer is pending, and shows it as busy', async () => {
-      const rig = await running();
-      void rig.front.time.pause().catch(() => undefined);
-      const id = rig.timeBody().id;
+      const rig = await running(
+        stateEvent(1, { paused: false, paused_at_ns: null, time_epoch: 1 }),
+      );
+      const p1 = rig.front.time.pause();
+      const req = rig.http.expectOne('api/time');
       expect(rig.front.controls.get().pause.reason?.code).toBe('busy');
       await expect(rig.front.time.pause()).rejects.toMatchObject({
         code: 'busy',
         outcome: 'refused',
       });
       rig.http.expectNone('api/time');
-      await rig.deliver(event(commandEvent(60, 'pause', id)));
+      req.flush(decisionAck('pause', { time_epoch: 2 }));
+      await rig.deliver(event(pausedAt(2, 500, 2)));
+      await p1;
       expect(rig.front.controls.get().pause.reason?.code).not.toBe('busy');
     });
 
-    it('does not send a pause when it is paused already, nor a resume when it is running', async () => {
-      const paused = await running(pausedState(1));
-      await paused.front.time.pause();
-      paused.http.expectNone('api/time');
-      const going = await running();
+    it('no-ops resume() when already running (not stopping), and otherwise waits for WS state.paused === false', async () => {
+      const going = await running(
+        stateEvent(1, { paused: false, paused_at_ns: null, time_epoch: 1 }),
+      );
       await going.front.time.resume();
       going.http.expectNone('api/time');
+
+      const paused = await running(pausedAt(1, 100, 1));
+      let done = false;
+      const resume = paused.front.time.resume().then(() => (done = true));
+      const req = paused.http.expectOne('api/time');
+      expect(req.request.body).toMatchObject({ command: 'resume', wait: true });
+      req.flush(decisionAck('resume', { time_epoch: 2 }));
+      await Promise.resolve();
+      expect(done).toBe(false);
+      await paused.deliver(
+        event(
+          stateEvent(2, { paused: false, paused_at_ms: null, paused_at_ns: null, time_epoch: 2 }),
+        ),
+      );
+      await resume;
+      expect(done).toBe(true);
+    });
+
+    it('rejects resume() as interrupted/unknown when state.time_epoch > E_cmd supersedes it', async () => {
+      const rig = await running(pausedAt(1, 100, 1));
+      const resume = rig.front.time.resume().catch((e: unknown) => e as ActionError);
+      rig.http.expectOne('api/time').flush(decisionAck('resume', { time_epoch: 2 }));
+      await rig.deliver(event(pausedAt(2, 120, 3)));
+      expect(await resume).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
     });
 
     it('refuses a time command when there is no identified run', async () => {
@@ -144,61 +243,122 @@ describe('the front door: time operations', () => {
       rig.http.expectNone('api/time');
     });
 
-    it('resolves a step only when time has arrived and the run is paused again', async () => {
-      const rig = await running(pausedState(1));
-      let done = false;
-      const step = rig.front.time.step(25).then(() => (done = true));
-      const id = rig.timeBody().id;
-      // Accepted; the launcher rounded 25 up to 30 and reported at_ms: 530
+    it('resolves step() with strict 6-key StepWindow only on exact stop proof (paused_at_ns === targetNs, epoch === E+1, holding === false)', async () => {
+      const rig = await running(pausedAt(1, 500, 1));
+      let resolved: StepWindow | null = null;
+      const step = rig.front.time.step(25).then((win) => (resolved = win));
+      const req = rig.http.expectOne('api/time');
+      expect(req.request.body).toMatchObject({
+        command: 'step',
+        ms: 25,
+        if_time_epoch: 1,
+        wait: true,
+      });
+      // Accepted: launcher rounded 25 up to 30 and reported at_ms: 530, time_epoch: 2
+      req.flush(decisionAck('step', { ms: 30, at_ms: 530, time_epoch: 2 }));
+      await Promise.resolve();
+      // busy('step') remains active throughout the move!
+      expect(rig.front.controls.get().step.reason?.code).toBe('busy');
+      // Moving state (paused: false, paused_at_ns: null) keeps waiting
       await rig.deliver(
-        event(commandEvent(60, 'step', id, { ms: 30, at_ms: 530 })),
-        event(stateEvent(2, { paused: false })),
+        event(
+          stateEvent(2, { paused: false, paused_at_ms: null, paused_at_ns: null, time_epoch: 2 }),
+        ),
       );
-      expect(done).toBe(false);
-      await rig.deliver(event(timeEvent(61, 520)));
-      expect(done).toBe(false);
+      expect(resolved).toBeNull();
+      // Stale old epoch (time_epoch: 1) is ignored even if paused_at_ns matches
+      await rig.deliver(event(pausedAt(3, 530, 1)));
+      expect(resolved).toBeNull();
+      // Time events alone do not resolve
       await rig.deliver(event(timeEvent(62, 530)));
-      expect(done).toBe(false);
-      await rig.deliver(event(pausedState(3, 530)));
-      await step;
-      expect(done).toBe(true);
-      expect(rig.front.clock.get().sim_ms).toBe(530);
+      expect(resolved).toBeNull();
+      // Exact stop state at epoch 2 resolves with strict 6-key StepWindow
+      await rig.deliver(event(pausedAt(4, 530, 2)));
+      const win = await step;
+      expect(win).toEqual({
+        from_ms: 500,
+        to_ms: 530,
+        delta_ms: 30,
+        from_ns: 500_000_000n,
+        to_ns: 530_000_000n,
+        initial_hold: false,
+      });
+      expect(Object.keys(win)).toEqual([
+        'from_ms',
+        'to_ms',
+        'delta_ms',
+        'from_ns',
+        'to_ns',
+        'initial_hold',
+      ]);
+      expect(rig.front.controls.get().step.reason?.code).not.toBe('busy');
     });
 
-    it('resolves a step when the state says that it stands at the target, without a time event', async () => {
-      const rig = await running(pausedState(1, 500));
-      let done = false;
-      const step = rig.front.time.step(25).then(() => (done = true));
-      const id = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 30, at_ms: 530 })));
-      expect(done).toBe(false); // the state from before the command stands at 500
-      await rig.deliver(event(pausedState(2, 530)));
-      await step;
-      expect(done).toBe(true);
-      expect(rig.front.clock.get().sim_ms).toBe(530);
+    it('rejects step() immediately on overshoot or early pause (no stands >= target) and on newer time_epoch', async () => {
+      // 1) Overshoot paused_at_ns = 20_000_000 instead of 10_000_000
+      const rig1 = await running(pausedAt(1, 0, 1));
+      const s1 = rig1.front.time.step(10).catch((e: unknown) => e as ActionError);
+      rig1.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }));
+      await rig1.deliver(event(pausedAt(2, 20, 2)));
+      expect(await s1).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
+
+      // 2) Newer time_epoch = 3 even at matching paused_at_ns = 10_000_000
+      const rig2 = await running(pausedAt(1, 0, 1));
+      const s2 = rig2.front.time.step(10).catch((e: unknown) => e as ActionError);
+      rig2.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }));
+      await rig2.deliver(event(pausedAt(2, 10, 3)));
+      expect(await s2).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
     });
 
-    it("rejects a step that another page's resume interrupted, as interrupted and unknown", async () => {
-      const rig = await running(pausedState(1));
-      const step = rig.front.time.step(100).catch((e: unknown) => e as ActionError);
-      const id = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 100, at_ms: 600 })));
-      await rig.deliver(event(commandEvent(61, 'resume', 9)));
-      expect(await step).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
+    it('refuses step() / runUntil() locally with 0 sends when paused_at_ns is null or time_epoch is missing', async () => {
+      const rigNull = await running(
+        stateEvent(
+          1,
+          { paused: true, paused_at_ms: null, paused_at_ns: null, time_epoch: 1 },
+          { pause: ok, resume: ok, step: { ...ok, min_ms: 1, max_ms: 5000 } },
+        ),
+      );
+      await expect(rigNull.front.time.step(10)).rejects.toMatchObject({
+        code: 'not-paused',
+        outcome: 'refused',
+      });
+      await expect(rigNull.front.time.runUntil(100)).rejects.toMatchObject({
+        code: 'not-paused',
+        outcome: 'refused',
+      });
+      rigNull.http.expectNone('api/time');
+
+      const rigNoEpoch = await running(
+        stateEvent(
+          1,
+          { paused: true, paused_at_ms: 500, paused_at_ns: 500_000_000 },
+          { pause: ok, resume: ok, step: { ...ok, min_ms: 1, max_ms: 5000 } },
+        ),
+      );
+      await expect(rigNoEpoch.front.time.step(10)).rejects.toMatchObject({
+        code: 'unsupported',
+        outcome: 'refused',
+      });
+      rigNoEpoch.http.expectNone('api/time');
     });
 
     it('rejects a step that a stop of the run overtook, and one whose run ended', async () => {
-      const rig = await running(pausedState(1));
+      const rig = await running(pausedAt(1, 500, 1));
       const step = rig.front.time.step(100).catch((e: unknown) => e as ActionError);
-      const id = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 100, at_ms: 600 })));
+      rig.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 100, at_ms: 600, time_epoch: 2 }));
       await rig.deliver({ type: 'session', session: summary({ stop: 'requested' }) });
       expect(await step).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
       expect(rig.front.status.get().problem).toBeNull();
 
       const other = await running();
       const pause = other.front.time.pause().catch((e: unknown) => e as ActionError);
-      other.timeBody();
+      other.http.expectOne('api/time');
       await other.deliver({
         type: 'session',
         session: summary({
@@ -217,101 +377,98 @@ describe('the front door: time operations', () => {
       expect(await pause).toMatchObject({ code: 'not-running', outcome: 'unknown' });
     });
 
-    it('does not end a step on its way because another step is sent meanwhile', async () => {
-      const rig = await running(pausedState(1));
-      let done = false;
-      const first = rig.front.time.step(100).then(() => (done = true));
-      const id1 = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'step', id1, { ms: 100, at_ms: 600 })));
-      void rig.front.time.step(50).catch(() => undefined);
-      const id2 = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(61, 'step', id2, { ms: 50, at_ms: 650 })));
-      expect(done).toBe(false);
-      await rig.deliver(event(timeEvent(62, 650)), event(pausedState(3, 650)));
-      await first;
-      expect(done).toBe(true);
-    });
-
-    it('uses the at_ms of the command event as the target: a step right after a pause waits for its own time', async () => {
-      const rig = await running(pausedState(1));
-      let done = false;
-      const step = rig.front.time.step(10).then(() => (done = true));
-      const id = rig.timeBody().id;
-      // the launcher was still stopping from the pause: the last time seen (500) is not where the step starts
-      await rig.deliver(
-        event(timeEvent(60, 540)),
-        event(commandEvent(61, 'step', id, { ms: 10, at_ms: 550 })),
-      );
-      expect(done).toBe(false);
-      await rig.deliver(event(timeEvent(62, 550)), event(pausedState(3, 550)));
-      await step;
-      expect(done).toBe(true);
-    });
-
-    it("does not show the end of a step by this page's own pause or by a stop as the problem, but another sender's resume", async () => {
-      const rig = await running();
+    it('does not show the end of a step by this page own pause as the problem, but another actor epoch jump does', async () => {
+      const rig = await running(pausedAt(1, 500, 1));
       const own = rig.front.time.step(100).catch((e: unknown) => e as ActionError);
-      const idStep = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'step', idStep, { ms: 100, at_ms: 600 })));
-      void rig.front.time.pause().catch(() => undefined);
-      const idPause = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(61, 'pause', idPause)));
-      expect(await own).toMatchObject({ code: 'interrupted' });
+      rig.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 100, at_ms: 600, time_epoch: 2 }));
+      const pause = rig.front.time.pause();
+      rig.http.expectOne('api/time').flush(decisionAck('pause', { time_epoch: 3 }));
+      await rig.deliver(event(pausedAt(2, 550, 3)));
+      await pause;
+      expect(await own).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
       expect(rig.front.status.get().problem).toBeNull();
 
-      const other = await running(pausedState(1));
+      const other = await running(pausedAt(1, 500, 1));
       const step = other.front.time.step(100).catch((e: unknown) => e as ActionError);
-      const id = other.timeBody().id;
-      await other.deliver(event(commandEvent(60, 'step', id, { ms: 100, at_ms: 600 })));
-      await other.deliver(event(commandEvent(61, 'resume', 9)));
-      expect(await step).toMatchObject({ code: 'interrupted' });
+      other.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 100, at_ms: 600, time_epoch: 2 }));
+      await other.deliver(
+        event(stateEvent(2, { paused: false, paused_at_ns: null, time_epoch: 3 })),
+      );
+      expect(await step).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
       expect(other.front.status.get().problem?.code).toBe('interrupted');
     });
 
-    it('sends run_until with its time, and takes the command event at_ms as the target', async () => {
-      const rig = await running(pausedState(1));
-      let done = false;
-      const until = rig.front.time.runUntil(900).then(() => (done = true));
-      const body = rig.timeBody();
-      expect(body).toMatchObject({ command: 'run_until', at_ms: 900 });
+    it('supports standalone long runUntil() beyond 60s without artificial cap, returning StepWindow', async () => {
+      const rig = await running(pausedAt(1, 0, 1, { holding: true }));
+      const untilPromise = rig.front.time.runUntil(90_000);
+      const req = rig.http.expectOne('api/time');
+      expect(req.request.body).toMatchObject({
+        command: 'run_until',
+        at_ms: 90_000,
+        if_time_epoch: 1,
+        wait: true,
+      });
+      req.flush(decisionAck('run_until', { at_ms: 90_000, time_epoch: 2 }));
       await rig.deliver(
-        event(commandEvent(60, 'run_until', body.id, { at_ms: 900 })),
-        event(stateEvent(2, { paused: false })),
+        event(stateEvent(2, { paused: false, paused_at_ns: null, holding: false, time_epoch: 2 })),
       );
-      await rig.deliver(event(timeEvent(61, 900)), event(pausedState(3, 900)));
-      await until;
-      expect(done).toBe(true);
+      // Advance 120 seconds of wall-clock time while moving: standalone runUntil MUST NOT apply composite 60s cap!
+      await vi.advanceTimersByTimeAsync(120_000);
+      await rig.deliver(event(pausedAt(3, 90_000, 2, { holding: false })));
+      await expect(untilPromise).resolves.toEqual({
+        from_ms: 0,
+        to_ms: 90_000,
+        delta_ms: 90_000,
+        from_ns: 0n,
+        to_ns: 90_000_000_000n,
+        initial_hold: true,
+      });
     });
 
-    it('waits for the state to say where it stands after a run_until to a time already passed', async () => {
-      const rig = await running(pausedState(1, 500));
-      await rig.deliver(event(timeEvent(50, 1000)));
-      let done = false;
-      const until = rig.front.time.runUntil(900).then(() => (done = true));
-      const body = rig.timeBody();
-      await rig.deliver(
-        event(commandEvent(60, 'run_until', body.id, { at_ms: 900 })),
-        event(stateEvent(2, { paused: false })),
-      );
-      // At the maximum speed it is paused but not yet standing at a time; the last time event (1000) is old
-      await rig.deliver(event(pausedState(3, null)));
-      expect(done).toBe(false);
-      await rig.deliver(event(pausedState(4, 1010)));
-      await until;
-      expect(done).toBe(true);
+    it('buffers early WS state arriving before HTTP decision and replays it after acceptance', async () => {
+      const rig = await running(pausedAt(1, 0, 1));
+      let settled = false;
+      const step = rig.front.time.step(10).then((win) => {
+        settled = true;
+        return win;
+      });
+      const req = rig.http.expectOne('api/time');
+      // WS state at target arrives BEFORE HTTP 200 decision
+      await rig.deliver(event(pausedAt(2, 10, 2)));
+      // MUST NOT bypass acceptance proof!
+      expect(settled).toBe(false);
+      // Now HTTP 200 decision arrives -> replays buffered state and resolves immediately!
+      req.flush(decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }));
+      await expect(step).resolves.toEqual({
+        from_ms: 0,
+        to_ms: 10,
+        delta_ms: 10,
+        from_ns: 0n,
+        to_ns: 10_000_000n,
+        initial_hold: false,
+      });
     });
 
-    it('rejects an accepted step or run_until whose command event omits at_ms', async () => {
-      const rig = await running(pausedState(1, 500));
-      const step = rig.front.time.step(100).catch((e: unknown) => e as ActionError);
-      const id = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 100 })));
-      expect(await step).toMatchObject({ code: 'no-answer', outcome: 'unknown' });
+    it('rejects an accepted step or run_until whose decision omits at_ms or has wrong time_epoch', async () => {
+      const rig1 = await running(pausedAt(1, 500, 1));
+      const s1 = rig1.front.time.step(100).catch((e: unknown) => e as ActionError);
+      rig1.http.expectOne('api/time').flush(decisionAck('step', { ms: 100, time_epoch: 2 }));
+      expect(await s1).toMatchObject({ code: 'no-answer', outcome: 'unknown' });
+
+      const rig2 = await running(pausedAt(1, 500, 1));
+      const s2 = rig2.front.time.step(100).catch((e: unknown) => e as ActionError);
+      rig2.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 100, at_ms: 600, time_epoch: 5 }));
+      expect(await s2).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
     });
 
     it('says the time operations are unsupported until the launcher has said what it accepts', async () => {
       const rig = await open();
-      // The start of a run: the launcher runs, its first state has not come yet
       await rig.deliver(
         helloMsg({ session: summary(), allowed: serverAllowed(3, alreadyRunning) }),
         { type: 'synced', run_id: '1', last_seq: 40 },
@@ -327,7 +484,7 @@ describe('the front door: time operations', () => {
       expect(rig.front.controls.get().run_until).toMatchObject({ ok: true, reason: null });
     });
 
-    it('refuses a second start while the first is on its way, and a start with the token refused', async () => {
+    it('refuses a second start while the first is on its way, and a start with unknown fields', async () => {
       const rig = await open();
       await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
         type: 'synced',
@@ -340,25 +497,25 @@ describe('the front door: time operations', () => {
         outcome: 'refused',
       });
       expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(1);
-    });
 
-    it('refuses a start with a field it does not know, without sending', async () => {
-      const rig = await open();
-      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+      const rig2 = await open();
+      await rig2.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
         type: 'synced',
         run_id: null,
         last_seq: null,
       });
-      const misspelt = { scenaro: 'drive' } as unknown as Parameters<typeof rig.front.run.start>[0];
-      await expect(rig.front.run.start(misspelt, { file: 'sim.yaml' })).rejects.toMatchObject({
+      const misspelt = { scenaro: 'drive' } as unknown as Parameters<
+        typeof rig2.front.run.start
+      >[0];
+      await expect(rig2.front.run.start(misspelt, { file: 'sim.yaml' })).rejects.toMatchObject({
         code: 'unknown-field',
         outcome: 'refused',
       });
-      expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
+      expect(rig2.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
     });
 
     it('refuses an argument of the wrong form without sending', async () => {
-      const rig = await running(pausedState(1));
+      const rig = await running(pausedAt(1, 500, 1));
       await expect(rig.front.time.step(0)).rejects.toMatchObject({ code: 'invalid-argument' });
       await expect(rig.front.time.step(Number.NaN)).rejects.toMatchObject({
         code: 'invalid-argument',
@@ -371,7 +528,7 @@ describe('the front door: time operations', () => {
     it('fails what is waiting as unknown when the front is closed', async () => {
       const rig = await running();
       const pause = rig.front.time.pause().catch((e: unknown) => e as ActionError);
-      rig.timeBody();
+      rig.http.expectOne('api/time');
       rig.front.close();
       expect(await pause).toMatchObject({ code: 'closed', outcome: 'unknown' });
     });
@@ -433,16 +590,13 @@ describe('the front door: time operations', () => {
       const clockUpdates: (number | null)[] = [];
       const stopClock = rig.front.clock.subscribe((c) => clockUpdates.push(c.sim_ms));
 
-      // Initial sim_ms is 500 from running()
       expect(rig.front.clock.get().sim_ms).toBe(500);
 
-      // Single batch with both event:time(1000) and values(1020) updates Front.clock ONCE with 1020 before watch publishes
       await rig.deliver(event(timeEvent(60, 1000)), valuesMsg('1', 1020, 1020));
       expect(rig.front.clock.get().sim_ms).toBe(1020);
       expect(clockUpdates).toEqual([1020]);
       expect(seenValuesClock).toEqual([1020]);
 
-      // Subsequent values(1040) without a time event advances clock monotonically; older values(1010) do not regress
       await rig.deliver(valuesMsg('1', 1040, 1030));
       expect(rig.front.clock.get().sim_ms).toBe(1040);
       expect(clockUpdates).toEqual([1020, 1040]);
@@ -451,7 +605,6 @@ describe('the front door: time operations', () => {
       expect(rig.front.clock.get().sim_ms).toBe(1040);
       expect(clockUpdates).toEqual([1020, 1040]);
 
-      // TimeControl remains a pure projection of session time events
       expect(rig.front.low.time.state.get().time?.simMs).toBe(1000);
 
       stopClock();
@@ -461,6 +614,8 @@ describe('the front door: time operations', () => {
     it('resets valuesSimMs on run switch without leaking the previous run clock', async () => {
       const rig = await running();
       await rig.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      const stopVar = rig.front.variable('Score.score.last_hit_time_ms').subscribe(() => undefined);
+      await rig.turn();
       await rig.deliver(valuesMsg('1', 1040, 1030));
       expect(rig.front.clock.get().sim_ms).toBe(1040);
 
@@ -479,8 +634,6 @@ describe('the front door: time operations', () => {
       const clockUpdates: (number | null)[] = [];
       const stopClock = rig.front.clock.subscribe((c) => clockUpdates.push(c.sim_ms));
 
-      // Switch to run 2 (no time event yet -> sim_ms must immediately be null, never 1040,
-      // including when read inside front.status and front.controls subscribers)
       await rig.deliver({ type: 'session', session: summary({ phase: 'starting' }, 2) });
       expect(rig.front.clock.get().sim_ms).toBeNull();
       expect(seenOnSwitch).toEqual([{ sessionId: '2', simMs: null }]);
@@ -488,15 +641,12 @@ describe('the front door: time operations', () => {
       expect(seenOnControls).toEqual([{ pauseOk: false, simMs: null }]);
       expect(clockUpdates).toEqual([null]);
 
-      // A late values frame tagged with run 1 is ignored on run 2
       await rig.deliver(valuesMsg('1', 2000, 2000));
       expect(rig.front.clock.get().sim_ms).toBeNull();
 
-      // Run 2 values advance run 2's clock
       await rig.deliver(event(stateEvent(1), 2), valuesMsg('2', 60, 60));
       expect(rig.front.clock.get().sim_ms).toBe(60);
 
-      // Switching again via hello also updates clock before status/controls subscribers fire
       seenOnStatus.length = 0;
       seenOnControls.length = 0;
       await rig.deliver(
@@ -516,12 +666,17 @@ describe('the front door: time operations', () => {
       stopControls();
       stopStatus();
       stopSession();
+      stopVar();
     });
 
     it('never exceeds ended, crashed, or finishing time with valuesSimMs and keeps step arrival on session state', async () => {
-      // 1. Finishing (result arrived while launcher still running)
+      // 1. Finishing
       const finishing = await running();
       await finishing.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      const stopFinVar = finishing.front
+        .variable('Score.score.last_hit_time_ms')
+        .subscribe(() => undefined);
+      await finishing.turn();
       await finishing.deliver(valuesMsg('1', 620, 620));
       expect(finishing.front.clock.get().sim_ms).toBe(620);
       await finishing.deliver(
@@ -543,7 +698,6 @@ describe('the front door: time operations', () => {
           },
         }),
       );
-      // With result present, clock falls back to session time (500) rather than active valuesSimMs (620)
       expect(finishing.front.clock.get().sim_ms).toBe(500);
 
       // 2. Ended run
@@ -564,10 +718,15 @@ describe('the front door: time operations', () => {
       });
       await finishing.deliver(valuesMsg('1', 900, 900));
       expect(finishing.front.clock.get().sim_ms).toBe(500);
+      stopFinVar();
 
       // 3. Crashed run
       const crashed = await running();
       await crashed.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      const stopCrashVar = crashed.front
+        .variable('Score.score.last_hit_time_ms')
+        .subscribe(() => undefined);
+      await crashed.turn();
       await crashed.deliver(valuesMsg('1', 640, 640));
       expect(crashed.front.clock.get().sim_ms).toBe(640);
       await crashed.deliver({
@@ -586,24 +745,30 @@ describe('the front door: time operations', () => {
         }),
       });
       expect(crashed.front.clock.get().sim_ms).toBe(500);
+      stopCrashVar();
 
-      // 4. Step arrival still waits for session paused_at_ms (standsAt/onItsWay unchanged)
-      const stepping = await running(pausedState(1, 500));
+      // 4. Step arrival waits for exact session state, never Watch values frames
+      const stepping = await running(pausedAt(1, 500, 1));
       await stepping.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      const stopStepVar = stepping.front
+        .variable('Score.score.last_hit_time_ms')
+        .subscribe(() => undefined);
+      await stepping.turn();
       let stepDone = false;
       const step = stepping.front.time.step(30).then(() => (stepDone = true));
-      const id = stepping.timeBody().id;
+      stepping.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 30, at_ms: 530, time_epoch: 2 }));
       await stepping.deliver(
-        event(commandEvent(60, 'step', id, { ms: 30, at_ms: 530 })),
-        event(stateEvent(2, { paused: false })),
+        event(stateEvent(2, { paused: false, paused_at_ns: null, time_epoch: 2 })),
       );
-      // Even when values.sim_ms reaches 530, step does not resolve until paused_at_ms arrives
       await stepping.deliver(valuesMsg('1', 530, 530, true));
       expect(stepping.front.clock.get().sim_ms).toBe(530);
       expect(stepDone).toBe(false);
-      await stepping.deliver(event(pausedState(3, 530)));
+      await stepping.deliver(event(pausedAt(3, 530, 2)));
       await step;
       expect(stepDone).toBe(true);
+      stopStepVar();
     });
   });
 });

@@ -500,9 +500,23 @@ export function createSmokeFront(smoke: SmokeState): Front {
     time: {
       pause: async () => undefined,
       resume: async () => undefined,
-      step: async () => undefined,
+      step: async (ms: number) => ({
+        from_ms: 0,
+        to_ms: ms,
+        delta_ms: ms,
+        from_ns: 0n,
+        to_ns: BigInt(Math.round(ms * 1_000_000)),
+        initial_hold: false,
+      }),
       setSpeed: async () => undefined,
-      runUntil: async () => undefined,
+      runUntil: async (atMs: number) => ({
+        from_ms: 0,
+        to_ms: atMs,
+        delta_ms: atMs,
+        from_ns: 0n,
+        to_ns: BigInt(Math.round(atMs * 1_000_000)),
+        initial_hold: false,
+      }),
     },
     variable: (ref: string) => {
       let cell = variables.get(ref);

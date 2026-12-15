@@ -4,7 +4,6 @@ import {
   commandEvent,
   notRunning,
   ok,
-  pausedState,
   serverAllowed,
   startOk,
   stateEvent,
@@ -13,6 +12,40 @@ import {
   helloMsg,
 } from './testing/front-harness';
 import type { CheckResult } from './protocol';
+
+function pausedAt(rev: number, atMs: number, epoch = rev, extra: Record<string, unknown> = {}) {
+  return stateEvent(
+    rev,
+    {
+      paused: true,
+      paused_at_ms: atMs,
+      paused_at_ns: atMs * 1_000_000,
+      time_epoch: epoch,
+      ...extra,
+    },
+    { pause: ok, resume: ok, step: { ...ok, min_ms: 10, max_ms: 5000 } },
+  );
+}
+
+function timeDecisionAck(
+  runId: string | number,
+  command: 'pause' | 'resume' | 'step' | 'run_until' | 'speed',
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    run_id: String(runId),
+    command: { command, ...(extra['at_ms'] !== undefined ? { at_ms: extra['at_ms'] } : {}) },
+    decision: {
+      accepted: true,
+      command,
+      id: 1,
+      seq: 60,
+      reason: null,
+      message: null,
+      ...extra,
+    },
+  };
+}
 
 function readyVariablesMsg(
   runId: string,
@@ -213,6 +246,8 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
               paused: true,
               holding: true,
               paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
             },
             {
               pause: ok,
@@ -239,25 +274,27 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       // Auto-resume is sent after write is queued
       const resumeReq = rig.http.expectOne('api/time');
       expect(resumeReq.request.body).toMatchObject({ command: 'resume', run_id: '1' });
-      const resumeId = (resumeReq.request.body as { id: number }).id;
-      resumeReq.flush({ accepted: true });
-      await rig.deliver(event(commandEvent(2, 'resume', resumeId), 1), {
-        type: 'operation',
-        run_id: '1',
-        seq: 1,
-        state: 'applied',
-        done: true,
-        peers: {
-          Engine: {
-            state: 'applied',
-            applied_at_ms: 0,
-            late: false,
-            reason: null,
-            applied_writes: 1,
-            failed_write: null,
+      resumeReq.flush(timeDecisionAck(1, 'resume', { time_epoch: 2 }));
+      await rig.deliver(
+        event(stateEvent(2, { phase: 'running', paused: false, holding: false, time_epoch: 2 }), 1),
+        {
+          type: 'operation',
+          run_id: '1',
+          seq: 1,
+          state: 'applied',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
           },
         },
-      });
+      );
 
       await startPromise;
       expect(rig.front.status.get().problem).toBeNull();
@@ -337,6 +374,8 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
                 paused: true,
                 holding: true,
                 paused_at_ms: 0,
+                paused_at_ns: 0,
+                time_epoch: 1,
               },
               {
                 pause: ok,
@@ -368,10 +407,15 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       const resumeReq = rig.http.expectOne('api/time');
       expect(resumeReq.request.body).toMatchObject({ command: 'resume', run_id: '2' });
-      const resumeId = (resumeReq.request.body as { id: number }).id;
-      resumeReq.flush({ accepted: true });
+      resumeReq.flush(timeDecisionAck(2, 'resume', { time_epoch: 2 }));
       await rig.deliver(
-        { ...event(commandEvent(2, 'resume', resumeId), 2), stream_seq: 13 },
+        {
+          ...event(
+            stateEvent(2, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+            2,
+          ),
+          stream_seq: 13,
+        },
         {
           type: 'operation',
           stream_seq: 14,
@@ -418,6 +462,8 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
               paused: true,
               holding: true,
               paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
             },
             {
               pause: ok,
@@ -497,7 +543,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             1,
-            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            },
             {
               pause: ok,
               resume: ok,
@@ -517,11 +570,9 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
 
       const resumeReq = rig.http.expectOne('api/time');
-      const resumeId = (resumeReq.request.body as { id: number }).id;
-      resumeReq.flush({ accepted: true });
+      resumeReq.flush(timeDecisionAck(1, 'resume', { time_epoch: 2 }));
       await rig.deliver(
-        event(commandEvent(2, 'resume', resumeId), 1),
-        event(stateEvent(3, { phase: 'running', paused: false, holding: false }), 1),
+        event(stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }), 1),
         {
           type: 'operation',
           run_id: '1',
@@ -594,7 +645,17 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
       });
       await rig.deliver(
-        event(stateEvent(1, { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 }), 1),
+        event(
+          stateEvent(1, {
+            phase: 'waiting',
+            paused: true,
+            holding: true,
+            paused_at_ms: 0,
+            paused_at_ns: 0,
+            time_epoch: 1,
+          }),
+          1,
+        ),
       );
       await rig.turn();
 
@@ -659,7 +720,17 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
       });
       await rig.deliver(
-        event(stateEvent(1, { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 }), 1),
+        event(
+          stateEvent(1, {
+            phase: 'waiting',
+            paused: true,
+            holding: true,
+            paused_at_ms: 0,
+            paused_at_ns: 0,
+            time_epoch: 1,
+          }),
+          1,
+        ),
         readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
       );
       await rig.turn();
@@ -758,6 +829,8 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
               paused: true,
               holding: true,
               paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
             },
             {
               pause: ok,
@@ -776,25 +849,27 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
       await rig.turn();
       const res0 = rig.http.expectOne('api/time');
-      const res0Id = (res0.request.body as { id: number }).id;
-      res0.flush({ accepted: true });
-      await rig.deliver(event(commandEvent(2, 'resume', res0Id), 1), {
-        type: 'operation',
-        run_id: '1',
-        seq: 1,
-        state: 'applied',
-        done: true,
-        peers: {
-          Engine: {
-            state: 'applied',
-            applied_at_ms: 0,
-            late: false,
-            reason: null,
-            applied_writes: 1,
-            failed_write: null,
+      res0.flush(timeDecisionAck(1, 'resume', { time_epoch: 2 }));
+      await rig.deliver(
+        event(stateEvent(2, { phase: 'running', paused: false, holding: false, time_epoch: 2 }), 1),
+        {
+          type: 'operation',
+          run_id: '1',
+          seq: 1,
+          state: 'applied',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
           },
         },
-      });
+      );
       await rig.turn();
       await rig.deliver(endSession(1, true));
       await rig.turn();
@@ -807,17 +882,19 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 2) });
       await rig.deliver(
-        event(pausedState(1, 0), 2),
+        event(pausedAt(1, 0, 1), 2),
         readyVariablesMsg('2', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
       expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 50 });
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 2),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 2),
         {
           type: 'values',
           watch_id: 1,
@@ -826,7 +903,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
           paused: true,
           peers: { Engine: { sample_ms: 50, values: { speed: 1234 } } },
         },
-        event(pausedState(2, 50), 2),
+        event(pausedAt(2, 50, 2), 2),
       );
       await rig.turn();
 
@@ -910,7 +987,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             1,
-            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            },
             {
               pause: ok,
               resume: ok,
@@ -931,10 +1015,12 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
       expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 50 });
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
         {
           type: 'operation',
           run_id: '1',
@@ -952,7 +1038,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
             },
           },
         },
-        event(pausedState(3, 50), 1),
+        event(pausedAt(3, 50, 2), 1),
       );
       await rig.turn();
 
@@ -981,7 +1067,17 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
       });
       await rig.deliver(
-        event(stateEvent(1, { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 }), 1),
+        event(
+          stateEvent(1, {
+            phase: 'waiting',
+            paused: true,
+            holding: true,
+            paused_at_ms: 0,
+            paused_at_ns: 0,
+            time_epoch: 1,
+          }),
+          1,
+        ),
         readyVariablesMsg('1', [{ name: 'throttle', role: 'input' }]),
       );
       await rig.turn();
@@ -1022,7 +1118,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         type: 'session',
         session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
       });
-      await rig.deliver(event(pausedState(1, 0), 1));
+      await rig.deliver(event(pausedAt(1, 0, 1), 1));
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
@@ -1031,9 +1127,11 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         at_ms: 50,
         run_id: '1',
       });
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
-      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1));
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
+      await rig.deliver(event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1));
       await rig.turn();
 
       // Another client replaces run 1 with active run 2 while run_until is in flight.
@@ -1069,13 +1167,15 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         type: 'session',
         session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
       });
-      await rig.deliver(event(pausedState(1, 0), 1));
+      await rig.deliver(event(pausedAt(1, 0, 1), 1));
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
-      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1));
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
+      await rig.deliver(event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1));
       await rig.turn();
 
       // Another client replaces run 1 with active run 2 (which stays running and never ends).
@@ -1161,7 +1261,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedState(1, 0), 1),
+        event(pausedAt(1, 0, 1), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
         {
           type: 'values',
@@ -1175,13 +1275,15 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
 
       // Deliver pausedState(50) BEFORE values(paused:true, sim_ms:50) — real-world order.
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
-        event(pausedState(2, 50), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
+        event(pausedAt(2, 50, 2), 1),
       );
       await rig.turn();
 
@@ -1249,7 +1351,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             1,
-            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            },
             {
               pause: ok,
               resume: ok,
@@ -1277,8 +1386,10 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
       expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 0 });
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
 
       // In-flight holding values arriving before command(run_until) carry holding: true and are ignored.
       await rig.deliver({
@@ -1293,7 +1404,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
 
       // command(run_until, at_ms: 0) arrives while STILL holding -> must NOT resolve runUntil(0) prematurely!
-      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 0 }), 1));
+      await rig.deliver(event(commandEvent(2, 'run_until', 1, { at_ms: 0 }), 1));
       await rig.turn();
       rig.http.expectNone('api/stop-session');
 
@@ -1302,7 +1413,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             3,
-            { phase: 'running', paused: true, holding: false, paused_at_ms: 0 },
+            {
+              phase: 'running',
+              paused: true,
+              holding: false,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 2,
+            },
             {
               pause: ok,
               resume: ok,
@@ -1365,7 +1483,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             1,
-            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            },
             {
               pause: ok,
               resume: ok,
@@ -1392,8 +1517,10 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
       expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 0 });
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
 
       // Cross-channel race: post-step-0 values (holding omitted) arrive BEFORE
       // event(command: run_until) and event(state: holding=false). Must NOT be discarded!
@@ -1409,11 +1536,18 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       // Launcher events arrive afterwards -> must settle immediately with 800 without waiting for another values frame.
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 0 }), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 0 }), 1),
         event(
           stateEvent(
             3,
-            { phase: 'running', paused: true, holding: false, paused_at_ms: 0 },
+            {
+              phase: 'running',
+              paused: true,
+              holding: false,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 2,
+            },
             {
               pause: ok,
               resume: ok,
@@ -1464,7 +1598,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             1,
-            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            },
             {
               pause: ok,
               resume: ok,
@@ -1482,12 +1623,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
       expect(untilReq.request.body).toMatchObject({ command: 'run_until', at_ms: 0 });
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
 
       // Cross-channel race: event(command: run_until) arrives first, THEN a stale
       // holding values(holding: true, peers: {}) frame arrives, THEN event(state: holding=false).
-      await rig.deliver(event(commandEvent(2, 'run_until', untilId, { at_ms: 0 }), 1));
+      await rig.deliver(event(commandEvent(2, 'run_until', 1, { at_ms: 0 }), 1));
       await rig.turn();
       await rig.deliver({
         type: 'values',
@@ -1503,7 +1646,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             3,
-            { phase: 'running', paused: true, holding: false, paused_at_ms: 0 },
+            {
+              phase: 'running',
+              paused: true,
+              holding: false,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 2,
+            },
             {
               pause: ok,
               resume: ok,
@@ -1567,7 +1717,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedState(1, 0), 1),
+        event(pausedAt(1, 0, 1), 1),
         readyVariablesMsg('1', [
           { name: 'other', role: 'output' },
           { name: 'speed', role: 'output' },
@@ -1576,11 +1726,13 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
-        event(pausedState(2, 50), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
+        event(pausedAt(2, 50, 2), 1),
       );
       await rig.turn();
 
@@ -1633,17 +1785,19 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedState(1, 0), 1),
+        event(pausedAt(1, 0, 1), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
-        event(pausedState(2, 50), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
+        event(pausedAt(2, 50, 2), 1),
       );
       await rig.turn();
 
@@ -1672,17 +1826,19 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedState(1, 0), 1),
+        event(pausedAt(1, 0, 1), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
-        event(pausedState(2, 50), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
+        event(pausedAt(2, 50, 2), 1),
       );
       await rig.turn();
 
@@ -1732,17 +1888,19 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedState(1, 0), 1),
+        event(pausedAt(1, 0, 1), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
-        event(pausedState(2, 50), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
+        event(pausedAt(2, 50, 2), 1),
       );
       await rig.turn();
 
@@ -1773,17 +1931,19 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedState(1, 0), 1),
+        event(pausedAt(1, 0, 1), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const untilId = (untilReq.request.body as { id: number }).id;
-      untilReq.flush({ accepted: true });
+      const untilBody = untilReq.request.body as { run_id: string; at_ms: number };
+      untilReq.flush(
+        timeDecisionAck(untilBody.run_id, 'run_until', { at_ms: untilBody.at_ms, time_epoch: 2 }),
+      );
       await rig.deliver(
-        event(commandEvent(2, 'run_until', untilId, { at_ms: 50 }), 1),
-        event(pausedState(2, 50), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
+        event(pausedAt(2, 50, 2), 1),
       );
       await rig.turn();
 
@@ -1817,17 +1977,17 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedState(1, 0), 1),
+        event(pausedAt(1, 0, 1), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
 
       const u1 = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const u1Id = (u1.request.body as { id: number }).id;
-      u1.flush({ accepted: true });
+      const u1Body = u1.request.body as { run_id: string; at_ms: number };
+      u1.flush(timeDecisionAck(u1Body.run_id, 'run_until', { at_ms: u1Body.at_ms, time_epoch: 2 }));
       await rig.deliver(
-        event(commandEvent(2, 'run_until', u1Id, { at_ms: 50 }), 1),
-        event(pausedState(2, 50), 1),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
+        event(pausedAt(2, 50, 2), 1),
       );
       await rig.turn();
 
@@ -1856,17 +2016,17 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 2) });
       await rig.deliver(
-        event(pausedState(1, 0), 2),
+        event(pausedAt(1, 0, 1), 2),
         readyVariablesMsg('2', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
 
       const u2 = await vi.waitFor(() => rig.http.expectOne('api/time'));
-      const u2Id = (u2.request.body as { id: number }).id;
-      u2.flush({ accepted: true });
+      const u2Body = u2.request.body as { run_id: string; at_ms: number };
+      u2.flush(timeDecisionAck(u2Body.run_id, 'run_until', { at_ms: u2Body.at_ms, time_epoch: 2 }));
       await rig.deliver(
-        event(commandEvent(2, 'run_until', u2Id, { at_ms: 50 }), 2),
-        event(pausedState(2, 50), 2),
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 2),
+        event(pausedAt(2, 50, 2), 2),
       );
       await vi.advanceTimersByTimeAsync(1100);
 
@@ -2102,7 +2262,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             1,
-            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            },
             {
               pause: ok,
               resume: ok,
@@ -2120,25 +2287,27 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       rig.http.expectOne('api/write').flush({ run_id: '2', operation: 1 });
       await rig.turn();
       const res1 = rig.http.expectOne('api/time');
-      const res1Id = (res1.request.body as { id: number }).id;
-      res1.flush({ accepted: true });
-      await rig.deliver(event(commandEvent(2, 'resume', res1Id), 2), {
-        type: 'operation',
-        run_id: '2',
-        seq: 1,
-        state: 'applied',
-        done: true,
-        peers: {
-          Engine: {
-            state: 'applied',
-            applied_at_ms: 0,
-            late: false,
-            reason: null,
-            applied_writes: 1,
-            failed_write: null,
+      res1.flush(timeDecisionAck(2, 'resume', { time_epoch: 2 }));
+      await rig.deliver(
+        event(stateEvent(2, { phase: 'running', paused: false, holding: false, time_epoch: 2 }), 2),
+        {
+          type: 'operation',
+          run_id: '2',
+          seq: 1,
+          state: 'applied',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
           },
         },
-      });
+      );
       await rig.turn();
       await rig.deliver(endSession(2, true));
       await rig.turn();
@@ -2157,7 +2326,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             1,
-            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            },
             {
               pause: ok,
               resume: ok,
@@ -2175,25 +2351,27 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       rig.http.expectOne('api/write').flush({ run_id: '3', operation: 1 });
       await rig.turn();
       const res3 = rig.http.expectOne('api/time');
-      const res3Id = (res3.request.body as { id: number }).id;
-      res3.flush({ accepted: true });
-      await rig.deliver(event(commandEvent(2, 'resume', res3Id), 3), {
-        type: 'operation',
-        run_id: '3',
-        seq: 1,
-        state: 'applied',
-        done: true,
-        peers: {
-          Engine: {
-            state: 'applied',
-            applied_at_ms: 0,
-            late: false,
-            reason: null,
-            applied_writes: 1,
-            failed_write: null,
+      res3.flush(timeDecisionAck(3, 'resume', { time_epoch: 2 }));
+      await rig.deliver(
+        event(stateEvent(2, { phase: 'running', paused: false, holding: false, time_epoch: 2 }), 3),
+        {
+          type: 'operation',
+          run_id: '3',
+          seq: 1,
+          state: 'applied',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
           },
         },
-      });
+      );
       await rig.turn();
       await rig.deliver(endSession(3, true));
 
@@ -2279,7 +2457,14 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         event(
           stateEvent(
             1,
-            { phase: 'waiting', paused: true, holding: true, paused_at_ms: 0 },
+            {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            },
             {
               pause: ok,
               resume: ok,
@@ -2298,25 +2483,27 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       writeReq.flush({ run_id: '1', operation: 1 });
       await rigSweep.turn();
       const resumeReq = rigSweep.http.expectOne('api/time');
-      const resumeId = (resumeReq.request.body as { id: number }).id;
-      resumeReq.flush({ accepted: true });
-      await rigSweep.deliver(event(commandEvent(2, 'resume', resumeId), 1), {
-        type: 'operation',
-        run_id: '1',
-        seq: 1,
-        state: 'applied',
-        done: true,
-        peers: {
-          Engine: {
-            state: 'applied',
-            applied_at_ms: 0,
-            late: false,
-            reason: null,
-            applied_writes: 1,
-            failed_write: null,
+      resumeReq.flush(timeDecisionAck(1, 'resume', { time_epoch: 2 }));
+      await rigSweep.deliver(
+        event(stateEvent(2, { phase: 'running', paused: false, holding: false, time_epoch: 2 }), 1),
+        {
+          type: 'operation',
+          run_id: '1',
+          seq: 1,
+          state: 'applied',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
           },
         },
-      });
+      );
       await rigSweep.deliver(endSession(1, true));
       await onMeasureStarted;
       rigSweep.front.close();

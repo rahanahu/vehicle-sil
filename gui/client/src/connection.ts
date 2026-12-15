@@ -1,3 +1,4 @@
+import { parseProtocolJson } from './protocol/index';
 import { ErrorSink, Readable, Writable, callEach, derived, rethrowLater } from './values';
 
 /** closed: not connected (also while waiting to reconnect), connecting: connecting, open: connected. */
@@ -51,20 +52,21 @@ export const STEADY_MS = 30_000;
 const NOT_OPENED = 1006;
 
 /**
- * Notifications whose arrival settles initial sync, a command acknowledgement, a write operation, or an error:
- * flushed on a microtask rather than waiting up to BATCH_MS.
+ * Notifications whose arrival settles initial sync, state transitions, session changes, a command acknowledgement,
+ * a write operation, or an error: flushed on a microtask rather than waiting up to BATCH_MS.
  */
 function isImmediateMessage(message: unknown): boolean {
   if (typeof message !== 'object' || message === null) return false;
   const type = (message as { type?: unknown }).type;
-  if (type === 'synced' || type === 'operation' || type === 'error') return true;
+  if (type === 'synced' || type === 'operation' || type === 'error' || type === 'session') {
+    return true;
+  }
   if (type === 'event') {
     const inner = (message as { event?: unknown }).event;
-    return (
-      typeof inner === 'object' &&
-      inner !== null &&
-      (inner as { event?: unknown }).event === 'command'
-    );
+    if (typeof inner === 'object' && inner !== null) {
+      const eventName = (inner as { event?: unknown }).event;
+      return eventName === 'command' || eventName === 'state';
+    }
   }
   return false;
 }
@@ -169,12 +171,14 @@ export interface ClientConnection {
 export class Connection implements ClientConnection {
   private readonly onError: ErrorSink;
   private readonly stateValue: Writable<ConnectionState>;
+  private readonly epochValue: Writable<number>;
   private readonly failureCount: Writable<number>;
   private readonly lastCloseValue: Writable<CloseInfo | null>;
   private readonly batchListeners = new Set<(batch: readonly unknown[]) => void>();
   private readonly unreadableListeners = new Set<(text: string) => void>();
   private socket: SocketLike | null = null;
   private connectionEpoch = 0;
+  private linkEpochCounter = 0;
   private attemptRevision = 0;
   private wanted = false;
   /** Consecutive drops without a readable notification. */
@@ -196,6 +200,8 @@ export class Connection implements ClientConnection {
   private pending: unknown[] = [];
 
   readonly state: Readable<ConnectionState>;
+  /** Monotonic WebSocket connection epoch `L`, incremented on every open, disconnect, close, and reconnect. */
+  readonly epoch: Readable<number>;
   readonly failures: Readable<number>;
   readonly lastClose: Readable<CloseInfo | null>;
   readonly tryAgainReason: Readable<string | null>;
@@ -203,9 +209,11 @@ export class Connection implements ClientConnection {
   constructor(private readonly options: ConnectionOptions) {
     this.onError = options.onError ?? rethrowLater;
     this.stateValue = new Writable<ConnectionState>('closed', Object.is, this.onError);
+    this.epochValue = new Writable<number>(0, Object.is, this.onError);
     this.failureCount = new Writable<number>(0, Object.is, this.onError);
     this.lastCloseValue = new Writable<CloseInfo | null>(null, Object.is, this.onError);
     this.state = this.stateValue.readonly();
+    this.epoch = this.epochValue.readonly();
     this.failures = this.failureCount.readonly();
     this.lastClose = this.lastCloseValue.readonly();
     this.tryAgainReason = derived(
@@ -229,6 +237,7 @@ export class Connection implements ClientConnection {
   /** Disconnects, without reconnecting. Drops notifications still being batched. */
   close(): void {
     const revision = ++this.attemptRevision;
+    const wasActive = this.wanted || this.socket !== null || this.stateValue.get() !== 'closed';
     this.wanted = false;
     this.restarts = 0;
     this.attempts = 0;
@@ -238,6 +247,7 @@ export class Connection implements ClientConnection {
     this.dropPending();
     const socket = this.socket;
     this.socket = null;
+    if (wasActive) this.bumpLinkEpoch();
     socket?.close();
     if (revision === this.attemptRevision) this.stateValue.set('closed');
   }
@@ -258,6 +268,7 @@ export class Connection implements ClientConnection {
     clearTimeout(this.steadyTimer);
     const socket = this.socket;
     this.socket = null;
+    this.bumpLinkEpoch();
     socket?.close();
     if (revision !== this.attemptRevision) return;
     this.stateValue.set('closed');
@@ -400,8 +411,21 @@ export class Connection implements ClientConnection {
     return this.connectionEpoch;
   }
 
+  /** Current monotonic WebSocket connection epoch `L` (incremented on every open, disconnect, close, and reconnect). */
+  linkEpoch(): number {
+    return this.linkEpochCounter;
+  }
+
+  private bumpLinkEpoch(): number {
+    const next = ++this.linkEpochCounter;
+    this.epochValue.set(next);
+    return next;
+  }
+
   private openSocket(currentAttempt: () => boolean): void {
     ++this.connectionEpoch;
+    this.bumpLinkEpoch();
+    if (!currentAttempt()) return;
     const greeting = this.options.greeting();
     if (!currentAttempt()) return;
     this.stateValue.set('connecting');
@@ -413,6 +437,8 @@ export class Connection implements ClientConnection {
       open: () => {
         if (!current()) return;
         opened = true;
+        this.bumpLinkEpoch();
+        if (!current()) return;
         this.stateValue.set('open');
         if (!current()) return;
         clearTimeout(this.steadyTimer);
@@ -430,7 +456,7 @@ export class Connection implements ClientConnection {
         if (!current()) return;
         let message: unknown;
         try {
-          message = JSON.parse(text);
+          message = parseProtocolJson(text);
         } catch {
           // Unknown what was lost: report it and receive again from hello. The delay grows with each unreadable message
           // and is not reset until the connection stays up for STEADY_MS (so a peer that alternates readable and
@@ -469,6 +495,8 @@ export class Connection implements ClientConnection {
         this.socket = null;
         const closedEpoch = this.connectionEpoch;
         clearTimeout(this.steadyTimer);
+        this.bumpLinkEpoch();
+        if (this.connectionEpoch !== closedEpoch) return;
         if (!opened) this.failureCount.update((n) => n + 1);
         if (this.connectionEpoch !== closedEpoch) return;
         this.lastCloseValue.set({ code, reason });

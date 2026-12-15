@@ -716,7 +716,7 @@ export class Workbench {
   async setSpeed(value: string, target: RunTarget | null) {
     this.cancelInspect();
     if (this.live() && value)
-      await this.front()!.time.setSpeed(value === 'max' ? value : Number(value), target);
+      await this.front()!.time.setSpeed(value === 'max' ? value : Number(value), { target });
     this.speed.set(value);
     this.check.set(null);
   }

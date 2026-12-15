@@ -1,7 +1,6 @@
 // Sequential multi-run parameter sweep engine (`front.sweep()`). Internal module.
 import type { GuiClient } from './client';
 import { FrontActions, actionError } from './front-actions';
-import { standsAt } from './front-compose';
 import { type StagedParameterController, isActiveRunState } from './front-staged';
 import {
   ActionError,
@@ -485,16 +484,18 @@ export async function runFrontSweep<T = unknown>(
           stagedAppliedPromise?.catch(() => undefined);
           await front.run.ready(waitOpts);
           const minFrameGen = currentValuesFrameGen(low.variables);
-          const runUntilPromise = withAbortSignal(
-            front.time.runUntil(item.runUntilMs, ownedRun ?? undefined),
-            signal,
-          );
+          const runUntilPromise = front.time.runUntil(item.runUntilMs, {
+            ...(ownedRun ? { target: ownedRun } : {}),
+            ...(signal !== undefined ? { signal } : {}),
+            ...(sweepOptions?.timeoutMs !== undefined ? { timeoutMs: sweepOptions.timeoutMs } : {}),
+          });
+          let stepWindow: Awaited<typeof runUntilPromise>;
           if (stagedAppliedPromise) {
-            await Promise.all([runUntilPromise, stagedAppliedPromise]);
+            [stepWindow] = await Promise.all([runUntilPromise, stagedAppliedPromise]);
           } else {
-            await runUntilPromise;
+            stepWindow = await runUntilPromise;
           }
-          const targetMs = standsAt(low.session.session.get()) ?? item.runUntilMs;
+          const targetMs = stepWindow.to_ms;
           if (collectedVars.length > 0) {
             await waitCollectedSettled(
               ctx,

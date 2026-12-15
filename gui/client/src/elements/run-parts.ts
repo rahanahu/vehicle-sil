@@ -410,7 +410,7 @@ export class VsilTimeControlsElement extends Part {
     const stepLabel = () => this.getAttribute('label-step') ?? uiText('step');
     const untilLabel = () => this.getAttribute('label-run-until') ?? uiText('run-until');
 
-    const makeTimeButton = (label: string, action: () => Promise<void>) => {
+    const makeTimeButton = (label: string, action: () => Promise<unknown>) => {
       const btn = h('button', { type: 'button' }, label);
       const why = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
       why.hidden = true;

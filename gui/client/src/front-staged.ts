@@ -621,7 +621,7 @@ export function createStagedParameterController(
       const appliedPromise = queued.applied(waitOpts);
       appliedPromise.catch(() => undefined);
       const target = started ?? low.session.currentTarget();
-      await withAbortSignal(actions.resume(target), signal);
+      await withAbortSignal(actions.resume(target !== null ? { target } : undefined), signal);
       await appliedPromise;
       return null;
     } catch (error: unknown) {
