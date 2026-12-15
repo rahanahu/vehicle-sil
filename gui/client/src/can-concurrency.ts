@@ -86,9 +86,9 @@ export function createCanConcurrencyGate(
     get activeCount(): number {
       return inFlight.length;
     },
-    async run<T>(fn: (signal: AbortSignal) => Promise<T>, callerSignal?: AbortSignal): Promise<T> {
+    run<T>(fn: (signal: AbortSignal) => Promise<T>, callerSignal?: AbortSignal): Promise<T> {
       if (callerSignal?.aborted) {
-        throw createCallerAbortError(callerSignal);
+        return Promise.reject(createCallerAbortError(callerSignal));
       }
 
       while (inFlight.length >= limit) {
@@ -106,31 +106,93 @@ export function createCanConcurrencyGate(
         callerAborted: false,
       };
 
-      const onCallerAbort = () => {
-        entry.callerAborted = true;
-        combinedAc.abort(callerSignal?.reason);
-      };
-      const onInternalAbort = () => {
-        combinedAc.abort(internalAc.signal.reason);
-      };
-
-      callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
-      internalAc.signal.addEventListener('abort', onInternalAbort, { once: true });
-      inFlight.push(entry);
-
-      try {
-        return await fn(combinedAc.signal);
-      } catch (error) {
-        if (entry.superseded && !entry.callerAborted && isAbortLikeError(error)) {
-          throw new CanSupersededAbortError();
-        }
-        throw error;
-      } finally {
+      const removeEntry = () => {
         const idx = inFlight.indexOf(entry);
         if (idx !== -1) inFlight.splice(idx, 1);
-        callerSignal?.removeEventListener('abort', onCallerAbort);
-        internalAc.signal.removeEventListener('abort', onInternalAbort);
-      }
+      };
+
+      return new Promise<T>((resolve, reject) => {
+        let settled = false;
+
+        const cleanup = () => {
+          removeEntry();
+          callerSignal?.removeEventListener('abort', onCallerAbort);
+          internalAc.signal.removeEventListener('abort', onInternalAbort);
+        };
+
+        const abortError = (): unknown => {
+          if (entry.superseded && !entry.callerAborted) {
+            return new CanSupersededAbortError();
+          }
+          if (entry.callerAborted && callerSignal) {
+            return createCallerAbortError(callerSignal);
+          }
+          const reason = combinedAc.signal.reason;
+          if (reason instanceof Error) return reason;
+          return createCallerAbortError(combinedAc.signal);
+        };
+
+        const settleOnAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(abortError());
+        };
+
+        const onCallerAbort = () => {
+          entry.callerAborted = true;
+          removeEntry();
+          combinedAc.abort(callerSignal?.reason);
+          queueMicrotask(settleOnAbort);
+        };
+        const onInternalAbort = () => {
+          removeEntry();
+          combinedAc.abort(internalAc.signal.reason);
+          queueMicrotask(settleOnAbort);
+        };
+
+        callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+        internalAc.signal.addEventListener('abort', onInternalAbort, { once: true });
+        inFlight.push(entry);
+
+        let rawPromise: Promise<T>;
+        try {
+          rawPromise = Promise.resolve(fn(combinedAc.signal));
+        } catch (error) {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (entry.superseded && !entry.callerAborted && isAbortLikeError(error)) {
+            reject(new CanSupersededAbortError());
+          } else {
+            reject(error);
+          }
+          return;
+        }
+
+        rawPromise.then(
+          (value) => {
+            if (settled) return;
+            if (combinedAc.signal.aborted) {
+              settleOnAbort();
+              return;
+            }
+            settled = true;
+            cleanup();
+            resolve(value);
+          },
+          (error: unknown) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (entry.superseded && !entry.callerAborted && isAbortLikeError(error)) {
+              reject(new CanSupersededAbortError());
+              return;
+            }
+            reject(error);
+          },
+        );
+      });
     },
     abortAll(reason?: unknown): void {
       while (inFlight.length > 0) {

@@ -162,9 +162,10 @@ describe('CanConcurrencyGate', () => {
     expect(s3.aborted).toBe(false);
     expect(gate.activeCount).toBe(2);
 
-    // Late resolution of superseded query #1 must not alter activeCount or evict #2/#3.
+    // Superseded query #1 settles immediately with CanSupersededAbortError; late resolution must be
+    // swallowed (zero stale data) and must not alter activeCount or evict #2/#3.
+    await expect(p1).rejects.toBeInstanceOf(CanSupersededAbortError);
     d1.resolve('late-one');
-    await expect(p1).resolves.toBe('late-one');
     expect(gate.activeCount).toBe(2);
     expect(s2.aborted).toBe(false);
     expect(s3.aborted).toBe(false);
@@ -175,8 +176,8 @@ describe('CanConcurrencyGate', () => {
     expect(s3.aborted).toBe(false);
     expect(gate.activeCount).toBe(2);
 
-    d2.reject(new HttpError(0, 'aborted', null));
     await expect(p2).rejects.toBeInstanceOf(CanSupersededAbortError);
+    d2.reject(new HttpError(0, 'aborted', null));
     expect(gate.activeCount).toBe(2);
     expect(s3.aborted).toBe(false);
 
@@ -184,6 +185,55 @@ describe('CanConcurrencyGate', () => {
     d4.resolve('four');
     await expect(p3).resolves.toBe('three');
     await expect(p4).resolves.toBe('four');
+    expect(gate.activeCount).toBe(0);
+  });
+
+  it('B4: unresponsive transport settles immediately on supersession and caller abort, frees slot immediately, and swallows late 200', async () => {
+    const gate = createCanConcurrencyGate(2);
+    const d1 = deferred<string>();
+    const d2 = deferred<string>();
+    const d3 = deferred<string>();
+    const d4 = deferred<string>();
+
+    // 1. Caller abort on unresponsive transport frees slot immediately and settles without waiting for fn
+    const callerAc = new AbortController();
+    let s1!: AbortSignal;
+    let s2!: AbortSignal;
+    const p1 = gate.run((sig) => {
+      s1 = sig;
+      return d1.promise;
+    }, callerAc.signal);
+    const p2 = gate.run((sig) => {
+      s2 = sig;
+      return d2.promise;
+    });
+    expect(gate.activeCount).toBe(2);
+
+    callerAc.abort(new DOMException('Caller gave up', 'AbortError'));
+    // Slot must be freed synchronously so starting p3 does NOT supersede p2!
+    expect(s1.aborted).toBe(true);
+    expect(gate.activeCount).toBe(1);
+    const p3 = gate.run(() => d3.promise);
+    expect(s2.aborted).toBe(false);
+    expect(gate.activeCount).toBe(2);
+
+    const err1 = await p1.catch((e: unknown) => e);
+    expect(isCanSupersededAbort(err1)).toBe(false);
+    expect(err1).toBeInstanceOf(Error);
+    // Late 200 resolution from unresponsive transport must be swallowed
+    d1.resolve('stale-200-caller');
+
+    // 2. Supersession on unresponsive transport settles immediately with CanSupersededAbortError
+    const p4 = gate.run(() => d4.promise);
+    expect(s2.aborted).toBe(true);
+    await expect(p2).rejects.toBeInstanceOf(CanSupersededAbortError);
+    // Late 200 / rejection after supersession must be swallowed cleanly
+    d2.resolve('stale-200-superseded');
+
+    d3.resolve('ok-3');
+    d4.resolve('ok-4');
+    await expect(p3).resolves.toBe('ok-3');
+    await expect(p4).resolves.toBe('ok-4');
     expect(gate.activeCount).toBe(0);
   });
 

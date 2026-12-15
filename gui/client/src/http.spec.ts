@@ -1,4 +1,4 @@
-import { HttpError } from './http';
+import { HttpError, HttpOutcome, fetchTransport } from './http';
 import { webSocketUrl } from './urls';
 
 describe('HttpError.code', () => {
@@ -66,5 +66,59 @@ describe('webSocketUrl', () => {
     expect(webSocketUrl('http://127.0.0.1:8765/gui/smoke', 'ws')).toBe(
       'ws://127.0.0.1:8765/gui/ws',
     );
+  });
+});
+
+describe('fetchTransport unresponsive fetch hardening', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('settles immediately on caller signal abort even when custom fetch ignores init.signal', () => {
+    let signalSeen: AbortSignal | null | undefined;
+    const transport = fetchTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      fetch: ((_input, init) => {
+        signalSeen = init?.signal;
+        return new Promise<Response>(() => undefined);
+      }) as typeof fetch,
+    });
+    const ac = new AbortController();
+    const outcomes: HttpOutcome[] = [];
+    transport({ method: 'GET', path: 'api/app', signal: ac.signal }, (o) => outcomes.push(o));
+    expect(outcomes).toHaveLength(0);
+
+    ac.abort();
+    expect(signalSeen?.aborted).toBe(true);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({
+      ok: false,
+      error: expect.objectContaining({ status: 0, statusText: 'aborted', timedOut: false }),
+    });
+  });
+
+  it('settles immediately on timeout even when custom fetch ignores init.signal', () => {
+    vi.useFakeTimers();
+    let signalSeen: AbortSignal | null | undefined;
+    const transport = fetchTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      fetch: ((_input, init) => {
+        signalSeen = init?.signal;
+        return new Promise<Response>(() => undefined);
+      }) as typeof fetch,
+    });
+    const outcomes: HttpOutcome[] = [];
+    transport({ method: 'POST', path: 'api/time', body: {}, timeoutMs: 250 }, (o) =>
+      outcomes.push(o),
+    );
+    expect(outcomes).toHaveLength(0);
+
+    vi.advanceTimersByTime(250);
+    expect(signalSeen?.aborted).toBe(true);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({
+      ok: false,
+      error: expect.objectContaining({ status: 0, timedOut: true }),
+    });
   });
 });

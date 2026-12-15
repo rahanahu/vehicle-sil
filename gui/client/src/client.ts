@@ -244,7 +244,10 @@ export interface GuiClient {
    * the default HTTP timeout. A check of a `text` may first describe the saved file in the same turn (the server does
    * it when it has no saved descriptions); the second limit covers that.
    */
-  check(request: CheckRequest | CheckTextRequest): Promise<CheckResult>;
+  check(
+    request: CheckRequest | CheckTextRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<CheckResult>;
   /**
    * `GET api/config`: the text of a configuration file as it is saved, with the SHA-256 of its bytes (`stamp`).
    * Rejects with an HttpError (`not-a-configuration`, `config-too-large`, `config-unreadable`, ...).
@@ -254,7 +257,7 @@ export interface GuiClient {
    * `POST api/describe`: checks the saved file and saves its participants' descriptions again (after an executable
    * was built again), and returns that check. Waits in the queue of the checks, as long as `check`.
    */
-  describe(request: DescribeRequest): Promise<CheckResult>;
+  describe(request: DescribeRequest, options?: { signal?: AbortSignal }): Promise<CheckResult>;
   /**
    * `POST api/config`: saves a text as a configuration file, with the `stamp` it was read with (null: a new file).
    * Rejects with an HttpError (`save-disabled`, `commands-changed` (also a new file to a server started without
@@ -782,13 +785,14 @@ export function buildClient(options: ClientOptions): ClientParts {
     configs: () => call({ method: 'GET', path: 'api/configs' }, readConfigList),
     config: (file) =>
       call({ method: 'GET', path: `api/config?file=${encodeURIComponent(file)}` }, readConfigText),
-    describe: (body) =>
+    describe: (body, reqOptions) =>
       call(
         {
           method: 'POST',
           path: 'api/describe',
           body,
           timeoutMs: longRequestMs(limits.get()),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
         },
         readCheckResponse,
       ),
@@ -1013,13 +1017,14 @@ export function buildClient(options: ClientOptions): ClientParts {
         },
         readCanExportCreateResponse,
       ),
-    check: (body) =>
+    check: (body, reqOptions) =>
       call(
         {
           method: 'POST',
           path: 'api/check',
           body,
           timeoutMs: longRequestMs(limits.get()),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
         },
         readCheckResponse,
       ),

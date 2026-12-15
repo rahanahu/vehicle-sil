@@ -1330,6 +1330,52 @@ describe('watchVariables', () => {
     expect(latest().views.pts.condition.kind).toBe('stale');
     expect(latest().paused).toBe(false);
 
+    // 6. Paused at epoch 4 -> resumes to running at epoch 5 (without a new values frame):
+    // valueCondition downgrades to 'live' and group.paused becomes false immediately.
+    await rig.deliver(
+      event(
+        stateEvent(5, {
+          paused: true,
+          paused_at_ms: 400,
+          paused_at_ns: 400_000_000,
+          time_epoch: 4,
+          holding: false,
+        }),
+      ),
+      {
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 400,
+        sim_ns: 400_000_000,
+        time_epoch: 4,
+        paused: true,
+        holding: false,
+        peers: {
+          Table: { sample_ms: 400, sample_ns: 400_000_000, values: { ball_x: 30 } },
+          Score: { sample_ms: 400, sample_ns: 400_000_000, values: { points: 80 } },
+        },
+      },
+    );
+    expect(latest().views.x.condition.kind).toBe('paused');
+    expect(latest().views.pts.condition.kind).toBe('paused');
+    expect(latest().paused).toBe(true);
+
+    await rig.deliver(
+      event(
+        stateEvent(6, {
+          paused: false,
+          paused_at_ms: null,
+          paused_at_ns: null,
+          time_epoch: 5,
+          holding: false,
+        }),
+      ),
+    );
+    expect(latest().views.x.condition.kind).toBe('live');
+    expect(latest().views.pts.condition.kind).toBe('live');
+    expect(latest().paused).toBe(false);
+
     stop();
   });
 });

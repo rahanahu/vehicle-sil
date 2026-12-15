@@ -1217,5 +1217,83 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }
       }
     });
+
+    it('start() sync close() inside low.run.starting, front.status, and front.controls subscribers leaks 0 sends and rejects closed/refused', async () => {
+      // 1. Sync close inside low.run.starting subscriber
+      const rig1 = await open();
+      const unsub1 = rig1.front.low.run.starting.subscribe((starting) => {
+        if (starting) rig1.front.close();
+      });
+      await expect(rig1.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'refused',
+      });
+      unsub1();
+      rig1.http.expectNone('api/run');
+
+      // 2. Sync close inside front.status subscriber (triggered by problem === null / busy change)
+      const rig2 = await open();
+      const badIntent = { scenaro: 'x' } as unknown as Parameters<typeof rig2.front.run.start>[0];
+      await expect(rig2.front.run.start(badIntent, { file: 'sim.yaml' })).rejects.toThrow();
+      expect(rig2.front.status.get().problem).not.toBeNull();
+      const unsub2 = rig2.front.status.subscribe((status) => {
+        if (status.problem === null) rig2.front.close();
+      });
+      await expect(rig2.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'refused',
+      });
+      unsub2();
+      rig2.http.expectNone('api/run');
+
+      // 3. Sync close inside front.controls subscriber (triggered by busy('start'))
+      const rig3 = await open();
+      const unsub3 = rig3.front.controls.subscribe((controls) => {
+        if (controls.start.reason?.code === 'busy') rig3.front.close();
+      });
+      await expect(rig3.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'refused',
+      });
+      unsub3();
+      rig3.http.expectNone('api/run');
+    });
+
+    it('start() settles immediately as closed/unknown on front.close() after handoff to an unresponsive transport', async () => {
+      const fake = new FakeWebSockets();
+      let startSignal: AbortSignal | undefined;
+      let startSent = 0;
+      const front = await (async () => {
+        const p = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 't',
+          socket: fake.factory,
+          http: (req, done) => {
+            if (req.path === 'api/app') {
+              done({ ok: true, body: harness.app() });
+              return;
+            }
+            if (req.path === 'api/run') {
+              startSent += 1;
+              startSignal = req.signal;
+              // Unresponsive transport: intentionally never invokes done(), even after signal abort.
+              return;
+            }
+            done({ ok: false, error: new HttpError(404, 'Not Found', null) });
+          },
+        });
+        fake.last().open();
+        fake.last().send(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }));
+        return p;
+      })();
+
+      const starting = front.run.start({}, { file: 'sim.yaml' });
+      expect(startSent).toBe(1);
+      expect(startSignal?.aborted).toBe(false);
+
+      front.close();
+      expect(startSignal?.aborted).toBe(true);
+      await expect(starting).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
+    });
   });
 });

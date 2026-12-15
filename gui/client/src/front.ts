@@ -139,6 +139,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   actions = new FrontActions({
     low,
     http,
+    startRun: (request, canSend, onSend) => runControl.start(request, { canSend, onSend }),
     captureStop: (target) => runControl.captureStop(target),
     activeTarget: () => runControl.activeTarget(),
     hasUnobservedStart: () => runControl.hasUnobservedStart(),

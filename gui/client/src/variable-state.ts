@@ -139,6 +139,16 @@ export function valueCondition(input: ConditionInput): ValueCondition {
   if (reading.holding === true) {
     return { kind: 'stale', reading, why: 'reading' };
   }
+  if (
+    stopPoint &&
+    !stopPoint.paused &&
+    stopPoint.timeEpoch !== null &&
+    reading.timeEpoch !== undefined &&
+    reading.timeEpoch !== null &&
+    reading.timeEpoch < stopPoint.timeEpoch
+  ) {
+    return { kind: 'live', reading };
+  }
   return reading.paused ? { kind: 'paused', reading } : { kind: 'live', reading };
 }
 

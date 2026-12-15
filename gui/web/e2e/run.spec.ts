@@ -38,7 +38,8 @@ async function command(page: Page, button: Locator, body: object): Promise<void>
   await button.click();
   expect((await sent).postDataJSON()).toEqual({
     ...body,
-    id: expect.any(Number),
+    wait: true,
+    wait_timeout_ms: 5000,
     run_id: expect.any(String),
     instance: expect.any(String),
   });
@@ -150,7 +151,15 @@ test.describe('run screen', () => {
     await page.getByTestId('step').dblclick();
     await expect(page.getByTestId('time-sim')).toHaveText('0.025 s');
     expect(steps).toEqual([
-      { command: 'step', ms: 25, id: expect.any(Number), run_id: session, instance },
+      {
+        command: 'step',
+        ms: 25,
+        wait: true,
+        wait_timeout_ms: 5000,
+        if_time_epoch: expect.any(Number),
+        run_id: session,
+        instance,
+      },
     ]);
 
     await command(page, resumeButton(page), { command: 'resume' });

@@ -81,6 +81,8 @@ export class RunControl implements ClientRun {
   private startSwitchSeq: number | null = null;
   private startedTarget: { target: RunTarget; switchSeq: number } | null = null;
   private stopGeneration = 0;
+  private disposed = false;
+  private readonly activeAbortControllers = new Set<AbortController>();
   private readonly pendingStopCancelers = new Set<() => void>();
   private readonly pendingStops = new Set<{
     action: StopAction;
@@ -175,16 +177,31 @@ export class RunControl implements ClientRun {
     );
   }
 
-  /** Cancels pending pre-send stop waiters (e.g. stop waiting on an in-flight start) on close(). */
+  /** Cancels pending pre-send stop waiters and aborts in-flight run HTTP requests on close(). */
   dispose(): void {
+    this.disposed = true;
     ++this.stopGeneration;
     this.startedTarget = null;
     for (const cancel of [...this.pendingStopCancelers]) cancel();
     this.pendingStopCancelers.clear();
+    for (const ac of [...this.activeAbortControllers]) {
+      try {
+        ac.abort(new Error('the client was closed'));
+      } catch {
+        // Ignore transport abort hook errors during dispose.
+      }
+    }
+    this.activeAbortControllers.clear();
   }
 
   /** Starts a run. */
-  start(request: RunRequest): Promise<RunAck> {
+  start(
+    request: RunRequest,
+    hooks?: { canSend?: () => boolean; onSend?: () => void },
+  ): Promise<RunAck> {
+    if (this.disposed || hooks?.canSend?.() === false) {
+      return Promise.reject(new Error('the client was closed before start was sent'));
+    }
     if (this.startSending.get()) return Promise.reject(new Error('a start is already pending'));
     const startSwitchSeq = this.feed.runSwitchSeq();
     const myGen = this.stopGeneration;
@@ -200,26 +217,36 @@ export class RunControl implements ClientRun {
     this.startedTarget = null;
     this.stopAskedWhileStarting.set(false);
     this.startSending.set(true);
-    this.send('api/run', request, this.startTimeoutMs() || undefined, (ack) => {
-      const currentInstance = this.feed.currentInstance();
-      // Never overwrite current target from a late HTTP Ack after SessionFeed has already moved on.
-      if (
-        ack &&
-        myGen === this.stopGeneration &&
-        this.feed.runSwitchSeq() === startSwitchSeq &&
-        (currentInstance === null || currentInstance === ack.instance) &&
-        this.feed.currentTarget()?.run_id !== ack.run_id
-      ) {
-        this.startedTarget = {
-          target: { run_id: ack.run_id, instance: ack.instance },
-          switchSeq: startSwitchSeq,
-        };
-      }
-      if (this.startOperation === operation) {
-        this.startSwitchSeq = null;
-      }
-      this.startSending.set(false);
-    }).then(resolveStart, rejectStart);
+    const canSend = () =>
+      !this.disposed && myGen === this.stopGeneration && hooks?.canSend?.() !== false;
+    this.send(
+      'api/run',
+      request,
+      this.startTimeoutMs() || undefined,
+      (ack) => {
+        const currentInstance = this.feed.currentInstance();
+        // Never overwrite current target from a late HTTP Ack after SessionFeed has already moved on.
+        if (
+          ack &&
+          !this.disposed &&
+          myGen === this.stopGeneration &&
+          this.feed.runSwitchSeq() === startSwitchSeq &&
+          (currentInstance === null || currentInstance === ack.instance) &&
+          this.feed.currentTarget()?.run_id !== ack.run_id
+        ) {
+          this.startedTarget = {
+            target: { run_id: ack.run_id, instance: ack.instance },
+            switchSeq: startSwitchSeq,
+          };
+        }
+        if (this.startOperation === operation) {
+          this.startSwitchSeq = null;
+        }
+        this.startSending.set(false);
+      },
+      canSend,
+      hooks?.onSend,
+    ).then(resolveStart, rejectStart);
     return operation;
   }
 
@@ -395,13 +422,13 @@ export class RunControl implements ClientRun {
       done();
       return Promise.reject(new Error(incompatible));
     }
-    if (canSend && !canSend()) {
+    if (this.disposed || (canSend && !canSend())) {
       done();
       return Promise.reject(new Error('the client was closed before the request was sent'));
     }
     this.failure.set(null);
     // Final synchronous pre-send re-check after failure notification, with ZERO re-entrancy points before transport().
-    if (canSend && !canSend()) {
+    if (this.disposed || (canSend && !canSend())) {
       done();
       return Promise.reject(new Error('the client was closed before the request was sent'));
     }
@@ -409,9 +436,12 @@ export class RunControl implements ClientRun {
       done();
       return Promise.reject(new Error(this.feed.incompatible.get()!));
     }
+    const ac = new AbortController();
+    this.activeAbortControllers.add(ac);
     onSend?.();
     return new Promise((resolve, reject) => {
-      this.transport({ method: 'POST', path, body, timeoutMs }, (outcome) => {
+      this.transport({ method: 'POST', path, body, timeoutMs, signal: ac.signal }, (outcome) => {
+        this.activeAbortControllers.delete(ac);
         if (!outcome.ok) {
           const failure = outcome.error;
           const session = this.feed.session.get();

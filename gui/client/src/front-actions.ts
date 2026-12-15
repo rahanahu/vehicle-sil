@@ -51,6 +51,7 @@ export interface Failure {
 export interface ActionSources {
   low: GuiClient;
   http: HttpTransport;
+  startRun?(request: RunRequest, canSend?: () => boolean, onSend?: () => void): Promise<RunAck>;
   captureStop(target?: RunTarget | null): StopCapture;
   activeTarget?(): RunTarget | null;
   hasUnobservedStart?(): boolean;
@@ -257,8 +258,12 @@ interface QueuedCheck {
   /** The signal of each caller (null: one that cannot abort). */
   callers: (AbortSignal | null)[];
   promise: Promise<CheckResult>;
-  /** Settles after `promise`, once the check has left the queue. */
+  /** Settles after physical HTTP work (or skip) for this slot is done, so the next queued check can start. */
   done: Promise<void>;
+  /** Registers an additional shared caller signal so aborting all callers while queued aborts immediately. */
+  addCaller(signal: AbortSignal | null): void;
+  /** Called by dispose(): settles immediately with refused (before handoff) or unknown (after handoff). */
+  cancelOnClose(): void;
 }
 
 /** The fields of an `Intent` (what `run.start()` takes). */
@@ -377,6 +382,7 @@ export class FrontActions {
   private readonly startedRunIdValue: Writable<StartedRun | null>;
   private readonly stopConfirmedForValue: Writable<string | null>;
   private readonly activeTimeOps = new Set<ActiveTimeOp>();
+  private activeStart: { cancel: () => void } | null = null;
   private readonly inFlight = new Map<
     'stop' | 'force_stop',
     { key: object | string; promise: Promise<void>; cancel: () => void }
@@ -387,9 +393,6 @@ export class FrontActions {
   private startEpoch = 0;
   /** The checks not answered yet, in the order they are sent: the first is on its way, the others wait. */
   private readonly checks: QueuedCheck[] = [];
-  /** Rejects when the client closes: a check that waits ends with it. */
-  private close: (error: ActionError) => void = () => undefined;
-  private readonly closing = new Promise<never>((_, reject) => (this.close = reject));
   private readonly stops: (() => void)[] = [];
   private disposed = false;
 
@@ -399,7 +402,6 @@ export class FrontActions {
   readonly stopConfirmedFor: Readable<string | null>;
 
   constructor(private readonly src: ActionSources) {
-    this.closing.catch(() => undefined); // no check may wait when the client closes
     this.busyValue = new Writable<ReadonlySet<OperationName>>(new Set(), Object.is, src.onError);
     this.failureValue = new Writable<Failure | null>(null, Object.is, src.onError);
     this.startedRunIdValue = new Writable<StartedRun | null>(null, Object.is, src.onError);
@@ -446,19 +448,66 @@ export class FrontActions {
     if (own) return this.fail(own);
     const startSwitchSeq = this.currentRunSwitchSeq();
     this.startEpoch += 1;
-    this.stopConfirmedForValue.set(null);
+    // Set busy and clear prior failure BEFORE dispatching low.run.start so any synchronous close()
+    // or re-entrant start() inside status/controls subscribers cannot leak a physical send.
+    this.setBusy('start', true);
+    if (!this.disposed) this.failureValue.set(null);
+    if (!this.disposed) this.stopConfirmedForValue.set(null);
     // Final synchronous pre-send re-check right before physical start dispatch.
     if (this.disposed) {
+      this.setBusy('start', false);
       return Promise.reject(
         new ActionError('closed', 'the client was closed before start was sent', 'refused'),
       );
     }
-    // Reserve the low-level start before notifying Front subscribers: a subscriber may stop synchronously.
-    const start = this.src.low.run.start(request);
-    return this.guarded('start', () =>
-      start.then((started) => {
-        if (this.disposed) return;
-        if (started) {
+    let resolveStart!: () => void;
+    let rejectStart!: (reason: unknown) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveStart = resolve;
+      rejectStart = reject;
+    });
+    let finished = false;
+    let handedOff = false;
+    const entry = {
+      cancel: () => {
+        if (finished) return;
+        finished = true;
+        if (this.activeStart === entry) {
+          this.activeStart = null;
+        }
+        this.setBusy('start', false);
+        if (handedOff) {
+          rejectStart(
+            this.record(
+              new ActionError('closed', 'the client was closed before start was done', 'unknown'),
+            ),
+          );
+        } else {
+          rejectStart(
+            new ActionError('closed', 'the client was closed before start was sent', 'refused'),
+          );
+        }
+      },
+    };
+    this.activeStart = entry;
+    const start = this.src.startRun
+      ? this.src.startRun(
+          request,
+          () => !this.disposed && !finished,
+          () => {
+            handedOff = true;
+          },
+        )
+      : this.src.low.run.start(request);
+    start.then(
+      (started) => {
+        if (finished) return;
+        finished = true;
+        if (this.activeStart === entry) {
+          this.activeStart = null;
+        }
+        this.setBusy('start', false);
+        if (!this.disposed && started) {
           const currentInstance = this.src.low.session.currentInstance();
           // Never overwrite current target from a late HTTP Ack after SessionFeed moved on.
           if (
@@ -470,8 +519,19 @@ export class FrontActions {
           }
           options.onStarted?.(started);
         }
-      }),
+        resolveStart();
+      },
+      (error: unknown) => {
+        if (finished) return;
+        finished = true;
+        if (this.activeStart === entry) {
+          this.activeStart = null;
+        }
+        this.setBusy('start', false);
+        rejectStart(this.record(actionError(error)));
+      },
     );
+    return promise;
   }
 
   currentStartedRunId(): string | null {
@@ -532,12 +592,12 @@ export class FrontActions {
         ? undefined
         : this.checks.find((c) => c.key === key && !(options.fresh && c === this.checks[0]));
     if (going) {
-      going.callers.push(signal);
+      going.addCaller(signal);
       return going.promise;
     }
-    return this.enqueue(key, [signal], () =>
-      this.src.low.check(request).then((result) => {
-        if (options.text === undefined) {
+    return this.enqueue(key, signal, (httpSignal) =>
+      this.src.low.check(request, { signal: httpSignal }).then((result) => {
+        if (!this.disposed && options.text === undefined) {
           this.src.onCheck?.(result, options.file ?? this.src.initialFile());
         }
         return result;
@@ -578,52 +638,146 @@ export class FrontActions {
     // every executable once more). Its answer is the caller's alone: it does not go through `record()`.
     const key = `describe:${JSON.stringify(request)}`;
     const going = this.checks.find((c) => c.key === key);
-    if (going) return going.promise;
-    return this.enqueue(key, [null], () => this.src.low.describe(request));
+    if (going) {
+      going.addCaller(null);
+      return going.promise;
+    }
+    return this.enqueue(key, null, (httpSignal) =>
+      this.src.low.describe(request, { signal: httpSignal }),
+    );
   }
 
   /** The line of the checks: one is sent after the answer to the one before. `key` null: nothing is shared. */
   private enqueue(
     key: string | null,
-    callers: (AbortSignal | null)[],
-    run: () => Promise<CheckResult>,
+    initialSignal: AbortSignal | null,
+    run: (httpSignal: AbortSignal) => Promise<CheckResult>,
   ): Promise<CheckResult> {
-    const send = () => {
-      if (this.disposed) return Promise.reject(closedCheck());
-      const aborted = callers.every((s) => s?.aborted) ? callers[0] : null;
-      if (aborted) {
-        return Promise.reject(
+    const callers: (AbortSignal | null)[] = [initialSignal];
+    const before = this.checks.at(-1)?.done ?? null;
+    const httpAc = new AbortController();
+    let handedOff = false;
+    let settled = false;
+    let resolvePromise!: (result: CheckResult) => void;
+    let rejectPromise!: (reason: unknown) => void;
+    const promise = new Promise<CheckResult>((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
+    });
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const cleanups: (() => void)[] = [];
+    const removeListeners = () => {
+      for (const off of cleanups) off();
+      cleanups.length = 0;
+    };
+    const removeFromQueue = () => {
+      const idx = this.checks.indexOf(entry);
+      if (idx !== -1) this.checks.splice(idx, 1);
+    };
+    const finishOk = (result: CheckResult) => {
+      if (settled) return;
+      settled = true;
+      removeListeners();
+      removeFromQueue();
+      resolvePromise(result);
+    };
+    const finishErr = (error: ActionError) => {
+      if (settled) return;
+      settled = true;
+      removeListeners();
+      removeFromQueue();
+      rejectPromise(error);
+    };
+
+    const checkAllAbortedWhileQueued = () => {
+      if (settled || handedOff) return;
+      if (callers.every((s) => s?.aborted)) {
+        const aborted = callers[0]!;
+        finishErr(
           abortedActionError(aborted, 'the check was aborted before it was sent', 'refused'),
         );
       }
-      return run().catch((error: unknown) => {
-        throw actionError(error);
-      });
     };
-    const before = this.checks.at(-1)?.done;
-    const promise = before
-      ? Promise.race([
-          before.then(() => {
-            if (this.disposed) return Promise.reject(closedCheck());
-            const aborted = callers.every((s) => s?.aborted) ? callers[0] : null;
-            return aborted
-              ? Promise.reject(
-                  abortedActionError(
-                    aborted,
-                    'the check was aborted before it was sent',
-                    'refused',
-                  ),
-                )
-              : send();
-          }),
-          this.closing,
-        ])
-      : send();
-    const leave = () => {
-      const idx = this.checks.findIndex((c) => c.promise === promise);
-      if (idx !== -1) this.checks.splice(idx, 1);
+
+    const watchCaller = (sig: AbortSignal | null) => {
+      if (!sig || settled || handedOff) return;
+      const onAbort = () => checkAllAbortedWhileQueued();
+      sig.addEventListener('abort', onAbort, { once: true });
+      cleanups.push(() => sig.removeEventListener('abort', onAbort));
     };
-    this.checks.push({ key, callers, promise, done: promise.then(leave, leave) });
+
+    const entry: QueuedCheck = {
+      key,
+      callers,
+      promise,
+      done,
+      addCaller: (sig) => {
+        callers.push(sig);
+        watchCaller(sig);
+      },
+      cancelOnClose: () => {
+        if (settled) return;
+        if (handedOff) {
+          finishErr(
+            new ActionError('closed', 'the client was closed before the check was done', 'unknown'),
+          );
+          try {
+            httpAc.abort(new Error('the client was closed'));
+          } catch {
+            // Ignore transport abort hook errors during dispose.
+          }
+          resolveDone();
+        } else {
+          finishErr(closedCheck());
+          resolveDone();
+        }
+      },
+    };
+
+    this.checks.push(entry);
+    watchCaller(initialSignal);
+
+    const startSend = () => {
+      if (settled) {
+        resolveDone();
+        return;
+      }
+      if (this.disposed) {
+        finishErr(closedCheck());
+        resolveDone();
+        return;
+      }
+      const aborted = callers.every((s) => s?.aborted) ? callers[0] : null;
+      if (aborted) {
+        finishErr(
+          abortedActionError(aborted, 'the check was aborted before it was sent', 'refused'),
+        );
+        resolveDone();
+        return;
+      }
+      handedOff = true;
+      removeListeners();
+      run(httpAc.signal).then(
+        (result) => {
+          finishOk(result);
+          resolveDone();
+        },
+        (error: unknown) => {
+          finishErr(actionError(error));
+          resolveDone();
+        },
+      );
+    };
+
+    if (before) {
+      before.then(startSend, startSend);
+    } else {
+      startSend();
+    }
     return promise;
   }
 
@@ -1143,18 +1297,6 @@ export class FrontActions {
     return promise;
   }
 
-  private guarded(name: OperationName, send: () => Promise<void>): Promise<void> {
-    this.failureValue.set(null);
-    this.setBusy(name, true);
-    return send().then(
-      () => this.setBusy(name, false),
-      (error: unknown) => {
-        this.setBusy(name, false);
-        throw this.record(actionError(error));
-      },
-    );
-  }
-
   // --- time (Candidate 1: POST /api/time with wait: true + if_time_epoch CAS) --------------------
 
   pause(options?: TimeActionOptions): Promise<void> {
@@ -1401,9 +1543,10 @@ export class FrontActions {
       ...(startEpoch !== undefined ? { if_time_epoch: startEpoch } : {}),
     };
 
-    // Notify failure clear and busy BEFORE the final synchronous pre-send re-check.
-    this.failureValue.set(null);
+    // Set busy BEFORE clearing failure so a synchronous status subscriber firing on `problem === null`
+    // cannot dispatch a second concurrent time operation.
     this.setBusy(op, true);
+    if (!this.disposed) this.failureValue.set(null);
 
     // FINAL SYNCHRONOUS PRE-SEND RE-CHECK: zero awaits or callbacks between here and src.http().
     const preSendFailure = this.preSendTimeCheck(op, T, L, signal, deadline, fromNs, startEpoch);
@@ -1561,17 +1704,19 @@ export class FrontActions {
           // Same epoch (E + 1): moving frames (paused === false, paused_at_ns === null, speed updates) keep waiting.
           if (st.paused === false) return;
           if (st.paused === true) {
-            if (st.holding === true) {
-              // Still in initial holding gate at t = 0: wait for holding === false unless paused_at_ns diverged.
-              if (st.paused_at_ns !== fromNs && st.paused_at_ns !== targetNs) {
-                finishErr(
-                  new ActionError(
-                    'interrupted',
-                    `${op} stopped at unexpected paused_at_ns while holding`,
-                    'unknown',
-                  ),
-                );
-              }
+            if (st.paused_at_ns === null) {
+              // Transitional unsettled pause frame (e.g. run_until(0) clearing initial hold before
+              // publishing settled paused_at_ns: 0n): keep waiting within deadline/epoch/run guards.
+              return;
+            }
+            if (st.holding !== false) {
+              finishErr(
+                new ActionError(
+                  'interrupted',
+                  `${op} paused without confirmed holding === false (holding=${String(st.holding)})`,
+                  'unknown',
+                ),
+              );
               return;
             }
             if (st.paused_at_ns !== targetNs) {
@@ -1860,6 +2005,17 @@ export class FrontActions {
     if (deadline !== undefined && Date.now() >= deadline) {
       return new ActionError('timeout', `${op} timed out before it was sent`, 'refused');
     }
+    if (
+      this.hasActiveTimeOp(op) ||
+      ((op === 'step' || op === 'run_until') &&
+        (this.hasActiveTimeOp('step') || this.hasActiveTimeOp('run_until')))
+    ) {
+      return new ActionError(
+        'busy',
+        `the previous ${op} has not been answered yet: wait for it`,
+        'refused',
+      );
+    }
     if (!sameRunTarget(this.src.low.session.currentTarget(), target)) {
       return new ActionError(
         'session-changed',
@@ -1960,7 +2116,13 @@ export class FrontActions {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.close(closedCheck());
+    const activeStart = this.activeStart;
+    this.activeStart = null;
+    activeStart?.cancel();
+    for (const entry of [...this.checks]) {
+      entry.cancelOnClose();
+    }
+    this.checks.length = 0;
     for (const cancel of [...this.syncCancelers]) cancel();
     this.syncCancelers.clear();
     for (const stop of this.stops) stop();

@@ -437,9 +437,15 @@ export class Connection implements ClientConnection {
         if (!current()) return;
         clearTimeout(this.steadyTimer);
         this.steadyTimer = setTimeout(() => (this.garbled = 0), STEADY_MS);
-        for (const message of greeting) socket?.send(JSON.stringify(message));
+        for (const message of greeting) {
+          if (!current()) return;
+          socket?.send(JSON.stringify(message));
+        }
+        if (!current()) return;
         try {
-          for (const message of this.options.afterGreeting?.() ?? []) {
+          const followUp = this.options.afterGreeting?.() ?? [];
+          for (const message of followUp) {
+            if (!current()) return;
             socket?.send(JSON.stringify(message));
           }
         } catch (error) {

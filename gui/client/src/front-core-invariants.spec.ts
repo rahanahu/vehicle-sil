@@ -278,10 +278,12 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       expect(resolved).toBe(false);
 
       req.flush(decisionAck('run_until', { at_ms: 0, time_epoch: 2 }));
-      // Still holding === true at 0n -> must keep waiting!
-      await rig.deliver(event(pausedAt(2, 0, 2, { holding: true })));
+      // Transitional unsettled pause frame (paused_at_ns: null, holding: false) at expected epoch -> keeps waiting!
+      await rig.deliver(
+        event(pausedAt(2, 0, 2, { paused_at_ms: null, paused_at_ns: null, holding: false })),
+      );
       expect(resolved).toBe(false);
-      // holding releases to false at 0n, epoch 2 -> resolves!
+      // Settled pause frame at 0n, epoch 2, holding: false -> resolves!
       await rig.deliver(event(pausedAt(3, 0, 2, { holding: false })));
       await expect(runUntil).resolves.toEqual({
         from_ms: 0,
@@ -291,6 +293,93 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         to_ns: 0n,
         initial_hold: true,
       });
+    });
+
+    it('B1: step skips transitional paused_at_ns === null at expected epoch and resolves on settled stop point', async () => {
+      const rig = await running(pausedAt(1, 0, 1, { holding: true }));
+      let resolved = false;
+      const step = rig.front.time.step(20).then((w) => {
+        resolved = true;
+        return w;
+      });
+      rig.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 20, at_ms: 20, time_epoch: 2 }));
+
+      await rig.deliver(
+        event(pausedAt(2, 0, 2, { paused_at_ms: null, paused_at_ns: null, holding: false })),
+      );
+      expect(resolved).toBe(false);
+
+      await rig.deliver(event(pausedAt(3, 20, 2, { holding: false })));
+      await expect(step).resolves.toEqual({
+        from_ms: 0,
+        to_ms: 20,
+        delta_ms: 20,
+        from_ns: 0n,
+        to_ns: 20_000_000n,
+        initial_hold: true,
+      });
+    });
+
+    it('B2: holding === true or holding === null/missing at expectedEpoch and targetNs immediately rejects interrupted/unknown', async () => {
+      for (const holdingCase of [true, null, undefined] as const) {
+        const rig = await running(pausedAt(1, 0, 1, { holding: true }));
+        const runUntil = rig.front.time.runUntil(0).catch((e: unknown) => e as ActionError);
+        rig.http.expectOne('api/time').flush(decisionAck('run_until', { at_ms: 0, time_epoch: 2 }));
+
+        const extra: Record<string, unknown> =
+          holdingCase === undefined ? {} : { holding: holdingCase };
+        const st = stateEvent(
+          2,
+          {
+            paused: true,
+            paused_at_ms: 0,
+            paused_at_ns: 0,
+            time_epoch: 2,
+            ...extra,
+          },
+          { pause: ok, resume: ok, step: { ...ok, min_ms: 1, max_ms: 5000 } },
+        );
+        if (holdingCase === undefined) {
+          delete (st as Record<string, unknown>)['holding'];
+        }
+        await rig.deliver(event(st));
+        const err = await runUntil;
+        expect(err).toBeInstanceOf(ActionError);
+        expect(err).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
+      }
+    });
+
+    it('B3: synchronous front.status subscriber calling step(20) on problem === null emits only 1 POST /api/time', async () => {
+      const rig = await running(pausedAt(1, 0, 1, { holding: false }));
+      // Produce a non-null status.problem first so clearing it triggers the subscriber synchronously.
+      await expect(rig.front.time.step(-1)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      expect(rig.front.status.get().problem).not.toBeNull();
+
+      let reentrantPromise: Promise<unknown> | null = null;
+      const unsub = rig.front.status.subscribe((status) => {
+        if (status.problem === null && reentrantPromise === null) {
+          reentrantPromise = rig.front.time.step(20).catch((e: unknown) => e);
+        }
+      });
+
+      const first = rig.front.time.step(10);
+      unsub();
+
+      // Exactly 1 POST /api/time must be sent (for ms: 10); re-entrant step(20) must be refused as busy.
+      const sent = rig.http.expectOne('api/time');
+      expect(sent.request.body).toMatchObject({ command: 'step', ms: 10 });
+      rig.http.expectNone('api/time');
+      expect(reentrantPromise).not.toBeNull();
+      expect(await reentrantPromise).toMatchObject({ code: 'busy', outcome: 'refused' });
+
+      sent.flush(decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }));
+      await rig.deliver(event(pausedAt(2, 10, 2, { holding: false })));
+      await expect(first).resolves.toMatchObject({ from_ns: 0n, to_ns: 10_000_000n });
     });
 
     it('R3/L1: WS disconnect (L change) settles unsettled time op as unknown and reconnect to same T never revives it', async () => {
