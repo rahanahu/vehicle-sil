@@ -29,6 +29,7 @@ import {
   useFrontHarness,
 } from './testing/front-harness';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';
+import { makeVarDef, makeVariablesSummary } from './testing/variables-harness';
 
 const varDecl = (name: string, fields: object = {}) => ({
   name,
@@ -1192,5 +1193,143 @@ describe('watchVariables', () => {
       'broken state',
     );
     expect(closed).toBe(true);
+  });
+
+  it('aggregates live display values across heterogeneous timestamps and derives paused strictly from valid stop-point matching', async () => {
+    const rig = await running();
+    await rig.deliver(
+      {
+        type: 'variables',
+        run_id: '1',
+        variables: makeVariablesSummary([
+          {
+            name: 'Table',
+            connected: true,
+            variables: [makeVarDef('ball_x')],
+          },
+          {
+            name: 'Score',
+            connected: true,
+            variables: [makeVarDef('points', { role: 'output', writable: false })],
+          },
+        ]),
+      },
+      event(
+        stateEvent(2, { paused: false, paused_at_ms: null, paused_at_ns: null, time_epoch: 1 }),
+      ),
+    );
+
+    const snaps: VariableGroupSnapshot<{ x: string; pts: string }>[] = [];
+    const stop = watchVariables(rig.front, { x: 'Table.ball_x', pts: 'Score.points' }, (s) =>
+      snaps.push(s),
+    );
+    await Promise.resolve();
+
+    const latest = () => snaps[snaps.length - 1]!;
+
+    // 1. Live display aggregates each key's latest value with NO same-timestamp guarantee across keys.
+    await rig.deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 100,
+      sim_ns: 100_000_000,
+      time_epoch: 1,
+      paused: false,
+      holding: false,
+      peers: {
+        Table: { sample_ms: 100, sample_ns: 100_000_000, values: { ball_x: 12 } },
+      },
+    });
+    await rig.deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 140,
+      sim_ns: 140_000_000,
+      time_epoch: 1,
+      paused: false,
+      holding: false,
+      peers: {
+        Score: { sample_ms: 60, sample_ns: 60_000_000, values: { points: 50 } },
+      },
+    });
+    expect(latest().values).toEqual({ x: 12, pts: 50 });
+    expect(latest().paused).toBe(false);
+    expect(latest().views.x.condition.kind).toBe('live');
+    expect(latest().views.pts.condition.kind).toBe('live');
+
+    // 2. Launcher pauses at P1=(200ms, epoch 2): cached live readings become stale -> group paused is FALSE!
+    await rig.deliver(
+      event(
+        stateEvent(3, {
+          paused: true,
+          paused_at_ms: 200,
+          paused_at_ns: 200_000_000,
+          time_epoch: 2,
+          holding: false,
+        }),
+      ),
+    );
+    expect(rig.front.status.get().run).toBe('paused');
+    expect(latest().views.x.condition.kind).toBe('stale');
+    expect(latest().views.pts.condition.kind).toBe('stale');
+    expect(latest().paused).toBe(false);
+
+    // 3. Only Table arrives at P1 while Score is still stale -> group paused remains FALSE.
+    await rig.deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 200,
+      sim_ns: 200_000_000,
+      time_epoch: 2,
+      paused: true,
+      holding: false,
+      peers: {
+        Table: { sample_ms: 200, sample_ns: 200_000_000, values: { ball_x: 25 } },
+      },
+    });
+    expect(latest().views.x.condition.kind).toBe('paused');
+    expect(latest().views.pts.condition.kind).toBe('stale');
+    expect(latest().paused).toBe(false);
+
+    // 4. Low-rate Score arrives at P1 with older sample_ns (100ms < 200ms) -> BOTH views paused -> group paused is TRUE!
+    await rig.deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 200,
+      sim_ns: 200_000_000,
+      time_epoch: 2,
+      paused: true,
+      holding: false,
+      peers: {
+        Score: { sample_ms: 100, sample_ns: 100_000_000, values: { points: 75 } },
+      },
+    });
+    expect(latest().views.x.condition.kind).toBe('paused');
+    expect(latest().views.pts.condition.kind).toBe('paused');
+    expect(latest().paused).toBe(true);
+    expect(latest().values).toEqual({ x: 25, pts: 75 });
+
+    // 5. Stop point advances P1 -> P2 (300ms, epoch 3) while status.run stays 'paused':
+    // watchVariables subscribes to session and immediately transitions both views to stale and paused to FALSE.
+    await rig.deliver(
+      event(
+        stateEvent(4, {
+          paused: true,
+          paused_at_ms: 300,
+          paused_at_ns: 300_000_000,
+          time_epoch: 3,
+          holding: false,
+        }),
+      ),
+    );
+    expect(latest().views.x.condition.kind).toBe('stale');
+    expect(latest().views.pts.condition.kind).toBe('stale');
+    expect(latest().paused).toBe(false);
+
+    stop();
   });
 });

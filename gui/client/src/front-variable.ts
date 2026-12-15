@@ -1,7 +1,7 @@
 // One variable as the front door shows it: `client.variable('Engine.engine.throttle')`. The value state, whether it can
 // be written and the write status are those of `client.low.variables.bind`; this adds native Promises for `enqueue` and
 // `write`, a reason with a sentence for what cannot be written, and a note for a value that is not a live one.
-import type { GuiClient } from './client';
+import { type GuiClient, clientErrorSink } from './client';
 import {
   ActionError,
   Control,
@@ -18,7 +18,7 @@ import { actionError } from './front-actions';
 import { sameData } from './front-compose';
 import type { BoundVariable, VariableBinding } from './variable-binding';
 import type { ValueCondition, WriteBlock, WriteStatus, WriteValue } from './variable-state';
-import { Readable, Writable } from './values';
+import { Readable, Writable, rethrowLater } from './values';
 import {
   InternalClientVariables,
   InternalQueuedOperation,
@@ -290,8 +290,26 @@ export interface VariableEditorBridge {
   viewFor(bound: BoundVariable): VariableView;
 }
 
+export interface MakeVariableOptions {
+  /** Called synchronously whenever the variable becomes idle (0 subscribers, 0 active writes, 0 bridge listeners). */
+  readonly onIdle?: () => void;
+}
+
 const editorBridges = new WeakMap<FrontVariable, VariableEditorBridge>();
 const externalTrackers = new WeakMap<FrontVariable, (value: WriteValue) => ExternalWriteTracker>();
+const variableIdleChecks = new WeakMap<FrontVariable, () => boolean>();
+
+export function isVariableIdle(variable: FrontVariable): boolean {
+  return variableIdleChecks.get(variable)?.() ?? true;
+}
+
+export function registerVariableIdleCheck(variable: FrontVariable, check: () => boolean): void {
+  variableIdleChecks.set(variable, check);
+}
+
+export function variableIdleCheckOf(variable: FrontVariable): (() => boolean) | undefined {
+  return variableIdleChecks.get(variable);
+}
 
 export function beginTrackedVariableWrite(
   variable: FrontVariable,
@@ -509,7 +527,9 @@ export function makeVariable(
   refuse: () => ActionError | null,
   /** What the launcher accepts for a write (see `viewOf`). */
   launcher: Readable<Control>,
+  options?: MakeVariableOptions,
 ): FrontVariable {
+  const onError = clientErrorSink(low) ?? rethrowLater;
   const active = new Map<symbol, { scope: string; status: WriteStatus }>();
   let latestToken: symbol | null = null;
   let settledStatus: {
@@ -518,9 +538,10 @@ export function makeVariable(
     binderStatusAtSettle: WriteStatus;
   } | null = null;
   let lastProblem: ScopedProblem | null = null;
-  const track = new Writable<Track>({ writing: false, problem: null }, sameData);
+  const track = new Writable<Track>({ writing: false, problem: null }, sameData, onError);
   let binding: VariableBinding | null = null;
   let count = 0;
+  let bridgeListeners = 0;
   let stops: (() => void)[] = [];
 
   const currentScope = (): string => {
@@ -594,7 +615,24 @@ export function makeVariable(
     }
   };
 
-  const view = new Writable<VariableView | null>(null, sameData);
+  const view = new Writable<VariableView | null>(null, sameData, onError);
+
+  const isIdle = (): boolean => {
+    if (count > 0 || bridgeListeners > 0) return false;
+    const scope = currentScope();
+    for (const entry of active.values()) {
+      if (entry.scope === scope) return false;
+    }
+    if (settledStatus !== null && settledStatus.scope === scope) return false;
+    if (lastProblem !== null && lastProblem.scope === scope) return false;
+    return true;
+  };
+
+  const notifyIdleIfNeeded = (): void => {
+    if (options?.onIdle && isIdle()) {
+      options.onIdle();
+    }
+  };
 
   const refresh = (): VariableView | null => {
     if (!binding) return null;
@@ -650,8 +688,11 @@ export function makeVariable(
     } else {
       count += 1;
     }
-    const off = view.subscribe((v) => v && listener(v));
     let done = false;
+    const off = view.subscribe((v) => {
+      if (done || !v) return;
+      listener(v);
+    });
     return () => {
       if (done) return;
       done = true;
@@ -663,6 +704,7 @@ export function makeVariable(
         binding?.close();
         binding = null;
         view.set(null);
+        notifyIdleIfNeeded();
       }
     };
   };
@@ -776,6 +818,7 @@ export function makeVariable(
           };
         }
         if (removed || latestToken === token || lastProblem === null) syncTrack();
+        notifyIdleIfNeeded();
       },
       onWaitFailed: (error: unknown): ActionError => {
         const failure = writeFailure(error);
@@ -807,6 +850,7 @@ export function makeVariable(
           };
         }
         syncTrack();
+        notifyIdleIfNeeded();
         return failure;
       },
     };
@@ -825,13 +869,20 @@ export function makeVariable(
       ),
   };
   registerExternalWriteTracker(frontVar, beginWriteTracker);
+  registerVariableIdleCheck(frontVar, isIdle);
   registerVariableEditorBridge(frontVar, {
     subscribeWriteMeta: (listener) => {
+      bridgeListeners += 1;
       const stopTrack = track.subscribe(listener);
       const stopLauncher = launcher.subscribe(listener);
+      let stopped = false;
       return () => {
+        if (stopped) return;
+        stopped = true;
         stopTrack();
         stopLauncher();
+        bridgeListeners -= 1;
+        notifyIdleIfNeeded();
       };
     },
     viewFor: (bound) => {

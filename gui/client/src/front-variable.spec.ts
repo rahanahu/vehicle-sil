@@ -1,7 +1,9 @@
 import { ActionError } from './front-types';
 import { noteOf, noteReasonOf } from './front-variable';
 import { HttpError } from './http';
-import type { ValueCondition } from './variable-state';
+import { parseProtocolJson } from './protocol';
+import { type ValueCondition, valueCondition } from './variable-state';
+import { WatchRegistry } from './variables-watches';
 import {
   Rig,
   alreadyRunning,
@@ -13,6 +15,7 @@ import {
   useFrontHarness,
   helloMsg,
 } from './testing/front-harness';
+import { makeVarDef, makeVariablesSummary } from './testing/variables-harness';
 
 describe('the front door: a variable', () => {
   const { event, open, running } = useFrontHarness();
@@ -995,6 +998,272 @@ describe('the front door: a variable', () => {
         expect(reason!.message.length).toBeGreaterThan(0);
         expect(noteOf(condition)).toBe(reason!.message);
       }
+    });
+
+    it('matches paused stop point P=(paused_at_ns, time_epoch, holding), preserves low-rate ECU invariance, and handles out-of-order state arrival', async () => {
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          session: {
+            ...summary({}, '1'),
+            variables: makeVariablesSummary([
+              {
+                name: 'Engine',
+                connected: true,
+                variables: [makeVarDef('rpm'), makeVarDef('slow_temp')],
+              },
+            ]),
+          },
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+        event(
+          stateEvent(1, {
+            paused: true,
+            paused_at_ms: 100,
+            paused_at_ns: 100_000_000,
+            time_epoch: 1,
+            holding: false,
+          }),
+        ),
+        { type: 'synced', run_id: '1', last_seq: null },
+      );
+
+      const rpm = rig.front.variable('Engine.rpm');
+      const slowTemp = rig.front.variable('Engine.slow_temp');
+      const stopRpm = rpm.subscribe(() => undefined);
+      const stopTemp = slowTemp.subscribe(() => undefined);
+      await rig.turn();
+
+      // Unread key reports waiting while paused at P1.
+      expect(rpm.get().condition.kind).toBe('waiting');
+      expect(rpm.get().stale).toBe(false);
+
+      // Frame matching P1 transitions rpm to paused; low-rate ECU slow_temp with older sample_ns
+      // (20 ms < 100 ms) is STILL paused (never marked stale solely for older sample_ns).
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 100,
+        sim_ns: 100_000_000,
+        time_epoch: 1,
+        paused: true,
+        holding: false,
+        peers: {
+          Engine: {
+            sample_ms: 20,
+            sample_ns: 20_000_000,
+            sample_seq: 2,
+            values: { rpm: 1500, slow_temp: 70 },
+          },
+        },
+      });
+      expect(rpm.get().condition.kind).toBe('paused');
+      expect(rpm.get().stale).toBe(false);
+      expect(slowTemp.get().condition.kind).toBe('paused');
+      expect(slowTemp.get().stale).toBe(false);
+
+      // Advance stop point P1 (100ms, epoch 1) -> P2 (200ms, epoch 2): cached P1 readings become stale.
+      await rig.deliver(
+        event(
+          stateEvent(2, {
+            paused: true,
+            paused_at_ms: 200,
+            paused_at_ns: 200_000_000,
+            time_epoch: 2,
+            holding: false,
+          }),
+        ),
+      );
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+      expect(slowTemp.get().condition.kind).toBe('stale');
+      expect(slowTemp.get().stale).toBe(true);
+
+      // Never construct stop point from display sim_ms: a frame lacking sim_ns cannot satisfy P2.
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 200,
+        sim_ns: null,
+        time_epoch: 2,
+        paused: true,
+        holding: false,
+        peers: { Engine: { sample_ms: 200, values: { rpm: 1550 } } },
+      });
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+
+      // Matching P2 frame clears stale back to paused (even with older low-rate sample_ns).
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 200,
+        sim_ns: 200_000_000,
+        time_epoch: 2,
+        paused: true,
+        holding: false,
+        peers: {
+          Engine: {
+            sample_ms: 100,
+            sample_ns: 100_000_000,
+            sample_seq: 3,
+            values: { rpm: 1600, slow_temp: 71 },
+          },
+        },
+      });
+      expect(rpm.get().condition.kind).toBe('paused');
+      expect(rpm.get().stale).toBe(false);
+      expect(rpm.get().value).toBe(1600);
+      expect(slowTemp.get().condition.kind).toBe('paused');
+      expect(slowTemp.get().stale).toBe(false);
+
+      // Same paused_at_ns (200ms) with NEW time_epoch=3 marks reading stale until epoch 3 arrives,
+      // even when value and sample_ms are identical.
+      await rig.deliver(
+        event(
+          stateEvent(3, {
+            paused: true,
+            paused_at_ms: 200,
+            paused_at_ns: 200_000_000,
+            time_epoch: 3,
+            holding: false,
+          }),
+        ),
+      );
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 200,
+        sim_ns: 200_000_000,
+        time_epoch: 3,
+        paused: true,
+        holding: false,
+        peers: { Engine: { sample_ms: 100, sample_ns: 100_000_000, values: { rpm: 1600 } } },
+      });
+      expect(rpm.get().condition.kind).toBe('paused');
+      expect(rpm.get().stale).toBe(false);
+
+      // Out-of-order: values for P4 (300ms, epoch 4) arrive BEFORE state(P4).
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 300,
+        sim_ns: 300_000_000,
+        time_epoch: 4,
+        paused: true,
+        holding: false,
+        peers: { Engine: { sample_ms: 300, sample_ns: 300_000_000, values: { rpm: 1700 } } },
+      });
+      // Still paused at P3 in state -> P4 reading does not match P3 yet.
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+
+      // State(P4) arrives after values(P4) -> re-evaluates stored (simNs, timeEpoch, holding) -> paused!
+      await rig.deliver(
+        event(
+          stateEvent(4, {
+            paused: true,
+            paused_at_ms: 300,
+            paused_at_ns: 300_000_000,
+            time_epoch: 4,
+            holding: false,
+          }),
+        ),
+      );
+      expect(rpm.get().condition.kind).toBe('paused');
+      expect(rpm.get().stale).toBe(false);
+      expect(rpm.get().value).toBe(1700);
+
+      // holding: true frame or state never reports paused.
+      await rig.deliver(
+        event(
+          stateEvent(5, {
+            paused: true,
+            paused_at_ms: 300,
+            paused_at_ns: 300_000_000,
+            time_epoch: 5,
+            holding: true,
+          }),
+        ),
+      );
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+
+      // Exact >2^53 bigint comparison via parseProtocolJson sidecar + WatchRegistry + valueCondition:
+      // 1ns mismatch (9007199254740992n vs 9007199254740993n) is stale; exact 9007199254740993n is paused.
+      const bigReg = new WatchRegistry({
+        send: () => true,
+        onError: (e) => {
+          throw e;
+        },
+        limits: () => ({}),
+        defaultWatchPeriodMs: 100,
+        clearProblem: () => undefined,
+      });
+      const bigWatch = bigReg.watch([{ peer: 'Engine', name: 'rpm' }]);
+      await rig.turn();
+
+      const stopPointBig = {
+        paused: true,
+        pausedAtNs: 9007199254740993n,
+        timeEpoch: 6,
+        holding: false,
+      };
+      const touchedBig = new Set<string>();
+      const offByOneMsg = parseProtocolJson(
+        '{"type":"values","watch_id":1,"run_id":"1","sim_ms":9007199,"sim_ns":9007199254740992,"time_epoch":6,"paused":true,"holding":false,"peers":{"Engine":{"sample_ms":9007199,"sample_ns":9007199254740992,"sample_seq":9007199254740995,"values":{"rpm":1800}}}}',
+      ) as Record<string, unknown>;
+      bigReg.takeValues(offByOneMsg, touchedBig, () => undefined);
+      const offByOneReading = bigWatch.value({ peer: 'Engine', name: 'rpm' });
+      expect(offByOneReading?.simNs).toBe(9007199254740992n);
+      expect(offByOneReading?.sampleNs).toBe(9007199254740992n);
+      expect(offByOneReading?.sampleSeq).toBe(9007199254740995n);
+      expect(
+        valueCondition({
+          status: 'ready',
+          known: true,
+          reading: offByOneReading,
+          connected: true,
+          peerConnected: true,
+          pauseStopPoint: stopPointBig,
+        }).kind,
+      ).toBe('stale');
+
+      const exactMsg = parseProtocolJson(
+        '{"type":"values","watch_id":1,"run_id":"1","sim_ms":9007199,"sim_ns":9007199254740993,"time_epoch":6,"paused":true,"holding":false,"peers":{"Engine":{"sample_ms":9007199,"sample_ns":9007199254740993,"sample_seq":9007199254740996,"values":{"rpm":1801}}}}',
+      ) as Record<string, unknown>;
+      bigReg.takeValues(exactMsg, touchedBig, () => undefined);
+      const exactReading = bigWatch.value({ peer: 'Engine', name: 'rpm' });
+      expect(exactReading).toMatchObject({
+        value: 1801,
+        simNs: 9007199254740993n,
+        timeEpoch: 6,
+        holding: false,
+        sampleNs: 9007199254740993n,
+        sampleSeq: 9007199254740996n,
+      });
+      expect(
+        valueCondition({
+          status: 'ready',
+          known: true,
+          reading: exactReading,
+          connected: true,
+          peerConnected: true,
+          pauseStopPoint: stopPointBig,
+        }).kind,
+      ).toBe('paused');
+      bigWatch.close();
+
+      stopRpm();
+      stopTemp();
     });
   });
 });
