@@ -7,6 +7,7 @@ import {
   WriteStatus,
   WriteValue,
   hasRange,
+  pauseStopPointOf,
   sameCondition,
   sameEditableSchema,
   valueCondition,
@@ -289,12 +290,12 @@ export class VariableBinder {
 
   /** Status of the last write to that variable in the current run. */
   status(ref: VariableRef): WriteStatus {
-    return this.entry(ref)?.status ?? IDLE;
+    return this.existingEntry(ref)?.status ?? IDLE;
   }
 
   /** The value sent whose result has not arrived yet (null if none). */
   pending(ref: VariableRef): WriteValue | null {
-    return this.entry(ref)?.pending ?? null;
+    return this.existingEntry(ref)?.pending ?? null;
   }
 
   /** Called when the write status of that variable changes. Call the returned function to stop. */
@@ -360,10 +361,11 @@ export class VariableBinder {
    * in-flight write tracking (`sending`, `queued`, `last`, `pending`).
    */
   clearInvalid(ref: VariableRef): void {
-    const entry = this.entry(ref);
+    const entry = this.existingEntry(ref);
     if (!entry || entry.status.kind !== 'invalid') return;
     entry.status = IDLE;
     entry.invalidInfo = undefined;
+    this.pruneIfIdle(entry);
     this.changed(entry);
   }
 
@@ -394,10 +396,30 @@ export class VariableBinder {
       ) {
         entry.status = IDLE;
         entry.invalidInfo = undefined;
+        this.pruneIfIdle(entry);
         cleared.push(entry);
       }
     }
     for (const entry of cleared) this.changed(entry);
+  }
+
+  private existingEntry(ref: VariableRef): Entry | undefined {
+    if (this.syncEntries() === null) return undefined;
+    return this.entries.get(keyOf(ref));
+  }
+
+  private pruneIfIdle(entry: Entry): void {
+    if (
+      entry.status === IDLE &&
+      entry.pending === null &&
+      entry.sending === null &&
+      entry.queued === null &&
+      entry.last === null &&
+      entry.shown === null &&
+      this.entries.get(entry.key) === entry
+    ) {
+      this.entries.delete(entry.key);
+    }
   }
 
   /**
@@ -556,7 +578,18 @@ class Binding implements VariableBinding {
         this.refresh();
         return this.value.get();
       },
-      subscribe: (listener) => this.value.subscribe(listener),
+      subscribe: (listener) => {
+        let active = true;
+        const off = this.value.subscribe((v) => {
+          if (!active || !this.open) return;
+          listener(v);
+        });
+        return () => {
+          if (!active) return;
+          active = false;
+          off();
+        };
+      },
     };
   }
 
@@ -579,6 +612,7 @@ class Binding implements VariableBinding {
       // A reason while still ready means reading values keeps failing (the value is the last one read)
       readFailing: variables.status === 'ready' && variables.reason !== null,
       awaitingRefresh: sources.variables.isStale(ref),
+      pauseStopPoint: pauseStopPointOf(sources.session.get()),
     });
     const pending = binder.pending(ref);
     const block = this.blockOf(info, reading, pending);

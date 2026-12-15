@@ -294,7 +294,19 @@ describe('variables', () => {
     await deliver(values(2, 120, false, engine(110, 40)));
     for (const watch of [a, b, c]) {
       expect(watch.values.get()).toEqual({
-        Engine: { 'engine.demand': { value: 40, sampleMs: 110, simMs: 120, paused: false } },
+        Engine: {
+          'engine.demand': {
+            value: 40,
+            sampleMs: 110,
+            simMs: 120,
+            paused: false,
+            simNs: null,
+            timeEpoch: null,
+            holding: null,
+            sampleNs: null,
+            sampleSeq: null,
+          },
+        },
       });
     }
     expect(a.value(SPEED)).toBeUndefined();
@@ -337,12 +349,52 @@ describe('variables', () => {
     );
     expect(all.values.get()).toEqual({
       Engine: {
-        'engine.demand': { value: 1, sampleMs: 0, simMs: 10, paused: false },
-        'engine.speed': { value: 2, sampleMs: 0, simMs: 10, paused: false },
+        'engine.demand': {
+          value: 1,
+          sampleMs: 0,
+          simMs: 10,
+          paused: false,
+          simNs: null,
+          timeEpoch: null,
+          holding: null,
+          sampleNs: null,
+          sampleSeq: null,
+        },
+        'engine.speed': {
+          value: 2,
+          sampleMs: 0,
+          simMs: 10,
+          paused: false,
+          simNs: null,
+          timeEpoch: null,
+          holding: null,
+          sampleNs: null,
+          sampleSeq: null,
+        },
       },
       Body: {
-        lamp: { value: true, sampleMs: 0, simMs: 10, paused: false },
-        t: { value: null, sampleMs: 0, simMs: 10, paused: false },
+        lamp: {
+          value: true,
+          sampleMs: 0,
+          simMs: 10,
+          paused: false,
+          simNs: null,
+          timeEpoch: null,
+          holding: null,
+          sampleNs: null,
+          sampleSeq: null,
+        },
+        t: {
+          value: null,
+          sampleMs: 0,
+          simMs: 10,
+          paused: false,
+          simNs: null,
+          timeEpoch: null,
+          holding: null,
+          sampleNs: null,
+          sampleSeq: null,
+        },
       },
     });
   });
@@ -398,7 +450,17 @@ describe('variables', () => {
     expect(long.history(SPEED).map((p) => p.value)).toEqual([false, true, false, true, false]);
     expect(short.history(SPEED)).toEqual([]);
     expect(none.history(ENGINE)).toEqual([]);
-    expect(short.value(ENGINE)).toEqual({ value: 7, sampleMs: 70, simMs: 70, paused: true });
+    expect(short.value(ENGINE)).toEqual({
+      value: 7,
+      sampleMs: 70,
+      simMs: 70,
+      paused: true,
+      simNs: null,
+      timeEpoch: null,
+      holding: null,
+      sampleNs: null,
+      sampleSeq: null,
+    });
     // A non-finite value (arriving as null) is one point too
     await deliver(values(1, 80, false, engine(80, null)));
     expect(short.history(ENGINE)[2]).toEqual({ sampleMs: 80, value: null });
@@ -416,7 +478,7 @@ describe('variables', () => {
     expect(short.history(ENGINE)).toEqual([]);
     const again = client.variables.watch([ENGINE], { history: HISTORY_MAX * 10 });
     expect(again.history(ENGINE)).toEqual([]);
-    for (let n = 1; n <= 3; n++) await deliver(values(1, n, false, engine(n, n), 2));
+    for (let n = 1; n <= 3; n++) await deliver(values(2, n, false, engine(n, n), 2));
     expect(again.history(ENGINE).length).toBe(3);
   });
 
@@ -1052,7 +1114,19 @@ describe('variables: what the review found', () => {
       values(1, 5, false, { Engine: { sample_ms: 0, values: { [long[3].name]: 3, other: 9 } } }),
     );
     expect(watch.values.get()).toEqual({
-      Engine: { [long[3].name]: { value: 3, sampleMs: 0, simMs: 5, paused: false } },
+      Engine: {
+        [long[3].name]: {
+          value: 3,
+          sampleMs: 0,
+          simMs: 5,
+          paused: false,
+          simNs: null,
+          timeEpoch: null,
+          holding: null,
+          sampleNs: null,
+          sampleSeq: null,
+        },
+      },
     });
     // Short names are requested by name
     const short = client.variables.watch([ENGINE], { periodMs: 20 });
@@ -1173,8 +1247,28 @@ describe('the variables examples of the protocol', () => {
     expect(client.variables.state.get().peers.map((p) => p.name)).toEqual(['Engine', 'Dashboard']);
     expect(watch.values.get()).toEqual({
       Engine: {
-        'engine.demand': { value: 40, sampleMs: 200, simMs: 200, paused: true },
-        'engine.speed': { value: 600, sampleMs: 200, simMs: 200, paused: true },
+        'engine.demand': {
+          value: 40,
+          sampleMs: 200,
+          simMs: 200,
+          paused: true,
+          simNs: 200_000_000n,
+          timeEpoch: 1,
+          holding: null,
+          sampleNs: 200_000_000n,
+          sampleSeq: 1n,
+        },
+        'engine.speed': {
+          value: 600,
+          sampleMs: 200,
+          simMs: 200,
+          paused: true,
+          simNs: 200_000_000n,
+          timeEpoch: 1,
+          holding: null,
+          sampleNs: 200_000_000n,
+          sampleSeq: 1n,
+        },
       },
     });
     expect(watch.history(ENGINE)).toEqual([{ sampleMs: 200, value: 40 }]);
@@ -1684,10 +1778,17 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       run_id: '1',
       event: { event: 'time', seq: 110, t_ms: 160_000, sim_ms: 160, actual_speed: 0.001 },
     });
-    // At 0.001x, armed-due effectiveMs = 102_000 ms; consume 51_000 ms (50% of budget, including deliver's BATCH_MS),
-    // then switch speed 0.001 -> 1!
+    // At 0.001x, armed-due effectiveMs = 102_000 ms; consume ~50% of budget, then switch speed 0.001 -> 1.
+    // Works identically whether event(state) flushes immediately on microtask or at BATCH_MS.
     await vi.advanceTimersByTimeAsync(51_000 - BATCH_MS);
     expect(outDue).toBe('pending');
+    const switchStart = Date.now();
+    let switchedAt: number | null = null;
+    const stopSwitchProbe = client.session.session.subscribe((s) => {
+      if (switchedAt === null && s?.launcherState?.speed === 1) {
+        switchedAt = Date.now();
+      }
+    });
     await deliver(
       {
         type: 'event',
@@ -1700,8 +1801,12 @@ describe('four-stage write contract and virtual-time watchdog', () => {
         event: { event: 'time', seq: 120, t_ms: 211_000, sim_ms: 170, actual_speed: 1 },
       },
     );
-    // Remaining 50% of 2_000 ms = 1_000 ms (and simMs progress 110 -> 120 did NOT reset dueUsed!).
-    await vi.advanceTimersByTimeAsync(999);
+    stopSwitchProbe();
+    const slowElapsed = 51_000 - BATCH_MS + ((switchedAt ?? Date.now()) - switchStart);
+    const fastElapsedInDeliver = Date.now() - (switchedAt ?? Date.now());
+    const remainingMs = Math.ceil((1 - slowElapsed / 102_000) * 2_000 - fastElapsedInDeliver);
+    // Remaining ~50% of 2_000 ms (and simMs progress 110 -> 120 did NOT reset dueUsed!).
+    await vi.advanceTimersByTimeAsync(remainingMs - 1);
     expect(outDue).toBe('pending');
     await vi.advanceTimersByTimeAsync(1);
     await p4;

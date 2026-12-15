@@ -82,6 +82,8 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   private epoch = 0;
   private lastValuesSimMs: number | null = null;
   private settlementSeq = 0;
+  private resumedBeforeHello = false;
+  private resyncedBeforeHello = false;
   private readonly stateValue: Writable<VariablesState>;
   private readonly operationsValue: Writable<readonly OperationView[]>;
   private readonly problemValue: Writable<WatchProblem | null>;
@@ -150,6 +152,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
 
   /** Messages sent right after connecting (after authentication): all current subscriptions. */
   resume(): unknown[] {
+    this.resumedBeforeHello = true;
     return this.watches.resume();
   }
 
@@ -203,7 +206,10 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
         }
       }
     }
-    if (sawResync && current()) this.watches.resyncWatches();
+    if (sawResync && current()) {
+      this.resyncedBeforeHello = true;
+      this.watches.resyncWatches();
+    }
   }
 
   /**
@@ -229,12 +235,13 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     }
     let next: number | null = null;
     for (const m of batch) {
-      if (
-        !isObject(m) ||
-        m['type'] !== 'values' ||
-        runIdOf(m['run_id']) !== sessionId ||
-        !isObject(m['peers'])
-      ) {
+      if (!isObject(m)) continue;
+      if (m['type'] === 'resync') break;
+      if (m['type'] !== 'values' || runIdOf(m['run_id']) !== sessionId || !isObject(m['peers'])) {
+        continue;
+      }
+      const watchId = numberOrNull(m['watch_id']);
+      if (watchId === null || !this.watches.hasActiveBucketId(watchId)) {
         continue;
       }
       const simMs = numberOrNull(m['sim_ms']);
@@ -271,6 +278,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           flush();
           if (!current()) return;
           this.watches.markAwaitingRefresh();
+          this.resyncedBeforeHello = true;
           this.watches.resyncWatches();
           touchedAll = true;
           break;
@@ -286,12 +294,16 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           if (instanceChanged) this.enter(null, true);
           if (!current()) return;
           const id = isObject(summary) ? runIdOf(summary['id']) : null;
+          const hadFreshRegistration = this.resumedBeforeHello || this.resyncedBeforeHello;
+          this.resumedBeforeHello = false;
+          this.resyncedBeforeHello = false;
           if (isObject(summary) && id !== null) {
             const instance = this.instanceId;
             if (id !== this.stateValue.get().session) {
               this.enter(id);
               if (!current()) return;
             }
+            this.watches.ensureRegistered();
             const sameIdentity = () =>
               current() && this.instanceId === instance && this.stateValue.get().session === id;
             const variables = summary['variables'];
@@ -334,6 +346,9 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
             }
           } else {
             this.enter(null, false, 'off');
+            if (!hadFreshRegistration) {
+              this.watches.invalidateAskedBuckets();
+            }
           }
           touchedAll = true;
           break;
@@ -350,6 +365,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
             if (this.stateValue.get().session !== id) break;
             touchedAll = true;
           }
+          if (id !== null) this.watches.ensureRegistered();
           break;
         }
         case 'variables': {
@@ -367,6 +383,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
               touchedAll = true;
             }
           }
+          this.watches.ensureRegistered();
           const next = readVariables(details, id);
           if (next.status === 'ended' || next.status === 'off' || next.status === 'failed') {
             this.watches.clearAwaitingRefresh();
@@ -375,7 +392,8 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           break;
         }
         case 'values': {
-          if (runIdOf(message['run_id']) !== this.stateValue.get().session) break;
+          const activeSession = this.stateValue.get().session;
+          if (activeSession === null || runIdOf(message['run_id']) !== activeSession) break;
           if (
             this.watches.takeValues(message, touched, (simMs) => {
               if (this.lastValuesSimMs === null || simMs > this.lastValuesSimMs) {

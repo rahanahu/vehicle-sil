@@ -1,3 +1,4 @@
+import { nullableBigIntField } from './protocol/read';
 import { ErrorSink, Writable } from './values';
 import { HistoryStore } from './variables-history';
 import {
@@ -33,6 +34,51 @@ function utf8Length(textValue: string): number {
   return bytes;
 }
 
+function bigIntOrNull(obj: Fields, key: string): bigint | null {
+  if (!Object.hasOwn(obj, key) || obj[key] === undefined || obj[key] === null) return null;
+  try {
+    return nullableBigIntField(obj, key, key);
+  } catch {
+    return null;
+  }
+}
+
+function uint53OrNull(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return null;
+  return value === 0 ? 0 : value;
+}
+
+function incrementCount(counts: Map<number, number>, key: number): void {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+function decrementCount(counts: Map<number, number>, key: number): boolean {
+  const prev = counts.get(key);
+  if (prev === undefined) return false;
+  if (prev <= 1) {
+    counts.delete(key);
+    return true;
+  }
+  counts.set(key, prev - 1);
+  return false;
+}
+
+function minKey(counts: Map<number, number>): number | null {
+  let min: number | null = null;
+  for (const key of counts.keys()) {
+    if (min === null || key < min) min = key;
+  }
+  return min;
+}
+
+function maxKey(counts: Map<number, number>): number {
+  let max = 0;
+  for (const key of counts.keys()) {
+    if (key > max) max = key;
+  }
+  return max;
+}
+
 /** The inside of one watch (what the user holds). */
 interface Handle {
   /** The variables watched (null: all). */
@@ -40,6 +86,19 @@ interface Handle {
   periodMs: number;
   history: number;
   values: Writable<WatchValues>;
+}
+
+/** Incremental per-key reference counts for O(1) subscribe, unsubscribe, lookup, and publish. */
+interface KeyEntry {
+  readonly handles: Set<Handle>;
+  /** Ref-count of named handles per discrete period tier (at most WATCH_PERIODS_MS.length entries). */
+  readonly periodCounts: Map<number, number>;
+  /** Shortest period among named handles watching this key. */
+  fastestPeriod: number;
+  /** Ref-count of positive history demands among named handles (null when all have history === 0). */
+  historyCounts: Map<number, number> | null;
+  /** Largest history demand (> 0) among named handles, or 0. */
+  maxHistory: number;
 }
 
 /** One server subscription (one per interval). */
@@ -54,6 +113,8 @@ interface Bucket {
 export interface PausedSettlement {
   readonly simMs: number;
   readonly frameGen: number;
+  readonly simNs?: bigint | null;
+  readonly timeEpoch?: number | null;
 }
 
 export interface WatchLimits {
@@ -75,10 +136,29 @@ export interface WatchRegistryHost {
 /**
  * Aggregates user variable watches into per-period server subscriptions, caches latest readings, tracks
  * reconnect-stale keys, and updates per-variable histories.
+ *
+ * Maintains incremental per-key reverse indexes and per-tier ref counts so single-key subscribe,
+ * unsubscribe, owning-period lookup, `watch_id` gating, `minPeriodMs()`, and `publish(touched)` are
+ * all O(1) per key (O(|touched|) per frame).
  */
 export class WatchRegistry {
   private readonly handles = new Set<Handle>();
+  private readonly allHandles = new Set<Handle>();
+  private readonly allPeriodCounts = new Map<number, number>();
+  private readonly allHistoryCounts = new Map<number, number>();
+  private allHistoryMax = 0;
+  /** Ref-count of handles contributing to `minPeriodMs()` (all-watches and non-empty named watches). */
+  private readonly nonEmptyPeriodCounts = new Map<number, number>();
+  /** Reverse index: variable key -> incremental handle/period/history entry. */
+  private readonly keyEntries = new Map<string, KeyEntry>();
+  /** Period tier -> set of named keys whose `fastestPeriod === periodMs`. */
+  private readonly keysByFastestPeriod = new Map<number, Set<string>>();
+  /** Incremental map of named keys with positive history demand, shared with HistoryStore. */
+  private readonly namedHistoryDemand = new Map<string, number>();
+
   private readonly buckets = new Map<number, Bucket>();
+  /** O(1) lookup of active server subscriptions (`bucket.askedKey !== null`) by `watch_id`. */
+  private readonly activeBucketsById = new Map<number, Bucket>();
   private readonly readings = new Map<string, VariableReading>();
   /** Latest `frameGen` when each variable key appeared in a `values` frame. */
   private readonly readingFrameGens = new Map<string, number>();
@@ -87,33 +167,58 @@ export class WatchRegistry {
   /** Cached keys kept across a reconnect until a post-reconnect `values` sample arrives. */
   private readonly awaitingRefresh = new Set<string>();
   private readonly histories = new HistoryStore();
-  /** Variables someone watches (null: a watch observes all). */
-  private watched: Set<string> | null = new Set();
   private nextId = 1;
   private frameGen = 0;
   private syncQueued = false;
+  private unregisteredBuckets = false;
 
   constructor(private readonly host: WatchRegistryHost) {}
 
   /** Messages sent right after connecting (after authentication): all current subscriptions. */
   resume(): unknown[] {
     this.syncQueued = false;
+    this.unregisteredBuckets = false;
     this.markAwaitingRefresh();
+    this.activeBucketsById.clear();
+    const wanted = this.wanted();
     const messages: unknown[] = [];
-    for (const [periodMs, wanted] of this.wanted()) {
+    for (const [periodMs, keys] of wanted) {
       const bucket = this.bucket(periodMs);
-      const { message, variablesKey } = this.watchPayload(bucket, wanted);
+      const { message, variablesKey } = this.watchPayload(bucket.id, bucket.periodMs, keys);
       bucket.askedKey = variablesKey;
+      this.activeBucketsById.set(bucket.id, bucket);
       messages.push(message);
     }
-    for (const [periodMs, bucket] of this.buckets) {
-      if (!messages.some((m) => (m as { id: number }).id === bucket.id)) {
+    for (const [periodMs, bucket] of [...this.buckets]) {
+      if (!wanted.has(periodMs)) {
         this.buckets.delete(periodMs);
         this.pausedByWatchId.delete(bucket.id);
       }
     }
     this.host.onSync?.();
     return messages;
+  }
+
+  /**
+   * Invalidates server-side bucket registration state (e.g. across a same-connection `hello(null)`)
+   * while preserving all handle subscription demands so the next session re-registers each period
+   * bucket once without being skipped by a stale `askedKey`.
+   */
+  invalidateAskedBuckets(): void {
+    this.pausedByWatchId.clear();
+    this.activeBucketsById.clear();
+    for (const bucket of this.buckets.values()) {
+      bucket.askedKey = null;
+    }
+    this.unregisteredBuckets = this.buckets.size > 0 || this.handles.size > 0;
+  }
+
+  /** Re-registers any unasked period buckets once (e.g. when a session starts after `hello(null)`). */
+  ensureRegistered(): void {
+    if (!this.unregisteredBuckets) return;
+    this.unregisteredBuckets = false;
+    this.syncQueued = false;
+    this.sync();
   }
 
   markAwaitingRefresh(): void {
@@ -161,32 +266,42 @@ export class WatchRegistry {
     return this.pausedByWatchId.get(bucket.id) ?? null;
   }
 
-  private hasActiveBucketId(watchId: number): boolean {
-    for (const bucket of this.buckets.values()) {
-      if (bucket.id === watchId && bucket.askedKey !== null) return true;
-    }
-    return false;
+  /** O(1) check whether `watchId` belongs to a currently active server subscription bucket. */
+  hasActiveBucketId(watchId: number): boolean {
+    return this.activeBucketsById.has(watchId);
+  }
+
+  private isKeyWatched(key: string): boolean {
+    return this.allHandles.size > 0 || this.keyEntries.has(key);
   }
 
   takeValues(message: Fields, touched: Set<string>, onSimMs: (simMs: number) => void): boolean {
+    // Gate on active watch_id FIRST before mutating clock, frameGen, readings, histories, or paused state.
+    const watchId = numberOrNull(message['watch_id']);
+    if (watchId === null || !this.activeBucketsById.has(watchId)) return false;
     const peers = message['peers'];
     if (!isObject(peers)) return false;
     const gen = ++this.frameGen;
     const simMs = numberOrNull(message['sim_ms']);
     if (simMs !== null) onSimMs(simMs);
+    const simNs = bigIntOrNull(message, 'sim_ns');
+    const timeEpoch = uint53OrNull(message['time_epoch']);
     const paused = message['paused'] === true;
-    const holding = message['holding'] === true;
-    const watchId = numberOrNull(message['watch_id']);
-    if (watchId !== null) {
-      if (paused && !holding && simMs !== null && this.hasActiveBucketId(watchId)) {
-        this.pausedByWatchId.set(watchId, { simMs, frameGen: gen });
-      } else {
-        this.pausedByWatchId.delete(watchId);
-      }
+    const holding: boolean | null =
+      typeof message['holding'] === 'boolean' ? message['holding'] : null;
+    const isHoldingFrame = holding === true;
+    const hasExplicitNullSimNs = Object.hasOwn(message, 'sim_ns') && simNs === null;
+    if (paused && !isHoldingFrame && simMs !== null && !hasExplicitNullSimNs) {
+      this.pausedByWatchId.set(watchId, { simMs, frameGen: gen, simNs, timeEpoch });
+    } else {
+      this.pausedByWatchId.delete(watchId);
     }
     for (const [peer, entry] of Object.entries(peers)) {
       if (!isObject(entry) || !isObject(entry['values'])) continue;
       const sampleMs = numberOrNull(entry['sample_ms']) ?? 0;
+      const sampleNs = bigIntOrNull(entry, 'sample_ns');
+      const rawSampleSeq = bigIntOrNull(entry, 'sample_seq');
+      const sampleSeq = rawSampleSeq !== null && rawSampleSeq >= 1n ? rawSampleSeq : null;
       for (const [name, raw] of Object.entries(entry['values'])) {
         const value: VariableValue =
           typeof raw === 'boolean' || (typeof raw === 'number' && Number.isFinite(raw))
@@ -194,21 +309,36 @@ export class WatchRegistry {
             : null;
         const key = keyOf(peer, name);
         // Do not keep variables nobody watches (values arriving right after a stop, extras of an "all" subscription)
-        if (this.watched !== null && !this.watched.has(key)) continue;
-        if (!holding) this.readingFrameGens.set(key, gen);
+        if (!this.isKeyWatched(key)) continue;
+        if (!isHoldingFrame) this.readingFrameGens.set(key, gen);
         const refreshed = this.awaitingRefresh.delete(key);
         const before = this.readings.get(key);
         if (
-          before &&
+          before !== undefined &&
           before.sampleMs === sampleMs &&
           before.simMs === simMs &&
           before.paused === paused &&
+          (before.simNs ?? null) === simNs &&
+          (before.timeEpoch ?? null) === timeEpoch &&
+          (before.holding ?? null) === holding &&
+          (before.sampleNs ?? null) === sampleNs &&
+          (before.sampleSeq ?? null) === sampleSeq &&
           Object.is(before.value, value)
         ) {
           if (refreshed) touched.add(key);
           continue;
         }
-        this.readings.set(key, { value, sampleMs, simMs, paused });
+        this.readings.set(key, {
+          value,
+          sampleMs,
+          simMs,
+          paused,
+          simNs,
+          timeEpoch,
+          holding,
+          sampleNs,
+          sampleSeq,
+        });
         touched.add(key);
         this.histories.record(key, sampleMs, value);
       }
@@ -218,30 +348,31 @@ export class WatchRegistry {
 
   /** Rebuilds values of the watches that observe the changed variables (all watches if touched is null). */
   publish(touched: Set<string> | null, current: () => boolean = () => true): void {
-    for (const handle of [...this.handles]) {
+    if (touched === null) {
+      for (const handle of [...this.handles]) {
+        if (!current()) return;
+        if (!this.handles.has(handle)) continue;
+        handle.values.set(this.valuesOf(handle));
+      }
+      return;
+    }
+    if (touched.size === 0) return;
+    const affected = new Set<Handle>(this.allHandles);
+    for (const key of touched) {
+      const entry = this.keyEntries.get(key);
+      if (!entry) continue;
+      for (const handle of entry.handles) affected.add(handle);
+    }
+    for (const handle of affected) {
       if (!current()) return;
       if (!this.handles.has(handle)) continue;
-      if (touched !== null && handle.keys !== null) {
-        let hit = false;
-        for (const key of handle.keys) {
-          if (touched.has(key)) {
-            hit = true;
-            break;
-          }
-        }
-        if (!hit) continue;
-      }
       handle.values.set(this.valuesOf(handle));
     }
   }
 
+  /** O(1): scans at most WATCH_PERIODS_MS.length active period tiers. */
   minPeriodMs(): number | null {
-    let min: number | null = null;
-    for (const handle of this.handles) {
-      if (handle.keys !== null && handle.keys.size === 0) continue;
-      if (min === null || handle.periodMs < min) min = handle.periodMs;
-    }
-    return min;
+    return minKey(this.nonEmptyPeriodCounts);
   }
 
   watch(variables: readonly VariableRef[] | 'all', options: WatchOptions = {}): VariableWatch {
@@ -255,8 +386,9 @@ export class WatchRegistry {
         : 0,
       values: new Writable<WatchValues>({}, Object.is, this.host.onError),
     };
+    // Register handle completely BEFORE setting initial values or notifying host callbacks.
     this.handles.add(handle);
-    this.forget();
+    this.registerHandle(handle);
     handle.values.set(this.valuesOf(handle));
     this.queueSync();
     this.host.onMinPeriodChange?.(this.minPeriodMs());
@@ -266,7 +398,23 @@ export class WatchRegistry {
       return open && (handle.keys === null || handle.keys.has(key)) ? key : null;
     };
     return {
-      values: handle.values.readonly(),
+      values: {
+        get: () => handle.values.get(),
+        subscribe: (listener) => {
+          // Each registration gets a unique wrapper so subscribing the same function twice produces
+          // two independent registrations, and unsubscribing/closing during dispatch skips delivery.
+          let active = true;
+          const off = handle.values.subscribe((value) => {
+            if (!active || !open) return;
+            listener(value);
+          });
+          return () => {
+            if (!active) return;
+            active = false;
+            off();
+          };
+        },
+      },
       value: (ref) => {
         const key = mine(ref);
         return key === null ? undefined : this.readings.get(key);
@@ -279,7 +427,7 @@ export class WatchRegistry {
         if (!open) return;
         open = false;
         this.handles.delete(handle);
-        this.forget();
+        this.unregisterHandle(handle);
         this.queueSync();
         this.host.onMinPeriodChange?.(this.minPeriodMs());
       },
@@ -288,7 +436,9 @@ export class WatchRegistry {
 
   resyncWatches(): void {
     this.syncQueued = false;
+    this.unregisteredBuckets = false;
     this.pausedByWatchId.clear();
+    this.activeBucketsById.clear();
     const wanted = this.wanted();
     for (const [periodMs, bucket] of [...this.buckets]) {
       if (!wanted.has(periodMs)) {
@@ -299,6 +449,157 @@ export class WatchRegistry {
       }
     }
     this.sync();
+  }
+
+  private addKeyToPeriodSet(periodMs: number, key: string): void {
+    let set = this.keysByFastestPeriod.get(periodMs);
+    if (!set) {
+      set = new Set<string>();
+      this.keysByFastestPeriod.set(periodMs, set);
+    }
+    set.add(key);
+  }
+
+  private removeKeyFromPeriodSet(periodMs: number, key: string): void {
+    const set = this.keysByFastestPeriod.get(periodMs);
+    if (!set) return;
+    set.delete(key);
+    if (set.size === 0) this.keysByFastestPeriod.delete(periodMs);
+  }
+
+  /** Incrementally registers a handle in O(|handle.keys|) (O(1) for single-key or 'all' watches). */
+  private registerHandle(handle: Handle): void {
+    const p = handle.periodMs;
+    if (handle.keys === null) {
+      this.allHandles.add(handle);
+      incrementCount(this.allPeriodCounts, p);
+      incrementCount(this.nonEmptyPeriodCounts, p);
+      if (handle.history > 0) {
+        incrementCount(this.allHistoryCounts, handle.history);
+        if (handle.history > this.allHistoryMax) {
+          this.allHistoryMax = handle.history;
+          this.histories.syncDemands(this.allHistoryMax, this.namedHistoryDemand);
+        }
+      }
+      return;
+    }
+    if (handle.keys.size === 0) return;
+    incrementCount(this.nonEmptyPeriodCounts, p);
+    let historyChanged = false;
+    for (const key of handle.keys) {
+      let entry = this.keyEntries.get(key);
+      if (!entry) {
+        entry = {
+          handles: new Set([handle]),
+          periodCounts: new Map([[p, 1]]),
+          fastestPeriod: p,
+          historyCounts: null,
+          maxHistory: 0,
+        };
+        this.keyEntries.set(key, entry);
+        this.addKeyToPeriodSet(p, key);
+      } else {
+        entry.handles.add(handle);
+        incrementCount(entry.periodCounts, p);
+        if (p < entry.fastestPeriod) {
+          this.removeKeyFromPeriodSet(entry.fastestPeriod, key);
+          this.addKeyToPeriodSet(p, key);
+          entry.fastestPeriod = p;
+        }
+      }
+      if (handle.history > 0) {
+        entry.historyCounts ??= new Map<number, number>();
+        incrementCount(entry.historyCounts, handle.history);
+        if (handle.history > entry.maxHistory) {
+          entry.maxHistory = handle.history;
+          this.namedHistoryDemand.set(key, entry.maxHistory);
+          historyChanged = true;
+        }
+      }
+    }
+    if (historyChanged) {
+      this.histories.syncDemands(this.allHistoryMax, this.namedHistoryDemand);
+    }
+  }
+
+  /** Incrementally unregisters a handle in O(|handle.keys|) and drops unwatched keys immediately. */
+  private unregisterHandle(handle: Handle): void {
+    const p = handle.periodMs;
+    if (handle.keys === null) {
+      this.allHandles.delete(handle);
+      decrementCount(this.allPeriodCounts, p);
+      decrementCount(this.nonEmptyPeriodCounts, p);
+      let historyChanged = false;
+      if (handle.history > 0) {
+        if (decrementCount(this.allHistoryCounts, handle.history)) {
+          const nextMax = maxKey(this.allHistoryCounts);
+          if (nextMax !== this.allHistoryMax) {
+            this.allHistoryMax = nextMax;
+            historyChanged = true;
+          }
+        }
+      }
+      if (historyChanged) {
+        this.histories.syncDemands(this.allHistoryMax, this.namedHistoryDemand);
+      }
+      if (this.allHandles.size === 0) {
+        for (const key of [...this.readings.keys()]) {
+          if (!this.keyEntries.has(key)) {
+            this.readings.delete(key);
+            this.readingFrameGens.delete(key);
+            this.awaitingRefresh.delete(key);
+          }
+        }
+      }
+      return;
+    }
+    if (handle.keys.size === 0) return;
+    decrementCount(this.nonEmptyPeriodCounts, p);
+    let historyChanged = false;
+    const hasAll = this.allHandles.size > 0;
+    for (const key of handle.keys) {
+      const entry = this.keyEntries.get(key);
+      if (!entry) continue;
+      entry.handles.delete(handle);
+      if (entry.handles.size === 0) {
+        this.removeKeyFromPeriodSet(entry.fastestPeriod, key);
+        this.keyEntries.delete(key);
+        if (entry.maxHistory > 0) {
+          this.namedHistoryDemand.delete(key);
+          historyChanged = true;
+        }
+        if (!hasAll) {
+          this.readings.delete(key);
+          this.readingFrameGens.delete(key);
+          this.awaitingRefresh.delete(key);
+        }
+        continue;
+      }
+      if (decrementCount(entry.periodCounts, p) && p === entry.fastestPeriod) {
+        const nextFastest = minKey(entry.periodCounts)!;
+        this.removeKeyFromPeriodSet(p, key);
+        this.addKeyToPeriodSet(nextFastest, key);
+        entry.fastestPeriod = nextFastest;
+      }
+      if (handle.history > 0 && entry.historyCounts) {
+        if (decrementCount(entry.historyCounts, handle.history)) {
+          const nextMax = maxKey(entry.historyCounts);
+          if (nextMax !== entry.maxHistory) {
+            entry.maxHistory = nextMax;
+            if (nextMax === 0) {
+              entry.historyCounts = null;
+              this.namedHistoryDemand.delete(key);
+            } else {
+              this.namedHistoryDemand.set(key, nextMax);
+            }
+            historyChanged = true;
+          }
+        }
+      }
+    }
+    if (historyChanged) {
+      this.histories.syncDemands(this.allHistoryMax, this.namedHistoryDemand);
+    }
   }
 
   private valuesOf(handle: Handle): WatchValues {
@@ -331,46 +632,10 @@ export class WatchRegistry {
     return Math.min(Math.max(chosen, min), Math.max(max, min));
   }
 
-  /** Recounts who watches what, and drops the values of variables nobody watches and histories nobody requests. */
-  private forget(): void {
-    let all = false;
-    let allHistory = 0;
-    const seen = new Set<string>();
-    const named = new Map<string, number>();
-    for (const handle of this.handles) {
-      if (handle.keys === null) {
-        all = true;
-        allHistory = Math.max(allHistory, handle.history);
-        continue;
-      }
-      for (const key of handle.keys) {
-        seen.add(key);
-        if (handle.history > 0) named.set(key, Math.max(named.get(key) ?? 0, handle.history));
-      }
-    }
-    this.watched = all ? null : seen;
-    this.histories.syncDemands(allHistory, named);
-    if (all) return;
-    for (const key of this.readings.keys()) {
-      if (!seen.has(key)) {
-        this.readings.delete(key);
-        this.readingFrameGens.delete(key);
-        this.awaitingRefresh.delete(key);
-      }
-    }
-  }
-
-  /** Returns the period bucket that owns `key` under the same rules as `wanted()`, or null if unwatched. */
+  /** O(1): returns the period bucket that owns `key` under the same rules as `wanted()`, or null if unwatched. */
   private owningPeriodFor(key: string): number | null {
-    let allPeriod: number | null = null;
-    let keyPeriod: number | null = null;
-    for (const handle of this.handles) {
-      if (handle.keys === null) {
-        allPeriod = allPeriod === null ? handle.periodMs : Math.min(allPeriod, handle.periodMs);
-      } else if (handle.keys.has(key)) {
-        keyPeriod = keyPeriod === null ? handle.periodMs : Math.min(keyPeriod, handle.periodMs);
-      }
-    }
+    const allPeriod = minKey(this.allPeriodCounts);
+    const keyPeriod = this.keyEntries.get(key)?.fastestPeriod ?? null;
     if (allPeriod !== null && (keyPeriod === null || allPeriod <= keyPeriod)) {
       return allPeriod;
     }
@@ -378,33 +643,21 @@ export class WatchRegistry {
   }
 
   /**
-   * Per interval, the variables to request (null: all). A variable goes to the shortest interval among the watches that
-   * observe it.
+   * O(1) over period tiers: per interval, the variables to request (null: all). A variable goes to the shortest
+   * interval among the watches that observe it.
    */
-  private wanted(): Map<number, Set<string> | null> {
-    const fastest = new Map<string, number>();
-    let allPeriod: number | null = null;
-    for (const handle of this.handles) {
-      if (handle.keys === null) {
-        allPeriod = Math.min(allPeriod ?? Infinity, handle.periodMs);
-        continue;
-      }
-      for (const key of handle.keys) {
-        fastest.set(key, Math.min(fastest.get(key) ?? Infinity, handle.periodMs));
-      }
-    }
-    const out = new Map<number, Set<string> | null>();
+  private wanted(): Map<number, ReadonlySet<string> | null> {
+    const allPeriod = minKey(this.allPeriodCounts);
+    const out = new Map<number, ReadonlySet<string> | null>();
     if (allPeriod !== null) out.set(allPeriod, null);
     const limit = this.host.limits().watch_variables ?? WATCH_VARIABLES;
-    for (const [key, periodMs] of fastest) {
+    for (const [periodMs, keys] of this.keysByFastestPeriod) {
+      if (keys.size === 0) continue;
       // If an "all" subscription has the same or a shorter interval, the values arrive there
       if (allPeriod !== null && allPeriod <= periodMs) continue;
-      const keys = out.get(periodMs);
-      if (keys === undefined) out.set(periodMs, new Set([key]));
-      else keys?.add(key);
+      // Beyond the number that can be named, that interval asks for all (and uses only the watched variables on receipt)
+      out.set(periodMs, keys.size > limit ? null : keys);
     }
-    // Beyond the number that can be named, that interval asks for all (and uses only the watched variables on receipt)
-    for (const [periodMs, keys] of out) if (keys && keys.size > limit) out.set(periodMs, null);
     return out;
   }
 
@@ -418,14 +671,23 @@ export class WatchRegistry {
   }
 
   private watchPayload(
-    bucket: Bucket,
-    wanted: Set<string> | null,
-  ): { message: unknown; variablesKey: string } {
-    const make = (variables: unknown) => ({
-      type: 'watch',
-      id: bucket.id,
+    id: number,
+    periodMs: number,
+    wanted: ReadonlySet<string> | null,
+  ): {
+    message: {
+      type: 'watch';
+      id: number;
+      variables: 'all' | { peer: string; name: string }[];
+      period_ms: number;
+    };
+    variablesKey: string;
+  } {
+    const make = (variables: 'all' | { peer: string; name: string }[]) => ({
+      type: 'watch' as const,
+      id,
       variables,
-      period_ms: bucket.periodMs,
+      period_ms: periodMs,
     });
     if (wanted === null) return { message: make('all'), variablesKey: '"all"' };
     const list = [...wanted].sort().map((key) => {
@@ -455,26 +717,43 @@ export class WatchRegistry {
     for (const [periodMs, bucket] of [...this.buckets]) {
       if (wanted.has(periodMs)) continue;
       this.buckets.delete(periodMs);
+      this.activeBucketsById.delete(bucket.id);
       this.pausedByWatchId.delete(bucket.id);
       if (bucket.askedKey !== null) this.host.send({ type: 'unwatch', id: bucket.id });
     }
-    for (const [periodMs, keys] of wanted) {
+    let anyUnsent = false;
+    // Register newly created period buckets before rotating existing buckets (preserves deterministic
+    // bucket id allocation when a key moves from an existing bucket to a newly added shorter tier).
+    const orderedWanted = [...wanted.entries()].sort(([pA], [pB]) => {
+      const aExisting = this.buckets.get(pA)?.askedKey != null ? 1 : 0;
+      const bExisting = this.buckets.get(pB)?.askedKey != null ? 1 : 0;
+      return aExisting - bExisting;
+    });
+    for (const [periodMs, keys] of orderedWanted) {
       const bucket = this.bucket(periodMs);
-      const { variablesKey } = this.watchPayload(bucket, keys);
+      const { message, variablesKey } = this.watchPayload(bucket.id, bucket.periodMs, keys);
       if (variablesKey === bucket.askedKey) continue;
       if (bucket.askedKey !== null) {
         // Rotate bucket id so in-flight `values` frames from the previous variable set cannot
         // falsely satisfy paused settlement for newly added variables.
         const oldId = bucket.id;
+        this.activeBucketsById.delete(oldId);
         this.pausedByWatchId.delete(oldId);
         this.host.send({ type: 'unwatch', id: oldId });
         bucket.id = this.nextId++;
+        bucket.askedKey = null;
+        message.id = bucket.id;
       }
-      const { message } = this.watchPayload(bucket, keys);
-      bucket.askedKey = variablesKey;
       this.host.clearProblem(); // Requested again: the earlier refusal no longer applies
-      this.host.send(message);
+      const sent = this.host.send(message);
+      if (sent !== false) {
+        bucket.askedKey = variablesKey;
+        this.activeBucketsById.set(bucket.id, bucket);
+      } else {
+        anyUnsent = true;
+      }
     }
+    this.unregisteredBuckets = anyUnsent;
     this.host.onSync?.();
   }
 }

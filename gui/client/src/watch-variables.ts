@@ -5,7 +5,7 @@ import { refOf, variableEditorBridge, viewOf, type VariableEditorBridge } from '
 import { isHolding, isRunActive, launcherAnswer } from './session-state';
 import { Writable, rethrowLater } from './values';
 import type { BoundVariable } from './variable-binding';
-import { valueCondition, writeBlock, type WriteStatus } from './variable-state';
+import { pauseStopPointOf, valueCondition, writeBlock, type WriteStatus } from './variable-state';
 import {
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
@@ -245,6 +245,7 @@ export function watchVariables<T extends VariableRefMap>(
               }
             : { ok: true, reason: null, caution: null };
 
+    const pauseStopPoint = pauseStopPointOf(session);
     const viewByKey = new Map<string, VariableView>();
     const readings: VariableReading[] = [];
     for (const { refKey, ref, bridge } of targets) {
@@ -263,6 +264,7 @@ export function watchVariables<T extends VariableRefMap>(
         peerConnected,
         readFailing,
         awaitingRefresh,
+        pauseStopPoint,
       });
       const launcherRefuses =
         bridge !== undefined || session !== null ? launcherAns.reason !== null : false;
@@ -297,11 +299,30 @@ export function watchVariables<T extends VariableRefMap>(
         }
       }
     }
-    const paused = !activeRun
-      ? false
-      : status.run === 'paused'
-        ? true
-        : readings.length > 0 && readings.every((r) => r.paused);
+    const relevantViews = [...viewByKey.values()].filter((v) => v.condition.kind !== 'missing');
+    let paused = false;
+    if (
+      activeRun &&
+      relevantViews.length > 0 &&
+      relevantViews.every((v) => v.condition.kind === 'paused')
+    ) {
+      let commonSimNs: bigint | null | undefined = undefined;
+      let commonEpoch: number | null | undefined = undefined;
+      let aligned = true;
+      for (const view of relevantViews) {
+        const reading = (view.condition as { kind: 'paused'; reading: VariableReading }).reading;
+        const rSimNs = reading.simNs ?? null;
+        const rEpoch = reading.timeEpoch ?? null;
+        if (commonSimNs === undefined) {
+          commonSimNs = rSimNs;
+          commonEpoch = rEpoch;
+        } else if (commonSimNs !== rSimNs || commonEpoch !== rEpoch) {
+          aligned = false;
+          break;
+        }
+      }
+      paused = aligned;
+    }
 
     const values: Record<string, VariableValue> = {};
     const views: Record<string, VariableView> = {};
@@ -364,6 +385,9 @@ export function watchVariables<T extends VariableRefMap>(
       low.variables.state.subscribe(refresh),
       front.status.subscribe(refresh),
     );
+    if (low.session?.session) {
+      stops.push(low.session.session.subscribe(refresh));
+    }
     if (low.session?.ready) {
       stops.push(low.session.ready.subscribe(refresh));
     }

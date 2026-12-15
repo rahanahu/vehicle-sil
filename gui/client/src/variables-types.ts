@@ -84,6 +84,16 @@ export interface VariableReading {
    * may be shown as the value at the paused time). If false, it is the last value while running.
    */
   paused: boolean;
+  /** The controller's virtual time in nanoseconds from the read that produced this frame (null if unconfirmed). */
+  simNs?: bigint | null;
+  /** Monotonic time_epoch from the read that produced this frame (null if unconfirmed). */
+  timeEpoch?: number | null;
+  /** Whether the controller was in pre-step-0 hold when this frame was produced (null if unspecified). */
+  holding?: boolean | null;
+  /** Virtual time of the step that produced this peer's sample in nanoseconds (null if absent). */
+  sampleNs?: bigint | null;
+  /** Monotonic sample sequence number for this peer (null if absent). */
+  sampleSeq?: bigint | null;
 }
 
 /**

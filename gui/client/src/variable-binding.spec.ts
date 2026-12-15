@@ -64,9 +64,10 @@ const values = (
   paused: boolean,
   peerValues: Record<string, unknown>,
   session: string | number = '1',
+  watchId = 1,
 ) =>
   makeValuesMsg(
-    1,
+    watchId,
     sampleMs,
     paused,
     { Engine: { sample_ms: sampleMs, values: peerValues } },
@@ -218,7 +219,17 @@ describe('client.variables.bind', () => {
       period_ms: 100,
     });
     await deliver(values(1200, false, { 'engine.speed': 1450 }));
-    expect(state().reading).toEqual({ value: 1450, sampleMs: 1200, simMs: 1200, paused: false });
+    expect(state().reading).toEqual({
+      value: 1450,
+      sampleMs: 1200,
+      simMs: 1200,
+      paused: false,
+      simNs: null,
+      timeEpoch: null,
+      holding: null,
+      sampleNs: null,
+      sampleSeq: null,
+    });
     expect(state().condition).toEqual({ kind: 'live', reading: state().reading });
     await deliver(values(1300, true, { 'engine.speed': 1460 }));
     expect(state().condition.kind).toBe('paused');
@@ -419,7 +430,7 @@ describe('client.variables.bind', () => {
     await deliver();
     expect(watches().map((m) => m.type)).toEqual(['watch', 'unwatch']);
     speed.setVisible(true);
-    await deliver(values(300, false, { 'engine.speed': 1000 }));
+    await deliver(values(300, false, { 'engine.speed': 1000 }, '1', 2));
     expect(speed.state.get().reading).toMatchObject({ value: 1000 });
     speed.close();
     speed.close();
@@ -1554,7 +1565,7 @@ describe('client.variables.bind', () => {
 
       // 2. Sole subscriber unsubscribes during re-entrant binding.state.get() on live run switch
       const holdWatch = client.variables.watch([ref('engine.demand')]);
-      await deliver(values(200, true, { 'engine.demand': 42 }, 2));
+      await deliver(values(200, true, { 'engine.demand': 42 }, 2, 2));
       const waitingCleared = until(fvar, (v) => v.value === null);
       expect(fvar.get().value).toBe(42);
       const readsOnStatus: unknown[] = [];
@@ -2084,9 +2095,20 @@ describe('client.variables.bind', () => {
       const stopFront = fvar.subscribe(() => undefined);
 
       await deliver(hello('ready', 1), synced(1), values(100, true, { 'engine.demand': 25 }));
+      const expectedReading = {
+        value: 25,
+        sampleMs: 100,
+        simMs: 100,
+        paused: true,
+        simNs: null,
+        timeEpoch: null,
+        holding: null,
+        sampleNs: null,
+        sampleSeq: null,
+      };
       expect(demand.state.get().condition).toEqual({
         kind: 'paused',
-        reading: { value: 25, sampleMs: 100, simMs: 100, paused: true },
+        reading: expectedReading,
       });
       expect(fvar.get().stale).toBe(false);
 
@@ -2101,7 +2123,7 @@ describe('client.variables.bind', () => {
       expect(demand.state.get().condition).toEqual({
         kind: 'stale',
         why: 'connection',
-        reading: { value: 25, sampleMs: 100, simMs: 100, paused: true },
+        reading: expectedReading,
       });
       expect(fvar.get().stale).toBe(true);
       expect(socket().sent.slice(sentBefore)).toEqual([
@@ -2112,7 +2134,7 @@ describe('client.variables.bind', () => {
       await deliver(values(100, true, { 'engine.demand': 25 }));
       expect(demand.state.get().condition).toEqual({
         kind: 'paused',
-        reading: { value: 25, sampleMs: 100, simMs: 100, paused: true },
+        reading: expectedReading,
       });
       expect(fvar.get().stale).toBe(false);
 
