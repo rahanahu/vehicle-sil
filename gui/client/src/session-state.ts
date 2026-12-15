@@ -197,6 +197,8 @@ export interface TimeView {
 export interface CommandView {
   /** Name of the command (null for an unreadable line). */
   name: string | null;
+  /** Source of the command (`'stdin'` for normal commands, `'eof'` on stdin close). */
+  source?: CommandReport['source'];
   accepted: boolean;
   /** Why it was not accepted (in English, unchanged). */
   message: string | null;
@@ -225,6 +227,7 @@ export function timeView(time: TimeReport, omittedFields: readonly string[] = []
 function commandView(command: CommandReport, seq: number): CommandView {
   return {
     name: command.command,
+    ...(command.source !== undefined ? { source: command.source } : {}),
     accepted: command.accepted,
     message: command.message,
     ms: command.ms,

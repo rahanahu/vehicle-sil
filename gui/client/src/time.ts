@@ -275,6 +275,8 @@ export class TimeControl implements ClientTime {
           s.id !== pending.target.run_id ||
           !isRunActive(s) ||
           (s.last_command !== null &&
+            s.last_command.source === 'stdin' &&
+            s.last_command.command === pending.command &&
             s.last_command.id === pending.id &&
             s.last_command.seq > pending.afterSeq);
         if (answeredBySummary) {
@@ -330,6 +332,8 @@ export class TimeControl implements ClientTime {
         !session ||
         !isRunActive(session) ||
         (session.lastCommand !== null &&
+          session.lastCommand.source === 'stdin' &&
+          session.lastCommand.name === pending.command &&
           session.lastCommand.id === pending.id &&
           session.lastCommand.seq > pending.afterSeq);
       sending = awaitingHttp === pending || !answered ? pending.command : null;

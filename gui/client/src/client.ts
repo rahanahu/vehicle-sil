@@ -394,7 +394,6 @@ export interface ClientParts {
   runControl: RunControl;
   sessionFeed: SessionFeed;
   connectionEpoch: Readable<number>;
-  linkEpoch: () => number;
   valuesSimMs: Readable<number | null>;
 }
 
@@ -1337,7 +1336,6 @@ export function buildClient(options: ClientOptions): ClientParts {
     runControl: run,
     sessionFeed: session,
     connectionEpoch: connection.epoch,
-    linkEpoch: () => connection.linkEpoch(),
     valuesSimMs: variables.valuesSimMs,
   };
 }

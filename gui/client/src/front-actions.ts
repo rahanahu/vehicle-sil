@@ -55,7 +55,6 @@ export interface ActionSources {
   activeTarget?(): RunTarget | null;
   hasUnobservedStart?(): boolean;
   runSwitchSeq?(): number;
-  linkEpoch?(): number;
   connectionEpoch?: Readable<number>;
   snapshot(): Snapshot;
   controls(): FrontControls;
@@ -240,8 +239,6 @@ export function actionError(error: unknown): ActionError {
 
 interface ActiveTimeOp {
   readonly op: TimeOperation;
-  readonly target: RunTarget;
-  readonly linkEpoch: number;
   stage: 'sent' | 'moving';
   readonly cancel: (error: ActionError, report?: boolean) => void;
 }
@@ -424,7 +421,7 @@ export class FrontActions {
   }
 
   private currentLinkEpoch(): number {
-    return this.src.linkEpoch ? this.src.linkEpoch() : 0;
+    return this.src.connectionEpoch ? this.src.connectionEpoch.get() : 0;
   }
 
   private hasUnobservedStart(): boolean {
@@ -1069,6 +1066,15 @@ export class FrontActions {
     const key = capture.key;
     const running = this.inFlight.get(name);
     if (running?.key === key) return running.promise;
+    this.failureValue.set(null);
+    // Final synchronous pre-send re-check right after failureValue notification (before registering
+    // inFlight) so synchronous front.close() inside a status/failure subscriber causes zero unhandled
+    // rejections, zero physical sends, and outcome: 'refused'.
+    if (this.disposed) {
+      return Promise.reject(
+        new ActionError('closed', `the client was closed before ${name} was sent`, 'refused'),
+      );
+    }
     let resolve!: () => void;
     let reject!: (reason: unknown) => void;
     const promise = new Promise<void>((ok, fail) => {
@@ -1076,6 +1082,7 @@ export class FrontActions {
       reject = fail;
     });
     let finished = false;
+    let handedOff = false;
     const entry = {
       key,
       promise,
@@ -1086,27 +1093,32 @@ export class FrontActions {
           this.inFlight.delete(name);
           this.setBusy(name, false);
         }
-        reject(
-          this.record(
-            new ActionError('closed', `the client was closed before ${name} was done`, 'unknown'),
-          ),
-        );
+        if (handedOff) {
+          reject(
+            this.record(
+              new ActionError('closed', `the client was closed before ${name} was done`, 'unknown'),
+            ),
+          );
+        } else {
+          reject(
+            new ActionError('closed', `the client was closed before ${name} was sent`, 'refused'),
+          );
+        }
       },
     };
     this.inFlight.set(name, entry);
-    this.failureValue.set(null);
-    // Final synchronous pre-send re-check right before physical stop dispatch (after failureValue notification).
-    if (this.disposed) {
-      if (this.inFlight.get(name) === entry) this.inFlight.delete(name);
-      finished = true;
-      return Promise.reject(
-        new ActionError('closed', `the client was closed before ${name} was sent`, 'refused'),
-      );
-    }
     // The low-level method snapshots the target before any Front busy notification.
-    const operation = capture.send(force, () => !this.disposed && !finished);
-    if (this.busyValue.get().has(name)) this.busyValue.set(new Set(this.busyValue.get()));
-    else this.setBusy(name, true);
+    const operation = capture.send(
+      force,
+      () => !this.disposed && !finished,
+      () => {
+        handedOff = true;
+      },
+    );
+    if (!finished) {
+      if (this.busyValue.get().has(name)) this.busyValue.set(new Set(this.busyValue.get()));
+      else this.setBusy(name, true);
+    }
     operation.then(
       (ack) => {
         if (finished) return;
@@ -1416,8 +1428,6 @@ export class FrontActions {
 
       const activeEntry: ActiveTimeOp = {
         op,
-        target: T,
-        linkEpoch: L,
         stage: 'sent',
         cancel: (err, report = true) => finishErr(err, report),
       };

@@ -178,7 +178,6 @@ export class Connection implements ClientConnection {
   private readonly unreadableListeners = new Set<(text: string) => void>();
   private socket: SocketLike | null = null;
   private connectionEpoch = 0;
-  private linkEpochCounter = 0;
   private attemptRevision = 0;
   private wanted = false;
   /** Consecutive drops without a readable notification. */
@@ -411,13 +410,8 @@ export class Connection implements ClientConnection {
     return this.connectionEpoch;
   }
 
-  /** Current monotonic WebSocket connection epoch `L` (incremented on every open, disconnect, close, and reconnect). */
-  linkEpoch(): number {
-    return this.linkEpochCounter;
-  }
-
   private bumpLinkEpoch(): number {
-    const next = ++this.linkEpochCounter;
+    const next = this.epochValue.get() + 1;
     this.epochValue.set(next);
     return next;
   }

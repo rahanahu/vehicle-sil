@@ -133,6 +133,60 @@ describe('CanConcurrencyGate', () => {
     expect(removeCalls).toBe(2);
   });
 
+  it('old-owner-release: superseded query ignoring abort and settling late does not affect activeCount or newer queries', async () => {
+    const gate = createCanConcurrencyGate(2);
+    const d1 = deferred<string>();
+    const d2 = deferred<string>();
+    const d3 = deferred<string>();
+    const d4 = deferred<string>();
+
+    // Query #1 ignores abort completely and will resolve late after query #3 occupies its slot.
+    let s1!: AbortSignal;
+    let s2!: AbortSignal;
+    let s3!: AbortSignal;
+    const p1 = gate.run((sig) => {
+      s1 = sig;
+      return d1.promise;
+    });
+    const p2 = gate.run((sig) => {
+      s2 = sig;
+      return d2.promise;
+    });
+    const p3 = gate.run((sig) => {
+      s3 = sig;
+      return d3.promise;
+    });
+
+    expect(s1.aborted).toBe(true);
+    expect(s2.aborted).toBe(false);
+    expect(s3.aborted).toBe(false);
+    expect(gate.activeCount).toBe(2);
+
+    // Late resolution of superseded query #1 must not alter activeCount or evict #2/#3.
+    d1.resolve('late-one');
+    await expect(p1).resolves.toBe('late-one');
+    expect(gate.activeCount).toBe(2);
+    expect(s2.aborted).toBe(false);
+    expect(s3.aborted).toBe(false);
+
+    // Query #4 supersedes #2 (which also ignores abort and rejects late).
+    const p4 = gate.run(() => d4.promise);
+    expect(s2.aborted).toBe(true);
+    expect(s3.aborted).toBe(false);
+    expect(gate.activeCount).toBe(2);
+
+    d2.reject(new HttpError(0, 'aborted', null));
+    await expect(p2).rejects.toBeInstanceOf(CanSupersededAbortError);
+    expect(gate.activeCount).toBe(2);
+    expect(s3.aborted).toBe(false);
+
+    d3.resolve('three');
+    d4.resolve('four');
+    await expect(p3).resolves.toBe('three');
+    await expect(p4).resolves.toBe('four');
+    expect(gate.activeCount).toBe(0);
+  });
+
   it('CanQueryController silently discards superseded queries while surfacing real HTTP errors', async () => {
     const latestPending: {
       resolve: (v: CanLatestResponse) => void;
