@@ -127,12 +127,22 @@ struct TimeCommands::State
     std::optional<TimeChange> first_change{};
     /// Monotonic epoch incremented on each accepted state-changing time/ownership command.
     std::uint64_t time_epoch = 0;
+    /// Borrowed stop requests of the enclosing RunControls (outlives TimeCommands); read lock-free.
+    const StopRequests* stops = nullptr;
+    /// True once a "stop" command has been accepted through TimeCommands::apply().
+    bool stop_requested = false;
 };
 
 namespace {
 
-/// Where `s` stands, for the rules. Under its mutex.
-template <typename S> ControlSituation situation_of(const S& s)
+/// Whether a stop has been requested via an accepted stop command or StopRequests (lock-free).
+template <typename S> bool has_stop_request(const S& s) noexcept
+{
+    return s.stop_requested || (s.stops != nullptr && (s.stops->count() > 0 || s.stops->first() != 0));
+}
+
+/// Where `s` stands, for the rules. Under its mutex; reuses `pre_read` when already taken under the same lock.
+template <typename S> ControlSituation situation_of(const S& s, const TimeState* pre_read = nullptr)
 {
     const ControlStage stage = s.detached ? ControlStage::Detached
                                : s.controller == nullptr ? ControlStage::SettingUp
@@ -146,13 +156,22 @@ template <typename S> ControlSituation situation_of(const S& s)
                          std::nullopt,
                          s.end,
                          s.dynamic_scenario_running,
-                         s.time_epoch};
+                         s.time_epoch,
+                         has_stop_request(s),
+                         false,
+                         std::nullopt};
     if (stage == ControlStage::Attached && s.controller != nullptr)
     {
-        const TimeState t = s.controller->time_state();
+        const TimeState t = pre_read != nullptr ? *pre_read : s.controller->time_state();
         if (t.paused)
         {
             out.standing_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.now.time_since_epoch()).count();
+        }
+        if (t.pause_target && *t.pause_target > t.now)
+        {
+            out.future_pause = true;
+            out.future_pause_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(t.pause_target->time_since_epoch()).count();
         }
     }
     return out;
@@ -162,14 +181,20 @@ template <typename S> ControlSituation situation_of(const S& s)
 /// already taken under the same lock.
 template <typename S> TimeFacts facts_of(S& s, const TimeState* pre_read = nullptr)
 {
+    std::optional<TimeState> local_read;
+    if (s.controller != nullptr && pre_read == nullptr)
+    {
+        local_read = s.controller->time_state();
+        pre_read = &*local_read;
+    }
     TimeFacts f;
-    f.situation = situation_of(s);
+    f.situation = situation_of(s, pre_read);
     f.holding = s.holding;
     f.time_epoch = s.time_epoch;
     f.handed_over_at_ms = s.handed_over_at_ms;
     if (s.controller != nullptr)
     {
-        const TimeState t = pre_read != nullptr ? *pre_read : s.controller->time_state();
+        const TimeState& t = *pre_read;
         // While a scenario-guarded step > 0 is still awaiting its scenario tick and ring flush,
         // do not publish settled paused state ahead of committed < now CAN frames.
         const bool settled_step = !t.step_guarded || t.now <= SimTime{};
@@ -242,8 +267,14 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
     // A pause at a time, or run_until: they need the controller's step to round to.
     const bool at_time = command.at_ms.has_value() && (name == "pause" || name == "run_until");
     const std::optional<Entry> entry = entry_of(source);
+    std::optional<TimeState> gate_snapshot;
+    if (!s.detached && s.controller != nullptr)
+    {
+        gate_snapshot = s.controller->time_state();
+    }
     Decision decision =
-        entry ? decide(situation_of(s), *entry, command_operation(name), name, &command)
+        entry ? decide(situation_of(s, gate_snapshot ? &*gate_snapshot : nullptr), *entry, command_operation(name),
+                       name, &command)
               : Decision{false, reason::kUnknownSource,
                          "the command came from '" + std::string(source) +
                              "', which is no entry of a run's commands (stdin, control_server, api): it is refused"};
@@ -262,15 +293,12 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
         {
             // Whole steps of the controller: the simulation can stand still only at one of them.
             out.ms = whole_steps(command.ms.value_or(1), s.step_ms);
-            if (SimulationController* c = s.controller)
+            if (gate_snapshot)
             {
-                // From where it stands, or will stand after the steps asked for before. Read here,
-                // before the command's event, so that the event says where this step ends. The gate
-                // may go on between this look and run_until() below, but never past `step_to`: a step
-                // is taken only once a pause was asked for, so the gate stands still, or does at its
-                // next step or at its target, and each of those is at or before `step_to`. A pause()
-                // leaves no target ahead, so a step after it counts from `now`.
-                const TimeState t = c->time_state();
+                // From where it stands, or will stand after the steps asked for before. Uses the same
+                // snapshot as decide() under s.mutex so the future-pause check and step target agree.
+                // A conditional step (with if_time_epoch) has already been refused if pause_target > now.
+                const TimeState& t = *gate_snapshot;
                 const SimTime from = t.pause_target && *t.pause_target > t.now ? *t.pause_target : t.now;
                 const SimDuration d = std::chrono::milliseconds(*out.ms);
                 step_to = d >= SimTime::max() - from ? SimTime::max() : from + d;
@@ -304,6 +332,7 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
     // in the order of the other commands. Wake hold_before_start() so it sees the stop at once.
     if (name == "stop")
     {
+        s.stop_requested = true;
         ++s.hold_wake_generation;
         s.cv.notify_all();
         return out;
@@ -443,6 +472,13 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
     return decide_and_do(s, command, source, accepted);
 }
 
+void detail::TimeCommandsAccess::set_stops(TimeCommands& commands, const StopRequests& stops)
+{
+    TimeCommands::State& s = *commands.state_;
+    const std::lock_guard lock(s.mutex);
+    s.stops = &stops;
+}
+
 void detail::TimeCommandsAccess::attach(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,
                                         std::optional<double> speed)
 {
@@ -523,6 +559,7 @@ detail::DynamicStateSnapshot detail::TimeCommandsAccess::inspect_for_dynamic(con
     const std::lock_guard lock(s.mutex);
     DynamicStateSnapshot out;
     out.detached = s.detached;
+    out.stop_requested = has_stop_request(s);
     out.holding = s.holding;
     out.end = s.end;
     out.step_ms = s.step_ms;
@@ -552,16 +589,18 @@ bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, 
 {
     TimeCommands::State& s = *commands.state_;
     const std::lock_guard lock(s.mutex);
-    if (s.detached)
+    if (s.detached || has_stop_request(s))
     {
         out_refused = accepted_cmd;
         out_refused.accepted = false;
         out_refused.pending = false;
         out_refused.reason = reason::kNotRunning;
         out_refused.message =
-            "the simulation is not running" +
-            (s.end.empty() ? std::string(" (it is over, or it did not start):") : ": " + s.end + ";") +
-            " run_scenario works while the simulation is running";
+            s.detached
+                ? "the simulation is not running" +
+                      (s.end.empty() ? std::string(" (it is over, or it did not start):") : ": " + s.end + ";") +
+                      " run_scenario works while the simulation is running"
+                : std::string("the simulation is stopping: run_scenario is refused once a stop has been requested");
         out_refused.time_epoch = s.time_epoch;
         if (s.on_command)
         {

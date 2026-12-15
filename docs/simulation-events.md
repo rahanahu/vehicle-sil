@@ -201,7 +201,7 @@ For the keys of `scenario_step`, see "Output" in [scenario.md](scenario.md#outpu
 | `id` | The `id` of the stdin line, unchanged (`null` if the line had none, and for the other sources) |
 | `time_epoch` | Present for commands decided inside a run: the non-negative monotonic time epoch (`uint64`) after applying or refusing the command. Omitted when a command is refused outside a run |
 
-`command` is written in `serve [--once]` when a command arrives on stdin and when a Control Server client calls a time operation or a stop (`--control`). `pause` with a time comes only from clients. `step` and `run_until` on stdin also take an optional `if_time_epoch` (non-negative integer) to refuse atomically with `epoch-mismatch` when `state.time_epoch` has changed.
+`command` is written in `serve [--once]` when a command arrives on stdin and when a Control Server client calls a time operation or a stop (`--control`). `pause` with a time comes only from clients. `step` and `run_until` on stdin also take an optional `if_time_epoch` (non-negative integer) to refuse atomically with `epoch-mismatch` when `state.time_epoch` has changed; a conditional `step` (with `if_time_epoch`) also refuses with `future-pause` without side effects if a future pause target (`pause_target > now`) is already scheduled. Once a stop has been requested, time commands and `run_scenario` are refused with `not-running` even with the latest `if_time_epoch` (a further `stop` remains accepted).
 
 A program that sends a command and waits for its answer puts a number of its own into `id` and waits for the `command` event with that `id`. Without `id`, a `command` event of the same name can be the answer to a line that another program sent.
 
@@ -333,7 +333,7 @@ The `reason` of a `command` event that was not accepted, and of `allowed` in `st
 |---|---|
 | `not-set-up` | The launcher has not set up the simulation yet (`step`, `run_until`, `pause` with a time, or `run_scenario` before `phase` reaches `running`, including while held before step 0 under `--start-paused`). Also: more than 256 commands arrived before the launcher had read the configuration file (see [When time commands are accepted](#when-time-commands-are-accepted)) |
 | `not-paused` | `step` while the simulation is not paused |
-| `not-running` | The simulation has ended, or did not start. Once a simulation that ran is over, the message says how it ended (who failed it and why, `--timeout-ms`, a stop, `stop_at_ms`) |
+| `not-running` | The simulation is stopping (a stop has been requested), has ended, or did not start. Once a simulation that ran is over, the message says how it ended (who failed it and why, `--timeout-ms`, a stop, `stop_at_ms`) |
 | `scenario-running` | A static or dynamic scenario is currently running: a client cannot write variables until a static scenario passes with `after_scenario: "pause"` (`handed_over: true`) or until a dynamic scenario finishes and emits `scenario_result` (it can move time, as stdin can) |
 | `scenarios-not-allowed` | `run_scenario` sent on a run that was not started with `allow_scenarios: true` (`--allow-scenarios`) |
 | `scenario-busy` | `run_scenario` sent while another dynamic scenario is already running (nothing is queued) |
@@ -342,6 +342,7 @@ The `reason` of a `command` event that was not accepted, and of `allowed` in `st
 | `outside-real-time` | The run is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) and keeps real time (`--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `out-of-range` | An argument is out of range (a client's speed, step or time) |
 | `epoch-mismatch` | `step` or `run_until` specified `if_time_epoch`, and the run's current `time_epoch` did not match |
+| `future-pause` | `step` with `if_time_epoch` was sent while a future pause target (`pause_target > now`) was already scheduled; leaves virtual time, the existing pause target, and `time_epoch` unchanged (`epoch-mismatch` takes precedence if `if_time_epoch` is stale) |
 | `missing-argument` | A client's `run_until` without a time (on stdin it is `invalid-argument`) |
 | `not-a-time-command` | The name is not a time command |
 | `invalid-command` | A stdin line that is not a command: not a JSON object, no `command`, or longer than 64 KiB |
@@ -640,7 +641,7 @@ With `run`, the launcher reads stdin only when `--stdin-commands` is passed (wit
 | `{"command":"stop"}` | Stops in order (the same as the first Ctrl+C). |
 | `{"command":"pause"}` | Pauses. |
 | `{"command":"resume"}` | Ends the pause and continues. |
-| `{"command":"step","ms":<ms>}` | Only while paused: advances virtual time by `<ms>` (an integer from 1 to 10^12) and pauses again. Optional `"if_time_epoch":<epoch>` (non-negative integer) requires `state.time_epoch == <epoch>` or refuses with `epoch-mismatch`. |
+| `{"command":"step","ms":<ms>}` | Only while paused: advances virtual time by `<ms>` (an integer from 1 to 10^12) and pauses again. Optional `"if_time_epoch":<epoch>` (non-negative integer) requires `state.time_epoch == <epoch>` (else `epoch-mismatch`) and no pending future pause target (else `future-pause`). |
 | `{"command":"run_until","at_ms":<ms>}` | Runs on and pauses at virtual time `<ms>` (an integer from 0 to 10^12; rounded up to a multiple of the time step). The same as `RunUntil` of the [Control API](control-api.md), and it does not need `--control`. Optional `"if_time_epoch":<epoch>` (non-negative integer) requires `state.time_epoch == <epoch>` or refuses with `epoch-mismatch`. |
 | `{"command":"speed","value":<speed>}` | Changes the speed (`<speed>` is a number or `"max"`, in the same range as `run --speed`). |
 | `{"command":"run_scenario",...}` | Runs a dynamic scenario during free-run when the run started with `--allow-scenarios` (`allow_scenarios: true`). Provide either `"scenario"` (path relative to the configuration file's directory or absolute) or `"yaml"` (inline YAML string), plus optional `"case"`, `"params"`, `"cli_params"`, and `"files_beside"`. |
@@ -651,15 +652,14 @@ With `run`, the launcher reads stdin only when `--stdin-commands` is passed (wit
 
 | Command | Notes |
 |---|---|
-| `stop` | A second one is the same as a second Ctrl+C (the launcher stops waiting and kills the remaining participants). |
+| `stop` | Once a stop has been requested, time commands (`pause`, `resume`, `step`, `run_until`, `speed`) and `run_scenario` are refused with `not-running` even with the latest `if_time_epoch`. A second `stop` remains accepted (the same as a second Ctrl+C: the launcher stops waiting and kills the remaining participants). |
 | `stop` | One received during the check stops the run after the check has finished (the same as Ctrl+C). |
 | `pause` | The simulation pauses at a boundary of the controller's time steps (at a time step that is waiting to keep the speed, if there is one; otherwise at the next time step). |
 | `resume` | Speed keeping starts over from here. |
 | `step` | Rounded up to a multiple of the time step (the `ms` of the `command` event is the actual amount). |
 | `step` | The `at_ms` of the `command` event is the virtual time at which the simulation pauses after the step. To know that the step has arrived, wait until the latest `state` has `paused` `true` and that time (or a later one) in `paused_at_ms`, instead of adding `ms` to a time you read earlier. A later `pause`, `resume`, `run_until` or `step`, or the end of the run, changes where the simulation pauses. |
-| `step` | Sent while a previous `step` or a `run_until` is in progress, it counts from the time at which that one pauses. |
+| `step` | Without `if_time_epoch`, if sent while a previous `step`, a `run_until`, or a client's `pause` with a future `at_ms` is pending (`pause_target > now`), it counts from that future target. With `if_time_epoch`, a pending future target is instead refused with `future-pause` without modifying time, the existing target, or `time_epoch` (clear the target with `pause` or replace it explicitly with `run_until`). |
 | `step` | Sent after a `pause` was accepted and before the simulation has paused, it counts from the time step in progress: the `pause` has ended the `run_until` or `step` that was in progress, whether or not a time step was waiting to keep the speed at that moment. |
-| `step` | Sent after a client's `pause` with a time ([Control API](control-api.md), `at_ms`) that the simulation has not reached yet, it counts from that time (the `at_ms` of that `pause`'s `command` event). |
 | `run_until` | Works while running and while paused. If the simulation is paused at or after the time, it stays paused and nothing happens. If the time has passed while it runs, it pauses at the next time step. The `at_ms` of the `command` event is the time asked for, rounded up to a multiple of the time step; for a time that has passed, it is not the time at which the simulation pauses (wait until the latest `state` has `paused` `true` and a `paused_at_ms`, and read that, instead of waiting for `at_ms`). |
 | `speed` | A pause stays in effect. |
 | `run_scenario` | Requires `allow_scenarios: true` and `phase` `running` (not accepted before step 0 is entered under `--start-paused`, returning `not-set-up`). Rejected with `scenario-busy` if another dynamic scenario is active (commands are never queued) or `scenario-check-failed` on validation or time-overflow errors. |

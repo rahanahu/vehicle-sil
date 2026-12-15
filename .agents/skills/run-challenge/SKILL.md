@@ -111,9 +111,33 @@ non-blocking notes:
 
 | Verdict | Coordinator action |
 | --- | --- |
-| `REJECT` | Check each reproducer or line-anchored proof and its user-visible impact. Block merge/completion until established in-scope defects and contract violations are fixed and re-verified (or refuted by concrete discriminating execution evidence). Keep out-of-scope pre-existing notes separate so they do not force unplanned scope expansion. |
+| `REJECT` | Check each blocker against the requirement, reproducer or line-anchored proof, and impact. Block completion and merge until each blocker is fixed and re-verified or refuted. Refutation requires concrete, discriminating execution evidence for runnable claims. Only genuinely non-executable claims may be refuted by a complete line-anchored proof. |
 | `APPROVE` | Record the verified commit, empirical probes executed, and unchallenged exclusions. Combine with primary review and CI; do not extrapolate beyond the tested snapshot and scope. |
 | `INCOMPLETE` | Identify the unverified claim, blocked probe, or open contract decision. Run a bounded follow-up, resolve the missing prerequisite/contract question, or escalate under project policy. Never silently treat `INCOMPLETE` as `APPROVE`. |
+
+Check the evidence against the [verdict criteria](../../../.github/agents/challenger.agent.md#report)
+even when a finding is labeled optional. Apply `REJECT` for any confirmed blocker
+regardless of cost or rarity. Track material gaps and open contract questions
+alongside blockers. While any such gap or question remains, use `INCOMPLETE`
+once there are no blockers, even if the report says `APPROVE`.
+
+Within the authorized scope, the Coordinator makes technical decisions without
+asking the owner to choose between valid implementations or sign off on routine
+findings. Use the requirements, documented contracts and evidence. Summarize
+the rationale in the final handoff.
+
+If a material choice would change a user-visible guarantee and those sources
+do not settle it, ask the owner with a recommendation and its consequences.
+Respect required approvals in `AGENTS.md` and project escalation rules. Pause
+only the affected work and finish independent authorized tasks. A pending
+decision never clears a review gate or grants permission to merge.
+
+For non-blocking notes, weigh the likely user impact against the extra state,
+branches, dependencies, and regression risk a fix would introduce. Fix a small
+in-scope issue now when the benefit justifies it, defer useful follow-up, or
+decline unnecessary work. Record the choice and a brief reason in the handoff,
+grouping related notes. Notes alone require no new review round. If you change
+code, recheck the affected promises under step 5.
 
 Assess any flagged **Open contract decision** against the original requirements and
 user-facing documentation, and record the disposition even when current code
@@ -128,9 +152,9 @@ empirical probing of the high-risk claims.
 
 ## 5. Close the loop
 
-1. **Fix & regression test:** Assign confirmed defects to the implementer along
-   with the Challenger's minimal reproducer, and fold durable reproducers into the
-   test suite where appropriate.
+1. **Fix & regression test:** Send the implementer confirmed blockers and any
+   selected improvements. Include the minimal reproducer where applicable and
+   fold durable reproducers into the test suite where appropriate.
 2. **Fix recheck:** Re-verify against the fixed commit snapshot. Supply the
    original requirements, the prior failure reproducer/evidence and expected
    outcome, and any remaining observable promise in doubt, leaving additional
@@ -149,6 +173,6 @@ empirical probing of the high-risk claims.
    `.agents/rules/swarm.md`). Always terminate temporary Challenger workers
    (`swarm{action:"kill"}` in Swarm) immediately once the unit achieves `APPROVE`.
 4. **Handoff record:** Record the verified commit, Challenger surfaces/claims,
-   verdict, resolved findings or contract decisions, and remaining exclusions in
-   the task handoff. This workflow grants no new merge, publishing, or external
+   verdict, decisions on findings and contracts, and remaining exclusions in the
+   task handoff. This workflow grants no new merge, publishing, or external
    messaging authority.

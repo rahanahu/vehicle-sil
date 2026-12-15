@@ -104,8 +104,10 @@ struct Rule
 //
 //   row                      entry           operation                          when
 //   scenario-running         control server  write                              a scenario plays
-//   not-running              stdin / api     all but stop                       detached (the message says how
+//   not-running (detached)   stdin / api     all but stop                       detached (the message says how
 //                            control server  all but write                      the simulation ended, if known)
+//   not-running (stopping)   all             pause, resume, step, run_until,    stop requested (before detach)
+//                                            speed
 //   not-a-time-command       all             unknown                            always
 //                            stdin / api     write                              always
 //   outside-real-time        all             pause step run_until,              the time is locked (the run is
@@ -120,6 +122,7 @@ struct Rule
 //                                                                               stands still at (not while it runs)
 //   not-set-up               all             step, pause at a time, run_until   setting up
 //   not-paused               all             step                               not paused
+//   future-pause             all             step (with if_time_epoch)          attached, pause_target > now
 //
 // The time commands get the same answer from every entry, but for a stop: one from standard
 // input or the in-process API is taken whenever it comes (it is a stop request, and the run takes
@@ -134,7 +137,7 @@ struct Rule
 // scenario's writes and checks are by the virtual time alone, so where the time stands still and
 // how fast it goes changes neither its result nor its timeline (with every participant in the
 // time synchronization). The time lock refuses them in a run with a scenario as in any other.
-constexpr std::array<Rule, 12> kRules{{
+constexpr std::array<Rule, 14> kRules{{
     {reason::kScenarioRunning,
      [](const Query& q) {
          return q.entry == Entry::ControlServer && q.situation.scenario && !q.situation.handed_over &&
@@ -163,6 +166,15 @@ constexpr std::array<Rule, 12> kRules{{
                 (q.situation.end.empty() ? std::string(" (it is over, or it did not start):")
                                          : ": " + q.situation.end + ";") +
                 " " + q.name_text() + " works from the start of the run until the simulation ends";
+     }},
+    {reason::kNotRunning,
+     [](const Query& q) {
+         return q.situation.stop_requested &&
+                (q.is(Operation::Pause) || q.is(Operation::Resume) || q.is(Operation::Step) ||
+                 q.is(Operation::RunUntil) || q.is(Operation::Speed));
+     },
+     [](const Query& q) {
+         return "the simulation is stopping: " + q.name_text() + " is refused once a stop has been requested";
      }},
     {reason::kNotATimeCommand,
      [](const Query& q) {
@@ -246,6 +258,18 @@ constexpr std::array<Rule, 12> kRules{{
      [](const Query& q) { return q.is(Operation::Step) && !q.situation.paused; },
      [](const Query&) {
          return std::string("step works while the simulation is paused: pause it first");
+     }},
+    {reason::kFuturePause,
+     [](const Query& q) {
+         return q.situation.stage == ControlStage::Attached && q.is(Operation::Step) &&
+                q.arguments != nullptr && q.arguments->if_time_epoch.has_value() &&
+                q.situation.future_pause;
+     },
+     [](const Query& q) {
+         return "a future pause target is already scheduled" +
+                (q.situation.future_pause_ms ? " at " + std::to_string(*q.situation.future_pause_ms) + " ms"
+                                             : std::string()) +
+                ": clear it with pause or use run_until instead of a conditional step";
      }},
 }};
 

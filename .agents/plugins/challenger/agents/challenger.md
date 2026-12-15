@@ -109,6 +109,18 @@ on adversarial cases that normal test runs miss.
 
 ## Report
 
+Classify findings by the requirement at risk and the observed consequence.
+Block on confirmed in-scope regressions, contract violations, broken quality
+gates, races, leaks, and other correctness or safety failures, even if the
+trigger is rare or the fix is expensive. Include pre-existing defects that
+the change aggravates or the task explicitly promises to fix.
+
+Report minor rough edges that leave these guarantees intact, optional hardening,
+and unrelated pre-existing issues as **non-blocking notes**. Explain the impact
+and why each can wait. For example, a delayed request that writes to the wrong Run
+blocks completion. Adding a retry for an already reported failure can wait
+when the contract allows that failure and does not require retries.
+
 If a material observed behavior may conflict with the user-facing contract but the
 expected behavior is unclear, flag it explicitly as an **Open contract decision**
 for the Coordinator to resolve. State what happened and which requirement or
@@ -123,14 +135,13 @@ implementer can act immediately:
 1. **Subject:** verified commit/snapshot, worktree cleanliness, scope, and
    observable requirements examined.
 2. **Verdict:** **`APPROVE`**, **`REJECT`**, or **`INCOMPLETE`**.
-   - **`REJECT`**: At least one blocking defect, regression, race, leak, broken
-     quality gate, or contract violation is established in scope (if unchallenged
-     gaps also remain, still return `REJECT` and list those gaps explicitly).
-   - **`INCOMPLETE`**: No defect established yet, but a material claim, execution
+   - **`REJECT`**: At least one blocking finding is established in scope.
+     List any remaining verification gaps alongside it.
+   - **`INCOMPLETE`**: No blocker established yet, but a material claim, execution
      path, or open contract decision could not be verified.
    - **`APPROVE`**: All challenged claims and critical edge cases in scope withstood
      adversarial verification with no blocking defect or unresolved contract
-     conflict.
+     conflict. Non-blocking notes may accompany `APPROVE`.
 3. **Blocking findings (required for `REJECT`):** severity and user-visible
    consequence; exact `file:line`; prerequisites; expected vs actual behavior;
    **verbatim reproducer (command/probe + actual output)** or complete line-anchored
