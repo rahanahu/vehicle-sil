@@ -25,6 +25,7 @@ describe('the front door: status, clock, controls, and problem', () => {
         link: 'online',
         run: 'running',
         run_id: '1',
+        target: { instance: 'x', run_id: '1' },
         file: 'sim.yaml',
         result: null,
         problem: null,
@@ -773,21 +774,23 @@ describe('the front door: status, clock, controls, and problem', () => {
 
     it('drops a refusal when the run changes state, and at the next action', async () => {
       const rig = await running();
-      const rejected = rig.front.time.step(5).catch((e: unknown) => e as ActionError);
-      const id = rig.timeBody().id;
-      await rig.deliver(
-        event(
-          commandEvent(60, 'step', id, {
-            accepted: false,
-            reason: 'not-paused',
-            message: 'step works while the simulation is paused',
-          }),
-        ),
-      );
-      expect(await rejected).toMatchObject({ code: 'not-paused', outcome: 'refused' });
+      const rejected = rig.front.time.setSpeed(1000).catch((e: unknown) => e as ActionError);
+      rig.http.expectOne('api/time').flush({
+        run_id: '1',
+        command: { command: 'speed', value: 1000 },
+        decision: {
+          accepted: false,
+          command: 'speed',
+          id: 1,
+          seq: 60,
+          reason: 'out-of-range',
+          message: 'the speed is out of range',
+        },
+      });
+      expect(await rejected).toMatchObject({ code: 'out-of-range', outcome: 'refused' });
       expect(rig.front.status.get().problem).toEqual({
-        code: 'not-paused',
-        message: 'step works while the simulation is paused',
+        code: 'out-of-range',
+        message: 'the speed is out of range',
       });
       await rig.deliver(event(pausedState(2)));
       expect(rig.front.status.get().problem).toBeNull();

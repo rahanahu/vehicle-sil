@@ -15,6 +15,7 @@ import {
   FrontResult,
   FrontScenario,
   FrontStatus,
+  FrontVariable,
 } from './front-types';
 import {
   Candidate,
@@ -64,14 +65,31 @@ export interface ConnectOptions extends ClientOptions {
 }
 
 function makeFront(options: ClientOptions, onClose: () => void): Front {
-  const { client: low, http, onError, runControl, valuesSimMs } = buildClient(options);
+  const {
+    client: low,
+    http,
+    onError,
+    runControl,
+    sessionFeed,
+    connectionEpoch,
+    linkEpoch,
+    valuesSimMs,
+  } = buildClient(options);
 
   let counter = 0;
   const stamp = () => ++counter;
+  const MAX_STAMPS = 16;
   const stamps = new Map<string, number>();
   const stampFor = (key: string) => {
     let value = stamps.get(key);
-    if (value === undefined) stamps.set(key, (value = stamp()));
+    if (value === undefined) {
+      stamps.set(key, (value = stamp()));
+      while (stamps.size > MAX_STAMPS) {
+        const oldest = stamps.keys().next().value;
+        if (oldest === undefined) break;
+        stamps.delete(oldest);
+      }
+    }
     return value;
   };
 
@@ -87,12 +105,14 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     rejected: low.session.rejected.get(),
     incompatible: low.session.incompatible.get(),
     ready: low.session.ready.get(),
+    instance: low.session.currentInstance(),
     session: low.session.session.get(),
     allowed: low.session.allowed.get(),
     limits: low.limits.get(),
     busy: actions.busyForCurrent(),
     awaitingRunSession: actions.isAwaitingRunSession(),
     startedRunId: actions.currentStartedRunId(),
+    startedTarget: actions.currentStartedTarget(),
     stopConfirmed: actions.isStopConfirmed(),
     valuesSimMs: valuesSimMs.get(),
     valuesSession: low.variables.state.get().session,
@@ -120,8 +140,12 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   actions = new FrontActions({
     low,
     http,
-    captureStop: () => runControl.captureStop(),
+    captureStop: (target) => runControl.captureStop(target),
     activeTarget: () => runControl.activeTarget(),
+    hasUnobservedStart: () => runControl.hasUnobservedStart(),
+    runSwitchSeq: () => sessionFeed.runSwitchSeq(),
+    linkEpoch,
+    connectionEpoch,
     snapshot,
     controls: () => controls.get(),
     run,
@@ -226,7 +250,50 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
 
   const outside = outsideRows(low, onError);
 
-  const variables = new Map<string, ReturnType<typeof makeVariable>>();
+  // L2 bounded variable cache: keep strong refs ONLY while subscribed or actively writing;
+  // unsubscribed handles are weakly held so GC reclaims them and run switches prune dead/excess entries.
+  const MAX_IDLE_VARIABLE_REFS = 64;
+  const activeVariables = new Map<string, { variable: FrontVariable; refs: number }>();
+  const variableRefs = new Map<string, WeakRef<FrontVariable>>();
+  const variableFinalizer =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry<string>((key) => {
+          const wr = variableRefs.get(key);
+          if (wr && wr.deref() === undefined) variableRefs.delete(key);
+        })
+      : null;
+  const lookupVariable = (peer: string, name: string): FrontVariable | undefined => {
+    const key = `${peer}\u0000${name}`;
+    const active = activeVariables.get(key);
+    if (active) return active.variable;
+    const ref = variableRefs.get(key);
+    if (!ref) return undefined;
+    const deref = ref.deref();
+    if (!deref) {
+      variableRefs.delete(key);
+      return undefined;
+    }
+    return deref;
+  };
+  let lastPruneSessionId: string | null = low.session.session.get()?.id ?? null;
+  const stopVariablePrune = low.session.session.subscribe((s) => {
+    const nextId = s?.id ?? null;
+    if (nextId === lastPruneSessionId) return;
+    lastPruneSessionId = nextId;
+    for (const [key, ref] of variableRefs) {
+      if (ref.deref() === undefined && !activeVariables.has(key)) {
+        variableRefs.delete(key);
+      }
+    }
+    if (variableRefs.size > activeVariables.size + MAX_IDLE_VARIABLE_REFS) {
+      for (const key of variableRefs.keys()) {
+        if (!activeVariables.has(key)) {
+          variableRefs.delete(key);
+          if (variableRefs.size <= activeVariables.size + MAX_IDLE_VARIABLE_REFS) break;
+        }
+      }
+    }
+  });
   const waitCancelers = new Set<() => void>();
   let closed = false;
 
@@ -294,7 +361,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     onError,
     makeCloseHook,
     refuseWriteForLink,
-    getVariable: (peer, name) => variables.get(`${peer}\u0000${name}`),
+    getVariable: lookupVariable,
   });
   staged = stagedController;
 
@@ -496,26 +563,51 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           },
           offlineFailureOf,
         ).then((s) => s.result as FrontResult),
-      stop: () => actions.stop(),
+      stop: (target) => actions.stop(target),
       forceStop: (target) => actions.forceStop(target),
     },
     time: {
-      pause: (target) => actions.pause(target),
-      resume: (target) => actions.resume(target),
-      step: (ms, target) => actions.step(ms, target),
-      setSpeed: (value, target) => actions.setSpeed(value, target),
-      runUntil: (ms, target) => actions.runUntil(ms, target),
+      pause: (timeOptions) => actions.pause(timeOptions),
+      resume: (timeOptions) => actions.resume(timeOptions),
+      step: (ms, timeOptions) => actions.step(ms, timeOptions),
+      setSpeed: (value, timeOptions) => actions.setSpeed(value, timeOptions),
+      runUntil: (atMs, timeOptions) => actions.runUntil(atMs, timeOptions),
     },
     variable: (ref) => {
       const named = refOf(ref);
       const key = `${named.peer}\u0000${named.name}`;
-      let variable = variables.get(key);
+      let variable = lookupVariable(named.peer, named.name);
       if (!variable) {
         const base = makeVariable(low, named, refuseWriteForLink, writeControl);
+        let strongEntry: { variable: FrontVariable; refs: number } | null = null;
+        const retain = () => {
+          if (!strongEntry) {
+            strongEntry = { variable: wrapped, refs: 0 };
+            activeVariables.set(key, strongEntry);
+          }
+          strongEntry.refs += 1;
+        };
+        const release = () => {
+          if (!strongEntry) return;
+          strongEntry.refs -= 1;
+          if (strongEntry.refs <= 0) {
+            if (activeVariables.get(key) === strongEntry) activeVariables.delete(key);
+            strongEntry = null;
+          }
+        };
         const enqueueWithSync = (
           value: number | boolean | string,
           writeOptions?: Parameters<typeof base.enqueue>[1],
         ) => {
+          if (closed) {
+            return Promise.reject(
+              new ActionError(
+                'closed',
+                'the client was closed before the write was sent',
+                'refused',
+              ),
+            );
+          }
           const bad = validateFrontWriteOptions(writeOptions);
           if (bad) return Promise.reject(bad);
           if (writeOptions?.signal?.aborted) {
@@ -523,14 +615,44 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
             );
           }
-          if (linkOf(snapshot()) !== 'connecting') {
-            return base.enqueue(value, writeOptions);
-          }
-          return waitWriteSync(writeOptions?.signal).then(() => base.enqueue(value, writeOptions));
+          retain();
+          const promise =
+            linkOf(snapshot()) !== 'connecting'
+              ? base.enqueue(value, writeOptions)
+              : waitWriteSync(writeOptions?.signal).then(() => {
+                  if (closed) {
+                    throw new ActionError(
+                      'closed',
+                      'the client was closed before the write was sent',
+                      'refused',
+                    );
+                  }
+                  return base.enqueue(value, writeOptions);
+                });
+          return promise.finally(release);
         };
-        variable = {
+        const wrapped: FrontVariable = {
           get: base.get,
-          subscribe: base.subscribe,
+          subscribe: (listener, subOptions) => {
+            retain();
+            let unsubbed = false;
+            let baseUnsub: (() => void) | undefined;
+            try {
+              baseUnsub = base.subscribe(listener, subOptions);
+            } catch (error) {
+              release();
+              throw error;
+            }
+            return () => {
+              if (unsubbed) return;
+              unsubbed = true;
+              try {
+                baseUnsub?.();
+              } finally {
+                release();
+              }
+            };
+          },
           enqueue: enqueueWithSync,
           write: (value, writeOptions) =>
             enqueueWithSync(value, writeOptions).then((queued) =>
@@ -542,15 +664,22 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               }),
             ),
         };
+        variable = wrapped;
         const bridge = variableEditorBridge(base);
         if (bridge) registerVariableEditorBridge(variable, bridge);
         const extTracker = externalWriteTrackerOf(base);
         if (extTracker) registerExternalWriteTracker(variable, extTracker);
-        variables.set(key, variable);
+        variableRefs.set(key, new WeakRef(variable));
+        variableFinalizer?.register(variable, key);
       }
       return variable;
     },
     enqueueVariables: (writes, writeOptions) => {
+      if (closed) {
+        return Promise.reject(
+          new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
+        );
+      }
       const bad = validateFrontWriteOptions(writeOptions);
       if (bad) return Promise.reject(bad);
       if (writeOptions?.signal?.aborted) {
@@ -564,18 +693,29 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       } catch (error) {
         return Promise.reject(actionError(error));
       }
-      const send = () =>
-        enqueueFrontVariables(
+      const send = () => {
+        if (closed) {
+          return Promise.reject(
+            new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
+          );
+        }
+        return enqueueFrontVariables(
           low,
           grouped,
           refuseWriteForLink,
-          (peer, name) => variables.get(`${peer}\u0000${name}`),
+          lookupVariable,
           writeOptions,
         );
+      };
       if (linkOf(snapshot()) !== 'connecting') return send();
       return waitWriteSync(writeOptions?.signal).then(send);
     },
     writeVariables: (writes, writeOptions) => {
+      if (closed) {
+        return Promise.reject(
+          new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
+        );
+      }
       const bad = validateFrontWriteOptions(writeOptions);
       if (bad) return Promise.reject(bad);
       if (writeOptions?.signal?.aborted) {
@@ -589,14 +729,20 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       } catch (error) {
         return Promise.reject(actionError(error));
       }
-      const send = () =>
-        enqueueFrontVariables(
+      const send = () => {
+        if (closed) {
+          return Promise.reject(
+            new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
+          );
+        }
+        return enqueueFrontVariables(
           low,
           grouped,
           refuseWriteForLink,
-          (peer, name) => variables.get(`${peer}\u0000${name}`),
+          lookupVariable,
           writeOptions,
         );
+      };
       const queuedPromise =
         linkOf(snapshot()) !== 'connecting'
           ? send()
@@ -611,11 +757,15 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     close: () => {
       if (closed) return;
       closed = true;
+      stopVariablePrune();
       for (const cancel of [...waitCancelers]) cancel();
       waitCancelers.clear();
       outside.stop();
       actions.dispose();
       low.close();
+      activeVariables.clear();
+      variableRefs.clear();
+      stamps.clear();
       onClose();
     },
   };
