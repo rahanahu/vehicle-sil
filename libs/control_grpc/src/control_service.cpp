@@ -808,17 +808,18 @@ public:
             reply->set_settled(settled);
             for (const auto& v : values)
             {
+                const bool peer_present = v.connected || (include_ended && v.connected_at_run_end);
                 auto* out = reply->add_values();
                 out->set_peer(v.participant);
                 out->set_incarnation(v.incarnation);
-                out->set_connected(v.connected);
+                out->set_connected(peer_present);
                 out->set_virtual_time(v.virtual_time);
                 out->set_settled(consistent && (!time.running || peer_settled_at(v, time.now)));
                 for (const auto av : v.availability)
                 {
                     out->add_availability(detail::to_proto(av));
                 }
-                if ((v.connected || include_ended) && v.snapshot)
+                if (peer_present && v.snapshot)
                 {
                     detail::to_proto(*v.snapshot, *out->mutable_snapshot());
                 }

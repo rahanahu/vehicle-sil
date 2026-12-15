@@ -2042,6 +2042,7 @@ def test_variables_ended_snapshot_ignores_mismatched_read_availability() -> None
                 peer_settled={p: self.time.paused and not self.time.ended for p in peers},
                 peer_availability={p: dict(self.av) for p in peers},
                 peer_incarnation={p: "e1" for p in peers},
+                peer_connected={p: True for p in peers},
             )
 
         async def close(self) -> None:
@@ -2569,6 +2570,7 @@ def test_variables_quarantine_monotonicity_and_partial_watch_end_read() -> None:
                     for p in peers
                     if self.samples.get(p) is not None
                 },
+                peer_connected={p: True for p in peers},
             )
 
         async def close(self) -> None:

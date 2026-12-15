@@ -446,12 +446,7 @@ class RunManager:
         latest = snapshot.latest_time or snapshot.time
         all_ended = snapshot.all_ended if snapshot.latest_time is not None else snapshot.time.ended
         if run.session.state == "ended" or run.variables.state == "ended":
-            ended_snap = (
-                run.variables.final_snapshot
-                if run.variables.final_snapshot is not None
-                else (snapshot if all_ended else None)
-            )
-            return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers, snapshot=ended_snap)
+            return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
         if all_ended:
             return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers, snapshot=snapshot)
         if latest.ended:

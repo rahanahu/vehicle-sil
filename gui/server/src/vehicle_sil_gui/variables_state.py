@@ -272,13 +272,13 @@ def project_peer_availability(
     has_declared = any(d is not None for d in peer.declared)
     if not has_declared:
         return {v["name"]: "active" for v in peer.variables}
+    if not connected:
+        return {
+            entry["name"]: ("active" if decl is None else "unknown")
+            for entry, decl in zip(peer.slots, peer.declared)
+            if entry is not None
+        }
     if av_map is None:
-        if not connected and run_state != "ended":
-            return {
-                entry["name"]: ("active" if decl is None else "unknown")
-                for entry, decl in zip(peer.slots, peer.declared)
-                if entry is not None
-            }
         raise SnapshotProjectionError(
             fail_code,
             f"peer {peer.name!r} declared availability was missing from the snapshot reply",
@@ -553,7 +553,6 @@ def project_merged_snapshot_peer(
     *,
     snapshot: MergedSnapshot,
     run_state: str = "paused",
-    pre_end_connected: bool | None = None,
 ) -> ProjectedPeerSnapshot:
     """Projects one peer strictly from `snapshot`'s RPC response facts without reading mutable Watch state."""
     mismatch_code = "snapshot-unavailable" if run_state == "ended" else "snapshot-inconsistent"
@@ -586,14 +585,7 @@ def project_merged_snapshot_peer(
         )
 
     if run_state == "ended":
-        if snap_sample is not None:
-            connected = True
-        elif peer.name in snapshot.peer_connected:
-            connected = snapshot.peer_connected[peer.name]
-        elif pre_end_connected is not None:
-            connected = pre_end_connected
-        else:
-            connected = False
+        connected = snapshot.peer_connected.get(peer.name, False)
     else:
         connected = snapshot.peer_connected[peer.name] if peer.name in snapshot.peer_connected else peer.connected
 
@@ -603,7 +595,7 @@ def project_merged_snapshot_peer(
         else peer.virtual_time
     )
 
-    if snap_sample is not None:
+    if connected and snap_sample is not None:
         sample: Sample | None = snap_sample
         values = _decode_sample_for_peer(peer, snap_sample)
     else:
@@ -653,7 +645,6 @@ def validate_ended_snapshot(
     peers: Mapping[str, _Peer],
     *,
     expected_peer_names: Collection[str] | None = None,
-    pre_end_connected: Mapping[str, bool] | None = None,
 ) -> None:
     """Validates that an ended `MergedSnapshot` is complete (`all_ended`, exhaustive, schema/availability valid)."""
     if not snapshot.all_ended:
@@ -675,7 +666,6 @@ def validate_ended_snapshot(
             peer,
             snapshot=snapshot,
             run_state="ended",
-            pre_end_connected=None if pre_end_connected is None else pre_end_connected.get(name),
         )
 
 
@@ -689,7 +679,6 @@ def build_run_snapshot_payload(
     watch_time: TimeInfo | None,
     ended_sim_ms: int | None,
     reason: str | None,
-    pre_end_connected: dict[str, bool] | None = None,
     snapshot: MergedSnapshot | None = None,
 ) -> dict:
     """Projects an authoritative `MergedSnapshot` (active paused) or frozen ended snapshot into `RunSnapshotResponse`."""
@@ -715,11 +704,6 @@ def build_run_snapshot_payload(
             peer,
             snapshot=snapshot,
             run_state=run_state,
-            pre_end_connected=(
-                pre_end_connected.get(peer.name)
-                if (run_state == "ended" and pre_end_connected is not None)
-                else None
-            ),
         )
         out_peers[peer.name] = {
             "status": proj.status,

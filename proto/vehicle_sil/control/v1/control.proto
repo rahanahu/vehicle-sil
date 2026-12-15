@@ -295,7 +295,11 @@ message PeerValues {
   string peer = 1;
   string incarnation = 2;
   Snapshot snapshot = 3;
-  bool connected = 4;    // its agent is currently connected (false if disconnected or unknown)
+  // On an active run: its agent is currently connected (false if disconnected or unknown).
+  // On GetSnapshot after simulation end (time.ended == true): true if the agent was connected
+  // when the run began ending (and did not fault-disconnect), false if it disconnected mid-run,
+  // fault-disconnected, or is unknown.
+  bool connected = 4;
   bool virtual_time = 5; // its agent runs on the simulation's time (false if real-time or unknown)
   // Populated by GetSnapshot (false on Watch Update.values): whether this peer is settled at
   // GetSnapshotReply.time.now_ns when consistent is true (true if in pre-start hold, disconnected,

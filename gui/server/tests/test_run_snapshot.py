@@ -25,6 +25,7 @@ class _SnapshotSource:
         self.samples: dict[str, ListSample | None] = {}
         self.peer_settled: dict[str, bool] = {}
         self.peer_availability: dict[str, dict[str, str]] = {}
+        self.peer_connected: dict[str, bool] = {}
         self.consistent = True
         self.on_read = None
         self.fail_next: SourceError | None = None
@@ -56,6 +57,7 @@ class _SnapshotSource:
             settled=self.consistent and all(settled_map.values()),
             peer_settled=settled_map,
             peer_availability={p: dict(self.peer_availability[p]) for p in peers if p in self.peer_availability},
+            peer_connected={p: self.peer_connected[p] for p in peers if p in self.peer_connected},
         )
 
     async def read_operation(self, seq: int, timeout_s: float):
@@ -347,6 +349,7 @@ def test_run_snapshot_holding_not_settled_disconnected_and_ended_cache_zero_grpc
                 "Manual": ListSample("m1", 30 * MS, 2, [333]),
                 "Dropped": None,
             }
+            src.peer_connected = {"Engine": True, "Manual": True, "Dropped": False}
             fake_run.emit("phase", run=run_id, phase="stopping")
             fake_run.emit(
                 "result",
@@ -505,6 +508,7 @@ def test_run_snapshot_grpc_ended_before_session_ended_returns_ended_state() -> N
                 s.consistent = False
                 s.samples["Engine"] = ListSample("e1", 20 * MS, 3, [2000])
                 s.peer_settled = {"Engine": False}
+                s.peer_connected = {"Engine": True}
 
             src.on_read = grpc_ends_during_read
             code, snap = await env.client.get(f"api/runs/{run_id}/snapshot")
@@ -1385,6 +1389,7 @@ def test_run_snapshot_mid_read_disconnect_and_end_transitions() -> None:
             src.time = TimeInfo(20 * MS, False, False, True, holding=False, time_epoch=2)
             src.consistent = False
             src.samples = {"Engine": ListSample("e1", 20 * MS, 2, [2200])}
+            src.peer_connected = {"Engine": True}
             fake_run.emit(
                 "result",
                 run=run_id,
@@ -1499,6 +1504,7 @@ def test_run_snapshot_split_mixed_ended_same_time_epoch_returns_409_and_uses_fin
             src.consistent = False
             src.samples = {"Engine": ListSample("e1", 20 * MS, 3, [2500]), "Stuck": ListSample("s1", 20 * MS, 2, [999])}
             src.peer_settled = {"Engine": False, "Stuck": False}
+            src.peer_connected = {"Engine": True, "Stuck": True}
             fake_run.emit("phase", run=run_id, phase="stopping")
             fake_run.emit(
                 "result",
@@ -1563,6 +1569,7 @@ def test_run_snapshot_stopping_non_ended_read_last_does_not_freeze_stale_ended_s
             src.time = TimeInfo(20 * MS, False, False, True, holding=False, time_epoch=2)
             src.consistent = False
             src.samples = {"Engine": ListSample("e1", 20 * MS, 2, [2000])}
+            src.peer_connected = {"Engine": True}
             src.peer_availability = {"Engine": {"rpm": "active"}}  # snapshot still saw active before Watch update
             src.sink.on_samples({"Engine": ListSample("e1", 20 * MS, 2, [2000])})
             src.sink.on_time(src.time)
@@ -2204,16 +2211,12 @@ def test_run_snapshot_disconnected_peer_never_leaks_mutable_watch_sample(case: s
 
 @pytest.mark.parametrize(
     "case",
-    ["disconnect_before_ended", "all_ended_no_peer_connected_fallback"],
+    ["disconnect_before_ended", "all_ended_no_mutable_watch_fallback"],
 )
 def test_run_snapshot_ended_normal_disconnect_order_and_no_mutable_connected_fallback(case: str) -> None:
-    """Ended snapshot classifies Hub-retained final samples as observed even when on_peers(connected=False) precedes on_time(ended=True), and never falls back to mutable Watch peer.connected."""
+    """Ended snapshot trusts authoritative RPC peer_connected (from Hub mark_run_ending), never mutable Watch peer.connected, and never promotes disconnected stale samples."""
 
     class _EndedOrderSource(_SnapshotSource):
-        def __init__(self) -> None:
-            super().__init__()
-            self.peer_connected: dict[str, bool] = {}
-
         async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
             self.calls.append((list(peers), settle))
             settled_map = {p: self.peer_settled.get(p, self.consistent) for p in peers}
@@ -2224,7 +2227,7 @@ def test_run_snapshot_ended_normal_disconnect_order_and_no_mutable_connected_fal
                 settled=self.consistent and all(settled_map.values()),
                 peer_settled=settled_map,
                 peer_availability={p: dict(self.peer_availability[p]) for p in peers if p in self.peer_availability},
-                peer_connected={p: self.peer_connected.get(p, True) for p in peers},
+                peer_connected={p: self.peer_connected.get(p, False) for p in peers},
             )
 
     async def scenario() -> None:
@@ -2246,23 +2249,37 @@ def test_run_snapshot_ended_normal_disconnect_order_and_no_mutable_connected_fal
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
             src.sink.on_peers([
-                PeerInfo("Engine", "e1", True, schema, virtual_time=True),
+                PeerInfo("Body", "b1", True, schema, virtual_time=True),
+                PeerInfo("SlowEcu", "s1", True, schema, virtual_time=True),
+                PeerInfo("WaitingEcu", "w1", True, schema, virtual_time=True),
                 PeerInfo("Dropped", "d1", True, schema, virtual_time=True),
             ], [])
             src.sink.on_synced()
 
-            src.time = TimeInfo(20 * MS, False, False, True, holding=False, time_epoch=2)
+            # Control Server reports authoritative presence at run end (connected=True for Body, SlowEcu,
+            # WaitingEcu that were connected at mark_run_ending; connected=False for mid-run Dropped).
+            # Even if a mock supplies a stale sample for Dropped with connected=False, it MUST NOT be promoted.
+            src.time = TimeInfo(1000 * MS, False, False, True, holding=False, time_epoch=5)
             src.consistent = False
             src.samples = {
-                "Engine": ListSample("e1", 20 * MS, 2, [2000]),
-                "Dropped": None,
+                "Body": ListSample("b1", 1000 * MS, 10, [2000]),
+                "SlowEcu": ListSample("s1", 10 * MS, 1, [900]),
+                "WaitingEcu": None,
+                "Dropped": ListSample("d1", 10 * MS, 1, [1000]),
             }
-            src.peer_connected = {"Engine": False, "Dropped": False}
+            src.peer_connected = {
+                "Body": True,
+                "SlowEcu": True,
+                "WaitingEcu": True,
+                "Dropped": False,
+            }
 
             if case == "disconnect_before_ended":
-                # Watch delivers on_peers(connected=False) BEFORE on_time(ended=True).
+                # Watch delivers on_peers(connected=False) for all peers BEFORE on_time(ended=True).
                 src.sink.on_peers([
-                    PeerInfo("Engine", "e1", False, schema, virtual_time=True),
+                    PeerInfo("Body", "b1", False, schema, virtual_time=True),
+                    PeerInfo("SlowEcu", "s1", False, schema, virtual_time=True),
+                    PeerInfo("WaitingEcu", "w1", False, schema, virtual_time=True),
                     PeerInfo("Dropped", "d1", False, schema, virtual_time=True),
                 ], [])
                 src.sink.on_time(src.time)
@@ -2282,34 +2299,237 @@ def test_run_snapshot_ended_normal_disconnect_order_and_no_mutable_connected_fal
                 RunSnapshotResponse.model_validate(ended_snap)
                 assert src.calls == []
                 assert ended_snap["run_state"] == "ended"
-                assert ended_snap["peers"]["Engine"]["status"] == "observed"
-                assert ended_snap["peers"]["Engine"]["connected"] is True
-                assert ended_snap["peers"]["Engine"]["values"] == {"rpm": 2000}
-                assert ended_snap["peers"]["Engine"]["sample_ns"] == 20 * MS
-                assert ended_snap["peers"]["Engine"]["sample_seq"] == 2
+                assert ended_snap["peers"]["Body"]["status"] == "observed"
+                assert ended_snap["peers"]["Body"]["connected"] is True
+                assert ended_snap["peers"]["Body"]["values"] == {"rpm": 2000}
+                assert ended_snap["peers"]["Body"]["sample_ns"] == 1000 * MS
+                assert ended_snap["peers"]["Body"]["sample_seq"] == 10
+                # Low-rate ECU with an old sample at t=10ms remains observed (no timestamp threshold).
+                assert ended_snap["peers"]["SlowEcu"]["status"] == "observed"
+                assert ended_snap["peers"]["SlowEcu"]["connected"] is True
+                assert ended_snap["peers"]["SlowEcu"]["values"] == {"rpm": 900}
+                assert ended_snap["peers"]["SlowEcu"]["sample_ns"] == 10 * MS
+                # Connected at run end without a sample (or after same-incarnation reconnect with no new sample).
+                assert ended_snap["peers"]["WaitingEcu"]["status"] == "waiting"
+                assert ended_snap["peers"]["WaitingEcu"]["connected"] is True
+                assert ended_snap["peers"]["WaitingEcu"]["values"] == {}
+                assert ended_snap["peers"]["WaitingEcu"]["sample_ns"] is None
+                # Mid-run disconnected peer NEVER promotes stale sample to observed.
                 assert ended_snap["peers"]["Dropped"]["status"] == "disconnected"
                 assert ended_snap["peers"]["Dropped"]["connected"] is False
                 assert ended_snap["peers"]["Dropped"]["values"] == {}
                 assert ended_snap["peers"]["Dropped"]["sample_ns"] is None
+                assert ended_snap["peers"]["Dropped"]["sample_seq"] is None
             else:
-                # all_ended returned by GET /snapshot BEFORE on_time(ended=True) (_pre_end_connected is None)
-                # while Watch still holds stale peer.connected=True for Dropped -> must NOT fall back to peer.connected.
+                # all_ended returned by GET /snapshot BEFORE on_time(ended=True) while Watch still holds
+                # stale peer.connected=True for Dropped -> must use RPC connected=False and never promote stale sample.
                 assert env.server.runs.current is not None
-                assert env.server.runs.current.variables._pre_end_connected is None
                 assert env.server.runs.current.variables.peers["Dropped"].connected is True
 
                 code2, snap2 = await env.client.get(f"api/runs/{run_id}/snapshot")
                 assert code2 == 200, snap2
                 RunSnapshotResponse.model_validate(snap2)
                 assert snap2["run_state"] == "ended"
-                assert snap2["peers"]["Engine"]["status"] == "observed"
-                assert snap2["peers"]["Engine"]["connected"] is True
-                assert snap2["peers"]["Engine"]["values"] == {"rpm": 2000}
+                assert snap2["peers"]["Body"]["status"] == "observed"
+                assert snap2["peers"]["Body"]["connected"] is True
+                assert snap2["peers"]["Body"]["values"] == {"rpm": 2000}
+                assert snap2["peers"]["SlowEcu"]["status"] == "observed"
+                assert snap2["peers"]["SlowEcu"]["values"] == {"rpm": 900}
+                assert snap2["peers"]["WaitingEcu"]["status"] == "waiting"
+                assert snap2["peers"]["WaitingEcu"]["values"] == {}
                 assert snap2["peers"]["Dropped"]["status"] == "disconnected"
                 assert snap2["peers"]["Dropped"]["connected"] is False
                 assert snap2["peers"]["Dropped"]["values"] == {}
                 assert snap2["peers"]["Dropped"]["sample_ns"] is None
+                assert snap2["peers"]["Dropped"]["sample_seq"] is None
                 await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("final_freeze_ok", [False, True])
+def test_run_snapshot_partial_get_straddling_run_end_respects_final_snapshot_freeze(final_freeze_ok: bool) -> None:
+    """In-flight partial GET (?peer=Engine) straddling run end uses only frozen final_snapshot (409 when freeze fails, 200 when freeze succeeds, 0 post-end RPCs)."""
+
+    class _StraddleEndSource(_SnapshotSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hold_partial_engine = False
+            self.engine_entered = asyncio.Event()
+            self.release_engine = asyncio.Event()
+            self.release_engine.set()
+            self.fail_body = False
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            self.calls.append((list(peers), settle))
+            if peers == ["Engine"] and self.hold_partial_engine:
+                self.engine_entered.set()
+                await self.release_engine.wait()
+            if self.fail_body and "Body" in peers:
+                raise SourceError("unavailable", "UNAVAILABLE: body final read failed")
+            settled_map = {p: self.peer_settled.get(p, self.consistent) for p in peers}
+            return SnapshotInfo(
+                time=self.time,
+                samples={p: self.samples.get(p) for p in peers},
+                consistent=self.consistent,
+                settled=self.consistent and all(settled_map.values()),
+                peer_settled=settled_map,
+                peer_availability={p: dict(self.peer_availability[p]) for p in peers if p in self.peer_availability},
+                peer_connected={p: self.peer_connected.get(p, True) for p in peers},
+                peer_virtual_time={p: True for p in peers},
+            )
+
+    async def scenario() -> None:
+        sources: list[_StraddleEndSource] = []
+
+        def make_source(_addr: str, _tok: str) -> _StraddleEndSource:
+            src = _StraddleEndSource()
+            sources.append(src)
+            return src
+
+        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
+            assert st == 200
+            run_id = started["run_id"]
+            fake_run = env.runtime.runs[-1]
+            await fake_run.started.wait()
+            fake_run.emit("control_server", address="127.0.0.1:50078", tls=False, credentials="")
+            src = sources[-1]
+            assert src.sink is not None
+            schema = [{"name": "rpm", "type": "integer", "role": "output"}]
+            src.sink.on_peers([
+                PeerInfo("Engine", "e1", True, schema, virtual_time=True),
+                PeerInfo("Body", "b1", True, schema, virtual_time=True),
+            ], [])
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=1)
+            src.consistent = True
+            src.samples = {
+                "Engine": ListSample("e1", 10 * MS, 1, [1000]),
+                "Body": ListSample("b1", 10 * MS, 1, [200]),
+            }
+            src.peer_connected = {"Engine": True, "Body": True}
+            src.peer_settled = {"Engine": True, "Body": True}
+            src.sink.on_time(src.time)
+            src.sink.on_synced()
+            _emit_state(fake_run, rev=1, paused=True, paused_at_ms=10, holding=False, time_epoch=1)
+
+            # Start partial GET ?peer=Engine and hold its RPC response across run end.
+            src.hold_partial_engine = True
+            src.engine_entered.clear()
+            src.release_engine.clear()
+            inflight = asyncio.create_task(env.client.get(f"api/runs/{run_id}/snapshot?peer=Engine"))
+            await src.engine_entered.wait()
+
+            # Run ends at 20ms; either Body fails during final read (final_snapshot is None) or all peers succeed.
+            src.time = TimeInfo(20 * MS, False, False, True, holding=False, time_epoch=2)
+            src.consistent = False
+            src.samples = {
+                "Engine": ListSample("e1", 20 * MS, 2, [2000]),
+                "Body": ListSample("b1", 20 * MS, 2, [400]),
+            }
+            src.peer_settled = {"Engine": False, "Body": False}
+            src.fail_body = not final_freeze_ok
+            src.sink.on_time(src.time)
+            fake_run.emit("phase", run=run_id, phase="stopping")
+            fake_run.emit(
+                "result",
+                run=run_id,
+                result={"vehicle_sil_run": 3, "result": "passed", "ok": True, "end": "completed"},
+                launcher_ends=True,
+                status={},
+            )
+            await fake_run.finish()
+
+            # Verify final_snapshot state and zero further RPC calls after end.
+            assert env.server.runs.current is not None
+            if final_freeze_ok:
+                assert env.server.runs.current.variables.final_snapshot is not None
+            else:
+                assert env.server.runs.current.variables.final_snapshot is None
+
+            src.calls.clear()
+            src.release_engine.set()
+            code1, body1 = await inflight
+            code2, body2 = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Engine")
+            assert src.calls == []  # zero post-end RPCs
+
+            if final_freeze_ok:
+                assert code1 == 200, body1
+                assert code2 == 200, body2
+                RunSnapshotResponse.model_validate(body1)
+                RunSnapshotResponse.model_validate(body2)
+                assert body1["run_state"] == "ended" and body2["run_state"] == "ended"
+                assert body1["peers"]["Engine"]["values"] == {"rpm": 2000}
+                assert body2["peers"]["Engine"]["values"] == {"rpm": 2000}
+            else:
+                assert code1 == 409 and body1["error"]["code"] == "snapshot-unavailable", (code1, body1)
+                assert code2 == 409 and body2["error"]["code"] == "snapshot-unavailable", (code2, body2)
+
+    asyncio.run(scenario())
+
+
+def test_run_snapshot_ended_mid_run_disconnect_with_declared_availability_does_not_fail_run() -> None:
+    """Mid-run disconnected peer with declared availability yields disconnected/unknown without invalidating ended run snapshot."""
+
+    async def scenario() -> None:
+        sources: list[_SnapshotSource] = []
+
+        def make_source(_addr: str, _tok: str) -> _SnapshotSource:
+            src = _SnapshotSource()
+            sources.append(src)
+            return src
+
+        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
+            assert st == 200
+            run_id = started["run_id"]
+            fake_run = env.runtime.runs[-1]
+            await fake_run.started.wait()
+            fake_run.emit("control_server", address="127.0.0.1:50079", tls=False, credentials="")
+            src = sources[-1]
+            assert src.sink is not None
+            av_schema = [
+                {"name": "io.lamp", "type": "integer", "role": "input", "availability": "unknown"},
+                {"name": "rpm", "type": "integer", "role": "output"},
+            ]
+            src.sink.on_peers([
+                PeerInfo("Engine", "e1", False, av_schema, virtual_time=True),
+                PeerInfo("Body", "b1", True, av_schema, virtual_time=True),
+            ], [])
+            src.sink.on_synced()
+
+            # Engine disconnected mid-run (Hub omits snapshot & availability and sets connected=False);
+            # Body stayed connected through run end (Hub keeps final snapshot & availability with connected=True).
+            src.time = TimeInfo(50 * MS, False, False, True, holding=False, time_epoch=3)
+            src.consistent = False
+            src.samples = {"Engine": None, "Body": ListSample("b1", 50 * MS, 5, [1, 1500])}
+            src.peer_connected = {"Engine": False, "Body": True}
+            src.peer_availability = {"Body": {"io.lamp": "active", "rpm": "active"}}
+            src.sink.on_time(src.time)
+            fake_run.emit("phase", run=run_id, phase="stopping")
+            fake_run.emit(
+                "result",
+                run=run_id,
+                result={"vehicle_sil_run": 3, "result": "passed", "ok": True, "end": "completed"},
+                launcher_ends=True,
+                status={},
+            )
+            await fake_run.finish()
+
+            src.calls.clear()
+            code, snap = await env.client.get(f"api/runs/{run_id}/snapshot")
+            assert code == 200, snap
+            RunSnapshotResponse.model_validate(snap)
+            assert src.calls == []
+            assert snap["run_state"] == "ended"
+            assert snap["peers"]["Engine"]["status"] == "disconnected"
+            assert snap["peers"]["Engine"]["connected"] is False
+            assert snap["peers"]["Engine"]["values"] == {}
+            assert snap["peers"]["Engine"]["availability"] == {"io.lamp": "unknown", "rpm": "active"}
+            assert snap["peers"]["Body"]["status"] == "observed"
+            assert snap["peers"]["Body"]["connected"] is True
+            assert snap["peers"]["Body"]["values"] == {"io.lamp": 1, "rpm": 1500}
+            assert snap["peers"]["Body"]["availability"] == {"io.lamp": "active", "rpm": "active"}
 
     asyncio.run(scenario())
 
