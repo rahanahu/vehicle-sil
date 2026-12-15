@@ -104,6 +104,13 @@ gates, races, leaks, and other correctness or safety failures, even if the
 trigger is rare or the fix is expensive. Include pre-existing defects that
 the change aggravates or the task explicitly promises to fix.
 
+Separate what the probe demonstrated from why it blocks. For injected
+inputs or schedules, show how they can arise on a supported path (including
+public extension points) or which guarantee applies even to invalid input.
+For example, two refusal codes with zero sends can still differ in required
+recovery behavior. Identify that consequence or a required code before
+treating the difference itself as a defect.
+
 Report minor rough edges that leave these guarantees intact, optional hardening,
 and unrelated pre-existing issues as **non-blocking notes**. Explain the impact
 and why each can wait. For example, a delayed request that writes to the wrong Run
