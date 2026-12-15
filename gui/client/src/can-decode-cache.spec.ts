@@ -172,8 +172,8 @@ describe('CanRowDecodeCache', () => {
         untimed_dropped: 0,
         oldest_seq: 1,
         latest_seq: 1,
-        oldest_at_ns: 0,
-        latest_at_ns: 0,
+        oldest_at_ns: 0n,
+        latest_at_ns: 0n,
         oldest_ms: 0,
         latest_ms: 0,
       },
@@ -181,7 +181,7 @@ describe('CanRowDecodeCache', () => {
       items: [
         {
           seq: 1,
-          at_ns: 0,
+          at_ns: 0n,
           at_ms: 0,
           network: 'CAN1',
           id: 0x100,

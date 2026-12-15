@@ -11,8 +11,8 @@ import type { CanRetention, CanScanDirection } from './protocol';
 
 /** Common virtual-time bound fields shared by raw and J1939 query filters. */
 export interface TimeBoundFilter {
-  from_ns?: number;
-  to_ns?: number;
+  from_ns?: bigint | number;
+  to_ns?: bigint | number;
   from_ms?: number;
   to_ms?: number;
 }
@@ -223,6 +223,12 @@ export function computeBeforeBudget(
   return raw > 0 ? Math.min(raw, Math.max(0, pageSize - 1), Math.max(0, maxWindowRows - 1)) : 0;
 }
 
+function msToNsBigInt(ms: number): bigint {
+  const wholeMs = Math.trunc(ms);
+  const fracNs = Math.round((ms - wholeMs) * 1_000_000);
+  return BigInt(wholeMs) * 1_000_000n + BigInt(fracNs);
+}
+
 /** Builds a forward-jump filter starting at `targetMs`, clearing conflicting time bounds. */
 export function buildJumpForwardFilter<T extends TimeBoundFilter>(
   activeFilter: Readonly<T>,
@@ -231,7 +237,13 @@ export function buildJumpForwardFilter<T extends TimeBoundFilter>(
   const next: T = { ...activeFilter, from_ms: targetMs };
   delete next.from_ns;
   if (next.to_ms !== undefined && next.to_ms < targetMs) delete next.to_ms;
-  if (next.to_ns !== undefined && next.to_ns < targetMs * 1e6) delete next.to_ns;
+  if (next.to_ns !== undefined) {
+    const tooEarly =
+      typeof next.to_ns === 'bigint'
+        ? next.to_ns < msToNsBigInt(targetMs)
+        : next.to_ns < targetMs * 1e6;
+    if (tooEarly) delete next.to_ns;
+  }
   return next;
 }
 
@@ -243,7 +255,13 @@ export function buildJumpBackwardFilter<T extends TimeBoundFilter>(
   const next: T = { ...activeFilter, to_ms: targetMs };
   delete next.to_ns;
   if (next.from_ms !== undefined && next.from_ms > targetMs) delete next.from_ms;
-  if (next.from_ns !== undefined && next.from_ns > targetMs * 1e6) delete next.from_ns;
+  if (next.from_ns !== undefined) {
+    const tooLate =
+      typeof next.from_ns === 'bigint'
+        ? next.from_ns > msToNsBigInt(targetMs)
+        : next.from_ns > targetMs * 1e6;
+    if (tooLate) delete next.from_ns;
+  }
   return next;
 }
 

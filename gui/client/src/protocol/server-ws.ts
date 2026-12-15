@@ -8,18 +8,21 @@ import {
   Reader,
   Unreadable,
   array,
+  bigIntOn,
   boolean,
   field,
   integer,
   items,
   lenient,
   nullable,
+  nullableBigIntField,
   number,
   object,
   optional,
   record,
   soft,
   string,
+  uint53,
   version,
 } from './read';
 import { LauncherEvent, readLauncherEvent } from './launcher';
@@ -31,7 +34,6 @@ import {
   nonEmptyString,
   nonNegativeInteger,
   partlyRecord,
-  positiveInteger,
   readRuntimeStatus,
   readServerAllowed,
   readServerProblem,
@@ -265,7 +267,7 @@ export interface ValuesMessage {
   /** The controller's virtual time from the read that produced this frame (ms; null if unconfirmed). */
   sim_ms: number | null;
   /** The controller's virtual time in nanoseconds from the read that produced this frame (null if unconfirmed). */
-  sim_ns?: number | null;
+  sim_ns?: bigint | null;
   /** Monotonic time_epoch from the read that produced this frame (null if unconfirmed). */
   time_epoch?: number | null;
   /** true: paused, and the values include every step that began before sim_ms. */
@@ -279,8 +281,8 @@ export interface ValuesMessage {
     string,
     {
       sample_ms: number;
-      sample_ns?: number | null;
-      sample_seq?: number | null;
+      sample_ns?: bigint | null;
+      sample_seq?: bigint | null;
       values: Record<string, number | boolean | null>;
     }
   >;
@@ -561,11 +563,9 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
       };
     case 'values': {
       const simNs =
-        f['sim_ns'] === undefined ? undefined : field(f, path, 'sim_ns', nullable(integer));
+        f['sim_ns'] === undefined ? undefined : nullableBigIntField(f, 'sim_ns', `${path}.sim_ns`);
       const timeEpoch =
-        f['time_epoch'] === undefined
-          ? undefined
-          : field(f, path, 'time_epoch', nullable(nonNegativeInteger));
+        f['time_epoch'] === undefined ? undefined : field(f, path, 'time_epoch', nullable(uint53));
       const holding = f['holding'] === undefined ? undefined : field(f, path, 'holding', boolean);
       return {
         type,
@@ -582,14 +582,24 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
           'peers',
           record((v, p) => {
             const peer = object(v, p);
+            const readSampleSeq = bigIntOn(peer, 'sample_seq');
             const sampleNs =
               peer['sample_ns'] === undefined
                 ? undefined
-                : field(peer, p, 'sample_ns', nullable(integer));
+                : nullableBigIntField(peer, 'sample_ns', `${p}.sample_ns`);
             const sampleSeq =
               peer['sample_seq'] === undefined
                 ? undefined
-                : field(peer, p, 'sample_seq', nullable(positiveInteger));
+                : field(
+                    peer,
+                    p,
+                    'sample_seq',
+                    nullable((sv, sp) => {
+                      const n = readSampleSeq(sv, sp);
+                      if (n < 1n) throw new ProtocolError(sp, 'a positive integer');
+                      return n;
+                    }),
+                  );
             return {
               sample_ms: field(peer, p, 'sample_ms', number),
               ...(sampleNs === undefined ? {} : { sample_ns: sampleNs }),

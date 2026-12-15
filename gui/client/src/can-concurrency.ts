@@ -1,0 +1,142 @@
+import { HttpError } from './http';
+
+/** Maximum concurrent CAN REST queries allowed per client/page instance (§5.5). */
+export const MAX_CONCURRENT_CAN_QUERIES = 2;
+
+/** Distinct abort reason used when an older CAN REST query is superseded by a newer one. */
+export const CAN_SUPERSEDED_ABORT = 'can-query-superseded';
+
+/** Error thrown when an in-flight CAN REST query is aborted because a newer query superseded it. */
+export class CanSupersededAbortError extends Error {
+  readonly code = 'superseded';
+  override readonly cause = CAN_SUPERSEDED_ABORT;
+
+  constructor(message = 'CAN query superseded by newer request') {
+    super(message);
+    this.name = 'CanSupersededAbortError';
+  }
+}
+
+/** Returns true when `error` represents an internal supersession abort (distinct from caller abort). */
+export function isCanSupersededAbort(error: unknown): boolean {
+  if (error instanceof CanSupersededAbortError || error === CAN_SUPERSEDED_ABORT) {
+    return true;
+  }
+  if (typeof error === 'object' && error !== null) {
+    const rec = error as { cause?: unknown; reason?: unknown };
+    if (rec.cause === CAN_SUPERSEDED_ABORT || rec.reason === CAN_SUPERSEDED_ABORT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  if (isCanSupersededAbort(error)) return true;
+  if (error instanceof HttpError) {
+    return error.status === 0 && error.statusText === 'aborted';
+  }
+  if (typeof error === 'object' && error !== null) {
+    return (error as { name?: unknown }).name === 'AbortError';
+  }
+  return false;
+}
+
+function createCallerAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  if (typeof DOMException === 'function') {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  }
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+interface GateEntry {
+  readonly internalAc: AbortController;
+  readonly combinedAc: AbortController;
+  superseded: boolean;
+  callerAborted: boolean;
+}
+
+/** Per-client FIFO concurrency gate bounding concurrent in-flight CAN REST queries. */
+export interface CanConcurrencyGate {
+  readonly maxConcurrent: number;
+  readonly activeCount: number;
+  run<T>(fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T>;
+  abortAll(reason?: unknown): void;
+}
+
+/**
+ * Creates a per-client FIFO concurrency gate (default max 2 in-flight CAN REST queries).
+ * When a new query starts while `maxConcurrent` queries are active, the oldest active query's
+ * internal `AbortController` is immediately aborted with `CAN_SUPERSEDED_ABORT`.
+ */
+export function createCanConcurrencyGate(
+  maxConcurrent = MAX_CONCURRENT_CAN_QUERIES,
+): CanConcurrencyGate {
+  const limit =
+    Number.isFinite(maxConcurrent) && maxConcurrent >= 1 ? Math.floor(maxConcurrent) : 1;
+  const inFlight: GateEntry[] = [];
+
+  return {
+    get maxConcurrent(): number {
+      return limit;
+    },
+    get activeCount(): number {
+      return inFlight.length;
+    },
+    async run<T>(fn: (signal: AbortSignal) => Promise<T>, callerSignal?: AbortSignal): Promise<T> {
+      if (callerSignal?.aborted) {
+        throw createCallerAbortError(callerSignal);
+      }
+
+      while (inFlight.length >= limit) {
+        const oldest = inFlight.shift()!;
+        oldest.superseded = true;
+        oldest.internalAc.abort(CAN_SUPERSEDED_ABORT);
+      }
+
+      const internalAc = new AbortController();
+      const combinedAc = new AbortController();
+      const entry: GateEntry = {
+        internalAc,
+        combinedAc,
+        superseded: false,
+        callerAborted: false,
+      };
+
+      const onCallerAbort = () => {
+        entry.callerAborted = true;
+        combinedAc.abort(callerSignal?.reason);
+      };
+      const onInternalAbort = () => {
+        combinedAc.abort(internalAc.signal.reason);
+      };
+
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+      internalAc.signal.addEventListener('abort', onInternalAbort, { once: true });
+      inFlight.push(entry);
+
+      try {
+        return await fn(combinedAc.signal);
+      } catch (error) {
+        if (entry.superseded && !entry.callerAborted && isAbortLikeError(error)) {
+          throw new CanSupersededAbortError();
+        }
+        throw error;
+      } finally {
+        const idx = inFlight.indexOf(entry);
+        if (idx !== -1) inFlight.splice(idx, 1);
+        callerSignal?.removeEventListener('abort', onCallerAbort);
+        internalAc.signal.removeEventListener('abort', onInternalAbort);
+      }
+    },
+    abortAll(reason?: unknown): void {
+      while (inFlight.length > 0) {
+        const entry = inFlight.shift()!;
+        entry.internalAc.abort(reason);
+      }
+    },
+  };
+}

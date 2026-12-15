@@ -7,14 +7,17 @@ import {
   ProtocolError,
   Reader,
   array,
+  bigIntField,
   boolean,
   field,
   integer,
   nullable,
+  nullableBigIntField,
   number,
   object,
   optional,
   string,
+  uint53,
   version,
 } from './read';
 import { CheckResult, readCheckResult } from './launcher';
@@ -526,9 +529,9 @@ export type TimeCommand = (
   | { command: 'pause' }
   | { command: 'resume' }
   /** Only while paused. Advances by ms and pauses again (the launcher rounds up to a multiple of the time step). */
-  | { command: 'step'; ms: number }
+  | { command: 'step'; ms: number; if_time_epoch?: number }
   /** Runs on and pauses at at_ms (0 to limits.step_ms_max; the launcher rounds up to a multiple of the time step). */
-  | { command: 'run_until'; at_ms: number }
+  | { command: 'run_until'; at_ms: number; if_time_epoch?: number }
   | { command: 'speed'; value: number | 'max' }
 ) & {
   /**
@@ -537,7 +540,30 @@ export type TimeCommand = (
    * the feature `state`.
    */
   id?: number;
+  /** When true, the server waits for the launcher's `command` verdict and attaches `decision`. */
+  wait?: boolean;
+  /** Optional server wait timeout in ms (`1..60000`) when `wait: true`. */
+  wait_timeout_ms?: number;
 };
+
+/** Targeted `POST api/time` request body. */
+export type TimeCommandRequest = TimeCommand & {
+  run_id: string;
+  instance: string;
+};
+
+/** Server-correlated Launcher verdict returned in `TimeAnswer.decision` when `wait: true`. */
+export interface TimeCommandDecision {
+  accepted: boolean;
+  command: string;
+  id: number | null;
+  seq: number | null;
+  reason: string | null;
+  message: string | null;
+  ms?: number;
+  at_ms?: number;
+  time_epoch?: number;
+}
 
 /** Answer of POST api/time: the run_id of the run it was sent to, and the command passed to the launcher. */
 export interface TimeAnswer {
@@ -545,16 +571,41 @@ export interface TimeAnswer {
   command: TimeCommandName;
   /** The `id` the request had (null if none). */
   id: number | null;
+  /** Server-correlated Launcher verdict when `wait: true` was requested (omitted otherwise). */
+  decision?: TimeCommandDecision;
 }
+
+/** Alias matching OpenAPI `TimeCommandAck`. */
+export type TimeCommandAck = TimeAnswer;
+
+const readTimeCommandDecision: Reader<TimeCommandDecision> = (value, path) => {
+  const f = object(value, path);
+  return {
+    accepted: field(f, path, 'accepted', boolean),
+    command: field(f, path, 'command', string),
+    id: field(f, path, 'id', nullable(safeInteger)),
+    seq: field(f, path, 'seq', nullable(nonNegativeInteger)),
+    reason: field(f, path, 'reason', nullable(string)),
+    message: field(f, path, 'message', nullable(string)),
+    ...(f['ms'] === undefined ? {} : { ms: field(f, path, 'ms', nonNegativeInteger) }),
+    ...(f['at_ms'] === undefined ? {} : { at_ms: field(f, path, 'at_ms', number) }),
+    ...(f['time_epoch'] === undefined ? {} : { time_epoch: field(f, path, 'time_epoch', uint53) }),
+  };
+};
 
 export const readTimeResponse = (value: unknown): TimeAnswer => {
   const path = 'response';
   const f = object(value, path);
   const command = field(f, path, 'command', object);
+  const decision =
+    f['decision'] === undefined
+      ? undefined
+      : readTimeCommandDecision(f['decision'], `${path}.decision`);
   return {
     run_id: field(f, path, 'run_id', nonEmptyString),
     command: field(command, `${path}.command`, 'command', string) as TimeCommandName,
     id: field(command, `${path}.command`, 'id', optional(nullable(integer), null)),
+    ...(decision === undefined ? {} : { decision }),
   };
 };
 
@@ -622,8 +673,8 @@ export interface CanFilterParams {
   sas?: readonly number[];
   das?: readonly number[];
   da_kind?: 'specific' | 'global' | 'none';
-  from_ns?: number;
-  to_ns?: number;
+  from_ns?: bigint | number;
+  to_ns?: bigint | number;
   from_ms?: number;
   to_ms?: number;
 }
@@ -672,8 +723,8 @@ export interface CanRetention {
   untimed_dropped: number;
   oldest_seq: number;
   latest_seq: number;
-  oldest_at_ns: number | null;
-  latest_at_ns: number | null;
+  oldest_at_ns: bigint | null;
+  latest_at_ns: bigint | null;
   oldest_ms: number | null;
   latest_ms: number | null;
 }
@@ -684,8 +735,8 @@ export interface CanNetworkSummary {
   total_frames: number;
   dropped_frames: number;
   untimed_dropped: number;
-  dropped_from_ns: number | null;
-  dropped_before_ns: number | null;
+  dropped_from_ns: bigint | null;
+  dropped_before_ns: bigint | null;
   dropped_from_ms: number | null;
   dropped_before_ms: number | null;
 }
@@ -713,7 +764,7 @@ export interface CanQueryJ1939 {
 /** One CAN frame record returned by `GET api/runs/{run_id}/can/frames`. */
 export interface CanQueryFrameItem {
   seq: number;
-  at_ns: number | null;
+  at_ns: bigint | null;
   at_ms: number | null;
   network: string;
   id: number;
@@ -744,8 +795,8 @@ export interface CanFramesQueryResponse {
 
 /** One time-bucket density item returned by `GET api/runs/{run_id}/can/buckets`. */
 export interface CanBucketItem {
-  from_ns: number;
-  to_ns: number;
+  from_ns: bigint;
+  to_ns: bigint;
   from_ms: number;
   to_ms: number;
   count: number;
@@ -756,8 +807,8 @@ export interface CanBucketItem {
 /** Answer of `GET api/runs/{run_id}/can/buckets`. */
 export interface CanBucketsResponse {
   retention: CanRetention;
-  from_ns: number;
-  to_ns: number;
+  from_ns: bigint;
+  to_ns: bigint;
   from_ms: number;
   to_ms: number;
   buckets: CanBucketItem[];
@@ -793,8 +844,8 @@ export const readCanRetention: Reader<CanRetention> = (value, path) => {
     untimed_dropped: field(f, path, 'untimed_dropped', nonNegativeInteger),
     oldest_seq: field(f, path, 'oldest_seq', nonNegativeInteger),
     latest_seq: field(f, path, 'latest_seq', nonNegativeInteger),
-    oldest_at_ns: field(f, path, 'oldest_at_ns', nullable(safeInteger)),
-    latest_at_ns: field(f, path, 'latest_at_ns', nullable(safeInteger)),
+    oldest_at_ns: nullableBigIntField(f, 'oldest_at_ns', `${path}.oldest_at_ns`),
+    latest_at_ns: nullableBigIntField(f, 'latest_at_ns', `${path}.latest_at_ns`),
     oldest_ms: field(f, path, 'oldest_ms', nullable(number)),
     latest_ms: field(f, path, 'latest_ms', nullable(number)),
   };
@@ -807,8 +858,8 @@ const readCanNetworkSummary: Reader<CanNetworkSummary> = (value, path) => {
     total_frames: field(f, path, 'total_frames', nonNegativeInteger),
     dropped_frames: field(f, path, 'dropped_frames', nonNegativeInteger),
     untimed_dropped: field(f, path, 'untimed_dropped', nonNegativeInteger),
-    dropped_from_ns: field(f, path, 'dropped_from_ns', nullable(safeInteger)),
-    dropped_before_ns: field(f, path, 'dropped_before_ns', nullable(safeInteger)),
+    dropped_from_ns: nullableBigIntField(f, 'dropped_from_ns', `${path}.dropped_from_ns`),
+    dropped_before_ns: nullableBigIntField(f, 'dropped_before_ns', `${path}.dropped_before_ns`),
     dropped_from_ms: field(f, path, 'dropped_from_ms', nullable(number)),
     dropped_before_ms: field(f, path, 'dropped_before_ms', nullable(number)),
   };
@@ -901,7 +952,7 @@ const readCanQueryFrameItem: Reader<CanQueryFrameItem> = (value, path) => {
   const f = object(value, path);
   return {
     seq: field(f, path, 'seq', positiveInteger),
-    at_ns: field(f, path, 'at_ns', nullable(safeInteger)),
+    at_ns: nullableBigIntField(f, 'at_ns', `${path}.at_ns`),
     at_ms: field(f, path, 'at_ms', nullable(number)),
     network: field(f, path, 'network', string),
     id: field(f, path, 'id', nonNegativeInteger),
@@ -942,8 +993,8 @@ export const readCanFramesQuery = (value: unknown): CanFramesQueryResponse => {
 const readCanBucketItem: Reader<CanBucketItem> = (value, path) => {
   const f = object(value, path);
   return {
-    from_ns: field(f, path, 'from_ns', safeInteger),
-    to_ns: field(f, path, 'to_ns', safeInteger),
+    from_ns: bigIntField(f, 'from_ns', `${path}.from_ns`),
+    to_ns: bigIntField(f, 'to_ns', `${path}.to_ns`),
     from_ms: field(f, path, 'from_ms', number),
     to_ms: field(f, path, 'to_ms', number),
     count: field(f, path, 'count', nonNegativeInteger),
@@ -958,8 +1009,8 @@ export const readCanBuckets = (value: unknown): CanBucketsResponse => {
   const f = object(value, path);
   return {
     retention: field(f, path, 'retention', readCanRetention),
-    from_ns: field(f, path, 'from_ns', safeInteger),
-    to_ns: field(f, path, 'to_ns', safeInteger),
+    from_ns: bigIntField(f, 'from_ns', `${path}.from_ns`),
+    to_ns: bigIntField(f, 'to_ns', `${path}.to_ns`),
     from_ms: field(f, path, 'from_ms', number),
     to_ms: field(f, path, 'to_ms', number),
     buckets: field(f, path, 'buckets', array(readCanBucketItem)),
@@ -1057,8 +1108,8 @@ export interface CanJ1939MessageFilterParams {
   da_kind?: 'specific' | 'global' | 'none';
   transports?: readonly CanJ1939Transport[];
   statuses?: readonly CanJ1939MessageStatus[];
-  from_ns?: number;
-  to_ns?: number;
+  from_ns?: bigint | number;
+  to_ns?: bigint | number;
   from_ms?: number;
   to_ms?: number;
 }
@@ -1066,9 +1117,9 @@ export interface CanJ1939MessageFilterParams {
 /** Query parameters for `GET api/runs/{run_id}/can/j1939/messages`. */
 export interface CanJ1939MessagesQueryParams extends CanJ1939MessageFilterParams {
   direction?: CanScanDirection;
-  after_at_ns?: number;
+  after_at_ns?: bigint | number;
   after_seq?: number;
-  before_at_ns?: number;
+  before_at_ns?: bigint | number;
   before_seq?: number;
   limit?: number;
   scan_limit_chunks?: number;
@@ -1080,11 +1131,11 @@ export interface CanJ1939MessageItem {
   seq: number;
   first_seq: number;
   last_seq: number;
-  at_ns: number;
+  at_ns: bigint;
   at_ms: number;
-  started_at_ns: number;
+  started_at_ns: bigint;
   started_at_ms: number;
-  ack_at_ns: number | null;
+  ack_at_ns: bigint | null;
   ack_at_ms: number | null;
   network: string;
   transport: CanJ1939Transport;
@@ -1117,7 +1168,7 @@ export interface CanJ1939MessagesResponse {
   items: CanJ1939MessageItem[];
   has_more: boolean;
   scan_limited: boolean;
-  cursor_at_ns: number | null;
+  cursor_at_ns: bigint | null;
   cursor_seq: number | null;
   scanned_chunks: number;
   skipped_chunks: number;
@@ -1210,11 +1261,11 @@ const readCanJ1939MessageItem: Reader<CanJ1939MessageItem> = (value, path) => {
     seq: field(f, path, 'seq', positiveInteger),
     first_seq: field(f, path, 'first_seq', positiveInteger),
     last_seq: field(f, path, 'last_seq', positiveInteger),
-    at_ns: field(f, path, 'at_ns', safeInteger),
+    at_ns: bigIntField(f, 'at_ns', `${path}.at_ns`),
     at_ms: field(f, path, 'at_ms', number),
-    started_at_ns: field(f, path, 'started_at_ns', safeInteger),
+    started_at_ns: bigIntField(f, 'started_at_ns', `${path}.started_at_ns`),
     started_at_ms: field(f, path, 'started_at_ms', number),
-    ack_at_ns: field(f, path, 'ack_at_ns', nullable(safeInteger)),
+    ack_at_ns: nullableBigIntField(f, 'ack_at_ns', `${path}.ack_at_ns`),
     ack_at_ms: field(f, path, 'ack_at_ms', nullable(number)),
     network: field(f, path, 'network', string),
     transport: field(f, path, 'transport', readJ1939Transport),
@@ -1253,7 +1304,7 @@ export const readCanJ1939Messages = (value: unknown): CanJ1939MessagesResponse =
     items: field(f, path, 'items', array(readCanJ1939MessageItem)),
     has_more: field(f, path, 'has_more', boolean),
     scan_limited: field(f, path, 'scan_limited', boolean),
-    cursor_at_ns: field(f, path, 'cursor_at_ns', nullable(safeInteger)),
+    cursor_at_ns: nullableBigIntField(f, 'cursor_at_ns', `${path}.cursor_at_ns`),
     cursor_seq: field(f, path, 'cursor_seq', nullable(nonNegativeInteger)),
     scanned_chunks: field(f, path, 'scanned_chunks', nonNegativeInteger),
     skipped_chunks: field(f, path, 'skipped_chunks', nonNegativeInteger),
@@ -1294,6 +1345,10 @@ export const readCanJ1939MessageDetail = (value: unknown): CanJ1939MessageDetail
     frames: field(f, path, 'frames', array(readCanJ1939ConstituentFrame)),
   };
 };
+
+function formatNsParam(v: bigint | number): string {
+  return typeof v === 'bigint' ? v.toString() : String(Math.trunc(v));
+}
 
 /** Builds the relative path + query string for `GET api/runs/{run_id}/can/j1939/messages`. */
 export function buildCanJ1939MessagesPath(
@@ -1336,24 +1391,24 @@ export function buildCanJ1939MessagesPath(
     }
   }
   if (params.from_ns !== undefined) {
-    query.set('from_ns', String(Math.trunc(params.from_ns)));
+    query.set('from_ns', formatNsParam(params.from_ns));
   } else if (params.from_ms !== undefined) {
     query.set('from_ms', String(params.from_ms));
   }
   if (params.to_ns !== undefined) {
-    query.set('to_ns', String(Math.trunc(params.to_ns)));
+    query.set('to_ns', formatNsParam(params.to_ns));
   } else if (params.to_ms !== undefined) {
     query.set('to_ms', String(params.to_ms));
   }
   if (params.direction !== undefined) query.set('direction', params.direction);
   if (params.after_at_ns !== undefined) {
-    query.set('after_at_ns', String(Math.trunc(params.after_at_ns)));
+    query.set('after_at_ns', formatNsParam(params.after_at_ns));
   }
   if (params.after_seq !== undefined) {
     query.set('after_seq', String(Math.trunc(params.after_seq)));
   }
   if (params.before_at_ns !== undefined) {
-    query.set('before_at_ns', String(Math.trunc(params.before_at_ns)));
+    query.set('before_at_ns', formatNsParam(params.before_at_ns));
   }
   if (params.before_seq !== undefined) {
     query.set('before_seq', String(Math.trunc(params.before_seq)));
@@ -1409,12 +1464,12 @@ function appendCanFilterParams(query: URLSearchParams, params: CanFilterParams):
   }
   if (params.da_kind !== undefined) query.set('da_kind', params.da_kind);
   if (params.from_ns !== undefined) {
-    query.set('from_ns', String(Math.trunc(params.from_ns)));
+    query.set('from_ns', formatNsParam(params.from_ns));
   } else if (params.from_ms !== undefined) {
     query.set('from_ms', String(params.from_ms));
   }
   if (params.to_ns !== undefined) {
-    query.set('to_ns', String(Math.trunc(params.to_ns)));
+    query.set('to_ns', formatNsParam(params.to_ns));
   } else if (params.to_ms !== undefined) {
     query.set('to_ms', String(params.to_ms));
   }

@@ -1,7 +1,8 @@
 import { makeJ1939Item, makeQueryItem, makeRetention } from './can-query-test-helpers';
 import { createClient } from './client';
-import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
+import { HttpError, HttpRequest, HttpTransport, errorMessage, fetchTransport } from './http';
 import {
+  parseProtocolJson,
   readAppInfo,
   readCanBuckets,
   readCanCodecDecodeBatchResponse,
@@ -76,6 +77,17 @@ function protocolDir(): string {
     }
   ).process;
   return proc.env['VEHICLE_SIL_PROTOCOL_DIR'] || `${proc.cwd()}/../../build/gui-protocol`;
+}
+
+function toWireJson(value: unknown): unknown {
+  if (typeof value === 'bigint') return Number(value);
+  if (Array.isArray(value)) return value.map(toWireJson);
+  if (typeof value === 'object' && value !== null) {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, toWireJson(v)]),
+    );
+  }
+  return value;
 }
 
 function resolveSchemaRef(root: JsonSchema, ref: string): JsonSchema {
@@ -702,7 +714,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         },
       };
       expect(validateAgainstSchema(openapi, exportRespSchema, exportRespSample)).toEqual([]);
-      expect(readCanExportCreateResponse(exportRespSample)).toEqual(exportRespSample);
+      expect(toWireJson(readCanExportCreateResponse(exportRespSample))).toEqual(exportRespSample);
 
       client.close();
       idleClient.close();
@@ -1079,14 +1091,14 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       dropped_frames: 200,
       oldest_seq: 201,
       latest_seq: 5_000,
-      oldest_at_ns: 200_000_000,
-      latest_at_ns: 5_000_000_000,
+      oldest_at_ns: 200_000_000n,
+      latest_at_ns: 5_000_000_000n,
       oldest_ms: 200,
       latest_ms: 5_000,
     });
     const sampleJ1939Msg = makeJ1939Item(201, 203, {
       last_seq: 204,
-      started_at_ns: 200_000_000,
+      started_at_ns: 200_000_000n,
       started_at_ms: 200,
       network: 'J1939_CAN',
       transport: 'bam',
@@ -1247,7 +1259,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         responses['200']['content'] as { 'application/json': { schema: JsonSchema } }
       )['application/json'].schema;
       expect(
-        validateAgainstSchema(openapi, respSchema, c.payload, `${c.route}.response`),
+        validateAgainstSchema(openapi, respSchema, toWireJson(c.payload), `${c.route}.response`),
         `${c.route} OpenAPI response`,
       ).toEqual([]);
       expect(c.read(c.payload)).toEqual(c.payload);
@@ -1598,7 +1610,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     };
     expect(validateAgainstSchema(wsServer, wsServer, valuesZeroSeq).length).toBeGreaterThan(0);
     expect(() => readServerMessage(valuesZeroSeq)).toThrow();
-    expect(readServerMessage(valuesConfirmed)).toEqual(valuesConfirmed);
+    expect(toWireJson(readServerMessage(valuesConfirmed))).toEqual(valuesConfirmed);
     expect(readServerMessage(valuesUnconfirmed)).toEqual(valuesUnconfirmed);
   });
 
@@ -1710,5 +1722,72 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         },
       }).length,
     ).toBeGreaterThan(0);
+  });
+});
+
+describe('v0.13.0 >2^53 bigint HTTP & WS wire precision', () => {
+  it('preserves >2^53 bigint values through fetchTransport -> parseProtocolJson -> HTTP reader', async () => {
+    const rawBody = `{
+      "format": 1,
+      "retention": {
+        "format": 1,
+        "total_frames": 2,
+        "retained_frames": 2,
+        "dropped_frames": 0,
+        "untimed_dropped": 0,
+        "oldest_seq": 1,
+        "latest_seq": 2,
+        "oldest_at_ns": 9007199254740993,
+        "latest_at_ns": 9007199254740995,
+        "oldest_ms": 9007199,
+        "latest_ms": 9007199
+      },
+      "networks": []
+    }`;
+    const transport = fetchTransport({
+      baseUrl: 'http://127.0.0.1:8080',
+      fetch: async () =>
+        ({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: async () => rawBody,
+          json: async () => JSON.parse(rawBody),
+        }) as unknown as Response,
+    });
+    const client = createClient({ baseUrl: 'http://127.0.0.1:8080', http: transport });
+    const summary = await client.getCanSummary('run-1');
+    expect(summary.retention.oldest_at_ns).toBe(9007199254740993n);
+    expect(summary.retention.latest_at_ns).toBe(9007199254740995n);
+  });
+
+  it('preserves >2^53 bigint values through parseProtocolJson -> readServerMessage for WS values', () => {
+    const rawWs = `{
+      "type": "values",
+      "watch_id": 9,
+      "run_id": "run-1",
+      "sim_ms": 15,
+      "sim_ns": 9007199254740993,
+      "time_epoch": 12,
+      "paused": false,
+      "holding": false,
+      "peers": {
+        "Engine": {
+          "sample_ms": 15,
+          "sample_ns": 9007199254740995,
+          "sample_seq": 1844674407370955161,
+          "values": { "rpm": 1500 }
+        }
+      }
+    }`;
+    const msg = readServerMessage(parseProtocolJson(rawWs));
+    expect(msg?.type).toBe('values');
+    if (msg?.type === 'values') {
+      expect(msg.sim_ns).toBe(9007199254740993n);
+      expect(msg.time_epoch).toBe(12);
+      expect(msg.holding).toBe(false);
+      expect(msg.peers['Engine'].sample_ns).toBe(9007199254740995n);
+      expect(msg.peers['Engine'].sample_seq).toBe(1844674407370955161n);
+    }
   });
 });

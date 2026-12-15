@@ -56,7 +56,6 @@ export const PASSED_THROUGH: readonly string[] = [
   // Events v4 persistent serve envelope fields passed through in raw on launcher events
   'event check: run',
   'event command: run',
-  'event command: time_epoch',
   'event control_link: run',
   'event finding: run',
   'event log: colour',
@@ -71,9 +70,7 @@ export const PASSED_THROUGH: readonly string[] = [
   'event result: run',
   'event result: status',
   'event scenario_step: run',
-  'event state: paused_at_ns',
   'event state: run',
-  'event state: time_epoch',
   'event time: run',
   // The ranges of step and speed
   'event state: allowed.speed.max',

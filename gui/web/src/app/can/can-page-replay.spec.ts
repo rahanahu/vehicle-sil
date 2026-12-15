@@ -1876,9 +1876,9 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
         seq,
         first_seq: seq,
         last_seq: seq,
-        at_ns: atMs * 1_000_000,
+        at_ns: BigInt(atMs * 1_000_000),
         at_ms: atMs,
-        started_at_ns: atMs * 1_000_000,
+        started_at_ns: BigInt(atMs * 1_000_000),
         started_at_ms: atMs,
         network: 'J1939_CAN',
         transport: 'single' as const,
@@ -2457,9 +2457,9 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
         seq,
         first_seq: seq,
         last_seq: seq,
-        at_ns: atMs * 1_000_000,
+        at_ns: BigInt(atMs * 1_000_000),
         at_ms: atMs,
-        started_at_ns: atMs * 1_000_000,
+        started_at_ns: BigInt(atMs * 1_000_000),
         started_at_ms: atMs,
         network: 'J1939_CAN',
         transport: 'single' as const,
@@ -2877,9 +2877,9 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
         seq,
         first_seq: seq,
         last_seq: seq,
-        at_ns: atMs * 1_000_000,
+        at_ns: BigInt(atMs * 1_000_000),
         at_ms: atMs,
-        started_at_ns: atMs * 1_000_000,
+        started_at_ns: BigInt(atMs * 1_000_000),
         started_at_ms: atMs,
         network: 'J1939_CAN',
         transport: 'single' as const,
@@ -3219,9 +3219,9 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
       seq: 5,
       first_seq: 5,
       last_seq: 5,
-      at_ns: 600_000_000,
+      at_ns: 600_000_000n,
       at_ms: 600,
-      started_at_ns: 600_000_000,
+      started_at_ns: 600_000_000n,
       started_at_ms: 600,
       network: 'J1939_CAN',
       transport: 'single' as const,
@@ -3253,7 +3253,9 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
       .expectOne('api/runs/run-before-600/can/summary')
       .flush(canSummaryResponse(beforeRetention, [canNetSummary('J1939_CAN', 2)]));
     await settle();
-    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-before-600/can/'))) {
+    for (const req of httpMock
+      .match((r) => r.url.startsWith('api/runs/run-before-600/can/'))
+      .filter((t) => !t.cancelled)) {
       if (req.request.url.includes('/buckets')) {
         req.flush(canBucketsPage(beforeRetention, 0, 600));
       } else if (req.request.url.includes('/j1939/messages')) {
@@ -3335,7 +3337,9 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
     // (B) Switch to Raw tab (clears incompatible J1939 selection) -> toggling to After MUST preserve at=800
     byId('mode-raw')!.click();
     await settle();
-    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-before-600/can/'))) {
+    for (const req of httpMock
+      .match((r) => r.url.startsWith('api/runs/run-before-600/can/'))
+      .filter((t) => !t.cancelled)) {
       if (req.request.url.includes('/buckets')) {
         req.flush(canBucketsPage(beforeRetention, 0, 600));
       } else {
@@ -3358,7 +3362,9 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
     // Control: manually clicking the 600 ms J1939 row DOES update replayCursorAtMs to 600
     byId('mode-j1939')!.click();
     await settle();
-    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-before-600/can/'))) {
+    for (const req of httpMock
+      .match((r) => r.url.startsWith('api/runs/run-before-600/can/'))
+      .filter((t) => !t.cancelled)) {
       if (req.request.url.includes('/buckets')) {
         req.flush(canBucketsPage(beforeRetention, 0, 600));
       } else if (req.request.url.includes('direction=forward')) {
@@ -3574,9 +3580,9 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
       seq: 20,
       first_seq: 18,
       last_seq: 20,
-      at_ns: 800_000_000,
+      at_ns: 800_000_000n,
       at_ms: 800,
-      started_at_ns: 750_000_000,
+      started_at_ns: 750_000_000n,
       started_at_ms: 750,
       network: 'J1939_CAN',
       transport: 'bam' as const,

@@ -1,4 +1,5 @@
 import { ServerProblem, readServerProblem } from './protocol';
+import { parseProtocolJson } from './protocol/index';
 
 /** One request to the GUI server. path is relative to the base (`api/run` and so on, with no leading /). */
 export interface HttpRequest {
@@ -167,7 +168,17 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
     send(url, init)
       .then(async (response) => {
         // null if the body is not JSON (unless it has the error shape, the status code reports the failure)
-        const body: unknown = await response.json().catch(() => null);
+        let body: unknown;
+        if (typeof response.text === 'function') {
+          try {
+            const text = await response.text();
+            body = text.length > 0 ? parseProtocolJson(text) : null;
+          } catch {
+            body = null;
+          }
+        } else {
+          body = await response.json().catch(() => null);
+        }
         clearTimeout(timer);
         if (callerAborted || timedOut) {
           fail(null);

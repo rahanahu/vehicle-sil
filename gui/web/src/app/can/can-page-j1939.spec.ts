@@ -64,9 +64,9 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
 
     const bamMsg = canJ1939Message({
       last_seq: 8,
-      at_ns: 8_000_000,
+      at_ns: 8_000_000n,
       at_ms: 8,
-      started_at_ns: 1_000_000,
+      started_at_ns: 1_000_000n,
       started_at_ms: 1,
       transport: 'bam',
       priority: 7,
@@ -88,11 +88,11 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
       seq: 20,
       first_seq: 20,
       last_seq: 25,
-      at_ns: 22_000_000,
+      at_ns: 22_000_000n,
       at_ms: 22,
-      started_at_ns: 20_000_000,
+      started_at_ns: 20_000_000n,
       started_at_ms: 20,
-      ack_at_ns: 30_000_000,
+      ack_at_ns: 30_000_000n,
       ack_at_ms: 30,
       transport: 'rts_cts',
       priority: 7,
@@ -115,9 +115,9 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
       seq: 30,
       first_seq: 30,
       last_seq: 31,
-      at_ns: 31_000_000,
+      at_ns: 31_000_000n,
       at_ms: 31,
-      started_at_ns: 30_000_000,
+      started_at_ns: 30_000_000n,
       started_at_ms: 30,
       network: 'CAN2',
       transport: 'rts_cts',
@@ -392,7 +392,7 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
       seq: 490,
       first_seq: 490,
       last_seq: 495,
-      ack_at_ns: 15_000_000,
+      ack_at_ns: 15_000_000n,
       ack_at_ms: 15,
       pgn: 0xfece,
       pgn_hex: '0x0FECE',
@@ -562,14 +562,18 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
 
     byId('mode-raw')!.click();
     await settle();
-    const rawSwitchReqs = httpMock.match((r) => r.url.startsWith('api/runs/run-bf34/can/frames'));
+    const rawSwitchReqs = httpMock
+      .match((r) => r.url.startsWith('api/runs/run-bf34/can/frames'))
+      .filter((t) => !t.cancelled);
     expect(rawSwitchReqs.length).toBeGreaterThan(0);
     expect(rawSwitchReqs[0].request.url).toContain('from_ms=10');
     expect(rawSwitchReqs[0].request.url).toContain('direction=forward');
     for (const req of rawSwitchReqs) {
       req.flush(canFramesPage(retention));
     }
-    for (const req of httpMock.match((r) => r.url.startsWith('api/runs/run-bf34/can/'))) {
+    for (const req of httpMock
+      .match((r) => r.url.startsWith('api/runs/run-bf34/can/'))
+      .filter((t) => !t.cancelled)) {
       req.flush(
         canFramesPage(retention, {
           buckets: [],
@@ -596,9 +600,9 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     });
     const inProgressMsg = canJ1939Message({
       last_seq: 2,
-      at_ns: 35_000_000,
+      at_ns: 35_000_000n,
       at_ms: 35,
-      started_at_ns: 30_000_000,
+      started_at_ns: 30_000_000n,
       started_at_ms: 30,
       pgn: 0xfece,
       pgn_hex: '0x0FECE',
@@ -777,9 +781,9 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     );
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
-    for (const r of httpMock.match((req) =>
-      req.url.startsWith('api/runs/run-live-bf12/can/summary'),
-    )) {
+    for (const r of httpMock
+      .match((req) => req.url.startsWith('api/runs/run-live-bf12/can/summary'))
+      .filter((t) => !t.cancelled)) {
       r.flush(
         canSummaryResponse({
           ...retention,
@@ -791,9 +795,10 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
         }),
       );
     }
-    for (const r of httpMock.match((req) =>
-      req.url.startsWith('api/runs/run-live-bf12/can/buckets'),
-    )) {
+    await settle();
+    for (const r of httpMock
+      .match((req) => req.url.startsWith('api/runs/run-live-bf12/can/buckets'))
+      .filter((t) => !t.cancelled)) {
       r.flush(
         canBucketsPage(
           {
@@ -886,9 +891,9 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
       seq: 10,
       first_seq: 490,
       last_seq: 492,
-      started_at_ns: 9_000_000,
+      started_at_ns: 9_000_000n,
       started_at_ms: 9,
-      ack_at_ns: 11_000_000,
+      ack_at_ns: 11_000_000n,
       ack_at_ms: 11,
       transport: 'rts_cts',
       priority: 6,
@@ -1085,9 +1090,9 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     const msg1 = canJ1939Message({
       first_seq: 42,
       last_seq: 42,
-      at_ns: 42_000_000,
+      at_ns: 42_000_000n,
       at_ms: 42,
-      started_at_ns: 42_000_000,
+      started_at_ns: 42_000_000n,
       started_at_ms: 42,
       priority: 6,
       sa: 0x00,
@@ -1203,15 +1208,20 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     await vi.advanceTimersByTimeAsync(LIVE_UPDATE_THROTTLE_MS + BATCH_MS);
     await settle();
 
-    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-int-2/can/summary'))) {
+    for (const r of httpMock
+      .match((req) => req.url.startsWith('api/runs/run-int-2/can/summary'))
+      .filter((t) => !t.cancelled)) {
       r.flush(canSummaryResponse(retention2));
     }
-    for (const r of httpMock.match((req) => req.url.startsWith('api/runs/run-int-2/can/buckets'))) {
+    await settle();
+    for (const r of httpMock
+      .match((req) => req.url.startsWith('api/runs/run-int-2/can/buckets'))
+      .filter((t) => !t.cancelled)) {
       r.flush(canBucketsPage(retention2, 1, 20));
     }
-    for (const r of httpMock.match((req) =>
-      req.url.startsWith('api/runs/run-int-2/can/j1939/messages?'),
-    )) {
+    for (const r of httpMock
+      .match((req) => req.url.startsWith('api/runs/run-int-2/can/j1939/messages?'))
+      .filter((t) => !t.cancelled)) {
       r.flush(
         canFramesPage(retention2, {
           items: [msg1],
@@ -1376,11 +1386,11 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
       seq: 1,
       first_seq: 1,
       last_seq: 9,
-      started_at_ns: 10_000_000,
+      started_at_ns: 10_000_000n,
       started_at_ms: 10,
-      at_ns: 16_000_000,
+      at_ns: 16_000_000n,
       at_ms: 16,
-      ack_at_ns: 18_000_000,
+      ack_at_ns: 18_000_000n,
       ack_at_ms: 18,
       network: 'CAN1',
       transport: 'rts_cts',
@@ -1403,11 +1413,11 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
       seq: 2,
       first_seq: 2,
       last_seq: 10,
-      started_at_ns: 11_000_000,
+      started_at_ns: 11_000_000n,
       started_at_ms: 11,
-      at_ns: 17_000_000,
+      at_ns: 17_000_000n,
       at_ms: 17,
-      ack_at_ns: 19_000_000,
+      ack_at_ns: 19_000_000n,
       ack_at_ms: 19,
       network: 'CAN1',
       transport: 'rts_cts',
@@ -1930,9 +1940,9 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
         seq,
         first_seq: seq,
         last_seq: seq,
-        at_ns: 100_000_000,
+        at_ns: 100_000_000n,
         at_ms: 100,
-        started_at_ns: 100_000_000,
+        started_at_ns: 100_000_000n,
         started_at_ms: 100,
         network: 'CAN1',
         transport: 'single',

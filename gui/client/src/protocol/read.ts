@@ -13,6 +13,8 @@
  *   cannot be read is the whole thing unreadable.
  */
 
+import { getProtocolRawNumberToken, isStrictJsonIntegerToken } from './json-bigint';
+
 /** Data of an unreadable shape. path is where it broke (for example `event.participants[0].name`). */
 export class ProtocolError extends Error {
   constructor(
@@ -59,6 +61,73 @@ export const integer: Reader<number> = (value, path) => {
   if (!Number.isInteger(value)) throw new ProtocolError(path, 'an integer');
   return value as number;
 };
+
+/** Validates a safe non-negative integer (`0 <= n <= Number.MAX_SAFE_INTEGER`), e.g. `time_epoch`. */
+export const safeNonNegInt: Reader<number> = (value, path) => {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ProtocolError(path, 'a safe non-negative integer');
+  }
+  return value === 0 ? 0 : value;
+};
+
+/** Alias for `safeNonNegInt` (`0 .. 2^53 - 1`). */
+export const uint53: Reader<number> = safeNonNegInt;
+
+function readBigIntFromField(obj: Fields, key: string, value: unknown, path: string): bigint {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') {
+    const rawToken = getProtocolRawNumberToken(obj, key);
+    if (rawToken !== undefined) {
+      if (!isStrictJsonIntegerToken(rawToken) || Number(rawToken) !== value) {
+        throw new ProtocolError(path, 'an integer');
+      }
+      return BigInt(rawToken);
+    }
+    if (Number.isSafeInteger(value)) {
+      return BigInt(value);
+    }
+    throw new ProtocolError(path, 'a safe integer or bigint');
+  }
+  throw new ProtocolError(path, 'an integer');
+}
+
+/** Creates a `Reader<bigint>` bound to `(obj, key)` so `WeakMap` sidecar tokens are consulted. */
+export function bigIntOn(obj: Fields, key: string): Reader<bigint> {
+  return (value, path) => readBigIntFromField(obj, key, value, path);
+}
+
+/**
+ * Reads a required 64-bit integer field as exact `bigint`, restoring >53-bit tokens from the
+ * `parseProtocolJson` `WeakMap` sidecar or falling back to safe JS integer / `bigint` values.
+ */
+export function bigIntField(obj: Fields, key: string, path: string): bigint {
+  const value = Object.hasOwn(obj, key) ? obj[key] : undefined;
+  return readBigIntFromField(obj, key, value, path);
+}
+
+/** Reads a nullable 64-bit integer field (`T | null`) as `bigint | null`. */
+export function nullableBigIntField(obj: Fields, key: string, path: string): bigint | null {
+  const value = Object.hasOwn(obj, key) ? obj[key] : undefined;
+  return value === null ? null : readBigIntFromField(obj, key, value, path);
+}
+
+/** Reads an optional 64-bit integer field, returning `fallback` (default `undefined`) when absent. */
+export function optionalBigIntField(obj: Fields, key: string, path: string): bigint | undefined;
+export function optionalBigIntField<F>(
+  obj: Fields,
+  key: string,
+  path: string,
+  fallback: F,
+): bigint | F;
+export function optionalBigIntField<F>(
+  obj: Fields,
+  key: string,
+  path: string,
+  fallback?: F,
+): bigint | F | undefined {
+  const value = Object.hasOwn(obj, key) ? obj[key] : undefined;
+  return value === undefined ? fallback : readBigIntFromField(obj, key, value, path);
+}
 
 export const boolean: Reader<boolean> = (value, path) => {
   if (typeof value !== 'boolean') throw new ProtocolError(path, 'true or false');

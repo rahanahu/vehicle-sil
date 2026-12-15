@@ -51,8 +51,8 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       },
       getCanBuckets: async () => ({
         retention: makeRetention(),
-        from_ns: 0,
-        to_ns: 20_000_000,
+        from_ns: 0n,
+        to_ns: 20_000_000n,
         from_ms: 0,
         to_ms: 20,
         buckets: [],
@@ -100,8 +100,8 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       getCanSummary: async () => ({ format: 1, retention: makeRetention(), networks: [] }),
       getCanBuckets: async () => ({
         retention: makeRetention(),
-        from_ns: 0,
-        to_ns: 0,
+        from_ns: 0n,
+        to_ns: 0n,
         from_ms: 0,
         to_ms: 0,
         buckets: [],
@@ -143,7 +143,8 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
     });
 
     const pending = ctrl.queryLatest({ pgns: [0xfeec] });
-    // Wait a microtask for hop 1 to publish progress and launch hop 2
+    // Wait microtasks for hop 1 to publish progress and launch hop 2
+    await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
 
@@ -196,14 +197,14 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
         if (bucketHop === 1) {
           return {
             retention: makeRetention(),
-            from_ns: 0,
-            to_ns: 1_000_000_000,
+            from_ns: 0n,
+            to_ns: 1_000_000_000n,
             from_ms: 0,
             to_ms: 1_000,
             buckets: [
               {
-                from_ns: 0,
-                to_ns: 500_000_000,
+                from_ns: 0n,
+                to_ns: 500_000_000n,
                 from_ms: 0,
                 to_ms: 500,
                 count: 10,
@@ -211,8 +212,8 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
                 last_seq: 10,
               },
               {
-                from_ns: 500_000_001,
-                to_ns: 1_000_000_000,
+                from_ns: 500_000_001n,
+                to_ns: 1_000_000_000n,
                 from_ms: 500,
                 to_ms: 1_000,
                 count: 0,
@@ -228,14 +229,14 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
         expect(params.after_seq).toBe(10);
         return {
           retention: makeRetention(),
-          from_ns: 0,
-          to_ns: 1_000_000_000,
+          from_ns: 0n,
+          to_ns: 1_000_000_000n,
           from_ms: 0,
           to_ms: 1_000,
           buckets: [
             {
-              from_ns: 0,
-              to_ns: 500_000_000,
+              from_ns: 0n,
+              to_ns: 500_000_000n,
               from_ms: 0,
               to_ms: 500,
               count: 2,
@@ -243,8 +244,8 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
               last_seq: 12,
             },
             {
-              from_ns: 500_000_001,
-              to_ns: 1_000_000_000,
+              from_ns: 500_000_001n,
+              to_ns: 1_000_000_000n,
               from_ms: 500,
               to_ms: 1_000,
               count: 5,
@@ -288,15 +289,15 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
         receivedParams.push({ ...params });
         if (receivedParams.length === 1) {
           return {
-            retention: makeRetention({ latest_at_ns: 10_000_000_000, latest_ms: 10_000 }),
-            from_ns: 0,
-            to_ns: 10_000_000_000,
+            retention: makeRetention({ latest_at_ns: 10_000_000_000n, latest_ms: 10_000 }),
+            from_ns: 0n,
+            to_ns: 10_000_000_000n,
             from_ms: 0,
             to_ms: 10_000,
             buckets: [
               {
-                from_ns: 0,
-                to_ns: 5_000_000_000,
+                from_ns: 0n,
+                to_ns: 5_000_000_000n,
                 from_ms: 0,
                 to_ms: 5_000,
                 count: 50,
@@ -304,8 +305,8 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
                 last_seq: 50,
               },
               {
-                from_ns: 5_000_000_000,
-                to_ns: 10_000_000_000,
+                from_ns: 5_000_000_000n,
+                to_ns: 10_000_000_000n,
                 from_ms: 5_000,
                 to_ms: 10_000,
                 count: 0,
@@ -319,19 +320,19 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
           };
         }
         // Even if the live run advanced to 20s, hop 2 received pinned from_ns/to_ns from hop 1.
-        expect(params.from_ns).toBe(0);
-        expect(params.to_ns).toBe(10_000_000_000);
+        expect(params.from_ns).toBe(0n);
+        expect(params.to_ns).toBe(10_000_000_000n);
         expect(params.after_seq).toBe(500);
         return {
-          retention: makeRetention({ latest_at_ns: 20_000_000_000, latest_ms: 20_000 }),
-          from_ns: 0,
-          to_ns: 10_000_000_000,
+          retention: makeRetention({ latest_at_ns: 20_000_000_000n, latest_ms: 20_000 }),
+          from_ns: 0n,
+          to_ns: 10_000_000_000n,
           from_ms: 0,
           to_ms: 10_000,
           buckets: [
             {
-              from_ns: 0,
-              to_ns: 5_000_000_000,
+              from_ns: 0n,
+              to_ns: 5_000_000_000n,
               from_ms: 0,
               to_ms: 5_000,
               count: 5,
@@ -339,8 +340,8 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
               last_seq: 505,
             },
             {
-              from_ns: 5_000_000_000,
-              to_ns: 10_000_000_000,
+              from_ns: 5_000_000_000n,
+              to_ns: 10_000_000_000n,
               from_ms: 5_000,
               to_ms: 10_000,
               count: 45,
@@ -498,14 +499,14 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
         const oscillating = [100, 200, 100, 200];
         return {
           retention: makeRetention(),
-          from_ns: 0,
-          to_ns: 1_000_000_000,
+          from_ns: 0n,
+          to_ns: 1_000_000_000n,
           from_ms: 0,
           to_ms: 1_000,
           buckets: [
             {
-              from_ns: 0,
-              to_ns: 1_000_000_000,
+              from_ns: 0n,
+              to_ns: 1_000_000_000n,
               from_ms: 0,
               to_ms: 1_000,
               count: 1,
@@ -837,7 +838,7 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       const extended = isExtMatch;
       allItems.push({
         seq,
-        at_ns: seq * 1_000_000,
+        at_ns: BigInt(seq * 1_000_000),
         at_ms: seq,
         network: 'CAN0',
         id,
@@ -1001,7 +1002,7 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       items: [
         {
           seq: 90,
-          at_ns: 90_000_000,
+          at_ns: 90_000_000n,
           at_ms: 90,
           network: 'CAN0',
           id: 0x456,
@@ -1032,7 +1033,7 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
       items: [
         {
           seq: 10,
-          at_ns: 10_000_000,
+          at_ns: 10_000_000n,
           at_ms: 10,
           network: 'CAN0',
           id: 0x123,
@@ -1073,7 +1074,7 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
     });
     const allItems: CanQueryFrameItem[] = [1, 2, 3, 4, 5, 6].map((seq) => ({
       seq,
-      at_ns: seq * 10_000_000,
+      at_ns: BigInt(seq * 10_000_000),
       at_ms: seq * 10,
       network: 'CAN0',
       id: seq === 6 ? 0x123 : 0x200 + seq,
@@ -1274,8 +1275,8 @@ describe('createCanQueryController — raw paging, jump, and predicate scan', ()
         seenBucketFilters.push(params?.can_id_prefix);
         return {
           retention: makeRetention({ retained_frames: 2, total_frames: 2, latest_seq: 2 }),
-          from_ns: 0,
-          to_ns: 20_000_000,
+          from_ns: 0n,
+          to_ns: 20_000_000n,
           from_ms: 0,
           to_ms: 20,
           buckets: [],

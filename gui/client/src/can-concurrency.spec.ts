@@ -1,0 +1,218 @@
+import {
+  CAN_SUPERSEDED_ABORT,
+  CanSupersededAbortError,
+  MAX_CONCURRENT_CAN_QUERIES,
+  createCanConcurrencyGate,
+  isCanSupersededAbort,
+} from './can-concurrency';
+import { createCanQueryController, type CanQueryClient } from './can-query';
+import { makeRetention } from './can-query-test-helpers';
+import { HttpError } from './http';
+import type { CanBucketsResponse, CanLatestResponse, CanRunSummaryResponse } from './protocol';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('CanConcurrencyGate', () => {
+  it('allows up to MAX_CONCURRENT_CAN_QUERIES (2) concurrently and supersedes oldest on 3rd', async () => {
+    expect(MAX_CONCURRENT_CAN_QUERIES).toBe(2);
+    const gate = createCanConcurrencyGate();
+
+    const signals: AbortSignal[] = [];
+    const defs = [deferred<string>(), deferred<string>(), deferred<string>()];
+
+    const p1 = gate.run((sig) => {
+      signals.push(sig);
+      sig.addEventListener('abort', () => defs[0].reject(sig.reason), { once: true });
+      return defs[0].promise;
+    });
+    const p2 = gate.run((sig) => {
+      signals.push(sig);
+      sig.addEventListener('abort', () => defs[1].reject(sig.reason), { once: true });
+      return defs[1].promise;
+    });
+
+    expect(gate.activeCount).toBe(2);
+    expect(signals[0].aborted).toBe(false);
+    expect(signals[1].aborted).toBe(false);
+
+    // Starting 3rd query immediately aborts query 1 with CAN_SUPERSEDED_ABORT, keeping query 2 alive.
+    const p3 = gate.run((sig) => {
+      signals.push(sig);
+      return defs[2].promise;
+    });
+
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[0].reason).toBe(CAN_SUPERSEDED_ABORT);
+    expect(signals[1].aborted).toBe(false);
+    expect(signals[2].aborted).toBe(false);
+    expect(gate.activeCount).toBe(2);
+
+    const err1 = await p1.catch((e: unknown) => e);
+    expect(isCanSupersededAbort(err1)).toBe(true);
+
+    defs[1].resolve('two');
+    defs[2].resolve('three');
+    await expect(p2).resolves.toBe('two');
+    await expect(p3).resolves.toBe('three');
+    expect(gate.activeCount).toBe(0);
+  });
+
+  it('distinguishes caller abort from internal supersession and does not evict when caller signal is already aborted', async () => {
+    const gate = createCanConcurrencyGate(2);
+    const d1 = deferred<string>();
+    const d2 = deferred<string>();
+    const callerAc = new AbortController();
+
+    const p1 = gate.run((sig) => {
+      sig.addEventListener('abort', () => d1.reject(new HttpError(0, 'aborted', null)), {
+        once: true,
+      });
+      return d1.promise;
+    }, callerAc.signal);
+
+    let s2!: AbortSignal;
+    const p2 = gate.run((sig) => {
+      s2 = sig;
+      return d2.promise;
+    });
+
+    // An already-aborted 3rd request must fail immediately without superseding p1 or p2.
+    const preAborted = new AbortController();
+    preAborted.abort(new DOMException('Pre-aborted', 'AbortError'));
+    await expect(gate.run(async () => 'never', preAborted.signal)).rejects.toThrow();
+    expect(gate.activeCount).toBe(2);
+    expect(s2.aborted).toBe(false);
+
+    // Aborting callerAc must reject p1 with non-superseded abort error.
+    callerAc.abort(new DOMException('Caller cancelled', 'AbortError'));
+    const err = await p1.catch((e: unknown) => e);
+    expect(isCanSupersededAbort(err)).toBe(false);
+    expect(err).toBeInstanceOf(HttpError);
+
+    d2.resolve('ok');
+    await expect(p2).resolves.toBe('ok');
+    expect(gate.activeCount).toBe(0);
+  });
+
+  it('cleans up caller AbortSignal listeners on settle without leaking', async () => {
+    const gate = createCanConcurrencyGate(2);
+    let addCalls = 0;
+    let removeCalls = 0;
+    const realAc = new AbortController();
+    const trackedSignal = {
+      get aborted() {
+        return realAc.signal.aborted;
+      },
+      get reason() {
+        return realAc.signal.reason;
+      },
+      addEventListener: (...args: Parameters<AbortSignal['addEventListener']>) => {
+        addCalls += 1;
+        return realAc.signal.addEventListener(...args);
+      },
+      removeEventListener: (...args: Parameters<AbortSignal['removeEventListener']>) => {
+        removeCalls += 1;
+        return realAc.signal.removeEventListener(...args);
+      },
+      dispatchEvent: realAc.signal.dispatchEvent.bind(realAc.signal),
+      onabort: null,
+      throwIfAborted: realAc.signal.throwIfAborted.bind(realAc.signal),
+    } as AbortSignal;
+
+    await gate.run(async () => 'done', trackedSignal);
+    await gate.run(async () => 'done2', trackedSignal);
+    expect(addCalls).toBe(2);
+    expect(removeCalls).toBe(2);
+  });
+
+  it('CanQueryController silently discards superseded queries while surfacing real HTTP errors', async () => {
+    const latestPending: {
+      resolve: (v: CanLatestResponse) => void;
+      reject: (e: unknown) => void;
+    }[] = [];
+    const bucketsPending: {
+      resolve: (v: CanBucketsResponse) => void;
+      reject: (e: unknown) => void;
+    }[] = [];
+    const summaryPending: {
+      resolve: (v: CanRunSummaryResponse) => void;
+      reject: (e: unknown) => void;
+    }[] = [];
+
+    const client: CanQueryClient = {
+      getCanSummary: (_runId, options) =>
+        new Promise<CanRunSummaryResponse>((resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new CanSupersededAbortError()), {
+            once: true,
+          });
+          summaryPending.push({ resolve, reject });
+        }),
+      getCanBuckets: (_runId, _params, options) =>
+        new Promise<CanBucketsResponse>((resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new CanSupersededAbortError()), {
+            once: true,
+          });
+          bucketsPending.push({ resolve, reject });
+        }),
+      queryCanFrames: () => {
+        throw new Error('unused');
+      },
+      getCanLatest: (_runId, options) =>
+        new Promise<CanLatestResponse>((resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new CanSupersededAbortError()), {
+            once: true,
+          });
+          latestPending.push({ resolve, reject });
+        }),
+    };
+
+    const ctrl = createCanQueryController(client);
+    ctrl.setRun('run-1');
+
+    // Start 3 distinct REST queries concurrently -> gate (limit=2) supersedes oldest (`summary`).
+    const pSum = ctrl.refreshSummary();
+    const pLatest = ctrl.loadLatest();
+    const pBuckets = ctrl.loadBuckets();
+
+    expect(summaryPending).toHaveLength(1);
+    expect(latestPending).toHaveLength(1);
+    expect(bucketsPending).toHaveLength(1);
+
+    latestPending[0].resolve({
+      retention: makeRetention(),
+      entries: [],
+      overflow: 0,
+    });
+    bucketsPending[0].resolve({
+      retention: makeRetention(),
+      from_ns: 0n,
+      to_ns: 0n,
+      from_ms: 0,
+      to_ms: 0,
+      buckets: [],
+      approximate: false,
+      complete: true,
+      cursor_seq: null,
+    });
+
+    await Promise.all([pSum, pLatest, pBuckets]);
+    expect(ctrl.state().error).toBeNull();
+    expect(ctrl.state().latestError).toBeNull();
+
+    // Real server error on loadLatest DOES populate latestError.
+    const pLatestErr = ctrl.loadLatest();
+    latestPending[1].reject(
+      new HttpError(500, 'Internal Server Error', { code: 'server-error', message: 'boom' }),
+    );
+    await pLatestErr;
+    expect(ctrl.state().latestError).toBe('boom');
+  });
+});
