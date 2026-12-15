@@ -241,6 +241,7 @@ export function actionError(error: unknown): ActionError {
 interface ActiveTimeOp {
   readonly op: TimeOperation;
   stage: 'sent' | 'moving';
+  expectedEpoch?: number;
   readonly cancel: (error: ActionError, report?: boolean) => void;
 }
 
@@ -389,8 +390,16 @@ export class FrontActions {
     { key: object | string; promise: Promise<void>; cancel: () => void }
   >();
   private readonly syncCancelers = new Set<() => void>();
-  private syncingStop: { promise: Promise<void>; startEpoch: number } | null = null;
-  private syncingForceStop: { promise: Promise<void>; startEpoch: number } | null = null;
+  private syncingStop: {
+    promise: Promise<void>;
+    startEpoch: number;
+    entryKey: string | null;
+  } | null = null;
+  private syncingForceStop: {
+    promise: Promise<void>;
+    startEpoch: number;
+    entryKey: string | null;
+  } | null = null;
   private startEpoch = 0;
   /** The checks not answered yet, in the order they are sent: the first is on its way, the others wait. */
   private readonly checks: QueuedCheck[] = [];
@@ -682,8 +691,8 @@ export class FrontActions {
 
     const cleanups: (() => void)[] = [];
     const removeListeners = () => {
-      for (const off of cleanups) off();
-      cleanups.length = 0;
+      const list = cleanups.splice(0, cleanups.length);
+      for (const off of list) off();
     };
     const removeFromQueue = () => {
       const idx = this.checks.indexOf(entry);
@@ -718,7 +727,21 @@ export class FrontActions {
       if (!sig || settled || handedOff) return;
       const onAbort = () => checkAllAbortedWhileQueued();
       sig.addEventListener('abort', onAbort, { once: true });
-      cleanups.push(() => sig.removeEventListener('abort', onAbort));
+      if (settled || handedOff) {
+        try {
+          sig.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        return;
+      }
+      cleanups.push(() => {
+        try {
+          sig.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+      });
     };
 
     const entry: QueuedCheck = {
@@ -770,8 +793,29 @@ export class FrontActions {
         resolveDone();
         return;
       }
-      handedOff = true;
       removeListeners();
+      if (settled) {
+        resolveDone();
+        return;
+      }
+      if (this.disposed) {
+        finishErr(closedCheck());
+        resolveDone();
+        return;
+      }
+      const abortedAfterCleanup = callers.every((s) => s?.aborted) ? callers[0] : null;
+      if (abortedAfterCleanup) {
+        finishErr(
+          abortedActionError(
+            abortedAfterCleanup,
+            'the check was aborted before it was sent',
+            'refused',
+          ),
+        );
+        resolveDone();
+        return;
+      }
+      handedOff = true;
       run(httpAc.signal).then(
         (result) => {
           finishOk(result);
@@ -1079,7 +1123,15 @@ export class FrontActions {
     }
     if (this.needsSyncForStop()) {
       const callStartEpoch = this.startEpoch;
-      if (!target && this.syncingStop && this.syncingStop.startEpoch === callStartEpoch) {
+      const observedAtEntry = !target ? this.src.low.session.currentTarget() : null;
+      const entryTarget: RunTarget | null = observedAtEntry ? { ...observedAtEntry } : null;
+      const entryKey = entryTarget ? JSON.stringify(entryTarget) : null;
+      if (
+        !target &&
+        this.syncingStop &&
+        this.syncingStop.startEpoch === callStartEpoch &&
+        this.syncingStop.entryKey === entryKey
+      ) {
         return this.syncingStop.promise;
       }
       // Untargeted stop before start must NOT wake up or future-reserve onto a subsequent start().
@@ -1095,6 +1147,19 @@ export class FrontActions {
               ),
             );
           }
+          if (
+            !target &&
+            entryTarget !== null &&
+            !sameRunTarget(entryTarget, this.src.low.session.currentTarget())
+          ) {
+            return this.fail(
+              new ActionError(
+                'session-changed',
+                'the target run changed before stop was sent',
+                'refused',
+              ),
+            );
+          }
           return this.stopReady(target);
         },
         (error: unknown) => {
@@ -1102,7 +1167,7 @@ export class FrontActions {
           throw error;
         },
       );
-      if (!target) this.syncingStop = { promise: pending, startEpoch: callStartEpoch };
+      if (!target) this.syncingStop = { promise: pending, startEpoch: callStartEpoch, entryKey };
       return pending;
     }
     return this.stopReady(target);
@@ -1150,7 +1215,15 @@ export class FrontActions {
     const observedExplicit = target !== undefined && this.isObservedControllableTarget(target);
     if (!observedExplicit && this.needsSyncForStop()) {
       const callStartEpoch = this.startEpoch;
-      if (!target && this.syncingForceStop && this.syncingForceStop.startEpoch === callStartEpoch) {
+      const observedAtEntry = !target ? this.src.low.session.currentTarget() : null;
+      const entryTarget: RunTarget | null = observedAtEntry ? { ...observedAtEntry } : null;
+      const entryKey = entryTarget ? JSON.stringify(entryTarget) : null;
+      if (
+        !target &&
+        this.syncingForceStop &&
+        this.syncingForceStop.startEpoch === callStartEpoch &&
+        this.syncingForceStop.entryKey === entryKey
+      ) {
         return this.syncingForceStop.promise;
       }
       const pending = this.waitForSync('force_stop', true).then(
@@ -1165,6 +1238,19 @@ export class FrontActions {
               ),
             );
           }
+          if (
+            !target &&
+            entryTarget !== null &&
+            !sameRunTarget(entryTarget, this.src.low.session.currentTarget())
+          ) {
+            return this.fail(
+              new ActionError(
+                'session-changed',
+                'the target run changed before force_stop was sent',
+                'refused',
+              ),
+            );
+          }
           return this.forceStopReady(target);
         },
         (error: unknown) => {
@@ -1172,7 +1258,9 @@ export class FrontActions {
           throw error;
         },
       );
-      if (!target) this.syncingForceStop = { promise: pending, startEpoch: callStartEpoch };
+      if (!target) {
+        this.syncingForceStop = { promise: pending, startEpoch: callStartEpoch, entryKey };
+      }
       return pending;
     }
     return this.forceStopReady(target);
@@ -1570,6 +1658,7 @@ export class FrontActions {
 
     return new Promise<R>((resolve, reject) => {
       let settled = false;
+      let handedOff = false;
       let decision: TimeCommandDecision | null = null;
       let expectedEpoch: number | undefined;
       let targetMs = 0;
@@ -1592,7 +1681,11 @@ export class FrontActions {
         clearTimeout(deadlineTimer);
         deadlineTimer = undefined;
         this.activeTimeOps.delete(activeEntry);
-        signal?.removeEventListener('abort', onAbort);
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
         for (const off of unsubscribes) off();
         unsubscribes.length = 0;
         this.setBusy(op, this.hasActiveTimeOp(op));
@@ -1620,7 +1713,13 @@ export class FrontActions {
 
       const onAbort = () => {
         finishErr(
-          abortedActionError(signal, `${op} was aborted after being sent`, 'unknown'),
+          abortedActionError(
+            signal,
+            handedOff
+              ? `${op} was aborted after being sent`
+              : `${op} was aborted before it was sent`,
+            handedOff ? 'unknown' : 'refused',
+          ),
           false,
         );
       };
@@ -1802,6 +1901,51 @@ export class FrontActions {
         }
       };
 
+      // Attach caller abort listener FIRST (last possible user callback before send).
+      try {
+        signal?.addEventListener('abort', onAbort, { once: true });
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          this.setBusy(op, this.hasActiveTimeOp(op));
+          reject(err);
+        }
+        return;
+      }
+      if (settled) {
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        return;
+      }
+
+      // FINAL SYNCHRONOUS PRE-SEND CHECK: zero user callbacks remain between here and src.http().
+      const finalPreSendFailure = this.preSendTimeCheck(
+        op,
+        T,
+        L,
+        signal,
+        deadline,
+        fromNs,
+        startEpoch,
+      );
+      if (finalPreSendFailure) {
+        settled = true;
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during pre-send refusal cleanup.
+        }
+        this.setBusy(op, this.hasActiveTimeOp(op));
+        if (finalPreSendFailure.code !== 'closed' && finalPreSendFailure.code !== 'aborted') {
+          this.record(finalPreSendFailure);
+        }
+        reject(finalPreSendFailure);
+        return;
+      }
+
       // Buffer WS `state` frames on (T, L) starting BEFORE physical POST /api/time send.
       this.activeTimeOps.add(activeEntry);
       if (op !== 'speed') {
@@ -1845,8 +1989,6 @@ export class FrontActions {
         unsubscribes.push(this.src.low.session.session.subscribe(checkSessionAndLink));
       }
 
-      signal?.addEventListener('abort', onAbort, { once: true });
-
       if (deadline !== undefined) {
         const remaining = deadline - Date.now();
         deadlineTimer = setTimeout(() => {
@@ -1877,7 +2019,8 @@ export class FrontActions {
           ? Math.max(1, serverWaitTimeoutMs + 5_000)
           : Math.max(1, this.src.answerTimeoutMs + 5_000);
 
-      // Physical HTTP send — zero re-entrancy points between preSendTimeCheck above and here.
+      // Physical HTTP send — zero re-entrancy points between finalPreSendFailure check above and here.
+      handedOff = true;
       this.src.http(
         {
           method: 'POST',
@@ -1937,7 +2080,12 @@ export class FrontActions {
 
           if (op === 'pause' || op === 'resume') {
             // This page's own accepted pause/resume interrupts any moving step/run_until without flashing a problem.
-            this.interruptMoving(activeEntry, `${op} of this page came before it arrived`, false);
+            this.interruptMoving(
+              activeEntry,
+              `${op} of this page came before it arrived`,
+              false,
+              parsedDecision.time_epoch,
+            );
             expectedEpoch = parsedDecision.time_epoch;
             for (const buffered of bufferedStates) {
               evaluateStateReport(buffered);
@@ -1984,6 +2132,7 @@ export class FrontActions {
           expectedEpoch = startEpoch! + 1;
           targetMs = parsedDecision.at_ms;
           targetNs = BigInt(targetMs) * 1_000_000n;
+          activeEntry.expectedEpoch = expectedEpoch;
           activeEntry.stage = 'moving';
 
           // Replay buffered WS state frames in arrival order, then wait on live WS state frames.
@@ -2070,18 +2219,33 @@ export class FrontActions {
     return false;
   }
 
-  private interruptMoving(keep: ActiveTimeOp | null, why: string, report = true): void {
+  private interruptMoving(
+    keep: ActiveTimeOp | null,
+    why: string,
+    report = true,
+    decisionEpoch?: number,
+  ): void {
     for (const entry of [...this.activeTimeOps]) {
-      if (entry !== keep && entry.stage === 'moving') {
-        entry.cancel(
-          new ActionError(
-            'interrupted',
-            `${entry.op} did not arrive: ${why}; read clock to see where the time is`,
-            'unknown',
-          ),
-          report,
-        );
+      if (entry === keep) {
+        if (decisionEpoch === undefined) break;
+        continue;
       }
+      if (entry.stage !== 'moving') continue;
+      if (
+        decisionEpoch !== undefined &&
+        entry.expectedEpoch !== undefined &&
+        decisionEpoch <= entry.expectedEpoch
+      ) {
+        continue;
+      }
+      entry.cancel(
+        new ActionError(
+          'interrupted',
+          `${entry.op} did not arrive: ${why}; read clock to see where the time is`,
+          'unknown',
+        ),
+        report,
+      );
     }
   }
 

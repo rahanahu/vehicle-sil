@@ -1,6 +1,7 @@
 import { connect } from './front';
 import { ActionError } from './front-types';
 import { HttpError, HttpTransport, fetchTransport } from './http';
+import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
   defaultRuntime,
@@ -1482,6 +1483,219 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       stopDone?.({ ok: false, error: new HttpError(500, 'late stop error', null) });
       expect(front2.low.run.error.get()).toBeNull();
       expect(front2.low.run.stopping.get()).toBeNull();
+    });
+
+    describe('external review Finding 1: fix stop/forceStop target before waitForSync on reconnect', () => {
+      async function setupReconnectingRun(options: { stopRequested?: boolean } = {}) {
+        const fake = new FakeWebSockets();
+        const http = new FakeHttp();
+        let stopSends = 0;
+        const transport: HttpTransport = (req, done) => {
+          if (req.path === 'api/stop-session') stopSends += 1;
+          http.transport(req, done);
+        };
+        const connectP = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          http: transport,
+          socket: fake.factory,
+          answerTimeoutMs: 1000,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        http.expectOne('api/app').flush(harness.app());
+        const front = await connectP;
+        const oldSocket = fake.last();
+        oldSocket.open();
+        oldSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: summary(options.stopRequested ? { stop: 'requested' } : {}, '1'),
+            allowed: serverAllowed(1, startOk, ok),
+          }),
+        );
+        oldSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+        expect(front.status.get().link).toBe('online');
+        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
+
+        // Drop WS #1 and open reconnect WS #2 (before hello + synced -> link === 'connecting')
+        oldSocket.close(1006, 'drop');
+        await vi.advanceTimersByTimeAsync(500);
+        const newSocket = fake.last();
+        expect(newSocket).not.toBe(oldSocket);
+        newSocket.open();
+        expect(front.status.get().link).toBe('connecting');
+        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
+
+        return {
+          front,
+          http,
+          newSocket,
+          getStopSends: () => stopSends,
+        };
+      }
+
+      it('refuses untargeted stop() and forceStop() queued during reconnect connecting when server switches to Run B (x-2) with 0 sends', async () => {
+        const ctx = await setupReconnectingRun();
+        const stopP = ctx.front.run.stop().catch((e: unknown) => e);
+        const forceP = ctx.front.run.forceStop().catch((e: unknown) => e);
+        expect(ctx.getStopSends()).toBe(0);
+
+        ctx.newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: summary({}, '2'),
+            allowed: serverAllowed(1, startOk, ok),
+          }),
+        );
+        ctx.newSocket.send({ type: 'synced', stream_seq: 2, run_id: '2', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await stopP).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(await forceP).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.getStopSends()).toBe(0);
+        ctx.http.expectNone('api/stop-session');
+        ctx.front.close();
+      });
+
+      it('refuses untargeted forceStop() queued during reconnect connecting while Run A was stopping when server switches to Run B (x-2) with 0 sends', async () => {
+        const ctx = await setupReconnectingRun({ stopRequested: true });
+        expect(ctx.front.status.get().run).toBe('stopping');
+        const forceP = ctx.front.run.forceStop().catch((e: unknown) => e);
+        expect(ctx.getStopSends()).toBe(0);
+
+        ctx.newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: summary({ stop: 'requested' }, '2'),
+            allowed: serverAllowed(1, startOk, ok),
+          }),
+        );
+        ctx.newSocket.send({ type: 'synced', stream_seq: 2, run_id: '2', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await forceP).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.getStopSends()).toBe(0);
+        ctx.http.expectNone('api/stop-session');
+        ctx.front.close();
+      });
+
+      it('still sends 1 stop/forceStop targeting Run A when reconnect returns to the same Run A (x-1)', async () => {
+        const ctx1 = await setupReconnectingRun();
+        const stopP = ctx1.front.run.stop();
+        expect(ctx1.getStopSends()).toBe(0);
+
+        ctx1.newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: summary({}, '1'),
+            allowed: serverAllowed(1, startOk, ok),
+          }),
+        );
+        ctx1.newSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(ctx1.getStopSends()).toBe(1);
+        const req1 = ctx1.http.expectOne('api/stop-session');
+        expect(req1.request.body).toEqual({ force: false, instance: 'x', run_id: '1' });
+        req1.flush({ instance: 'x', run_id: '1' });
+        await expect(stopP).resolves.toBeUndefined();
+        ctx1.front.close();
+
+        const ctx2 = await setupReconnectingRun({ stopRequested: true });
+        const forceP = ctx2.front.run.forceStop();
+        expect(ctx2.getStopSends()).toBe(0);
+
+        ctx2.newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: summary({ stop: 'requested' }, '1'),
+            allowed: serverAllowed(1, startOk, ok),
+          }),
+        );
+        ctx2.newSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(ctx2.getStopSends()).toBe(1);
+        const req2 = ctx2.http.expectOne('api/stop-session');
+        expect(req2.request.body).toEqual({ force: true, instance: 'x', run_id: '1' });
+        req2.flush({ instance: 'x', run_id: '1' });
+        await expect(forceP).resolves.toBeUndefined();
+        ctx2.front.close();
+      });
+
+      it('refuses untargeted stop() and forceStop() with 0 sends when reconnect delivers hello(null)', async () => {
+        const ctx = await setupReconnectingRun();
+        const stopP = ctx.front.run.stop().catch((e: unknown) => e);
+        const forceP = ctx.front.run.forceStop().catch((e: unknown) => e);
+        expect(ctx.getStopSends()).toBe(0);
+
+        ctx.newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: null,
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+        );
+        ctx.newSocket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await stopP).toMatchObject({ outcome: 'refused' });
+        expect(await forceP).toMatchObject({ outcome: 'refused' });
+        expect(ctx.getStopSends()).toBe(0);
+        ctx.http.expectNone('api/stop-session');
+        ctx.front.close();
+      });
+
+      it('dedup safety: stop() #1 on Run A and stop() #2 after hello(Run B) before synced do not share promises (#1 refused, #2 stops Run B)', async () => {
+        const ctx = await setupReconnectingRun();
+        const stop1 = ctx.front.run.stop().catch((e: unknown) => e);
+        const force1 = ctx.front.run.forceStop().catch((e: unknown) => e);
+        expect(ctx.getStopSends()).toBe(0);
+
+        // Reconnect delivers hello(Run B) BEFORE synced -> link is still 'connecting', target is now Run B
+        ctx.newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: summary({}, '2'),
+            allowed: serverAllowed(1, startOk, ok),
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(100);
+        expect(ctx.front.status.get().link).toBe('connecting');
+        expect(ctx.front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '2' });
+
+        // Caller now clicks stop() / forceStop() for Run B before synced completes
+        const stop2 = ctx.front.run.stop();
+        const force2 = ctx.front.run.forceStop();
+        expect(ctx.getStopSends()).toBe(0);
+
+        // Now synced arrives
+        ctx.newSocket.send({ type: 'synced', stream_seq: 2, run_id: '2', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await stop1).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(await force1).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.getStopSends()).toBe(2);
+        const reqs = ctx.http.requests.filter((r) => r.request.path === 'api/stop-session');
+        expect(reqs).toHaveLength(2);
+        expect(reqs[0].request.body).toEqual({ force: false, instance: 'x', run_id: '2' });
+        expect(reqs[1].request.body).toEqual({ force: true, instance: 'x', run_id: '2' });
+        reqs[0].flush({ instance: 'x', run_id: '2' });
+        reqs[1].flush({ instance: 'x', run_id: '2' });
+        await expect(stop2).resolves.toBeUndefined();
+        await expect(force2).resolves.toBeUndefined();
+        ctx.front.close();
+      });
     });
   });
 });

@@ -135,11 +135,17 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
     const abort = new AbortController();
     let timedOut = false;
     let callerAborted = false;
+    let timer: ReturnType<typeof setTimeout> | undefined = undefined;
     const finish = (outcome: HttpOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      request.signal?.removeEventListener('abort', onAbort);
+      timer = undefined;
+      try {
+        request.signal?.removeEventListener('abort', onAbort);
+      } catch {
+        // Ignore removeEventListener errors during cleanup.
+      }
       done(outcome);
     };
     const fail = (error: unknown) =>
@@ -160,7 +166,19 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
       fail(null);
     };
     request.signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
+    if (settled || request.signal?.aborted) {
+      if (!settled) {
+        onAbort();
+      } else {
+        try {
+          request.signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+      }
+      return;
+    }
+    timer = setTimeout(() => {
       timedOut = true;
       try {
         abort.abort();
@@ -204,7 +222,11 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
       }, fail)
       .finally(() => {
         clearTimeout(timer);
-        request.signal?.removeEventListener('abort', onAbort);
+        try {
+          request.signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
       });
   };
 }

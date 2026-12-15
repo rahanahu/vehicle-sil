@@ -121,4 +121,99 @@ describe('fetchTransport unresponsive fetch hardening', () => {
       error: expect.objectContaining({ status: 0, timedOut: true }),
     });
   });
+
+  it('Finding 3: structural AbortSignal Case B1 and B2 emit 0 fetch calls, avoid TDZ ReferenceError, and clean up listeners/timers', () => {
+    vi.useFakeTimers();
+
+    // Case B1: addEventListener aborts backing controller before registering
+    let fetchCallsB1 = 0;
+    const transportB1 = fetchTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      fetch: (() => {
+        fetchCallsB1 += 1;
+        return new Promise<Response>(() => undefined);
+      }) as typeof fetch,
+    });
+    const backing = new AbortController();
+    let activeB1 = 0;
+    const setB1 = new Set<EventListenerOrEventListenerObject>();
+    const sigB1 = {
+      get aborted() {
+        return backing.signal.aborted;
+      },
+      get reason() {
+        return backing.signal.reason;
+      },
+      addEventListener: (
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        opts?: AddEventListenerOptions,
+      ) => {
+        backing.abort();
+        setB1.add(listener);
+        activeB1 += 1;
+        backing.signal.addEventListener(type, listener, opts);
+      },
+      removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => {
+        if (setB1.delete(listener)) activeB1 -= 1;
+        backing.signal.removeEventListener(type, listener);
+      },
+    } as unknown as AbortSignal;
+
+    const outcomesB1: HttpOutcome[] = [];
+    transportB1({ method: 'GET', path: 'api/app', signal: sigB1, timeoutMs: 250 }, (o) =>
+      outcomesB1.push(o),
+    );
+    expect(fetchCallsB1).toBe(0);
+    expect(activeB1).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(outcomesB1).toHaveLength(1);
+    expect(outcomesB1[0]).toMatchObject({
+      ok: false,
+      error: expect.objectContaining({ status: 0, statusText: 'aborted', timedOut: false }),
+    });
+
+    // Case B2: addEventListener sets aborted=true and invokes onAbort synchronously (no TDZ ReferenceError!)
+    let fetchCallsB2 = 0;
+    const transportB2 = fetchTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      fetch: (() => {
+        fetchCallsB2 += 1;
+        return new Promise<Response>(() => undefined);
+      }) as typeof fetch,
+    });
+    let abortedB2 = false;
+    let activeB2 = 0;
+    const setB2 = new Set<() => void>();
+    const sigB2 = {
+      get aborted() {
+        return abortedB2;
+      },
+      reason: undefined,
+      addEventListener: (_type: string, listener: () => void) => {
+        abortedB2 = true;
+        setB2.add(listener);
+        activeB2 += 1;
+        listener();
+      },
+      removeEventListener: (_type: string, listener: () => void) => {
+        if (setB2.delete(listener)) activeB2 -= 1;
+      },
+    } as unknown as AbortSignal;
+
+    const outcomesB2: HttpOutcome[] = [];
+    expect(() =>
+      transportB2({ method: 'GET', path: 'api/app', signal: sigB2, timeoutMs: 250 }, (o) =>
+        outcomesB2.push(o),
+      ),
+    ).not.toThrow();
+    expect(fetchCallsB2).toBe(0);
+    expect(activeB2).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(outcomesB2).toHaveLength(1);
+    expect(outcomesB2[0]).toMatchObject({
+      ok: false,
+      error: expect.objectContaining({ status: 0, statusText: 'aborted', timedOut: false }),
+    });
+  });
 });

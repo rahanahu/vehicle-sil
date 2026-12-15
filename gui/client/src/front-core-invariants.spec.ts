@@ -1382,4 +1382,288 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       });
     });
   });
+
+  describe('7. External review Finding 3: structural AbortSignalLike pre-send re-entrancy', () => {
+    type TimeOpKind = 'step' | 'run_until' | 'pause' | 'resume' | 'speed';
+
+    function invokeTimeOp(
+      front: Awaited<ReturnType<typeof connect>>,
+      kind: TimeOpKind,
+      signal: AbortSignal,
+    ): Promise<unknown> {
+      switch (kind) {
+        case 'step':
+          return front.time.step(10, { signal });
+        case 'run_until':
+          return front.time.runUntil(600, { signal });
+        case 'pause':
+          return front.time.pause({ signal });
+        case 'resume':
+          return front.time.resume({ signal });
+        case 'speed':
+          return front.time.setSpeed(2, { signal });
+      }
+    }
+
+    async function setupPausedSpiedFront() {
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      let timeSends = 0;
+      let checkSends = 0;
+      const transport: HttpTransport = (req, done) => {
+        if (req.path === 'api/time') timeSends += 1;
+        if (req.path === 'api/check') checkSends += 1;
+        http.transport(req, done);
+      };
+      const connectP = connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: transport,
+        socket: fake.factory,
+        answerTimeoutMs: ANSWER_MS,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      http.expectOne('api/app').flush(app());
+      const front = await connectP;
+      const socket = fake.last();
+      socket.open();
+      track({
+        front,
+        http,
+        socket,
+        deliver: async (...messages) => {
+          for (const m of messages) socket.send(m);
+          await vi.advanceTimersByTimeAsync(BATCH_MS);
+        },
+        timeBody: () => http.expectOne('api/time').request.body as { command: string; id: number },
+        turn: async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        },
+      });
+      socket.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({ launcher_state: pausedAt(1, 500, 1) }, '1'),
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+      );
+      socket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+      return {
+        front,
+        http,
+        socket,
+        getTimeSends: () => timeSends,
+        getCheckSends: () => checkSends,
+      };
+    }
+
+    const ALL_TIME_OPS: readonly TimeOpKind[] = ['step', 'run_until', 'pause', 'resume', 'speed'];
+
+    it.each(ALL_TIME_OPS)(
+      'Case A (%s): addEventListener calling front.close() emits 0 HTTP sends, rejects closed/refused, and leaks 0 timers/listeners/busy',
+      async (kind) => {
+        const ctx = await setupPausedSpiedFront();
+        const timersBefore = vi.getTimerCount();
+        let activeListeners = 0;
+        const listeners = new Set<() => void>();
+        const signal = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: (_type: string, listener: () => void) => {
+            listeners.add(listener);
+            activeListeners += 1;
+            ctx.front.close();
+          },
+          removeEventListener: (_type: string, listener: () => void) => {
+            if (listeners.delete(listener)) activeListeners -= 1;
+          },
+        } as unknown as AbortSignal;
+
+        await expect(invokeTimeOp(ctx.front, kind, signal)).rejects.toMatchObject({
+          code: 'closed',
+          outcome: 'refused',
+        });
+        expect(ctx.getTimeSends()).toBe(0);
+        expect(activeListeners).toBe(0);
+        expect(vi.getTimerCount()).toBeLessThanOrEqual(timersBefore);
+        expect(ctx.front.controls.get()[kind].reason?.code).not.toBe('busy');
+      },
+    );
+
+    it.each(ALL_TIME_OPS)(
+      'Case B1 (%s): addEventListener aborting backing signal before registering emits 0 HTTP sends, rejects aborted/refused, and leaks 0 timers/listeners/busy',
+      async (kind) => {
+        const ctx = await setupPausedSpiedFront();
+        const timersBefore = vi.getTimerCount();
+        const backing = new AbortController();
+        let activeListeners = 0;
+        const listeners = new Set<EventListenerOrEventListenerObject>();
+        const signal = {
+          get aborted() {
+            return backing.signal.aborted;
+          },
+          get reason() {
+            return backing.signal.reason;
+          },
+          addEventListener: (
+            type: string,
+            listener: EventListenerOrEventListenerObject,
+            opts?: AddEventListenerOptions,
+          ) => {
+            backing.abort(new DOMException('aborted in addEventListener', 'AbortError'));
+            listeners.add(listener);
+            activeListeners += 1;
+            backing.signal.addEventListener(type, listener, opts);
+          },
+          removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => {
+            if (listeners.delete(listener)) activeListeners -= 1;
+            backing.signal.removeEventListener(type, listener);
+          },
+        } as unknown as AbortSignal;
+
+        await expect(invokeTimeOp(ctx.front, kind, signal)).rejects.toMatchObject({
+          code: 'aborted',
+          outcome: 'refused',
+        });
+        expect(ctx.getTimeSends()).toBe(0);
+        expect(activeListeners).toBe(0);
+        expect(vi.getTimerCount()).toBe(timersBefore);
+        expect(ctx.front.controls.get()[kind].reason?.code).not.toBe('busy');
+      },
+    );
+
+    it.each(ALL_TIME_OPS)(
+      'Case B2 (%s): addEventListener setting aborted=true and firing onAbort synchronously emits 0 HTTP sends, rejects aborted/refused once, and leaks 0 timers/listeners/busy',
+      async (kind) => {
+        const ctx = await setupPausedSpiedFront();
+        const timersBefore = vi.getTimerCount();
+        let aborted = false;
+        let activeListeners = 0;
+        const listeners = new Set<() => void>();
+        const signal = {
+          get aborted() {
+            return aborted;
+          },
+          reason: undefined,
+          addEventListener: (_type: string, listener: () => void) => {
+            aborted = true;
+            listeners.add(listener);
+            activeListeners += 1;
+            listener();
+          },
+          removeEventListener: (_type: string, listener: () => void) => {
+            if (listeners.delete(listener)) activeListeners -= 1;
+          },
+        } as unknown as AbortSignal;
+
+        let settleCount = 0;
+        let caught: unknown;
+        await invokeTimeOp(ctx.front, kind, signal).then(
+          () => {
+            settleCount += 1;
+          },
+          (err: unknown) => {
+            settleCount += 1;
+            caught = err;
+          },
+        );
+        expect(settleCount).toBe(1);
+        expect(caught).toMatchObject({ code: 'aborted', outcome: 'refused' });
+        expect(ctx.getTimeSends()).toBe(0);
+        expect(activeListeners).toBe(0);
+        expect(vi.getTimerCount()).toBe(timersBefore);
+        expect(ctx.front.controls.get()[kind].reason?.code).not.toBe('busy');
+      },
+    );
+
+    it.each(ALL_TIME_OPS)(
+      'Case C (%s): throwing addEventListener emits 0 HTTP sends, cleans busy/activeTimeOps/timers, and allows subsequent step() to succeed',
+      async (kind) => {
+        const ctx = await setupPausedSpiedFront();
+        const timersBefore = vi.getTimerCount();
+        const boom = new Error('signal addEventListener failed');
+        const signal = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: () => {
+            throw boom;
+          },
+          removeEventListener: () => undefined,
+        } as unknown as AbortSignal;
+
+        await expect(invokeTimeOp(ctx.front, kind, signal)).rejects.toBe(boom);
+        expect(ctx.getTimeSends()).toBe(0);
+        expect(vi.getTimerCount()).toBe(timersBefore);
+        expect(ctx.front.controls.get()[kind].reason?.code).not.toBe('busy');
+
+        // Subsequent step(10) must succeed cleanly!
+        const nextStep = ctx.front.time.step(10);
+        expect(ctx.getTimeSends()).toBe(1);
+        ctx.http
+          .expectOne('api/time')
+          .flush(decisionAck('step', { ms: 10, at_ms: 510, time_epoch: 2 }));
+        ctx.socket.send({
+          type: 'event',
+          run_id: '1',
+          stream_seq: 10,
+          event: pausedAt(2, 510, 2),
+        });
+        const win = await nextStep;
+        expect(win).toMatchObject({ from_ms: 500, to_ms: 510 });
+      },
+    );
+
+    it('adjacent check(): Case A (addEventListener calls front.close()) cleans up listener with 0 sends; removeEventListener calling front.close() rejects closed/refused with 0 sends', async () => {
+      // 1) Case A in check(): addEventListener calls front.close() -> 0 sends, 0 leaked listeners
+      const ctx1 = await setupPausedSpiedFront();
+      let active1 = 0;
+      const set1 = new Set<() => void>();
+      const sig1 = {
+        aborted: false,
+        reason: undefined,
+        addEventListener: (_type: string, listener: () => void) => {
+          set1.add(listener);
+          active1 += 1;
+          ctx1.front.close();
+        },
+        removeEventListener: (_type: string, listener: () => void) => {
+          if (set1.delete(listener)) active1 -= 1;
+        },
+      } as unknown as AbortSignal;
+
+      await expect(ctx1.front.check({}, { file: 'sim.yaml', signal: sig1 })).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'refused',
+      });
+      expect(ctx1.getCheckSends()).toBe(0);
+      expect(active1).toBe(0);
+
+      // 2) removeEventListener in startSend() calls front.close() -> 0 sends, closed/refused
+      const ctx2 = await setupPausedSpiedFront();
+      let active2 = 0;
+      const set2 = new Set<() => void>();
+      const sig2 = {
+        aborted: false,
+        reason: undefined,
+        addEventListener: (_type: string, listener: () => void) => {
+          set2.add(listener);
+          active2 += 1;
+        },
+        removeEventListener: (_type: string, listener: () => void) => {
+          if (set2.delete(listener)) active2 -= 1;
+          ctx2.front.close();
+        },
+      } as unknown as AbortSignal;
+
+      await expect(ctx2.front.check({}, { file: 'sim.yaml', signal: sig2 })).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'refused',
+      });
+      expect(ctx2.getCheckSends()).toBe(0);
+      expect(active2).toBe(0);
+    });
+  });
 });

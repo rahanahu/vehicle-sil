@@ -532,6 +532,185 @@ describe('the front door: time operations (Candidate 1)', () => {
       rig.front.close();
       expect(await pause).toMatchObject({ code: 'closed', outcome: 'unknown' });
     });
+
+    describe('external review Finding 2: causal/epoch guard in interruptMoving()', () => {
+      it('delayed older pause HTTP (epoch 2) does not interrupt a newer moving step (epoch 3); both succeed', async () => {
+        const rig = await running(
+          stateEvent(1, { paused: false, paused_at_ns: null, time_epoch: 1 }),
+        );
+        const pauseP = rig.front.time.pause();
+        const pauseReq = rig.http.expectOne('api/time');
+
+        // WS delivers paused=true at 500ms, epoch 2 BEFORE pause HTTP returns
+        await rig.deliver(event(pausedAt(2, 500, 2)));
+
+        // Caller starts step(10) at epoch 2 -> HTTP returns first (epoch 3, at_ms 510)
+        const stepP = rig.front.time.step(10);
+        const stepReq = rig.http.expectOne('api/time');
+        expect(stepReq.request.body).toMatchObject({ command: 'step', ms: 10, if_time_epoch: 2 });
+        stepReq.flush(decisionAck('step', { ms: 10, at_ms: 510, time_epoch: 3 }));
+        await rig.turn();
+
+        // WS moving frame at epoch 3
+        await rig.deliver(
+          event(stateEvent(3, { paused: false, paused_at_ns: null, time_epoch: 3 })),
+        );
+
+        // Now older pause HTTP arrives (accepted, epoch 2) -> must NOT interrupt moving step (epoch 3)!
+        pauseReq.flush(decisionAck('pause', { time_epoch: 2 }));
+        await expect(pauseP).resolves.toBeUndefined();
+
+        // WS settled stop at 510ms, holding=false, epoch 3 -> step resolves with StepWindow 500 -> 510
+        await rig.deliver(event(pausedAt(4, 510, 3, { holding: false })));
+        await expect(stepP).resolves.toEqual({
+          from_ms: 500,
+          to_ms: 510,
+          delta_ms: 10,
+          from_ns: 500_000_000n,
+          to_ns: 510_000_000n,
+          initial_hold: false,
+        });
+      });
+
+      it('delayed older pause HTTP (epoch 2) does not interrupt a newer moving runUntil (epoch 3); both succeed', async () => {
+        const rig = await running(
+          stateEvent(1, { paused: false, paused_at_ns: null, time_epoch: 1 }),
+        );
+        const pauseP = rig.front.time.pause();
+        const pauseReq = rig.http.expectOne('api/time');
+
+        await rig.deliver(event(pausedAt(2, 500, 2)));
+
+        const runUntilP = rig.front.time.runUntil(600);
+        const runUntilReq = rig.http.expectOne('api/time');
+        runUntilReq.flush(decisionAck('run_until', { at_ms: 600, time_epoch: 3 }));
+        await rig.turn();
+
+        await rig.deliver(
+          event(stateEvent(3, { paused: false, paused_at_ns: null, time_epoch: 3 })),
+        );
+
+        pauseReq.flush(decisionAck('pause', { time_epoch: 2 }));
+        await expect(pauseP).resolves.toBeUndefined();
+
+        await rig.deliver(event(pausedAt(4, 600, 3, { holding: false })));
+        await expect(runUntilP).resolves.toEqual({
+          from_ms: 500,
+          to_ms: 600,
+          delta_ms: 100,
+          from_ns: 500_000_000n,
+          to_ns: 600_000_000n,
+          initial_hold: false,
+        });
+      });
+
+      it('delayed older resume HTTP (epoch 2) does not interrupt a newer moving step (epoch 4); both succeed', async () => {
+        const rig = await running(pausedAt(1, 500, 1));
+        const resumeP = rig.front.time.resume();
+        const resumeReq = rig.http.expectOne('api/time');
+
+        // WS delivers resumed (epoch 2), then later paused again at 500ms (epoch 3)
+        await rig.deliver(
+          event(stateEvent(2, { paused: false, paused_at_ns: null, time_epoch: 2 })),
+        );
+        await rig.deliver(event(pausedAt(3, 500, 3)));
+
+        // Caller starts step(10) from epoch 3 -> accepted at epoch 4
+        const stepP = rig.front.time.step(10);
+        const stepReq = rig.http.expectOne('api/time');
+        stepReq.flush(decisionAck('step', { ms: 10, at_ms: 510, time_epoch: 4 }));
+        await rig.turn();
+
+        await rig.deliver(
+          event(stateEvent(4, { paused: false, paused_at_ns: null, time_epoch: 4 })),
+        );
+
+        // Old resume HTTP arrives (epoch 2 <= 4) -> must NOT interrupt moving step (epoch 4)!
+        resumeReq.flush(decisionAck('resume', { time_epoch: 2 }));
+        await expect(resumeP).resolves.toBeUndefined();
+
+        await rig.deliver(event(pausedAt(5, 510, 4, { holding: false })));
+        await expect(stepP).resolves.toEqual({
+          from_ms: 500,
+          to_ms: 510,
+          delta_ms: 10,
+          from_ns: 500_000_000n,
+          to_ns: 510_000_000n,
+          initial_hold: false,
+        });
+      });
+
+      it('delayed older pause HTTP with omitted time_epoch does not interrupt a newer step created after it', async () => {
+        const rig = await running(
+          stateEvent(1, { paused: false, paused_at_ns: null, time_epoch: 1 }),
+        );
+        const pauseP = rig.front.time.pause();
+        const pauseReq = rig.http.expectOne('api/time');
+
+        await rig.deliver(event(pausedAt(2, 500, 2)));
+
+        const stepP = rig.front.time.step(10);
+        const stepReq = rig.http.expectOne('api/time');
+        stepReq.flush(decisionAck('step', { ms: 10, at_ms: 510, time_epoch: 3 }));
+        await rig.turn();
+
+        await rig.deliver(
+          event(stateEvent(3, { paused: false, paused_at_ns: null, time_epoch: 3 })),
+        );
+
+        // Old pause decision omits time_epoch -> insertion order ensures it never interrupts newer step
+        pauseReq.flush(decisionAck('pause'));
+        await expect(pauseP).resolves.toBeUndefined();
+
+        await rig.deliver(event(pausedAt(4, 510, 3, { holding: false })));
+        await expect(stepP).resolves.toEqual({
+          from_ms: 500,
+          to_ms: 510,
+          delta_ms: 10,
+          from_ns: 500_000_000n,
+          to_ns: 510_000_000n,
+          initial_hold: false,
+        });
+      });
+
+      it('genuine later pause (epoch 4 > 3) still interrupts moving step (HTTP-first with status.problem === null, and WS-first)', async () => {
+        // 1) HTTP-first: pause(epoch 4) interrupts moving step(epoch 3) without flashing status.problem
+        const rig1 = await running(pausedAt(2, 500, 2));
+        const step1 = rig1.front.time.step(100).catch((e: unknown) => e);
+        rig1.http
+          .expectOne('api/time')
+          .flush(decisionAck('step', { ms: 100, at_ms: 600, time_epoch: 3 }));
+        await rig1.deliver(
+          event(stateEvent(3, { paused: false, paused_at_ns: null, time_epoch: 3 })),
+        );
+
+        const pause1 = rig1.front.time.pause();
+        rig1.http.expectOne('api/time').flush(decisionAck('pause', { time_epoch: 4 }));
+        expect(await step1).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
+        expect(rig1.front.status.get().problem).toBeNull();
+        await rig1.deliver(event(pausedAt(4, 550, 4)));
+        await expect(pause1).resolves.toBeUndefined();
+        expect(rig1.front.status.get().problem).toBeNull();
+
+        // 2) WS-first: WS epoch 4 arrives before pause HTTP -> step interrupted, then pause resolves
+        const rig2 = await running(pausedAt(2, 500, 2));
+        const step2 = rig2.front.time.step(100).catch((e: unknown) => e);
+        rig2.http
+          .expectOne('api/time')
+          .flush(decisionAck('step', { ms: 100, at_ms: 600, time_epoch: 3 }));
+        await rig2.deliver(
+          event(stateEvent(3, { paused: false, paused_at_ns: null, time_epoch: 3 })),
+        );
+
+        const pause2 = rig2.front.time.pause();
+        const pause2Req = rig2.http.expectOne('api/time');
+        await rig2.deliver(event(pausedAt(4, 550, 4)));
+        expect(await step2).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
+
+        pause2Req.flush(decisionAck('pause', { time_epoch: 4 }));
+        await expect(pause2).resolves.toBeUndefined();
+      });
+    });
   });
 
   describe('Front.clock.sim_ms alignment with values.sim_ms', () => {

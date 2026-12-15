@@ -319,4 +319,77 @@ describe('CanConcurrencyGate', () => {
     await pLatestErr;
     expect(ctrl.state().latestError).toBe('boom');
   });
+
+  it('Finding 3: structural AbortSignal Case B1 and B2 in addEventListener emit 0 fn calls, keep activeCount === 0, and clean up listeners', async () => {
+    const gate = createCanConcurrencyGate(2);
+
+    // Case B1: addEventListener aborts backing controller before registering listener
+    const backing = new AbortController();
+    let activeB1 = 0;
+    const setB1 = new Set<EventListenerOrEventListenerObject>();
+    const sigB1 = {
+      get aborted() {
+        return backing.signal.aborted;
+      },
+      get reason() {
+        return backing.signal.reason;
+      },
+      addEventListener: (
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        opts?: AddEventListenerOptions,
+      ) => {
+        backing.abort(new DOMException('aborted in addEventListener', 'AbortError'));
+        setB1.add(listener);
+        activeB1 += 1;
+        backing.signal.addEventListener(type, listener, opts);
+      },
+      removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => {
+        if (setB1.delete(listener)) activeB1 -= 1;
+        backing.signal.removeEventListener(type, listener);
+      },
+    } as unknown as AbortSignal;
+
+    let fnCallsB1 = 0;
+    await expect(
+      gate.run(async () => {
+        fnCallsB1 += 1;
+        return 'never';
+      }, sigB1),
+    ).rejects.toThrow();
+    expect(fnCallsB1).toBe(0);
+    expect(gate.activeCount).toBe(0);
+    expect(activeB1).toBe(0);
+
+    // Case B2: addEventListener sets aborted=true and invokes listener synchronously
+    let abortedB2 = false;
+    let activeB2 = 0;
+    const setB2 = new Set<() => void>();
+    const sigB2 = {
+      get aborted() {
+        return abortedB2;
+      },
+      reason: new DOMException('sync abort', 'AbortError'),
+      addEventListener: (_type: string, listener: () => void) => {
+        abortedB2 = true;
+        setB2.add(listener);
+        activeB2 += 1;
+        listener();
+      },
+      removeEventListener: (_type: string, listener: () => void) => {
+        if (setB2.delete(listener)) activeB2 -= 1;
+      },
+    } as unknown as AbortSignal;
+
+    let fnCallsB2 = 0;
+    await expect(
+      gate.run(async () => {
+        fnCallsB2 += 1;
+        return 'never';
+      }, sigB2),
+    ).rejects.toThrow();
+    expect(fnCallsB2).toBe(0);
+    expect(gate.activeCount).toBe(0);
+    expect(activeB2).toBe(0);
+  });
 });

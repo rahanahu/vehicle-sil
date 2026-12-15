@@ -116,7 +116,11 @@ export function createCanConcurrencyGate(
 
         const cleanup = () => {
           removeEntry();
-          callerSignal?.removeEventListener('abort', onCallerAbort);
+          try {
+            callerSignal?.removeEventListener('abort', onCallerAbort);
+          } catch {
+            // Ignore removeEventListener errors during cleanup.
+          }
           internalAc.signal.removeEventListener('abort', onInternalAbort);
         };
 
@@ -152,6 +156,12 @@ export function createCanConcurrencyGate(
         };
 
         callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+        if (settled || entry.callerAborted || callerSignal?.aborted) {
+          entry.callerAborted = true;
+          combinedAc.abort(callerSignal?.reason);
+          settleOnAbort();
+          return;
+        }
         internalAc.signal.addEventListener('abort', onInternalAbort, { once: true });
         inFlight.push(entry);
 
