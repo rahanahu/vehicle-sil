@@ -121,6 +121,16 @@ regardless of cost or rarity. Track material gaps and open contract questions
 alongside blockers. While any such gap or question remains, use `INCOMPLETE`
 once there are no blockers, even if the report says `APPROVE`.
 
+Before dispatching a fix, distinguish a disputed observation from a disputed
+classification. If the observation stands, keep the reproducer and result.
+Reclassify a blocker as a note only when specific requirements or scope
+evidence establish that the outcome is permitted or outside the task and
+no applicable guarantee is broken. Cite that evidence and the impact in the
+handoff. Silence in the docs or a passing happy path is insufficient.
+The execution rule above still applies to every disputed runnable premise,
+including reachability and downstream effects. For example, a mock may
+inject an order the server cannot emit but a supported adapter can.
+
 Within the authorized scope, the Coordinator makes technical decisions without
 asking the owner to choose between valid implementations or sign off on routine
 findings. Use the requirements, documented contracts and evidence. Summarize
