@@ -141,17 +141,16 @@ export function bindRangeControl(
 
   const syncDomFromView = (view: VariableView): void => {
     if (unbound) return;
+    input.disabled = !view.can_write;
+    // Never overwrite input.min/max/step/value while a pointer/key gesture or pending trailing
+    // `change` window is active: mutating min/max/step runs HTML <input type="range"> value
+    // sanitization (§4.10.5.1.13) and clamps input.value mid-drag. Once unlocked, write
+    // min/max/step before value so values outside [0, 100] or fractional steps restore intact.
+    if (isDomValueLocked()) return;
     input.min = view.min !== null ? String(view.min) : '';
     input.max = view.max !== null ? String(view.max) : '';
     input.step = view.step !== null ? String(view.step) : '';
-    input.disabled = !view.can_write;
-    // Never overwrite input.value while a pointer/key gesture or pending trailing `change` window
-    // is active — even if `!view.can_write` toggles transiently during a Run switch.
-    if (
-      !isDomValueLocked() &&
-      typeof view.display_value === 'number' &&
-      Number.isFinite(view.display_value)
-    ) {
+    if (typeof view.display_value === 'number' && Number.isFinite(view.display_value)) {
       input.value = String(view.display_value);
     }
   };

@@ -60,18 +60,119 @@ class FakeEventTarget {
   }
 }
 
+function parseHtmlFloat(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function countFractionDigits(raw: string): number {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '') return 0;
+  if (trimmed.includes('e')) {
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return 0;
+    const expanded = parsed.toString();
+    const expDot = expanded.indexOf('.');
+    return expDot === -1 ? 0 : Math.min(12, expanded.length - expDot - 1);
+  }
+  const dot = trimmed.indexOf('.');
+  return dot === -1 ? 0 : Math.min(12, trimmed.length - dot - 1);
+}
+
+/**
+ * HTML Living Standard §4.10.5.1.13 ("Range state (`type=range`)") value sanitization algorithm:
+ * defaults `min = 0`, `max = 100`, `step = 1` when `''` (or invalid), clamps to `[min, max]`,
+ * and snaps to `min + round((v - min) / step) * step` unless `step` is ASCII case-insensitive `'any'`.
+ */
+function sanitizeHtmlRangeValue(
+  rawValue: string,
+  rawMin: string,
+  rawMax: string,
+  rawStep: string,
+): string {
+  const min = parseHtmlFloat(rawMin) ?? 0;
+  const parsedMax = parseHtmlFloat(rawMax) ?? 100;
+  const max = parsedMax < min ? min : parsedMax;
+
+  let v = parseHtmlFloat(rawValue);
+  if (v === null) {
+    v = min + (max - min) / 2;
+  }
+  if (v < min) v = min;
+  else if (v > max) v = max;
+
+  if (rawStep.trim().toLowerCase() !== 'any') {
+    const parsedStep = parseHtmlFloat(rawStep);
+    const validStep = parsedStep !== null && parsedStep > 0;
+    const step = validStep ? parsedStep : 1;
+    const decimals = Math.max(
+      countFractionDigits(rawMin),
+      countFractionDigits(validStep ? rawStep : '1'),
+    );
+    const roundDecimal = (n: number): number => (decimals > 0 ? Number(n.toFixed(decimals)) : n);
+
+    let candidate = roundDecimal(min + Math.round((v - min) / step) * step);
+    if (candidate > max) {
+      candidate = roundDecimal(min + Math.floor((max - min) / step) * step);
+    }
+    if (candidate < min) {
+      candidate = min;
+    }
+    v = candidate;
+  }
+
+  return Object.is(v, -0) ? '0' : String(v);
+}
+
 class FakeRangeInput extends FakeEventTarget implements RangeInputLike {
-  value = '0';
-  min = '';
-  max = '';
-  step = '';
+  #value = '0';
+  #min = '';
+  #max = '';
+  #step = '';
   disabled = false;
   readonly defaultView = new FakeEventTarget();
   readonly ownerDocument = { defaultView: this.defaultView };
   readonly capturedPointers: number[] = [];
 
+  get value(): string {
+    return this.#value;
+  }
+
+  set value(next: string) {
+    this.#value = sanitizeHtmlRangeValue(String(next), this.#min, this.#max, this.#step);
+  }
+
+  get min(): string {
+    return this.#min;
+  }
+
+  set min(next: string) {
+    this.#min = String(next);
+    this.#value = sanitizeHtmlRangeValue(this.#value, this.#min, this.#max, this.#step);
+  }
+
+  get max(): string {
+    return this.#max;
+  }
+
+  set max(next: string) {
+    this.#max = String(next);
+    this.#value = sanitizeHtmlRangeValue(this.#value, this.#min, this.#max, this.#step);
+  }
+
+  get step(): string {
+    return this.#step;
+  }
+
+  set step(next: string) {
+    this.#step = String(next);
+    this.#value = sanitizeHtmlRangeValue(this.#value, this.#min, this.#max, this.#step);
+  }
+
   get valueAsNumber(): number {
-    return this.value === '' ? Number.NaN : Number(this.value);
+    return this.#value === '' ? Number.NaN : Number(this.#value);
   }
 
   setPointerCapture(pointerId: number): void {
@@ -1007,6 +1108,352 @@ describe('PR3c contract reproducers and regressions', () => {
       });
       expect(op?.done).toBe(false);
       expect(op?.peers['Engine']?.late).toBe(false);
+    });
+  });
+
+  describe('PR3c Fix Round 2 regressions (C3C-R2-B1)', () => {
+    function makeVehicleRangeVarsMsg(runId: string, rpmMax = 5000) {
+      return {
+        type: 'variables',
+        run_id: runId,
+        variables: makeVariablesSummary([
+          {
+            name: 'Engine',
+            connected: true,
+            variables: [
+              makeVarDef('rpm', { unit: 'rpm', min: 0, max: rpmMax, step: 1 }),
+              makeVarDef('temp', { unit: 'degC', min: -40, max: 120, step: 1 }),
+              makeVarDef('pedal', { unit: 'ratio', min: 0, max: 1, step: 0.01 }),
+            ],
+          },
+        ]),
+      };
+    }
+
+    const midDragRunSwitchCases: readonly {
+      name: string;
+      varName: 'rpm' | 'temp' | 'pedal';
+      ref: string;
+      commitOn: 'input' | 'change';
+      gesture: 'pointer' | 'keyboard';
+      runARpmMax: number;
+      runBRpmMax: number;
+      initialA: number;
+      dragA: number;
+      confirmedB: number;
+      followUpB: number;
+      expectedMinB: string;
+      expectedMaxB: string;
+      expectedStepB: string;
+    }[] = [
+      {
+        name: 'Engine.rpm (0..5000 -> 0..4000, drag 3000, pointer, commitOn:input)',
+        varName: 'rpm',
+        ref: 'Engine.rpm',
+        commitOn: 'input',
+        gesture: 'pointer',
+        runARpmMax: 5000,
+        runBRpmMax: 4000,
+        initialA: 1200,
+        dragA: 3000,
+        confirmedB: 2500,
+        followUpB: 3200,
+        expectedMinB: '0',
+        expectedMaxB: '4000',
+        expectedStepB: '1',
+      },
+      {
+        name: 'Engine.rpm (0..5000 -> 0..2000, drag 3000, keyboard, commitOn:change)',
+        varName: 'rpm',
+        ref: 'Engine.rpm',
+        commitOn: 'change',
+        gesture: 'keyboard',
+        runARpmMax: 5000,
+        runBRpmMax: 2000,
+        initialA: 1200,
+        dragA: 3000,
+        confirmedB: 1500,
+        followUpB: 1800,
+        expectedMinB: '0',
+        expectedMaxB: '2000',
+        expectedStepB: '1',
+      },
+      {
+        name: 'Engine.temp (-40..120, drag -20, pointer, commitOn:input)',
+        varName: 'temp',
+        ref: 'Engine.temp',
+        commitOn: 'input',
+        gesture: 'pointer',
+        runARpmMax: 5000,
+        runBRpmMax: 4000,
+        initialA: 20,
+        dragA: -20,
+        confirmedB: -15,
+        followUpB: -10,
+        expectedMinB: '-40',
+        expectedMaxB: '120',
+        expectedStepB: '1',
+      },
+      {
+        name: 'Engine.pedal (0..1 step 0.01, drag 0.5, pointer, commitOn:input)',
+        varName: 'pedal',
+        ref: 'Engine.pedal',
+        commitOn: 'input',
+        gesture: 'pointer',
+        runARpmMax: 5000,
+        runBRpmMax: 4000,
+        initialA: 0.1,
+        dragA: 0.5,
+        confirmedB: 0.25,
+        followUpB: 0.75,
+        expectedMinB: '0',
+        expectedMaxB: '1',
+        expectedStepB: '0.01',
+      },
+    ];
+
+    it.each(midDragRunSwitchCases)(
+      'C3C-R2-B1 (R2-P4.5): bindRange locks min/max/step during mid-drag Run switch A->B ($name)',
+      async (tc) => {
+        const rig = await running();
+        await rig.deliver(makeVehicleRangeVarsMsg('1', tc.runARpmMax));
+        const v = rig.front.variable(tc.ref);
+        const input = new FakeRangeInput();
+        const unbind = v.bindRange(input, { commitOn: tc.commitOn });
+        const writePosts = () => rig.http.requests.filter((r) => r.request.path === 'api/write');
+        try {
+          await rig.deliver(
+            makeValuesMsg(
+              1,
+              500,
+              false,
+              { Engine: { sample_ms: 500, values: { [tc.varName]: tc.initialA } } },
+              1,
+            ),
+          );
+          expect(input.value).toBe(String(tc.initialA));
+
+          if (tc.gesture === 'keyboard') {
+            input.dispatch('keydown', { key: 'ArrowRight', repeat: false });
+          } else {
+            input.dispatch('pointerdown', { pointerId: 1 });
+          }
+          input.value = String(tc.dragA);
+          input.dispatch('input');
+          if (tc.commitOn === 'input') {
+            writePosts().at(-1)?.flush({ run_id: '1', operation: 1 });
+            await Promise.resolve();
+          }
+
+          // Step 1 of Run switch A -> B: session('2') stages Run switch, clearing min/max/step to null
+          // before Run B's schema or values arrive.
+          await rig.deliver({ type: 'session', session: summary({ id: '2' }) });
+          const valueDuringStageSwitch = input.value;
+
+          // Step 2 of Run switch A -> B: Run B state, schema, and confirmed value outside [0, 100] arrive.
+          await rig.deliver(
+            {
+              type: 'event',
+              run_id: '2',
+              event: stateEvent(1, { seq: 1, time_epoch: 1 }),
+            },
+            makeVehicleRangeVarsMsg('2', tc.runBRpmMax),
+          );
+          await rig.deliver({
+            type: 'values',
+            watch_id: 1,
+            run_id: '2',
+            sim_ms: 100,
+            paused: false,
+            peers: { Engine: { sample_ms: 100, values: { [tc.varName]: tc.confirmedB } } },
+          });
+          const valueBeforeRelease = input.value;
+
+          if (tc.gesture === 'keyboard') {
+            input.dispatch('keyup', { key: 'ArrowRight' });
+          } else {
+            input.dispatch('pointerup', { pointerId: 1 });
+          }
+          await Promise.resolve();
+          input.dispatch('change');
+
+          const run2Posts = writePosts().filter(
+            (r) => (r.request.body as WriteBody).run_id === '2',
+          );
+          expect(run2Posts).toHaveLength(0);
+          expect(valueDuringStageSwitch).toBe(String(tc.dragA));
+          expect(valueBeforeRelease).toBe(String(tc.dragA));
+          expect(input.min).toBe(tc.expectedMinB);
+          expect(input.max).toBe(tc.expectedMaxB);
+          expect(input.step).toBe(tc.expectedStepB);
+          expect(input.value).toBe(String(tc.confirmedB));
+
+          // Follow one step beyond unlock: legitimate operation on Run B commits cleanly.
+          input.value = String(tc.followUpB);
+          input.dispatch('change');
+          const afterUnlockPosts = writePosts().filter(
+            (r) => (r.request.body as WriteBody).run_id === '2',
+          );
+          expect(afterUnlockPosts).toHaveLength(1);
+          expect((afterUnlockPosts[0].request.body as WriteBody).writes).toEqual({
+            Engine: { [tc.varName]: tc.followUpB },
+          });
+        } finally {
+          unbind();
+        }
+      },
+    );
+
+    it('C3C-R2-B1: atomic min/max/step->value restore across 0ms expiry, pointercancel, and initial bindRange attach', async () => {
+      // Sanity-check FakeRangeInput's HTML Living Standard §4.10.5.1.13 sanitization directly:
+      const probe = new FakeRangeInput();
+      probe.min = '0';
+      probe.max = '5000';
+      probe.step = '1';
+      probe.value = '3000';
+      expect(probe.value).toBe('3000');
+      probe.max = '';
+      expect(probe.value).toBe('100');
+      probe.min = '0';
+      probe.max = '1';
+      probe.step = 'any';
+      probe.value = '0.333';
+      expect(probe.value).toBe('0.333');
+      probe.step = '';
+      expect(probe.value).toBe('0');
+
+      // Unlock via 0ms pendingCommitTimer expiry (no trailing `change`) AND `pointercancel`,
+      // plus initial `bindRange` attach onto already-confirmed values outside [0, 100]:
+      const rig2 = await running();
+      await rig2.deliver(makeVehicleRangeVarsMsg('1', 5000));
+      const stopWarm = rig2.front
+        .variables({ rpm: 'Engine.rpm', temp: 'Engine.temp', pedal: 'Engine.pedal' })
+        .subscribe(() => undefined);
+      const rpm = rig2.front.variable('Engine.rpm');
+      const inputNoChange = new FakeRangeInput();
+      const unbindNoChange = rpm.bindRange(inputNoChange, { commitOn: 'change' });
+      try {
+        await rig2.deliver(
+          makeValuesMsg(
+            1,
+            500,
+            false,
+            { Engine: { sample_ms: 500, values: { rpm: 1200, temp: 20, pedal: 0.1 } } },
+            1,
+          ),
+        );
+        inputNoChange.dispatch('pointerdown', { pointerId: 1 });
+        inputNoChange.value = '3000';
+        inputNoChange.dispatch('input');
+        await rig2.deliver({ type: 'session', session: summary({ id: '2' }) });
+        await rig2.deliver(
+          {
+            type: 'event',
+            run_id: '2',
+            event: stateEvent(1, { seq: 1, time_epoch: 1 }),
+          },
+          makeVehicleRangeVarsMsg('2', 4000),
+        );
+        await rig2.deliver({
+          type: 'values',
+          watch_id: 1,
+          run_id: '2',
+          sim_ms: 100,
+          paused: false,
+          peers: {
+            Engine: { sample_ms: 100, values: { rpm: 2500, temp: -15, pedal: 0.25 } },
+          },
+        });
+        inputNoChange.dispatch('pointerup', { pointerId: 1 });
+        expect(inputNoChange.value).toBe('3000');
+        await vi.advanceTimersByTimeAsync(1);
+        expect(
+          rig2.http.requests.filter(
+            (r) => r.request.path === 'api/write' && (r.request.body as WriteBody).run_id === '2',
+          ),
+        ).toHaveLength(0);
+        expect(inputNoChange.min).toBe('0');
+        expect(inputNoChange.max).toBe('4000');
+        expect(inputNoChange.step).toBe('1');
+        expect(inputNoChange.value).toBe('2500');
+
+        // Initial attach onto already-confirmed values outside [0, 100] (2500, -15, 0.25)
+        // must write min/max/step BEFORE value so stale [0, 100] defaults never clamp them:
+        const inputAttachRpm = new FakeRangeInput();
+        const unbindAttachRpm = rpm.bindRange(inputAttachRpm);
+        try {
+          expect(inputAttachRpm.min).toBe('0');
+          expect(inputAttachRpm.max).toBe('4000');
+          expect(inputAttachRpm.step).toBe('1');
+          expect(inputAttachRpm.value).toBe('2500');
+        } finally {
+          unbindAttachRpm();
+        }
+
+        const pedal = rig2.front.variable('Engine.pedal');
+        const inputAttachPedal = new FakeRangeInput();
+        const unbindAttachPedal = pedal.bindRange(inputAttachPedal);
+        try {
+          expect(inputAttachPedal.min).toBe('0');
+          expect(inputAttachPedal.max).toBe('1');
+          expect(inputAttachPedal.step).toBe('0.01');
+          expect(inputAttachPedal.value).toBe('0.25');
+        } finally {
+          unbindAttachPedal();
+        }
+
+        // pointercancel during Run switch B -> C restores immediately without clamping to [0, 100]
+        const temp = rig2.front.variable('Engine.temp');
+        const inputCancel = new FakeRangeInput();
+        const unbindCancel = temp.bindRange(inputCancel, { commitOn: 'input' });
+        try {
+          expect(inputCancel.min).toBe('-40');
+          expect(inputCancel.max).toBe('120');
+          expect(inputCancel.step).toBe('1');
+          expect(inputCancel.value).toBe('-15');
+
+          inputCancel.dispatch('pointerdown', { pointerId: 7 });
+          inputCancel.value = '-20';
+          inputCancel.dispatch('input');
+          rig2.http.requests.at(-1)?.flush({ run_id: '2', operation: 1 });
+          await Promise.resolve();
+
+          await rig2.deliver({ type: 'session', session: summary({ id: '3' }) });
+          await rig2.deliver(
+            {
+              type: 'event',
+              run_id: '3',
+              event: stateEvent(1, { seq: 1, time_epoch: 1 }),
+            },
+            makeVehicleRangeVarsMsg('3', 4000),
+          );
+          await rig2.deliver({
+            type: 'values',
+            watch_id: 1,
+            run_id: '3',
+            sim_ms: 100,
+            paused: false,
+            peers: {
+              Engine: { sample_ms: 100, values: { rpm: 2500, temp: -25, pedal: 0.25 } },
+            },
+          });
+          inputCancel.dispatch('pointercancel', { pointerId: 7 });
+          expect(
+            rig2.http.requests.filter(
+              (r) => r.request.path === 'api/write' && (r.request.body as WriteBody).run_id === '3',
+            ),
+          ).toHaveLength(0);
+          expect(inputCancel.min).toBe('-40');
+          expect(inputCancel.max).toBe('120');
+          expect(inputCancel.step).toBe('1');
+          expect(inputCancel.value).toBe('-25');
+        } finally {
+          unbindCancel();
+        }
+      } finally {
+        unbindNoChange();
+        stopWarm();
+      }
     });
   });
 });
