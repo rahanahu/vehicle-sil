@@ -518,7 +518,7 @@ def test_step_and_read_partial_outcomes_all_reading_variants_and_staged_operatio
             src.operations[2] = OperationInfo(
                 seq=2,
                 done=True,
-                targets=[TargetInfo(peer="Engine", status="rejected", reason="parameter locked")],
+                targets=[TargetInfo(peer="Engine", status="rejected", reason="parameter locked", applied_writes=0)],
             )
             _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
 
@@ -777,7 +777,7 @@ def test_step_and_read_stage_interruption_matrix_and_cas_epoch_mismatch() -> Non
             assert ed["error"]["detail"]["reason"] == "epoch-mismatch"
             assert env.server.runs.step_coord.active_step is None
 
-            # 6. Stage 7 re-pause bumping time_epoch at same timestamp interrupts (S4: strict epoch match required)
+            # 6. Stage 7 re-pause bumping time_epoch at same timestamp interrupts (strict epoch match required)
             _emit_state(fake_run, rev=4, paused=True, paused_at_ms=20, holding=False, time_epoch=4)
             src.time = TimeInfo(20 * MS, True, True, False, holding=False, time_epoch=4)
             fake_run.time_commands.clear()
@@ -1010,9 +1010,10 @@ def test_step_and_read_timeout_504_and_shutdown_clean_exit() -> None:
             assert detail["operation"]["seq"] == 1
             assert env.server.runs.step_coord.active_step is None
 
-            # 2. Stage 8 timeout on read_operation -> 504 step-timeout (mutated=True, operation attached)
+            # 2. Stage 8 overall deadline expiry on read_operation -> 504 step-timeout (mutated=True, operation attached)
             fake_run.time_commands.clear()
-            src.read_operation_error = SourceError("timeout", "GetOperation timed out")
+            src.read_operation_entered = asyncio.Event()
+            src.read_operation_gate = asyncio.Event()
             t8_task = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
@@ -1020,19 +1021,22 @@ def test_step_and_read_timeout_504_and_shutdown_clean_exit() -> None:
                         "instance": inst,
                         "step_ms": 10,
                         "writes": {"Engine": {"engine.throttle": 35}},
-                        "timeout_ms": 2000,
+                        "timeout_ms": 120,
                     },
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
             _emit_command(fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=2, ms=10)
             _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+            await src.read_operation_entered.wait()
             c8, e8 = await t8_task
+            src.read_operation_gate.set()
+            src.read_operation_entered = None
+            src.read_operation_gate = None
             assert c8 == 504 and e8["error"]["code"] == "step-timeout", (c8, e8)
             assert e8["error"]["detail"]["mutated"] is True
             assert e8["error"]["detail"]["operation"]["seq"] == 2
             assert e8["error"]["detail"]["phase"] == "operation"
-            src.read_operation_error = None
 
             # 3. Active step + begin_shutdown() wakes immediately with 503 shutting-down well within 1.0s
             fake_run.time_commands.clear()
@@ -1223,7 +1227,7 @@ def test_step_and_read_stage7_availability_isolation_incarnation_and_single_obse
             assert b2["readings"]["rpm"]["sample_seq"] == 2
             assert b2["readings"]["rpm"]["sample_ns"] == 20 * MS
 
-            # 3. Mid-flight incarnation change (e1 -> e2) during Stage 7 raises 409 snapshot-inconsistent (PR1a S1)
+            # 3. Mid-flight incarnation change (e1 -> e2) during Stage 7 raises 409 snapshot-inconsistent
             fake_run.time_commands.clear()
             req3 = asyncio.create_task(
                 env.client.post(
@@ -1994,7 +1998,7 @@ def test_step_and_read_too_large_peer_and_future_sample_trivial_settled_guard() 
             assert e2["error"]["detail"]["phase"] == "snapshot"
             run.variables._too_large.discard("BigEcu")
 
-            # 4. Non-virtual-time peer is latest-at-read (never judged against virtual sim_ns, diff is null/null; PR1a S1)
+            # 4. Non-virtual-time peer is latest-at-read (never judged against virtual sim_ns, diff is null/null)
             fake_run.time_commands.clear()
             src.snapshot_error_peers.clear()
             src.consistent = True

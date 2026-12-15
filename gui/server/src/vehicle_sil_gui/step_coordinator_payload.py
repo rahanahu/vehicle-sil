@@ -265,7 +265,7 @@ def build_readings(
     merged: MergedSnapshot | None,
     post_connection_gen: int = 0,
 ) -> dict[str, dict[str, Any]]:
-    """Projects requested read aliases from one consistent `MergedSnapshot` via PR1a's `project_merged_snapshot_peer`.
+    """Projects requested read aliases from one consistent `MergedSnapshot` via `project_merged_snapshot_peer`.
 
     Propagates `SnapshotProjectionError` when any requested known peer fails strict RPC projection.
     """
@@ -368,6 +368,7 @@ def project_one_write(
     value: object,
     idx: int,
     peer_res: dict[str, Any] | None,
+    peer_total: int | None = None,
 ) -> dict[str, Any]:
     """Projects one target variable write outcome from its peer operation record."""
     if peer_res is None:
@@ -407,8 +408,42 @@ def project_one_write(
             "applied_at_ms": None,
             "late": False,
         }
+    if pstate == "rejected":
+        if type(applied_writes) is int and peer_total is not None and 0 <= applied_writes < peer_total:
+            if idx < applied_writes:
+                return {
+                    "status": "applied",
+                    "peer": peer_name,
+                    "name": var_name,
+                    "value": value,
+                    "seq": seq,
+                    "applied_at_ms": applied_at_ms,
+                    "late": late,
+                }
+            return {
+                "status": "not-applied",
+                "peer": peer_name,
+                "name": var_name,
+                "value": value,
+                "seq": seq,
+                "applied_at_ms": applied_at_ms,
+                "late": late,
+                "reason": reason or pstate,
+                "peer_state": pstate,
+            }
+        return {
+            "status": "unknown",
+            "peer": peer_name,
+            "name": var_name,
+            "value": value,
+            "seq": seq,
+            "applied_at_ms": applied_at_ms,
+            "late": late,
+            "reason": reason or pstate,
+            "peer_state": pstate,
+        }
     if pstate in FINAL and pstate != "unknown":
-        if isinstance(applied_writes, int) and idx < applied_writes:
+        if type(applied_writes) is int and peer_total is not None and 0 < applied_writes < peer_total and idx < applied_writes:
             return {
                 "status": "applied",
                 "peer": peer_name,
@@ -451,6 +486,9 @@ def build_write_outcomes(
     peers_map: dict[str, dict[str, Any]] = op_record["peers"] if op_record is not None else {}
     out: dict[str, dict[str, Any]] = {}
     if writes:
+        per_peer_total: dict[str, int] = {}
+        for peer_name, _, _ in writes:
+            per_peer_total[peer_name] = per_peer_total.get(peer_name, 0) + 1
         per_peer_idx: dict[str, int] = {}
         for peer_name, var_name, value in writes:
             idx = per_peer_idx.get(peer_name, 0)
@@ -461,6 +499,7 @@ def build_write_outcomes(
                 var_name=var_name,
                 value=value,
                 idx=idx,
+                peer_total=per_peer_total[peer_name],
                 peer_res=peers_map.get(peer_name),
             )
         return out
@@ -472,6 +511,7 @@ def build_write_outcomes(
                 var_name="",
                 value=None,
                 idx=0,
+                peer_total=None,
                 peer_res=peer_res,
             )
         return out
@@ -547,7 +587,6 @@ def validate_stage7_snapshot(
     merged: MergedSnapshot,
     *,
     to_ns: int,
-    to_ns_exact: bool,
     stage6_holding: bool,
     expected_epoch: int | None,
     expected_epoch_authoritative: bool,
@@ -563,12 +602,7 @@ def validate_stage7_snapshot(
     snap_holding = _time_is_holding(merged.time)
     if snap_holding and not stage6_holding:
         return "epoch-mismatch", "snapshot time lagged in pre-start hold"
-    time_matches = (
-        merged.time.now_ns == to_ns
-        if to_ns_exact
-        else (merged.time.now_ns // NS_PER_MS == to_ns // NS_PER_MS)
-    )
-    if not time_matches:
+    if merged.time.now_ns != to_ns:
         return "epoch-mismatch", f"snapshot virtual time changed ({merged.time.now_ns} != {to_ns})"
     if (
         expected_epoch is not None

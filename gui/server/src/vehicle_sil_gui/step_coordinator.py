@@ -131,7 +131,6 @@ class _ActiveStep:
     command_id: int | None = None
     command_name: Literal["step", "run_until"] | None = None
     target_ns: int | None = None
-    to_ns_exact: bool = False
     stage6_holding: bool = False
     confirmed_window: dict[str, Any] | None = None
     mutated: bool = False
@@ -192,6 +191,7 @@ class StepCoordinator:
         self._command_seq = _COMMAND_ID_BASE
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._future_pause_at_ns: dict[str, int] = {}
+        self._handed_over_runs: set[str] = set()
         self._external_command_ids: dict[str, set[int]] = {}
 
     @property
@@ -212,7 +212,7 @@ class StepCoordinator:
 
     def note_external_command_id(self, run_id: str, cmd_id: int) -> None:
         """Records an external `POST /api/time` command id so `StepCoordinator` never collides with it."""
-        if cmd_id >= self._command_seq:
+        if cmd_id > self._command_seq:
             self._external_command_ids.setdefault(run_id, set()).add(cmd_id)
 
     def _next_command_id(self, run_id: str) -> int:
@@ -276,6 +276,7 @@ class StepCoordinator:
     def on_run_ended(self, run_id: str) -> None:
         """Synchronously wakes any step waiting on a run that exited or finished and clears run-scoped state."""
         self._future_pause_at_ns.pop(run_id, None)
+        self._handed_over_runs.discard(run_id)
         self._external_command_ids.pop(run_id, None)
         step = self._active_step
         if step is None or step.run_id != run_id:
@@ -302,9 +303,26 @@ class StepCoordinator:
                     self._future_pause_at_ns[run_id] = at_ms * NS_PER_MS
                 else:
                     self._future_pause_at_ns.pop(run_id, None)
-            elif cmd in ("resume", "run_until", "step"):
+            elif cmd in ("resume", "step"):
                 self._future_pause_at_ns.pop(run_id, None)
+            elif cmd == "run_until":
+                target_ns = at_ms * NS_PER_MS if (type(at_ms) is int and at_ms >= 0) else None
+                run = self._host._find_run_by_id(run_id)
+                ls = run.session.launcher_state if run is not None else None
+                if isinstance(ls, dict) and ls.get("paused") is True:
+                    paused_ns = self._event_paused_ns(ls)
+                    if target_ns is None or paused_ns is None or target_ns <= paused_ns:
+                        return
+                    self._future_pause_at_ns[run_id] = target_ns
+                elif target_ns is not None:
+                    self._future_pause_at_ns[run_id] = target_ns
+                else:
+                    self._future_pause_at_ns.pop(run_id, None)
         elif kind == "state":
+            if ev.get("handed_over") is True and ev.get("paused") is True and run_id not in self._handed_over_runs:
+                self._handed_over_runs.add(run_id)
+                self._future_pause_at_ns.pop(run_id, None)
+                return
             reserved = self._future_pause_at_ns.get(run_id)
             if reserved is not None and ev.get("paused") is True:
                 paused_ns = self._event_paused_ns(ev)
@@ -320,13 +338,13 @@ class StepCoordinator:
             return
         if ev_epoch > step.expected_epoch:
             reason = "pause-interrupted" if step.pause_requested else "epoch-mismatch"
-            if step.stage == "snapshot":
+            if step.stage == "operation":
+                return
+            if step.stage == "snapshot" or (step.pause_event is not None and step.pause_event.done()):
                 if step.stage7_diverged_reason is None:
                     step.stage7_diverged_reason = reason
                 if step.stop_event is not None:
                     step.stop_event.set()
-                return
-            if step.stage == "operation":
                 return
             _set_future(step.pause_event, {"kind": "epoch-diverged", "event": ev, "reason": reason})
             return
@@ -394,6 +412,7 @@ class StepCoordinator:
     def on_shutdown(self) -> None:
         """Synchronously wakes active waiters during server shutdown; owner tasks drain in `aclose()`."""
         self._future_pause_at_ns.clear()
+        self._handed_over_runs.clear()
         self._external_command_ids.clear()
         step = self._active_step
         if step is not None:
@@ -572,7 +591,13 @@ class StepCoordinator:
         try:
             baselines: BaselineMap = {}
             if parsed_reads and run.variables.state != "off":
-                readable_peers = list(dict.fromkeys(p for p, _ in parsed_reads.values() if p in run.variables.peers))
+                readable_peers = list(
+                    dict.fromkeys(
+                        p
+                        for p, v in parsed_reads.values()
+                        if p in run.variables.peers and v in run.variables.peers[p].index
+                    )
+                )
                 if readable_peers:
                     baselines = await self._run_stage_preread(
                         run, step, readable_peers=readable_peers, from_ns=from_ns,
@@ -846,7 +871,6 @@ class StepCoordinator:
                           phase="wait-pause", reason=reason)
         pause_ev = pause_res.get("event")
         if isinstance(pause_ev, dict):
-            step.to_ns_exact = type(pause_ev.get("paused_at_ns")) is int
             step.stage6_holding = pause_ev.get("holding") is True
             if type(pause_ev.get("time_epoch")) is int:
                 step.expected_epoch_authoritative = True
@@ -866,15 +890,22 @@ class StepCoordinator:
         timeout_ms: int,
     ) -> dict[str, dict[str, Any]]:
         step.stage = "snapshot"
-        self._check_post_pause_alive(run, step, phase="snapshot")
+        self._check_post_pause_alive(run, step, phase="snapshot", check_epoch_divergence=False)
         if run.variables.closed or run.variables.state == "ended":
             self._fail_op(run, step, 409, "interrupted", "run ended before snapshot could be read",
                           phase="snapshot", reason="run-ended")
         if run.variables.state == "off" or not parsed_reads:
             return {}
         merged: MergedSnapshot | None = None
-        readable_peers = list(dict.fromkeys(p for p, _ in parsed_reads.values() if p in run.variables.peers))
+        readable_peers = list(
+            dict.fromkeys(
+                p
+                for p, v in parsed_reads.values()
+                if p in run.variables.peers and v in run.variables.peers[p].index
+            )
+        )
         if readable_peers:
+            self._check_post_pause_alive(run, step, phase="snapshot")
             rem = step.deadline - asyncio.get_running_loop().time()
             if rem <= 0:
                 self._fail_op(run, step, 504, "step-timeout",
@@ -919,7 +950,6 @@ class StepCoordinator:
             mismatch = validate_stage7_snapshot(
                 merged,
                 to_ns=to_ns,
-                to_ns_exact=step.to_ns_exact,
                 stage6_holding=step.stage6_holding,
                 expected_epoch=step.expected_epoch,
                 expected_epoch_authoritative=step.expected_epoch_authoritative,
@@ -1014,7 +1044,8 @@ class StepCoordinator:
         *,
         timeout_ms: int,
     ) -> dict[str, Any] | None:
-        rem = step.deadline - asyncio.get_running_loop().time()
+        loop = asyncio.get_running_loop()
+        rem = step.deadline - loop.time()
         if rem <= 0:
             self._fail_op(run, step, 504, "step-timeout",
                           f"step-and-read timed out after {timeout_ms} ms while reconciling operation {seq}",
@@ -1031,7 +1062,7 @@ class StepCoordinator:
                           f"step-and-read timed out after {timeout_ms} ms while reconciling operation {seq}",
                           phase="operation")
         except SourceError as exc:
-            if exc.kind == "timeout":
+            if exc.kind == "timeout" and (step.deadline - loop.time()) <= 0:
                 self._fail_op(run, step, 504, "step-timeout",
                               f"step-and-read timed out after {timeout_ms} ms while reconciling operation {seq}",
                               phase="operation")
@@ -1067,7 +1098,14 @@ class StepCoordinator:
             self._fail_op(run, step, 409, "interrupted", "client disconnected before advancing virtual time",
                           phase=phase, mutated=step.mutated, reason="client-disconnected")
 
-    def _check_post_pause_alive(self, run: Run, step: _ActiveStep, *, phase: StepCoordinatorPhase) -> None:
+    def _check_post_pause_alive(
+        self,
+        run: Run,
+        step: _ActiveStep,
+        *,
+        phase: StepCoordinatorPhase,
+        check_epoch_divergence: bool = True,
+    ) -> None:
         if self._host.closing:
             self._fail_op(run, step, 503, "shutting-down", "the GUI server is stopping", phase=phase)
         if step.stop_requested or step.run_ended or run.session.state != "running" or self._is_stopping_or_ended(run):
@@ -1075,10 +1113,19 @@ class StepCoordinator:
             self._fail_op(run, step, 409, "interrupted",
                           f"step-and-read was interrupted ({reason}) after advancing virtual time",
                           phase=phase, reason=reason)
-        if step.stage7_diverged_reason is not None:
-            self._fail_op(run, step, 409, "interrupted",
-                          f"step-and-read was interrupted ({step.stage7_diverged_reason}) before snapshot settled",
-                          phase=phase, reason=step.stage7_diverged_reason)
+        if check_epoch_divergence:
+            if step.stage7_diverged_reason is not None:
+                self._fail_op(run, step, 409, "interrupted",
+                              f"step-and-read was interrupted ({step.stage7_diverged_reason}) before snapshot settled",
+                              phase=phase, reason=step.stage7_diverged_reason)
+            ls = run.session.launcher_state
+            if step.expected_epoch is not None and isinstance(ls, dict):
+                cur_epoch = ls.get("time_epoch")
+                if type(cur_epoch) is int and cur_epoch != step.expected_epoch:
+                    reason = "pause-interrupted" if step.pause_requested else "epoch-mismatch"
+                    self._fail_op(run, step, 409, "interrupted",
+                                  f"step-and-read was interrupted ({reason}) before snapshot settled",
+                                  phase=phase, reason=reason)
 
     @staticmethod
     def _is_stopping_or_ended(run: Run) -> bool:
