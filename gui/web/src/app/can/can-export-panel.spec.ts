@@ -37,8 +37,8 @@ function makeExportResp(overrides: Partial<CanExportCreateResponse> = {}): CanEx
         skipped_frames: 0,
         first_seq: 1,
         last_seq: 12,
-        first_at_ns: 1_000_000,
-        last_at_ns: 12_500_000,
+        first_at_ns: 1_000_000n,
+        last_at_ns: 12_500_000n,
       },
       source_gaps: {
         may_have_gaps: false,
@@ -253,8 +253,8 @@ describe('CanExportPanel', () => {
                 {
                   network: 'CAN1',
                   dropped_frames: 50,
-                  dropped_from_ns: 0,
-                  dropped_before_ns: 500_000,
+                  dropped_from_ns: 0n,
+                  dropped_before_ns: 500_000n,
                   untimed_dropped: 3,
                   evicted_in_scope: true,
                 },

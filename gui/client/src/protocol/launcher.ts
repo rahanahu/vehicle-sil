@@ -12,6 +12,7 @@ import {
   Reader,
   Unreadable,
   array,
+  bigIntOn,
   boolean,
   field,
   integer,
@@ -24,6 +25,7 @@ import {
   record,
   soft,
   string,
+  uint53,
   version,
   withRaw,
 } from './read';
@@ -1209,6 +1211,8 @@ export interface CommandReport {
    * otherwise, and from a launcher that does not write it).
    */
   at_ms: number | null;
+  /** Monotonic time_epoch reported by the launcher for this command (omitted when absent). */
+  time_epoch?: number;
 }
 
 /**
@@ -1217,6 +1221,10 @@ export interface CommandReport {
 export type SummaryCommand = CommandReport & { seq: number };
 
 export function readCommandFields(f: Fields, path: string, u?: Unreadable): CommandReport {
+  const timeEpoch =
+    f['time_epoch'] === undefined
+      ? undefined
+      : field(f, path, 'time_epoch', lenient(uint53, undefined, u));
   return {
     command: field(f, path, 'command', nullable(string)),
     source: field(f, path, 'source', soft(string, 'stdin', u)),
@@ -1226,6 +1234,7 @@ export function readCommandFields(f: Fields, path: string, u?: Unreadable): Comm
     reason: field(f, path, 'reason', soft(nullable(string), null, u)),
     id: field(f, path, 'id', soft(nullable(integer), null, u)),
     at_ms: field(f, path, 'at_ms', soft(nullable(number), null, u)),
+    ...(timeEpoch === undefined ? {} : { time_epoch: timeEpoch }),
   };
 }
 
@@ -1319,8 +1328,12 @@ export interface StateReport {
    * simulation has not come to a stand yet (before it starts; a pause at a time that has passed, until the next step).
    */
   paused_at_ms: number | null;
+  /** Exact virtual time (ns) at which it stands still, or null when not standing / omitted by older launchers. */
+  paused_at_ns?: bigint | null;
   /** Whether the run waits before the step at time 0 (a run started paused with a Control Server). null if not written. */
   holding: boolean | null;
+  /** Monotonic time_epoch incremented on virtual-time advance or resume (omitted when absent). */
+  time_epoch?: number;
   /** The speed that was asked for. null before the launcher knows it. */
   speed: Speed;
   /** Whether the run keeps to its speed: not-paced, on-time or late. */
@@ -1344,12 +1357,23 @@ export interface StateReport {
 }
 
 export function readStateFields(f: Fields, path: string, u?: Unreadable): StateReport {
+  const timeEpoch =
+    f['time_epoch'] === undefined
+      ? undefined
+      : field(f, path, 'time_epoch', lenient(uint53, undefined, u));
   return {
     rev: field(f, path, 'rev', integer),
     phase: field(f, path, 'phase', lenient(string, '', u)),
     paused: field(f, path, 'paused', soft(nullable(boolean), null, u)),
     paused_at_ms: field(f, path, 'paused_at_ms', soft(nullable(number), null, u)),
+    paused_at_ns: field(
+      f,
+      path,
+      'paused_at_ns',
+      soft(nullable(bigIntOn(f, 'paused_at_ns')), null, u),
+    ),
     holding: field(f, path, 'holding', soft(nullable(boolean), null, u)),
+    ...(timeEpoch === undefined ? {} : { time_epoch: timeEpoch }),
     speed: field(f, path, 'speed', soft(readSpeed, null, u)),
     pacing: field(f, path, 'pacing', soft(nullable(string), null, u)),
     stop: field(

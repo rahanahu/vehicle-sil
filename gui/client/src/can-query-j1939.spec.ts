@@ -51,9 +51,9 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       seq,
       first_seq: seq,
       last_seq: seq + 3,
-      at_ns: Math.round(atMs * 1_000_000),
+      at_ns: BigInt(Math.round(atMs * 1_000_000)),
       at_ms: atMs,
-      started_at_ns: Math.round((atMs - 3) * 1_000_000),
+      started_at_ns: BigInt(Math.round((atMs - 3) * 1_000_000)),
       started_at_ms: atMs - 3,
       ack_at_ns: null,
       ack_at_ms: null,
@@ -236,7 +236,7 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
     expect(ctrl.state().j1939HasOlder).toBe(true);
     expect(ctrl.state().j1939HasNewer).toBe(false);
     expect(ctrl.state().j1939SkippedNonJ1939Frames).toBe(1);
-    expect(seenParams[1]).toMatchObject({ before_at_ns: 50_000_000, before_seq: 20 });
+    expect(seenParams[1]).toMatchObject({ before_at_ns: 50_000_000n, before_seq: 20 });
 
     // loadJ1939Older pages backward with composite cursor (40ms, 15)
     const olderCount = await ctrl.loadJ1939Older();
@@ -282,8 +282,8 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
     const retention = makeRetention({
       oldest_seq: 1,
       latest_seq: 10,
-      oldest_at_ns: 0,
-      latest_at_ns: 30_000_000,
+      oldest_at_ns: 0n,
+      latest_at_ns: 30_000_000n,
       oldest_ms: 0,
       latest_ms: 30,
     });
@@ -291,9 +291,9 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       seq: 2,
       first_seq: 2,
       last_seq: 2,
-      at_ns: 5_000_000,
+      at_ns: 5_000_000n,
       at_ms: 5,
-      started_at_ns: 5_000_000,
+      started_at_ns: 5_000_000n,
       started_at_ms: 5,
       ack_at_ns: null,
       ack_at_ms: null,
@@ -324,9 +324,9 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       seq: 1,
       first_seq: 1,
       last_seq: 6,
-      at_ns: 20_000_000,
+      at_ns: 20_000_000n,
       at_ms: 20,
-      started_at_ns: 0,
+      started_at_ns: 0n,
       started_at_ms: 0,
       pgn: 0xfeca,
       pgn_hex: '0x0FECA',
@@ -403,9 +403,9 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       seq: 10,
       first_seq: 10,
       last_seq: 11,
-      at_ns: 35_000_000,
+      at_ns: 35_000_000n,
       at_ms: 35,
-      started_at_ns: 30_000_000,
+      started_at_ns: 30_000_000n,
       started_at_ms: 30,
       ack_at_ns: null,
       ack_at_ms: null,
@@ -464,9 +464,9 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
             message: {
               ...baseMsg,
               status: 'complete',
-              at_ns: 45_000_000,
+              at_ns: 45_000_000n,
               at_ms: 45,
-              ack_at_ns: 50_000_000,
+              ack_at_ns: 50_000_000n,
               ack_at_ms: 50,
               length: 20,
               data: '0102030405060708090A0B0C0D0E0F1011121314',
@@ -505,9 +505,9 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       seq,
       first_seq: seq,
       last_seq: seq,
-      at_ns: Math.round(atMs * 1_000_000),
+      at_ns: BigInt(Math.round(atMs * 1_000_000)),
       at_ms: atMs,
-      started_at_ns: Math.round(atMs * 1_000_000),
+      started_at_ns: BigInt(Math.round(atMs * 1_000_000)),
       started_at_ms: atMs,
       ack_at_ns: null,
       ack_at_ms: null,
@@ -545,9 +545,9 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
     ];
     const seenCursors: {
       direction?: string;
-      before_at_ns?: number;
+      before_at_ns?: number | bigint;
       before_seq?: number;
-      after_at_ns?: number;
+      after_at_ns?: number | bigint;
       after_seq?: number;
     }[] = [];
 
@@ -573,8 +573,8 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
         if (params.direction === 'backward') {
           const eligible = allMsgs.filter((m) =>
             params.before_at_ns !== undefined && params.before_seq !== undefined
-              ? m.at_ns < params.before_at_ns ||
-                (m.at_ns === params.before_at_ns && m.seq < params.before_seq)
+              ? m.at_ns < BigInt(params.before_at_ns) ||
+                (m.at_ns === BigInt(params.before_at_ns) && m.seq < params.before_seq)
               : true,
           );
           const slice = eligible.slice(-limit);
@@ -617,7 +617,7 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
     expect(await ctrl.loadJ1939Older()).toBe(2);
     expect(seenCursors[1]).toMatchObject({
       direction: 'backward',
-      before_at_ns: 20_000_000,
+      before_at_ns: 20_000_000n,
       before_seq: 11,
     });
     expect(ctrl.state().j1939Messages.map((m) => m.seq)).toEqual([5, 8, 11, 20]);
@@ -628,7 +628,7 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
     expect(await ctrl.loadJ1939Older()).toBe(2);
     expect(seenCursors[2]).toMatchObject({
       direction: 'backward',
-      before_at_ns: 20_000_000,
+      before_at_ns: 20_000_000n,
       before_seq: 5,
     });
     expect(ctrl.state().j1939Messages.map((m) => m.seq)).toEqual([1, 2, 5, 8]);
@@ -639,7 +639,7 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
     expect(await ctrl.loadJ1939Newer()).toBe(2);
     expect(seenCursors[3]).toMatchObject({
       direction: 'forward',
-      after_at_ns: 20_000_000,
+      after_at_ns: 20_000_000n,
       after_seq: 8,
     });
     expect(ctrl.state().j1939Messages.map((m) => m.seq)).toEqual([5, 8, 11, 20]);
@@ -665,7 +665,7 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
         return makeJ1939MessagesResp(stalledCalls === 1 ? [makeSameTsMsg(8, 20)] : [], {
           has_more: true,
           scan_limited: true,
-          cursor_at_ns: 20_000_000,
+          cursor_at_ns: 20_000_000n,
           cursor_seq: stalledCalls === 1 ? 8 : 9,
           total_chunks_in_range: 4,
         });
@@ -692,9 +692,9 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       seq,
       first_seq: seq,
       last_seq: seq,
-      at_ns: Math.round(atMs * 1_000_000),
+      at_ns: BigInt(Math.round(atMs * 1_000_000)),
       at_ms: atMs,
-      started_at_ns: Math.round(atMs * 1_000_000),
+      started_at_ns: BigInt(Math.round(atMs * 1_000_000)),
       started_at_ms: atMs,
       ack_at_ns: null,
       ack_at_ms: null,
@@ -768,7 +768,7 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
     expect(ctrl.state().j1939Loading).toBe(true);
     expect(ctrl.state().j1939Refreshing).toBe(true);
     pending[0].resolve(
-      makeResp([10, 20], { has_more: true, cursor_at_ns: 100_000_000, cursor_seq: 10 }),
+      makeResp([10, 20], { has_more: true, cursor_at_ns: 100_000_000n, cursor_seq: 10 }),
     );
     await p1;
     expect(ctrl.state().j1939Mode).toBe('live');
@@ -1025,9 +1025,9 @@ describe('CanQueryController effectiveTotalFrames, setJ1939LiveFollow (B-B2), an
         seq,
         first_seq: seq,
         last_seq: seq,
-        at_ns: seq * 1_000_000,
+        at_ns: BigInt(seq * 1_000_000),
         at_ms: seq,
-        started_at_ns: seq * 1_000_000,
+        started_at_ns: BigInt(seq * 1_000_000),
         started_at_ms: seq,
         ack_at_ns: null,
         ack_at_ms: null,
@@ -1213,9 +1213,9 @@ describe('CanQueryController effectiveTotalFrames, setJ1939LiveFollow (B-B2), an
               seq,
               first_seq: seq,
               last_seq: seq,
-              at_ns: seq * 1_000_000,
+              at_ns: BigInt(seq * 1_000_000),
               at_ms: seq,
-              started_at_ns: seq * 1_000_000,
+              started_at_ns: BigInt(seq * 1_000_000),
               started_at_ms: seq,
               ack_at_ns: null,
               ack_at_ms: null,

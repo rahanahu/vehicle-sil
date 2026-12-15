@@ -742,7 +742,13 @@ export class CanExportPanel {
   protected readonly executionTimeSpan = computed<string | null>(() => {
     const exec = this.result()?.report.execution;
     if (!exec || exec.first_at_ns === null || exec.last_at_ns === null) return null;
-    return `${formatTimeMs(exec.first_at_ns / 1e6)} – ${formatTimeMs(exec.last_at_ns / 1e6)} ms`;
+    const firstMs =
+      typeof exec.first_at_ns === 'bigint'
+        ? Number(exec.first_at_ns) / 1e6
+        : exec.first_at_ns / 1e6;
+    const lastMs =
+      typeof exec.last_at_ns === 'bigint' ? Number(exec.last_at_ns) / 1e6 : exec.last_at_ns / 1e6;
+    return `${formatTimeMs(firstMs)} – ${formatTimeMs(lastMs)} ms`;
   });
 
   protected readonly formatBytes = formatByteSize;

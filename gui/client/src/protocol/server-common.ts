@@ -84,6 +84,8 @@ export interface ServerProblem {
   state?: string;
   /** Structured sub-reason on errors such as `unsupported` (`detail.reason`, e.g. `'inline-timeline'`). */
   reason?: string;
+  /** Whether the server had mutated run state before failing (`detail.mutated`, if reported). */
+  mutated?: boolean | null;
   /** Structured error detail payload from the server (`error.detail`), preserved when non-null. */
   detail?: unknown;
 }
@@ -137,6 +139,12 @@ export const readServerProblem: Reader<ServerProblem> = (value, path) => {
     const reason = detail.reason;
     if (typeof reason === 'string' && reason.length > 0) {
       problem.reason = reason;
+    }
+  }
+  if (typeof detail === 'object' && detail !== null && 'mutated' in detail) {
+    const mutated = detail.mutated;
+    if (typeof mutated === 'boolean' || mutated === null) {
+      problem.mutated = mutated;
     }
   }
   return problem;

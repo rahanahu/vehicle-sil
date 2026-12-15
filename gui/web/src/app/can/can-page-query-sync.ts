@@ -280,7 +280,13 @@ export class CanPageQuerySyncController {
       const r = this.serverRetention();
       if (!r) return null;
       if (r.oldest_ms !== null && Number.isFinite(r.oldest_ms)) return r.oldest_ms;
-      if (r.oldest_at_ns !== null && Number.isFinite(r.oldest_at_ns)) return r.oldest_at_ns / 1e6;
+      if (r.oldest_at_ns !== null) {
+        return typeof r.oldest_at_ns === 'bigint'
+          ? Number(r.oldest_at_ns) / 1e6
+          : Number.isFinite(r.oldest_at_ns)
+            ? r.oldest_at_ns / 1e6
+            : null;
+      }
       return null;
     });
 
@@ -525,10 +531,25 @@ export class CanPageQuerySyncController {
             this.throttledLive().frames.length,
           ),
         );
-        this.triggerLiveSummaryRefresh(
+        const summaryPromise = this.triggerLiveSummaryRefresh(
           initialTotal > 0 ? `${target.runId}:${vis}:${initialTotal}` : null,
         );
-        void this.deps.queryController.loadBuckets(filter);
+        const curQs = untracked(() => this.deps.queryController.state());
+        if (curQs.loading || curQs.j1939Loading || curQs.j1939Refreshing) {
+          // Avoid kicking an active trace query out of the 2-slot CAN gate.
+          void summaryPromise.finally(() => {
+            if (
+              this.lastQueryTarget.kind === 'live' &&
+              this.lastQueryTarget.runId === target.runId
+            ) {
+              void this.deps.queryController.loadBuckets(
+                untracked(() => this.bucketFilterParams()),
+              );
+            }
+          });
+        } else {
+          void this.deps.queryController.loadBuckets(filter);
+        }
       }
     });
 
@@ -1400,7 +1421,30 @@ export class CanPageQuerySyncController {
       this.deps.renderWindow.set(MAX_WINDOW_ROWS);
       void this.deps.queryController.loadBuckets(bucketFilter);
       if (untracked(() => this.deps.viewKind()) === 'latest') {
-        void this.deps.queryController.loadLatest();
+        const latestPromise = this.deps.queryController.loadLatest();
+        if (untracked(() => this.traceStreamMode() === 'j1939-reconstructed')) {
+          return;
+        }
+        if (unsatisfiable) return;
+        const runId = this.deps.queryController.state().runId;
+        // Stay within MAX_CONCURRENT_CAN_QUERIES = 2: preload trace after `latest` settles.
+        void latestPromise.finally(() => {
+          if (this.deps.queryController.state().runId !== runId) return;
+          if (untracked(() => this.traceStreamMode() === 'j1939-reconstructed')) return;
+          if (untracked(() => this.deps.isFilterUnsatisfiable())) return;
+          const atMs = untracked(() => this.deps.focusAtMs());
+          if (atMs !== null) {
+            this.runtime?.requestFocusTimeScroll();
+            void this.deps.queryController.jumpToTime(atMs, {
+              filter,
+              predicate,
+              contextBefore: SERVER_REPLAY_JUMP_CONTEXT_BEFORE,
+            });
+          } else {
+            void this.deps.queryController.queryLatest(filter, { predicate });
+          }
+        });
+        return;
       }
       if (untracked(() => this.traceStreamMode() === 'j1939-reconstructed')) {
         // 専用 J1939 effect が serverReplayRunId 更新を受けて `/can/j1939/messages` を自動取得する
@@ -1526,10 +1570,10 @@ export class CanPageQuerySyncController {
     }
   }
 
-  private triggerLiveSummaryRefresh(key: string | null): void {
+  private triggerLiveSummaryRefresh(key: string | null): Promise<unknown> {
     this.liveSummaryRefresh.markExecuted(key);
     this.liveSummaryInFlight = true;
-    void this.deps.queryController.refreshSummary().finally(() => {
+    return this.deps.queryController.refreshSummary().finally(() => {
       this.liveSummaryInFlight = false;
       this.liveSummaryTick.update((n) => n + 1);
     });

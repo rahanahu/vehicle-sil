@@ -10,6 +10,7 @@ import {
   boolean,
   field,
   nullable,
+  nullableBigIntField,
   object,
   record,
   string,
@@ -56,8 +57,8 @@ export interface CanExportScope {
   sas: number[] | null;
   das: number[] | null;
   da_kind: CanExportDaKind | null;
-  from_ns: number | null;
-  to_ns: number | null;
+  from_ns: bigint | null;
+  to_ns: bigint | null;
   on_unsupported: CanExportOnUnsupported;
 }
 
@@ -69,16 +70,16 @@ export interface CanExportExecutionSummary {
   skipped_frames: number;
   first_seq: number | null;
   last_seq: number | null;
-  first_at_ns: number | null;
-  last_at_ns: number | null;
+  first_at_ns: bigint | null;
+  last_at_ns: bigint | null;
 }
 
 /** Per-network eviction and untimed-drop status within `CanExportSourceGapSummary`. */
 export interface CanExportNetworkGapInfo {
   network: string;
   dropped_frames: number;
-  dropped_from_ns: number | null;
-  dropped_before_ns: number | null;
+  dropped_from_ns: bigint | null;
+  dropped_before_ns: bigint | null;
   untimed_dropped: number;
   evicted_in_scope: boolean;
 }
@@ -185,8 +186,8 @@ const readCanExportScope: Reader<CanExportScope> = (value, path) => {
     sas: field(f, path, 'sas', nullable(array(boundedInteger(0, 0xff)))),
     das: field(f, path, 'das', nullable(array(boundedInteger(0, 0xff)))),
     da_kind: field(f, path, 'da_kind', nullable(readCanExportDaKind)),
-    from_ns: field(f, path, 'from_ns', nullable(safeInteger)),
-    to_ns: field(f, path, 'to_ns', nullable(safeInteger)),
+    from_ns: nullableBigIntField(f, 'from_ns', `${path}.from_ns`),
+    to_ns: nullableBigIntField(f, 'to_ns', `${path}.to_ns`),
     on_unsupported: field(f, path, 'on_unsupported', readCanExportOnUnsupported),
   };
 };
@@ -200,8 +201,8 @@ const readCanExportExecutionSummary: Reader<CanExportExecutionSummary> = (value,
     skipped_frames: field(f, path, 'skipped_frames', nonNegativeInteger),
     first_seq: field(f, path, 'first_seq', nullable(positiveInteger)),
     last_seq: field(f, path, 'last_seq', nullable(positiveInteger)),
-    first_at_ns: field(f, path, 'first_at_ns', nullable(safeInteger)),
-    last_at_ns: field(f, path, 'last_at_ns', nullable(safeInteger)),
+    first_at_ns: nullableBigIntField(f, 'first_at_ns', `${path}.first_at_ns`),
+    last_at_ns: nullableBigIntField(f, 'last_at_ns', `${path}.last_at_ns`),
   };
 };
 
@@ -210,8 +211,8 @@ const readCanExportNetworkGapInfo: Reader<CanExportNetworkGapInfo> = (value, pat
   return {
     network: field(f, path, 'network', string),
     dropped_frames: field(f, path, 'dropped_frames', nonNegativeInteger),
-    dropped_from_ns: field(f, path, 'dropped_from_ns', nullable(safeInteger)),
-    dropped_before_ns: field(f, path, 'dropped_before_ns', nullable(safeInteger)),
+    dropped_from_ns: nullableBigIntField(f, 'dropped_from_ns', `${path}.dropped_from_ns`),
+    dropped_before_ns: nullableBigIntField(f, 'dropped_before_ns', `${path}.dropped_before_ns`),
     untimed_dropped: field(f, path, 'untimed_dropped', nonNegativeInteger),
     evicted_in_scope: field(f, path, 'evicted_in_scope', boolean),
   };
