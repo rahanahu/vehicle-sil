@@ -1134,8 +1134,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
               total_frames: 5_000,
               dropped_frames: 200,
               untimed_dropped: 0,
-              dropped_from_ns: 0,
-              dropped_before_ns: 200_000_000,
+              dropped_from_ns: 0n,
+              dropped_before_ns: 200_000_000n,
               dropped_from_ms: 0,
               dropped_before_ms: 200,
             },
@@ -1163,14 +1163,14 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         route: '/api/runs/{run_id}/can/buckets',
         payload: {
           retention,
-          from_ns: 200_000_000,
-          to_ns: 5_000_000_000,
+          from_ns: 200_000_000n,
+          to_ns: 5_000_000_000n,
           from_ms: 200,
           to_ms: 5_000,
           buckets: [
             {
-              from_ns: 200_000_000,
-              to_ns: 2_600_000_000,
+              from_ns: 200_000_000n,
+              to_ns: 2_600_000_000n,
               from_ms: 200,
               to_ms: 2_600,
               count: 2_400,
@@ -1215,7 +1215,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
             {
               frame: {
                 seq: 201,
-                at_ns: 200_000_000,
+                at_ns: 200_000_000n,
                 at_ms: 200,
                 network: 'J1939_CAN',
                 id: 0x1cecff21,
@@ -1730,6 +1730,13 @@ describe('v0.13.0 >2^53 bigint HTTP & WS wire precision', () => {
     const rawBody = `{
       "format": 1,
       "retention": {
+        "available": true,
+        "recording": false,
+        "closed": true,
+        "clean_close": true,
+        "max_bytes": 1024,
+        "retained_bytes": 512,
+        "chunk_count": 1,
         "format": 1,
         "total_frames": 2,
         "retained_frames": 2,
