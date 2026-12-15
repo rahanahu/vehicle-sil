@@ -92,6 +92,37 @@ describe('the condition of a value and whether it can be written', () => {
     );
   });
 
+  it('downgrades paused reading to live when simulation resumes past its time_epoch', () => {
+    const pausedEpoch4 = { ...reading, paused: true, timeEpoch: 4, simNs: 100_000_000n };
+    // Resumed to time_epoch 5 -> older epoch 4 paused reading becomes live immediately
+    expect(
+      valueCondition({
+        ...base,
+        reading: pausedEpoch4,
+        pauseStopPoint: { paused: false, pausedAtNs: null, timeEpoch: 5, holding: false },
+      }),
+    ).toEqual({ kind: 'live', reading: pausedEpoch4 });
+
+    // Without timeEpoch or with equal/newer timeEpoch, paused reading stays paused (pre-state delivery)
+    const pausedNoEpoch = { ...reading, paused: true };
+    expect(
+      valueCondition({
+        ...base,
+        reading: pausedNoEpoch,
+        pauseStopPoint: { paused: false, pausedAtNs: null, timeEpoch: 5, holding: false },
+      }),
+    ).toEqual({ kind: 'paused', reading: pausedNoEpoch });
+
+    const pausedNewerEpoch = { ...reading, paused: true, timeEpoch: 6, simNs: 200_000_000n };
+    expect(
+      valueCondition({
+        ...base,
+        reading: pausedNewerEpoch,
+        pauseStopPoint: { paused: false, pausedAtNs: null, timeEpoch: 5, holding: false },
+      }),
+    ).toEqual({ kind: 'paused', reading: pausedNewerEpoch });
+  });
+
   it('lets a parameter be written only before the first step', () => {
     const parameter = info({ role: 'parameter' });
     const ready = {

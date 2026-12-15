@@ -44,6 +44,43 @@ describe('Connection', () => {
     expect(c.state.get()).toBe('closed');
   });
 
+  it('emits 0 subsequent greeting or watch frames when socket.send synchronously closes the connection', () => {
+    const sent: string[] = [];
+    let afterGreetingCalls = 0;
+    let openHandler: (() => void) | null = null;
+    const c = new Connection({
+      url: 'ws://127.0.0.1:1/ws',
+      greeting: () => [
+        { type: 'auth', token: 'secret' },
+        { type: 'subscribe', channel: 'extra' },
+      ],
+      afterGreeting: () => {
+        afterGreetingCalls += 1;
+        return [{ type: 'watch', watch_id: 1, vars: [] }];
+      },
+      socket: (_url, handlers) => {
+        openHandler = handlers.open;
+        return {
+          send(text: string) {
+            sent.push(text);
+            if (sent.length === 1) {
+              c.close();
+            }
+          },
+          close() {
+            // closed synchronously
+          },
+        };
+      },
+    });
+    c.connect();
+    expect(openHandler).not.toBeNull();
+    openHandler!();
+    expect(sent).toEqual([JSON.stringify({ type: 'auth', token: 'secret' })]);
+    expect(afterGreetingCalls).toBe(0);
+    expect(c.state.get()).toBe('closed');
+  });
+
   it('does not let a cancelled attempt replace the connection started by its subscriber', () => {
     const c = connection();
     let replaced = false;

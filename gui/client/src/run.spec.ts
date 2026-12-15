@@ -1,4 +1,4 @@
-import { GuiClient, createClient } from './client';
+import { GuiClient, buildClient, createClient } from './client';
 import { BATCH_MS, backoffMs } from './connection';
 import { DEFAULT_TIMEOUT_MS, HttpError } from './http';
 import { runOutcome } from './session-state';
@@ -410,5 +410,142 @@ describe('RunControl', () => {
     seedSession();
     run.stop();
     expect(http.expectOne('api/stop-session').request.timeoutMs).toBeUndefined();
+  });
+
+  it('B1.3b/B1.3c: direct client.run.start() and stop() settle immediately on client.close() with unresponsive transports and ignore late errors', async () => {
+    const callbacks: Parameters<typeof http.transport>[1][] = [];
+    const unresponsiveSockets = new FakeWebSockets();
+    const low = createClient({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      http: (_req, done) => {
+        // Intentionally ignore req.signal and never invoke done() on abort.
+        callbacks.push(done);
+      },
+      socket: unresponsiveSockets.factory,
+    });
+    low.connect();
+    const sock = unresponsiveSockets.last();
+    sock.open();
+
+    let startSettled = false;
+    const startP = low.run.start({ file: 'a.yaml', disable: [] }).then(
+      () => {
+        startSettled = true;
+      },
+      (err: unknown) => {
+        startSettled = true;
+        return err;
+      },
+    );
+    expect(low.run.starting.get()).toBe(true);
+    expect(callbacks).toHaveLength(1);
+
+    low.close();
+    const startErr = await startP;
+    expect(startSettled).toBe(true);
+    expect(startErr).toBeInstanceOf(Error);
+    expect(low.run.starting.get()).toBe(false);
+    expect(low.run.error.get()).toBeNull();
+
+    // Late transport error callback after close MUST NOT mutate low.run.error.
+    callbacks[0]!({ ok: false, error: new HttpError(500, 'late start boom', null) });
+    expect(low.run.error.get()).toBeNull();
+    expect(low.run.starting.get()).toBe(false);
+
+    // Direct client.run.stop() on unresponsive transport
+    const stopCallbacks: Parameters<typeof http.transport>[1][] = [];
+    const stopSockets = new FakeWebSockets();
+    const low2 = createClient({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      http: (_req, done) => {
+        stopCallbacks.push(done);
+      },
+      socket: stopSockets.factory,
+    });
+    low2.connect();
+    const sock2 = stopSockets.last();
+    sock2.open();
+    const summary = runningSummary('1');
+    sock2.send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
+      instance: 'test-instance',
+      stream_seq: 1,
+      session: summary,
+      allowed: summary['allowed'],
+      replay: null,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+    });
+    sock2.send({ type: 'synced', stream_seq: 1, run_id: '1', last_seq: 0 });
+    vi.advanceTimersByTime(BATCH_MS);
+
+    let stopSettled = false;
+    const stopP = low2.run.stop().then(
+      () => {
+        stopSettled = true;
+      },
+      (err: unknown) => {
+        stopSettled = true;
+        return err;
+      },
+    );
+    expect(low2.run.stopping.get()).toBe('stop');
+    expect(stopCallbacks).toHaveLength(1);
+
+    low2.close();
+    const stopErr = await stopP;
+    expect(stopSettled).toBe(true);
+    expect(stopErr).toBeInstanceOf(Error);
+    expect(low2.run.stopping.get()).toBeNull();
+    expect(low2.run.stopWhileStarting.get()).toBe(false);
+    expect(low2.run.error.get()).toBeNull();
+
+    // Late transport error callback after close MUST NOT mutate low2.run.error.
+    stopCallbacks[0]!({ ok: false, error: new HttpError(500, 'late stop boom', null) });
+    expect(low2.run.error.get()).toBeNull();
+    expect(low2.run.stopping.get()).toBeNull();
+  });
+
+  it('RunControl.start() invokes beforeSend with hasUnobservedStart() === true, rolls back cleanly when canSend() returns false, and resets hasUnobservedStart() on dispose()', async () => {
+    let sends = 0;
+    const built = buildClient({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      http: () => {
+        sends += 1;
+      },
+      socket: new FakeWebSockets().factory,
+    });
+    let allow = true;
+    let sawUnobservedInBeforeSend = false;
+    const startP = built.runControl.start(
+      { file: 'a.yaml', disable: [] },
+      {
+        beforeSend: () => {
+          sawUnobservedInBeforeSend = built.runControl.hasUnobservedStart();
+          allow = false;
+        },
+        canSend: () => allow,
+      },
+    );
+    await expect(startP).rejects.toThrow('closed before start was sent');
+    expect(sawUnobservedInBeforeSend).toBe(true);
+    expect(sends).toBe(0);
+    expect(built.runControl.starting.get()).toBe(false);
+    expect(built.runControl.hasUnobservedStart()).toBe(false);
+    expect(built.runControl.stopWhileStarting.get()).toBe(false);
+
+    // Post-handoff dispose on unresponsive transport resets hasUnobservedStart() to false.
+    allow = true;
+    const start2 = built.runControl.start({ file: 'a.yaml', disable: [] });
+    expect(sends).toBe(1);
+    expect(built.runControl.hasUnobservedStart()).toBe(true);
+    built.client.close();
+    await expect(start2).rejects.toThrow('client was closed');
+    expect(built.runControl.starting.get()).toBe(false);
+    expect(built.runControl.hasUnobservedStart()).toBe(false);
   });
 });

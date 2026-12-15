@@ -12,7 +12,12 @@ from typing import Any, Literal
 from . import __version__, control
 from .allowed import RunFacts
 from .can_trace import CAN_LIMITS, CanLimits
-from .contracts import PROTOCOL, StopSessionRequest, parse_time_command_request
+from .contracts import (
+    PROTOCOL,
+    StopSessionRequest,
+    parse_time_command_request,
+    parse_time_command_request_with_options,
+)
 from .launcher import (
     NO_CONNECTION,
     SPEED_MAX,
@@ -280,6 +285,33 @@ def can_request_stop(run_facts: RunFacts, *, force: bool) -> bool:
     return run_facts.stoppable and run_facts.stop != "forced" and (force or run_facts.stop == "none")
 
 
+def validate_time_command_with_options(
+    body: dict,
+    *,
+    instance: str,
+    starting: bool,
+    current_run_id: str | None,
+    session_state: str | None,
+    launcher_running: bool,
+    can_send: bool,
+    launcher_state: dict | None,
+) -> tuple[dict, bool, int | None]:
+    try:
+        command, run_id, req_instance, wait, wait_timeout_ms = parse_time_command_request_with_options(body)
+    except ValueError as exc:
+        raise Refused(400, "invalid-field", str(exc)) from None
+    pre_detail = {"mutated": False} if wait else None
+    if req_instance != instance or starting or current_run_id is None or run_id != current_run_id:
+        raise Refused(409, "session-changed", "the run has changed: no time command was sent", pre_detail)
+    if session_state != "running" or not launcher_running or not can_send:
+        raise Refused(409, "not-running", "no simulation is running: time commands go to the run that is "
+                                          "running", pre_detail)
+    said = launcher_refusal(launcher_state, command["command"])
+    if said is not None and said[0] == "not-running":
+        raise Refused(409, "not-running", said[1], pre_detail)
+    return command, wait, wait_timeout_ms
+
+
 def validate_time_command(
     body: dict,
     *,
@@ -291,18 +323,16 @@ def validate_time_command(
     can_send: bool,
     launcher_state: dict | None,
 ) -> dict:
-    try:
-        command, run_id, req_instance = parse_time_command_request(body)
-    except ValueError as exc:
-        raise Refused(400, "invalid-field", str(exc)) from None
-    if req_instance != instance or starting or current_run_id is None or run_id != current_run_id:
-        raise Refused(409, "session-changed", "the run has changed: no time command was sent")
-    if session_state != "running" or not launcher_running or not can_send:
-        raise Refused(409, "not-running", "no simulation is running: time commands go to the run that is "
-                                          "running")
-    said = launcher_refusal(launcher_state, command["command"])
-    if said is not None and said[0] == "not-running":
-        raise Refused(409, "not-running", said[1])
+    command, _, _ = validate_time_command_with_options(
+        body,
+        instance=instance,
+        starting=starting,
+        current_run_id=current_run_id,
+        session_state=session_state,
+        launcher_running=launcher_running,
+        can_send=can_send,
+        launcher_state=launcher_state,
+    )
     return command
 
 

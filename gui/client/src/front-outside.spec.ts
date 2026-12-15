@@ -232,13 +232,55 @@ describe('the front door: connecting outside', () => {
       again.flush(passed);
       await fresh;
       // Closed while one is on its way: the one that waits is not sent
-      void rig.front.check({ disable: ['B'] }, file).catch(() => undefined);
-      rig.http.expectOne('api/check');
+      const inFlight = rig.front.check({ disable: ['B'] }, file).catch((e: unknown) => e);
+      const inFlightReq = rig.http.expectOne('api/check');
       const waiting = rig.front.check({ disable: ['C'] }, file).catch((e: unknown) => e);
       rig.front.close();
+      expect(inFlightReq.request.signal?.aborted).toBe(true);
+      expect(await inFlight).toMatchObject({ code: 'closed', outcome: 'unknown' });
       expect(await waiting).toMatchObject({ code: 'closed', outcome: 'refused' });
       await expect(rig.front.check({}, file)).rejects.toMatchObject({ code: 'closed' });
       rig.http.expectNone('api/check');
+    });
+
+    it('head check settles immediately as closed/unknown on unresponsive transport, and queued check aborts immediately while head is in flight', async () => {
+      const rig = await open();
+      const file = { file: 'connect.yaml' };
+      const passed = httpExample('check-connect').response;
+
+      // 1. Queued check with caller signal rejects immediately while checks[0] is still unanswered (0 sends)
+      const head = rig.front.check({ disable: ['A'] }, file);
+      const headReq = rig.http.expectOne('api/check');
+      const queuedAc = new AbortController();
+      const queued = rig.front
+        .check({ disable: ['B'] }, { ...file, signal: queuedAc.signal })
+        .catch((e: unknown) => e);
+      queuedAc.abort(new Error('cancelled while waiting'));
+      // Must settle BEFORE headReq is flushed!
+      expect(await queued).toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+        message: 'cancelled while waiting',
+      });
+      headReq.flush(passed);
+      await head;
+      rig.http.expectNone('api/check');
+
+      // 2. Head check (checks[0]) and describeAgain() settle immediately on front.close() even when transport never responds
+      const stuckCheck = rig.front.check({ disable: ['D'] }, file);
+      const stuckReq = rig.http.expectOne('api/check');
+      expect(stuckReq.request.signal?.aborted).toBe(false);
+      rig.front.close();
+      expect(stuckReq.request.signal?.aborted).toBe(true);
+      await expect(stuckCheck).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
+
+      const rig2 = await open();
+      const stuckDescribe = rig2.front.describeAgain(file);
+      const stuckDescribeReq = rig2.http.expectOne('api/describe');
+      expect(stuckDescribeReq.request.signal?.aborted).toBe(false);
+      rig2.front.close();
+      expect(stuckDescribeReq.request.signal?.aborted).toBe(true);
+      await expect(stuckDescribe).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
     });
 
     it('refuses to check an intent with a field it does not know, without sending', async () => {
@@ -445,7 +487,9 @@ describe('the front door: connecting outside', () => {
         expect(plain).not.toBe(described);
         rig.http.expectNone('api/describe');
         // A page check is not a describe, and neither is a check of a text
-        expect(rig.front.check({}, { ...file, fresh: true })).not.toBe(described);
+        const freshCheck = rig.front.check({}, { ...file, fresh: true });
+        freshCheck.catch(() => undefined);
+        expect(freshCheck).not.toBe(described);
         going.flush(await example('check-connect'));
         await page;
         const sent = await vi.waitFor(() => rig.http.expectOne('api/describe'));

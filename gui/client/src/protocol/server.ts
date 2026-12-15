@@ -3,6 +3,8 @@
  * come from the launcher (check, result, events) have the shapes of launcher.ts. Rules of the parsers: read.ts.
  */
 
+export { parseProtocolJson } from './json-bigint';
+
 export {
   PROTOCOL_VERSION,
   readRuntimeStatus,
@@ -107,7 +109,10 @@ export type {
   StopSessionRequestBody,
   TimeAnswer,
   TimeCommand,
+  TimeCommandAck,
+  TimeCommandDecision,
   TimeCommandName,
+  TimeCommandRequest,
   WriteAnswer,
 } from './server-http';
 

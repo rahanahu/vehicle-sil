@@ -98,7 +98,8 @@ const stop = watch([client.status, client.controls], (status, controls) => {
 
 try {
   await client.time.pause();
-  await client.time.step(100); // 時刻が進み再び一時停止したときに解決する
+  const win = await client.time.step(100); // 正確な停止点が確定したときに StepWindow で解決する
+  console.log(win.from_ms, win.to_ms, win.delta_ms);
 } catch (error) {
   if (error instanceof ActionError) console.log(error.code, error.message, error.outcome);
 }
@@ -108,10 +109,11 @@ try {
 
 ### `status`、`clock`、`controls`
 
-- **`status`**: `{ link, run, run_id, file, result, problem }`。
+- **`status`**: `{ link, run, run_id, target, file, result, problem }`。
   - `link`: `'connecting' | 'online' | 'offline' | 'rejected' | 'incompatible'`。
   - `run`: `'none' | 'starting' | 'waiting' | 'running' | 'paused' | 'stopping' | 'ended' | 'crashed'`。
   - `run_id`: `string | null` — 実行中、開始応答受信済み（`starting`）、または直近に終了・異常終了した実行のサーバー側 `run_id`（一度も実行がない場合や、次の開始要求がまだ新しい `run_id` を受け取っていない間は `null`）。
+  - `target`: `RunTarget | null` — 現在または直近セッションの `{ instance, run_id }`（`'stopping'` 中も保持）。未確定時は `null`。
   - `result`: `run` が `'ended'` または `'crashed'` のとき `{ end, scenario, ok, message }`。
   - `problem`: `{ code, message } | null` — 接続エラーを最優先し、それ以外はランチャー異常終了・実行失敗・直近の操作失敗のうち最新のもの（変数書き込み失敗は `variable.get().problem` に出ます）。
 - **`clock`**: `{ sim_ms, speed, actual_speed, pacing }`（`pacing`: `'not-paced' | 'on-time' | 'late'`）。`sim_ms` は頻繁に更新されるため `status` から分離しています。実行がアクティブな間は、受信した `values` フレームに含まれるより新しい `sim_ms` も取り込むため、高頻度な変数 watch に対して時計表示が遅れません。実行切り替え時にリセットされ、終了・異常終了・後処理中（`finishing`）のセッション時刻を超えることはありません。
@@ -124,7 +126,7 @@ try {
 - **`run.ready(options?)`**: `status.run` が `'running'` または `'paused'` に到達するまで待ち（`status.link === 'connecting'` の間は初回同期を待ってから判定）、`FrontStatus` で解決します。異常終了（`launcher-crashed`）、終了（`ended` / `run-failed`）、停止中（`stopping`）、未実行（同期後の `not-running`）、接続失敗、または `close()` で即座に reject します。
 - **`run.done(options?)`**: `status.run` が `'ended'` または `'crashed'` になり非 null の `result` がそろうまで待ち（`status.link === 'connecting'` の間は初回同期を待ってから判定）、`FrontResult` で解決します。実行が無いとき（同期後の `not-running`）、接続失敗、または `close()` で即座に reject します。
 - **`run.stop()` / `run.forceStop(target?)`**: 実行を停止します。`await connect()` 直後の `link === 'connecting'` 中に `run.stop()`、`run.forceStop()`、`time.*()`、`variable().enqueue()` / `write()` を呼んだ場合、初回 WebSocket 同期の完了（上限 `answerTimeoutMs`）を自動で待ってから送出します。
-- **`time.pause()` / `resume()` / `step(ms)` / `runUntil(ms)` / `setSpeed(value)`**: `step` と `runUntil` は目標時刻へ到達して再び一時停止したときに解決します。到達前に別クライアントや標準入力から別のコマンドが入ると `ActionError('interrupted', ..., 'unknown')` で reject します。
+- **`time.pause(options?)` / `resume(options?)` / `step(ms, options?)` / `runUntil(atMs, options?)` / `setSpeed(value, options?)`**: `TimeActionOptions`（`{ target?, signal?, timeoutMs? }`）を受け取ります（裸の `{ instance, run_id }` は実行時に `ActionError('invalid-argument', ..., 'refused')` で拒否されます）。`pause` は常に `POST /api/time` を送出し WS `state` の停止遷移完了で解決、`resume` は既に走行中なら無通信解決し停止中なら WS `state.paused === false` で解決、`step` / `runUntil` は `if_time_epoch` CAS 付きで送出し受理と厳密停止点（`paused_at_ns === BigInt(at_ms) * 1_000_000n`・`time_epoch === E + 1`・`holding === false`）の確定のみ（ライブ Watch UI の更新待ちなし）で 6 キーの `StepWindow`（`{ from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold }`）を返します。到達前に別クライアントや標準入力から別のコマンドや世代更新が入ると `ActionError('interrupted', ..., 'unknown')` で reject します。
 - **`until(source, test, { timeoutMs?, signal?, failIf? })`**: `test` を満たす最初の値で解決します（現在値も即検査）。`failIf(value)` が `ActionError`、`Reason`、`string`、または `true` を返すと `timeoutMs` を待たず即座に `ActionError` で reject します。それ以外のタイムアウトや中断では `ActionError('timeout' | 'aborted', ..., 'unknown')` で reject します（タイムアウト時は `(last observed: ...)` で最後に観測した値を含みます）。オプションは camelCase（`timeoutMs`、`signal`、`failIf`）のみで、未知キーは `unknown-field` で拒否されます。
 - **`timeline(options?)`、`timelineUrl`、`timelines` — 完了済み・`--speed max` 実行の調査**: `client.timeline({ runId?, url?, signal? })` は認証付きトランスポート経由でタイムライン JSON を取得します（`GET api/timeline/<run_id>` または相対パスの `options.url`。省略時は現在の `client.timelineUrl.get()` を使い、未生成なら `no-timeline` で reject。失敗しても `status.problem` は書き換えません）。`client.timelineUrl.get()`（および `session.timelineUrl`）はシナリオ実行と `record`・`record_events`・`record_can` 指定の手動実行の両方で `api/timeline/<run_id>` を指します。`client.timelines`（`Readable<readonly RetainedTimelineSummary[]>`、`front.low.session.timelines` のエイリアス）はサーバーが保持中のタイムライン一覧を古い順で保持し、`status` や `session` の購読者が `ended` を観測する前に原子的に更新されます。ライブ変数ポーリングでは取りこぼす完了後の実行や `--speed max` の高速実行を全ステップ精度で調べるには、このタイムライン JSON を取得してください（サーバーは `--keep-runs N` 件、既定 4 件を保持し、過去の成功 run より失敗 run を優先して残します）。
 - **`dashboard(options?)`**: `options.file`（省略時は起動時のファイル）の隣のダッシュボードファイルを `GET api/dashboard` で読み込み、`Promise<DashboardResponse>` を返します。失敗しても `status.problem` は書き換えません。

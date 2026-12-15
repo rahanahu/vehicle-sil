@@ -35,6 +35,7 @@ export type {
 } from './watch-variables';
 export { ActionError } from './front-types';
 export type {
+  AbortSignalLike,
   ConnectEntry,
   ConnectListError,
   ConnectTarget,
@@ -62,9 +63,11 @@ export type {
   Reason,
   RunState,
   StagedParameterInput,
+  StepWindow,
   SweepCase,
   SweepCaseResult,
   SweepOptions,
+  TimeActionOptions,
   VariableScalar,
   VariableView,
   VariableWrite,
@@ -505,7 +508,10 @@ export type {
   SummaryTime,
   TimeAnswer,
   TimeCommand,
+  TimeCommandAck,
+  TimeCommandDecision,
   TimeCommandName,
+  TimeCommandRequest,
   TimeReport,
   TrafficNetwork,
   TrafficParticipant,

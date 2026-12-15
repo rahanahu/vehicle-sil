@@ -1,21 +1,31 @@
-import { ActionError } from './front-types';
+import { connect } from './front';
+import { ActionError, type Front } from './front-types';
 import { noteOf, noteReasonOf } from './front-variable';
-import { HttpError } from './http';
-import type { ValueCondition } from './variable-state';
+import { HttpError, type HttpTransport } from './http';
+import { parseProtocolJson } from './protocol';
+import { FakeHttp } from './testing/fake-http';
+import { FakeWebSockets } from './testing/fake-web-socket';
+import { type ValueCondition, valueCondition } from './variable-state';
+import { WatchRegistry } from './variables-watches';
 import {
   Rig,
   alreadyRunning,
+  notRunning,
+  ok,
   pausedState,
   refusal,
   serverAllowed,
+  startOk,
   stateEvent,
   summary,
   useFrontHarness,
   helloMsg,
 } from './testing/front-harness';
+import { makeVarDef, makeVariablesSummary } from './testing/variables-harness';
 
 describe('the front door: a variable', () => {
-  const { event, open, running } = useFrontHarness();
+  const harness = useFrontHarness();
+  const { event, open, running } = harness;
 
   /** A run with the variable Engine.engine.offset, and the launcher's state `state`. */
   async function withVariable(state: unknown = stateEvent(1)): Promise<Rig> {
@@ -996,5 +1006,675 @@ describe('the front door: a variable', () => {
         expect(noteOf(condition)).toBe(reason!.message);
       }
     });
+
+    it('matches paused stop point P=(paused_at_ns, time_epoch, holding), preserves low-rate ECU invariance, and handles out-of-order state arrival', async () => {
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          session: {
+            ...summary({}, '1'),
+            variables: makeVariablesSummary([
+              {
+                name: 'Engine',
+                connected: true,
+                variables: [makeVarDef('rpm'), makeVarDef('slow_temp')],
+              },
+            ]),
+          },
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+        event(
+          stateEvent(1, {
+            paused: true,
+            paused_at_ms: 100,
+            paused_at_ns: 100_000_000,
+            time_epoch: 1,
+            holding: false,
+          }),
+        ),
+        { type: 'synced', run_id: '1', last_seq: null },
+      );
+
+      const rpm = rig.front.variable('Engine.rpm');
+      const slowTemp = rig.front.variable('Engine.slow_temp');
+      const stopRpm = rpm.subscribe(() => undefined);
+      const stopTemp = slowTemp.subscribe(() => undefined);
+      await rig.turn();
+
+      // Unread key reports waiting while paused at P1.
+      expect(rpm.get().condition.kind).toBe('waiting');
+      expect(rpm.get().stale).toBe(false);
+
+      // Frame matching P1 transitions rpm to paused; low-rate ECU slow_temp with older sample_ns
+      // (20 ms < 100 ms) is STILL paused (never marked stale solely for older sample_ns).
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 100,
+        sim_ns: 100_000_000,
+        time_epoch: 1,
+        paused: true,
+        holding: false,
+        peers: {
+          Engine: {
+            sample_ms: 20,
+            sample_ns: 20_000_000,
+            sample_seq: 2,
+            values: { rpm: 1500, slow_temp: 70 },
+          },
+        },
+      });
+      expect(rpm.get().condition.kind).toBe('paused');
+      expect(rpm.get().stale).toBe(false);
+      expect(slowTemp.get().condition.kind).toBe('paused');
+      expect(slowTemp.get().stale).toBe(false);
+
+      // Advance stop point P1 (100ms, epoch 1) -> P2 (200ms, epoch 2): cached P1 readings become stale.
+      await rig.deliver(
+        event(
+          stateEvent(2, {
+            paused: true,
+            paused_at_ms: 200,
+            paused_at_ns: 200_000_000,
+            time_epoch: 2,
+            holding: false,
+          }),
+        ),
+      );
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+      expect(slowTemp.get().condition.kind).toBe('stale');
+      expect(slowTemp.get().stale).toBe(true);
+
+      // Never construct stop point from display sim_ms: a frame lacking sim_ns cannot satisfy P2.
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 200,
+        sim_ns: null,
+        time_epoch: 2,
+        paused: true,
+        holding: false,
+        peers: { Engine: { sample_ms: 200, values: { rpm: 1550 } } },
+      });
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+
+      // Matching P2 frame clears stale back to paused (even with older low-rate sample_ns).
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 200,
+        sim_ns: 200_000_000,
+        time_epoch: 2,
+        paused: true,
+        holding: false,
+        peers: {
+          Engine: {
+            sample_ms: 100,
+            sample_ns: 100_000_000,
+            sample_seq: 3,
+            values: { rpm: 1600, slow_temp: 71 },
+          },
+        },
+      });
+      expect(rpm.get().condition.kind).toBe('paused');
+      expect(rpm.get().stale).toBe(false);
+      expect(rpm.get().value).toBe(1600);
+      expect(slowTemp.get().condition.kind).toBe('paused');
+      expect(slowTemp.get().stale).toBe(false);
+
+      // Same paused_at_ns (200ms) with NEW time_epoch=3 marks reading stale until epoch 3 arrives,
+      // even when value and sample_ms are identical.
+      await rig.deliver(
+        event(
+          stateEvent(3, {
+            paused: true,
+            paused_at_ms: 200,
+            paused_at_ns: 200_000_000,
+            time_epoch: 3,
+            holding: false,
+          }),
+        ),
+      );
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 200,
+        sim_ns: 200_000_000,
+        time_epoch: 3,
+        paused: true,
+        holding: false,
+        peers: { Engine: { sample_ms: 100, sample_ns: 100_000_000, values: { rpm: 1600 } } },
+      });
+      expect(rpm.get().condition.kind).toBe('paused');
+      expect(rpm.get().stale).toBe(false);
+
+      // Out-of-order: values for P4 (300ms, epoch 4) arrive BEFORE state(P4).
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 300,
+        sim_ns: 300_000_000,
+        time_epoch: 4,
+        paused: true,
+        holding: false,
+        peers: { Engine: { sample_ms: 300, sample_ns: 300_000_000, values: { rpm: 1700 } } },
+      });
+      // Still paused at P3 in state -> P4 reading does not match P3 yet.
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+
+      // State(P4) arrives after values(P4) -> re-evaluates stored (simNs, timeEpoch, holding) -> paused!
+      await rig.deliver(
+        event(
+          stateEvent(4, {
+            paused: true,
+            paused_at_ms: 300,
+            paused_at_ns: 300_000_000,
+            time_epoch: 4,
+            holding: false,
+          }),
+        ),
+      );
+      expect(rpm.get().condition.kind).toBe('paused');
+      expect(rpm.get().stale).toBe(false);
+      expect(rpm.get().value).toBe(1700);
+
+      // holding: true frame or state never reports paused.
+      await rig.deliver(
+        event(
+          stateEvent(5, {
+            paused: true,
+            paused_at_ms: 300,
+            paused_at_ns: 300_000_000,
+            time_epoch: 5,
+            holding: true,
+          }),
+        ),
+      );
+      expect(rpm.get().condition.kind).toBe('stale');
+      expect(rpm.get().stale).toBe(true);
+
+      // Exact >2^53 bigint comparison via parseProtocolJson sidecar + WatchRegistry + valueCondition:
+      // 1ns mismatch (9007199254740992n vs 9007199254740993n) is stale; exact 9007199254740993n is paused.
+      const bigReg = new WatchRegistry({
+        send: () => true,
+        onError: (e) => {
+          throw e;
+        },
+        limits: () => ({}),
+        defaultWatchPeriodMs: 100,
+        clearProblem: () => undefined,
+      });
+      const bigWatch = bigReg.watch([{ peer: 'Engine', name: 'rpm' }]);
+      await rig.turn();
+
+      const stopPointBig = {
+        paused: true,
+        pausedAtNs: 9007199254740993n,
+        timeEpoch: 6,
+        holding: false,
+      };
+      const touchedBig = new Set<string>();
+      const offByOneMsg = parseProtocolJson(
+        '{"type":"values","watch_id":1,"run_id":"1","sim_ms":9007199,"sim_ns":9007199254740992,"time_epoch":6,"paused":true,"holding":false,"peers":{"Engine":{"sample_ms":9007199,"sample_ns":9007199254740992,"sample_seq":9007199254740995,"values":{"rpm":1800}}}}',
+      ) as Record<string, unknown>;
+      bigReg.takeValues(offByOneMsg, touchedBig, () => undefined);
+      const offByOneReading = bigWatch.value({ peer: 'Engine', name: 'rpm' });
+      expect(offByOneReading?.simNs).toBe(9007199254740992n);
+      expect(offByOneReading?.sampleNs).toBe(9007199254740992n);
+      expect(offByOneReading?.sampleSeq).toBe(9007199254740995n);
+      expect(
+        valueCondition({
+          status: 'ready',
+          known: true,
+          reading: offByOneReading,
+          connected: true,
+          peerConnected: true,
+          pauseStopPoint: stopPointBig,
+        }).kind,
+      ).toBe('stale');
+
+      const exactMsg = parseProtocolJson(
+        '{"type":"values","watch_id":1,"run_id":"1","sim_ms":9007199,"sim_ns":9007199254740993,"time_epoch":6,"paused":true,"holding":false,"peers":{"Engine":{"sample_ms":9007199,"sample_ns":9007199254740993,"sample_seq":9007199254740996,"values":{"rpm":1801}}}}',
+      ) as Record<string, unknown>;
+      bigReg.takeValues(exactMsg, touchedBig, () => undefined);
+      const exactReading = bigWatch.value({ peer: 'Engine', name: 'rpm' });
+      expect(exactReading).toMatchObject({
+        value: 1801,
+        simNs: 9007199254740993n,
+        timeEpoch: 6,
+        holding: false,
+        sampleNs: 9007199254740993n,
+        sampleSeq: 9007199254740996n,
+      });
+      expect(
+        valueCondition({
+          status: 'ready',
+          known: true,
+          reading: exactReading,
+          connected: true,
+          peerConnected: true,
+          pauseStopPoint: stopPointBig,
+        }).kind,
+      ).toBe('paused');
+      bigWatch.close();
+
+      stopRpm();
+      stopTemp();
+    });
+  });
+
+  describe('reconnect target-T binding, waitWriteSync abort cleanup, and post-tracker close guard', () => {
+    type WritePathKind =
+      'variable.enqueue' | 'variable.write' | 'enqueueVariables' | 'writeVariables';
+
+    const ALL_WRITE_PATHS: readonly WritePathKind[] = [
+      'variable.enqueue',
+      'variable.write',
+      'enqueueVariables',
+      'writeVariables',
+    ];
+
+    const rpmVars = () =>
+      makeVariablesSummary([
+        { name: 'Engine', connected: true, variables: [makeVarDef('rpm', { unit: 'rpm' })] },
+      ]);
+
+    function invokeWrite(
+      front: Front,
+      kind: WritePathKind,
+      value: number,
+      options?: { signal?: AbortSignal },
+    ): Promise<unknown> {
+      switch (kind) {
+        case 'variable.enqueue':
+          return front.variable('Engine.rpm').enqueue(value, options);
+        case 'variable.write':
+          return front.variable('Engine.rpm').write(value, options);
+        case 'enqueueVariables':
+          return front.enqueueVariables({ Engine: { rpm: value } }, options);
+        case 'writeVariables':
+          return front.writeVariables({ Engine: { rpm: value } }, options);
+      }
+    }
+
+    async function setupSpiedClient(options: { initialSync?: boolean } = {}) {
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      let writeSends = 0;
+      const transport: HttpTransport = (req, done) => {
+        if (req.path === 'api/write') writeSends += 1;
+        http.transport(req, done);
+      };
+      const connectP = connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: transport,
+        socket: fake.factory,
+        answerTimeoutMs: 1000,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      http.expectOne('api/app').flush(harness.app());
+      const front = await connectP;
+      const socket = fake.last();
+      socket.open();
+
+      if (options.initialSync !== false) {
+        socket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: { ...summary({ launcher_state: stateEvent(1) }, 'x-1'), variables: rpmVars() },
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+        );
+        socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+        expect(front.status.get().link).toBe('online');
+        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+      }
+
+      return {
+        front,
+        http,
+        fake,
+        socket,
+        getWriteSends: () => writeSends,
+      };
+    }
+
+    async function reconnectUnsyncedOnRunA() {
+      const ctx = await setupSpiedClient({ initialSync: true });
+      ctx.socket.close(1006, 'drop');
+      await vi.advanceTimersByTimeAsync(500);
+      const newSocket = ctx.fake.last();
+      expect(newSocket).not.toBe(ctx.socket);
+      newSocket.open();
+
+      // Reconnect delivers hello(x, x-1) WITHOUT synced yet -> still connecting, target is (x, x-1)
+      newSocket.send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'x',
+          session: { ...summary({ launcher_state: stateEvent(1) }, 'x-1'), variables: rpmVars() },
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ctx.front.status.get().link).toBe('connecting');
+      expect(ctx.front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+
+      return { ...ctx, newSocket };
+    }
+
+    it.each(ALL_WRITE_PATHS)(
+      'V1 (%s): write queued during unsynced reconnect on Run A rejects session-changed/refused with 0 sends when session switches to Run B',
+      async (kind) => {
+        const ctx = await reconnectUnsyncedOnRunA();
+        const v = ctx.front.variable('Engine.rpm');
+        const p = invokeWrite(ctx.front, kind, 500).catch((e: unknown) => e);
+        expect(ctx.getWriteSends()).toBe(0);
+
+        // Session switches to Run B (x, x-2) + variables + synced(x-2)
+        ctx.newSocket.send({
+          type: 'session',
+          stream_seq: 2,
+          session: { ...summary({ launcher_state: stateEvent(1) }, 'x-2'), variables: rpmVars() },
+        });
+        ctx.newSocket.send({
+          type: 'variables',
+          stream_seq: 3,
+          run_id: 'x-2',
+          variables: rpmVars(),
+        });
+        ctx.newSocket.send({ type: 'synced', stream_seq: 4, run_id: 'x-2', last_seq: 3 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await p).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.getWriteSends()).toBe(0);
+        ctx.http.expectNone('api/write');
+        expect(ctx.front.status.get().problem).toBeNull();
+        expect(v.get().problem).toBeNull();
+        ctx.front.close();
+      },
+    );
+
+    it.each(ALL_WRITE_PATHS)(
+      'V2 (%s): stale Run-A write rejects session-changed/refused while legitimate Run-B write invoked after session(x-2) sends 1 POST api/write and resolves',
+      async (kind) => {
+        const ctx = await reconnectUnsyncedOnRunA();
+        const v = ctx.front.variable('Engine.rpm');
+
+        // Stale write targeting Run A while unsynced on hello(x, x-1)
+        const staleP = invokeWrite(ctx.front, kind, 500).catch((e: unknown) => e);
+        expect(ctx.getWriteSends()).toBe(0);
+
+        // Server delivers session(x-2) BEFORE synced -> still connecting, target is now (x, x-2)
+        ctx.newSocket.send({
+          type: 'session',
+          stream_seq: 2,
+          session: { ...summary({ launcher_state: stateEvent(1) }, 'x-2'), variables: rpmVars() },
+        });
+        await vi.advanceTimersByTimeAsync(100);
+        expect(ctx.front.status.get().link).toBe('connecting');
+        expect(ctx.front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-2' });
+
+        // Legitimate write targeting Run B invoked after observing session(x-2)
+        const freshP = invokeWrite(ctx.front, kind, 600);
+        expect(ctx.getWriteSends()).toBe(0);
+
+        // Now variables + synced(x-2) arrive
+        ctx.newSocket.send({
+          type: 'variables',
+          stream_seq: 3,
+          run_id: 'x-2',
+          variables: rpmVars(),
+        });
+        ctx.newSocket.send({ type: 'synced', stream_seq: 4, run_id: 'x-2', last_seq: 3 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await staleP).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.getWriteSends()).toBe(1);
+        const req = ctx.http.expectOne('api/write');
+        expect(req.request.body).toEqual({
+          run_id: 'x-2',
+          instance: 'x',
+          writes: { Engine: { rpm: 600 } },
+        });
+        req.flush({ run_id: 'x-2', operation: 1 });
+
+        if (kind === 'variable.write' || kind === 'writeVariables') {
+          ctx.newSocket.send({
+            type: 'operation',
+            stream_seq: 5,
+            run_id: 'x-2',
+            seq: 1,
+            state: 'applied',
+            done: true,
+            peers: { Engine: { state: 'applied', applied_at_ms: 100, late: false, reason: null } },
+          });
+          await vi.advanceTimersByTimeAsync(100);
+        }
+
+        await expect(freshP).resolves.toBeDefined();
+        expect(ctx.front.status.get().problem).toBeNull();
+        expect(v.get().problem).toBeNull();
+        ctx.front.close();
+      },
+    );
+
+    it('positive controls: same Run A succeeds, different instance or hello(null) refuses session-changed/refused, and initial connect proceeds onto first Run', async () => {
+      // 1) Reconnect to SAME Run A ((x, x-1) -> (x, x-1)): 1 POST api/write targeting x-1, resolves
+      {
+        const ctx = await reconnectUnsyncedOnRunA();
+        const p = ctx.front.variable('Engine.rpm').enqueue(510);
+        expect(ctx.getWriteSends()).toBe(0);
+
+        ctx.newSocket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(ctx.getWriteSends()).toBe(1);
+        const req = ctx.http.expectOne('api/write');
+        expect(req.request.body).toEqual({
+          run_id: 'x-1',
+          instance: 'x',
+          writes: { Engine: { rpm: 510 } },
+        });
+        req.flush({ run_id: 'x-1', operation: 1 });
+        await expect(p).resolves.toMatchObject({ session: 'x-1', seq: 1 });
+        ctx.front.close();
+      }
+
+      // 2) Reconnect to same run_id but different instance ((x, x-1) -> (y, x-1)): 0 sends, session-changed/refused
+      {
+        const ctx = await setupSpiedClient({ initialSync: true });
+        ctx.socket.close(1006, 'drop');
+        await vi.advanceTimersByTimeAsync(500);
+        const newSocket = ctx.fake.last();
+        newSocket.open();
+        expect(ctx.front.status.get().link).toBe('connecting');
+
+        const p = ctx.front
+          .variable('Engine.rpm')
+          .enqueue(520)
+          .catch((e: unknown) => e);
+        expect(ctx.getWriteSends()).toBe(0);
+
+        newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'y',
+            session: { ...summary({ launcher_state: stateEvent(1) }, 'x-1'), variables: rpmVars() },
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+        );
+        newSocket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await p).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.getWriteSends()).toBe(0);
+        ctx.http.expectNone('api/write');
+        ctx.front.close();
+      }
+
+      // 3) Reconnect to hello(null): 0 sends, session-changed/refused
+      {
+        const ctx = await setupSpiedClient({ initialSync: true });
+        ctx.socket.close(1006, 'drop');
+        await vi.advanceTimersByTimeAsync(500);
+        const newSocket = ctx.fake.last();
+        newSocket.open();
+        expect(ctx.front.status.get().link).toBe('connecting');
+
+        const p = ctx.front
+          .variable('Engine.rpm')
+          .enqueue(530)
+          .catch((e: unknown) => e);
+        expect(ctx.getWriteSends()).toBe(0);
+
+        newSocket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: null,
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+        );
+        newSocket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(await p).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.getWriteSends()).toBe(0);
+        ctx.http.expectNone('api/write');
+        ctx.front.close();
+      }
+
+      // 4) Initial connect (entryTarget === null): write proceeds onto first Run cleanly
+      {
+        const ctx = await setupSpiedClient({ initialSync: false });
+        expect(ctx.front.status.get().link).toBe('connecting');
+        expect(ctx.front.low.session.currentTarget()).toBeNull();
+
+        const p = ctx.front.variable('Engine.rpm').enqueue(540);
+        expect(ctx.getWriteSends()).toBe(0);
+
+        ctx.socket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: { ...summary({ launcher_state: stateEvent(1) }, 'x-1'), variables: rpmVars() },
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+        );
+        ctx.socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(ctx.getWriteSends()).toBe(1);
+        const req = ctx.http.expectOne('api/write');
+        expect(req.request.body).toEqual({
+          run_id: 'x-1',
+          instance: 'x',
+          writes: { Engine: { rpm: 540 } },
+        });
+        req.flush({ run_id: 'x-1', operation: 1 });
+        await expect(p).resolves.toMatchObject({ session: 'x-1', seq: 1 });
+        ctx.front.close();
+      }
+    });
+
+    it('Finding B: aborting signal while waitWriteSync is waiting in connecting rejects aborted/refused and leaks 0 timers/listeners/subscriptions', async () => {
+      const ctx = await setupSpiedClient({ initialSync: false });
+      const timersBefore = vi.getTimerCount();
+
+      const ac = new AbortController();
+      let activeListeners = 0;
+      const listeners = new Set<EventListenerOrEventListenerObject>();
+      const trackedSignal = {
+        get aborted() {
+          return ac.signal.aborted;
+        },
+        get reason() {
+          return ac.signal.reason;
+        },
+        addEventListener: (
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          opts?: AddEventListenerOptions,
+        ) => {
+          listeners.add(listener);
+          activeListeners += 1;
+          ac.signal.addEventListener(type, listener, opts);
+        },
+        removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => {
+          if (listeners.delete(listener)) activeListeners -= 1;
+          ac.signal.removeEventListener(type, listener);
+        },
+      } as unknown as AbortSignal;
+
+      const p = ctx.front
+        .variable('Engine.rpm')
+        .enqueue(555, { signal: trackedSignal })
+        .catch((e: unknown) => e);
+      expect(vi.getTimerCount()).toBe(timersBefore + 1);
+      expect(activeListeners).toBe(1);
+
+      ac.abort();
+      expect(await p).toMatchObject({ code: 'aborted', outcome: 'refused' });
+      expect(vi.getTimerCount()).toBe(timersBefore);
+      expect(activeListeners).toBe(0);
+      expect(ctx.getWriteSends()).toBe(0);
+      expect(ctx.front.status.get().problem).toBeNull();
+
+      // Syncing afterwards must still emit 0 sends.
+      ctx.socket.send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'x',
+          session: { ...summary({ launcher_state: stateEvent(1) }, 'x-1'), variables: rpmVars() },
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+      );
+      ctx.socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ctx.getWriteSends()).toBe(0);
+      ctx.front.close();
+    });
+
+    it.each(ALL_WRITE_PATHS)(
+      'Finding C (%s): synchronous front.close() inside variable.subscribe() fired by beginWriteTracker emits 0 POST api/write sends and rejects closed/refused',
+      async (kind) => {
+        const ctx = await setupSpiedClient({ initialSync: true });
+        const v = ctx.front.variable('Engine.rpm');
+        let closedOnWriting = false;
+        const unsub = v.subscribe((view) => {
+          if (view.writing && !closedOnWriting) {
+            closedOnWriting = true;
+            ctx.front.close();
+          }
+        });
+
+        await expect(invokeWrite(ctx.front, kind, 777)).rejects.toMatchObject({
+          code: 'closed',
+          outcome: 'refused',
+        });
+        expect(closedOnWriting).toBe(true);
+        expect(ctx.getWriteSends()).toBe(0);
+        ctx.http.expectNone('api/write');
+        expect(v.get().writing).toBe(false);
+        unsub();
+      },
+    );
   });
 });

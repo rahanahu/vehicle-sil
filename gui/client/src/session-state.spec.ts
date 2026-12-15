@@ -527,6 +527,7 @@ describe('applyEvents', () => {
     expect(later.intent.start_paused).toBe(true);
     expect(later.lastCommand).toEqual({
       name: 'pause',
+      source: 'stdin',
       accepted: true,
       message: null,
       ms: null,

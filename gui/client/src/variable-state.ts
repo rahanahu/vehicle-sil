@@ -37,6 +37,31 @@ export type ValueCondition =
     }
   | { kind: 'ended'; reading: VariableReading };
 
+/**
+ * Authoritative paused stop point from `session.launcherState`.
+ * Never constructed from display `sim_ms` / `paused_at_ms`.
+ */
+export interface PauseStopPoint {
+  readonly paused: boolean;
+  readonly pausedAtNs: bigint | null;
+  readonly timeEpoch: number | null;
+  readonly holding: boolean;
+}
+
+/** Extracts the authoritative stop point from `session.launcherState` (never from display `sim_ms`). */
+export function pauseStopPointOf(
+  session: Pick<SessionView, 'launcherState'> | null | undefined,
+): PauseStopPoint | null {
+  const launcherState = session?.launcherState;
+  if (!launcherState) return null;
+  return {
+    paused: launcherState.paused === true,
+    pausedAtNs: launcherState.paused_at_ns ?? null,
+    timeEpoch: launcherState.time_epoch ?? null,
+    holding: launcherState.holding === true,
+  };
+}
+
 /** Input of valueCondition. */
 export interface ConditionInput {
   /** State of the variable API (the status of client.variables.state). */
@@ -59,6 +84,12 @@ export interface ConditionInput {
    * `values` sample.
    */
   awaitingRefresh?: boolean;
+  /**
+   * Authoritative paused stop point `(paused_at_ns, time_epoch, holding)` from `session.launcherState`.
+   * When present and paused with stop-point provenance, a reading is `'paused'` only if its frame's
+   * `(simNs, timeEpoch, holding)` matches the stop point; older readings report `'stale'`.
+   */
+  pauseStopPoint?: PauseStopPoint | null;
 }
 
 /** Decides the state of the value. */
@@ -81,6 +112,43 @@ export function valueCondition(input: ConditionInput): ValueCondition {
   if (!input.peerConnected) return { kind: 'stale', reading, why: 'peer' };
   if (input.readFailing) return { kind: 'stale', reading, why: 'reading' };
   if (input.awaitingRefresh) return { kind: 'stale', reading, why: 'connection' };
+  const stopPoint = input.pauseStopPoint;
+  if (stopPoint?.paused) {
+    if (stopPoint.holding || reading.holding === true) {
+      return { kind: 'stale', reading, why: 'reading' };
+    }
+    const hasStopPointMeta = stopPoint.pausedAtNs !== null || stopPoint.timeEpoch !== null;
+    if (hasStopPointMeta) {
+      const simMatches =
+        stopPoint.pausedAtNs !== null &&
+        reading.simNs !== undefined &&
+        reading.simNs !== null &&
+        reading.simNs === stopPoint.pausedAtNs;
+      const epochMatches =
+        stopPoint.timeEpoch === null ||
+        (reading.timeEpoch !== undefined &&
+          reading.timeEpoch !== null &&
+          reading.timeEpoch === stopPoint.timeEpoch);
+      if (reading.paused && simMatches && epochMatches) {
+        return { kind: 'paused', reading };
+      }
+      return { kind: 'stale', reading, why: 'reading' };
+    }
+    return reading.paused ? { kind: 'paused', reading } : { kind: 'live', reading };
+  }
+  if (reading.holding === true) {
+    return { kind: 'stale', reading, why: 'reading' };
+  }
+  if (
+    stopPoint &&
+    !stopPoint.paused &&
+    stopPoint.timeEpoch !== null &&
+    reading.timeEpoch !== undefined &&
+    reading.timeEpoch !== null &&
+    reading.timeEpoch < stopPoint.timeEpoch
+  ) {
+    return { kind: 'live', reading };
+  }
   return reading.paused ? { kind: 'paused', reading } : { kind: 'live', reading };
 }
 

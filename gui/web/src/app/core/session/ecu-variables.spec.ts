@@ -62,7 +62,17 @@ describe('EcuVariables', () => {
     expect(variables.peers().map((peer) => peer.name)).toEqual(['Engine', 'Dashboard']);
     expect(variables.find(DEMAND)).toMatchObject({ type: 'real', unit: '%', min: 0, max: 100 });
     expect(variables.find({ peer: 'Engine', name: 'nothing' })).toBeUndefined();
-    expect(watch.value(DEMAND)).toEqual({ value: 40, sampleMs: 200, simMs: 200, paused: true });
+    expect(watch.value(DEMAND)).toEqual({
+      value: 40,
+      sampleMs: 200,
+      simMs: 200,
+      paused: true,
+      simNs: 200_000_000n,
+      timeEpoch: 1,
+      holding: null,
+      sampleNs: 200_000_000n,
+      sampleSeq: 1n,
+    });
     expect(watch.values()['Engine']?.['engine.demand']?.value).toBe(40);
     expect(watch.history(DEMAND)).toEqual([{ sampleMs: 200, value: 40 }]);
     expect(variables.operations().map((o) => [o.seq, o.state])).toEqual([[1, 'applied']]);

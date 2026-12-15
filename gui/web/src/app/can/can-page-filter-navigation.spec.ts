@@ -783,9 +783,9 @@ describe('CanPage deep history, filter timers, run switching & J1939/Raw navigat
     };
     const j1939Msg = canJ1939Message({
       seq: 2,
-      at_ns: 500_000_000,
+      at_ns: 500_000_000n,
       at_ms: 500,
-      started_at_ns: 500_000_000,
+      started_at_ns: 500_000_000n,
       started_at_ms: 500,
       sa: 0x00,
       da_kind: 'none' as const,

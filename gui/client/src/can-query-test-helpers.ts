@@ -22,8 +22,8 @@ export function makeRetention(overrides: Partial<CanRetention> = {}): CanRetenti
     untimed_dropped: 0,
     oldest_seq: 1,
     latest_seq: 1_000,
-    oldest_at_ns: 0,
-    latest_at_ns: 1_000_000_000,
+    oldest_at_ns: 0n,
+    latest_at_ns: 1_000_000_000n,
     oldest_ms: 0,
     latest_ms: 1_000,
     ...overrides,
@@ -33,7 +33,7 @@ export function makeRetention(overrides: Partial<CanRetention> = {}): CanRetenti
 export function makeQueryItem(seq: number, atMs = seq * 1.0): CanQueryFrameItem {
   return {
     seq,
-    at_ns: Math.round(atMs * 1_000_000),
+    at_ns: BigInt(Math.round(atMs * 1_000_000)),
     at_ms: atMs,
     network: 'J1939_CAN',
     id: 0x0cf00400,
@@ -99,7 +99,7 @@ export function makeJ1939Item(
   atMs = seq * 1.0,
   overrides: Partial<CanJ1939MessageItem> = {},
 ): CanJ1939MessageItem {
-  const atNs = Math.round(atMs * 1_000_000);
+  const atNs = BigInt(Math.round(atMs * 1_000_000));
   return {
     seq,
     first_seq: seq,

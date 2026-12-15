@@ -36,12 +36,13 @@ from .step_coordinator_payload import (
 from .variables import NS_PER_MS, READY, Rejected
 from .variables_state import MergedSnapshot, SnapshotProjectionError
 
-__all__ = ["STEP_STDIN_DRAIN_S", "StepCoordinator", "step_error_detail"]
+__all__ = ["MAX_SAFE_WIRE_ID", "STEP_STDIN_DRAIN_S", "StepCoordinator", "step_error_detail"]
 
 log = logging.getLogger("vehicle_sil_gui")
 
 STEP_STDIN_DRAIN_S = 2.0
 _COMMAND_ID_BASE = 1_000_000_000
+MAX_SAFE_WIRE_ID = min(MAX_ID, (1 << 53) - 1)  # JS Number.MAX_SAFE_INTEGER (MAX_ID is 2**53)
 _PRE_REGISTRATION_REFUSAL_CODES = frozenset({"write-busy", "variables-not-ready", "write-refused"})
 _SHUTDOWN_DRAIN_S = 1.0
 _T = TypeVar("_T")
@@ -193,6 +194,11 @@ class StepCoordinator:
         self._future_pause_at_ns: dict[str, int] = {}
         self._handed_over_runs: set[str] = set()
         self._external_command_ids: dict[str, set[int]] = {}
+        self._external_in_flight: Callable[[str, int], bool] | None = None
+
+    def bind_in_flight_check(self, predicate: Callable[[str, int], bool]) -> None:
+        """Connects external in-flight wire-id lookup (e.g. `TimeCommandWaiters.is_in_flight`)."""
+        self._external_in_flight = predicate
 
     @property
     def active_step(self) -> _ActiveStep | None:
@@ -210,20 +216,46 @@ class StepCoordinator:
                 mutated=False, phase="validate", instance=self._host.instance, run_id=run_id,
             )
 
+    def is_command_id_in_flight(self, run_id: str, cmd_id: int) -> bool:
+        """Returns True if `cmd_id` is currently used by an active step-and-read on `run_id`."""
+        step = self._active_step
+        return step is not None and step.run_id == run_id and step.command_id == cmd_id
+
     def note_external_command_id(self, run_id: str, cmd_id: int) -> None:
         """Records an external `POST /api/time` command id so `StepCoordinator` never collides with it."""
-        if cmd_id > self._command_seq:
+        if self._command_seq < cmd_id <= MAX_SAFE_WIRE_ID:
             self._external_command_ids.setdefault(run_id, set()).add(cmd_id)
 
-    def _next_command_id(self, run_id: str) -> int:
+    def allocate_command_id(
+        self,
+        run_id: str,
+        *,
+        is_in_flight: Callable[[str, int], bool] | None = None,
+    ) -> int:
+        """Allocates the next server-owned command id, skipping external and in-flight ids."""
         reserved = self._external_command_ids.get(run_id)
         while True:
             self._command_seq += 1
-            if self._command_seq > MAX_ID:
+            if self._command_seq > MAX_SAFE_WIRE_ID:
                 self._command_seq = _COMMAND_ID_BASE + 1
-            if reserved is None or self._command_seq not in reserved:
-                return self._command_seq
-            reserved.discard(self._command_seq)
+            candidate = self._command_seq
+            if reserved is not None and candidate in reserved:
+                reserved.discard(candidate)
+                continue
+            if self.is_command_id_in_flight(run_id, candidate):
+                continue
+            if self._external_in_flight is not None and self._external_in_flight(run_id, candidate):
+                continue
+            if (
+                is_in_flight is not None
+                and is_in_flight is not self._external_in_flight
+                and is_in_flight(run_id, candidate)
+            ):
+                continue
+            return candidate
+
+    def _next_command_id(self, run_id: str) -> int:
+        return self.allocate_command_id(run_id)
 
     def _release(self, run: Run, step: _ActiveStep) -> None:
         if self._active_step is step:

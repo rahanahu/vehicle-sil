@@ -53,6 +53,7 @@ class _RunSinkHost(Protocol):
     runtime: LauncherRuntime
     timelines: Timelines
     step_coord: Any
+    time_waiters: Any
     _hub: Hub
     _runs: set[Run]
 
@@ -146,6 +147,7 @@ class _RunSink:
         run.session.launcher_exited(returncode, tell=False)
         run.request_gone = control.remove(run.request)  # the launcher has ended: it needs the file no more
         self._runs.step_coord.on_run_ended(run.session.id)
+        self._runs.time_waiters.on_run_ended(run.session.id)
 
     async def on_run_finished(self, *, output_cut: bool = False, launcher_alive: bool = False) -> None:
         run = self._run
@@ -159,6 +161,7 @@ class _RunSink:
         if not run.request_gone:
             run.request_gone = control.remove(run.request)
         self._runs.step_coord.on_run_ended(run.session.id)
+        self._runs.time_waiters.on_run_ended(run.session.id)
         await self._runs._close_variables(run)  # before the end: the summary sent with it has their last state
         if run.session.ended_at is None:
             run.session.ended_at = now_iso()
@@ -194,4 +197,5 @@ class _RunSink:
                         run.session.id)
         if not run.variables.closed:  # cancelled on the way: the connection is still closed
             await asyncio.shield(self._runs._close_variables(run))
+        self._runs.time_waiters.on_run_ended(run.session.id)
         self._runs._runs.discard(run)

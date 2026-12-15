@@ -659,9 +659,6 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-a/can/buckets'))
       .flush(canBucketsPage(retention, 10.0, 50.0));
-    httpMock
-      .expectOne((r) => r.url.startsWith('api/runs/run-a/can/frames'))
-      .flush(canFramesPage(retention, { networks: ['CAN0'] }));
 
     const latestReqA1 = httpMock.expectOne('api/runs/run-a/can/latest');
     fixture.detectChanges();
@@ -713,9 +710,6 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     httpMock
       .expectOne((r) => r.url.startsWith('api/runs/run-b/can/buckets'))
       .flush(canBucketsPage(retention, 10.0, 50.0));
-    httpMock
-      .expectOne((r) => r.url.startsWith('api/runs/run-b/can/frames'))
-      .flush(canFramesPage(retention, { networks: ['CAN0'] }));
     httpMock.expectOne('api/runs/run-b/can/latest').flush({
       retention,
       entries: [
@@ -742,6 +736,12 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       ],
       overflow: 0,
     });
+    await settle();
+    for (const r of httpMock
+      .match((req) => req.url.startsWith('api/runs/run-b/can/frames'))
+      .filter((t) => !t.cancelled)) {
+      r.flush(canFramesPage(retention, { networks: ['CAN0'] }));
+    }
     await settle();
     expect(byId('can-latest-loading')).toBeNull();
     expect(byId('can-latest-error')).toBeNull();
@@ -1559,9 +1559,9 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
             seq: 200,
             first_seq: 200,
             last_seq: 200,
-            at_ns: 200_000_000,
+            at_ns: 200_000_000n,
             at_ms: 200,
-            started_at_ns: 200_000_000,
+            started_at_ns: 200_000_000n,
             started_at_ms: 200,
             network: 'CAN0',
             pgn: 0x1f004,

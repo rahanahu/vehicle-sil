@@ -1,4 +1,5 @@
 import { ServerProblem, readServerProblem } from './protocol';
+import { parseProtocolJson } from './protocol/index';
 
 /** One request to the GUI server. path is relative to the base (`api/run` and so on, with no leading /). */
 export interface HttpRequest {
@@ -126,27 +127,65 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
     }
     const url = new URL(request.path, options.baseUrl).href;
     const timeoutMs = request.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    let settled = false;
-    const finish = (outcome: HttpOutcome) => {
-      if (settled) return;
-      settled = true;
-      done(outcome);
-    };
     if (request.signal?.aborted) {
-      finish({ ok: false, error: new HttpError(0, 'aborted', null) });
+      done({ ok: false, error: new HttpError(0, 'aborted', null) });
       return;
     }
+    let settled = false;
     const abort = new AbortController();
     let timedOut = false;
     let callerAborted = false;
+    let timer: ReturnType<typeof setTimeout> | undefined = undefined;
+    const finish = (outcome: HttpOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      timer = undefined;
+      try {
+        request.signal?.removeEventListener('abort', onAbort);
+      } catch {
+        // Ignore removeEventListener errors during cleanup.
+      }
+      done(outcome);
+    };
+    const fail = (error: unknown) =>
+      finish({
+        ok: false,
+        error:
+          timedOut && !callerAborted
+            ? HttpError.noAnswer(request.method, request.path, timeoutMs)
+            : new HttpError(0, callerAborted ? 'aborted' : errorMessage(error), null),
+      });
     const onAbort = () => {
       callerAborted = true;
-      abort.abort();
+      try {
+        abort.abort();
+      } catch {
+        // Ignore signal listener errors; settle immediately regardless of fetch implementation.
+      }
+      fail(null);
     };
     request.signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
+    if (settled || request.signal?.aborted) {
+      if (!settled) {
+        onAbort();
+      } else {
+        try {
+          request.signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+      }
+      return;
+    }
+    timer = setTimeout(() => {
       timedOut = true;
-      abort.abort();
+      try {
+        abort.abort();
+      } catch {
+        // Ignore signal listener errors; settle immediately regardless of fetch implementation.
+      }
+      fail(null);
     }, timeoutMs);
     const init: RequestInit = {
       method: request.method,
@@ -156,18 +195,20 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
     };
     if (request.keepalive !== undefined) init.keepalive = request.keepalive;
     if (request.method === 'POST') init.body = JSON.stringify(request.body ?? {});
-    const fail = (error: unknown) =>
-      finish({
-        ok: false,
-        error:
-          timedOut && !callerAborted
-            ? HttpError.noAnswer(request.method, request.path, timeoutMs)
-            : new HttpError(0, callerAborted ? 'aborted' : errorMessage(error), null),
-      });
     send(url, init)
       .then(async (response) => {
         // null if the body is not JSON (unless it has the error shape, the status code reports the failure)
-        const body: unknown = await response.json().catch(() => null);
+        let body: unknown;
+        if (typeof response.text === 'function') {
+          try {
+            const text = await response.text();
+            body = text.length > 0 ? parseProtocolJson(text) : null;
+          } catch {
+            body = null;
+          }
+        } else {
+          body = await response.json().catch(() => null);
+        }
         clearTimeout(timer);
         if (callerAborted || timedOut) {
           fail(null);
@@ -181,7 +222,11 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
       }, fail)
       .finally(() => {
         clearTimeout(timer);
-        request.signal?.removeEventListener('abort', onAbort);
+        try {
+          request.signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
       });
   };
 }

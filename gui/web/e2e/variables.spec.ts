@@ -297,7 +297,8 @@ test('started paused with a control server: Run page waits before step 0 and res
   await page.getByTestId('resume').click();
   expect((await sent).postDataJSON()).toEqual({
     command: 'resume',
-    id: expect.any(Number),
+    wait: true,
+    wait_timeout_ms: 5000,
     run_id: session,
     instance: expect.any(String),
   });

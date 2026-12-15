@@ -34,8 +34,8 @@ function makeExportResponse(
       sas: null,
       das: null,
       da_kind: null,
-      from_ns: 1_000_000,
-      to_ns: 5_000_000,
+      from_ns: 1_000_000n,
+      to_ns: 5_000_000n,
       on_unsupported: 'error',
     },
     report: {
@@ -47,8 +47,8 @@ function makeExportResponse(
         skipped_frames: 0,
         first_seq: 1,
         last_seq: 4,
-        first_at_ns: 1_000_000,
-        last_at_ns: 4_000_000,
+        first_at_ns: 1_000_000n,
+        last_at_ns: 4_000_000n,
       },
       source_gaps: {
         may_have_gaps: false,
@@ -103,8 +103,8 @@ describe('CAN ASC export protocol readers & path builders', () => {
             {
               network: 'CAN_A',
               dropped_frames: 10,
-              dropped_from_ns: 0,
-              dropped_before_ns: 500_000,
+              dropped_from_ns: 0n,
+              dropped_before_ns: 500_000n,
               untimed_dropped: 2,
               evicted_in_scope: true,
             },

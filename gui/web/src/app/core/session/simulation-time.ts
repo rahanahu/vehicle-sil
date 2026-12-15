@@ -95,24 +95,32 @@ export class SimulationTime {
 
   /** 一時停止を送る。失敗は `status.problem` に出る（この Promise は断られても失敗しない）。 */
   pause(target?: RunTarget | null): Promise<void> {
-    return this.send('pause', () => this.front.time.pause(target));
+    return this.send('pause', () =>
+      this.front.time.pause(target !== undefined ? { target } : undefined),
+    );
   }
 
   resume(target?: RunTarget | null): Promise<void> {
-    return this.send('resume', () => this.front.time.resume(target));
+    return this.send('resume', () =>
+      this.front.time.resume(target !== undefined ? { target } : undefined),
+    );
   }
 
   /** 一時停止しているとき、仮想時間を ms 進めて、また止める（ランチャーが刻みの倍数に切り上げる）。 */
   step(ms: number, target?: RunTarget | null): Promise<void> {
-    return this.send('step', () => this.front.time.step(ms, target));
+    return this.send('step', () =>
+      this.front.time.step(ms, target !== undefined ? { target } : undefined),
+    );
   }
 
   /** 速さを変える（一時停止はそのまま）。 */
   setSpeed(value: number | 'max', target?: RunTarget | null): Promise<void> {
-    return this.send('speed', () => this.front.time.setSpeed(value, target));
+    return this.send('speed', () =>
+      this.front.time.setSpeed(value, target !== undefined ? { target } : undefined),
+    );
   }
 
-  private async send(op: OperationName, operation: () => Promise<void>): Promise<void> {
+  private async send(op: OperationName, operation: () => Promise<unknown>): Promise<void> {
     this.last.sending(op);
     try {
       await operation();

@@ -79,12 +79,29 @@ export interface FrontResult {
   message: string;
 }
 
+/** Structural AbortSignal contract usable in both DOM and headless Node TypeScript environments. */
+export interface AbortSignalLike {
+  readonly aborted: boolean;
+  readonly reason?: unknown;
+  addEventListener(
+    type: 'abort',
+    listener: () => void,
+    options?: { readonly once?: boolean },
+  ): void;
+  removeEventListener(type: 'abort', listener: () => void): void;
+}
+
 /** What a screen shows as the state (discrete values only; the time is in `clock`). */
 export interface FrontStatus {
   link: Link;
   run: RunState;
   /** The server's run identifier (`run_id`) of the active, starting (once answered), or last run; null before any run. */
   readonly run_id: string | null;
+  /**
+   * Pinning target `{ instance, run_id }` of the current or last known session (including while `'stopping'`),
+   * or `null` before any run/instance is known.
+   */
+  readonly target?: RunTarget | null;
   /** The configuration file of the run (the last one if none is running); the start-up file when there has been no run. */
   file: string | null;
   /** Set while `run` is `ended` or `crashed`. */
@@ -167,6 +184,8 @@ export class ActionError extends Error {
     readonly findings: readonly Finding[] = [],
     /** Optional structured `detail` from the server's error response (`codec-conflict`, `invalid-codec`, etc.). */
     readonly detail?: unknown,
+    /** Associated write `OperationView` when a write sequence number was assigned (`null` otherwise). */
+    readonly operation: OperationView | null = null,
   ) {
     super(message);
     this.name = 'ActionError';
@@ -380,23 +399,43 @@ export interface FrontRun {
    */
   done(options?: UntilOptions<FrontStatus>): Promise<FrontResult>;
   /** Stops in order. Works whatever the state of the connection (the request is sent if the network is up). */
-  stop(): Promise<void>;
+  stop(target?: RunTarget): Promise<void>;
   /** Stops without waiting for the participants. */
   forceStop(target?: RunTarget): Promise<void>;
 }
 
+/** Options for time actions on `Front` (`target` pins the operation to a specific run). */
+export interface TimeActionOptions {
+  readonly target?: RunTarget | null | undefined;
+  readonly signal?: AbortSignalLike | undefined;
+  readonly timeoutMs?: number | undefined;
+  /** Compile-time guard rejecting legacy v0.12 bare `RunTarget` positional arguments. */
+  readonly instance?: never;
+  readonly run_id?: never;
+}
+
+/** Exact virtual-time interval traversed by a completed `step()` or `runUntil()`. */
+export interface StepWindow {
+  readonly from_ms: number;
+  readonly to_ms: number;
+  readonly delta_ms: number;
+  readonly from_ns: bigint;
+  readonly to_ns: bigint;
+  /** True when stepping out of the initial `start_paused` `holding` gate at `t = 0`. */
+  readonly initial_hold: boolean;
+}
+
 /**
- * Time operations. `pause`, `resume` and `setSpeed` resolve when the launcher has answered; `step` and `runUntil`
- * resolve when time has arrived and the run is paused again (read `clock` after `await`). Another command sent before
- * it arrives (from this page, another page or stdin) rejects it with `interrupted`.
- * Pass the target from the rendered view to refuse the operation if the run changes before dispatch.
+ * Time operations. `pause` and `resume` resolve once the WS state transition completes; `setSpeed` resolves once
+ * accepted; `step` and `runUntil` resolve with the exact `StepWindow` once this command is accepted and its exact
+ * stop point is confirmed (without waiting for live Watch UI frames).
  */
 export interface FrontTime {
-  pause(target?: RunTarget | null): Promise<void>;
-  resume(target?: RunTarget | null): Promise<void>;
-  step(ms: number, target?: RunTarget | null): Promise<void>;
-  setSpeed(value: number | 'max', target?: RunTarget | null): Promise<void>;
-  runUntil(ms: number, target?: RunTarget | null): Promise<void>;
+  pause(options?: TimeActionOptions): Promise<void>;
+  resume(options?: TimeActionOptions): Promise<void>;
+  step(ms: number, options?: TimeActionOptions): Promise<StepWindow>;
+  runUntil(atMs: number, options?: TimeActionOptions): Promise<StepWindow>;
+  setSpeed(value: number | 'max', options?: TimeActionOptions): Promise<void>;
 }
 
 /** What a screen shows for one variable. */

@@ -179,6 +179,7 @@ export class SessionFeed implements ClientSession {
   private resyncing = false;
   private syncedFlag = false;
   private stopTarget: RunTarget | null = null;
+  private runSwitchCounter = 0;
   private readonly current: Writable<SessionView | null>;
   private readonly readyValue: Writable<boolean>;
   private readonly allowedValue: Writable<ServerAllowed | null>;
@@ -299,6 +300,11 @@ export class SessionFeed implements ClientSession {
     return this.stopTarget ? { ...this.stopTarget } : null;
   }
 
+  /** Monotonic counter incremented whenever a WS `hello` or `session` introduces a target `(instance, run_id)` change. */
+  runSwitchSeq(): number {
+    return this.runSwitchCounter;
+  }
+
   report(message: string, count = 1): void {
     this.notify(message, count);
   }
@@ -356,14 +362,30 @@ export class SessionFeed implements ClientSession {
         break;
       }
     }
-    // Make the requests to the connection before notifying subscribers. Set the stop flag before disconnecting (so a
-    // connect() called from within the disconnect notification does not connect)
+    // Make the requests to the connection before notifying subscribers. Set the stop flag and stage
+    // rejected/incompatible values (without notifying yet) before disconnecting so:
+    // - a connect() called from within the disconnect notification does not connect,
+    // - connection.close() still happens before rejected/incompatible subscribers run, and
+    // - subscribers notified synchronously by connection.close() (such as waitForSync and
+    //   front.status) already observe rejected/incompatible instead of a transient 'offline' link.
+    const prevStopped = this.stoppedFlag;
+    const prevRejected = this.rejectedValue.get();
+    const prevIncompatible = this.incompatibleValue.get();
+    let notifyRejected: (() => void) | undefined;
+    let notifyIncompatible: (() => void) | undefined;
     if (stop === 'unauthorized' || stop === 'incompatible') {
       this.stoppedFlag = true;
+      if (stop === 'unauthorized') notifyRejected = this.rejectedValue.setDeferred(true);
+      if (incompatible !== null)
+        notifyIncompatible = this.incompatibleValue.setDeferred(incompatible);
       this.connection.close();
     }
     if (!currentOrigin()) {
-      if (stop === 'unauthorized' || stop === 'incompatible') this.stoppedFlag = false;
+      if (stop === 'unauthorized' || stop === 'incompatible') {
+        this.stoppedFlag = prevStopped;
+        if (notifyRejected) this.rejectedValue.setDeferred(prevRejected);
+        if (notifyIncompatible) this.incompatibleValue.setDeferred(prevIncompatible);
+      }
       return;
     }
     if (stop === 'lost') this.connection.restart();
@@ -373,8 +395,8 @@ export class SessionFeed implements ClientSession {
     });
     if (!currentOrigin()) return;
     if (stop === 'lost' || stop === 'incompatible') this.setSyncedDeferred(false)();
-    if (stop === 'unauthorized') this.rejectedValue.set(true);
-    if (incompatible !== null) this.incompatibleValue.set(incompatible);
+    notifyRejected?.();
+    notifyIncompatible?.();
   }
 
   private apply(
@@ -395,6 +417,7 @@ export class SessionFeed implements ClientSession {
     const selectedRaw: unknown[] = [];
     let firstSwitchRawIndex = -1;
     let lastSwitchRawIndex = -1;
+    let batchRunSwitches = 0;
     let applied = false;
     let synced = this.syncedFlag;
     let syncReset = false;
@@ -457,6 +480,7 @@ export class SessionFeed implements ClientSession {
             session = sessionFromSummary(summary);
           }
           if (switchedInstance || (session?.id ?? null) !== prevId) {
+            batchRunSwitches += 1;
             if (firstSwitchRawIndex < 0) firstSwitchRawIndex = selectedRaw.length;
             lastSwitchRawIndex = selectedRaw.length;
           }
@@ -509,6 +533,7 @@ export class SessionFeed implements ClientSession {
               ? applySummary(session, message.session)
               : sessionFromSummary(message.session);
           if (session.id !== prevId) {
+            batchRunSwitches += 1;
             if (firstSwitchRawIndex < 0) firstSwitchRawIndex = selectedRaw.length;
             lastSwitchRawIndex = selectedRaw.length;
           }
@@ -601,6 +626,7 @@ export class SessionFeed implements ClientSession {
     this.instanceId = instance;
     this.lastStreamSeq = streamSeq;
     this.resyncing = resyncing;
+    if (batchRunSwitches > 0) this.runSwitchCounter += batchRunSwitches;
     commitOrigin(instance);
     this.stopTarget = session && instance ? { run_id: session.id, instance } : null;
     const sessionId = session?.id ?? null;

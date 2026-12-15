@@ -17,6 +17,11 @@ import {
   MAX_WINDOW_ROWS,
   createLazyCanFrame,
 } from './can';
+import {
+  CanConcurrencyGate,
+  createCanConcurrencyGate,
+  isCanSupersededAbort,
+} from './can-concurrency';
 import type { CanRowDecodeCacheSink } from './can-decode-cache';
 import { CanLatestEntry, buildCanLatestEntry } from './can-latest';
 import {
@@ -233,6 +238,8 @@ export interface CanQueryControllerOptions {
   liveFeed?: CanLiveFeedSource;
   /** Optional revision-fenced row decode summary cache updated directly from REST `?decode=summary` responses. */
   decodeCache?: CanRowDecodeCacheSink;
+  /** Optional shared per-client CAN REST concurrency gate (defaults to max 2 concurrent queries). */
+  canGate?: CanConcurrencyGate;
   /** Throttle interval for silent live J1939 tail refreshes (default `150` ms). */
   j1939LiveRefreshMs?: number;
   /** Maximum rows kept in the sliding window (default `MAX_WINDOW_ROWS` = 4,000). */
@@ -264,8 +271,8 @@ export interface CanQueryFetchOptions {
 /** Options for `loadBuckets`. */
 export interface CanBucketsLoadOptions {
   bucketCount?: number;
-  fromNs?: number;
-  toNs?: number;
+  fromNs?: bigint | number;
+  toNs?: bigint | number;
   scanLimitChunks?: number;
 }
 
@@ -395,11 +402,11 @@ const EMPTY_J1939_MESSAGES: readonly CanJ1939MessageItem[] = Object.freeze([]);
 const EMPTY_J1939_FILTER: Readonly<CanJ1939MessageFilterParams> = Object.freeze({});
 
 interface J1939Cursor {
-  readonly atNs: number;
+  readonly atNs: bigint;
   readonly seq: number;
 }
 
-function j1939KeyLess(aAtNs: number, aSeq: number, bAtNs: number, bSeq: number): boolean {
+function j1939KeyLess(aAtNs: bigint, aSeq: number, bAtNs: bigint, bSeq: number): boolean {
   return aAtNs < bAtNs || (aAtNs === bAtNs && aSeq < bSeq);
 }
 
@@ -421,6 +428,7 @@ function isTransientJ1939Unavailable(error: unknown): boolean {
 }
 
 function isAbortError(error: unknown): boolean {
+  if (isCanSupersededAbort(error)) return true;
   if (error instanceof HttpError) {
     return error.status === 0 && error.statusText === 'aborted';
   }
@@ -510,7 +518,9 @@ function mergeJ1939MessagesAscending(
   const bySeq = new Map<number, CanJ1939MessageItem>();
   for (const msg of older) bySeq.set(msg.seq, msg);
   for (const msg of newer) bySeq.set(msg.seq, msg);
-  return [...bySeq.values()].sort((a, b) => a.at_ns - b.at_ns || a.seq - b.seq);
+  return [...bySeq.values()].sort((a, b) =>
+    a.at_ns < b.at_ns ? -1 : a.at_ns > b.at_ns ? 1 : a.seq - b.seq,
+  );
 }
 
 function packCanFrameFlags(item: {
@@ -733,6 +743,7 @@ class CanQueryControllerImpl implements CanQueryController {
 
   private readonly liveFeed: CanLiveFeedSource | null;
   private readonly decodeCache: CanRowDecodeCacheSink | null;
+  private readonly canGate: CanConcurrencyGate;
   private inlineDecodeEnabled = false;
   private unsubscribeLiveFeed: (() => void) | null = null;
   private maxObservedTotalFrames = 0;
@@ -757,6 +768,7 @@ class CanQueryControllerImpl implements CanQueryController {
   ) {
     this.liveFeed = options.liveFeed ?? null;
     this.decodeCache = options.decodeCache ?? null;
+    this.canGate = options.canGate ?? createCanConcurrencyGate();
     this.j1939LiveRefreshMs = normalizePositiveInt(
       options.j1939LiveRefreshMs,
       DEFAULT_J1939_LIVE_REFRESH_MS,
@@ -947,7 +959,10 @@ class CanQueryControllerImpl implements CanQueryController {
     if (runId === null) return null;
     const { gen, ac } = this.summarySlot.start();
     try {
-      const resp = await this.client.getCanSummary(runId, { signal: ac.signal });
+      const resp = await this.canGate.run(
+        (signal) => this.client.getCanSummary(runId, { signal }),
+        ac.signal,
+      );
       if (!this.summarySlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
       this.patch({
         summaryFormat: resp.format,
@@ -992,11 +1007,13 @@ class CanQueryControllerImpl implements CanQueryController {
       try {
         if (!this.latestSlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
         const reqOpts = {
-          signal: ac.signal,
           ...(maxKeys !== undefined ? { max_keys: maxKeys } : {}),
           ...(wantDecode ? { decode: 'summary' as const } : {}),
         };
-        const resp = await this.client.getCanLatest!(runId, reqOpts);
+        const resp = await this.canGate.run(
+          (signal) => this.client.getCanLatest!(runId, { ...reqOpts, signal }),
+          ac.signal,
+        );
         if (!this.latestSlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
         this.decodeCache?.ingestLatestResponse(resp);
         this.patch({
@@ -1010,6 +1027,10 @@ class CanQueryControllerImpl implements CanQueryController {
         return resp;
       } catch (error) {
         if (!this.latestSlot.isCurrent(gen) || this.store.get().runId !== runId) {
+          return null;
+        }
+        if (isCanSupersededAbort(error) || ac.signal.aborted) {
+          this.patch({ latestLoading: false });
           return null;
         }
         this.patch({
@@ -1047,8 +1068,8 @@ class CanQueryControllerImpl implements CanQueryController {
     const cleanFilter = cloneFilter(filter);
     const bucketCount = options.bucketCount ?? this.defaultBucketCount;
     const scanLimitChunks = options.scanLimitChunks ?? this.limits.defaultScanLimitChunks;
-    let pinnedFromNs = options.fromNs;
-    let pinnedToNs = options.toNs;
+    let pinnedFromNs: bigint | number | undefined = options.fromNs;
+    let pinnedToNs: bigint | number | undefined = options.toNs;
     let afterSeq: number | undefined;
     let combined: CanBucketsResponse | null = null;
     let hops = 0;
@@ -1074,7 +1095,10 @@ class CanQueryControllerImpl implements CanQueryController {
           delete params.to_ms;
           params.to_ns = pinnedToNs;
         }
-        const resp = await this.client.getCanBuckets(runId, params, { signal: ac.signal });
+        const resp = await this.canGate.run(
+          (signal) => this.client.getCanBuckets(runId, params, { signal }),
+          ac.signal,
+        );
         if (!this.bucketsSlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
         if (combined === null) {
           if (pinnedFromNs === undefined) pinnedFromNs = resp.from_ns;
@@ -1105,7 +1129,12 @@ class CanQueryControllerImpl implements CanQueryController {
       }
       return combined;
     } catch (error) {
-      if (isAbortError(error) || !this.bucketsSlot.isCurrent(gen)) return null;
+      if (isAbortError(error) || !this.bucketsSlot.isCurrent(gen)) {
+        if (this.bucketsSlot.isCurrent(gen)) {
+          this.patch({ bucketsLoading: false });
+        }
+        return null;
+      }
       this.patch({ bucketsLoading: false });
       return null;
     } finally {
@@ -1308,7 +1337,10 @@ class CanQueryControllerImpl implements CanQueryController {
       });
     }
     try {
-      const resp = await this.client.getCanJ1939MessageDetail(runId, seq, { signal: ac.signal });
+      const resp = await this.canGate.run(
+        (signal) => this.client.getCanJ1939MessageDetail!(runId, seq, { signal }),
+        ac.signal,
+      );
       if (!this.j1939DetailSlot.isCurrent(gen) || this.store.get().runId !== runId) return null;
       this.patch({
         retention: resolveRetention(this.store.get().retention, resp.retention),
@@ -1408,7 +1440,10 @@ class CanQueryControllerImpl implements CanQueryController {
           ...(req.beforeCursor !== undefined ? { before_seq: req.beforeCursor } : {}),
           ...(this.inlineDecodeEnabled ? { decode: 'summary' as const } : {}),
         };
-        const resp = await this.client.queryCanFrames(runId, params, { signal });
+        const resp = await this.canGate.run(
+          (s) => this.client.queryCanFrames(runId, params, { signal: s }),
+          signal,
+        );
         this.decodeCache?.ingestFramesResponse(resp);
         return resp;
       },
@@ -1559,7 +1594,10 @@ class CanQueryControllerImpl implements CanQueryController {
             : {}),
           ...(this.inlineDecodeEnabled ? { decode: 'summary' as const } : {}),
         };
-        const resp = await this.client.queryCanJ1939Messages!(runId, params, { signal });
+        const resp = await this.canGate.run(
+          (s) => this.client.queryCanJ1939Messages!(runId, params, { signal: s }),
+          signal,
+        );
         this.decodeCache?.ingestJ1939Response(resp);
         return resp;
       },
@@ -1700,6 +1738,7 @@ class CanQueryControllerImpl implements CanQueryController {
     this.abortLatest();
     this.j1939Engine.abort();
     this.j1939DetailSlot.abort();
+    this.canGate.abortAll();
   }
 
   private computeEffectiveTotalFrames(

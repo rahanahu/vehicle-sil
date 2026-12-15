@@ -206,7 +206,20 @@ export class TimeControl implements ClientTime {
       { method: 'POST', path: 'api/time', body: { ...command, id, ...target } },
       (outcome) => {
         if (this.awaitingHttp.get() === pending) this.awaitingHttp.set(null);
-        if (outcome.ok || this.pending.get() !== pending) return;
+        if (outcome.ok) {
+          if (
+            this.pending.get() === pending &&
+            typeof outcome.body === 'object' &&
+            outcome.body !== null &&
+            'decision' in outcome.body &&
+            (outcome.body as { decision?: unknown }).decision !== undefined
+          ) {
+            clearTimeout(this.answerTimer);
+            this.pending.set(null);
+          }
+          return;
+        }
+        if (this.pending.get() !== pending) return;
         clearTimeout(this.answerTimer);
         this.pending.set(null); // Not sent: no launcher answer will come
         if (!sameRunTarget(this.currentTarget(), target)) return;
@@ -245,6 +258,8 @@ export class TimeControl implements ClientTime {
         message.type === 'event' &&
         message.run_id === pending.target.run_id &&
         message.event.event === 'command' &&
+        message.event.source === 'stdin' &&
+        message.event.command === pending.command &&
         message.event.id === pending.id &&
         message.event.seq > pending.afterSeq
       ) {
@@ -260,6 +275,8 @@ export class TimeControl implements ClientTime {
           s.id !== pending.target.run_id ||
           !isRunActive(s) ||
           (s.last_command !== null &&
+            s.last_command.source === 'stdin' &&
+            s.last_command.command === pending.command &&
             s.last_command.id === pending.id &&
             s.last_command.seq > pending.afterSeq);
         if (answeredBySummary) {
@@ -315,6 +332,8 @@ export class TimeControl implements ClientTime {
         !session ||
         !isRunActive(session) ||
         (session.lastCommand !== null &&
+          session.lastCommand.source === 'stdin' &&
+          session.lastCommand.name === pending.command &&
           session.lastCommand.id === pending.id &&
           session.lastCommand.seq > pending.afterSeq);
       sending = awaitingHttp === pending || !answered ? pending.command : null;

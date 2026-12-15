@@ -84,24 +84,67 @@ describe('SimulationTime', () => {
 
     const sent = time.step(25);
     const request = http.expectOne('api/time');
-    expect(request.request.body).toMatchObject({ command: 'step', ms: 25 });
+    expect(request.request.body).toMatchObject({
+      command: 'step',
+      ms: 25,
+      if_time_epoch: 0,
+      wait: true,
+    });
     expect(request.request.headers.get('Authorization')).toBe('Bearer secret');
     expect(time.waiting()).toBe(true);
     expect(time.controls().step.reason?.code).toBe('busy');
-    request.flush({ run_id: '1', command: { command: 'step', ms: 25 } });
+    request.flush({
+      run_id: '1',
+      command: { command: 'step', ms: 25 },
+      decision: {
+        accepted: true,
+        command: 'step',
+        id: 1,
+        seq: 60,
+        reason: null,
+        message: null,
+        ms: 25,
+        at_ms: 25,
+        time_epoch: 1,
+      },
+    });
+    await Promise.resolve();
     expect(time.waiting()).toBe(true);
     // 答えを待つ間に同じ命令を送っても、2 つ目は送らない
     await time.step(25);
     http.expectNone('api/time');
     expect(time.failure()).toMatchObject({ op: 'step', problem: { code: 'busy' } });
-    vi.advanceTimersByTime(ANSWER_MS);
+    fake.last().send({
+      type: 'event',
+      stream_seq: 99,
+      run_id: '1',
+      event: {
+        event: 'state',
+        seq: 99,
+        t_ms: 25,
+        rev: 99,
+        phase: 'running',
+        paused: true,
+        paused_at_ms: 25,
+        paused_at_ns: 25_000_000,
+        time_epoch: 1,
+        holding: false,
+        speed: 'max',
+        pacing: 'not-paced',
+        stop: { requests: 0, by: null },
+        scenario: false,
+        allowed: {},
+        outside: [],
+      },
+    });
     await sent;
+    expect(time.waiting()).toBe(false);
   });
 
   it('pairs the last command with the problem when the launcher did not answer', async () => {
     const time = openPaused();
     const sent = time.step(10);
-    http.expectOne('api/time').flush({ run_id: '1', command: { command: 'step', ms: 10 } });
+    http.expectOne('api/time');
     await vi.advanceTimersByTimeAsync(ANSWER_MS);
     await sent;
     expect(time.waiting()).toBe(false);

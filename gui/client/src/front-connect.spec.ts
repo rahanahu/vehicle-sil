@@ -7,7 +7,6 @@ import { httpExample } from './testing/protocol-examples';
 import {
   ANSWER_MS,
   alreadyRunning,
-  commandEvent,
   notRunning,
   serverAllowed,
   startOk,
@@ -648,15 +647,38 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       await Promise.resolve();
 
       const timeReq = rig2.http.expectOne('api/time');
-      const cmdId = (timeReq.request.body as { id: number }).id;
       expect(timeReq.request.body).toMatchObject({
         command: 'pause',
         run_id: '42',
         instance: 'inst-1',
+        wait: true,
       });
-      timeReq.flush({ run_id: '42', command: { command: 'pause' } });
-      // Command event also flushes on microtask without waiting BATCH_MS!
-      rig2.socket.send({ ...event(commandEvent(70, 'pause', cmdId), '42'), stream_seq: 4 });
+      timeReq.flush({
+        run_id: '42',
+        command: { command: 'pause' },
+        decision: {
+          accepted: true,
+          command: 'pause',
+          id: 1,
+          seq: 70,
+          reason: null,
+          message: null,
+          time_epoch: 2,
+        },
+      });
+      // State event also flushes on microtask without waiting BATCH_MS!
+      rig2.socket.send({
+        ...event(
+          stateEvent(3, {
+            paused: true,
+            paused_at_ms: 500,
+            paused_at_ns: 500_000_000,
+            time_epoch: 2,
+          }),
+          '42',
+        ),
+        stream_seq: 4,
+      });
       await expect(pausePromise).resolves.toBeUndefined();
 
       const forceReq = rig2.http.expectOne('api/stop-session');

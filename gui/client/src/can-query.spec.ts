@@ -68,9 +68,9 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
         seq,
         first_seq: seq,
         last_seq: seq,
-        at_ns: seq * 1_000_000,
+        at_ns: BigInt(seq * 1_000_000),
         at_ms: seq,
-        started_at_ns: seq * 1_000_000,
+        started_at_ns: BigInt(seq * 1_000_000),
         started_at_ms: seq,
         ack_at_ns: null,
         ack_at_ms: null,
@@ -181,7 +181,7 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
       makeJ1939Resp([80], {
         has_more: true,
         scan_limited: true,
-        cursor_at_ns: 80_000_000,
+        cursor_at_ns: 80_000_000n,
         cursor_seq: 80,
       }),
     );
@@ -231,9 +231,9 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
       seq,
       first_seq: seq,
       last_seq: seq,
-      at_ns: Math.round(atMs * 1_000_000),
+      at_ns: BigInt(Math.round(atMs * 1_000_000)),
       at_ms: atMs,
-      started_at_ns: Math.round(atMs * 1_000_000),
+      started_at_ns: BigInt(Math.round(atMs * 1_000_000)),
       started_at_ms: atMs,
       ack_at_ns: null,
       ack_at_ms: null,
@@ -354,7 +354,7 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
     expect(j1939Calls[0]).toMatchObject({ direction: 'forward', from_ms: 500, limit: 3 });
     expect(j1939Calls[1]).toMatchObject({
       direction: 'backward',
-      before_at_ns: 500_000_000,
+      before_at_ns: 500_000_000n,
       before_seq: 20,
       limit: 3,
     });
@@ -408,9 +408,9 @@ describe('createCanQueryController — cross-mode lifetime, retention, and error
             seq,
             first_seq: seq,
             last_seq: seq,
-            at_ns: seq * 1_000_000,
+            at_ns: BigInt(seq * 1_000_000),
             at_ms: seq,
-            started_at_ns: seq * 1_000_000,
+            started_at_ns: BigInt(seq * 1_000_000),
             started_at_ms: seq,
             ack_at_ns: null,
             ack_at_ms: null,
@@ -741,8 +741,8 @@ describe('queryItemToCanFrame & CAN REST protocol builders/readers', () => {
           total_frames: 1_000,
           dropped_frames: 12,
           untimed_dropped: 0,
-          dropped_from_ns: 0,
-          dropped_before_ns: 12_000_000,
+          dropped_from_ns: 0n,
+          dropped_before_ns: 12_000_000n,
           dropped_from_ms: 0,
           dropped_before_ms: 12,
         },
@@ -754,14 +754,14 @@ describe('queryItemToCanFrame & CAN REST protocol builders/readers', () => {
     );
     const bucketsPayload: CanBucketsResponse = {
       retention: makeRetention(),
-      from_ns: 0,
-      to_ns: 1_000_000_000,
+      from_ns: 0n,
+      to_ns: 1_000_000_000n,
       from_ms: 0,
       to_ms: 1_000,
       buckets: [
         {
-          from_ns: 0,
-          to_ns: 499_999_999,
+          from_ns: 0n,
+          to_ns: 499_999_999n,
           from_ms: 0,
           to_ms: 499.999999,
           count: 400,
@@ -769,8 +769,8 @@ describe('queryItemToCanFrame & CAN REST protocol builders/readers', () => {
           last_seq: 400,
         },
         {
-          from_ns: 500_000_000,
-          to_ns: 1_000_000_000,
+          from_ns: 500_000_000n,
+          to_ns: 1_000_000_000n,
           from_ms: 500,
           to_ms: 1_000,
           count: 600,
@@ -808,7 +808,27 @@ describe('queryItemToCanFrame & CAN REST protocol builders/readers', () => {
       'api/runs/run-1/can/frames?direction=backward&limit=2',
       'api/runs/run-1/can/buckets?bucket_count=2',
     ]);
-    expect(requests.every((r) => r.signal === ac.signal)).toBe(true);
+    expect(requests.every((r) => r.signal instanceof AbortSignal && !r.signal.aborted)).toBe(true);
+    let inFlightReq: HttpRequest | undefined;
+    const acInFlight = new AbortController();
+    const client2 = createClient({
+      baseUrl: 'http://127.0.0.1:8765/',
+      token: 'tok',
+      http: (req, done) => {
+        inFlightReq = req;
+        req.signal?.addEventListener(
+          'abort',
+          () => done({ ok: false, error: new HttpError(0, 'aborted', null) }),
+          { once: true },
+        );
+      },
+    });
+    const abortedCall = client2.getCanSummary('run-1', { signal: acInFlight.signal });
+    expect(inFlightReq?.signal?.aborted).toBe(false);
+    acInFlight.abort();
+    expect(inFlightReq?.signal?.aborted).toBe(true);
+    await expect(abortedCall).rejects.toThrow();
+    client2.close();
 
     expect(() => readCanRunSummary({ format: 1 })).toThrow();
     expect(() => readCanFramesQuery({ items: 'bad' })).toThrow();

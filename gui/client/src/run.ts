@@ -34,7 +34,8 @@ interface ActionFailure {
 
 export interface StopCapture {
   readonly key: object | string;
-  readonly send: (force: boolean) => Promise<RunAck>;
+  readonly target: RunTarget | null;
+  readonly send: (force: boolean, canSend?: () => boolean, onSend?: () => void) => Promise<RunAck>;
 }
 
 /** Run control and its state (GuiClient.run). */
@@ -77,7 +78,12 @@ export interface ClientRun {
  */
 export class RunControl implements ClientRun {
   private startOperation: Promise<RunAck> | null = null;
-  private startedTarget: { target: RunTarget; sessionBefore: unknown } | null = null;
+  private startSwitchSeq: number | null = null;
+  private startedTarget: { target: RunTarget; switchSeq: number } | null = null;
+  private stopGeneration = 0;
+  private disposed = false;
+  private readonly activeSendCancelers = new Set<() => void>();
+  private readonly pendingStopCancelers = new Set<() => void>();
   private readonly pendingStops = new Set<{
     action: StopAction;
     starting: boolean;
@@ -114,7 +120,7 @@ export class RunControl implements ClientRun {
     this.currentStopping = derived(
       [this.pendingRevision, this.startSending, feed.session],
       () => {
-        const key = this.startSending.get()
+        const key = this.hasUnobservedStart()
           ? this.startOperation
           : JSON.stringify(this.activeTarget());
         return (
@@ -126,7 +132,9 @@ export class RunControl implements ClientRun {
     );
     this.stopWhileStarting = this.stopAskedWhileStarting.readonly();
     feed.session.subscribe(() => {
-      this.startedTarget = null;
+      if (this.startedTarget && this.feed.runSwitchSeq() !== this.startedTarget.switchSeq) {
+        this.startedTarget = null;
+      }
     });
     feed.onMessages((batch) => {
       for (const message of batch) {
@@ -160,9 +168,47 @@ export class RunControl implements ClientRun {
     );
   }
 
+  /** Whether a local start is in flight and SessionFeed has not yet observed a subsequent run switch. */
+  hasUnobservedStart(): boolean {
+    return (
+      this.startSending.get() &&
+      this.startSwitchSeq !== null &&
+      this.feed.runSwitchSeq() === this.startSwitchSeq
+    );
+  }
+
+  /** Cancels pending pre-send stop waiters and settles/aborts in-flight run HTTP requests on close(). */
+  dispose(): void {
+    this.disposed = true;
+    ++this.stopGeneration;
+    this.startedTarget = null;
+    for (const cancel of [...this.pendingStopCancelers]) cancel();
+    this.pendingStopCancelers.clear();
+    for (const cancel of [...this.activeSendCancelers]) cancel();
+    this.activeSendCancelers.clear();
+    // Ensure observable start/stop state is reset even if dispose() ran mid-notification before send().
+    this.startOperation = null;
+    this.startSwitchSeq = null;
+    this.startSending.set(false);
+    if (this.pendingStops.size > 0) {
+      this.pendingStops.clear();
+      this.pendingRevision.update((n) => n + 1);
+    }
+    this.stopAskedWhileStarting.set(false);
+    this.stopSending.set(null);
+  }
+
   /** Starts a run. */
-  start(request: RunRequest): Promise<RunAck> {
+  start(
+    request: RunRequest,
+    hooks?: { beforeSend?: () => void; canSend?: () => boolean; onSend?: () => void },
+  ): Promise<RunAck> {
+    if (this.disposed || hooks?.canSend?.() === false) {
+      return Promise.reject(new Error('the client was closed before start was sent'));
+    }
     if (this.startSending.get()) return Promise.reject(new Error('a start is already pending'));
+    const startSwitchSeq = this.feed.runSwitchSeq();
+    const myGen = this.stopGeneration;
     let resolveStart!: (result: RunAck) => void;
     let rejectStart!: (reason: unknown) => void;
     const operation = new Promise<RunAck>((resolve, reject) => {
@@ -171,23 +217,53 @@ export class RunControl implements ClientRun {
     });
     // Publish the operation before notifying subscribers of `starting`: one of them can ask to stop immediately.
     this.startOperation = operation;
+    this.startSwitchSeq = startSwitchSeq;
     this.startedTarget = null;
     this.stopAskedWhileStarting.set(false);
     this.startSending.set(true);
-    this.send('api/run', request, this.startTimeoutMs() || undefined, (ack) => {
+    const canSend = () =>
+      !this.disposed && myGen === this.stopGeneration && hooks?.canSend?.() !== false;
+    if (canSend()) {
+      hooks?.beforeSend?.();
+    }
+    const clearStart = (ack?: RunAck) => {
       const currentInstance = this.feed.currentInstance();
+      // Never overwrite current target from a late HTTP Ack after SessionFeed has already moved on.
       if (
         ack &&
+        !this.disposed &&
+        myGen === this.stopGeneration &&
+        this.feed.runSwitchSeq() === startSwitchSeq &&
         (currentInstance === null || currentInstance === ack.instance) &&
         this.feed.currentTarget()?.run_id !== ack.run_id
       ) {
         this.startedTarget = {
           target: { run_id: ack.run_id, instance: ack.instance },
-          sessionBefore: this.feed.session.get(),
+          switchSeq: startSwitchSeq,
         };
       }
+      if (this.startOperation === operation) {
+        this.startOperation = null;
+        this.startSwitchSeq = null;
+      }
       this.startSending.set(false);
-    }).then(resolveStart, rejectStart);
+    };
+    if (!canSend()) {
+      clearStart();
+      if (this.pendingStops.size === 0) {
+        this.stopAskedWhileStarting.set(false);
+      }
+      rejectStart(new Error('the client was closed before start was sent'));
+      return operation;
+    }
+    this.send(
+      'api/run',
+      request,
+      this.startTimeoutMs() || undefined,
+      clearStart,
+      canSend,
+      hooks?.onSend,
+    ).then(resolveStart, rejectStart);
     return operation;
   }
 
@@ -195,7 +271,7 @@ export class RunControl implements ClientRun {
     const currentInstance = this.feed.currentInstance();
     if (
       this.startedTarget &&
-      this.feed.session.get() === this.startedTarget.sessionBefore &&
+      this.feed.runSwitchSeq() === this.startedTarget.switchSeq &&
       (currentInstance === null || currentInstance === this.startedTarget.target.instance)
     ) {
       return this.startedTarget.target;
@@ -213,21 +289,38 @@ export class RunControl implements ClientRun {
     return this.requestStop(true);
   }
 
-  captureStop(): StopCapture {
-    const starting = this.startSending.get() ? this.startOperation : null;
-    const target = starting ? null : this.activeTarget();
+  captureStop(explicitTarget?: RunTarget | null): StopCapture {
+    const starting =
+      explicitTarget !== undefined && explicitTarget !== null
+        ? null
+        : this.hasUnobservedStart()
+          ? this.startOperation
+          : null;
+    const target =
+      explicitTarget !== undefined && explicitTarget !== null
+        ? { ...explicitTarget }
+        : starting
+          ? null
+          : this.activeTarget();
     return {
       key: starting ?? JSON.stringify(target),
-      send: (force) => this.requestStop(force, starting, target),
+      target,
+      send: (force, canSend, onSend) => this.requestStop(force, starting, target, canSend, onSend),
     };
   }
 
   private requestStop(
     force: boolean,
-    starting = this.startSending.get() ? this.startOperation : null,
+    starting = this.hasUnobservedStart() ? this.startOperation : null,
     target: RunTarget | null = starting ? null : this.activeTarget(),
+    canSend?: () => boolean,
+    onSend?: () => void,
   ): Promise<RunAck> {
+    if (this.disposed || canSend?.() === false) {
+      return Promise.reject(new Error('the client was closed before stop was sent'));
+    }
     const session = this.feed.session.get();
+    const myGen = this.stopGeneration;
     const pending = {
       action: force ? ('force' as const) : ('stop' as const),
       starting: !!starting,
@@ -255,32 +348,106 @@ export class RunControl implements ClientRun {
         done();
         return Promise.reject(new Error(message));
       }
-      return this.send('api/stop-session', { force, ...target }, undefined, done);
+      if (myGen !== this.stopGeneration || canSend?.() === false) {
+        done();
+        return Promise.reject(new Error('the client was closed before stop was sent'));
+      }
+      return this.send(
+        'api/stop-session',
+        { force, ...target },
+        undefined,
+        done,
+        () => myGen === this.stopGeneration && canSend?.() !== false,
+        onSend,
+      );
     }
     this.stopAskedWhileStarting.set(true);
-    return starting
-      .then(
+    let cancelled = false;
+    let stopSent = false;
+    return new Promise<RunAck>((resolve, reject) => {
+      let settled = false;
+      const finishOk = (ack: RunAck) => {
+        if (settled) return;
+        settled = true;
+        this.pendingStopCancelers.delete(onDispose);
+        done();
+        resolve(ack);
+      };
+      const finishErr = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        this.pendingStopCancelers.delete(onDispose);
+        done();
+        reject(err);
+      };
+      const onDispose = () => {
+        cancelled = true;
+        finishErr(
+          new Error(
+            stopSent ? 'the client was closed' : 'the client was closed before stop was sent',
+          ),
+        );
+      };
+      this.pendingStopCancelers.add(onDispose);
+      starting.then(
         (ack) => {
+          if (
+            cancelled ||
+            settled ||
+            this.disposed ||
+            myGen !== this.stopGeneration ||
+            canSend?.() === false
+          ) {
+            finishErr(new Error('the client was closed before stop was sent'));
+            return;
+          }
           pending.key = JSON.stringify({ run_id: ack.run_id, instance: ack.instance });
           this.pendingRevision.update((n) => n + 1);
-          return this.send(
+          // Final synchronous pre-send re-check right before physical transport call.
+          if (
+            cancelled ||
+            settled ||
+            this.disposed ||
+            myGen !== this.stopGeneration ||
+            canSend?.() === false
+          ) {
+            finishErr(new Error('the client was closed before stop was sent'));
+            return;
+          }
+          this.send(
             'api/stop-session',
             { force, run_id: ack.run_id, instance: ack.instance },
             undefined,
             () => undefined,
-          );
+            () =>
+              !cancelled &&
+              !settled &&
+              !this.disposed &&
+              myGen === this.stopGeneration &&
+              canSend?.() !== false,
+            () => {
+              stopSent = true;
+              onSend?.();
+            },
+          ).then(finishOk, finishErr);
         },
         (error: unknown) => {
-          const session = this.feed.session.get();
+          if (cancelled || settled || this.disposed || myGen !== this.stopGeneration) {
+            finishErr(new Error('the client was closed before stop was sent'));
+            return;
+          }
+          const currentSession = this.feed.session.get();
           this.failure.set({
             message: `the start was not confirmed; no stop was sent: ${errorMessage(error)}`,
-            session: session?.id ?? null,
-            running: isRunActive(session),
+            session: currentSession?.id ?? null,
+            running: isRunActive(currentSession),
           });
-          throw new Error(`the start was not confirmed; no stop was sent: ${errorMessage(error)}`);
+          finishErr(
+            new Error(`the start was not confirmed; no stop was sent: ${errorMessage(error)}`),
+          );
         },
-      )
-      .finally(done);
+      );
+    });
   }
 
   /**
@@ -292,63 +459,110 @@ export class RunControl implements ClientRun {
     body: object,
     timeoutMs: number | undefined,
     done: (ack?: RunAck) => void,
+    canSend?: () => boolean,
+    onSend?: () => void,
   ): Promise<RunAck> {
     const incompatible = this.feed.incompatible.get();
     if (incompatible) {
       done();
       return Promise.reject(new Error(incompatible));
     }
+    if (this.disposed || (canSend && !canSend())) {
+      done();
+      return Promise.reject(new Error('the client was closed before the request was sent'));
+    }
     this.failure.set(null);
-    return new Promise((resolve, reject) => {
-      this.transport({ method: 'POST', path, body, timeoutMs }, (outcome) => {
-        if (!outcome.ok) {
-          const failure = outcome.error;
-          const session = this.feed.session.get();
-          this.failure.set({
-            message: answerMissing(path, failure) ?? errorMessage(failure),
-            session: session?.id ?? null,
-            running: isRunActive(session),
-          });
-          done();
-          reject(failure);
-          return;
-        }
-        let ack: RunAck;
+    // Final synchronous pre-send re-check after failure notification, with ZERO re-entrancy points before transport().
+    if (this.disposed || (canSend && !canSend())) {
+      done();
+      return Promise.reject(new Error('the client was closed before the request was sent'));
+    }
+    if (this.feed.incompatible.get()) {
+      done();
+      return Promise.reject(new Error(this.feed.incompatible.get()!));
+    }
+    const ac = new AbortController();
+    onSend?.();
+    return new Promise<RunAck>((resolve, reject) => {
+      let settled = false;
+      const cancelOnDispose = () => {
+        if (settled) return;
+        settled = true;
+        this.activeSendCancelers.delete(cancelOnDispose);
         try {
-          if (path === 'api/stop-session') {
-            const target = body as RunTarget;
-            ack = readRunResponse(outcome.body);
-            if (ack.run_id !== target.run_id || ack.instance !== target.instance) {
-              throw new Error('the stop answer did not identify the requested session');
-            }
-          } else {
-            readSessionInstance(outcome.body);
-            ack = readRunResponse(outcome.body);
-          }
-        } catch (error) {
-          this.feed.report(
-            error instanceof ProtocolError ? `unreadable answer: ${error.message}` : String(error),
-          );
-          const missingInstance =
-            error instanceof ProtocolError && error.path === 'response.instance';
-          const message = missingInstance
-            ? `${error.message}. The run may have started. Check the current run before retrying`
-            : path === 'api/stop-session'
-              ? 'the stop answer was unreadable: check the session before trying again'
-              : 'the start answer did not identify the run; no stop was sent';
-          const session = this.feed.session.get();
-          this.failure.set({
-            message,
-            session: session?.id ?? null,
-            running: isRunActive(session),
-          });
-          done();
-          reject(new Error(message));
-          return;
+          ac.abort(new Error('the client was closed'));
+        } catch {
+          // Ignore transport abort hook errors during dispose.
         }
-        done(ack);
-        resolve(ack);
-      });
+        done();
+        reject(new Error('the client was closed'));
+      };
+      this.activeSendCancelers.add(cancelOnDispose);
+      try {
+        this.transport({ method: 'POST', path, body, timeoutMs, signal: ac.signal }, (outcome) => {
+          if (settled || this.disposed) return;
+          settled = true;
+          this.activeSendCancelers.delete(cancelOnDispose);
+          if (!outcome.ok) {
+            const failure = outcome.error;
+            const session = this.feed.session.get();
+            this.failure.set({
+              message: answerMissing(path, failure) ?? errorMessage(failure),
+              session: session?.id ?? null,
+              running: isRunActive(session),
+            });
+            done();
+            reject(failure);
+            return;
+          }
+          let ack: RunAck;
+          try {
+            if (path === 'api/stop-session') {
+              const target = body as RunTarget;
+              ack = readRunResponse(outcome.body);
+              if (ack.run_id !== target.run_id || ack.instance !== target.instance) {
+                throw new Error('the stop answer did not identify the requested session');
+              }
+            } else {
+              readSessionInstance(outcome.body);
+              ack = readRunResponse(outcome.body);
+            }
+          } catch (error) {
+            this.feed.report(
+              error instanceof ProtocolError
+                ? `unreadable answer: ${error.message}`
+                : String(error),
+            );
+            const missingInstance =
+              error instanceof ProtocolError && error.path === 'response.instance';
+            const message = missingInstance
+              ? `${error.message}. The run may have started. Check the current run before retrying`
+              : path === 'api/stop-session'
+                ? 'the stop answer was unreadable: check the session before trying again'
+                : 'the start answer did not identify the run; no stop was sent';
+            if (!this.disposed) {
+              const session = this.feed.session.get();
+              this.failure.set({
+                message,
+                session: session?.id ?? null,
+                running: isRunActive(session),
+              });
+            }
+            done();
+            reject(new Error(message));
+            return;
+          }
+          done(ack);
+          resolve(ack);
+        });
+      } catch (error) {
+        if (!settled) {
+          settled = true;
+          this.activeSendCancelers.delete(cancelOnDispose);
+          done();
+          reject(error);
+        }
+      }
     });
   }
 }

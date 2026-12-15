@@ -1605,7 +1605,7 @@ export class CanPage {
       untracked(() => this.selection()) === null;
 
     const constituentSeqsByMessageSeq = new Map<number, ReadonlySet<number>>();
-    const batchSize = 8;
+    const batchSize = 2;
     try {
       for (let start = 0; start < candidates.length; start += batchSize) {
         if (!isStillCurrent()) return;
