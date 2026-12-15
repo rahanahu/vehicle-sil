@@ -256,7 +256,7 @@ struct HubTransport::State
     void on_hello(const pubsub::DataMessageEvent& event)
     {
         const Handling handling(*this, event.data.size());
-        if (closed)
+        if (closed || hub->is_run_ending())
         {
             return;
         }

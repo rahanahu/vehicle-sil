@@ -808,7 +808,7 @@ public:
             reply->set_settled(settled);
             for (const auto& v : values)
             {
-                const bool peer_present = v.connected || (include_ended && v.connected_at_run_end);
+                const bool peer_present = (include_ended && v.run_ending) ? v.connected_at_run_end : v.connected;
                 auto* out = reply->add_values();
                 out->set_peer(v.participant);
                 out->set_incarnation(v.incarnation);
