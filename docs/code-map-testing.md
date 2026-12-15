@@ -50,6 +50,8 @@ Rules for areas (the directories directly under `tests/`):
 
 ### Choose the verification by risk
 
+For lifetime, reentry, correlation or state reduction, see [Designing and testing stateful behavior](internals/state-machine-design.md).
+
 Run on your computer what the change can break; leave the full matrix of presets to CI. The page of the area you change lists its tests and the `ctest -R` expression for each (see [Find by change area](code-map.md#find-by-change-area)).
 
 | Change | Run on your computer |
