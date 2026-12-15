@@ -1,0 +1,704 @@
+import { ActionError, type AbortSignalLike } from './front-types';
+import { sameRunTarget, type RunTarget } from './session';
+import type { WriteValue } from './variable-state';
+import {
+  InternalQueuedOperation,
+  ON_SETTLED,
+  OperationView,
+  TIMER_MAX_MS,
+  VariableRef,
+  WriteError,
+  WriteOptions,
+} from './variables-types';
+import { settleItemPhase } from './write-outcome';
+import {
+  BinderEnqueueOptions,
+  BindingSources,
+  COMPOUND_BLOCK_MESSAGE,
+  DROPPED_MESSAGE,
+  Entry,
+  EntrySnapshot,
+  ExplicitAdmission,
+  WriteOwner,
+  detachPendingLatestAbort,
+  keyOf,
+} from './variable-binding-types';
+
+export interface ExplicitAdmissionHost {
+  readonly sources: BindingSources;
+  isDisposing(): boolean;
+  isCompoundStepActive(): boolean;
+  entriesMap(): Map<string, Entry>;
+  syncEntries(): string | null;
+  nextEntrySeq(): number;
+  ensureEntry(ref: VariableRef): Entry | undefined;
+  pruneIfIdle(entry: Entry): void;
+  changed(entry: Entry): void;
+  scheduleKey(entry: Entry): void;
+  canWriteFailureProblem(entry: Entry, ownerId: number): boolean;
+  evaluateFinalGate(
+    checkGate: () => ActionError | null,
+    signal: AbortSignalLike | undefined,
+    pinnedTarget: RunTarget | null,
+    expectedSession: string,
+    expectedRunEpoch: number,
+    expectedLinkEpoch: number,
+    deadline?: number,
+  ): ActionError | null;
+}
+
+/**
+ * Coordinates explicit single-key and multi-key Promise-returning write admissions with monotonic
+ * `entrySeq`, lexicographical multi-key atomic reservation, pre-transport final gating, and
+ * wire-order per-item settlement.
+ */
+export class ExplicitAdmissionCoordinator {
+  constructor(private readonly host: ExplicitAdmissionHost) {}
+
+  enqueueExplicit(
+    grouped: Record<string, Record<string, WriteValue>>,
+    options: BinderEnqueueOptions,
+  ): Promise<InternalQueuedOperation> {
+    if (this.host.isDisposing()) {
+      return Promise.reject(
+        new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
+      );
+    }
+    if (options.signal?.aborted) {
+      return Promise.reject(
+        new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+      );
+    }
+    const earlyGate = options.checkGate();
+    if (earlyGate) return Promise.reject(earlyGate);
+    if (this.host.isCompoundStepActive()) {
+      return Promise.reject(new ActionError('step-in-progress', COMPOUND_BLOCK_MESSAGE, 'refused'));
+    }
+
+    const session = this.host.syncEntries();
+    const runEpoch = this.host.sources.variables.runEpoch();
+    const pinnedTarget = options.pinnedTarget
+      ? { instance: options.pinnedTarget.instance, run_id: options.pinnedTarget.run_id }
+      : null;
+
+    if (
+      pinnedTarget !== null &&
+      this.host.sources.currentTarget &&
+      !sameRunTarget(pinnedTarget, this.host.sources.currentTarget())
+    ) {
+      return Promise.reject(
+        new ActionError(
+          'session-changed',
+          'the target run changed before the write was sent',
+          'refused',
+        ),
+      );
+    }
+    if (session === null) {
+      return Promise.reject(
+        new ActionError('not-running', 'there is no run to write to', 'refused'),
+      );
+    }
+    if (pinnedTarget !== null && pinnedTarget.run_id !== session) {
+      return Promise.reject(
+        new ActionError(
+          'session-changed',
+          'the target run changed before the write was sent',
+          'refused',
+        ),
+      );
+    }
+
+    const refsByKey = new Map<string, VariableRef>();
+    const valuesByKey = new Map<string, WriteValue>();
+    const wirePeerKeys = new Map<string, readonly string[]>();
+    for (const [peer, peerWrites] of Object.entries(grouped)) {
+      const peerWireNames = Object.keys(peerWrites);
+      wirePeerKeys.set(peer, peerWireNames);
+      for (const name of peerWireNames) {
+        const value = peerWrites[name]!;
+        const ref: VariableRef = { peer, name };
+        const key = keyOf(ref);
+        refsByKey.set(key, ref);
+        valuesByKey.set(key, value);
+      }
+    }
+    // Lexicographical sort guarantees deadlock-free multi-key atomic reservation.
+    const keys = [...refsByKey.keys()].sort();
+    const ownerId = this.host.nextEntrySeq();
+
+    return new Promise<InternalQueuedOperation>((resolve, reject) => {
+      const admission: ExplicitAdmission = {
+        ownerId,
+        keys,
+        refsByKey,
+        valuesByKey,
+        grouped,
+        wirePeerKeys,
+        session,
+        runEpoch,
+        pinnedTarget,
+        writeOptions: options.writeOptions,
+        deadline: options.deadline,
+        signal: options.signal,
+        checkGate: options.checkGate,
+        toActionError: options.toActionError,
+        silentView: options.silentView === true,
+        resolve,
+        reject,
+        onAbort: null,
+        waitTimer: undefined,
+        state: 'waiting',
+      };
+
+      const entries: Entry[] = [];
+      const reconciledEntries: Entry[] = [];
+      for (const key of keys) {
+        const entry = this.host.ensureEntry(refsByKey.get(key)!);
+        if (!entry) {
+          reject(new ActionError('not-running', 'there is no run to write to', 'refused'));
+          return;
+        }
+        // Newer explicit write supersedes any older unsent latest value on the same key.
+        if (entry.pendingLatest !== null && entry.pendingLatest.entrySeq < ownerId) {
+          const oldSeq = entry.pendingLatest.entrySeq;
+          detachPendingLatestAbort(entry.pendingLatest);
+          entry.pendingLatest = null;
+          if (entry.lastOwnerId === oldSeq) {
+            entry.pending = null;
+            reconciledEntries.push(entry);
+          }
+        }
+        entry.waitQueue.push(admission);
+        entries.push(entry);
+      }
+
+      if (options.signal) {
+        const onAbort = () => {
+          this.cancelWaitingAdmission(
+            admission,
+            new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+          );
+        };
+        admission.onAbort = onAbort;
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const started = this.tryStartAdmission(admission);
+      if (!started) {
+        if (admission.state === 'waiting' && admission.deadline !== undefined) {
+          const delayMs = Math.min(TIMER_MAX_MS, Math.max(1, admission.deadline - Date.now()));
+          admission.waitTimer = setTimeout(() => {
+            this.cancelWaitingAdmission(
+              admission,
+              new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
+            );
+          }, delayMs);
+          (admission.waitTimer as { unref?: () => void }).unref?.();
+        }
+        const toNotify = admission.silentView ? reconciledEntries : entries;
+        for (const entry of toNotify) {
+          this.host.changed(entry);
+        }
+      }
+    });
+  }
+
+  detachAdmissionAbort(admission: ExplicitAdmission): void {
+    if (admission.waitTimer !== undefined) {
+      clearTimeout(admission.waitTimer);
+      admission.waitTimer = undefined;
+    }
+    if (admission.onAbort && admission.signal) {
+      try {
+        admission.signal.removeEventListener('abort', admission.onAbort);
+      } catch {
+        // Ignore removeEventListener errors during cleanup.
+      }
+      admission.onAbort = null;
+    }
+  }
+
+  private removeAdmissionFromWaitQueues(admission: ExplicitAdmission): Entry[] {
+    const entriesMap = this.host.entriesMap();
+    const affected: Entry[] = [];
+    for (const key of admission.keys) {
+      const entry = entriesMap.get(key);
+      if (!entry) continue;
+      const idx = entry.waitQueue.indexOf(admission);
+      if (idx >= 0) {
+        entry.waitQueue.splice(idx, 1);
+        affected.push(entry);
+      }
+    }
+    return affected;
+  }
+
+  cancelWaitingAdmission(admission: ExplicitAdmission, error: ActionError): void {
+    if (admission.state !== 'waiting') return;
+    admission.state = 'done';
+    this.detachAdmissionAbort(admission);
+    const affected = this.removeAdmissionFromWaitQueues(admission);
+    for (const entry of affected) {
+      this.host.pruneIfIdle(entry);
+    }
+    for (const entry of affected) {
+      this.host.changed(entry);
+    }
+    for (const entry of affected) {
+      if (this.host.entriesMap().get(entry.key) === entry) {
+        this.host.scheduleKey(entry);
+      }
+    }
+    admission.reject(error);
+  }
+
+  cancelAllWaitingAdmissions(error: ActionError, clearPendingLatest = false): void {
+    const entriesMap = this.host.entriesMap();
+    const seen = new Set<ExplicitAdmission>();
+    const affected = new Set<Entry>();
+    for (const entry of entriesMap.values()) {
+      for (const admission of entry.waitQueue) {
+        if (admission.state === 'waiting') seen.add(admission);
+      }
+    }
+    // Pass 1: atomically detach waiting admissions and reconcile pendingLatest before any subscriber or rejection runs.
+    for (const admission of seen) {
+      admission.state = 'done';
+      this.detachAdmissionAbort(admission);
+      for (const key of admission.keys) {
+        const entry = entriesMap.get(key);
+        if (!entry) continue;
+        const idx = entry.waitQueue.indexOf(admission);
+        if (idx >= 0) {
+          entry.waitQueue.splice(idx, 1);
+          affected.add(entry);
+        }
+      }
+    }
+    if (clearPendingLatest) {
+      for (const entry of entriesMap.values()) {
+        if (entry.pendingLatest !== null) {
+          const clearedSeq = entry.pendingLatest.entrySeq;
+          const clearedValue = entry.pendingLatest.value;
+          detachPendingLatestAbort(entry.pendingLatest);
+          entry.pendingLatest = null;
+          if (entry.sendingOwner === null) {
+            entry.pending = null;
+            entry.shownOwnerId = null;
+            entry.status = { kind: 'dropped', message: DROPPED_MESSAGE, value: clearedValue };
+            entry.phase = 'not-applied';
+            entry.invalidInfo = undefined;
+            affected.add(entry);
+          } else if (entry.lastOwnerId === clearedSeq) {
+            entry.pending = null;
+            affected.add(entry);
+          }
+        }
+      }
+    }
+    for (const entry of affected) {
+      this.host.pruneIfIdle(entry);
+    }
+    // Pass 2: notify subscribers on affected keys in a single atomic pass.
+    for (const entry of affected) {
+      this.host.changed(entry);
+    }
+    // Pass 3: reject cancelled admissions.
+    for (const admission of seen) {
+      admission.reject(error);
+    }
+  }
+
+  canStartAdmission(admission: ExplicitAdmission): boolean {
+    if (admission.state !== 'waiting') return false;
+    const entriesMap = this.host.entriesMap();
+    for (const key of admission.keys) {
+      const entry = entriesMap.get(key);
+      if (!entry) return false;
+      if (entry.sendingOwner !== null) return false;
+      if (entry.waitQueue[0] !== admission) return false;
+      if (entry.pendingLatest !== null && entry.pendingLatest.entrySeq < admission.ownerId) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  tryStartAdmission(admission: ExplicitAdmission): boolean {
+    if (!this.canStartAdmission(admission)) return false;
+    this.startExplicitAdmission(admission);
+    return true;
+  }
+
+  private startExplicitAdmission(admission: ExplicitAdmission): void {
+    // Check if stale before touching display state.
+    if (
+      this.host.syncEntries() !== admission.session ||
+      this.host.sources.variables.runEpoch() !== admission.runEpoch
+    ) {
+      this.cancelWaitingAdmission(
+        admission,
+        new ActionError(
+          'session-changed',
+          'the target run changed before the write was sent',
+          'refused',
+        ),
+      );
+      return;
+    }
+
+    const preNotifyGate = this.host.evaluateFinalGate(
+      admission.checkGate,
+      admission.signal,
+      admission.pinnedTarget,
+      admission.session,
+      admission.runEpoch,
+      this.host.sources.connectionEpoch(),
+      admission.deadline,
+    );
+    if (preNotifyGate) {
+      this.cancelWaitingAdmission(admission, preNotifyGate);
+      return;
+    }
+
+    const entriesMap = this.host.entriesMap();
+    const entries: Entry[] = [];
+    for (const key of admission.keys) {
+      const entry = entriesMap.get(key);
+      if (!entry) {
+        this.cancelWaitingAdmission(
+          admission,
+          new ActionError(
+            'session-changed',
+            'the target run changed before the write was sent',
+            'refused',
+          ),
+        );
+        return;
+      }
+      entries.push(entry);
+    }
+
+    // Pop admission from head of every key atomically.
+    for (const entry of entries) {
+      const idx = entry.waitQueue.indexOf(admission);
+      if (idx >= 0) entry.waitQueue.splice(idx, 1);
+    }
+    admission.state = 'sending';
+
+    const owner: WriteOwner = {
+      ownerId: admission.ownerId,
+      kind: 'explicit',
+      keys: admission.keys,
+      session: admission.session,
+      runEpoch: admission.runEpoch,
+    };
+
+    const snapshots: EntrySnapshot[] = entries.map((entry) => ({
+      entry,
+      status: entry.status,
+      phase: entry.phase,
+      invalidInfo: entry.invalidInfo,
+      pending: entry.pending,
+      lastOwnerId: entry.lastOwnerId,
+      shownOwnerId: entry.shownOwnerId,
+      problem: entry.problem,
+    }));
+
+    const sendLinkEpoch = this.host.sources.connectionEpoch();
+
+    for (const entry of entries) {
+      entry.sendingOwner = owner;
+      if (!admission.silentView) {
+        const val = admission.valuesByKey.get(entry.key)!;
+        entry.status = { kind: 'sending', value: val };
+        entry.phase = 'sending';
+        entry.invalidInfo = undefined;
+        entry.pending = val;
+        entry.lastOwnerId = owner.ownerId;
+        entry.shownOwnerId = owner.ownerId;
+        entry.problem = null;
+      }
+    }
+
+    // Broadcast `sending` synchronously; subscribers may re-entrantly close, abort, or switch runs.
+    if (!admission.silentView) {
+      for (const entry of entries) {
+        this.host.changed(entry);
+      }
+    }
+
+    // Unified Pre-Transport Final Gate: zero re-entry points between this check and transport().
+    const finalGateError = this.host.evaluateFinalGate(
+      admission.checkGate,
+      admission.signal,
+      admission.pinnedTarget,
+      admission.session,
+      admission.runEpoch,
+      sendLinkEpoch,
+      admission.deadline,
+    );
+    if (finalGateError) {
+      this.detachAdmissionAbort(admission);
+      admission.state = 'done';
+      // Pass 1: atomically release sendingOwner and restore state on ALL keys before any subscriber runs.
+      const sameRunEntries: Entry[] = [];
+      for (const snap of snapshots) {
+        const { entry } = snap;
+        if (entry.sendingOwner === owner) entry.sendingOwner = null;
+        if (entry.shownOwnerId === owner.ownerId) {
+          entry.status = snap.status;
+          entry.phase = snap.phase;
+          entry.invalidInfo = snap.invalidInfo;
+          entry.problem = snap.problem;
+          entry.shownOwnerId = snap.shownOwnerId;
+        }
+        if (entry.lastOwnerId === owner.ownerId) {
+          entry.pending = snap.pending;
+          entry.lastOwnerId = snap.lastOwnerId;
+        }
+        if (this.host.entriesMap().get(entry.key) === entry) {
+          this.host.pruneIfIdle(entry);
+          sameRunEntries.push(entry);
+        }
+      }
+      // Pass 2: notify subscribers on all affected keys.
+      for (const entry of sameRunEntries) {
+        this.host.changed(entry);
+      }
+      // Pass 3: schedule next waiters/latest writes on all affected keys.
+      for (const entry of sameRunEntries) {
+        if (this.host.entriesMap().get(entry.key) === entry) {
+          this.host.scheduleKey(entry);
+        }
+      }
+      admission.reject(finalGateError);
+      return;
+    }
+
+    this.detachAdmissionAbort(admission);
+
+    const lowOpts: WriteOptions = {
+      ...(admission.writeOptions ?? {}),
+      ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
+    };
+    const httpTimeoutMs =
+      admission.deadline !== undefined ? Math.max(1, admission.deadline - Date.now()) : undefined;
+
+    const applyOperationToEntry = (entry: Entry, operation: OperationView) => {
+      const val = admission.valuesByKey.get(entry.key) ?? null;
+      const peerResult = Object.hasOwn(operation.peers, entry.ref.peer)
+        ? operation.peers[entry.ref.peer]
+        : undefined;
+      const itemPhase = settleItemPhase(
+        operation,
+        entry.ref.peer,
+        entry.ref.name,
+        admission.wirePeerKeys,
+      );
+      if (itemPhase === 'applied') {
+        if (entry.shownOwnerId === owner.ownerId) {
+          entry.problem = null;
+          entry.status = {
+            kind: 'applied',
+            at_ms: peerResult?.applied_at_ms ?? null,
+            seq: operation.seq,
+            value: val,
+          };
+          entry.phase = 'applied';
+        }
+        return;
+      }
+      const code =
+        peerResult && peerResult.state !== 'applied' ? peerResult.state : operation.state;
+      const message = peerResult?.reason ?? 'write operation did not apply';
+      if (this.host.canWriteFailureProblem(entry, owner.ownerId)) {
+        entry.problem = { code, message };
+      }
+      if (entry.shownOwnerId === owner.ownerId) {
+        entry.status = { kind: 'failed', message, code, seq: operation.seq, value: val };
+        entry.phase = itemPhase;
+      }
+    };
+
+    const handleSettled = (outcome: OperationView | WriteError) => {
+      const failure =
+        outcome instanceof WriteError && admission.toActionError
+          ? admission.toActionError(outcome)
+          : null;
+      const toNotify: Entry[] = [];
+      for (const entry of entries) {
+        entry.unsettledOwners.delete(owner.ownerId);
+        const sameRun = this.host.entriesMap().get(entry.key) === entry;
+        const val = admission.valuesByKey.get(entry.key) ?? null;
+        if (outcome instanceof WriteError) {
+          if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
+          if (sameRun) {
+            if (outcome.kind === 'failed' && outcome.operation !== null) {
+              applyOperationToEntry(entry, outcome.operation);
+            } else {
+              if (this.host.canWriteFailureProblem(entry, owner.ownerId)) {
+                entry.problem = failure
+                  ? { code: failure.code, message: failure.message }
+                  : { code: outcome.code ?? outcome.kind, message: outcome.message };
+              }
+              if (entry.shownOwnerId === owner.ownerId) {
+                entry.status = {
+                  kind: outcome.kind,
+                  message: outcome.message,
+                  code: outcome.code,
+                  seq: outcome.operation?.seq ?? null,
+                  value: val,
+                };
+                entry.phase = outcome.kind === 'refused' ? 'not-applied' : 'unknown';
+              }
+            }
+            toNotify.push(entry);
+          }
+        } else {
+          if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
+          if (sameRun) {
+            applyOperationToEntry(entry, outcome);
+            toNotify.push(entry);
+          }
+        }
+      }
+      for (const entry of toNotify) {
+        this.host.changed(entry);
+      }
+    };
+
+    let queuedSynced = false;
+    const onQueuedSync = (seq: number, queued: InternalQueuedOperation) => {
+      if (queuedSynced) return;
+      queuedSynced = true;
+      admission.state = 'done';
+      let settledSynchronously = false;
+      for (const entry of entries) {
+        if (entry.sendingOwner === owner) entry.sendingOwner = null;
+        if (!admission.silentView) {
+          entry.unsettledOwners.add(owner.ownerId);
+        }
+      }
+      if (!admission.silentView && typeof queued[ON_SETTLED] === 'function') {
+        queued[ON_SETTLED]((outcome) => {
+          settledSynchronously = true;
+          handleSettled(outcome);
+        });
+      }
+      if (!admission.silentView && !settledSynchronously) {
+        const queuedNotify: Entry[] = [];
+        for (const entry of entries) {
+          if (
+            this.host.entriesMap().get(entry.key) === entry &&
+            entry.shownOwnerId === owner.ownerId
+          ) {
+            entry.status = {
+              kind: 'queued',
+              seq,
+              value: admission.valuesByKey.get(entry.key)!,
+            };
+            entry.phase = 'queued';
+            queuedNotify.push(entry);
+          }
+        }
+        for (const entry of queuedNotify) {
+          this.host.changed(entry);
+        }
+      }
+      for (const entry of entries) {
+        if (this.host.entriesMap().get(entry.key) === entry) {
+          this.host.scheduleKey(entry);
+        }
+      }
+      admission.resolve(queued);
+    };
+
+    const requestPromise: Promise<InternalQueuedOperation> = this.host.sources.variables
+      .enqueueWithSyncHook
+      ? this.host.sources.variables.enqueueWithSyncHook(
+          admission.grouped,
+          lowOpts,
+          onQueuedSync,
+          httpTimeoutMs,
+        )
+      : (this.host.sources.variables.enqueue(
+          admission.grouped,
+          lowOpts,
+        ) as Promise<InternalQueuedOperation>);
+
+    requestPromise.then(
+      (queued) => {
+        if (!queuedSynced) onQueuedSync(queued.seq, queued);
+      },
+      (error: unknown) => {
+        admission.state = 'done';
+        const failure =
+          !admission.silentView && admission.toActionError ? admission.toActionError(error) : null;
+        // Pass 1: atomically release sendingOwner and update view state on ALL keys before any subscriber runs.
+        const sameRunEntries: Entry[] = [];
+        for (const entry of entries) {
+          if (entry.sendingOwner === owner) entry.sendingOwner = null;
+          if (!admission.silentView && entry.lastOwnerId === owner.ownerId) entry.pending = null;
+          const val = admission.valuesByKey.get(entry.key) ?? null;
+          if (this.host.entriesMap().get(entry.key) === entry) {
+            if (!admission.silentView) {
+              if (
+                error instanceof WriteError &&
+                error.kind === 'failed' &&
+                error.operation !== null
+              ) {
+                applyOperationToEntry(entry, error.operation);
+              } else if (error instanceof WriteError) {
+                if (this.host.canWriteFailureProblem(entry, owner.ownerId)) {
+                  entry.problem = failure
+                    ? { code: failure.code, message: failure.message }
+                    : { code: error.code ?? error.kind, message: error.message };
+                }
+                if (entry.shownOwnerId === owner.ownerId) {
+                  entry.status = {
+                    kind: error.kind,
+                    message: error.message,
+                    code: error.code,
+                    seq: error.operation?.seq ?? null,
+                    value: val,
+                  };
+                  entry.phase = error.kind === 'refused' ? 'not-applied' : 'unknown';
+                }
+              } else if (failure) {
+                if (this.host.canWriteFailureProblem(entry, owner.ownerId)) {
+                  entry.problem = { code: failure.code, message: failure.message };
+                }
+                if (entry.shownOwnerId === owner.ownerId) {
+                  entry.status = {
+                    kind: failure.outcome === 'unknown' ? 'no-answer' : 'refused',
+                    message: failure.message,
+                    code: failure.code,
+                    seq: failure.operation?.seq ?? null,
+                    value: val,
+                  };
+                  entry.phase = failure.outcome === 'unknown' ? 'unknown' : 'not-applied';
+                }
+              }
+            }
+            sameRunEntries.push(entry);
+          }
+        }
+        // Pass 2: notify subscribers on all affected keys.
+        if (!admission.silentView) {
+          for (const entry of sameRunEntries) {
+            this.host.changed(entry);
+          }
+        }
+        // Pass 3: schedule next waiters/latest writes on all affected keys.
+        for (const entry of sameRunEntries) {
+          if (this.host.entriesMap().get(entry.key) === entry) {
+            this.host.scheduleKey(entry);
+          }
+        }
+        admission.reject(error);
+      },
+    );
+  }
+}

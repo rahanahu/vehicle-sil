@@ -19,8 +19,8 @@ export function NegativeReact18() {
         }}
         onvsil-write-result={(e) => {
           if (e.detail.ok) {
-            // @ts-expect-error appliedAtMs is number | null, not string
-            const bad: string = e.detail.appliedAtMs;
+            // @ts-expect-error applied_at_ms is number | null, not string
+            const bad: string = e.detail.applied_at_ms;
             void bad;
           } else {
             // @ts-expect-error error.code is string, not number
@@ -31,8 +31,8 @@ export function NegativeReact18() {
       />
       <vsil-write
         onvsil-write-result={(e) => {
-          // @ts-expect-error appliedAtMs does not exist before narrowing ok === true
-          const bad: number | null = e.detail.appliedAtMs;
+          // @ts-expect-error applied_at_ms does not exist before narrowing ok === true
+          const bad: number | null = e.detail.applied_at_ms;
           void bad;
         }}
       />
@@ -51,8 +51,8 @@ export function NegativeReact18() {
       />
       <vsil-select
         onvsil-write-result={(e) => {
-          // @ts-expect-error appliedAtMs does not exist before narrowing ok === true
-          const bad: number | null = e.detail.appliedAtMs;
+          // @ts-expect-error applied_at_ms does not exist before narrowing ok === true
+          const bad: number | null = e.detail.applied_at_ms;
           void bad;
         }}
       />

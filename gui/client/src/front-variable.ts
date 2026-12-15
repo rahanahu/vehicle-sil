@@ -4,23 +4,34 @@
 import { type GuiClient, clientErrorSink, clientVariableBinder } from './client';
 import {
   ActionError,
-  Control,
-  FrontQueuedOperation,
-  FrontVariable,
-  FrontVariableWrites,
-  FrontWriteAppliedOptions,
-  FrontWriteOptions,
-  QueuedWrite,
-  Reason,
-  VariableView,
-  WriteResult,
+  type BindRangeOptions,
+  type Control,
+  type FlatVariableWrites,
+  type FrontQueuedOperation,
+  type FrontVariable,
+  type FrontWriteAppliedOptions,
+  type FrontWriteOptions,
+  type QueuedWrite,
+  type RangeInputLike,
+  type Reason,
+  type VariableSubscribeOptions,
+  type VariableView,
+  type VariableWriteLatestOptions,
+  type WriteResult,
 } from './front-types';
 import { actionError } from './front-actions';
 import { onItsWay, sameData } from './front-compose';
+import { bindRangeControl } from './front-range';
 import type { RunTarget } from './session';
 import { isHolding, isRunActive, type SessionView } from './session-state';
 import type { BoundVariable } from './variable-binding';
-import type { ValueCondition, WriteBlock, WriteValue } from './variable-state';
+import type {
+  ValueCondition,
+  WriteBlock,
+  WriteOutcomePhase,
+  WriteStatus,
+  WriteValue,
+} from './variable-state';
 import { Readable, Writable, rethrowLater } from './values';
 import {
   DEFAULT_TIMEOUT_MS,
@@ -35,13 +46,16 @@ import {
   REQUESTED_AT_MS,
   RUN_EPOCH,
   VariableRef,
+  VariableValue,
   VariableWatch,
   WATCH_PERIOD_MS,
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
   WRITE_TIMEOUT_MS,
+  WriteAppliedWaitOptions,
   WriteError,
   WriteOptions,
+  isAbortSignalLike,
   validateWriteOptions,
   validateWriteWaitOptions,
 } from './variables';
@@ -58,7 +72,8 @@ const FRONT_WRITE_OPTION_FIELDS = new Set([
   'keepalive',
   'signal',
 ]);
-const FRONT_SUBSCRIBE_OPTION_FIELDS = new Set(['periodMs']);
+const FRONT_WRITE_LATEST_OPTION_FIELDS = new Set(['target', 'atMs', 'late', 'signal']);
+const FRONT_SUBSCRIBE_OPTION_FIELDS = new Set(['periodMs', 'signal', 'immediate']);
 
 // `launcher` is not here: its sentence is the launcher's own (BoundVariable.launcherReason)
 const WHY_BLOCKED: Record<Exclude<WriteBlock, 'launcher'>, string> = {
@@ -145,10 +160,37 @@ export function refOf(ref: string | VariableRef): VariableRef {
 }
 
 /** Value-copies `options.target` if provided, returning `null` otherwise. */
-export function copyWriteTarget(options?: FrontWriteOptions): RunTarget | null {
+export function copyWriteTarget(options?: {
+  readonly target?: RunTarget | undefined;
+}): RunTarget | null {
   const target = options?.target;
   if (!target) return null;
   return { instance: target.instance, run_id: target.run_id };
+}
+
+function validateTargetField(target: unknown): ActionError | null {
+  if (target === undefined) return null;
+  if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+    return new ActionError(
+      'invalid-argument',
+      'options.target must be a { instance, run_id } object',
+      'refused',
+    );
+  }
+  const t = target as Record<string, unknown>;
+  if (
+    typeof t['instance'] !== 'string' ||
+    t['instance'].length === 0 ||
+    typeof t['run_id'] !== 'string' ||
+    t['run_id'].length === 0
+  ) {
+    return new ActionError(
+      'invalid-argument',
+      'options.target must have non-empty string instance and run_id',
+      'refused',
+    );
+  }
+  return null;
 }
 
 export function validateFrontWriteOptions(options: unknown): ActionError | null {
@@ -165,29 +207,8 @@ export function validateFrontWriteOptions(options: unknown): ActionError | null 
       'refused',
     );
   }
-  const target = candidate['target'];
-  if (target !== undefined) {
-    if (typeof target !== 'object' || target === null || Array.isArray(target)) {
-      return new ActionError(
-        'invalid-argument',
-        'options.target must be a { instance, run_id } object',
-        'refused',
-      );
-    }
-    const t = target as Record<string, unknown>;
-    if (
-      typeof t['instance'] !== 'string' ||
-      t['instance'].length === 0 ||
-      typeof t['run_id'] !== 'string' ||
-      t['run_id'].length === 0
-    ) {
-      return new ActionError(
-        'invalid-argument',
-        'options.target must have non-empty string instance and run_id',
-        'refused',
-      );
-    }
-  }
+  const targetErr = validateTargetField(candidate['target']);
+  if (targetErr) return targetErr;
   const allowPausedWait = candidate['allowPausedWait'];
   if (allowPausedWait !== undefined && typeof allowPausedWait !== 'boolean') {
     return new ActionError(
@@ -204,12 +225,43 @@ export function validateFrontWriteOptions(options: unknown): ActionError | null 
   return err ? new ActionError(err.code ?? 'invalid-argument', err.message, 'refused') : null;
 }
 
+export function validateWriteLatestOptions(options: unknown): VariableWriteLatestOptions {
+  if (options === undefined) return {};
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new ActionError(
+      'invalid-argument',
+      'the options of writeLatest must be an object',
+      'refused',
+    );
+  }
+  const candidate = options as Record<string, unknown>;
+  const unknown = Object.keys(candidate).filter((k) => !FRONT_WRITE_LATEST_OPTION_FIELDS.has(k));
+  if (unknown.length > 0) {
+    throw new ActionError(
+      'unknown-field',
+      `the options of writeLatest have ${unknown.join(', ')}, which writeLatest does not know: the fields are ${[...FRONT_WRITE_LATEST_OPTION_FIELDS].join(', ')}`,
+      'refused',
+    );
+  }
+  const targetErr = validateTargetField(candidate['target']);
+  if (targetErr) throw targetErr;
+  const rest: Record<string, unknown> = {};
+  for (const key of Object.keys(candidate)) {
+    if (key !== 'target') rest[key] = candidate[key];
+  }
+  const err = validateWriteOptions(rest);
+  if (err) {
+    throw new ActionError(err.code ?? 'invalid-argument', err.message, 'refused');
+  }
+  return candidate as VariableWriteLatestOptions;
+}
+
 export function validateFrontWaitOptions(options: unknown): ActionError | null {
   const err = validateWriteWaitOptions(options);
   return err ? new ActionError(err.code ?? 'invalid-argument', err.message, 'refused') : null;
 }
 
-export function validateFrontSubscribeOptions(options: unknown): { periodMs?: number } {
+export function validateFrontSubscribeOptions(options: unknown): VariableSubscribeOptions {
   if (options === undefined) return {};
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new ActionError(
@@ -241,7 +293,19 @@ export function validateFrontSubscribeOptions(options: unknown): { periodMs?: nu
       'refused',
     );
   }
-  return periodMs !== undefined ? { periodMs } : {};
+  const signal = candidate['signal'];
+  if (signal !== undefined && !isAbortSignalLike(signal)) {
+    throw new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
+  }
+  const immediate = candidate['immediate'];
+  if (immediate !== undefined && typeof immediate !== 'boolean') {
+    throw new ActionError('invalid-argument', 'options.immediate must be a boolean', 'refused');
+  }
+  return {
+    ...(periodMs !== undefined ? { periodMs } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+    ...(immediate !== undefined ? { immediate } : {}),
+  };
 }
 
 function whyOf(bound: BoundVariable, launcher: Control): Reason | null {
@@ -249,6 +313,61 @@ function whyOf(bound: BoundVariable, launcher: Control): Reason | null {
   // bind sets launcherReason whenever block is `launcher`
   if (bound.block === 'launcher') return bound.launcherReason ?? launcher.reason;
   return { code: bound.block, message: WHY_BLOCKED[bound.block] };
+}
+
+function phaseFromStatus(status: WriteStatus): WriteOutcomePhase {
+  switch (status.kind) {
+    case 'idle':
+      return 'idle';
+    case 'sending':
+      return 'sending';
+    case 'queued':
+      return 'queued';
+    case 'applied':
+      return 'applied';
+    case 'invalid':
+    case 'dropped':
+    case 'refused':
+      return 'not-applied';
+    case 'failed':
+    case 'no-answer':
+    case 'closed':
+      return 'unknown';
+  }
+}
+
+/**
+ * Resolves coalesced `display_value` (`pending_value -> sending -> queued -> confirmed value`).
+ * Resolves known enum name strings via `info.enum`; if schema is absent or enum string is unknown,
+ * falls back to confirmed `reading.value ?? null` so `string` never leaks into `VariableValue`.
+ */
+export function resolveDisplayValue(
+  bound: BoundVariable,
+  pendingValue: WriteValue | null,
+): VariableValue {
+  const confirmed: VariableValue = bound.reading?.value ?? null;
+  const status = bound.writeStatus;
+  let candidate: WriteValue | null = pendingValue;
+  if (candidate === null) {
+    if (status.kind === 'sending') {
+      candidate = status.value;
+    } else if (status.kind === 'queued' && status.value !== null) {
+      candidate = status.value;
+    } else {
+      return confirmed;
+    }
+  }
+  if (typeof candidate === 'string') {
+    const matched = bound.info?.enum?.find((item) => item.name === candidate);
+    return matched !== undefined ? matched.value : confirmed;
+  }
+  return candidate;
+}
+
+export interface ViewOfOptions {
+  readonly writePhase?: WriteOutcomePhase;
+  readonly pendingValue?: WriteValue | null;
+  readonly peerConnected?: boolean | null;
 }
 
 /**
@@ -261,6 +380,7 @@ export function viewOf(
   activeWriting: boolean,
   problem: Reason | null,
   launcher: Control,
+  extras?: ViewOfOptions,
 ): VariableView {
   const status = bound.writeStatus;
   const failed =
@@ -270,15 +390,28 @@ export function viewOf(
           message: status.message,
         } as Reason)
       : null;
+  const pendingValue = extras?.pendingValue ?? null;
+  const writePhase = extras?.writePhase ?? phaseFromStatus(status);
+  const peerConnected =
+    extras?.peerConnected !== undefined
+      ? extras.peerConnected
+      : bound.info !== undefined
+        ? bound.block !== 'peer-disconnected'
+        : null;
   return {
     info: bound.info ?? null,
     value: bound.reading?.value ?? null,
+    display_value: resolveDisplayValue(bound, pendingValue),
+    pending_value: pendingValue,
     text: textOf(bound),
     unit: bound.info?.unit ?? '',
     min: bound.info?.min ?? null,
     max: bound.info?.max ?? null,
     step: bound.info?.step ?? null,
-    sim_ms: bound.reading?.sampleMs ?? null,
+    sample_ms: bound.reading?.sampleMs ?? null,
+    sample_ns: bound.reading?.sampleNs ?? null,
+    sample_seq: bound.reading?.sampleSeq ?? null,
+    peer_connected: peerConnected,
     stale: bound.condition.kind === 'stale',
     note: noteOf(bound.condition),
     availability: bound.availability,
@@ -288,10 +421,12 @@ export function viewOf(
       activeWriting ||
       status.kind === 'sending' ||
       status.kind === 'queued' ||
+      pendingValue !== null ||
       bound.pending !== null,
     problem: problem ?? failed,
     condition: bound.condition,
     block: bound.block,
+    write_phase: writePhase,
     write_status: status,
   };
 }
@@ -358,7 +493,7 @@ export function runPausedError(
 }
 
 /** Computes a single monotonic real-time deadline (`Date.now()` ms) for a high-level write. */
-export function computeWriteDeadline(options?: FrontWriteOptions): number {
+export function computeWriteDeadline(options?: FrontWriteAppliedOptions): number {
   const budgetMs = Math.min(options?.timeoutMs ?? WRITE_TIMEOUT_MS, TIMER_MAX_MS);
   return Date.now() + budgetMs;
 }
@@ -366,15 +501,15 @@ export function computeWriteDeadline(options?: FrontWriteOptions): number {
 /**
  * Escalates uncertain post-POST `queued.applied()` failures (`run-paused`, `aborted`, `timeout`,
  * `disconnected`, `closed`, `no-answer`) to `outcome: 'unknown'` while always preserving `err.operation`.
- * Confirmed zero-applied ECU settlements (e.g. `late`, `rejected` with `appliedWrites === 0`) keep `'refused'`.
+ * Confirmed zero-applied ECU settlements (e.g. `late`, `rejected` with `applied_writes === 0`) keep `'refused'`.
  */
 export function escalatePostPostWriteError(
   error: unknown,
-  queued: { readonly session: string; readonly seq: number },
+  queued: { readonly run_id: string; readonly seq: number },
 ): ActionError {
   const err = writeFailure(error);
   const op: OperationView = err.operation ?? {
-    session: queued.session,
+    run_id: queued.run_id,
     seq: queued.seq,
     state: 'unknown',
     done: false,
@@ -425,7 +560,7 @@ export function writeFailure(error: unknown): ActionError {
 function waitFrontApplied(
   low: GuiClient,
   queuedOp: InternalQueuedOperation,
-  waitOptions?: FrontWriteAppliedOptions,
+  waitOptions?: WriteAppliedWaitOptions,
   deadline?: number,
 ): Promise<OperationView> {
   const badWait = validateFrontWaitOptions(waitOptions);
@@ -437,7 +572,7 @@ function waitFrontApplied(
   }
   const knownOp = (): OperationView =>
     queuedOp[GET_LAST_OPERATION]?.() ?? {
-      session: queuedOp.session,
+      run_id: queuedOp.run_id,
       seq: queuedOp.seq,
       state: 'unknown',
       done: false,
@@ -594,7 +729,7 @@ function waitFrontApplied(
   });
 }
 
-export function toLowWriteOptions(options?: FrontWriteOptions): WriteOptions | undefined {
+export function toLowWriteOptions(options?: FrontWriteAppliedOptions): WriteOptions | undefined {
   if (!options) return undefined;
   const out: WriteOptions = {};
   if (options.atMs !== undefined) out.atMs = options.atMs;
@@ -619,13 +754,17 @@ function setOwnField<T>(target: Record<string, T>, key: string, value: T): void 
   });
 }
 
+/**
+ * Validates and groups public `FlatVariableWrites` (`{ 'Peer.var': value }`) into peer-nested
+ * wire batches. Rejects nested `{ [peer]: { [var]: value } }` objects at the public boundary.
+ */
 export function normalizeFrontVariableWrites(
-  writes: FrontVariableWrites,
+  writes: FlatVariableWrites,
 ): Record<string, Record<string, WriteValue>> {
   if (typeof writes !== 'object' || writes === null || Array.isArray(writes)) {
     throw new ActionError(
       'invalid-argument',
-      'writes must be an object mapping "Peer.variable" or peer -> { variable: value }',
+      'writes must be a flat object mapping "Peer.variable" to a finite number, boolean, or string',
       'refused',
     );
   }
@@ -634,8 +773,17 @@ export function normalizeFrontVariableWrites(
     Record<string, WriteValue>
   >;
   let count = 0;
-  const addWrite = (peer: string, name: string, val: unknown) => {
-    if (peer.length === 0 || name.length === 0) {
+
+  for (const [key, val] of Object.entries(writes as Record<string, unknown>)) {
+    if (typeof val === 'object' && val !== null) {
+      throw new ActionError(
+        'invalid-argument',
+        `nested write object for '${key}' is not supported: pass flat "Peer.variable" keys instead`,
+        'refused',
+      );
+    }
+    const ref = refOf(key);
+    if (ref.peer.length === 0 || ref.name.length === 0) {
       throw new ActionError(
         'invalid-argument',
         'variable write requires non-empty peer and variable names',
@@ -648,43 +796,24 @@ export function normalizeFrontVariableWrites(
     ) {
       throw new ActionError(
         'invalid-argument',
-        `value for '${peer}.${name}' must be a finite number, boolean, or string`,
+        `value for '${ref.peer}.${ref.name}' must be a finite number, boolean, or string`,
         'refused',
       );
     }
-    let peerMap = Object.hasOwn(grouped, peer) ? grouped[peer] : undefined;
+    let peerMap = Object.hasOwn(grouped, ref.peer) ? grouped[ref.peer] : undefined;
     if (!peerMap) {
       peerMap = Object.create(null) as Record<string, WriteValue>;
-      grouped[peer] = peerMap;
+      grouped[ref.peer] = peerMap;
     }
-    if (Object.hasOwn(peerMap, name)) {
+    if (Object.hasOwn(peerMap, ref.name)) {
       throw new ActionError(
         'invalid-argument',
-        `duplicate write for '${peer}.${name}' in the same batch`,
+        `duplicate write for '${ref.peer}.${ref.name}' in the same batch`,
         'refused',
       );
     }
-    peerMap[name] = val;
+    peerMap[ref.name] = val;
     count += 1;
-  };
-
-  for (const [key, entry] of Object.entries(writes as Record<string, unknown>)) {
-    if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
-      const innerEntries = Object.entries(entry as Record<string, unknown>);
-      if (innerEntries.length === 0) {
-        throw new ActionError(
-          'invalid-argument',
-          `peer '${key}' has no variable writes`,
-          'refused',
-        );
-      }
-      for (const [varName, val] of innerEntries) {
-        addWrite(key, varName, val);
-      }
-    } else {
-      const ref = refOf(key);
-      addWrite(ref.peer, ref.name, entry);
-    }
   }
   if (count === 0) {
     throw new ActionError(
@@ -711,22 +840,19 @@ function currentRunEpoch(low: GuiClient): number {
 
 export interface InternalFrontQueuedOperation extends FrontQueuedOperation {
   /** Internal deadline-aware apply wait used by `front.writeVariables()` to share a single monotonic budget. */
-  appliedWithDeadline?(
-    deadline: number,
-    options?: FrontWriteAppliedOptions,
-  ): Promise<OperationView>;
+  appliedWithDeadline?(deadline: number, options?: WriteAppliedWaitOptions): Promise<OperationView>;
 }
 
 export interface InternalQueuedWrite extends QueuedWrite {
   /** Internal deadline-aware apply wait used by `variable.write()` to share a single monotonic budget. */
-  appliedWithDeadline?(deadline: number, options?: FrontWriteAppliedOptions): Promise<WriteResult>;
+  appliedWithDeadline?(deadline: number, options?: WriteAppliedWaitOptions): Promise<WriteResult>;
 }
 
 export function enqueueFrontVariables(
   low: GuiClient,
   grouped: Record<string, Record<string, WriteValue>>,
   refuse: () => ActionError | null,
-  options?: FrontWriteOptions,
+  options?: FrontWriteAppliedOptions,
   pinnedTarget: RunTarget | null = copyWriteTarget(options),
   deadline?: number,
 ): Promise<InternalFrontQueuedOperation> {
@@ -760,13 +886,13 @@ export function enqueueFrontVariables(
 
   return enqueuePromise.then(
     (queuedOp): InternalFrontQueuedOperation => ({
-      session: queuedOp.session,
+      run_id: queuedOp.run_id,
       seq: queuedOp.seq,
-      applied: (waitOptions?: FrontWriteAppliedOptions): Promise<OperationView> =>
+      applied: (waitOptions?: WriteAppliedWaitOptions): Promise<OperationView> =>
         waitFrontApplied(low, queuedOp, waitOptions),
       appliedWithDeadline: (
         waitDeadline: number,
-        waitOptions?: FrontWriteAppliedOptions,
+        waitOptions?: WriteAppliedWaitOptions,
       ): Promise<OperationView> => waitFrontApplied(low, queuedOp, waitOptions, waitDeadline),
     }),
     (error: unknown) => {
@@ -781,7 +907,7 @@ export function enqueueFrontSingleVariable(
   ref: VariableRef,
   value: WriteValue,
   refuse: () => ActionError | null,
-  options?: FrontWriteOptions,
+  options?: FrontWriteAppliedOptions,
   pinnedTarget: RunTarget | null = copyWriteTarget(options),
   deadline?: number,
 ): Promise<InternalQueuedWrite> {
@@ -822,25 +948,25 @@ export function enqueueFrontSingleVariable(
 
   const runApplied = (
     queuedOp: InternalQueuedOperation,
-    waitOptions?: FrontWriteAppliedOptions,
+    waitOptions?: WriteAppliedWaitOptions,
     waitDeadline?: number,
   ): Promise<WriteResult> =>
     waitFrontApplied(low, queuedOp, waitOptions, waitDeadline).then(
       (operation): WriteResult => {
         const peerResult = operation.peers[ref.peer];
         return {
-          session: operation.session,
+          run_id: operation.run_id,
           seq: operation.seq,
           peer: ref.peer,
           name: ref.name,
           value,
-          appliedAtMs: peerResult?.appliedAtMs ?? null,
+          applied_at_ms: peerResult?.applied_at_ms ?? null,
           late: peerResult?.late ?? false,
         };
       },
       (error: unknown) => {
         const failure = writeFailure(error);
-        binder?.recordWaitProblem(ref, queuedOp.session, writeRunEpoch, {
+        binder?.recordWaitProblem(ref, queuedOp.run_id, writeRunEpoch, {
           code: failure.code,
           message: failure.message,
         });
@@ -850,16 +976,16 @@ export function enqueueFrontSingleVariable(
 
   return enqueuePromise.then(
     (queuedOp): InternalQueuedWrite => ({
-      session: queuedOp.session,
+      run_id: queuedOp.run_id,
       seq: queuedOp.seq,
       peer: ref.peer,
       name: ref.name,
       value,
-      applied: (waitOptions?: FrontWriteAppliedOptions): Promise<WriteResult> =>
+      applied: (waitOptions?: WriteAppliedWaitOptions): Promise<WriteResult> =>
         runApplied(queuedOp, waitOptions),
       appliedWithDeadline: (
         waitDeadline: number,
-        waitOptions?: FrontWriteAppliedOptions,
+        waitOptions?: WriteAppliedWaitOptions,
       ): Promise<WriteResult> => runApplied(queuedOp, waitOptions, waitDeadline),
     }),
     (error: unknown) => {
@@ -905,12 +1031,19 @@ export function makeVariable(
   const buildView = (reading?: ReturnType<VariableWatch['value']>): VariableView => {
     if (binder) {
       const bound = binder.snapshotFor(ref, reading);
-      return viewOf(bound, binder.hasActiveWrite(ref), binder.problem(ref), launcher.get());
+      return viewOf(bound, binder.hasActiveWrite(ref), binder.problem(ref), launcher.get(), {
+        writePhase: binder.phase(ref),
+        pendingValue: binder.pendingLatestValue(ref),
+        peerConnected: binder.peerConnectedStatus(ref.peer),
+      });
     }
     const once = low.variables.bind(ref, { visible: false });
     try {
       const bound = once.state.get();
-      return viewOf(bound, false, null, launcher.get());
+      const peerEntry = low.variables.state.get().peers.find((p) => p.name === ref.peer);
+      return viewOf(bound, false, null, launcher.get(), {
+        peerConnected: peerEntry ? peerEntry.connected : null,
+      });
     } finally {
       once.close();
     }
@@ -958,7 +1091,10 @@ export function makeVariable(
   const get = (): VariableView => refresh() ?? peek();
 
   const subscribe: FrontVariable['subscribe'] = (listener, subOptions) => {
-    const { periodMs } = validateFrontSubscribeOptions(subOptions);
+    const { periodMs, signal, immediate } = validateFrontSubscribeOptions(subOptions);
+    if (signal?.aborted) {
+      return () => undefined;
+    }
     const subToken = Symbol('sub');
     subPeriods.set(subToken, periodMs);
     if (count === 0) {
@@ -986,13 +1122,21 @@ export function makeVariable(
       syncWatchPeriod();
     }
     let done = false;
+    const onAbort = () => unsub();
     const off = view.subscribe((v) => {
       if (done || !v) return;
       listener(v);
     });
-    return () => {
+    const unsub = (): void => {
       if (done) return;
       done = true;
+      if (signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+      }
       off();
       subPeriods.delete(subToken);
       count -= 1;
@@ -1006,52 +1150,91 @@ export function makeVariable(
         syncWatchPeriod();
       }
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (immediate === true) {
+      try {
+        if (!done) listener(get());
+      } catch (error) {
+        unsub();
+        throw error;
+      }
+    }
+    return unsub;
+  };
+
+  const writeLatest = (value: WriteValue, latestOptions?: VariableWriteLatestOptions): void => {
+    const validated = validateWriteLatestOptions(latestOptions);
+    if (validated.signal?.aborted) return;
+    if (refuse() !== null) return;
+    const explicitTarget = copyWriteTarget(validated);
+    const current = low.session.currentTarget();
+    const target =
+      explicitTarget ?? (current ? { instance: current.instance, run_id: current.run_id } : null);
+    if (target === null) return;
+    if (binder) {
+      binder.writeLatest(ref, value, {
+        target,
+        atMs: validated.atMs,
+        late: validated.late,
+        signal: validated.signal,
+      });
+    }
   };
 
   const enqueue = (value: WriteValue, writeOptions?: FrontWriteOptions): Promise<QueuedWrite> =>
     enqueueFrontSingleVariable(low, ref, value, refuse, writeOptions);
 
-  return {
+  const write = (
+    value: WriteValue,
+    writeOptions?: FrontWriteAppliedOptions,
+  ): Promise<WriteResult> => {
+    const bad = validateFrontWriteOptions(writeOptions);
+    if (bad) return Promise.reject(bad);
+    const deadline = computeWriteDeadline(writeOptions);
+    const checkPause = () => {
+      const baseErr = refuse();
+      if (baseErr) return baseErr;
+      if (
+        writeOptions?.allowPausedWait !== true &&
+        isStationaryPausedBeforeApply(low.session.session.get(), null, writeOptions?.atMs ?? null)
+      ) {
+        return runPausedError(null, 'refused');
+      }
+      return null;
+    };
+    return enqueueFrontSingleVariable(
+      low,
+      ref,
+      value,
+      checkPause,
+      writeOptions,
+      copyWriteTarget(writeOptions),
+      deadline,
+    ).then((queued) => {
+      const waitOpts: WriteAppliedWaitOptions = {
+        ...(writeOptions?.allowPausedWait !== undefined
+          ? { allowPausedWait: writeOptions.allowPausedWait }
+          : {}),
+        ...(writeOptions?.signal !== undefined ? { signal: writeOptions.signal } : {}),
+      };
+      const waitP = queued.appliedWithDeadline
+        ? queued.appliedWithDeadline(deadline, waitOpts)
+        : queued.applied(waitOpts);
+      return waitP.catch((error: unknown) => {
+        throw escalatePostPostWriteError(error, queued);
+      });
+    });
+  };
+
+  const handle: FrontVariable = {
     get,
     subscribe,
+    writeLatest,
     enqueue,
-    write: (value: WriteValue, writeOptions?: FrontWriteOptions): Promise<WriteResult> => {
-      const bad = validateFrontWriteOptions(writeOptions);
-      if (bad) return Promise.reject(bad);
-      const deadline = computeWriteDeadline(writeOptions);
-      const checkPause = () => {
-        const baseErr = refuse();
-        if (baseErr) return baseErr;
-        if (
-          writeOptions?.allowPausedWait !== true &&
-          isStationaryPausedBeforeApply(low.session.session.get(), null, writeOptions?.atMs ?? null)
-        ) {
-          return runPausedError(null, 'refused');
-        }
-        return null;
-      };
-      return enqueueFrontSingleVariable(
-        low,
-        ref,
-        value,
-        checkPause,
-        writeOptions,
-        copyWriteTarget(writeOptions),
-        deadline,
-      ).then((queued) => {
-        const waitOpts: FrontWriteAppliedOptions = {
-          ...(writeOptions?.allowPausedWait !== undefined
-            ? { allowPausedWait: writeOptions.allowPausedWait }
-            : {}),
-          ...(writeOptions?.signal !== undefined ? { signal: writeOptions.signal } : {}),
-        };
-        const waitP = queued.appliedWithDeadline
-          ? queued.appliedWithDeadline(deadline, waitOpts)
-          : queued.applied(waitOpts);
-        return waitP.catch((error: unknown) => {
-          throw escalatePostPostWriteError(error, queued);
-        });
-      });
-    },
+    write,
+    bindRange: (input: RangeInputLike, bindOptions?: BindRangeOptions): (() => void) =>
+      bindRangeControl(handle, () => low.session.currentTarget(), input, bindOptions),
   };
+
+  return handle;
 }

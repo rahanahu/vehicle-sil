@@ -1,7 +1,7 @@
 import { clientErrorSink, type GuiClient } from './client';
 import { ActionError, type Front } from './front-types';
 import { refOf } from './front-variable';
-import { Writable, type Readable } from './values';
+import { Writable, subscribeReadable, type Readable } from './values';
 import type { HistoryPoint, VariableRef, VariableWatch, WatchOptions } from './variables';
 
 export interface WaveformSeries {
@@ -73,8 +73,7 @@ export function createWaveforms(
     const refresh = () => {
       if (active !== feed || closed) return;
       historyTarget = client.session.currentTarget();
-      const current =
-        historyTarget && historyTarget.run_id === client.variables.state.get().session;
+      const current = historyTarget && historyTarget.run_id === client.variables.state.get().run_id;
       series.set(
         next.map((ref) => ({ ref: { ...ref }, points: current && feed ? feed.history(ref) : [] })),
       );
@@ -84,19 +83,23 @@ export function createWaveforms(
     refresh();
   };
 
+  const getSeries = (): readonly WaveformSeries[] => {
+    const target = client.session.currentTarget();
+    // The session is notified before the raw variable messages clear their projection.
+    if (target?.instance !== historyTarget?.instance || target?.run_id !== historyTarget?.run_id)
+      return series.get().map(({ ref }) => ({ ref, points: [] }));
+    return series.get();
+  };
+
   return {
     series: {
-      subscribe: (listener) => series.subscribe(listener),
-      get() {
-        const target = client.session.currentTarget();
-        // The session is notified before the raw variable messages clear their projection.
-        if (
-          target?.instance !== historyTarget?.instance ||
-          target?.run_id !== historyTarget?.run_id
-        )
-          return series.get().map(({ ref }) => ({ ref, points: [] }));
-        return series.get();
-      },
+      get: getSeries,
+      subscribe: (listener, subOptions) =>
+        subscribeReadable(
+          { get: getSeries, subscribeRaw: (fn) => series.subscribe(fn) },
+          listener,
+          subOptions,
+        ),
     },
     setSignals,
     close() {

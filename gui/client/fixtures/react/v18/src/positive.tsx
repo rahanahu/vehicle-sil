@@ -63,7 +63,7 @@ export function PositiveReact18({ front }: { front: Front }) {
         }}
         onvsil-write-result={(e) => {
           if (e.detail.ok) {
-            const at: number | null = e.detail.appliedAtMs;
+            const at: number | null = e.detail.applied_at_ms;
             void at;
           } else {
             const code: string = e.detail.error.code;
@@ -85,7 +85,7 @@ export function PositiveReact18({ front }: { front: Front }) {
         }}
         onvsil-write-result={(e) => {
           if (e.detail.ok) {
-            const at: number | null = e.detail.appliedAtMs;
+            const at: number | null = e.detail.applied_at_ms;
             void at;
           } else {
             const code: string = e.detail.error.code;
@@ -123,7 +123,7 @@ export function PositiveReact18({ front }: { front: Front }) {
         }}
         onvsil-write-result={(e) => {
           if (e.detail.ok) {
-            const at: number | null = e.detail.appliedAtMs;
+            const at: number | null = e.detail.applied_at_ms;
             void at;
           } else {
             const code: string = e.detail.error.code;
@@ -138,7 +138,7 @@ export function PositiveReact18({ front }: { front: Front }) {
         value={false}
         label="Cut"
         onvsil-write-queued={(e) => {
-          const session: string = e.detail.session;
+          const session: string = e.detail.run_id;
           void session;
         }}
         onvsil-write-result={(e) => {
@@ -171,7 +171,7 @@ export function PositiveReact18({ front }: { front: Front }) {
         }}
         onvsil-write-result={(e) => {
           if (e.detail.ok) {
-            const at: number | null = e.detail.appliedAtMs;
+            const at: number | null = e.detail.applied_at_ms;
             void at;
           } else {
             const code: string = e.detail.error.code;

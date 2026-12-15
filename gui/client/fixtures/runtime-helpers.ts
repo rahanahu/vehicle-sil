@@ -74,7 +74,7 @@ export function initSmokeState(): SmokeState {
 export function recordQueued(smoke: SmokeState, source: string, detail: WriteQueuedInfo): void {
   smoke.queuedEvents.push({
     source,
-    session: detail.session,
+    session: detail.run_id,
     seq: detail.seq,
     peer: detail.peer,
     name: detail.name,
@@ -92,7 +92,7 @@ export function recordResult(smoke: SmokeState, source: string, detail: WriteOut
       name: detail.name,
       value: detail.value,
       seq: detail.seq,
-      appliedAtMs: detail.appliedAtMs,
+      appliedAtMs: detail.applied_at_ms,
       late: detail.late,
     });
     smoke.eventLog.push(`result:${detail.seq}`);
@@ -220,18 +220,29 @@ function makeView(fields: Partial<VariableView>): VariableView {
   return {
     info: null,
     value: 1,
+    display_value:
+      fields.display_value !== undefined
+        ? fields.display_value
+        : fields.value !== undefined
+          ? fields.value
+          : 1,
+    pending_value: null,
     text: '1',
     unit: '',
     min: null,
     max: null,
     step: null,
-    sim_ms: 0,
+    sample_ms: 0,
+    sample_ns: 0n,
+    sample_seq: 0n,
+    peer_connected: true,
     stale: false,
     note: null,
     availability: 'active',
     can_write: true,
     why: null,
     writing: false,
+    write_phase: 'idle',
     problem: null,
     condition: { kind: 'live', reading: { value: 1, sampleMs: 0, simMs: 0, paused: false } },
     block: null,
@@ -269,6 +280,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     step: { ...ok, min_ms: 1, max_ms: 1000 },
     run_until: ok,
     speed: { ...ok, min: 0.1, max: 100, fastest: true },
+    write: ok,
     save: ok,
   });
   const scenario = makeCell(null);
@@ -372,7 +384,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     enum: null,
   });
   const variablesState = makeCell<VariablesState>({
-    session: 's1',
+    run_id: 's1',
     status: 'ready',
     reason: null,
     peers: [
@@ -388,8 +400,8 @@ export function createSmokeFront(smoke: SmokeState): Front {
       },
     ],
     availability: new Map(),
-    peersOmitted: 0,
-    variablesOmitted: 0,
+    peers_omitted: 0,
+    variables_omitted: 0,
   });
   const watchValues = makeCell<WatchValues>({
     E: {
@@ -420,27 +432,27 @@ export function createSmokeFront(smoke: SmokeState): Front {
           writes: Record<string, Record<string, number | boolean | string>>,
         ): Promise<QueuedOperation> => {
           const seq = ++nextSeq;
-          const peersResult: OperationView['peers'] = {};
+          const peersResult: Record<string, OperationView['peers'][string]> = {};
           for (const [peerName, entries] of Object.entries(writes)) {
             smoke.busWrites.push({ peer: peerName, writes: { ...entries } });
             peersResult[peerName] = {
               state: 'applied',
-              appliedAtMs: 100 + seq * 10,
+              applied_at_ms: 100 + seq * 10,
               late: false,
               reason: null,
-              appliedWrites: Object.keys(entries).length,
-              failedWrite: null,
+              applied_writes: Object.keys(entries).length,
+              failed_write: null,
             };
           }
           const op: OperationView = {
-            session: 's1',
+            run_id: 's1',
             seq,
             state: 'applied',
             done: true,
             peers: peersResult,
           };
           return {
-            session: 's1',
+            run_id: 's1',
             seq,
             applied: async () => {
               const cur = watchValues.get();
@@ -539,16 +551,16 @@ export function createSmokeFront(smoke: SmokeState): Front {
         }
         const seq = ++nextSeq;
         const result: WriteResult = {
-          session: 's1',
+          run_id: 's1',
           seq,
           peer,
           name,
           value,
-          appliedAtMs: 100 + seq * 10,
+          applied_at_ms: 100 + seq * 10,
           late: false,
         };
         return {
-          session: 's1',
+          run_id: 's1',
           seq,
           peer,
           name,
@@ -561,6 +573,8 @@ export function createSmokeFront(smoke: SmokeState): Front {
         subscribe: cell.subscribe,
         enqueue,
         write: (value: number | boolean | string) => enqueue(value).then((q) => q.applied()),
+        writeLatest: (value: number | boolean | string) => enqueue(value).then((q) => q.applied()),
+        bindRange: () => () => undefined,
       };
     },
     close: () => undefined,

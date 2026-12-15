@@ -623,7 +623,7 @@ export class VsilSliderElement extends WritingVariablePart {
         }
         trackLifecycle.enqueueQueued(token);
         const info: WriteQueuedInfo = {
-          session: queued.session,
+          run_id: queued.run_id,
           seq: queued.seq,
           peer: queued.peer,
           name: queued.name,
@@ -781,7 +781,7 @@ export class VsilWriteElement extends WritingVariablePart {
         if (!alive()) return;
         trackLifecycle.enqueueQueued(token);
         const info: WriteQueuedInfo = {
-          session: queued.session,
+          run_id: queued.run_id,
           seq: queued.seq,
           peer: queued.peer,
           name: queued.name,
@@ -1018,7 +1018,7 @@ export class VsilNumberElement extends WritingVariablePart {
         trackLifecycle.enqueueQueued(token);
         syncControls(variable.get());
         const info: WriteQueuedInfo = {
-          session: queued.session,
+          run_id: queued.run_id,
           seq: queued.seq,
           peer: queued.peer,
           name: queued.name,
@@ -1102,7 +1102,7 @@ export class VsilSelectElement extends WritingVariablePart {
         if (!alive()) return;
         trackLifecycle.enqueueQueued(token);
         const info: WriteQueuedInfo = {
-          session: queued.session,
+          run_id: queued.run_id,
           seq: queued.seq,
           peer: queued.peer,
           name: queued.name,
@@ -1247,7 +1247,7 @@ export class VsilSwitchElement extends WritingVariablePart {
         trackLifecycle.enqueueQueued(token);
         syncButton(variable.get());
         const info: WriteQueuedInfo = {
-          session: queued.session,
+          run_id: queued.run_id,
           seq: queued.seq,
           peer: queued.peer,
           name: queued.name,

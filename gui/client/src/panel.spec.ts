@@ -1,7 +1,19 @@
 import { ActionError, WriteError } from './index';
-import type { Front, FrontVariable, FrontWriteOptions, VariableView, WriteResult } from './index';
+import type {
+  BindRangeOptions,
+  Front,
+  FrontVariable,
+  FrontWriteOptions,
+  QueuedWrite,
+  RangeInputLike,
+  VariableSubscribeOptions,
+  VariableView,
+  VariableWriteLatestOptions,
+  WriteResult,
+} from './index';
 import { createPanelVariableHandle, definePanel, mountPanel } from './panel';
-import type { DashboardPanelProps, PanelVariableSnapshot } from './panel';
+import type { PanelVariableSnapshot } from './panel';
+import { subscribeReadable } from './values';
 
 interface MockVar {
   listeners: Set<(v: VariableView) => void>;
@@ -9,26 +21,42 @@ interface MockVar {
   write: ReturnType<
     typeof vi.fn<(v: number | boolean | string, opts?: FrontWriteOptions) => Promise<WriteResult>>
   >;
+  enqueue: ReturnType<
+    typeof vi.fn<(v: number | boolean | string, opts?: FrontWriteOptions) => Promise<QueuedWrite>>
+  >;
+  writeLatest: ReturnType<
+    typeof vi.fn<(v: number | boolean | string, opts?: VariableWriteLatestOptions) => void>
+  >;
+  bindRange: ReturnType<
+    typeof vi.fn<(input: RangeInputLike, opts?: BindRangeOptions) => () => void>
+  >;
   set(v: VariableView): void;
   patch(fields: Partial<VariableView>): void;
 }
 
 function viewOf(fields: Partial<VariableView> = {}): VariableView {
+  const value = fields.value !== undefined ? fields.value : 1;
   return {
     info: null,
-    value: 1,
+    value,
+    display_value: fields.display_value !== undefined ? fields.display_value : value,
+    pending_value: null,
     text: '1',
     unit: '',
     min: null,
     max: null,
     step: null,
-    sim_ms: 0,
+    sample_ms: 0,
+    sample_ns: 0n,
+    sample_seq: 0n,
+    peer_connected: true,
     stale: false,
     note: null,
     availability: 'active',
     can_write: true,
     why: null,
     writing: false,
+    write_phase: 'idle',
     problem: null,
     condition: { kind: 'live', reading: { value: 1, sampleMs: 0, simMs: 0, paused: false } },
     block: null,
@@ -45,25 +73,45 @@ function makeMockFront() {
       const [peer, ...rest] = key.split('.');
       const name = rest.join('.');
       const listeners = new Set<(v: VariableView) => void>();
-      const write = vi.fn(async (value: number | boolean | string): Promise<WriteResult> => ({
-        session: '1',
+      const makeRes = (value: number | boolean | string): WriteResult => ({
+        run_id: '1',
         seq: 1,
         peer: peer ?? '',
         name,
         value,
-        appliedAtMs: 10,
+        applied_at_ms: 10,
         late: false,
+      });
+      const write = vi.fn(async (value: number | boolean | string) => makeRes(value));
+      const enqueue = vi.fn(async (value: number | boolean | string): Promise<QueuedWrite> => ({
+        run_id: '1',
+        seq: 1,
+        peer: peer ?? '',
+        name,
+        value,
+        applied: async () => makeRes(value),
       }));
+      const writeLatest = vi.fn(() => undefined);
+      const bindRange = vi.fn(() => () => undefined);
       m = {
         listeners,
         view: viewOf(),
         write,
+        enqueue,
+        writeLatest,
+        bindRange,
         set(next: VariableView) {
           this.view = next;
-          for (const fn of [...this.listeners]) fn(next);
+          for (const fn of [...this.listeners]) {
+            if (this.listeners.has(fn)) fn(next);
+          }
         },
         patch(fields: Partial<VariableView>) {
-          this.set({ ...this.view, ...fields });
+          const next = { ...this.view, ...fields };
+          if (fields.value !== undefined && fields.display_value === undefined) {
+            next.display_value = fields.value;
+          }
+          this.set(next);
         },
       };
       vars.set(key, m);
@@ -76,11 +124,24 @@ function makeMockFront() {
       const m = ensure(key);
       return {
         get: () => m.view,
-        subscribe: (listener: (v: VariableView) => void) => {
-          m.listeners.add(listener);
-          return () => m.listeners.delete(listener);
-        },
+        subscribe: (listener: (v: VariableView) => void, opts?: VariableSubscribeOptions) =>
+          subscribeReadable(
+            {
+              get: () => m.view,
+              subscribeRaw: (fn) => {
+                m.listeners.add(fn);
+                return () => m.listeners.delete(fn);
+              },
+            },
+            listener,
+            opts,
+          ),
         write: (value: number | boolean | string, opts?: FrontWriteOptions) => m.write(value, opts),
+        enqueue: (value: number | boolean | string, opts?: FrontWriteOptions) =>
+          m.enqueue(value, opts),
+        writeLatest: (value: number | boolean | string, opts?: VariableWriteLatestOptions) =>
+          m.writeLatest(value, opts),
+        bindRange: (input: RangeInputLike, opts?: BindRangeOptions) => m.bindRange(input, opts),
       } as unknown as FrontVariable;
     },
   } as unknown as Front;
@@ -88,12 +149,13 @@ function makeMockFront() {
 }
 
 describe('createPanelVariableHandle', () => {
-  it('exposes enumLabel, items, lastWriteProblem, and Promise-returning write()', async () => {
+  it('exposes snapshot enum_label, display_enum_label, write_phase, items, problem, writeLatest, enqueue, bindRange, and Promise-returning write()', async () => {
     const { front, varOf } = makeMockFront();
     const v = varOf('Engine.e.mode');
     v.set(
       viewOf({
         value: 1,
+        display_value: 1,
         text: 'DRIVE',
         unit: '',
         can_write: true,
@@ -119,73 +181,93 @@ describe('createPanelVariableHandle', () => {
 
     const handle = createPanelVariableHandle(front, 'Engine.e.mode');
     expect(handle.ref).toEqual({ peer: 'Engine', name: 'e.mode' });
-    expect(handle.enumLabel).toBe('DRIVE');
-    expect(handle.items).toEqual([
+    expect(handle.get().enum_label).toBe('DRIVE');
+    expect(handle.get().display_enum_label).toBe('DRIVE');
+    expect(handle.get().write_phase).toBe('idle');
+    expect(handle.get().items).toEqual([
       { name: 'PARK', value: 0 },
       { name: 'DRIVE', value: 1 },
       { name: 'REVERSE', value: 2 },
     ]);
-    expect(handle.lastWriteProblem).toBeNull();
+    expect(handle.get().problem).toBeNull();
 
     const seen: PanelVariableSnapshot[] = [];
     const unsub = handle.subscribe((snap) => seen.push(snap));
 
-    // Value updates recompute enumLabel reactively.
-    v.patch({ value: 2, text: 'REVERSE' });
-    expect(handle.enumLabel).toBe('REVERSE');
-    expect(seen.at(-1)?.enumLabel).toBe('REVERSE');
+    // Value updates recompute enum_label and display_enum_label reactively.
+    v.patch({ value: 2, display_value: 0, text: 'REVERSE', write_phase: 'sending' });
+    expect(handle.get().enum_label).toBe('REVERSE');
+    expect(handle.get().display_enum_label).toBe('PARK');
+    expect(handle.get().write_phase).toBe('sending');
+    expect(seen.at(-1)?.enum_label).toBe('REVERSE');
+    expect(seen.at(-1)?.display_enum_label).toBe('PARK');
 
-    // Rejected write captures structured lastWriteProblem and notifies subscribers.
-    v.write.mockRejectedValueOnce(new WriteError('refused', 'value exceeds max', 'out-of-range'));
-    await expect(handle.write(99)).rejects.toThrow('value exceeds max');
-    expect(handle.lastWriteProblem).toEqual({ code: 'out-of-range', message: 'value exceeds max' });
-    expect(seen.at(-1)?.lastWriteProblem).toEqual({
-      code: 'out-of-range',
-      message: 'value exceeds max',
+    // Rejected write surfaces problem from view.problem (no separate shadow store).
+    const problem = { code: 'out-of-range', message: 'value exceeds max' };
+    v.write.mockImplementationOnce(async () => {
+      v.patch({ problem, write_phase: 'not-applied' });
+      throw new WriteError('refused', problem.message, problem.code);
     });
+    await expect(handle.write(99)).rejects.toThrow('value exceeds max');
+    expect(handle.get().problem).toEqual(problem);
+    expect(seen.at(-1)?.problem).toEqual(problem);
 
-    // Successful write resolves with WriteResult and clears lastWriteProblem.
+    // Successful write resolves with WriteResult.
+    v.patch({ problem: null, write_phase: 'applied' });
     const res = await handle.write(0);
     expect(res.value).toBe(0);
     expect(res.peer).toBe('Engine');
     expect(res.name).toBe('e.mode');
-    expect(handle.lastWriteProblem).toBeNull();
-    expect(seen.at(-1)?.lastWriteProblem).toBeNull();
+    expect(res.run_id).toBe('1');
+    expect(res.applied_at_ms).toBe(10);
+    expect(handle.get().problem).toBeNull();
+    expect(seen.at(-1)?.problem).toBeNull();
 
-    // ActionError also populates lastWriteProblem cleanly and clearWriteProblem resets it.
+    // writeLatest, enqueue, and bindRange delegate cleanly to FrontVariable.
+    handle.writeLatest(1);
+    expect(v.writeLatest).toHaveBeenCalledWith(1, undefined);
+    const q = await handle.enqueue(2);
+    expect(q.run_id).toBe('1');
+    expect(v.enqueue).toHaveBeenCalledWith(2, undefined);
+    const fakeInput = {
+      value: '1',
+      valueAsNumber: 1,
+      min: '0',
+      max: '2',
+      step: '1',
+      disabled: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const stopBind = handle.bindRange(fakeInput);
+    expect(v.bindRange).toHaveBeenCalledWith(fakeInput, undefined);
+    stopBind();
+
+    // ActionError propagates cleanly.
     v.write.mockRejectedValueOnce(new ActionError('busy', 'another action is running', 'refused'));
     await expect(handle.write(1)).rejects.toThrow('another action is running');
-    expect(handle.lastWriteProblem).toEqual({ code: 'busy', message: 'another action is running' });
-    handle.clearWriteProblem();
-    expect(handle.lastWriteProblem).toBeNull();
 
     unsub();
     expect(v.listeners.size).toBe(0);
   });
 
-  it('resets lastWriteProblem when view.problem clears back to null (NB-1 / PP4)', async () => {
+  it('supports subscribe({ immediate, signal }) cleanly', () => {
     const { front, varOf } = makeMockFront();
     const v = varOf('Engine.e.torque');
     const handle = createPanelVariableHandle(front, 'Engine.e.torque');
 
-    const seen: PanelVariableSnapshot['lastWriteProblem'][] = [];
-    const unsub = handle.subscribe((snap) => seen.push(snap.lastWriteProblem));
+    const ac = new AbortController();
+    const seen: unknown[] = [];
+    handle.subscribe((snap) => seen.push(snap.value), { immediate: true, signal: ac.signal });
+    expect(seen).toEqual([1]);
 
-    // Simulate a failed write where Front updates view.problem and rejects.
-    const problem = { code: 'out-of-range', message: 'value exceeds max' };
-    v.write.mockImplementationOnce(async () => {
-      v.patch({ problem });
-      throw new WriteError('refused', problem.message, problem.code);
-    });
-    await expect(handle.write(500)).rejects.toThrow('value exceeds max');
-    expect(handle.lastWriteProblem).toEqual(problem);
+    v.patch({ value: 42 });
+    expect(seen).toEqual([1, 42]);
 
-    // When view.problem later clears (e.g., run end or external write succeeds), lastWriteProblem clears too.
-    v.patch({ problem: null });
-    expect(handle.lastWriteProblem).toBeNull();
-    expect(seen.at(-1)).toBeNull();
-
-    unsub();
+    ac.abort();
+    expect(v.listeners.size).toBe(0);
+    v.patch({ value: 99 });
+    expect(seen).toEqual([1, 42]);
   });
 });
 
@@ -209,8 +291,8 @@ describe('mountPanel', () => {
       (ctx) => {
         capturedSignal = ctx.signal;
         const h = ctx.variable(0)!;
-        expect(h.value).toBe(1200);
-        expect(h.unit).toBe('rpm');
+        expect(h.get().value).toBe(1200);
+        expect(h.get().unit).toBe('rpm');
         h.subscribe(() => undefined);
         ctx.onCleanup(() => cleanups.push('manual'));
         return {
@@ -219,7 +301,6 @@ describe('mountPanel', () => {
         };
       },
       {
-        client: {} as DashboardPanelProps['client'],
         front,
         options: { title: 'Initial' },
         variables: [{ peer: 'Engine', name: 'e.rpm' }],
@@ -274,7 +355,6 @@ describe('mountPanel', () => {
           },
         },
         {
-          client: {} as DashboardPanelProps['client'],
           front,
           options: {},
           variables: [{ peer: 'Engine', name: 'e.rpm' }],
@@ -408,7 +488,6 @@ describe('definePanel (Node/fake registry)', () => {
       },
     };
     const { front } = makeMockFront();
-    const presetClient = { id: 'client-1' } as unknown as DashboardPanelProps['client'];
     const presetOptions = { title: 'PreUpgrade' };
     const presetVars = [{ peer: 'Engine', name: 'e.rpm' }];
 
@@ -417,7 +496,6 @@ describe('definePanel (Node/fake registry)', () => {
       ownerDocument = null;
       constructor() {
         for (const [k, value] of Object.entries({
-          client: presetClient,
           front,
           options: presetOptions,
           variables: presetVars,
@@ -438,8 +516,7 @@ describe('definePanel (Node/fake registry)', () => {
       }
     }
 
-    let seen: { title: unknown; varsLen: number; hasFront: boolean; hasClient: boolean } | null =
-      null;
+    let seen: { title: unknown; varsLen: number; hasFront: boolean } | null = null;
     const tag = 'unit-preupgrade-props-panel';
     definePanel<{ title?: string }>(
       tag,
@@ -448,7 +525,6 @@ describe('definePanel (Node/fake registry)', () => {
           title: ctx.options.title,
           varsLen: ctx.variables.length,
           hasFront: ctx.front === front,
-          hasClient: ctx.client === presetClient,
         };
       },
       {
@@ -466,10 +542,9 @@ describe('definePanel (Node/fake registry)', () => {
     expect(Object.hasOwn(el, 'options')).toBe(false);
     expect(Object.hasOwn(el, 'variables')).toBe(false);
     expect(Object.hasOwn(el, 'front')).toBe(false);
-    expect(Object.hasOwn(el, 'client')).toBe(false);
 
     el.connectedCallback();
-    expect(seen).toEqual({ title: 'PreUpgrade', varsLen: 1, hasFront: true, hasClient: true });
+    expect(seen).toEqual({ title: 'PreUpgrade', varsLen: 1, hasFront: true });
     el.disconnectedCallback();
   });
 });

@@ -86,7 +86,7 @@ export class EcuVariables {
   private readonly current = readableSignal(this.client.state);
 
   /** どの実行のものか（実行がなければ null）。 */
-  readonly session = computed(() => this.current().session);
+  readonly session = computed(() => this.current().run_id);
   /** 変数の機能の状態: unknown、off、connecting、ready、failed、ended。 */
   readonly status = computed(() => this.current().status);
   /** 使えない、つながらない理由（サーバーの英語の文。なければ null）。 */
@@ -149,7 +149,7 @@ export class EcuVariables {
   /** 読み書きできるか（状態が ready）。 */
   readonly ready = computed(() => this.current().status === 'ready');
   /** 上限を超えたのでサーバーが覚えていない変数の数。 */
-  readonly omitted = computed(() => this.current().variablesOmitted);
+  readonly omitted = computed(() => this.current().variables_omitted);
   /** サーバーが watch を断ったこと（ふつうは null）。 */
   readonly watchProblem = readableSignal(this.client.watchProblem);
   /** 最近の書き込みの結果（古い順）。 */
@@ -203,9 +203,9 @@ export class EcuVariables {
     if (this.isShowingOtherConfig() || this.runCommands?.starting()) return [];
     const state = this.current();
     const session = this.server.session();
-    if (session && state.session !== null && session.id !== state.session) return [];
+    if (session && state.run_id !== null && session.id !== state.run_id) return [];
     const pendingPeers =
-      session && state.session === session.id ? pendingVariablePeers(session) : undefined;
+      session && state.run_id === session.id ? pendingVariablePeers(session) : undefined;
     return missingVariables(refs, state, pendingPeers ? { pendingPeers } : undefined);
   }
 

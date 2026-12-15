@@ -206,10 +206,11 @@ const def: DefinePanelResult = definePanel<GaugeOptions>('example-gauge-panel', 
   const handle: PanelVariableHandle | null = ctx.variable(0);
   if (handle) {
     const snap: PanelVariableSnapshot = handle.get();
-    const label: string | null = snap.enumLabel;
+    const label: string | null = snap.enum_label;
+    const displayLabel: string | null = snap.display_enum_label;
     const count: number = snap.items.length;
-    const problem: string | null = snap.lastWriteProblem?.message ?? null;
-    void [label, count, problem, handle.write(1)];
+    const problem: string | null = snap.problem?.message ?? null;
+    void [label, displayLabel, count, problem, handle.write(1), handle.writeLatest(2)];
   }
   ctx.onCleanup(() => undefined);
 });
@@ -556,7 +557,7 @@ function clientReadmeExamples() {
   for (const name of ['README.md', 'README.ja.md']) {
     const text = readFileSync(join(CLIENT, name), 'utf8');
     const sections = [
-      { label: 'Recipe 5 (watchVariables)', re: /^### 5\./m },
+      { label: 'Recipe 5 (front.variables)', re: /^### 5\./m },
       { label: 'Recipe 7 (CAN history query)', re: /^### 7\./m },
     ];
     for (const { label, re } of sections) {

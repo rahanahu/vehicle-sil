@@ -218,6 +218,7 @@ describe('createMomentary', () => {
     sockets = new FakeWebSockets();
     front = createFront({
       baseUrl: 'http://localhost:8080',
+      autoConnect: false,
       http: http.transport,
       socket: sockets.factory,
       onError: (error) => {
@@ -916,7 +917,7 @@ describe('createMomentary', () => {
         new Promise((resolve) => {
           resolveLateOn = () =>
             resolve({
-              session: '2',
+              run_id: '2',
               seq: 99,
               applied: () => Promise.reject(new Error('unused')),
             });
@@ -1220,6 +1221,7 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
     sockets = new FakeWebSockets();
     front = createFront({
       baseUrl: 'http://localhost:8080',
+      autoConnect: false,
       http: http.transport,
       socket: sockets.factory,
       onError: (error) => {

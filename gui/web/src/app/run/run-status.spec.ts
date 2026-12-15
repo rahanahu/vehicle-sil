@@ -86,6 +86,7 @@ class FakeRunStatusBackend {
       step: { ...idle, min_ms: 1, max_ms: 1000 },
       run_until: idle,
       speed: { ...idle, min: 0.1, max: 10, fastest: true },
+      write: idle,
       save: yes,
     };
   });

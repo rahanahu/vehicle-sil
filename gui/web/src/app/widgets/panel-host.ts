@@ -13,7 +13,7 @@ import {
 } from '@angular/core';
 import { DashboardPanelModule, errorMessage } from '@vehicle-sil/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
-import { GUI_CLIENT, GUI_FRONT } from '../core/session/gui-client';
+import { GUI_FRONT } from '../core/session/gui-client';
 import { DashboardPanel } from './dashboard-spec';
 import { panelProblemText } from './labels';
 
@@ -285,7 +285,6 @@ export class PanelModules {
   `,
 })
 export class PanelHost {
-  private readonly client = inject(GUI_CLIENT);
   private readonly front = inject(GUI_FRONT);
   private readonly variables = inject(EcuVariables);
   private readonly loader = inject(PanelModules);
@@ -340,7 +339,6 @@ export class PanelHost {
           try {
             const element = this.document.createElement(panel.panel);
             Object.assign(element, {
-              client: this.client,
               front: this.front,
               options: { ...(panel.options ?? {}) },
               variables: (panel.variables ?? []).map((v) => ({ peer: v.peer, name: v.name })),

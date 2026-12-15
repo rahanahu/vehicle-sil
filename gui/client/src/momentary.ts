@@ -860,7 +860,7 @@ export function createMomentary(
     const status = front.status.get();
     const connState = front.low.connection?.state?.get?.();
     const sessionReady = front.low.session?.ready?.get?.();
-    const varsSession = front.low.variables.state?.get?.()?.session ?? null;
+    const varsSession = front.low.variables.state?.get?.()?.run_id ?? null;
     const binder = clientVariableBinder(front.low);
     const sameTarget = pinned !== null && sameRunTarget(pinned, readTarget());
     const linkOpenAndReady =

@@ -27,20 +27,17 @@ export { ANSWER_TIMEOUT_MS } from './time';
 export { connect, createFront, until, watch } from './front';
 export type { ConnectOptions, UntilOptions } from './front';
 export { noteReasonOf } from './front-variable';
-export { watchVariables } from './watch-variables';
-export type {
-  VariableGroupSnapshot,
-  VariableRefMap,
-  WatchVariablesOptions,
-} from './watch-variables';
 export { ActionError } from './front-types';
 export type {
   AbortSignalLike,
+  BindRangeOptions,
   ConnectEntry,
   ConnectListError,
   ConnectTarget,
   Control,
+  CreateFrontOptions,
   EndKind,
+  FlatVariableWrites,
   Front,
   FrontClock,
   FrontControls,
@@ -52,7 +49,6 @@ export type {
   FrontStatus,
   FrontTime,
   FrontVariable,
-  FrontVariableWrites,
   FrontWriteAppliedOptions,
   FrontWriteOptions,
   Intent,
@@ -61,6 +57,7 @@ export type {
   Outside,
   Pacing,
   QueuedWrite,
+  RangeInputLike,
   Reason,
   RunState,
   StagedParameterInput,
@@ -69,9 +66,14 @@ export type {
   SweepCaseResult,
   SweepOptions,
   TimeActionOptions,
+  VariableGroupSnapshot,
+  VariableRefMap,
   VariableScalar,
+  VariableSubscribeOptions,
   VariableView,
   VariableWrite,
+  VariableWriteLatestOptions,
+  WatchCallOptions,
   WriteResult,
 } from './front-types';
 
@@ -115,6 +117,7 @@ export type {
 export { DROPPED_MESSAGE } from './variable-binding';
 export type { BindOptions, BoundVariable, VariableBinding } from './variable-binding';
 export {
+  IDLE_WRITE_STATUS,
   hasRange,
   isWriteError,
   missingVariables,
@@ -237,7 +240,7 @@ export type {
 } from './can-query';
 
 // Read-only values
-export type { Readable } from './values';
+export type { Readable, SubscribeOptions } from './values';
 
 // Substitutable transports (WebSocket, HTTP)
 export { BATCH_MS, TRY_AGAIN_LATER, webSocketFactory } from './connection';

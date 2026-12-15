@@ -431,7 +431,7 @@ export function createStagedParameterController(
           }
           const vars = low.variables.state.get();
           const varsMatchRun =
-            expectedRunId === null ? vars.session !== null : vars.session === expectedRunId;
+            expectedRunId === null ? vars.run_id !== null : vars.run_id === expectedRunId;
           if (
             varsMatchRun &&
             (vars.status === 'off' || vars.status === 'failed' || vars.status === 'ended')
@@ -450,7 +450,7 @@ export function createStagedParameterController(
           }
           const atT0 = isHolding(session) || simMs === 0;
           const varsReady =
-            vars.status === 'ready' && (expectedRunId === null || vars.session === expectedRunId);
+            vars.status === 'ready' && (expectedRunId === null || vars.run_id === expectedRunId);
           if (s.link === 'online' && s.run === 'paused' && atT0 && varsReady) {
             finish(() => resolve());
           }

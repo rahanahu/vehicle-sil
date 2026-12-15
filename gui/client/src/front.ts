@@ -8,7 +8,9 @@ import { HttpError } from './http';
 import { ANSWER_TIMEOUT_MS } from './time';
 import { takeToken } from './token';
 import {
+  type AbortSignalLike,
   ActionError,
+  type CreateFrontOptions,
   Front,
   FrontClock,
   FrontControls,
@@ -16,6 +18,8 @@ import {
   FrontScenario,
   FrontStatus,
   FrontVariable,
+  type FrontWriteAppliedOptions,
+  type VariableWriteLatestOptions,
 } from './front-types';
 import {
   Candidate,
@@ -52,11 +56,16 @@ import {
   normalizeFrontVariableWrites,
   refOf,
   runPausedError,
+  validateFrontSubscribeOptions,
   validateFrontWriteOptions,
+  validateWriteLatestOptions,
 } from './front-variable';
+import { bindRangeControl } from './front-range';
+import { createVariableGroup } from './watch-variables';
 import { sameOptionalRunTarget, type RunTarget } from './session';
 import { type CloseWaitHook, waitUntil } from './front-wait';
 import { Readable, derived } from './values';
+import { isAbortSignalLike } from './variables';
 
 export type { UntilOptions } from './front-types';
 export { until, watch } from './front-wait';
@@ -117,7 +126,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     startedTarget: actions.currentStartedTarget(),
     stopConfirmed: actions.isStopConfirmed(),
     valuesSimMs: valuesSimMs.get(),
-    valuesSession: low.variables.state.get().session,
+    valuesSession: low.variables.state.get().run_id,
   });
 
   const sources: Readable<unknown>[] = [
@@ -135,7 +144,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
 
   const controls: Readable<FrontControls> = {
     get: () => controlsValue.get(),
-    subscribe: (listener) => controlsValue.subscribe(listener),
+    subscribe: (listener, subOptions) => controlsValue.subscribe(listener, subOptions),
   };
   const run = () => runOf(snapshot());
   const answerTimeoutMs = options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS;
@@ -345,14 +354,14 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
 
   const waitWriteSync = (
     entryTarget: RunTarget | null,
-    signal?: AbortSignal,
+    signal?: AbortSignalLike,
     timeoutMs?: number,
   ): Promise<WaitSyncResult> =>
     actions.waitForSync('write', false, undefined, signal, timeoutMs, entryTarget);
 
   const checkPostSyncWriteGate = (
     pin: WaitSyncResult,
-    signal?: AbortSignal,
+    signal?: AbortSignalLike,
   ): { error: ActionError } | { target: RunTarget | null } => {
     if (closed) {
       return {
@@ -641,7 +650,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
         };
         const enqueueWithSync = (
           value: number | boolean | string,
-          writeOptions?: Parameters<typeof base.enqueue>[1],
+          writeOptions?: FrontWriteAppliedOptions,
           deadline?: number,
           preSendPauseCheck = false,
         ) => {
@@ -737,6 +746,10 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
         const wrapped: FrontVariable = {
           get: base.get,
           subscribe: (listener, subOptions) => {
+            const validated = validateFrontSubscribeOptions(subOptions);
+            if (validated.signal?.aborted) {
+              return () => undefined;
+            }
             retain();
             let unsubbed = false;
             let baseUnsub: (() => void) | undefined;
@@ -755,6 +768,15 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 release();
               }
             };
+          },
+          writeLatest: (value, latestOptions?: VariableWriteLatestOptions) => {
+            const validated = validateWriteLatestOptions(latestOptions);
+            if (closed || validated.signal?.aborted) return;
+            if (refuseWriteForLink() !== null) return;
+            const explicitTarget = copyWriteTarget(validated);
+            const target = explicitTarget ?? snapshotWriteTarget();
+            if (target === null) return;
+            base.writeLatest(value, { ...validated, target });
           },
           enqueue: (value, writeOptions) => enqueueWithSync(value, writeOptions),
           write: (value, writeOptions) => {
@@ -776,6 +798,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               });
             });
           },
+          bindRange: (input, bindOptions) =>
+            bindRangeControl(wrapped, () => low.session.currentTarget(), input, bindOptions),
         };
         variable = wrapped;
         variableRefs.set(key, new WeakRef(variable));
@@ -783,6 +807,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       }
       return variable;
     },
+    variables: (refs, varOptions) => createVariableGroup(front, refs, varOptions),
     enqueueVariables: (writes, writeOptions) => {
       if (closed) {
         return Promise.reject(
@@ -979,7 +1004,22 @@ function safeTakeToken(page: Window): string | null {
   return takeToken(page);
 }
 
-function resolveCreateFrontOptions(rawOptions?: Partial<ClientOptions>): ClientOptions {
+const CREATE_FRONT_OPTION_FIELDS = new Set([...CLIENT_OPTION_FIELDS, 'autoConnect', 'signal']);
+
+function resolveCreateFrontOptions(rawInput?: string | CreateFrontOptions): {
+  clientOptions: ClientOptions;
+  autoConnect: boolean;
+  signal: CreateFrontOptions['signal'];
+} {
+  let rawOptions: CreateFrontOptions | undefined;
+  if (typeof rawInput === 'string') {
+    rawOptions = { baseUrl: rawInput };
+  } else {
+    rawOptions = rawInput;
+  }
+  let autoConnect = true;
+  let signal: CreateFrontOptions['signal'] = undefined;
+  const clientCandidate: Record<string, unknown> = {};
   if (rawOptions !== undefined) {
     if (typeof rawOptions !== 'object' || rawOptions === null || Array.isArray(rawOptions)) {
       throw new ActionError(
@@ -988,18 +1028,45 @@ function resolveCreateFrontOptions(rawOptions?: Partial<ClientOptions>): ClientO
         'refused',
       );
     }
-    const unknown = Object.keys(rawOptions).filter((k) => !CLIENT_OPTION_FIELDS.has(k));
+    const record = rawOptions as Record<string, unknown>;
+    const unknown = Object.keys(record).filter((k) => !CREATE_FRONT_OPTION_FIELDS.has(k));
     if (unknown.length > 0) {
       throw new ActionError(
         'unknown-field',
-        `options has ${unknown.join(', ')}, which connect, createFront and createClient do not know: the fields are ${[...CLIENT_OPTION_FIELDS].join(', ')}`,
+        `options has ${unknown.join(', ')}, which createFront does not know: the fields are ${[...CREATE_FRONT_OPTION_FIELDS].join(', ')}`,
         'refused',
       );
     }
+    if (record['autoConnect'] !== undefined) {
+      if (typeof record['autoConnect'] !== 'boolean') {
+        throw new ActionError(
+          'invalid-argument',
+          'options.autoConnect must be true or false',
+          'refused',
+        );
+      }
+      autoConnect = record['autoConnect'];
+    }
+    if (record['signal'] !== undefined) {
+      if (!isAbortSignalLike(record['signal'])) {
+        throw new ActionError(
+          'invalid-argument',
+          'options.signal must be an AbortSignal',
+          'refused',
+        );
+      }
+      signal = record['signal'];
+    }
+    for (const key of Object.keys(record)) {
+      if (key !== 'autoConnect' && key !== 'signal') {
+        clientCandidate[key] = record[key];
+      }
+    }
   }
-  const candidate = (rawOptions ?? {}) as Partial<ClientOptions>;
+  const candidate = clientCandidate as Partial<ClientOptions>;
   const page = (globalThis as { window?: Window }).window;
   const pageHref = typeof page?.location?.href === 'string' ? page.location.href : undefined;
+  let clientOptions: ClientOptions;
   if (candidate.baseUrl === undefined) {
     if (!page || !pageHref) {
       throw new ActionError(
@@ -1019,9 +1086,8 @@ function resolveCreateFrontOptions(rawOptions?: Partial<ClientOptions>): ClientO
       );
     }
     const token = candidate.token !== undefined ? candidate.token : safeTakeToken(page);
-    return { ...candidate, baseUrl, token };
-  }
-  if (
+    clientOptions = { ...candidate, baseUrl, token };
+  } else if (
     candidate.token === undefined &&
     page &&
     pageHref &&
@@ -1035,15 +1101,63 @@ function resolveCreateFrontOptions(rawOptions?: Partial<ClientOptions>): ClientO
     } catch {
       sameOrigin = false;
     }
-    if (sameOrigin) {
-      return { ...(candidate as ClientOptions), token: safeTakeToken(page) };
-    }
+    clientOptions = sameOrigin
+      ? { ...(candidate as ClientOptions), token: safeTakeToken(page) }
+      : (candidate as ClientOptions);
+  } else {
+    clientOptions = candidate as ClientOptions;
   }
-  return candidate as ClientOptions;
+  return { clientOptions, autoConnect, signal };
 }
 
-export function createFront(options?: Partial<ClientOptions>): Front {
-  return makeFront(resolveCreateFrontOptions(options), () => undefined);
+export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
+  const { clientOptions, autoConnect, signal } = resolveCreateFrontOptions(urlOrOptions);
+  let closed = false;
+  let stopConnSub: (() => void) | undefined;
+  let appLoading = false;
+  let frontRef: Front | null = null;
+  const onAbort = () => {
+    frontRef?.close();
+  };
+  const front = makeFront(clientOptions, () => {
+    if (closed) return;
+    closed = true;
+    stopConnSub?.();
+    stopConnSub = undefined;
+    if (signal) {
+      try {
+        signal.removeEventListener('abort', onAbort);
+      } catch {
+        // Ignore removeEventListener errors during cleanup.
+      }
+    }
+  });
+  frontRef = front;
+  if (signal?.aborted) {
+    front.close();
+    return front;
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (autoConnect) {
+    const ensureAppLoaded = () => {
+      if (closed || appLoading || front.low.app.get() !== null) return;
+      appLoading = true;
+      void front.low.loadApp().then(
+        () => {
+          appLoading = false;
+        },
+        () => {
+          appLoading = false;
+        },
+      );
+    };
+    stopConnSub = front.low.connection.state.subscribe((connState) => {
+      if (connState === 'open') ensureAppLoaded();
+    });
+    front.low.connect();
+    ensureAppLoaded();
+  }
+  return front;
 }
 
 /** Where this page was opened from, in the browser (the server's root and, if present, the token of the URL it printed). */

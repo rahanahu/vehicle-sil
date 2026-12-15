@@ -3,7 +3,6 @@ import {
   ActionError,
   WATCH_PERIOD_MS,
   createFront,
-  watchVariables,
   type Front,
   type FrontClock,
   type FrontControls,
@@ -16,6 +15,7 @@ import {
   type WatchValues,
 } from './index';
 import { Writable } from './values';
+import { createVariableGroup } from './watch-variables';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
@@ -107,9 +107,9 @@ describe('watchVariables', () => {
 
     const watchSpy = vi.spyOn(rig.front.low.variables, 'watch');
     const snaps: VariableGroupSnapshot<typeof TEN_REFS>[] = [];
-    const stop = watchVariables(rig.front, TEN_REFS, (snap) => snaps.push(snap), {
-      periodMs: 20,
-    });
+    const stop = rig.front
+      .variables(TEN_REFS, { periodMs: 20 })
+      .subscribe((snap) => snaps.push(snap), { immediate: true });
 
     // Called low.variables.watch exactly once with all 10 refs and periodMs: 20
     expect(watchSpy).toHaveBeenCalledTimes(1);
@@ -180,7 +180,7 @@ describe('watchVariables', () => {
       lastHitTime: 1020,
     });
     expect(snaps[1]?.views.ballX.unit).toBe('mm');
-    expect(snaps[1]?.views.ballX.sim_ms).toBe(1020);
+    expect(snaps[1]?.views.ballX.sample_ms).toBe(1020);
     expect(snaps[1]?.views.ballX.stale).toBe(false);
 
     // Batch containing BOTH event:time(1050) AND values(1080) fires listener EXACTLY ONCE (never with old readings!)
@@ -243,15 +243,14 @@ describe('watchVariables', () => {
 
     const watchSpy = vi.spyOn(rig.front.low.variables, 'watch');
     const seen: { a: unknown; b: unknown }[] = [];
-    const stop = watchVariables(
-      rig.front,
-      {
+    const stop = rig.front
+      .variables({
         a: 'Table.table.ball_x',
         b: { peer: 'Table', name: 'table.ball_x' },
-      },
-      (snap) => seen.push({ a: snap.values.a, b: snap.values.b }),
-      { immediate: false },
-    );
+      })
+      .subscribe((snap) => seen.push({ a: snap.values.a, b: snap.values.b }), {
+        immediate: false,
+      });
 
     expect(watchSpy).toHaveBeenCalledTimes(1);
     expect(watchSpy.mock.calls[0]?.[0]).toEqual([{ peer: 'Table', name: 'table.ball_x' }]);
@@ -283,9 +282,12 @@ describe('watchVariables', () => {
       };
     });
     expect(() =>
-      watchVariables(rig.front, { x: 'Table.table.ball_x' }, () => {
-        throw new Error('boom');
-      }),
+      rig.front.variables({ x: 'Table.table.ball_x' }).subscribe(
+        () => {
+          throw new Error('boom');
+        },
+        { immediate: true },
+      ),
     ).toThrow('boom');
     expect(closeCount).toBe(1);
   });
@@ -297,6 +299,7 @@ describe('watchVariables', () => {
     const front = createFront({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
+      autoConnect: false,
       http: http.transport,
       socket: fake.factory,
       onError: (e) => errors.push(e),
@@ -344,7 +347,7 @@ describe('watchVariables', () => {
       missing: 'Table.table.does_not_exist',
     } as const;
     const snaps: VariableGroupSnapshot<typeof refs>[] = [];
-    const stop = watchVariables(front, refs, (s) => snaps.push(s));
+    const stop = front.variables(refs).subscribe((s) => snaps.push(s), { immediate: true });
 
     const latest = () => snaps[snaps.length - 1]!;
     expect(latest().views.missing.condition.kind).toBe('missing');
@@ -550,34 +553,28 @@ describe('watchVariables', () => {
     const rig = await running();
     const noop = () => undefined;
 
-    expect(() => watchVariables(null as unknown as Front, { a: 'E.x' }, noop)).toThrow(ActionError);
-    expect(() =>
-      watchVariables(rig.front, null as unknown as Record<string, string>, noop),
-    ).toThrow(ActionError);
-    expect(() =>
-      watchVariables(rig.front, ['E.x'] as unknown as Record<string, string>, noop),
-    ).toThrow(ActionError);
-    expect(() =>
-      watchVariables(rig.front, new Map() as unknown as Record<string, string>, noop),
-    ).toThrow(ActionError);
-    expect(() => watchVariables(rig.front, { a: 'NoDot' }, noop)).toThrow(ActionError);
-    expect(() => watchVariables(rig.front, { a: '.x' }, noop)).toThrow(ActionError);
-    expect(() => watchVariables(rig.front, { a: 'E.' }, noop)).toThrow(ActionError);
-    expect(() => watchVariables(rig.front, { a: { peer: '', name: 'x' } }, noop)).toThrow(
+    expect(() => createVariableGroup(null as unknown as Front, { a: 'E.x' })).toThrow(ActionError);
+    expect(() => rig.front.variables(null as unknown as Record<string, string>)).toThrow(
       ActionError,
     );
-    expect(() => watchVariables(rig.front, { a: { peer: 'E', name: '' } }, noop)).toThrow(
+    expect(() => rig.front.variables(['E.x'] as unknown as Record<string, string>)).toThrow(
       ActionError,
     );
-    expect(() => watchVariables(rig.front, { a: 123 as unknown as string }, noop)).toThrow(
+    expect(() => rig.front.variables(new Map() as unknown as Record<string, string>)).toThrow(
       ActionError,
     );
+    expect(() => rig.front.variables({ a: 'NoDot' })).toThrow(ActionError);
+    expect(() => rig.front.variables({ a: '.x' })).toThrow(ActionError);
+    expect(() => rig.front.variables({ a: 'E.' })).toThrow(ActionError);
+    expect(() => rig.front.variables({ a: { peer: '', name: 'x' } })).toThrow(ActionError);
+    expect(() => rig.front.variables({ a: { peer: 'E', name: '' } })).toThrow(ActionError);
+    expect(() => rig.front.variables({ a: 123 as unknown as string })).toThrow(ActionError);
     expect(() =>
-      watchVariables(rig.front, { a: 'E.x' }, 'not-fn' as unknown as () => void),
+      rig.front.variables({ a: 'E.x' }).subscribe('not-fn' as unknown as () => void),
     ).toThrow(ActionError);
 
     try {
-      watchVariables(rig.front, { a: 'E.x' }, noop, {
+      rig.front.variables({ a: 'E.x' }, {
         period_ms: 20,
       } as unknown as { periodMs?: number });
       expect.unreachable();
@@ -586,22 +583,20 @@ describe('watchVariables', () => {
       expect((error as ActionError).code).toBe('unknown-field');
     }
 
-    expect(() =>
-      watchVariables(rig.front, { a: 'E.x' }, noop, { periodMs: WATCH_PERIOD_MS_MIN - 1 }),
-    ).toThrow(ActionError);
-    expect(() =>
-      watchVariables(rig.front, { a: 'E.x' }, noop, { periodMs: WATCH_PERIOD_MS_MAX + 1 }),
-    ).toThrow(ActionError);
-    expect(() => watchVariables(rig.front, { a: 'E.x' }, noop, { periodMs: Number.NaN })).toThrow(
+    expect(() => rig.front.variables({ a: 'E.x' }, { periodMs: WATCH_PERIOD_MS_MIN - 1 })).toThrow(
       ActionError,
     );
+    expect(() => rig.front.variables({ a: 'E.x' }, { periodMs: WATCH_PERIOD_MS_MAX + 1 })).toThrow(
+      ActionError,
+    );
+    expect(() => rig.front.variables({ a: 'E.x' }, { periodMs: Number.NaN })).toThrow(ActionError);
     expect(() =>
-      watchVariables(rig.front, { a: 'E.x' }, noop, {
+      rig.front.variables({ a: 'E.x' }).subscribe(noop, {
         immediate: 'yes' as unknown as boolean,
       }),
     ).toThrow(ActionError);
     expect(() =>
-      watchVariables(rig.front, { a: 'E.x' }, noop, null as unknown as { immediate?: boolean }),
+      rig.front.variables({ a: 'E.x' }).subscribe(noop, null as unknown as { immediate?: boolean }),
     ).toThrow(ActionError);
   });
 
@@ -651,10 +646,11 @@ describe('watchVariables', () => {
       step: { ...okControl, min_ms: 1, max_ms: 1000 },
       run_until: okControl,
       speed: { ...okControl, min: 0.1, max: 100, fastest: true },
+      write: okControl,
       save: okControl,
     });
     const variablesState = trackedCell<VariablesState>({
-      session: '1',
+      run_id: '1',
       status: 'ready',
       reason: null,
       peers: [
@@ -692,8 +688,8 @@ describe('watchVariables', () => {
         },
       ],
       availability: new Map(),
-      peersOmitted: 0,
-      variablesOmitted: 0,
+      peers_omitted: 0,
+      variables_omitted: 0,
     });
     const watchValues = trackedCell<WatchValues>({});
     const session = trackedCell(null);
@@ -749,12 +745,11 @@ describe('watchVariables', () => {
       rpm: string;
       throttle: { peer: string; name: string };
     }>[] = [];
-    const stop = watchVariables(
+    const stop = createVariableGroup(
       stubFront,
       { rpm: 'Engine.rpm', throttle: { peer: 'Engine', name: 'throttle' } },
-      (s) => snaps.push(s),
       { periodMs: WATCH_PERIOD_MS },
-    );
+    ).subscribe((s) => snaps.push(s), { immediate: true });
 
     expect(watchCalls).toHaveLength(1);
     expect(watchCalls[0]).toEqual({
@@ -799,6 +794,7 @@ describe('watchVariables', () => {
     const implicit = createFront({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
+      autoConnect: false,
       http: httpImplicit.transport,
       socket: fakeImplicit.factory,
     });
@@ -807,12 +803,12 @@ describe('watchVariables', () => {
     const implicitBatches: unknown[][] = [];
     implicit.low.connection.onBatch((b) => implicitBatches.push([...b]));
 
-    const w50 = watchVariables(implicit, { a: 'Table.table.ball_x' }, () => undefined, {
-      periodMs: 50,
-    });
-    const w20 = watchVariables(implicit, { b: 'Table.table.ball_y' }, () => undefined, {
-      periodMs: 20,
-    });
+    const w50 = implicit
+      .variables({ a: 'Table.table.ball_x' }, { periodMs: 50 })
+      .subscribe(() => undefined, { immediate: true });
+    const w20 = implicit
+      .variables({ b: 'Table.table.ball_y' }, { periodMs: 20 })
+      .subscribe(() => undefined, { immediate: true });
 
     // Fastest watch is 20 ms
     fakeImplicit.last().send({ type: 'values', run_id: '1', sim_ms: 10, peers: {} });
@@ -844,6 +840,7 @@ describe('watchVariables', () => {
     const explicit = createFront({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
+      autoConnect: false,
       http: httpExplicit.transport,
       socket: fakeExplicit.factory,
       batchMs: 250,
@@ -853,9 +850,9 @@ describe('watchVariables', () => {
     const explicitBatches: unknown[][] = [];
     explicit.low.connection.onBatch((b) => explicitBatches.push([...b]));
 
-    const stopExplicit = watchVariables(explicit, { a: 'Table.table.ball_x' }, () => undefined, {
-      periodMs: 20,
-    });
+    const stopExplicit = explicit
+      .variables({ a: 'Table.table.ball_x' }, { periodMs: 20 })
+      .subscribe(() => undefined, { immediate: true });
     fakeExplicit.last().send({ type: 'values', run_id: '1', sim_ms: 10, peers: {} });
     await vi.advanceTimersByTimeAsync(249);
     expect(explicitBatches).toHaveLength(0);
@@ -871,6 +868,7 @@ describe('watchVariables', () => {
     const front = createFront({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
+      autoConnect: false,
       http: http.transport,
       socket: fake.factory,
     });
@@ -884,7 +882,7 @@ describe('watchVariables', () => {
 
     const refs = { x: 'Table.table.ball_x', points: 'Score.score.points' } as const;
     const snaps: VariableGroupSnapshot<typeof refs>[] = [];
-    const stop = watchVariables(front, refs, (s) => snaps.push(s), { immediate: false });
+    const stop = front.variables(refs).subscribe((s) => snaps.push(s), { immediate: false });
 
     let seq = 1;
     let streamSeq = 1;
@@ -1051,7 +1049,7 @@ describe('watchVariables', () => {
 
     const refs = { x: 'Table.table.ball_x' } as const;
     const snaps: VariableGroupSnapshot<typeof refs>[] = [];
-    const stop = watchVariables(rig.front, refs, (s) => snaps.push(s));
+    const stop = rig.front.variables(refs).subscribe((s) => snaps.push(s), { immediate: true });
 
     // Active run receives paused values at sim_ms 620 (ahead of session time 500)
     await rig.deliver({
@@ -1137,6 +1135,7 @@ describe('watchVariables', () => {
     const front = createFront({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
+      autoConnect: false,
       http: http.transport,
       socket: fake.factory,
     });
@@ -1146,7 +1145,9 @@ describe('watchVariables', () => {
     front.low.connection.onBatch((b) => batches.push([...b]));
 
     // Empty refs map sends no WS watch frame and must NOT shrink autoBatchMs to 20 ms
-    const stopEmpty = watchVariables(front, {}, () => undefined, { periodMs: 20 });
+    const stopEmpty = front
+      .variables({}, { periodMs: 20 })
+      .subscribe(() => undefined, { immediate: true });
     await Promise.resolve();
     expect(
       fake
@@ -1189,9 +1190,11 @@ describe('watchVariables', () => {
       variable: () => ({}),
     } as unknown as Front;
 
-    expect(() => watchVariables(brokenFront, { a: 'Engine.rpm' }, () => undefined)).toThrow(
-      'broken state',
-    );
+    expect(() =>
+      createVariableGroup(brokenFront, { a: 'Engine.rpm' }).subscribe(() => undefined, {
+        immediate: true,
+      }),
+    ).toThrow('broken state');
     expect(closed).toBe(true);
   });
 
@@ -1220,9 +1223,9 @@ describe('watchVariables', () => {
     );
 
     const snaps: VariableGroupSnapshot<{ x: string; pts: string }>[] = [];
-    const stop = watchVariables(rig.front, { x: 'Table.ball_x', pts: 'Score.points' }, (s) =>
-      snaps.push(s),
-    );
+    const stop = rig.front
+      .variables({ x: 'Table.ball_x', pts: 'Score.points' })
+      .subscribe((s) => snaps.push(s), { immediate: true });
     await Promise.resolve();
 
     const latest = () => snaps[snaps.length - 1]!;

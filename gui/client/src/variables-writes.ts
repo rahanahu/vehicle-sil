@@ -1,3 +1,4 @@
+import type { AbortSignalLike } from './front-types';
 import { onItsWay, simMsOf, standsAt } from './front-compose';
 import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
 import { isHolding, isRunActive, type SessionView } from './session-state';
@@ -53,7 +54,7 @@ interface HttpInFlight {
   requestedAtMs: number | null;
   simMsAtEnqueue: number | null;
   defaultTimeoutMs: number;
-  signal: AbortSignal | undefined;
+  signal: AbortSignalLike | undefined;
   summary?: ListedOperations;
   resolve: (queued: InternalQueuedOperation) => void;
   reject: (error: WriteError) => void;
@@ -65,7 +66,7 @@ export type WatchdogMode = 'armed-unhealthy' | 'suspended' | 'armed-due' | 'live
 interface WatchdogWaiter {
   tracker: QueuedTracker;
   timeoutMs: number;
-  signal: AbortSignal | undefined;
+  signal: AbortSignalLike | undefined;
   onAbort: (() => void) | null;
   mode: WatchdogMode | null;
   modeEnteredAtMs: number;
@@ -209,9 +210,9 @@ export class WriteTracker {
   }
 
   private currentPreArrivedKey(): string | null {
-    const session = this.host.getState().session;
-    if (session === null) return null;
-    return `${this.currentLinkEpoch()}:${this.host.getEpoch()}:${session}`;
+    const runId = this.host.getState().run_id;
+    if (runId === null) return null;
+    return `${this.currentLinkEpoch()}:${this.host.getEpoch()}:${runId}`;
   }
 
   private clearPreArrivedOps(): void {
@@ -223,7 +224,7 @@ export class WriteTracker {
     return (
       tracker.lastOperation ??
       this.findOperation(tracker.session, tracker.seq) ?? {
-        session: tracker.session,
+        run_id: tracker.session,
         seq: tracker.seq,
         state: 'unknown',
         done: false,
@@ -348,9 +349,9 @@ export class WriteTracker {
           this.preArrivedOps.clear();
           this.preArrivedKey = key;
         }
-        const activeSession = this.host.getState().session;
+        const activeSession = this.host.getState().run_id;
         for (const op of fresh) {
-          if (op.session !== activeSession) continue;
+          if (op.run_id !== activeSession) continue;
           const existing = this.preArrivedOps.get(op.seq);
           if (existing?.done) continue;
           if (existing !== undefined) {
@@ -370,13 +371,13 @@ export class WriteTracker {
       let latest: OperationView | undefined;
       for (let i = fresh.length - 1; i >= 0; i--) {
         const candidate = fresh[i];
-        if (candidate && candidate.seq === tracker.seq && candidate.session === tracker.session) {
+        if (candidate && candidate.seq === tracker.seq && candidate.run_id === tracker.session) {
           latest = candidate;
           break;
         }
       }
       if (!latest) {
-        latest = operations.find((o) => o.seq === tracker.seq && o.session === tracker.session);
+        latest = operations.find((o) => o.seq === tracker.seq && o.run_id === tracker.session);
       }
       if (latest) {
         tracker.lastOperation = latest;
@@ -431,7 +432,7 @@ export class WriteTracker {
   }
 
   private findOperation(session: string, seq: number): OperationView | undefined {
-    return this.host.getOperations().find((o) => o.seq === seq && o.session === session);
+    return this.host.getOperations().find((o) => o.seq === seq && o.run_id === session);
   }
 
   private settleTracker(tracker: QueuedTracker, outcome: OperationView | WriteError): void {
@@ -481,7 +482,7 @@ export class WriteTracker {
     const fromSession =
       sessionView && sessionView.id === session ? simMsOfSession(sessionView) : null;
     const fromValues =
-      this.host.getState().session === session ? this.host.getLastValuesSimMs() : null;
+      this.host.getState().run_id === session ? this.host.getLastValuesSimMs() : null;
     if (fromSession !== null && fromValues !== null) return Math.max(fromSession, fromValues);
     return fromSession ?? fromValues;
   }
@@ -584,7 +585,7 @@ export class WriteTracker {
         isRunActive(sessionView) &&
         sessionView.result === null &&
         sessionView.launcher.silentSeconds === null &&
-        varsState.session === tracker.session &&
+        varsState.run_id === tracker.session &&
         varsState.status === 'ready' &&
         allIncompleteConnected;
 
@@ -745,7 +746,7 @@ export class WriteTracker {
       );
     }
     const defaultTimeoutMs = Math.min(options?.timeoutMs ?? WRITE_TIMEOUT_MS, TIMER_MAX_MS);
-    const session = this.host.getState().session;
+    const session = this.host.getState().run_id;
     const instance = options?.instance ?? this.host.getInstanceId();
     const epoch = this.host.getEpoch();
     const linkEpoch = this.currentLinkEpoch();
@@ -777,7 +778,7 @@ export class WriteTracker {
       this.inFlight.add(flight);
       const request: HttpRequest = { method: 'POST', path: 'api/write', body };
       if (options?.keepalive !== undefined) request.keepalive = options.keepalive;
-      if (options?.signal !== undefined) request.signal = options.signal;
+      if (options?.signal !== undefined) request.signal = options.signal as AbortSignal;
       if (httpTimeoutMs !== undefined) request.timeoutMs = httpTimeoutMs;
       this.host.http(request, (outcome) => {
         if (!this.inFlight.delete(flight)) return; // close(), disconnect, or run switch failed it first
@@ -864,11 +865,11 @@ export class WriteTracker {
         const linkChanged = this.currentLinkEpoch() !== flight.linkEpoch;
         const runChanged =
           answered !== flight.session ||
-          this.host.getState().session !== flight.session ||
+          this.host.getState().run_id !== flight.session ||
           this.host.getEpoch() !== flight.epoch;
         if (linkChanged || runChanged) {
           const knownOp: OperationView = {
-            session: answered,
+            run_id: answered,
             seq: opSeq,
             state: 'unknown',
             done: false,
@@ -892,7 +893,7 @@ export class WriteTracker {
         const already =
           preArrivedSnapshot?.get(opSeq) ??
           this.findOperation(flight.session, opSeq) ??
-          summary?.operations.find((o) => o.seq === opSeq && o.session === flight.session);
+          summary?.operations.find((o) => o.seq === opSeq && o.run_id === flight.session);
         if (already?.done && already.state !== 'applied') {
           reject(failedWriteError(already));
           return;
@@ -902,7 +903,7 @@ export class WriteTracker {
           ? already
           : lostErr
             ? new WriteError(lostErr.kind, lostErr.message, lostErr.code, {
-                session: flight.session,
+                run_id: flight.session,
                 seq: opSeq,
                 state: 'unknown',
                 done: false,
@@ -935,7 +936,7 @@ export class WriteTracker {
           this.trackers.add(tracker);
         }
         const queued: InternalQueuedOperation = {
-          session: tracker.session,
+          run_id: tracker.session,
           seq: tracker.seq,
           applied: (waitOptions?: WriteWaitOptions) => this.waitForApplied(tracker, waitOptions),
           [ON_SETTLED]: (listener: (outcome: OperationView | WriteError) => void) => {

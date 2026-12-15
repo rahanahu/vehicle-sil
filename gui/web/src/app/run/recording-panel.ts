@@ -107,7 +107,7 @@ export class RecordingPanel {
   private readonly settled = computed(() =>
     this.variables
       .operations()
-      .filter((op) => op.session === this.session() && op.done)
+      .filter((op) => op.run_id === this.session() && op.done)
       .map((op) => op.seq)
       .join(','),
   );

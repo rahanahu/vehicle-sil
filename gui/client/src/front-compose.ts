@@ -329,7 +329,7 @@ export function controlsOf(s: Snapshot, run: RunState): FrontControls {
   return composeControls(s, run).controls;
 }
 
-/** Whether the launcher takes a write now (`state.allowed.write` with the connection and the run). Not in `controls`: a variable says whether it can be written, and uses this. */
+/** Whether the launcher takes a write now (`state.allowed.write` with the connection and the run). */
 export function writeOf(s: Snapshot, run: RunState): Control {
   return composeControls(s, run).write;
 }
@@ -454,6 +454,7 @@ function composeControls(s: Snapshot, run: RunState): { controls: FrontControls;
     save = fromServer(s.allowed.save, 'the server does not save now', s.allowed.save.caution);
   else save = control(true);
 
+  const write = timeControl('write', 'write');
   const controls: FrontControls = {
     start,
     stop,
@@ -473,9 +474,10 @@ function composeControls(s: Snapshot, run: RunState): { controls: FrontControls;
       // The launcher's promise (docs/simulation-events.md, `allowed`): "max" is accepted unless min equals max
       fastest: speedMin !== speedMax,
     },
+    write,
     save,
   };
-  return { controls, write: timeControl('write', 'write') };
+  return { controls, write };
 }
 
 // --- the problem ----------------------------------------------------------------------------------

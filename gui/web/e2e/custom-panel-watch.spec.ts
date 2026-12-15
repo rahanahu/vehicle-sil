@@ -2,7 +2,7 @@
 // 1. Official `examples/ecu_main/panels/rpm-bar.js` + writable `definePanel` hot-reloaded mid-Run via `↻`:
 //    verifies `<style data-vsil-panel-style>` survives, DOM nodes do not duplicate, WebSocket watch
 //    subscriptions do not leak/duplicate, and button clicks send a single `POST api/write`.
-// 2. Published Recipe 5 (`watchVariables` + `client.status.subscribe`) extracted directly from
+// 2. Published Recipe 5 (`client.variables(...)` + `client.status.subscribe`) extracted directly from
 //    `gui/client/README.md` and `gui/client/README.ja.md` and executed under `--web`:
 //    verifies waiting for first sample, live, ECU disconnect cached value shown as stale (not live),
 //    paused, final value of ended run, next-run starting (while snapshot is unchanged -> does NOT
@@ -89,7 +89,7 @@ definePanel('step-panel', {
       globalThis.__stepPanelSubscribeCalls = (globalThis.__stepPanelSubscribeCalls ?? 0) + 1;
       root.dataset.availability = snap.view.availability;
       output.textContent = snap.text || '—';
-      btn.disabled = !snap.canWrite || snap.writing;
+      btn.disabled = !snap.can_write || snap.writing;
     };
     render(handle.get());
     handle.subscribe(render, { periodMs: 100 });

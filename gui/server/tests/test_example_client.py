@@ -526,9 +526,9 @@ try {
         out = _run_node_module(bundle, gui.url, code)
     assert out.returncode == 0, out.stdout + out.stderr
     payload = json.loads(out.stdout.strip().splitlines()[-1])
-    assert payload["r1"]["appliedAtMs"] == 0 and payload["r1"]["value"] == 50 and payload["r1"]["late"] is False, payload
-    assert payload["r2"]["appliedAtMs"] == 50 and payload["r2"]["value"] == 80 and payload["r2"]["late"] is False, payload
-    assert payload["r3"]["appliedAtMs"] == 100 and payload["r3"]["value"] == 20 and payload["r3"]["late"] is False, payload
+    assert payload["r1"]["applied_at_ms"] == 0 and payload["r1"]["value"] == 50 and payload["r1"]["late"] is False, payload
+    assert payload["r2"]["applied_at_ms"] == 50 and payload["r2"]["value"] == 80 and payload["r2"]["late"] is False, payload
+    assert payload["r3"]["applied_at_ms"] == 100 and payload["r3"]["value"] == 20 and payload["r3"]["late"] is False, payload
     assert (payload["writingBefore50"], payload["writingAt50"], payload["writingAt100"]) == (True, True, False), payload
     assert gui.stderr_text() == ""
 

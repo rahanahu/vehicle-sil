@@ -21,7 +21,7 @@ import type {
   FrontQueuedOperation,
   FrontResult,
   FrontStatus,
-  FrontVariableWrites,
+  FlatVariableWrites,
   VariableInfo,
   WriteStatus,
 } from '@vehicle-sil/gui-client';
@@ -64,8 +64,9 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   const partialFront: Front = createFront({ watchPeriodMs: 50 });
   const synced: FrontStatus = await front.synced({ timeoutMs: 5000 });
   const activeRunId: string | null = synced.run_id;
-  const batchWrites: FrontVariableWrites = {
-    Engine: busGateWritesForMode('CAN1', 'rx-cut'),
+  const gateWrites = busGateWritesForMode('CAN1', 'rx-cut');
+  const batchWrites: FlatVariableWrites = {
+    ...Object.fromEntries(Object.entries(gateWrites).map(([k, v]) => [`Engine.${k}`, v])),
     'Engine.e.throttle': 25,
   };
   const queuedBatch: FrontQueuedOperation = await front.enqueueVariables(batchWrites);
@@ -97,7 +98,6 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   const checked = await front.check({ scenario: 'scenarios/a.yaml' });
   const cases: CaseOption[] = caseOptionsFor(checked.scenario, checked.variant);
   const panelProps: DashboardPanelProps<{ title?: string }> = {
-    client: front.low,
     front,
     options: { title: 'Panel' },
     variables: [{ peer: 'Engine', name: 'e.throttle' }],
@@ -173,7 +173,7 @@ export function checkVanilla(front: Front): void {
   slider.addEventListener('vsil-write-result', (e) => {
     const outcome: WriteOutcome = e.detail;
     if (outcome.ok) {
-      const at: number | null = outcome.appliedAtMs;
+      const at: number | null = outcome.applied_at_ms;
       void at;
     } else {
       const code: string = outcome.error.code;
@@ -195,7 +195,7 @@ export function checkVanilla(front: Front): void {
   });
   num.addEventListener('vsil-write-result', (e) => {
     if (e.detail.ok) {
-      const at: number | null = e.detail.appliedAtMs;
+      const at: number | null = e.detail.applied_at_ms;
       void at;
     } else {
       const code: string = e.detail.error.code;
@@ -242,7 +242,7 @@ export function checkVanilla(front: Front): void {
   });
   sw.addEventListener('vsil-write-result', (e) => {
     if (e.detail.ok) {
-      const at: number | null = e.detail.appliedAtMs;
+      const at: number | null = e.detail.applied_at_ms;
       void at;
     } else {
       const code: string = e.detail.error.code;
@@ -260,8 +260,8 @@ export function checkVanilla(front: Front): void {
   write.value = null;
   write.label = 'Cut';
   write.addEventListener('vsil-write-queued', (e) => {
-    const session: string = e.detail.session;
-    void session;
+    const runId: string = e.detail.run_id;
+    void runId;
   });
   write.addEventListener('vsil-write-result', (e) => {
     if (e.detail.ok) {
@@ -303,7 +303,7 @@ export function checkVanilla(front: Front): void {
   });
   busGates.addEventListener('vsil-write-result', (e) => {
     if (e.detail.ok) {
-      const at: number | null = e.detail.appliedAtMs;
+      const at: number | null = e.detail.applied_at_ms;
       void at;
     } else {
       const code: string = e.detail.error.code;

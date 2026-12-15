@@ -1,10 +1,17 @@
 // Waiting and observation primitives (`watch`, `until`, `waitUntil`, `withAbortSignal`) used by front.ts,
 // front-staged.ts, and front-sweep.ts. Internal module; public exports are re-exported from front.ts.
-import { ActionError, Reason, UntilOptions } from './front-types';
+import {
+  type AbortSignalLike,
+  ActionError,
+  Reason,
+  UntilOptions,
+  type WatchCallOptions,
+} from './front-types';
 import { isAbortSignalLike } from './variables';
 import { Readable } from './values';
 
 export const UNTIL_OPTION_FIELDS = new Set(['timeoutMs', 'signal', 'failIf']);
+const WATCH_OPTION_FIELDS = new Set(['signal']);
 export const TIMER_MAX_MS = 2_147_483_647;
 
 export interface CloseWaitHook {
@@ -67,24 +74,87 @@ export function withAbortSignal<T>(
   });
 }
 
+function validateWatchOptions(options: unknown): { readonly signal?: AbortSignalLike } {
+  if (options === undefined) return {};
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new ActionError('invalid-argument', 'the options of watch must be an object', 'refused');
+  }
+  const candidate = options as Record<string, unknown>;
+  const unknown = Object.keys(candidate).filter((k) => !WATCH_OPTION_FIELDS.has(k));
+  if (unknown.length > 0) {
+    throw new ActionError(
+      'unknown-field',
+      `the options of watch have ${unknown.join(', ')}, which watch does not know: the fields are ${[...WATCH_OPTION_FIELDS].join(', ')}`,
+      'refused',
+    );
+  }
+  const signal = candidate['signal'];
+  if (signal !== undefined && !isAbortSignalLike(signal)) {
+    throw new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
+  }
+  return signal !== undefined ? { signal } : {};
+}
+
 /** Calls `fn` now and each time the value changes. Returns the function that stops it. */
-export function watch<T>(source: Readable<T>, fn: (value: T) => void): () => void;
-export function watch<T extends unknown[]>(
-  sources: { [K in keyof T]: Readable<T[K]> },
+export function watch<T>(
+  source: Readable<T>,
+  fn: (value: T) => void,
+  options?: WatchCallOptions,
+): () => void;
+export function watch<const T extends readonly [unknown, ...unknown[]]>(
+  sources: { readonly [K in keyof T]: Readable<T[K]> },
   fn: (...values: T) => void,
+  options?: WatchCallOptions,
+): () => void;
+export function watch<T>(
+  sources: readonly Readable<T>[],
+  fn: (...values: T[]) => void,
+  options?: WatchCallOptions,
 ): () => void;
 export function watch(
   source: Readable<unknown> | readonly Readable<unknown>[],
   fn: (...values: never[]) => void,
+  options?: WatchCallOptions,
 ): () => void {
+  const { signal } = validateWatchOptions(options);
+  if (signal?.aborted) {
+    return () => undefined;
+  }
   const list = Array.isArray(source)
     ? (source as readonly Readable<unknown>[])
     : [source as Readable<unknown>];
   const call = fn as (...values: unknown[]) => void;
-  const run = () => call(...list.map((s) => s.get()));
-  const stops = list.map((s) => s.subscribe(run));
-  run();
-  return () => stops.forEach((stop) => stop());
+  let stopped = false;
+  const stops: (() => void)[] = [];
+  const onAbort = () => stopAll();
+  const stopAll = (): void => {
+    if (stopped) return;
+    stopped = true;
+    if (signal) {
+      try {
+        signal.removeEventListener('abort', onAbort);
+      } catch {
+        // Ignore removeEventListener errors during cleanup.
+      }
+    }
+    const listToStop = stops.splice(0, stops.length);
+    for (const stop of listToStop) stop();
+  };
+  const run = () => {
+    if (stopped) return;
+    call(...list.map((s) => s.get()));
+  };
+  try {
+    for (const s of list) {
+      stops.push(s.subscribe(run));
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    run();
+  } catch (error) {
+    stopAll();
+    throw error;
+  }
+  return stopAll;
 }
 
 /**

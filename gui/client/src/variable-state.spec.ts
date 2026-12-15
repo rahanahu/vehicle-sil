@@ -205,7 +205,7 @@ describe('the condition of a value and whether it can be written', () => {
   });
 
   it('tells a failed write by its sentence, and a range by both of its ends', () => {
-    expect(isWriteError({ kind: 'applied', atMs: 1 })).toBe(false);
+    expect(isWriteError({ kind: 'applied', at_ms: 1 })).toBe(false);
     expect(isWriteError({ kind: 'invalid', message: 'x' })).toBe(true);
     expect(isWriteError({ kind: 'no-answer', message: 'x', code: null })).toBe(true);
     expect(hasRange({ min: 0, max: 100 })).toBe(true);
@@ -269,12 +269,12 @@ describe('the condition of a value and whether it can be written', () => {
   it('reports missingVariables only once the run catalog is authoritative and never flags availability=unknown', () => {
     const pumpVar = info({ name: 'pump.actual_output', role: 'output', writable: false });
     const baseState: VariablesState = {
-      session: 'run-1',
+      run_id: 'run-1',
       status: 'ready',
       reason: null,
       peers: [{ name: 'Pump', connected: true, variables: [pumpVar] }],
-      peersOmitted: 0,
-      variablesOmitted: 0,
+      peers_omitted: 0,
+      variables_omitted: 0,
       availability: new Map([['Pump', new Map([['pump.actual_output', 'unknown']])]]),
     };
 
@@ -302,8 +302,8 @@ describe('the condition of a value and whether it can be written', () => {
     ).toEqual(['Pum.pump.actual_output']);
 
     // Truncated server catalog -> do not emit false positives
-    expect(missingVariables(typoRefs, { ...baseState, peersOmitted: 1 })).toEqual([]);
-    expect(missingVariables(typoRefs, { ...baseState, variablesOmitted: 1 })).toEqual([]);
+    expect(missingVariables(typoRefs, { ...baseState, peers_omitted: 1 })).toEqual([]);
+    expect(missingVariables(typoRefs, { ...baseState, variables_omitted: 1 })).toEqual([]);
   });
 
   it('defers missingVariables for configured late-connecting peers while still catching connected-peer typos and unknown peers', () => {
@@ -484,12 +484,12 @@ describe('the condition of a value and whether it can be written', () => {
 
     // Engine connected first -> status='ready', peersOmitted=0, variablesOmitted=0, only Engine in peers
     const engineOnlyState: VariablesState = {
-      session: 'run-2ecu',
+      run_id: 'run-2ecu',
       status: 'ready',
       reason: null,
       peers: [{ name: 'Engine', connected: true, variables: [engineSpeed] }],
-      peersOmitted: 0,
-      variablesOmitted: 0,
+      peers_omitted: 0,
+      variables_omitted: 0,
       availability: new Map(),
     };
     const refs = [

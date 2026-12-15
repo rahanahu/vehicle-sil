@@ -5,12 +5,26 @@ import {
   isClientVariableStale,
 } from './client';
 import { sameData } from './front-compose';
-import { ActionError, type Control, type Front, type VariableView } from './front-types';
+import {
+  ActionError,
+  type Control,
+  type Front,
+  type VariableGroupSnapshot,
+  type VariableRefMap,
+  type VariableSubscribeOptions,
+  type VariableView,
+} from './front-types';
 import { refOf, viewOf } from './front-variable';
 import { isHolding, isRunActive, launcherAnswer } from './session-state';
-import { Writable, rethrowLater } from './values';
+import {
+  Writable,
+  rethrowLater,
+  subscribeReadable,
+  type Readable,
+  type SubscribeOptions,
+} from './values';
 import type { BoundVariable } from './variable-binding';
-import { pauseStopPointOf, valueCondition, writeBlock, type WriteStatus } from './variable-state';
+import { IDLE_WRITE_STATUS, pauseStopPointOf, valueCondition, writeBlock } from './variable-state';
 import {
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
@@ -18,25 +32,13 @@ import {
   type VariableReading,
   type VariableRef,
   type VariableValue,
+  type VariableWatch,
   type VariablesState,
 } from './variables';
 
-const WATCH_VARIABLES_OPTION_FIELDS = new Set(['periodMs', 'immediate']);
-const IDLE: WriteStatus = { kind: 'idle' };
+const VARIABLE_GROUP_OPTION_FIELDS = new Set(['periodMs']);
 
-export type VariableRefMap = Readonly<Record<string, string | VariableRef>>;
-
-export interface VariableGroupSnapshot<T extends VariableRefMap> {
-  readonly sim_ms: number | null;
-  readonly paused: boolean;
-  readonly values: { readonly [K in keyof T]: VariableValue };
-  readonly views: { readonly [K in keyof T]: VariableView };
-}
-
-export interface WatchVariablesOptions {
-  periodMs?: number;
-  immediate?: boolean;
-}
+export type { VariableGroupSnapshot, VariableRefMap } from './front-types';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -73,23 +75,20 @@ function parseRefEntry(key: string, entry: unknown): VariableRef {
   return { peer, name };
 }
 
-function validateWatchVariablesOptions(options: unknown): {
-  periodMs?: number;
-  immediate: boolean;
-} {
-  if (options === undefined) return { immediate: true };
+function validateVariableGroupOptions(options: unknown): { periodMs?: number } {
+  if (options === undefined) return {};
   if (!isPlainObject(options)) {
     throw new ActionError(
       'invalid-argument',
-      'the options of watchVariables must be a plain object',
+      'the options of variables must be a plain object',
       'refused',
     );
   }
-  const unknown = Object.keys(options).filter((k) => !WATCH_VARIABLES_OPTION_FIELDS.has(k));
+  const unknown = Object.keys(options).filter((k) => !VARIABLE_GROUP_OPTION_FIELDS.has(k));
   if (unknown.length > 0) {
     throw new ActionError(
       'unknown-field',
-      `the options of watchVariables have ${unknown.join(', ')}, which watchVariables does not know: the fields are ${[...WATCH_VARIABLES_OPTION_FIELDS].join(', ')}`,
+      `the options of variables have ${unknown.join(', ')}, which variables does not know: the fields are ${[...VARIABLE_GROUP_OPTION_FIELDS].join(', ')}`,
       'refused',
     );
   }
@@ -107,14 +106,7 @@ function validateWatchVariablesOptions(options: unknown): {
       'refused',
     );
   }
-  const immediate = options['immediate'];
-  if (immediate !== undefined && typeof immediate !== 'boolean') {
-    throw new ActionError('invalid-argument', 'options.immediate must be a boolean', 'refused');
-  }
-  return {
-    ...(periodMs !== undefined ? { periodMs } : {}),
-    immediate: immediate ?? true,
-  };
+  return periodMs !== undefined ? { periodMs } : {};
 }
 
 interface ParsedEntry {
@@ -128,15 +120,15 @@ interface UniqueTarget {
 }
 
 /**
- * Watches multiple variables under a single subscription and notifies `listener` once per update
- * with an aligned snapshot of all values, full `VariableView` entries, `sim_ms`, and `paused`.
+ * Creates a lazy ref-counted `Readable<VariableGroupSnapshot<M>>` backing `front.variables(refs, options?)`.
+ * Zero upstream server watches or store subscriptions are opened while unsubscribed; when subscribed,
+ * shares one `VariableWatch` across all listeners and tears it down when the last subscriber leaves.
  */
-export function watchVariables<T extends VariableRefMap>(
+export function createVariableGroup<const M extends VariableRefMap>(
   front: Front,
-  refs: T,
-  listener: (snapshot: VariableGroupSnapshot<T>) => void,
-  options?: WatchVariablesOptions,
-): () => void {
+  refs: M,
+  options?: Pick<VariableSubscribeOptions, 'periodMs'>,
+): Readable<VariableGroupSnapshot<M>> {
   if (
     typeof front !== 'object' ||
     front === null ||
@@ -145,11 +137,7 @@ export function watchVariables<T extends VariableRefMap>(
     typeof front.low.variables !== 'object' ||
     front.low.variables === null
   ) {
-    throw new ActionError(
-      'invalid-argument',
-      'watchVariables requires a Front instance',
-      'refused',
-    );
+    throw new ActionError('invalid-argument', 'variables requires a Front instance', 'refused');
   }
   if (!isPlainObject(refs)) {
     throw new ActionError(
@@ -158,10 +146,7 @@ export function watchVariables<T extends VariableRefMap>(
       'refused',
     );
   }
-  if (typeof listener !== 'function') {
-    throw new ActionError('invalid-argument', 'listener must be a function', 'refused');
-  }
-  const { periodMs, immediate } = validateWatchVariablesOptions(options);
+  const { periodMs } = validateVariableGroupOptions(options);
 
   const entries: ParsedEntry[] = [];
   const uniqueByKey = new Map<string, UniqueTarget>();
@@ -172,22 +157,16 @@ export function watchVariables<T extends VariableRefMap>(
     entries.push({ key, refKey });
     if (!uniqueByKey.has(refKey)) {
       uniqueRefs.push(ref);
-      uniqueByKey.set(refKey, {
-        refKey,
-        ref,
-      });
+      uniqueByKey.set(refKey, { refKey, ref });
     }
   }
   const targets = [...uniqueByKey.values()];
 
   const low = front.low;
   const binder = clientVariableBinder(low);
+  const batch = clientBatchCoordinator(low);
   const onError = clientErrorSink(low) ?? rethrowLater;
   const isStaleFn = (low.variables as { isStale?(ref: VariableRef): boolean }).isStale;
-  const groupWatch = low.variables.watch(
-    uniqueRefs,
-    periodMs !== undefined ? { periodMs } : undefined,
-  );
 
   let tableOf: VariablesState['peers'] | null = null;
   let table = new Map<string, Map<string, VariableInfo>>();
@@ -203,7 +182,14 @@ export function watchVariables<T extends VariableRefMap>(
     }
   };
 
-  const compute = (): VariableGroupSnapshot<T> => {
+  let activeCount = 0;
+  let groupWatch: VariableWatch | null = null;
+  let stops: (() => void)[] = [];
+  let dirty = false;
+  let peeked: VariableGroupSnapshot<M> | null = null;
+  const state = new Writable<VariableGroupSnapshot<M> | null>(null, sameData, onError);
+
+  const compute = (): VariableGroupSnapshot<M> => {
     const varsState = low.variables.state.get();
     lookUp(varsState.peers);
     const session = low.session?.session?.get() ?? null;
@@ -214,7 +200,7 @@ export function watchVariables<T extends VariableRefMap>(
     const readFailing = varsState.status === 'ready' && varsState.reason !== null;
     const activeRun =
       session !== null
-        ? isRunActive(session) && session.result === null && varsState.session === session.id
+        ? isRunActive(session) && session.result === null && varsState.run_id === session.id
         : status.run !== 'ended' && status.run !== 'crashed' && status.run !== 'none';
 
     const fallbackLauncher: Control =
@@ -242,14 +228,19 @@ export function watchVariables<T extends VariableRefMap>(
     const viewByKey = new Map<string, VariableView>();
     const readings: VariableReading[] = [];
     for (const { refKey, ref } of targets) {
-      const reading = groupWatch.value(ref);
+      const reading = groupWatch?.value(ref);
       if (reading) readings.push(reading);
       let view: VariableView;
       if (binder) {
         const bound = binder.snapshotFor(ref, reading);
-        view = viewOf(bound, binder.hasActiveWrite(ref), binder.problem(ref), fallbackLauncher);
+        view = viewOf(bound, binder.hasActiveWrite(ref), binder.problem(ref), fallbackLauncher, {
+          writePhase: binder.phase(ref),
+          pendingValue: binder.pendingLatestValue(ref),
+          peerConnected: binder.peerConnectedStatus(ref.peer),
+        });
       } else {
         const info = table.get(ref.peer)?.get(ref.name);
+        const peerInRun = table.has(ref.peer);
         const peerConnected = connectedPeers.has(ref.peer);
         const awaitingRefresh = isStaleFn
           ? isStaleFn.call(low.variables, ref)
@@ -281,10 +272,12 @@ export function watchVariables<T extends VariableRefMap>(
           condition,
           block,
           launcherReason: block === 'launcher' ? launcherAns.reason : null,
-          writeStatus: IDLE,
+          writeStatus: IDLE_WRITE_STATUS,
           pending: null,
         };
-        view = viewOf(bound, false, null, fallbackLauncher);
+        view = viewOf(bound, false, null, fallbackLauncher, {
+          peerConnected: peerInRun ? peerConnected : null,
+        });
       }
       viewByKey.set(refKey, view);
     }
@@ -297,6 +290,7 @@ export function watchVariables<T extends VariableRefMap>(
         }
       }
     }
+
     const relevantViews = [...viewByKey.values()].filter((v) => v.condition.kind !== 'missing');
     let paused = false;
     if (
@@ -341,81 +335,130 @@ export function watchVariables<T extends VariableRefMap>(
     }
 
     return {
+      run: status.run,
+      run_id: status.run_id,
       sim_ms: simMs,
       paused,
-      values: values as VariableGroupSnapshot<T>['values'],
-      views: views as VariableGroupSnapshot<T>['views'],
+      values: values as VariableGroupSnapshot<M>['values'],
+      views: views as VariableGroupSnapshot<M>['views'],
     };
   };
 
-  const batch = clientBatchCoordinator(low);
-  let closed = false;
-  let dirty = false;
-  const stops: (() => void)[] = [];
-  const stop = (): void => {
-    if (closed) return;
-    closed = true;
+  const flush = (): void => {
+    if (activeCount === 0 || !dirty) return;
     dirty = false;
-    for (const unsub of stops) unsub();
-    stops.length = 0;
-    groupWatch.close();
+    state.set(compute());
   };
 
-  let state: Writable<VariableGroupSnapshot<T>>;
-  try {
-    state = new Writable<VariableGroupSnapshot<T>>(compute(), sameData, onError);
-    const flush = (): void => {
-      if (closed || !dirty) return;
-      dirty = false;
-      state.set(compute());
-    };
-    const refresh = (): void => {
-      if (closed) return;
-      if (batch?.isBatching()) {
-        dirty = true;
-        return;
-      }
-      dirty = false;
-      state.set(compute());
-    };
-    stops.push(
-      groupWatch.values.subscribe(refresh),
-      low.variables.state.subscribe(refresh),
-      front.status.subscribe(refresh),
-    );
-    if (low.session?.session) {
-      stops.push(low.session.session.subscribe(refresh));
+  const refresh = (): void => {
+    if (activeCount === 0) return;
+    if (batch?.isBatching()) {
+      dirty = true;
+      return;
     }
-    if (low.session?.ready) {
-      stops.push(low.session.ready.subscribe(refresh));
-    }
-    if (batch) {
-      stops.push(batch.onFlush(flush));
-    }
-    if (binder) {
-      stops.push(binder.onCompoundChange(refresh));
-      for (const { ref } of targets) {
-        stops.push(binder.onChange(ref, refresh));
-      }
-    }
-    stops.push(
-      state.subscribe((snapshot) => {
-        if (!closed) listener(snapshot);
-      }),
-    );
-  } catch (error) {
-    stop();
-    throw error;
-  }
+    dirty = false;
+    state.set(compute());
+  };
 
-  if (immediate) {
+  const teardownUpstream = (): void => {
+    dirty = false;
+    const oldStops = stops;
+    stops = [];
+    for (const unsub of oldStops) unsub();
+    const w = groupWatch;
+    groupWatch = null;
+    w?.close();
+    state.set(null);
+  };
+
+  const activateUpstream = (): void => {
     try {
-      listener(state.get());
+      groupWatch = low.variables.watch(
+        uniqueRefs,
+        periodMs !== undefined ? { periodMs } : undefined,
+      );
+      stops = [
+        groupWatch.values.subscribe(refresh),
+        low.variables.state.subscribe(refresh),
+        front.status.subscribe(refresh),
+      ];
+      if (low.session?.session) {
+        stops.push(low.session.session.subscribe(refresh));
+      }
+      if (low.session?.ready) {
+        stops.push(low.session.ready.subscribe(refresh));
+      }
+      if (batch) {
+        stops.push(batch.onFlush(flush));
+      }
+      if (binder) {
+        stops.push(binder.onCompoundChange(refresh));
+        for (const { ref } of targets) {
+          stops.push(binder.onChange(ref, refresh));
+        }
+      }
+      state.set(compute());
     } catch (error) {
-      stop();
+      teardownUpstream();
       throw error;
     }
-  }
+  };
 
-  return stop;
+  const get = (): VariableGroupSnapshot<M> => {
+    if (activeCount > 0) {
+      const next = compute();
+      if (activeCount > 0) {
+        state.set(next);
+        return state.get() ?? next;
+      }
+    }
+    const next = compute();
+    if (!peeked || !sameData(peeked, next)) peeked = next;
+    return peeked;
+  };
+
+  const subscribe = (
+    listener: (snapshot: VariableGroupSnapshot<M>) => void,
+    subOptions?: SubscribeOptions,
+  ): (() => void) => {
+    if (typeof listener !== 'function') {
+      throw new ActionError('invalid-argument', 'listener must be a function', 'refused');
+    }
+    return subscribeReadable(
+      {
+        get,
+        subscribeRaw: (fn) => {
+          if (activeCount === 0) {
+            activeCount = 1;
+            try {
+              activateUpstream();
+            } catch (error) {
+              activeCount = 0;
+              throw error;
+            }
+          } else {
+            activeCount += 1;
+          }
+          let done = false;
+          const off = state.subscribe((snap) => {
+            if (done || !snap) return;
+            fn(snap);
+          });
+          return () => {
+            if (done) return;
+            done = true;
+            off();
+            activeCount -= 1;
+            if (activeCount === 0) {
+              teardownUpstream();
+            }
+          };
+        },
+      },
+      listener,
+      subOptions,
+    );
+  };
+
+  return { get, subscribe };
 }

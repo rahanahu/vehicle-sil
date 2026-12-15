@@ -1,3 +1,4 @@
+import type { AbortSignalLike } from './front-types';
 import { Unreadable, readOperationReport, readVariablesReport } from './protocol';
 import type { VariableAvailability } from './protocol';
 import { lenient } from './protocol/read';
@@ -22,13 +23,13 @@ const WRITE_OPTION_FIELDS = new Set([
 ]);
 const WRITE_WAIT_OPTION_FIELDS = new Set(['timeoutMs', 'allowPausedWait', 'signal']);
 
-export function isAbortSignalLike(value: unknown): value is AbortSignal {
+export function isAbortSignalLike(value: unknown): value is AbortSignalLike {
   return (
     typeof value === 'object' &&
     value !== null &&
-    typeof (value as AbortSignal).aborted === 'boolean' &&
-    typeof (value as AbortSignal).addEventListener === 'function' &&
-    typeof (value as AbortSignal).removeEventListener === 'function'
+    typeof (value as AbortSignalLike).aborted === 'boolean' &&
+    typeof (value as AbortSignalLike).addEventListener === 'function' &&
+    typeof (value as AbortSignalLike).removeEventListener === 'function'
   );
 }
 
@@ -139,14 +140,14 @@ export function failedWriteError(outcome: OperationView): WriteError {
 }
 
 /** Reads `variables` of a summary. Unreadable parts are skipped as if absent (additions are compatible). */
-export function readVariables(value: unknown, session: string | null): VariablesState {
+export function readVariables(value: unknown, runId: string | null): VariablesState {
   const u = new Unreadable('variables');
   const summary = lenient(
     (v) => readVariablesReport(v, 'variables', u),
     null,
     u,
   )(value, 'variables');
-  if (!summary) return { ...NO_VARIABLES, session };
+  if (!summary) return { ...NO_VARIABLES, run_id: runId };
   const peers: VariablePeer[] = [];
   const availability = new Map<string, Map<string, VariableAvailability>>();
   for (const p of summary.peers) {
@@ -160,18 +161,18 @@ export function readVariables(value: unknown, session: string | null): Variables
     peers.push({ name: p.name, connected: p.connected, variables });
   }
   return {
-    session,
+    run_id: runId,
     status: summary.state,
     reason: summary.reason,
     peers,
     availability,
-    peersOmitted: summary.peers_omitted,
-    variablesOmitted: summary.variables_omitted,
+    peers_omitted: summary.peers_omitted,
+    variables_omitted: summary.variables_omitted,
   };
 }
 
 /** Reads an `operation` notification (or one entry of operations in a summary). null if unreadable. */
-export function readOperation(value: unknown, session: string): OperationView | null {
+export function readOperation(value: unknown, runId: string): OperationView | null {
   const u = new Unreadable('operation');
   const report = lenient((v, p) => readOperationReport(v, p, u), null, u)(value, 'operation');
   if (!report) return null;
@@ -179,15 +180,15 @@ export function readOperation(value: unknown, session: string): OperationView | 
   for (const [name, p] of Object.entries(report.peers)) {
     peers[name] = {
       state: p.state,
-      appliedAtMs: p.applied_at_ms,
+      applied_at_ms: p.applied_at_ms,
       late: p.late,
       reason: p.reason,
-      appliedWrites: p.applied_writes,
-      failedWrite: p.failed_write,
+      applied_writes: p.applied_writes,
+      failed_write: p.failed_write,
     };
   }
   return {
-    session,
+    run_id: runId,
     seq: report.seq,
     state: report.state,
     done: report.done,

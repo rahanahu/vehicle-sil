@@ -1,5 +1,5 @@
 import { nullableBigIntField } from './protocol/read';
-import { ErrorSink, Writable } from './values';
+import { ErrorSink, Writable, subscribeReadable } from './values';
 import { HistoryStore } from './variables-history';
 import {
   Fields,
@@ -400,20 +400,19 @@ export class WatchRegistry {
     return {
       values: {
         get: () => handle.values.get(),
-        subscribe: (listener) => {
-          // Each registration gets a unique wrapper so subscribing the same function twice produces
-          // two independent registrations, and unsubscribing/closing during dispatch skips delivery.
-          let active = true;
-          const off = handle.values.subscribe((value) => {
-            if (!active || !open) return;
-            listener(value);
-          });
-          return () => {
-            if (!active) return;
-            active = false;
-            off();
-          };
-        },
+        subscribe: (listener, subOptions) =>
+          subscribeReadable(
+            {
+              get: () => handle.values.get(),
+              subscribeRaw: (fn) =>
+                handle.values.subscribe((value) => {
+                  if (!open) return;
+                  fn(value);
+                }),
+            },
+            listener,
+            subOptions,
+          ),
       },
       value: (ref) => {
         const key = mine(ref);

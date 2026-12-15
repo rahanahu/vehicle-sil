@@ -1,4 +1,5 @@
 import type { ConnectionState } from './connection';
+import type { AbortSignalLike } from './front-types';
 import type { Open, VariableAvailability } from './protocol';
 import type { SessionView } from './session-state';
 import type { Readable } from './values';
@@ -55,21 +56,21 @@ export type VariablesStatus = Open<'unknown' | 'off' | 'connecting' | 'ready' | 
 /** List and state of the variables (of the current run). */
 export interface VariablesState {
   /** Which run they belong to (null without a run). */
-  session: string | null;
-  status: VariablesStatus;
+  readonly run_id: string | null;
+  readonly status: VariablesStatus;
   /** Why the API is unavailable or cannot connect (the server's English text). null if none. */
-  reason: string | null;
-  peers: VariablePeer[];
+  readonly reason: string | null;
+  readonly peers: VariablePeer[];
   /**
    * Whether each ECU uses each variable now (participant, then variable name): information only (it changes neither
    * how the variable is read nor whether it can be written). Kept apart from `peers`, which holds the declared
    * definitions, so that a notification replaces this table and leaves `peers` as it is. Every variable in `peers` has
    * an entry; `active` when the server does not say.
    */
-  availability: ReadonlyMap<string, ReadonlyMap<string, VariableAvailability>>;
+  readonly availability: ReadonlyMap<string, ReadonlyMap<string, VariableAvailability>>;
   /** Number of participants and variables beyond the limit that the server did not keep. */
-  peersOmitted: number;
-  variablesOmitted: number;
+  readonly peers_omitted: number;
+  readonly variables_omitted: number;
 }
 
 /** One value read, and when it is from. */
@@ -148,35 +149,35 @@ export interface WatchProblem {
 /** Per-participant state of a write's result (operation). */
 export interface OperationPeer {
   /** sent, queued, disconnected (in progress); applied, late, rejected, cancelled, invalid, busy, unknown (settled). */
-  state: string;
+  readonly state: string;
   /** Virtual time of the step that applied it (ms). */
-  appliedAtMs: number | null;
+  readonly applied_at_ms: number | null;
   /** Applied in a step after the requested time. */
-  late: boolean;
+  readonly late: boolean;
   /** Why it went wrong (English text from the ECU or the Control Server). */
-  reason: string | null;
+  readonly reason: string | null;
   /**
    * How many of this participant's writes took effect, counted from the first (its writes are those
    * of the request for it, in order). null: not known.
    */
-  appliedWrites: number | null;
+  readonly applied_writes: number | null;
   /** Position (from 0) of the write that `reason` is about. null: none, or not known. */
-  failedWrite: number | null;
+  readonly failed_write: number | null;
 }
 
 /** Result of a write (operation). */
 export interface OperationView {
-  session: string;
+  readonly run_id: string;
   /** Operation number (operation in the `api/write` answer). */
-  seq: number;
+  readonly seq: number;
   /**
    * Overall state: sent, queued (in progress). Once settled, the common state if every participant has the same one
    * (applied, late, rejected, cancelled, invalid, busy, unknown), mixed if they differ.
    */
-  state: string;
+  readonly state: string;
   /** Whether it has settled (will not change any more). */
-  done: boolean;
-  peers: Record<string, OperationPeer>;
+  readonly done: boolean;
+  readonly peers: Readonly<Record<string, OperationPeer>>;
 }
 
 /** Options of waiting for a queued write to settle (`queued.applied(options)`). */
@@ -193,7 +194,7 @@ export interface WriteWaitOptions {
    */
   allowPausedWait?: boolean;
   /** Aborts the wait (`WriteError('no-answer', ..., 'aborted', lastKnownOperation)`). */
-  signal?: AbortSignal;
+  signal?: AbortSignalLike | undefined;
 }
 
 /** Alias for `WriteWaitOptions` aligned with the v0.13 write-applied wait options contract. */
@@ -204,7 +205,7 @@ export type WriteAppliedWaitOptions = WriteWaitOptions;
  * (or settled as `applied`). Call `applied()` for stages 3+4 (waiting for all target ECUs to apply it).
  */
 export interface QueuedOperation {
-  readonly session: string;
+  readonly run_id: string;
   readonly seq: number;
   applied(options?: WriteWaitOptions): Promise<OperationView>;
 }
@@ -228,7 +229,7 @@ export interface WriteOptions {
    */
   keepalive?: boolean;
   /** Aborts the write or wait (`WriteError`). */
-  signal?: AbortSignal;
+  signal?: AbortSignalLike | undefined;
 }
 
 /**
@@ -393,13 +394,13 @@ export const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 export const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
 
 export const NO_VARIABLES: VariablesState = {
-  session: null,
+  run_id: null,
   status: 'unknown',
   reason: null,
   peers: [],
   availability: new Map(),
-  peersOmitted: 0,
-  variablesOmitted: 0,
+  peers_omitted: 0,
+  variables_omitted: 0,
 };
 
 /** Turns a variable's name into one string (neither participant names nor variable names contain NUL). */

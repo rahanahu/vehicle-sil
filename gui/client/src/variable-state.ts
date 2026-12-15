@@ -247,14 +247,54 @@ export type WriteOutcomePhase =
  * - refused, failed, no-answer, closed: the kind of the WriteError (the server refused, it was not applied, no answer
  *   came, closed). message is the English text from the server or the library.
  */
+export const IDLE_WRITE_STATUS: WriteStatus = Object.freeze({ kind: 'idle' });
+
 export type WriteStatus =
-  | { kind: 'idle' }
-  | { kind: 'sending' }
-  | { kind: 'queued'; seq: number; value: WriteValue | null }
-  | { kind: 'applied'; atMs: number | null }
-  | { kind: 'invalid'; message: string }
-  | { kind: 'dropped'; message: string }
-  | { kind: 'refused' | 'failed' | 'no-answer' | 'closed'; message: string; code: string | null };
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'sending'; readonly value: WriteValue }
+  | { readonly kind: 'queued'; readonly seq: number; readonly value: WriteValue | null }
+  | {
+      readonly kind: 'applied';
+      readonly at_ms: number | null;
+      readonly seq?: number | undefined;
+      readonly value?: WriteValue | null | undefined;
+    }
+  | { readonly kind: 'invalid'; readonly message: string }
+  | {
+      readonly kind: 'dropped';
+      readonly message: string;
+      readonly value?: WriteValue | null | undefined;
+    }
+  | {
+      readonly kind: 'refused';
+      readonly message: string;
+      readonly code: string | null;
+      readonly seq?: number | null | undefined;
+      readonly value?: WriteValue | null | undefined;
+    }
+  | {
+      readonly kind: 'failed';
+      readonly message: string;
+      readonly code: string | null;
+      readonly seq?: number | null | undefined;
+      readonly value?: WriteValue | null | undefined;
+    }
+  | {
+      readonly kind: 'no-answer';
+      readonly message: string;
+      readonly code: string | null;
+      readonly accepted?: boolean | undefined;
+      readonly seq?: number | null | undefined;
+      readonly value?: WriteValue | null | undefined;
+    }
+  | {
+      readonly kind: 'closed';
+      readonly message: string;
+      readonly code: string | null;
+      readonly accepted?: boolean | undefined;
+      readonly seq?: number | null | undefined;
+      readonly value?: WriteValue | null | undefined;
+    };
 
 /** Whether the write status is one that went wrong. */
 export function isWriteError(
@@ -426,12 +466,12 @@ export function pendingVariablePeers(
  */
 export function missingVariables(
   refs: readonly VariableRef[],
-  state: Pick<VariablesState, 'status' | 'peers' | 'peersOmitted' | 'variablesOmitted'>,
+  state: Pick<VariablesState, 'status' | 'peers' | 'peers_omitted' | 'variables_omitted'>,
   options?: MissingVariablesOptions,
 ): string[] {
   if (refs.length === 0) return [];
   if (state.status !== 'ready' && state.status !== 'ended') return [];
-  if (state.peersOmitted > 0 || state.variablesOmitted > 0) return [];
+  if (state.peers_omitted > 0 || state.variables_omitted > 0) return [];
   const byPeer = new Map<string, Set<string>>();
   for (const peer of state.peers) {
     let names = byPeer.get(peer.name);

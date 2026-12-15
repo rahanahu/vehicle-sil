@@ -122,7 +122,7 @@ describe('PanelHost', () => {
     );
     const element = host.querySelector('test-good-panel') as HTMLElement & Record<string, unknown>;
     expect(element.textContent).toBe('max 4000, 1 variable');
-    expect(element['client']).toBe(TestBed.inject(GUI_CLIENT));
+    expect(element['client']).toBeUndefined();
     expect(element['front']).toBe(TestBed.inject(GUI_FRONT));
     expect(element['variables']).toEqual([{ peer: 'Engine', name: 'engine.speed' }]);
     expect(host.querySelector('header')?.textContent).toBe('Speed');

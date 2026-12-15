@@ -14,8 +14,8 @@ export function checkVanillaNegative(): void {
   });
   slider.addEventListener('vsil-write-result', (e) => {
     if (e.detail.ok) {
-      // @ts-expect-error appliedAtMs is number | null, not string
-      const bad: string = e.detail.appliedAtMs;
+      // @ts-expect-error applied_at_ms is number | null, not string
+      const bad: string = e.detail.applied_at_ms;
       void bad;
     } else {
       // @ts-expect-error error.code is string, not number
@@ -29,12 +29,12 @@ export function checkVanillaNegative(): void {
   write.value = { bad: true };
   write.addEventListener('vsil-write-queued', (e) => {
     // @ts-expect-error session is string, not number
-    const bad: number = e.detail.session;
+    const bad: number = e.detail.run_id;
     void bad;
   });
   write.addEventListener('vsil-write-result', (e) => {
-    // @ts-expect-error appliedAtMs does not exist before narrowing ok === true
-    const bad: number | null = e.detail.appliedAtMs;
+    // @ts-expect-error applied_at_ms does not exist before narrowing ok === true
+    const bad: number | null = e.detail.applied_at_ms;
     void bad;
   });
 
@@ -53,8 +53,8 @@ export function checkVanillaNegative(): void {
 
   const sel = document.createElement('vsil-select');
   sel.addEventListener('vsil-write-result', (e) => {
-    // @ts-expect-error appliedAtMs does not exist before narrowing ok === true
-    const bad: number | null = e.detail.appliedAtMs;
+    // @ts-expect-error applied_at_ms does not exist before narrowing ok === true
+    const bad: number | null = e.detail.applied_at_ms;
     void bad;
   });
 
@@ -67,8 +67,8 @@ export function checkVanillaNegative(): void {
     void bad;
   });
   busGates.addEventListener('vsil-write-result', (e) => {
-    // @ts-expect-error appliedAtMs does not exist before narrowing ok === true
-    const bad: number | null = e.detail.appliedAtMs;
+    // @ts-expect-error applied_at_ms does not exist before narrowing ok === true
+    const bad: number | null = e.detail.applied_at_ms;
     void bad;
   });
 

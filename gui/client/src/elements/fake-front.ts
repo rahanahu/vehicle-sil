@@ -3,8 +3,10 @@
 import { ActionError, WriteError } from '../index';
 import { failedOutcome } from './write-errors';
 import type {
+  BindRangeOptions,
   CheckResult,
   Control,
+  FlatVariableWrites,
   Front,
   FrontClock,
   FrontControls,
@@ -12,18 +14,23 @@ import type {
   FrontScenario,
   FrontStatus,
   FrontVariable,
-  FrontVariableWrites,
   FrontWriteOptions,
   OperationView,
   Outside,
   QueuedOperation,
   QueuedWrite,
+  RangeInputLike,
   Readable,
   RetainedTimelineSummary,
   SessionView,
+  SubscribeOptions,
+  VariableGroupSnapshot,
   VariableRef,
+  VariableRefMap,
+  VariableSubscribeOptions,
   VariableView,
   VariableWatch,
+  VariableWriteLatestOptions,
   VariablesState,
   WatchOptions,
   WatchValues,
@@ -31,17 +38,58 @@ import type {
   WriteResult,
 } from '../index';
 
+function subscribeFake<T>(
+  get: () => T,
+  subscribeRaw: (fn: (value: T) => void) => () => void,
+  listener: (value: T) => void,
+  options?: SubscribeOptions,
+): () => void {
+  const signal = options?.signal;
+  if (signal?.aborted) return () => undefined;
+  let active = true;
+  let off: (() => void) | undefined;
+  const onAbort = () => stop();
+  const stop = () => {
+    if (!active) return;
+    active = false;
+    signal?.removeEventListener('abort', onAbort);
+    off?.();
+    off = undefined;
+  };
+  off = subscribeRaw((v) => {
+    if (active) listener(v);
+  });
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (options?.immediate) {
+    try {
+      listener(get());
+    } catch (error) {
+      stop();
+      throw error;
+    }
+  }
+  return stop;
+}
+
 export class Cell<T> implements Readable<T> {
   readonly listeners = new Set<(value: T) => void>();
   constructor(private value: T) {}
   get = (): T => this.value;
-  subscribe = (listener: (value: T) => void): (() => void) => {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  };
+  subscribe = (listener: (value: T) => void, options?: SubscribeOptions): (() => void) =>
+    subscribeFake(
+      this.get,
+      (fn) => {
+        this.listeners.add(fn);
+        return () => this.listeners.delete(fn);
+      },
+      listener,
+      options,
+    );
   set(value: T): void {
     this.value = value;
-    for (const listener of [...this.listeners]) listener(value);
+    for (const listener of [...this.listeners]) {
+      if (this.listeners.has(listener)) listener(value);
+    }
   }
   /** Replaces some fields. */
   patch(fields: Partial<T>): void {
@@ -60,18 +108,29 @@ export const viewOf = (fields: Partial<VariableView> = {}): VariableView =>
   ({
     info: null,
     value: 1,
+    display_value:
+      fields.display_value !== undefined
+        ? fields.display_value
+        : fields.value !== undefined
+          ? fields.value
+          : 1,
+    pending_value: null,
     text: '1',
     unit: '',
     min: null,
     max: null,
     step: null,
-    sim_ms: 0,
+    sample_ms: 0,
+    sample_ns: 0n,
+    sample_seq: 0n,
+    peer_connected: true,
     stale: false,
     note: null,
     availability: 'active',
     can_write: true,
     why: null,
     writing: false,
+    write_phase: 'idle',
     problem: null,
     condition: { kind: 'live', reading: { value: 1, sampleMs: 0, simMs: 0, paused: false } },
     block: null,
@@ -81,7 +140,13 @@ export const viewOf = (fields: Partial<VariableView> = {}): VariableView =>
 
 export interface FakeVariable extends FrontVariable {
   cell: Cell<VariableView>;
-  subscribeOptions: ({ periodMs?: number } | undefined)[];
+  subscribeOptions: (VariableSubscribeOptions | undefined)[];
+  writeLatest: ReturnType<
+    typeof vi.fn<(value: number | boolean | string, options?: VariableWriteLatestOptions) => void>
+  >;
+  bindRange: ReturnType<
+    typeof vi.fn<(input: RangeInputLike, options?: BindRangeOptions) => () => void>
+  >;
   enqueue: ReturnType<
     typeof vi.fn<
       (value: number | boolean | string, options?: FrontWriteOptions) => Promise<QueuedWrite>
@@ -108,7 +173,7 @@ export interface FakeFront extends Front {
     variablesState: Cell<VariablesState>;
     watchValues: Cell<WatchValues>;
   };
-  variables: Map<string, FakeVariable>;
+  variableMap: Map<string, FakeVariable>;
   watchCalls: { refs: readonly VariableRef[]; options: WatchOptions | undefined }[];
   enqueueBatch: ReturnType<
     typeof vi.fn<
@@ -165,6 +230,7 @@ export function fakeFront(): FakeFront {
     step: { ...ok(), min_ms: 1, max_ms: 1000 },
     run_until: ok(),
     speed: { ...ok(), min: 0.1, max: 100, fastest: true },
+    write: ok(),
     save: ok(),
   });
   const scenario = new Cell<FrontScenario | null>(null);
@@ -175,13 +241,13 @@ export function fakeFront(): FakeFront {
   const outside = new Cell<readonly Outside[]>([]);
   const limits = new Cell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
   const variablesState = new Cell<VariablesState>({
-    session: null,
+    run_id: null,
     status: 'off',
     reason: null,
     peers: [],
     availability: new Map(),
-    peersOmitted: 0,
-    variablesOmitted: 0,
+    peers_omitted: 0,
+    variables_omitted: 0,
   });
   const watchValues = new Cell<WatchValues>({});
   const watchCalls: { refs: readonly VariableRef[]; options: WatchOptions | undefined }[] = [];
@@ -194,33 +260,33 @@ export function fakeFront(): FakeFront {
     ): Promise<QueuedOperation> => {
       void options;
       const seq = ++batchSeq;
-      const sessionId = variablesState.get().session ?? '1';
-      const peersResult: OperationView['peers'] = {};
+      const runId = variablesState.get().run_id ?? '1';
+      const peersResult: Record<string, OperationView['peers'][string]> = {};
       for (const peerName of Object.keys(writes)) {
         peersResult[peerName] = {
           state: 'applied',
-          appliedAtMs: seq * 10,
+          applied_at_ms: seq * 10,
           late: false,
           reason: null,
-          appliedWrites: Object.keys(writes[peerName] ?? {}).length,
-          failedWrite: null,
+          applied_writes: Object.keys(writes[peerName] ?? {}).length,
+          failed_write: null,
         };
       }
       const op: OperationView = {
-        session: sessionId,
+        run_id: runId,
         seq,
         state: 'applied',
         done: true,
         peers: peersResult,
       };
       return {
-        session: sessionId,
+        run_id: runId,
         seq,
         applied: async () => op,
       };
     },
   );
-  const variables = new Map<string, FakeVariable>();
+  const variableMap = new Map<string, FakeVariable>();
   const spies = {
     start: vi.fn(async () => undefined),
     stop: vi.fn(async () => undefined),
@@ -265,21 +331,24 @@ export function fakeFront(): FakeFront {
     return new ActionError('failed', err instanceof Error ? err.message : String(err), 'unknown');
   };
   const toGroupedWrites = (
-    writes: FrontVariableWrites,
+    writes: FlatVariableWrites,
   ): Record<string, Record<string, number | boolean | string>> => {
     const out: Record<string, Record<string, number | boolean | string>> = {};
     for (const [k, entry] of Object.entries(writes)) {
-      if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
-        out[k] = { ...(out[k] ?? {}), ...(entry as Record<string, number | boolean | string>) };
-      } else {
-        const dot = k.indexOf('.');
-        if (dot <= 0 || dot === k.length - 1) {
-          throw new ActionError('invalid-argument', `invalid variable ref '${k}'`, 'refused');
-        }
-        const peer = k.slice(0, dot);
-        const name = k.slice(dot + 1);
-        out[peer] = { ...(out[peer] ?? {}), [name]: entry as number | boolean | string };
+      if (typeof entry === 'object' && entry !== null) {
+        throw new ActionError(
+          'invalid-argument',
+          `nested write maps are not supported ('${k}'); use flat 'Peer.var' keys`,
+          'refused',
+        );
       }
+      const dot = k.indexOf('.');
+      if (dot <= 0 || dot === k.length - 1) {
+        throw new ActionError('invalid-argument', `invalid variable ref '${k}'`, 'refused');
+      }
+      const peer = k.slice(0, dot);
+      const name = k.slice(dot + 1);
+      out[peer] = { ...(out[peer] ?? {}), [name]: entry as number | boolean | string };
     }
     if (Object.keys(out).length === 0) {
       throw new ActionError(
@@ -358,10 +427,10 @@ export function fakeFront(): FakeFront {
     },
     variable: (ref: string | VariableRef) => {
       const key = typeof ref === 'string' ? ref : `${ref.peer}.${ref.name}`;
-      let variable = variables.get(key);
+      let variable = variableMap.get(key);
       if (!variable) {
         const cell = new Cell<VariableView>(viewOf());
-        const subscribeOptions: ({ periodMs?: number } | undefined)[] = [];
+        const subscribeOptions: (VariableSubscribeOptions | undefined)[] = [];
         let peer: string;
         let name: string;
         if (typeof ref === 'string') {
@@ -374,12 +443,12 @@ export function fakeFront(): FakeFront {
         }
         let nextSeq = 0;
         const makeResult = (value: number | boolean | string, seq: number): WriteResult => ({
-          session: '1',
+          run_id: '1',
           seq,
           peer,
           name,
           value,
-          appliedAtMs: seq * 10,
+          applied_at_ms: seq * 10,
           late: false,
         });
         variable = {
@@ -388,12 +457,14 @@ export function fakeFront(): FakeFront {
           get: cell.get,
           subscribe: (listener, options) => {
             subscribeOptions.push(options);
-            return cell.subscribe(listener);
+            return cell.subscribe(listener, options);
           },
+          writeLatest: vi.fn(() => undefined),
+          bindRange: vi.fn(() => () => undefined),
           enqueue: vi.fn(async (value: number | boolean | string): Promise<QueuedWrite> => {
             const seq = ++nextSeq;
             return {
-              session: '1',
+              run_id: '1',
               seq,
               peer,
               name,
@@ -403,12 +474,57 @@ export function fakeFront(): FakeFront {
           }),
           write: vi.fn(async (value: number | boolean | string) => makeResult(value, ++nextSeq)),
         };
-        variables.set(key, variable);
+        variableMap.set(key, variable);
       }
       return variable;
     },
+    variables: <const M extends VariableRefMap>(
+      refs: M,
+      options?: Pick<VariableSubscribeOptions, 'periodMs'>,
+    ): Readable<VariableGroupSnapshot<M>> => {
+      const snapshot = (): VariableGroupSnapshot<M> => {
+        const st = status.get();
+        const clk = clock.get();
+        const values = {} as Record<string, number | boolean | string | null>;
+        const views = {} as Record<string, VariableView>;
+        for (const [alias, ref] of Object.entries(refs)) {
+          const v = front.variable(ref).get();
+          values[alias] = v.value;
+          views[alias] = v;
+        }
+        return {
+          run: st.run,
+          run_id: st.run_id,
+          sim_ms: clk.sim_ms,
+          paused: st.run === 'paused',
+          values: values as VariableGroupSnapshot<M>['values'],
+          views: views as VariableGroupSnapshot<M>['views'],
+        };
+      };
+      return {
+        get: snapshot,
+        subscribe: (listener, subOpts) =>
+          subscribeFake(
+            snapshot,
+            (fn) => {
+              const unsubs = [
+                status.subscribe(() => fn(snapshot())),
+                clock.subscribe(() => fn(snapshot())),
+                ...Object.values(refs).map((ref) =>
+                  front.variable(ref).subscribe(() => fn(snapshot()), options),
+                ),
+              ];
+              return () => {
+                for (const u of unsubs) u();
+              };
+            },
+            listener,
+            subOpts,
+          ),
+      };
+    },
     enqueueVariables: (
-      writes: FrontVariableWrites,
+      writes: FlatVariableWrites,
       options?: FrontWriteOptions,
     ): Promise<FrontQueuedOperation> => {
       let grouped: Record<string, Record<string, number | boolean | string>>;
@@ -420,7 +536,7 @@ export function fakeFront(): FakeFront {
       const call = options !== undefined ? enqueueBatch(grouped, options) : enqueueBatch(grouped);
       return call.then(
         (q): FrontQueuedOperation => ({
-          session: q.session,
+          run_id: q.run_id,
           seq: q.seq,
           applied: (waitOpts) =>
             q.applied(waitOpts).catch((err: unknown) => {
@@ -432,7 +548,7 @@ export function fakeFront(): FakeFront {
         },
       );
     },
-    writeVariables: (writes: FrontVariableWrites, options?: FrontWriteOptions) => {
+    writeVariables: (writes: FlatVariableWrites, options?: FrontWriteOptions) => {
       let grouped: Record<string, Record<string, number | boolean | string>>;
       try {
         grouped = toGroupedWrites(writes);
@@ -460,7 +576,7 @@ export function fakeFront(): FakeFront {
       variablesState,
       watchValues,
     },
-    variables,
+    variableMap,
     watchCalls,
     enqueueBatch,
     spies,
@@ -477,7 +593,7 @@ export function fakeFront(): FakeFront {
         limits,
         variablesState,
         watchValues,
-        ...[...variables.values()].map((v) => v.cell),
+        ...[...variableMap.values()].map((v) => v.cell),
       ].reduce((sum, cell) => sum + cell.listeners.size, 0) + activeWatches.size,
   };
   return front as unknown as FakeFront;

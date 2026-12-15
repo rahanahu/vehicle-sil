@@ -839,7 +839,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         code: 'epoch-mismatch',
         outcome: 'unknown',
         detail: { mutated: true, run_id: '1' },
-        operation: { session: '1', seq: 7, state: 'queued', done: false, peers: {} },
+        operation: { run_id: '1', seq: 7, state: 'queued', done: false, peers: {} },
       });
 
       // Never downgrade unconfirmed 500/502/504 to refused even when mutated: false!

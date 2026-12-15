@@ -97,15 +97,15 @@ describe('readOperation', () => {
     const peers = (p: object) =>
       readOperation(operation(3, 'rejected', true, p), '1')?.peers['Engine'];
     expect(peers({ applied_writes: 1, failed_write: 1 })).toMatchObject({
-      appliedWrites: 1,
-      failedWrite: 1,
+      applied_writes: 1,
+      failed_write: 1,
     });
-    expect(peers({ applied_writes: 0 })).toMatchObject({ appliedWrites: 0, failedWrite: null });
+    expect(peers({ applied_writes: 0 })).toMatchObject({ applied_writes: 0, failed_write: null });
     expect(peers({ applied_writes: -1, failed_write: 'x' })).toMatchObject({
-      appliedWrites: null,
-      failedWrite: null,
+      applied_writes: null,
+      failed_write: null,
     });
-    expect(peers({})).toMatchObject({ appliedWrites: null, failedWrite: null }); // an older server
+    expect(peers({})).toMatchObject({ applied_writes: null, failed_write: null }); // an older server
   });
 });
 
@@ -117,10 +117,10 @@ describe('variables', () => {
     const { client, deliver } = setup();
     expect(client.variables.state.get().status).toBe('unknown');
     await deliver(hello(null));
-    expect(client.variables.state.get()).toMatchObject({ session: null, status: 'off' });
+    expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'off' });
     await deliver(hello(1, { ...ready(), state: 'connecting' }));
     expect(client.variables.state.get()).toMatchObject({
-      session: '1',
+      run_id: '1',
       status: 'connecting',
       peers: [{}],
     });
@@ -146,7 +146,7 @@ describe('variables', () => {
     // Another run started: unknown until its variables arrive
     await deliver({ type: 'session', session: summary(2) });
     expect(client.variables.state.get()).toMatchObject({
-      session: '2',
+      run_id: '2',
       status: 'unknown',
       peers: [],
     });
@@ -164,7 +164,7 @@ describe('variables', () => {
       },
     });
     expect(client.variables.state.get()).toMatchObject({
-      session: '2',
+      run_id: '2',
       status: 'off',
       reason: 'no control server',
     });
@@ -193,7 +193,7 @@ describe('variables', () => {
       '4',
     );
     expect(state).toEqual({
-      session: '4',
+      run_id: '4',
       status: 'later-state',
       reason: null,
       peers: [
@@ -218,8 +218,8 @@ describe('variables', () => {
         },
       ],
       availability: new Map([['A', new Map([['x', 'unknown']])]]),
-      peersOmitted: 0,
-      variablesOmitted: 3,
+      peers_omitted: 0,
+      variables_omitted: 3,
     });
     expect(readVariables(null, null).status).toBe('unknown');
   });
@@ -489,7 +489,7 @@ describe('variables', () => {
     let written: Promise<unknown> | null = null;
     let started = false;
     const unsubscribe = client.variables.state.subscribe((state) => {
-      if (started || state.session !== '2') return;
+      if (started || state.run_id !== '2') return;
       started = true;
       written = client.variables.write({ Engine: { 'engine.demand': 40 } });
       http.expectOne('api/write').flush({ run_id: '2', operation: 7 });
@@ -501,9 +501,9 @@ describe('variables', () => {
       operation(7, 'applied', true, { applied_at_ms: 20 }, 2),
     );
     expect(started).toBe(true);
-    await expect(written).resolves.toMatchObject({ session: '2', seq: 7, state: 'applied' });
+    await expect(written).resolves.toMatchObject({ run_id: '2', seq: 7, state: 'applied' });
     expect(client.variables.operations.get()).toMatchObject([
-      { session: '2', seq: 7, state: 'applied' },
+      { run_id: '2', seq: 7, state: 'applied' },
     ]);
     unsubscribe();
     client.close();
@@ -526,7 +526,7 @@ describe('variables', () => {
     );
     await started;
     expect(answered).toBe(true);
-    expect(client.variables.state.get()).toMatchObject({ session: '2', status: 'ready' });
+    expect(client.variables.state.get()).toMatchObject({ run_id: '2', status: 'ready' });
     expect(client.variables.state.get().peers[0]?.variables[0]?.name).toBe('engine.demand');
     unsubscribe();
     client.close();
@@ -555,7 +555,7 @@ describe('variables', () => {
     const { client, deliver } = setup();
     await deliver(hello(9, ready()));
     await deliver({ ...hello(1, ready()), instance: 'new-server' });
-    expect(client.variables.state.get()).toMatchObject({ session: '1', status: 'ready' });
+    expect(client.variables.state.get()).toMatchObject({ run_id: '1', status: 'ready' });
     client.close();
   });
 
@@ -581,18 +581,18 @@ describe('variables', () => {
       operation(7, 'applied', true, { applied_at_ms: 100, late: true, applied_writes: 1 }),
     );
     await expect(first).resolves.toEqual({
-      session: '1',
+      run_id: '1',
       seq: 7,
       state: 'applied',
       done: true,
       peers: {
         Engine: {
           state: 'applied',
-          appliedAtMs: 100,
+          applied_at_ms: 100,
           late: true,
           reason: null,
-          appliedWrites: 1,
-          failedWrite: null,
+          applied_writes: 1,
+          failed_write: null,
         },
       },
     });
@@ -616,7 +616,7 @@ describe('variables', () => {
     const queuedPromise = client.variables.enqueue({ Engine: { 'engine.demand': 40 } });
     http.expectOne('api/write').flush({ run_id: '1', operation: 7 });
     const queued = await queuedPromise;
-    expect(queued).toMatchObject({ session: '1', seq: 7 });
+    expect(queued).toMatchObject({ run_id: '1', seq: 7 });
     const applied = queued.applied();
     await deliver(operation(7, 'applied', true, { applied_at_ms: 100 }));
     await expect(applied).resolves.toMatchObject({ seq: 7 });
@@ -706,7 +706,7 @@ describe('variables', () => {
     expect(await write).toMatchObject({
       kind: 'no-answer',
       code: 'disconnected',
-      operation: { session: '1', seq: 9 },
+      operation: { run_id: '1', seq: 9 },
     });
     await vi.advanceTimersByTimeAsync(500);
     socket().open();
@@ -755,7 +755,7 @@ describe('variables', () => {
     expect(await openBeforeDrop).toMatchObject({
       kind: 'no-answer',
       code: 'disconnected',
-      operation: { session: '1', seq: 3 },
+      operation: { run_id: '1', seq: 3 },
     });
     await vi.advanceTimersByTimeAsync(500);
     socket().open();
@@ -1428,7 +1428,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await expect(q4Promise).rejects.toMatchObject({
       kind: 'no-answer',
       code: 'write-timeout',
-      operation: { session: '1', seq: 14, state: 'sent', done: false },
+      operation: { run_id: '1', seq: 14, state: 'sent', done: false },
     });
   });
 
@@ -1910,7 +1910,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     expect(await p3).toMatchObject({
       kind: 'no-answer',
       code: 'disconnected',
-      operation: { session: '1', seq: 3 },
+      operation: { run_id: '1', seq: 3 },
     });
   });
 
@@ -2354,7 +2354,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
         expect(err).toMatchObject({
           kind: 'no-answer',
           code: 'disconnected',
-          operation: { session: '1', seq: 1 },
+          operation: { run_id: '1', seq: 1 },
         });
         await vi.advanceTimersByTimeAsync(500);
         socket().open();
@@ -2365,7 +2365,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
         await expect(q.applied()).rejects.toMatchObject({
           kind: 'no-answer',
           code: 'disconnected',
-          operation: { session: '1', seq: 1 },
+          operation: { run_id: '1', seq: 1 },
         });
         client.close();
       }
@@ -2453,7 +2453,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
           throw err;
         },
         clock: undefined,
-        getState: () => ({ ...NO_VARIABLES, session: '1', status: 'ready' }),
+        getState: () => ({ ...NO_VARIABLES, run_id: '1', status: 'ready' }),
         getOperations: () => ops,
         getInstanceId: () => 'inst-1',
         getEpoch: () => 1,
@@ -2466,18 +2466,18 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       // Link epoch advances to L'=2 and W arrives on L' before late HTTP 200 from L=1 returns
       linkEpoch = 2;
       ops.push({
-        session: '1',
+        run_id: '1',
         seq: 11,
         state: 'applied',
         done: true,
         peers: {
           Engine: {
             state: 'applied',
-            appliedAtMs: 10,
+            applied_at_ms: 10,
             late: false,
             reason: null,
-            appliedWrites: 1,
-            failedWrite: null,
+            applied_writes: 1,
+            failed_write: null,
           },
         },
       });
@@ -2487,7 +2487,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       expect(err).toMatchObject({
         kind: 'no-answer',
         code: 'disconnected',
-        operation: { session: '1', seq: 11 },
+        operation: { run_id: '1', seq: 11 },
       });
       tracker.dispose();
     });
@@ -2534,7 +2534,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       expect(await p504).toMatchObject({
         kind: 'no-answer',
         code: 'write-timeout',
-        operation: { session: '1', seq: 42, state: 'sent', done: false, peers: {} },
+        operation: { run_id: '1', seq: 42, state: 'sent', done: false, peers: {} },
       });
 
       // 2. 409 with object detail.operation missing session/run_id -> filled from request run_id '1'
@@ -2565,10 +2565,10 @@ describe('four-stage write contract and virtual-time watchdog', () => {
         kind: 'no-answer',
         code: 'write-rejected',
         operation: {
-          session: '1',
+          run_id: '1',
           seq: 43,
           state: 'rejected',
-          peers: { Engine: { state: 'rejected', appliedWrites: 1, failedWrite: 1 } },
+          peers: { Engine: { state: 'rejected', applied_writes: 1, failed_write: 1 } },
         },
       });
 
@@ -2593,7 +2593,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       http.expectOne('api/write').flush({ run_id: '2', operation: 77 });
       expect(await pSwitch).toMatchObject({
         kind: 'no-answer',
-        operation: { session: '2', seq: 77, state: 'unknown', done: false, peers: {} },
+        operation: { run_id: '2', seq: 77, state: 'unknown', done: false, peers: {} },
       });
 
       // 5. client.close() preserves kind: 'closed' (not 'disconnected') AND known operation seq: 88
@@ -2604,7 +2604,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       client.close();
       expect(await appClose).toMatchObject({
         kind: 'closed',
-        operation: { session: '1', seq: 88 },
+        operation: { run_id: '1', seq: 88 },
       });
     });
 

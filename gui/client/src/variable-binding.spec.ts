@@ -102,6 +102,7 @@ describe('client.variables.bind', () => {
     front = createFront({
       baseUrl: 'http://127.0.0.1:8765/',
       token: 'secret',
+      autoConnect: false,
       socket: fake.factory,
       http: http.transport,
       onError: (error) => {
@@ -659,7 +660,10 @@ describe('client.variables.bind', () => {
     request.flush({ run_id: '1', operation: 4 });
     await vi.advanceTimersByTimeAsync(0);
     expect(requests()).toEqual([]);
-    expect(enabled.state.get().writeStatus).toEqual({ kind: 'dropped', message: DROPPED_MESSAGE });
+    expect(enabled.state.get().writeStatus).toMatchObject({
+      kind: 'dropped',
+      message: DROPPED_MESSAGE,
+    });
     expect(DROPPED_MESSAGE).toContain('the launcher does not take writes now');
     enabled.close();
   });
@@ -987,7 +991,7 @@ describe('client.variables.bind', () => {
     it('updates VariablesFeed before notifying ready so immediate post-reconnect writes target the new run', async () => {
       const demand = client.variables.bind(ref('engine.demand'));
       await deliver(hello('ready', 1), synced(1), values(100, false, { 'engine.demand': 10 }));
-      expect(client.variables.state.get().session).toBe('1');
+      expect(client.variables.state.get().run_id).toBe('1');
 
       socket().fail();
       await vi.advanceTimersByTimeAsync(500);
@@ -1016,7 +1020,7 @@ describe('client.variables.bind', () => {
         if (!isReady) return;
         observedOnReady.push({
           sessionId: client.session.session.get()?.id ?? null,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           block: demand.state.get().block,
         });
         // Immediate write inside the ready notification must target run 2, not stale run 1
@@ -1026,7 +1030,7 @@ describe('client.variables.bind', () => {
         if (status.link !== 'online') return;
         observedOnOnline.push({
           run: status.run,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
         });
       });
 
@@ -1178,7 +1182,7 @@ describe('client.variables.bind', () => {
         readyTransitions.push({
           ready: isReady,
           sessionId: client.session.session.get()?.id ?? null,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
         });
       });
 
@@ -1220,7 +1224,7 @@ describe('client.variables.bind', () => {
         const view = fvar.get();
         seenOnReadyFalse.push({
           sessionId: client.session.session.get()?.id ?? null,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           varStatus: client.variables.state.get().status,
           watchValue: watch.value(ref('engine.demand'))?.value ?? null,
           historyLen: watch.history(ref('engine.demand')).length,
@@ -1242,7 +1246,7 @@ describe('client.variables.bind', () => {
         if (client.session.session.get()?.id !== '2') return;
         seenOnStatus.push({
           link: st.link,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           frontValue: fvar.get().value,
         });
       });
@@ -1306,7 +1310,7 @@ describe('client.variables.bind', () => {
         observedUnsynced.push({
           ready: isReady,
           sessionId: client.session.session.get()?.id ?? null,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           watchValue: watch.value(ref('engine.demand'))?.value ?? null,
           frontValue: view.value,
           frontUnit: view.unit,
@@ -1355,7 +1359,7 @@ describe('client.variables.bind', () => {
         if (isReady) return;
         seenNull.push({
           sessionId: client.session.session.get()?.id ?? null,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           frontValue: fvar.get().value,
         });
         writeDuringNull = client.variables
@@ -1386,7 +1390,7 @@ describe('client.variables.bind', () => {
         code: 'not-running',
       });
       expect(http.requests).toHaveLength(0);
-      expect(client.variables.state.get()).toMatchObject({ session: null, status: 'off' });
+      expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'off' });
 
       stopFront();
       watch.close();
@@ -1405,7 +1409,7 @@ describe('client.variables.bind', () => {
       demand.write(30);
       http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
       await deliver(operation(1, 'applied', true));
-      expect(demand.state.get().writeStatus).toEqual({ kind: 'applied', atMs: 200 });
+      expect(demand.state.get().writeStatus).toMatchObject({ kind: 'applied', at_ms: 200 });
 
       // Start an unsettled write on instance 'x' run '1'
       const pendingOld = client.variables
@@ -1481,7 +1485,7 @@ describe('client.variables.bind', () => {
         synced(2),
       );
 
-      await expect(writeOn1).resolves.toMatchObject({ session: '1', seq: 5, state: 'applied' });
+      await expect(writeOn1).resolves.toMatchObject({ run_id: '1', seq: 5, state: 'applied' });
       // Never emitted a spurious stale Run 1 value or exposed Run 1 value alongside Run 2
       expect(seenViews.some((e) => e.value === 25)).toBe(false);
       expect(socket().sent.slice(sentBefore)).toContainEqual(
@@ -1502,7 +1506,7 @@ describe('client.variables.bind', () => {
         if (isReady) return;
         seenMultiHopReady.push({
           sessionId: client.session.session.get()?.id ?? null,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           frontValue: fvar.get().value,
         });
       });
@@ -1813,7 +1817,7 @@ describe('client.variables.bind', () => {
         synced(1),
         values(100, true, { 'engine.demand': 25 }),
       );
-      expect(client.variables.state.get()).toMatchObject({ session: '1', status: 'unknown' });
+      expect(client.variables.state.get()).toMatchObject({ run_id: '1', status: 'unknown' });
       expect(watch.value(ref('engine.demand'))?.value).toBe(25);
 
       const pendingOld = client.variables
@@ -1899,7 +1903,7 @@ describe('client.variables.bind', () => {
         const v = fvar.get();
         seenOnStatus.push({
           statusRun: st.run,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           value: v.value,
           canWrite: v.can_write,
           block: v.block,
@@ -1917,7 +1921,7 @@ describe('client.variables.bind', () => {
         if (s?.id !== '2') return;
         seenOnSessionSwitch.push({
           ready: client.session.ready.get(),
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           value: fvar.get().value,
           canWrite: fvar.get().can_write,
           block: demand.state.get().block,
@@ -2002,7 +2006,7 @@ describe('client.variables.bind', () => {
         const sessId = client.session.session.get()?.id ?? null;
         seenMultiHop.push({
           sessionId: sessId,
-          varSession: client.variables.state.get().session,
+          varSession: client.variables.state.get().run_id,
           canWrite: v.can_write,
         });
         if (sessId === '3' && v.can_write) void fvar.write(99);
@@ -2049,7 +2053,7 @@ describe('client.variables.bind', () => {
       await expect(writeOn3).resolves.toMatchObject({
         code: 'disconnected',
         outcome: 'unknown',
-        operation: { session: '3', seq: 7 },
+        operation: { run_id: '3', seq: 7 },
       });
       await vi.advanceTimersByTimeAsync(550);
       socket().open();
@@ -2088,7 +2092,7 @@ describe('client.variables.bind', () => {
         { type: 'variables', run_id: '4', variables: variables('ready') },
       );
 
-      expect(client.variables.state.get().session).toBe('4');
+      expect(client.variables.state.get().run_id).toBe('4');
       stopSub();
     });
 
@@ -2161,10 +2165,10 @@ describe('client.variables.bind', () => {
 
     // Leaves in-flight sending/pending untouched when reject() then clearInvalid() runs
     first.write(40);
-    expect(first.state.get().writeStatus).toEqual({ kind: 'sending' });
+    expect(first.state.get().writeStatus).toEqual({ kind: 'sending', value: 40 });
     expect(first.state.get().pending).toBe(40);
     first.clearInvalid();
-    expect(first.state.get().writeStatus).toEqual({ kind: 'sending' });
+    expect(first.state.get().writeStatus).toEqual({ kind: 'sending', value: 40 });
     first.reject('bad draft');
     expect(first.state.get().writeStatus).toEqual({ kind: 'invalid', message: 'bad draft' });
     expect(first.state.get().pending).toBe(40);
@@ -2369,12 +2373,10 @@ describe('client.variables.bind', () => {
       code: 'step-in-progress',
       outcome: 'refused',
     });
-    await expect(front.enqueueVariables({ Engine: { 'engine.offset': 12 } })).rejects.toMatchObject(
-      {
-        code: 'step-in-progress',
-        outcome: 'refused',
-      },
-    );
+    await expect(front.enqueueVariables({ 'Engine.engine.offset': 12 })).rejects.toMatchObject({
+      code: 'step-in-progress',
+      outcome: 'refused',
+    });
     http.expectNone('api/write');
 
     // 4) Wrong token cannot end compound step; exact token releases with zero post-step auto-pump
@@ -2403,7 +2405,7 @@ describe('client.variables.bind', () => {
     // W2 multi-key queued on { engine.demand, engine.offset }, plus pendingLatest on engine.offset
     let w2Rejected = false;
     const p2 = front
-      .enqueueVariables({ Engine: { 'engine.demand': 2, 'engine.offset': 2 } })
+      .enqueueVariables({ 'Engine.engine.demand': 2, 'Engine.engine.offset': 2 })
       .catch((e: unknown) => {
         w2Rejected = true;
         return e;
@@ -2483,7 +2485,7 @@ describe('client.variables.bind', () => {
       }
     });
     const pHttpErr = front
-      .enqueueVariables({ Engine: { 'engine.demand': 1, 'engine.offset': 2 } })
+      .enqueueVariables({ 'Engine.engine.demand': 1, 'Engine.engine.offset': 2 })
       .catch((e: unknown) => e);
     http
       .expectOne('api/write')
@@ -2514,7 +2516,7 @@ describe('client.variables.bind', () => {
     });
     const pRollback = front
       .enqueueVariables(
-        { Engine: { 'engine.demand': 3, 'engine.offset': 4 } },
+        { 'Engine.engine.demand': 3, 'Engine.engine.offset': 4 },
         { signal: ac.signal },
       )
       .catch((e: unknown) => e);
@@ -2651,7 +2653,7 @@ describe('client.variables.bind', () => {
     });
     const pReentry = front
       .enqueueVariables(
-        { Engine: { 'engine.demand': 30, 'engine.offset': 40 } },
+        { 'Engine.engine.demand': 30, 'Engine.engine.offset': 40 },
         { signal: acReentry.signal },
       )
       .catch((e: unknown) => e);
@@ -2676,7 +2678,7 @@ describe('client.variables.bind', () => {
       .catch((e: unknown) => e);
     const req1 = http.expectOne('api/write');
     const pWait = front
-      .enqueueVariables({ Engine: { 'engine.demand': 15, 'engine.offset': 15 } })
+      .enqueueVariables({ 'Engine.engine.demand': 15, 'Engine.engine.offset': 15 })
       .catch((e: unknown) => e);
     bindDemand.write(99);
     bindOffset.write(77);
@@ -2726,7 +2728,7 @@ describe('client.variables.bind', () => {
 
     const pSup = front
       .enqueueVariables(
-        { Engine: { 'engine.demand': 20, 'engine.offset': 30 } },
+        { 'Engine.engine.demand': 20, 'Engine.engine.offset': 30 },
         { signal: ac.signal },
       )
       .catch((e: unknown) => e);
