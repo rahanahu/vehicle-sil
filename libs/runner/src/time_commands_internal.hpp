@@ -29,6 +29,7 @@ namespace vehicle_sil::runner::detail {
 struct DynamicStateSnapshot
 {
     bool detached = false;
+    bool stop_requested = false;
     bool holding = false;
     std::string end{};
     std::int64_t step_ms = 1;
@@ -37,6 +38,8 @@ struct DynamicStateSnapshot
 
 struct TimeCommandsAccess
 {
+    /// Associates the enclosing RunControls' StopRequests (must outlive TimeCommands; read lock-free).
+    static void set_stops(TimeCommands& commands, const StopRequests& stops);
     static void attach(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,
                        std::optional<double> speed);
     /// Reads `controller.time_state()` once under TimeCommands' mutex and passes both that snapshot

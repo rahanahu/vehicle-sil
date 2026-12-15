@@ -1483,12 +1483,17 @@ TEST_CASE(time_commands_note_the_first_that_changed_how_the_time_goes)
     SimulationController controller(options);
     const auto command = [](const std::string& line) { return *parse_command(line); };
     // Starting paused, a resume, a speed of 1, a stop and a refused command change nothing.
+    {
+        TimeCommands stopped(true);
+        stopped.set_time_lock({});
+        CHECK(stopped.apply(command(R"({"command":"stop"})"), "stdin").accepted);
+        CHECK(!stopped.first_time_change());
+    }
     TimeCommands commands(true);
     commands.set_time_lock({});
     CHECK(commands.apply(command(R"({"command":"resume"})"), "stdin").accepted);
     CHECK(commands.apply(command(R"({"command":"speed","value":1})"), "stdin").accepted);
     CHECK(!commands.apply(command(R"({"command":"step","ms":10})"), "stdin").accepted);
-    CHECK(commands.apply(command(R"({"command":"stop"})"), "stdin").accepted);
     vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
     CHECK(!commands.apply(command(R"({"command":"step","ms":10})"), "stdin").accepted); // not paused
     CHECK(!commands.first_time_change());
