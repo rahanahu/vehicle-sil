@@ -33,6 +33,7 @@ from vehicle_sil_gui.contracts import TimeCommandAck, TimeCommandDecision
 from vehicle_sil_gui.launcher import Launcher
 from vehicle_sil_gui.server import GuiServer, Options
 from vehicle_sil_gui.source import ListSample, PeerInfo, SnapshotInfo, TimeInfo
+from vehicle_sil_gui.step_coordinator import MAX_SAFE_WIRE_ID, _COMMAND_ID_BASE
 
 MS = 1_000_000
 
@@ -887,6 +888,262 @@ def test_probe8_legacy_client_coexistence(tmp_path: Path) -> None:
             assert new_body["decision"]["accepted"] is True and new_body["decision"]["id"] == wid_new
             assert app.server.runs.time_waiters.pending_count() == 0
             await fake_run.finish()
+
+    asyncio.run(main())
+
+
+def test_old_owner_release_does_not_evict_newer_waiter(tmp_path: Path) -> None:
+    """Command ID reuse safety (2): stale `discard`/`cancel_unsent` for an old waiter never evicts a newer waiter."""
+    root = _write_simple_config(tmp_path)
+
+    async def main() -> None:
+        async with in_process_gui(root) as app:
+            waiters = app.server.runs.time_waiters
+            rid = "run-old-owner"
+            wid = waiters.allocate_id(rid)
+
+            old_waiter = waiters.register(rid, wid, "step", advancing=True)
+            waiters.discard(rid, wid, old_waiter)
+            assert waiters.pending_count(rid) == 0
+
+            # A newer waiter now occupies `(rid, wid)`.
+            new_waiter = waiters.register(rid, wid, "step", advancing=True)
+            assert waiters.pending_count(rid) == 1
+
+            # Late cleanup for `old_waiter` MUST be a no-op for `new_waiter` and its advancing flag.
+            waiters.discard(rid, wid, old_waiter)
+            waiters.cancel_unsent(rid, wid, old_waiter)
+            assert waiters.pending_count(rid) == 1
+            assert waiters.is_in_flight(rid, wid) is True
+            assert not new_waiter.future.done()
+
+            accepted_advances = 0
+
+            def _on_advance() -> None:
+                nonlocal accepted_advances
+                accepted_advances += 1
+
+            ev = {
+                "event": "command",
+                "source": "stdin",
+                "command": "step",
+                "id": wid,
+                "accepted": True,
+                "ms": 10,
+                "at_ms": 10,
+                "time_epoch": 2,
+            }
+            waiters.on_launcher_event(rid, ev, on_accept_advancing=_on_advance)
+            assert new_waiter.future.done()
+            assert new_waiter.future.result() == ("command", ev)
+            assert accepted_advances == 1
+            assert waiters.pending_count(rid) == 0
+            assert waiters.is_in_flight(rid, wid) is False
+
+    asyncio.run(main())
+
+
+def test_same_id_after_cancel_never_misattributes_delayed_event(tmp_path: Path) -> None:
+    """Command ID reuse safety (3): Tab 1 (`id: 1, wait: true`) cancels -> Tab 2 (`id: 1, wait: true`) ignores Tab 1's delayed event."""
+    root = _write_simple_config(tmp_path)
+
+    async def main() -> None:
+        async with in_process_gui(root) as app:
+            st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
+            assert st == 200
+            rid, inst = run_body["run_id"], app.server.instance
+            target = {"run_id": rid, "instance": inst}
+            fake_run = app.runtime.runs[0]
+            _emit_state(fake_run, rev=1, paused=True, paused_at_ms=0, time_epoch=1)
+
+            # Tab 1 sends `id: 1, wait: true`, then disconnects/cancels before Runner answers.
+            tab1_session = aiohttp.ClientSession()
+            tab1_client = Client(app.client.gui, tab1_session)
+            try:
+                tab1_task = asyncio.create_task(
+                    tab1_client.post(
+                        "api/time",
+                        {"command": "step", "ms": 20, "id": 1, "wait": True, "wait_timeout_ms": 10000, **target},
+                    )
+                )
+                assert await _wait_cond(lambda: len(fake_run.time_commands) == 1)
+                wid_tab1 = fake_run.time_commands[0]["id"]
+                assert wid_tab1 != 1
+                tab1_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await tab1_task
+                await tab1_session.close()
+                assert await _wait_cond(lambda: app.server.runs.time_waiters.pending_count(rid) == 0)
+            finally:
+                if not tab1_session.closed:
+                    await tab1_session.close()
+
+            # Tab 2 sends the exact same `id: 1, wait: true` -> receives a strictly distinct wire_id.
+            tab2_task = asyncio.create_task(
+                app.client.post(
+                    "api/time",
+                    {"command": "step", "ms": 20, "id": 1, "wait": True, "wait_timeout_ms": 10000, **target},
+                )
+            )
+            assert await _wait_cond(lambda: len(fake_run.time_commands) == 2)
+            wid_tab2 = fake_run.time_commands[1]["id"]
+            assert wid_tab2 != wid_tab1 and wid_tab2 != 1
+
+            # Delayed Runner `command` event for Tab 1's `wid_tab1` arrives -> MUST NOT settle Tab 2!
+            _emit_command(fake_run, command="step", cmd_id=wid_tab1, accepted=True, ms=20, at_ms=20, time_epoch=2)
+            await asyncio.sleep(0)
+            assert not tab2_task.done()
+            assert app.server.runs.time_waiters.pending_count(rid) == 1
+
+            # Runner's event for Tab 2's own `wid_tab2` arrives -> settles Tab 2 cleanly.
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=wid_tab2,
+                accepted=False,
+                reason="not-paused",
+                message="moving",
+                time_epoch=2,
+            )
+            st2, body2 = await tab2_task
+            assert st2 == 200
+            TimeCommandAck.model_validate(body2)
+            assert body2["command"]["id"] == 1
+            assert body2["decision"]["id"] == wid_tab2
+            assert body2["decision"]["accepted"] is False
+            assert body2["decision"]["reason"] == "not-paused"
+            assert app.server.runs.time_waiters.pending_count() == 0
+            await fake_run.finish()
+
+    asyncio.run(main())
+
+
+def test_legacy_wait_false_explicit_id_collision_guard(tmp_path: Path) -> None:
+    """Legacy `wait: false` passing an in-flight server wire ID is rejected pre-send (`mutated: false`, 0 stdin writes)."""
+    root = _write_simple_config(tmp_path)
+
+    async def main() -> None:
+        src = _SettledPausedSource()
+        async with in_process_gui(root, variables=True, source=lambda _a, _t: src) as app:
+            st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
+            assert st == 200
+            rid, inst = run_body["run_id"], app.server.instance
+            target = {"run_id": rid, "instance": inst}
+            fake_run = app.runtime.runs[0]
+            fake_run.emit("control_server", address="127.0.0.1:12345")
+            _emit_state(fake_run, rev=1, paused=True, paused_at_ms=0, holding=True, time_epoch=1)
+
+            coord = app.server.runs.step_coord
+            future_caller_id = coord._command_seq + 50
+
+            # 1. Active `wait: true` waiter: passing `future_caller_id` must NOT pollute `_external_command_ids`.
+            wait_task = asyncio.create_task(
+                app.client.post(
+                    "api/time",
+                    {"command": "speed", "value": 2, "id": future_caller_id, "wait": True, **target},
+                )
+            )
+            assert await _wait_cond(lambda: len(fake_run.time_commands) == 1)
+            wid_wait = fake_run.time_commands[0]["id"]
+            assert future_caller_id not in coord._external_command_ids.get(rid, set())
+
+            # Legacy `wait: false` passing `id: wid_wait` is rejected pre-send (0 stdin writes, mutated=False).
+            col_st, col_err = await app.client.post(
+                "api/time", {"command": "speed", "value": 3, "id": wid_wait, **target}
+            )
+            assert col_st == 400 and col_err["error"]["code"] == "invalid-field", (col_st, col_err)
+            assert col_err["error"]["detail"]["mutated"] is False
+            assert col_err["error"]["detail"]["id"] == wid_wait
+            assert col_err["error"]["detail"]["reason"] == "id-in-flight"
+            assert len(fake_run.time_commands) == 1
+            assert not wait_task.done()
+            assert app.server.runs.time_waiters.pending_count(rid) == 1
+
+            # In-flight `wait: true` waiter resolves cleanly.
+            _emit_command(fake_run, command="speed", cmd_id=wid_wait, accepted=True, time_epoch=1)
+            w_st, w_body = await wait_task
+            assert w_st == 200 and w_body["decision"]["id"] == wid_wait and w_body["decision"]["accepted"] is True
+
+            # 2. Timed-out `wait: true` advancing command still tracked in `_advancing_wire_ids` -> still guarded!
+            to_st, to_err = await app.client.post(
+                "api/time", {"command": "step", "ms": 10, "wait": True, "wait_timeout_ms": 40, **target}
+            )
+            assert to_st == 504 and to_err["error"]["code"] == "command-timeout"
+            wid_to = to_err["error"]["detail"]["id"]
+            assert len(fake_run.time_commands) == 2
+
+            adv_col_st, adv_col_err = await app.client.post(
+                "api/time", {"command": "speed", "value": 4, "id": wid_to, **target}
+            )
+            assert adv_col_st == 400 and adv_col_err["error"]["code"] == "invalid-field", (adv_col_st, adv_col_err)
+            assert adv_col_err["error"]["detail"]["mutated"] is False
+            assert len(fake_run.time_commands) == 2
+            # Release the late advancing wire ID cleanly.
+            _emit_command(fake_run, command="step", cmd_id=wid_to, accepted=False, reason="epoch-mismatch", time_epoch=1)
+            assert app.server.runs.time_waiters.is_in_flight(rid, wid_to) is False
+
+            # 3. Active `StepCoordinator` command ID -> legacy `wait: false` `pause` with that ID is rejected pre-send
+            #    and does NOT set `pause_requested` on the active step.
+            step_task = asyncio.create_task(
+                app.client.post(f"api/runs/{rid}/step-and-read", {"instance": inst, "step_ms": 20})
+            )
+            assert await _wait_cond(lambda: len(fake_run.time_commands) == 3)
+            step_cmd_id = fake_run.time_commands[2]["id"]
+            assert coord.is_command_id_in_flight(rid, step_cmd_id) is True
+
+            p_col_st, p_col_err = await app.client.post(
+                "api/time", {"command": "pause", "id": step_cmd_id, **target}
+            )
+            assert p_col_st == 400 and p_col_err["error"]["code"] == "invalid-field", (p_col_st, p_col_err)
+            assert p_col_err["error"]["detail"]["mutated"] is False
+            assert len(fake_run.time_commands) == 3
+            assert coord.active_step is not None and coord.active_step.pause_requested is False
+
+            _emit_command(fake_run, command="step", cmd_id=step_cmd_id, accepted=True, ms=20, at_ms=20, time_epoch=2)
+            src.time = TimeInfo(now_ns=20 * MS, paused=True, running=True, ended=False, holding=False, time_epoch=2)
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=20, holding=False, time_epoch=2)
+            sr_st, sr_body = await step_task
+            assert sr_st == 200 and sr_body["status"] == "ok"
+            await fake_run.finish()
+
+    asyncio.run(main())
+
+
+def test_allocate_command_id_safe_integer_cap_and_wraparound(tmp_path: Path) -> None:
+    """Server-allocated wire IDs stay <= JS MAX_SAFE_INTEGER ((1<<53)-1), wrap cleanly, and skip in-flight waiters."""
+    root = _write_simple_config(tmp_path)
+
+    async def main() -> None:
+        async with in_process_gui(root) as app:
+            coord = app.server.runs.step_coord
+            waiters = app.server.runs.time_waiters
+            rid = "run-safe-cap"
+
+            assert MAX_SAFE_WIRE_ID == (1 << 53) - 1 == 9_007_199_254_740_991
+
+            # Starting at MAX_SAFE_WIRE_ID - 1: first emits MAX_SAFE_WIRE_ID, next wraps to _COMMAND_ID_BASE + 1 (never 1 << 53).
+            coord._command_seq = MAX_SAFE_WIRE_ID - 1
+            id_at_cap = coord.allocate_command_id(rid)
+            assert id_at_cap == MAX_SAFE_WIRE_ID
+            assert id_at_cap < (1 << 53)
+
+            id_wrapped = coord.allocate_command_id(rid)
+            assert id_wrapped == _COMMAND_ID_BASE + 1
+            assert id_wrapped != (1 << 53)
+
+            # When `_COMMAND_ID_BASE + 1` is in-flight in `time_waiters`, `StepCoordinator._next_command_id()` skips it!
+            in_flight_w = waiters.register(rid, _COMMAND_ID_BASE + 1, "pause", advancing=False)
+            try:
+                coord._command_seq = MAX_SAFE_WIRE_ID
+                id_step = coord._next_command_id(rid)
+                assert id_step == _COMMAND_ID_BASE + 2
+                assert id_step != (1 << 53)
+            finally:
+                waiters.discard(rid, _COMMAND_ID_BASE + 1, in_flight_w)
+
+            # External IDs above MAX_SAFE_WIRE_ID (e.g. legacy 1 << 53) are not uselessly stored.
+            coord.note_external_command_id(rid, 1 << 53)
+            assert (1 << 53) not in coord._external_command_ids.get(rid, set())
 
     asyncio.run(main())
 

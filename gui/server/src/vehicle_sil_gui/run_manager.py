@@ -183,6 +183,7 @@ class RunManager:
         self._normal_writes_in_flight: dict[str, int] = {}
         self.step_coord = StepCoordinator(self)
         self.time_waiters = TimeCommandWaiters(self.step_coord)
+        self.step_coord.bind_in_flight_check(self.time_waiters.is_in_flight)
         self.current: Run | None = None  # the last run started (the one the screens see)
         self._runs: set[Run] = set()  # every launcher not yet followed to its end
         self._starting = False
@@ -1384,13 +1385,22 @@ class RunManager:
         run_id = run.session.id
         if command["command"] in ("step", "run_until", "resume"):
             self.step_coord.reject_if_active(command["command"], run_id=run_id)
-        elif command["command"] == "pause":
-            self.step_coord.on_pause_requested(run_id)
-        cmd_id = command.get("id")
-        if type(cmd_id) is int:
-            self.step_coord.note_external_command_id(run_id, cmd_id)
         gone = Refused(409, "not-running", "the launcher's input is closed (it is ending): the command was not sent")
         if not wait:
+            cmd_id = command.get("id")
+            if type(cmd_id) is int:
+                if self.time_waiters.is_in_flight(run_id, cmd_id) or self.step_coord.is_command_id_in_flight(
+                    run_id, cmd_id
+                ):
+                    raise Refused(
+                        400,
+                        "invalid-field",
+                        f"command id {cmd_id} collides with an in-flight server time command",
+                        {"mutated": False, "id": cmd_id, "command": command["command"], "reason": "id-in-flight"},
+                    )
+                self.step_coord.note_external_command_id(run_id, cmd_id)
+            if command["command"] == "pause":
+                self.step_coord.on_pause_requested(run_id)
             if not run.handle.send_time(command):  # written before any await: in the order the requests came
                 raise gone
             if command["command"] in ADVANCING_TIME_COMMANDS:
@@ -1404,6 +1414,8 @@ class RunManager:
                 )
             return {"run_id": run_id, "command": command}
 
+        if command["command"] == "pause":
+            self.step_coord.on_pause_requested(run_id)
         wire_id = self.time_waiters.allocate_id(run_id)
         wire_command = {**command, "id": wire_id}
         advancing = command["command"] in ADVANCING_TIME_COMMANDS

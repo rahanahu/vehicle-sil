@@ -115,6 +115,8 @@ class TimeCommandWaiters:
 
     def cancel_unsent(self, run_id: str, wire_id: int, waiter: TimeWaiter) -> None:
         """Cleans up a waiter when `send_time()` failed before writing anything to launcher stdin."""
+        if self._waiters.get((run_id, wire_id)) is not waiter:
+            return
         self.discard(run_id, wire_id, waiter)
         adv = self._advancing_wire_ids.get(run_id)
         if adv is not None:
