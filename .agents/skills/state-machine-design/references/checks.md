@@ -18,9 +18,19 @@ From the repository root run the following with Python 3.11 or later. On Windows
 python3 -B .agents/skills/state-machine-design/scripts/statecheck.py
 ```
 
-The built-in check must detect a deliberately forgotten press. To use the helper from a scratch file, put the helper directory on the import path in that experiment. A machine is an initial state, a pure total transition and an observation. A transition returns the next state and an ordered output. Use immutable, hashable values, a finite input tuple in stable order and explicit behavior for refused inputs.
+The built-in check must detect a deliberately forgotten press. A machine has an initial state, a pure total transition and a pure observation. Each transition returns the next state and an ordered output. Use a finite tuple of distinct inputs in stable order and model refusals explicitly.
+
+**Choose model values before comparing.** States, inputs, outputs and observations must be immutable and hashable. Python equality must be a stable equivalence relation that matches the intended distinctions. Equal values must have equal hashes, and equal states under equal inputs must give equal observations, outputs and successors. The helper relies on these assumptions without checking them.
+
+- Python treats `False` and `0` as the same key. If their meanings differ, use tagged values such as `("flag", False)` and `("count", 0)`. Otherwise the search can skip a distinct successor.
+- A floating-point NaN is unequal to itself. Map missing readings to a stable label such as `("missing",)` before constructing states or comparing observations. Tag distinct missing reasons separately if observable.
+
+Run this example from the repository root, even when the example file lives in a temporary directory.
 
 ```python
+import sys
+
+sys.path.insert(0, ".agents/skills/state-machine-design/scripts")
 from statecheck import classes, compare
 
 def step(n, event):

@@ -1,7 +1,10 @@
 """Small finite-machine checks for developer experiments, Python 3.11+.
 
 A pure total step(state, input) returns (successor, ordered_output).
-Use immutable, hashable states and labels. Include rejected inputs explicitly.
+Use pure observations and immutable, hashable model values. Python equality
+must be a stable equivalence relation respected by transitions and observations.
+Normalize NaNs and tag distinct meanings such as False and 0 before use.
+These preconditions are unchecked. Include rejected inputs explicitly.
 All results are relative to the supplied alphabet, transitions and observations.
 """
 from collections import deque
