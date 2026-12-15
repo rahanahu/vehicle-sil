@@ -17,7 +17,12 @@ import type {
 import { ActionError } from './front-types';
 import type { Snapshot } from './front-compose';
 import type { StopCapture } from './run';
-import { readSessionSyncedTarget, sameRunTarget, type RunTarget } from './session';
+import {
+  readSessionSyncedPin,
+  sameOptionalRunTarget,
+  sameRunTarget,
+  type RunTarget,
+} from './session';
 import { isRunActive } from './session-state';
 import { linkOf, linkProblem, runOf } from './front-compose';
 import {
@@ -69,6 +74,12 @@ export interface ActionSources {
   stamp(): number;
   /** Optional observer called when a non-text `check()` resolves. */
   onCheck?(result: CheckResult, file: string | null): void;
+}
+
+/** Discriminated target-pin result returned by `FrontActions.waitForSync`. */
+export interface WaitSyncResult {
+  readonly pinned: boolean;
+  readonly target: RunTarget | null;
 }
 
 /** Server 503 error codes guaranteed to be pre-send refusals (zero side effects). */
@@ -1003,7 +1014,7 @@ export class FrontActions {
     signal?: AbortSignalLike,
     timeoutMs?: number,
     entryTarget: RunTarget | null = this.snapshotTarget(),
-  ): Promise<RunTarget | null> {
+  ): Promise<WaitSyncResult> {
     if (this.disposed) {
       return Promise.reject(
         new ActionError('closed', `the client was closed before ${opLabel} was sent`, 'refused'),
@@ -1015,10 +1026,17 @@ export class FrontActions {
       );
     }
     const isDone = () => linkOf(this.src.snapshot()) !== 'connecting' || (extraDone?.() ?? false);
-    if (isDone()) return Promise.resolve(entryTarget ?? this.snapshotTarget());
+    if (isDone()) {
+      const pin = readSessionSyncedPin(this.src.low.session);
+      const link = linkOf(this.src.snapshot());
+      return Promise.resolve({
+        pinned: entryTarget !== null || link === 'online' || pin.synced,
+        target: entryTarget ?? this.snapshotTarget(),
+      });
+    }
 
     const budgetMs = timeoutMs ?? this.src.answerTimeoutMs;
-    return new Promise<RunTarget | null>((resolve, reject) => {
+    return new Promise<WaitSyncResult>((resolve, reject) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined = undefined;
       const unsubscribes: (() => void)[] = [];
@@ -1058,18 +1076,18 @@ export class FrontActions {
       const finishReady = () => {
         const link = linkOf(this.src.snapshot());
         const currentTarget = this.snapshotTarget();
-        const syncedTargetRaw = readSessionSyncedTarget(this.src.low.session);
-        const syncedTarget = syncedTargetRaw
-          ? { instance: syncedTargetRaw.instance, run_id: syncedTargetRaw.run_id }
+        const pin = readSessionSyncedPin(this.src.low.session);
+        const syncedTarget = pin.target
+          ? { instance: pin.target.instance, run_id: pin.target.run_id }
           : null;
+        const syncedNow = link === 'online' || pin.synced;
         if (
           link !== 'rejected' &&
           link !== 'incompatible' &&
-          ((entryTarget !== null && !sameRunTarget(entryTarget, currentTarget)) ||
+          ((entryTarget !== null && !sameOptionalRunTarget(entryTarget, currentTarget)) ||
             (entryTarget === null &&
-              link === 'online' &&
-              (syncedTarget !== null || currentTarget !== null) &&
-              !sameRunTarget(syncedTarget, currentTarget)))
+              syncedNow &&
+              !sameOptionalRunTarget(syncedTarget, currentTarget)))
         ) {
           const err = new ActionError(
             'session-changed',
@@ -1079,7 +1097,10 @@ export class FrontActions {
           reject(recordOnFailure ? this.record(err) : err);
           return;
         }
-        resolve(entryTarget ?? syncedTarget);
+        resolve({
+          pinned: entryTarget !== null || syncedNow,
+          target: entryTarget ?? (syncedNow ? syncedTarget : null),
+        });
       };
       const check = () => {
         if (this.disposed) {
@@ -1294,7 +1315,7 @@ export class FrontActions {
         undefined,
         entryTarget,
       ).then(
-        (syncedTarget) => {
+        (sync) => {
           if (this.syncingStop?.promise === pending) this.syncingStop = null;
           if (this.disposed) {
             return Promise.reject(
@@ -1318,7 +1339,18 @@ export class FrontActions {
               ),
             );
           }
-          return this.stopReady(explicitTarget ?? entryTarget ?? syncedTarget ?? undefined);
+          const pinnedTarget = explicitTarget ?? sync.target;
+          if (
+            !explicitTarget &&
+            sync.pinned &&
+            pinnedTarget === null &&
+            this.snapshotTarget() !== null
+          ) {
+            return this.fail(
+              new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
+            );
+          }
+          return this.stopReady(pinnedTarget ?? undefined);
         },
         (error: unknown) => {
           if (this.syncingStop?.promise === pending) this.syncingStop = null;
@@ -1397,7 +1429,7 @@ export class FrontActions {
         undefined,
         entryTarget,
       ).then(
-        (syncedTarget) => {
+        (sync) => {
           if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
           if (this.disposed) {
             return Promise.reject(
@@ -1425,7 +1457,18 @@ export class FrontActions {
               ),
             );
           }
-          return this.forceStopReady(explicitTarget ?? entryTarget ?? syncedTarget ?? undefined);
+          const pinnedTarget = explicitTarget ?? sync.target;
+          if (
+            !explicitTarget &&
+            sync.pinned &&
+            pinnedTarget === null &&
+            this.snapshotTarget() !== null
+          ) {
+            return this.fail(
+              new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
+            );
+          }
+          return this.forceStopReady(pinnedTarget ?? undefined);
         },
         (error: unknown) => {
           if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
@@ -1653,21 +1696,27 @@ export class FrontActions {
     // while waiting for sync never retargets this operation to another Run.
     const entryTarget = this.snapshotTarget();
     const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
+    const currentLink = linkOf(this.src.snapshot());
 
-    if (linkOf(this.src.snapshot()) === 'connecting') {
+    if (currentLink === 'connecting') {
       return this.waitForSync(op, true, undefined, signal, options.timeoutMs, entryTarget).then(
-        (syncedTarget) =>
-          this.executeTimeReady<R>(op, baseBody, options, entryTarget ?? syncedTarget, deadline),
+        (sync) => this.executeTimeReady<R>(op, baseBody, options, sync, deadline),
       );
     }
-    return this.executeTimeReady<R>(op, baseBody, options, entryTarget, deadline);
+    return this.executeTimeReady<R>(
+      op,
+      baseBody,
+      options,
+      { pinned: entryTarget !== null || currentLink === 'online', target: entryTarget },
+      deadline,
+    );
   }
 
   private executeTimeReady<R>(
     op: TimeOperation,
     baseBody: Record<string, unknown>,
     options: TimeActionOptions,
-    entryTarget: RunTarget | null,
+    syncPin: WaitSyncResult,
     deadline: number | undefined,
   ): Promise<R> {
     const signal = options.signal;
@@ -1715,7 +1764,7 @@ export class FrontActions {
         new ActionError('session-changed', 'the displayed run has changed', 'refused'),
       );
     }
-    if (entryTarget !== null && !sameRunTarget(entryTarget, currentTarget)) {
+    if (syncPin.pinned && !sameOptionalRunTarget(syncPin.target, currentTarget)) {
       return this.fail(
         new ActionError(
           'session-changed',

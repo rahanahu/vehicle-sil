@@ -786,12 +786,12 @@ export function buildClient(options: ClientOptions): ClientParts {
       }
       pendingMonitorWaits.clear();
       canConcurrencyGate.abortAll(new ActionError('closed', 'the client was closed', 'unknown'));
+      binder.dispose();
       connection.close();
       run.dispose();
       time.dispose();
       variables.dispose();
       can.dispose();
-      binder.dispose();
     },
     loadApp: () => call({ method: 'GET', path: 'api/app' }, readAppInfo, (info) => app.set(info)),
     configs: () => call({ method: 'GET', path: 'api/configs' }, readConfigList),
@@ -1347,7 +1347,11 @@ export function buildClient(options: ClientOptions): ClientParts {
   clientStaleChecks.set(client, (ref) => variables.isStale(ref));
   clientBatches.set(client, batch);
   clientBinders.set(client, binder);
-  registerSessionSyncedTarget(client.session, () => session.syncedTarget());
+  registerSessionSyncedTarget(
+    client.session,
+    () => session.syncedTarget(),
+    () => session.hasSynced(),
+  );
   return {
     client,
     http,

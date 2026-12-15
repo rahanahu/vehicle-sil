@@ -2014,6 +2014,106 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         unauth.http.expectNone('api/stop-session');
         unauth.front.close();
       });
+
+      it('C3A-R2-2: initial connecting synced(null) -> earlier status subscriber session(A) rejects argless stop, forceStop, and time.pause with session-changed and 0 HTTP POSTs', async () => {
+        for (const op of ['stop', 'forceStop', 'pause'] as const) {
+          const http = new FakeHttp();
+          const fake = new FakeWebSockets();
+          const sentPaths: string[] = [];
+          const transport: HttpTransport = (req, done) => {
+            if (req.path !== 'api/app') sentPaths.push(req.path);
+            http.transport(req, done);
+          };
+          const connectP = connect({
+            baseUrl: 'http://127.0.0.1:1/',
+            token: 'secret',
+            http: transport,
+            socket: fake.factory,
+            answerTimeoutMs: 1000,
+            onError: (error) => {
+              throw error;
+            },
+          });
+          http.expectOne('api/app').flush(harness.app());
+          const front = await connectP;
+          const socket = fake.last();
+          socket.open();
+
+          let injected = false;
+          const stopStatus = front.status.subscribe((s) => {
+            if (!injected && s.link === 'online' && s.run_id === null) {
+              injected = true;
+              socket.send({
+                type: 'session',
+                stream_seq: 3,
+                session: summary({}, 'x-1'),
+              });
+            }
+          });
+
+          const p = (op === 'pause' ? front.time.pause() : front.run[op]()).catch(
+            (e: unknown) => e,
+          );
+
+          socket.send(
+            helloMsg({
+              stream_seq: 1,
+              instance: 'x',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+          );
+          socket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+          await vi.advanceTimersByTimeAsync(150);
+
+          expect(injected).toBe(true);
+          expect(sentPaths).toEqual([]);
+          expect(await p).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+          stopStatus();
+          front.close();
+        }
+
+        // Positive control: [hello(null), synced(null)] without session(A) still rejects not-running
+        const http = new FakeHttp();
+        const fake = new FakeWebSockets();
+        const connectP = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          batchMs: 0,
+          http: http.transport,
+          socket: fake.factory,
+          answerTimeoutMs: 1000,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        http.expectOne('api/app').flush(harness.app());
+        const front = await connectP;
+        const socket = fake.last();
+        socket.open();
+
+        const stopP = front.run.stop().catch((e: unknown) => e);
+        const forceP = front.run.forceStop().catch((e: unknown) => e);
+        const pauseP = front.time.pause().catch((e: unknown) => e);
+
+        socket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: null,
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+        );
+        socket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(await stopP).toMatchObject({ code: 'not-running', outcome: 'refused' });
+        expect(await forceP).toMatchObject({ code: 'not-running', outcome: 'refused' });
+        expect(await pauseP).toMatchObject({ code: 'not-running', outcome: 'refused' });
+        http.expectNone('api/stop-session');
+        http.expectNone('api/time');
+        front.close();
+      });
     });
   });
 });

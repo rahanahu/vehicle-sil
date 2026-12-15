@@ -685,8 +685,8 @@ export function createMomentary(
 
     const gen = runGeneration;
     const targetCopy: RunTarget = { instance: pinned.instance, run_id: pinned.run_id };
+    const hadUnknownOn = unknownOnActive;
     inFlightTarget = 'on';
-    unknownOnActive = false;
     problem = null;
 
     let requestPromise: Promise<unknown>;
@@ -736,6 +736,7 @@ export function createMomentary(
         }
         const failure = writeFailure(error);
         const hadPendingOff = pendingOff;
+        const wasUnknownOn = hadUnknownOn || failure.outcome === 'unknown';
         inFlightTarget = null;
         pendingOff = false;
         heldOnConfirmed = false;
@@ -744,7 +745,7 @@ export function createMomentary(
           unknownOnActive = false;
         }
         // Never auto-send a compensating OFF after an uncertain ON; mark release unconfirmed instead.
-        if (failure.outcome === 'unknown' && !isRunTerminalOrAbsent(front.status.get().run)) {
+        if (wasUnknownOn && !isRunTerminalOrAbsent(front.status.get().run)) {
           if (hadPendingOff || sources.size === 0) {
             releaseUnconfirmed = true;
             unknownOnActive = false;
@@ -852,6 +853,7 @@ export function createMomentary(
 
   const fireKeepaliveOff = (): void => {
     const pinned = activeTarget;
+    const hadActiveOn = heldOnConfirmed || inFlightTarget === 'on' || inFlightTarget === 'off';
     const hadUnknownOn = unknownOnActive;
     pendingOff = false;
     unknownOnActive = false;
@@ -877,7 +879,7 @@ export function createMomentary(
     heldOnConfirmed = false;
     activeTarget = null;
 
-    if (canKeepalive && !hadUnknownOn) {
+    if (canKeepalive && hadActiveOn && !hadUnknownOn) {
       try {
         const keepaliveOpts = pinned.instance
           ? { instance: pinned.instance, keepalive: true }
@@ -888,7 +890,7 @@ export function createMomentary(
       } catch {
         // Suppress synchronous transport errors during page unload.
       }
-    } else if (sameTarget && !isRunTerminalOrAbsent(status.run)) {
+    } else if ((hadActiveOn || hadUnknownOn) && sameTarget && !isRunTerminalOrAbsent(status.run)) {
       releaseUnconfirmed = true;
     }
     publish();
@@ -1008,33 +1010,31 @@ export function createMomentary(
 
   const close = (): void => {
     if (closed) return;
-    const wasActive = sources.size > 0 || heldOnConfirmed || inFlightTarget === 'on';
     const hadUnknownOn = unknownOnActive;
-    const canOff = canSendOffNow();
     const pinned = activeTarget;
+    const onSameActiveRun =
+      pinned !== null &&
+      sameRunTarget(pinned, readTarget()) &&
+      !isRunTerminalOrAbsent(front.status.get().run);
     closed = true;
     unknownOnActive = false;
     stopVariable();
     stopStatus();
     stopSession?.();
     sources.clear();
-    if (wasActive && canOff) {
-      if (inFlightTarget === 'on') {
-        pendingOff = true;
-        publish();
-        return;
-      }
-      if (inFlightTarget === null && heldOnConfirmed) {
-        sendOff(pinned);
-        return;
-      }
+    if (inFlightTarget === 'on') {
+      pendingOff = onSameActiveRun;
+      publish();
+      return;
     }
-    if (
-      hadUnknownOn &&
-      pinned !== null &&
-      sameRunTarget(pinned, readTarget()) &&
-      !isRunTerminalOrAbsent(front.status.get().run)
-    ) {
+    if (inFlightTarget === null && heldOnConfirmed) {
+      sendOff(pinned);
+      return;
+    }
+    if (inFlightTarget === null) {
+      activeTarget = null;
+    }
+    if (hadUnknownOn && onSameActiveRun) {
       releaseUnconfirmed = true;
     }
     pendingOff = false;

@@ -1560,4 +1560,140 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
       ctrl.close();
     }
   });
+
+  it('C3A-R2-6: prevents keepalive OFF after refused ON, preserves unknownOnActive across refused retry press, and handles close() while !canOff', async () => {
+    await deliver(hello(1), synced(1));
+    const binder = clientVariableBinder(front.low)!;
+
+    // 1) Refused ON (409) while held -> releaseAll({ keepalive: true }) & release(source, { keepalive: true }) send 0 OFFs and keep release_unconfirmed: false
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'write-in-progress', message: 'busy' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrl.state.get().pressed).toBe(true);
+      expect(ctrl.state.get().release_unconfirmed).toBe(false);
+
+      ctrl.releaseAll({ keepalive: true });
+      await Promise.resolve();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(false);
+
+      // Same for release('mouse', { keepalive: true }) (and when !canKeepalive due to compound step)
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'write-in-progress', message: 'busy' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+      const tok = binder.beginCompoundStep();
+      expect(tok).not.toBeNull();
+      ctrl.release('mouse', { keepalive: true });
+      binder.endCompoundStep(tok!);
+      http.expectNone('api/write');
+      expect(ctrl.state.get().release_unconfirmed).toBe(false);
+      ctrl.close();
+    }
+
+    // 2) Unknown ON (500) while held -> multi-source press('key') OR repeat press('mouse') refused (409) -> release preserves release_unconfirmed: true (0 OFF)
+    for (const secondSource of ['key', 'mouse'] as const) {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl.press(secondSource);
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'write-in-progress', message: 'busy' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl.release('mouse');
+      if (secondSource !== 'mouse') ctrl.release(secondSource);
+      await Promise.resolve();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+
+    // 3) close() while inFlightTarget === 'on' and !canOff, and close() while heldOnConfirmed && !canOff (before any syncLifecycle ran!)
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      const onReq = http.expectOne('api/write');
+
+      // Block writes without firing syncLifecycle first so close() itself sees inFlightTarget === 'on' && !canSendOffNow()
+      const blockSpy = vi.spyOn(binder, 'block').mockReturnValue('step-in-progress');
+      ctrl.close();
+      onReq.flush({ run_id: '1', operation: 10 });
+      await Promise.resolve();
+      await Promise.resolve();
+      blockSpy.mockRestore();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
+      const ctrl2 = createMomentary(front, 'Cab.cab.horn');
+      ctrl2.press('mouse');
+      http.expectOne('api/write').flush({ run_id: '1', operation: 11 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Block writes without firing syncLifecycle first so close() itself sees heldOnConfirmed && !canSendOffNow()
+      const blockSpy2 = vi.spyOn(binder, 'block').mockReturnValue('step-in-progress');
+      ctrl2.close();
+      blockSpy2.mockRestore();
+      http.expectNone('api/write');
+      expect(ctrl2.state.get().release_unconfirmed).toBe(true);
+    }
+
+    // 4) Unknown ON (500) while held -> retry press('key') succeeds (200) -> release sends 1 confirming OFF and clears release_unconfirmed
+    {
+      const ctrl3 = createMomentary(front, 'Cab.cab.horn');
+      ctrl3.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl3.press('key');
+      http.expectOne('api/write').flush({ run_id: '1', operation: 12 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl3.release('mouse');
+      ctrl3.release('key');
+      const offReq = http.expectOne('api/write');
+      expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+      offReq.flush({ run_id: '1', operation: 13 });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrl3.state.get().release_unconfirmed).toBe(false);
+      ctrl3.close();
+    }
+  });
 });

@@ -1,3 +1,4 @@
+import { clientVariableBinder } from './client';
 import { connect } from './front';
 import { ActionError, type Front } from './front-types';
 import { noteOf, noteReasonOf } from './front-variable';
@@ -2270,5 +2271,154 @@ describe('the front door: a variable', () => {
         front.close();
       },
     );
+
+    it.each(ALL_WRITE_PATHS)(
+      'C3A-R2-2 (%s): initial connecting synced(null) -> earlier status subscriber session(A) rejects session-changed with 0 HTTP POSTs while plain synced(null) rejects not-running',
+      async (kind) => {
+        // 1) [hello(null), synced(null)] -> earlier front.status subscriber injects session(x-1)
+        {
+          const http = new FakeHttp();
+          const fake = new FakeWebSockets();
+          const sentBodies: unknown[] = [];
+          const transport: HttpTransport = (req, done) => {
+            if (req.path === 'api/write') sentBodies.push(req.body);
+            http.transport(req, done);
+          };
+          const connectP = connect({
+            baseUrl: 'http://127.0.0.1:1/',
+            token: 'secret',
+            http: transport,
+            socket: fake.factory,
+            answerTimeoutMs: 1000,
+            onError: (error) => {
+              throw error;
+            },
+          });
+          http.expectOne('api/app').flush(harness.app());
+          const front = await connectP;
+          const socket = fake.last();
+          socket.open();
+
+          let injected = false;
+          const stopStatus = front.status.subscribe((s) => {
+            if (!injected && s.link === 'online' && s.run_id === null) {
+              injected = true;
+              socket.send({
+                type: 'session',
+                stream_seq: 3,
+                session: {
+                  ...summary({ launcher_state: stateEvent(1) }, 'x-1'),
+                  variables: multiVars(),
+                },
+              });
+            }
+          });
+
+          const v = front.variable('Engine.rpm');
+          const p =
+            kind === 'variable.enqueue'
+              ? v.enqueue(11)
+              : kind === 'variable.write'
+                ? v.write(11)
+                : kind === 'enqueueVariables'
+                  ? front.enqueueVariables({ Engine: { rpm: 11 } })
+                  : front.writeVariables({ Engine: { rpm: 11 } });
+          const result = p.catch((e: unknown) => e);
+
+          socket.send(
+            helloMsg({
+              stream_seq: 1,
+              instance: 'x',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+          );
+          socket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+          await vi.advanceTimersByTimeAsync(150);
+
+          expect(injected).toBe(true);
+          expect(sentBodies).toHaveLength(0);
+          http.expectNone('api/write');
+          expect(await result).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+          stopStatus();
+          front.close();
+        }
+
+        // 2) Positive control: [hello(null), synced(null)] with no run switch rejects not-running (not session-changed)
+        {
+          const http = new FakeHttp();
+          const fake = new FakeWebSockets();
+          const connectP = connect({
+            baseUrl: 'http://127.0.0.1:1/',
+            token: 'secret',
+            batchMs: 0,
+            http: http.transport,
+            socket: fake.factory,
+            answerTimeoutMs: 1000,
+            onError: (error) => {
+              throw error;
+            },
+          });
+          http.expectOne('api/app').flush(harness.app());
+          const front = await connectP;
+          const socket = fake.last();
+          socket.open();
+
+          const v = front.variable('Engine.rpm');
+          const p =
+            kind === 'variable.enqueue'
+              ? v.enqueue(11)
+              : kind === 'variable.write'
+                ? v.write(11)
+                : kind === 'enqueueVariables'
+                  ? front.enqueueVariables({ Engine: { rpm: 11 } })
+                  : front.writeVariables({ Engine: { rpm: 11 } });
+          const result = p.catch((e: unknown) => e);
+
+          socket.send(
+            helloMsg({
+              stream_seq: 1,
+              instance: 'x',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+          );
+          socket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+          await vi.advanceTimersByTimeAsync(0);
+
+          http.expectNone('api/write');
+          expect(await result).toMatchObject({ code: 'not-running', outcome: 'refused' });
+          front.close();
+        }
+      },
+    );
+
+    it('C3A-R2-3: live WS resync setting ready=false while open blocks VariableBinder.evaluateFinalGate with 0 HTTP POSTs and offline/refused', async () => {
+      const ctx = await setupBatchZeroClient();
+      const binder = clientVariableBinder(ctx.front.low)!;
+
+      // Deliver WS { type: 'resync' }: connection.state stays 'open' and connectionEpoch/target stay unchanged,
+      // while session.ready flips to false (status.link === 'connecting').
+      ctx.socket.send({ type: 'resync' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.front.low.connection.state.get()).toBe('open');
+      expect(ctx.front.low.session.ready.get()).toBe(false);
+      expect(ctx.front.status.get().link).toBe('connecting');
+
+      const res = await binder
+        .enqueueExplicit(
+          { Engine: { rpm: 55 } },
+          {
+            pinnedTarget: { instance: 'x', run_id: 'x-1' },
+            checkGate: () => null,
+          },
+        )
+        .catch((e: unknown) => e);
+
+      expect(ctx.sentBodies).toHaveLength(0);
+      ctx.http.expectNone('api/write');
+      expect(res).toMatchObject({ code: 'offline', outcome: 'refused' });
+      ctx.front.close();
+    });
   });
 });

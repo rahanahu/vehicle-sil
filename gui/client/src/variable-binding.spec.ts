@@ -23,7 +23,13 @@ import {
   makeVarSession,
   makeVariablesSummary,
 } from './testing/variables-harness';
-import { BoundVariable, DROPPED_MESSAGE, VariableBinding } from './variable-binding';
+import {
+  BoundVariable,
+  DROPPED_MESSAGE,
+  VariableBinder,
+  VariableBinding,
+} from './variable-binding';
+import { Writable } from './values';
 import { VariableRef } from './variables';
 
 // client.variables.bind: the value state of one variable, whether it can be written and why not, watching only while
@@ -2391,7 +2397,10 @@ describe('client.variables.bind', () => {
     const bindOffset = client.variables.bind(ref('engine.offset'));
 
     // W1 in-flight on engine.demand
-    const p1 = front.variable('Engine.engine.demand').enqueue(1);
+    const p1 = front
+      .variable('Engine.engine.demand')
+      .enqueue(1)
+      .catch((e: unknown) => e);
     const req1 = http.expectOne('api/write');
 
     // W2 multi-key queued on { engine.demand, engine.offset }, plus pendingLatest on engine.offset
@@ -2544,7 +2553,10 @@ describe('client.variables.bind', () => {
 
     // 2) WS disconnect still immediately cancels queued waitQueue admissions after close() -> connect()
     await deliver(hello(), synced());
-    const p1 = front.variable('Engine.engine.demand').enqueue(1);
+    const p1 = front
+      .variable('Engine.engine.demand')
+      .enqueue(1)
+      .catch((e: unknown) => e);
     const req1 = http.expectOne('api/write');
     let w2Cancelled = false;
     const p2 = front
@@ -2563,5 +2575,313 @@ describe('client.variables.bind', () => {
     expect(binder.hasActiveNormalWriteAdmission()).toBe(false);
 
     bindDemand.close();
+  });
+
+  it('C3A-R2-1: front.close() and raw client.close() reject waiting admissions with closed (not offline) and clear pendingLatest view state', async () => {
+    // (a) raw client.close() rejects waiting admission with 'closed' and clears pendingLatest on bindings
+    await deliver(hello(), synced());
+    const binder = clientVariableBinder(client)!;
+    const bindDemand = client.variables.bind(ref('engine.demand'));
+    const bindOffset = client.variables.bind(ref('engine.offset'));
+
+    const p1 = front
+      .variable('Engine.engine.demand')
+      .enqueue(1)
+      .catch((e: unknown) => e);
+    const req1 = http.expectOne('api/write');
+
+    const p2 = binder
+      .enqueueExplicit(
+        { Engine: { 'engine.demand': 2, 'engine.offset': 2 } },
+        {
+          pinnedTarget: { instance: 'x', run_id: '1' },
+          checkGate: () => null,
+        },
+      )
+      .catch((e: unknown) => e);
+    bindDemand.write(88);
+    bindOffset.write(99);
+    expect(bindDemand.state.get().pending).toBe(88);
+    expect(bindOffset.state.get().pending).toBe(99);
+
+    let offsetNotifiedNull = false;
+    const stopOffset = bindOffset.state.subscribe((s) => {
+      if (s.pending === null) offsetNotifiedNull = true;
+    });
+
+    client.close();
+    stopOffset();
+
+    expect(await p2).toMatchObject({ code: 'closed', outcome: 'refused' });
+    expect(bindDemand.state.get().pending).toBeNull();
+    expect(bindOffset.state.get().pending).toBeNull();
+    expect(bindOffset.state.get().writeStatus.kind).toBe('dropped');
+    expect(offsetNotifiedNull).toBe(true);
+
+    req1.flush(
+      { error: { code: 'closed', message: 'closed' } },
+      { status: 500, statusText: 'Err' },
+    );
+    await p1;
+    bindDemand.close();
+    bindOffset.close();
+
+    // (b) front.close() (direct and inside Pass-2 rollback reentry) rejects waiting admission with 'closed'
+    client.connect();
+    socket().open();
+    deliver = createStreamDeliver(socket);
+    await deliver(hello(), synced());
+
+    // Pass-2 rollback reentry calling front.close() while W_queued is waiting in waitQueue
+    const acReentry = new AbortController();
+    const bindReentryA = client.variables.bind(ref('engine.demand'));
+    let sawReentrySending = false;
+    let closedInPass2 = false;
+    let pQueuedInPass2: Promise<unknown> | null = null;
+    const stopReentry = bindReentryA.state.subscribe((s) => {
+      if (!sawReentrySending && s.writeStatus.kind === 'sending') {
+        sawReentrySending = true;
+        // Enqueue W_queued while sendingOwner is still active so W_queued enters waitQueue ('waiting')
+        pQueuedInPass2 = front
+          .variable('Engine.engine.demand')
+          .enqueue(99)
+          .catch((e: unknown) => e);
+        acReentry.abort();
+      } else if (sawReentrySending && s.writeStatus.kind !== 'sending' && !closedInPass2) {
+        closedInPass2 = true;
+        front.close();
+      }
+    });
+    const pReentry = front
+      .enqueueVariables(
+        { Engine: { 'engine.demand': 30, 'engine.offset': 40 } },
+        { signal: acReentry.signal },
+      )
+      .catch((e: unknown) => e);
+    stopReentry();
+    bindReentryA.close();
+    http.expectNone('api/write');
+    expect(closedInPass2).toBe(true);
+    expect(await pReentry).toMatchObject({ code: 'aborted', outcome: 'refused' });
+    expect(pQueuedInPass2).not.toBeNull();
+    expect(await pQueuedInPass2).toMatchObject({ code: 'closed', outcome: 'refused' });
+  });
+
+  it('C3A-R2-4: reconciles entry.lastOwnerId and entry.pending across write(), enqueueExplicit() supersede+abort, cancelOfflineWaiting(), and cancelWaitingAdmission()', async () => {
+    await deliver(hello(), synced());
+    const bindDemand = client.variables.bind(ref('engine.demand'));
+    const bindOffset = client.variables.bind(ref('engine.offset'));
+
+    // (a) In-flight sending + pendingLatest(99) + WS drop -> pending cleared atomically and stays null after W1 settles
+    const p1 = front
+      .variable('Engine.engine.demand')
+      .enqueue(10)
+      .catch((e: unknown) => e);
+    const req1 = http.expectOne('api/write');
+    const pWait = front
+      .enqueueVariables({ Engine: { 'engine.demand': 15, 'engine.offset': 15 } })
+      .catch((e: unknown) => e);
+    bindDemand.write(99);
+    bindOffset.write(77);
+    expect(bindDemand.state.get().pending).toBe(99);
+    expect(bindOffset.state.get().pending).toBe(77);
+
+    let offsetDisconnectNotifications = 0;
+    const stopOffsetDisc = bindOffset.state.subscribe(() => {
+      offsetDisconnectNotifications += 1;
+    });
+
+    socket().close(1006, 'drop');
+    await vi.advanceTimersByTimeAsync(0);
+    stopOffsetDisc();
+
+    expect(await pWait).toMatchObject({ code: 'offline', outcome: 'refused' });
+    expect(bindDemand.state.get().pending).toBeNull();
+    expect(bindOffset.state.get().pending).toBeNull();
+    // Atomic Pass 1 -> single Pass 2 notification on engine.offset (not two separate notifications)
+    expect(offsetDisconnectNotifications).toBe(1);
+
+    req1.flush({ run_id: '1', operation: 1 });
+    await expect(p1).resolves.toMatchObject({ seq: 1 });
+    expect(bindDemand.state.get().pending).toBeNull();
+
+    // Reconnect for (b)
+    await vi.advanceTimersByTimeAsync(500);
+    socket().open();
+    deliver = createStreamDeliver(socket);
+    await deliver(hello(), synced());
+
+    // (b) In-flight sending + pendingLatest(99) + superseding multi-key enqueue aborted before send
+    const p2 = front
+      .variable('Engine.engine.demand')
+      .enqueue(10)
+      .catch((e: unknown) => e);
+    const req2 = http.expectOne('api/write');
+    bindDemand.write(99);
+    expect(bindDemand.state.get().pending).toBe(99);
+
+    const ac = new AbortController();
+    const fOffset = front.variable('Engine.engine.offset');
+    const offsetWritings: boolean[] = [];
+    const stopFOffset = fOffset.subscribe((v) => {
+      offsetWritings.push(v.writing);
+    });
+
+    const pSup = front
+      .enqueueVariables(
+        { Engine: { 'engine.demand': 20, 'engine.offset': 30 } },
+        { signal: ac.signal },
+      )
+      .catch((e: unknown) => e);
+    expect(fOffset.get().writing).toBe(true);
+
+    ac.abort();
+    expect(await pSup).toMatchObject({ code: 'aborted', outcome: 'refused' });
+    expect(fOffset.get().writing).toBe(false);
+    expect(offsetWritings.at(-1)).toBe(false);
+    expect(bindDemand.state.get().pending).toBeNull();
+
+    req2.flush({ run_id: '1', operation: 2 });
+    await expect(p2).resolves.toMatchObject({ seq: 2 });
+    await deliver(operation(2, 'applied', true));
+    expect(bindDemand.state.get().pending).toBeNull();
+
+    stopFOffset();
+    bindDemand.close();
+    bindOffset.close();
+  });
+
+  it('C3A-R2-5: stale older ownerId settlements never clear or overwrite a newer settled owner problem', async () => {
+    await deliver(hello(), synced());
+    const binder = clientVariableBinder(client)!;
+    const fDemand = front.variable('Engine.engine.demand');
+
+    // Direction 1: W1 (seq 1) and W2 (seq 2) queued; newer W2 records problem (and/or settles rejected), then older W1 settles applied
+    const p1 = fDemand.enqueue(10);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await expect(p1).resolves.toMatchObject({ seq: 1 });
+
+    const p2 = fDemand.enqueue(20);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+    const q2 = await p2;
+    const acWait = new AbortController();
+    const waitP = q2.applied({ signal: acWait.signal }).catch((e: unknown) => e);
+    acWait.abort();
+    expect(await waitP).toMatchObject({ code: 'aborted', outcome: 'unknown' });
+    expect(fDemand.get().problem?.code).toBe('aborted');
+
+    // Older W1 settling applied MUST NOT clear newer W2's wait-abort problem while W2 is shownOwnerId!
+    await deliver(operation(1, 'applied', true));
+    expect(fDemand.get().problem?.code).toBe('aborted');
+    expect(binder.problem(ref('engine.demand'))?.code).toBe('aborted');
+
+    // Nor when W2 settles rejected and an older operation settles applied afterwards
+    const p2b = fDemand.enqueue(21);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 21 });
+    await p2b;
+    const p2c = fDemand.enqueue(22);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 22 });
+    await p2c;
+    await deliver(makeOperationMsg(22, 'rejected', true, { reason: 'out of bounds' }));
+    expect(binder.problem(ref('engine.demand'))).toEqual({
+      code: 'rejected',
+      message: 'out of bounds',
+    });
+    await deliver(operation(21, 'applied', true));
+    expect(binder.problem(ref('engine.demand'))).toEqual({
+      code: 'rejected',
+      message: 'out of bounds',
+    });
+    expect(fDemand.get().problem).toEqual({ code: 'rejected', message: 'out of bounds' });
+    await deliver(operation(2, 'applied', true));
+
+    // Direction 2 (including 3-write case): W3 (seq 3), W4 (seq 4), W5 (seq 5) queued;
+    // newest W5 settles applied first, then older W3 fails rejected while W4 is still unsettled
+    const p3 = fDemand.enqueue(30);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await p3;
+    const p4 = fDemand.enqueue(40);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 4 });
+    await p4;
+    const p5 = fDemand.enqueue(50);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 5 });
+    await p5;
+
+    await deliver(operation(5, 'applied', true));
+    expect(fDemand.get().problem).toBeNull();
+    expect(fDemand.get().write_status).toMatchObject({ kind: 'applied' });
+
+    // Older W3 failing late MUST NOT attach an error onto already-applied W5
+    await deliver(makeOperationMsg(3, 'rejected', true, { reason: 'stale failure' }));
+    expect(fDemand.get().problem).toBeNull();
+    expect(fDemand.get().write_status).toMatchObject({ kind: 'applied' });
+
+    await deliver(operation(4, 'applied', true));
+    expect(fDemand.get().problem).toBeNull();
+  });
+
+  it('C3A-R2-3: evaluateFinalGate rejects with 0 HTTP POSTs when ready drops to false (resync), rejected becomes true, or incompatible becomes non-null during sending notification', async () => {
+    await deliver(hello(), synced());
+    for (const fault of ['resync', 'rejected', 'incompatible'] as const) {
+      const ready = new Writable<boolean>(true);
+      const rejected = new Writable<boolean>(false);
+      const incompatible = new Writable<string | null>(null);
+      const connState = new Writable<'open' | 'closed' | 'connecting'>('open');
+      let sentCalls = 0;
+      const customBinder = new VariableBinder({
+        variables: {
+          state: client.variables.state,
+          watch: (vars, opts) => client.variables.watch(vars, opts),
+          enqueue: () => {
+            sentCalls += 1;
+            return Promise.reject(new Error('must not dispatch transport'));
+          },
+          isStale: () => false,
+          runEpoch: () => 1,
+        },
+        connectionState: connState.readonly(),
+        ready: ready.readonly(),
+        rejected: rejected.readonly(),
+        incompatible: incompatible.readonly(),
+        connectionEpoch: () => 1,
+        session: client.session.session,
+        currentTarget: () => ({ instance: 'x', run_id: '1' }),
+        onError: (e) => {
+          throw e;
+        },
+      });
+      const binding = customBinder.bind(ref('engine.demand'), { visible: false });
+      let flipped = false;
+      const stopSub = binding.state.subscribe((s) => {
+        if (!flipped && s.writeStatus.kind === 'sending') {
+          flipped = true;
+          if (fault === 'resync') ready.set(false);
+          else if (fault === 'rejected') rejected.set(true);
+          else incompatible.set('protocol version mismatch');
+        }
+      });
+
+      const res = await customBinder
+        .enqueueExplicit(
+          { Engine: { 'engine.demand': 55 } },
+          {
+            pinnedTarget: { instance: 'x', run_id: '1' },
+            // Simulate front.ts refuseWriteForLink() returning null when link === 'connecting' during resync
+            checkGate: () => null,
+          },
+        )
+        .catch((e: unknown) => e);
+
+      expect(flipped).toBe(true);
+      expect(sentCalls).toBe(0);
+      expect(res).toMatchObject({
+        code: fault === 'resync' ? 'offline' : fault,
+        outcome: 'refused',
+      });
+      expect(binding.state.get().pending).toBeNull();
+      expect(binding.state.get().writeStatus.kind).toBe('idle');
+      stopSub();
+      binding.close();
+    }
   });
 });

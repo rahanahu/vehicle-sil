@@ -30,7 +30,7 @@ import {
   statusOf,
   linkOf,
 } from './front-compose';
-import { FrontActions, actionError, noFileError } from './front-actions';
+import { FrontActions, type WaitSyncResult, actionError, noFileError } from './front-actions';
 import {
   type FrontArtifactDeps,
   fetchFrontConnections,
@@ -50,7 +50,7 @@ import {
   refOf,
   validateFrontWriteOptions,
 } from './front-variable';
-import { sameRunTarget, type RunTarget } from './session';
+import { sameOptionalRunTarget, type RunTarget } from './session';
 import { type CloseWaitHook, waitUntil } from './front-wait';
 import { Readable, derived } from './values';
 
@@ -342,11 +342,11 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   const waitWriteSync = (
     entryTarget: RunTarget | null,
     signal?: AbortSignal,
-  ): Promise<RunTarget | null> =>
+  ): Promise<WaitSyncResult> =>
     actions.waitForSync('write', false, undefined, signal, undefined, entryTarget);
 
   const checkPostSyncWriteGate = (
-    entryTarget: RunTarget | null,
+    pin: WaitSyncResult,
     signal?: AbortSignal,
   ): { error: ActionError } | { target: RunTarget | null } => {
     if (closed) {
@@ -371,7 +371,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       };
     }
     const current = snapshotWriteTarget();
-    if (entryTarget !== null && !sameRunTarget(entryTarget, current)) {
+    if (pin.pinned && !sameOptionalRunTarget(pin.target, current)) {
       return {
         error: new ActionError(
           'session-changed',
@@ -386,7 +386,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       const why = linkProblem(s);
       return { error: new ActionError('offline', why?.message ?? 'offline', 'refused') };
     }
-    return { target: entryTarget ?? current };
+    return { target: pin.pinned ? pin.target : current };
   };
 
   const stagedController = createStagedParameterController({
@@ -671,14 +671,14 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           const promise =
             linkOf(snapshot()) !== 'connecting'
               ? (() => {
-                  const gate = checkPostSyncWriteGate(entryTarget, writeOptions?.signal);
-                  return 'error' in gate ? Promise.reject(gate.error) : send(gate.target);
-                })()
-              : waitWriteSync(entryTarget, writeOptions?.signal).then((syncedTarget) => {
                   const gate = checkPostSyncWriteGate(
-                    entryTarget ?? syncedTarget,
+                    { pinned: true, target: entryTarget },
                     writeOptions?.signal,
                   );
+                  return 'error' in gate ? Promise.reject(gate.error) : send(gate.target);
+                })()
+              : waitWriteSync(entryTarget, writeOptions?.signal).then((sync) => {
+                  const gate = checkPostSyncWriteGate(sync, writeOptions?.signal);
                   if ('error' in gate) throw gate.error;
                   return send(gate.target);
                 });
@@ -746,15 +746,13 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       if (linkErr) return Promise.reject(linkErr);
       const explicitTarget = copyWriteTarget(writeOptions);
       const entryTarget = explicitTarget ?? snapshotWriteTarget();
-      const send = (target: RunTarget | null) => {
-        const gate = checkPostSyncWriteGate(target, writeOptions?.signal);
+      const send = (pin: WaitSyncResult) => {
+        const gate = checkPostSyncWriteGate(pin, writeOptions?.signal);
         if ('error' in gate) return Promise.reject(gate.error);
         return enqueueFrontVariables(low, grouped, refuseWriteForLink, writeOptions, gate.target);
       };
-      if (linkOf(snapshot()) !== 'connecting') return send(entryTarget);
-      return waitWriteSync(entryTarget, writeOptions?.signal).then((syncedTarget) =>
-        send(entryTarget ?? syncedTarget),
-      );
+      if (linkOf(snapshot()) !== 'connecting') return send({ pinned: true, target: entryTarget });
+      return waitWriteSync(entryTarget, writeOptions?.signal).then((sync) => send(sync));
     },
     writeVariables: (writes, writeOptions) => {
       if (closed) {
@@ -779,17 +777,15 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       if (linkErr) return Promise.reject(linkErr);
       const explicitTarget = copyWriteTarget(writeOptions);
       const entryTarget = explicitTarget ?? snapshotWriteTarget();
-      const send = (target: RunTarget | null) => {
-        const gate = checkPostSyncWriteGate(target, writeOptions?.signal);
+      const send = (pin: WaitSyncResult) => {
+        const gate = checkPostSyncWriteGate(pin, writeOptions?.signal);
         if ('error' in gate) return Promise.reject(gate.error);
         return enqueueFrontVariables(low, grouped, refuseWriteForLink, writeOptions, gate.target);
       };
       const queuedPromise =
         linkOf(snapshot()) !== 'connecting'
-          ? send(entryTarget)
-          : waitWriteSync(entryTarget, writeOptions?.signal).then((syncedTarget) =>
-              send(entryTarget ?? syncedTarget),
-            );
+          ? send({ pinned: true, target: entryTarget })
+          : waitWriteSync(entryTarget, writeOptions?.signal).then((sync) => send(sync));
       return queuedPromise.then((queued) =>
         queued.applied({
           ...(writeOptions?.timeoutMs !== undefined ? { timeoutMs: writeOptions.timeoutMs } : {}),

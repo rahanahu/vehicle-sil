@@ -274,20 +274,6 @@ export class WriteTracker {
     return this.enqueueInternal(writes, options, onQueuedSync);
   }
 
-  /**
-   * Internal path for `VariableBinder`: invokes `onQueued(seq)` synchronously when the HTTP 200 answer arrives so
-   * synchronous widget state (`BoundVariable.writeStatus` / held-value dispatch) transitions in the same turn, then
-   * waits on the same four-mode clock-aware watchdog (`waitForApplied`).
-   */
-  enqueueForBinder(
-    writes: Record<string, Record<string, number | boolean | string>>,
-    onQueued: (seq: number) => void,
-  ): Promise<OperationView> {
-    return this.enqueueInternal(writes, undefined, (seq) => onQueued(seq)).then((queued) =>
-      queued.applied(),
-    );
-  }
-
   write(
     writes: Record<string, Record<string, number | boolean | string>>,
     options?: WriteOptions,

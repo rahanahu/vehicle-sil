@@ -57,6 +57,11 @@ export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): 
   );
 }
 
+export function sameOptionalRunTarget(left: RunTarget | null, right: RunTarget | null): boolean {
+  if (left === null || right === null) return left === right;
+  return sameRunTarget(left, right);
+}
+
 /** Read side of the session copy (GuiClient.session). */
 export interface ClientSession {
   /** The current (or last) session. null while the server has none yet. */
@@ -170,14 +175,18 @@ function sameTimelines(
   return true;
 }
 
-const sessionSyncedTargets = new WeakMap<ClientSession, () => RunTarget | null>();
+const sessionSyncedTargets = new WeakMap<
+  ClientSession,
+  { readonly read: () => RunTarget | null; readonly hasSynced?: () => boolean }
+>();
 
 /** Registers the internal synced-target reader for a `GuiClient.session` facade. */
 export function registerSessionSyncedTarget(
   facade: ClientSession,
   read: () => RunTarget | null,
+  hasSynced?: () => boolean,
 ): void {
-  sessionSyncedTargets.set(facade, read);
+  sessionSyncedTargets.set(facade, { read, hasSynced });
 }
 
 /**
@@ -185,8 +194,20 @@ export function registerSessionSyncedTarget(
  * `ready`, or `session.currentTarget()` outside that notification window.
  */
 export function readSessionSyncedTarget(session: ClientSession): RunTarget | null {
-  const read = sessionSyncedTargets.get(session);
-  return read ? read() : session.currentTarget();
+  const entry = sessionSyncedTargets.get(session);
+  return entry ? entry.read() : session.currentTarget();
+}
+
+/** Returns both whether `synced` has completed on the current link and the observed synced target. */
+export function readSessionSyncedPin(session: ClientSession): {
+  readonly synced: boolean;
+  readonly target: RunTarget | null;
+} {
+  const entry = sessionSyncedTargets.get(session);
+  return {
+    synced: entry?.hasSynced ? entry.hasSynced() : session.ready.get(),
+    target: entry ? entry.read() : session.currentTarget(),
+  };
 }
 
 export class SessionFeed implements ClientSession {
@@ -329,6 +350,10 @@ export class SessionFeed implements ClientSession {
       return this.syncingTarget ? { ...this.syncingTarget } : null;
     }
     return this.currentTarget();
+  }
+
+  hasSynced(): boolean {
+    return this.syncingTarget !== undefined || this.syncedFlag;
   }
 
   /** Monotonic counter incremented whenever a WS `hello` or `session` introduces a target `(instance, run_id)` change. */
