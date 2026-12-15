@@ -558,14 +558,16 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 "initial_hold": True,
             },
             "writes": {
-                "Engine.engine.demand": {
-                    "status": "applied",
-                    "peer": "Engine",
-                    "name": "engine.demand",
-                    "value": 50,
-                    "seq": 1,
-                    "applied_at_ms": 0,
-                    "late": False,
+                "Engine": {
+                    "engine.demand": {
+                        "status": "applied",
+                        "peer": "Engine",
+                        "name": "engine.demand",
+                        "value": 50,
+                        "seq": 1,
+                        "applied_at_ms": 0,
+                        "late": False,
+                    },
                 },
             },
             "readings": {
@@ -2211,6 +2213,114 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
     assert step_op["tags"] == ["runs"]
     assert {"200", "400", "401", "403", "404", "409", "413", "415", "502", "503", "504"} <= set(step_op["responses"])
     assert "StepAndReadErrorDetail" in doc["components"]["schemas"]
+
+
+def test_step_and_read_staged_operation_seq_uint64_bounds_and_nested_write_outcomes() -> None:
+    """Validates uint64 bounds on staged_operation_seq and peer-nested writes/staged_writes wire schema."""
+    uint64_max = (1 << 64) - 1
+    req_max = C.StepAndReadRequest.model_validate({
+        "instance": "i1",
+        "step_ms": 10,
+        "staged_operation_seq": uint64_max,
+    })
+    assert req_max.staged_operation_seq == uint64_max
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({
+            "instance": "i1",
+            "step_ms": 10,
+            "staged_operation_seq": 1 << 64,
+        })
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({
+            "instance": "i1",
+            "step_ms": 10,
+            "staged_operation_seq": 0,
+        })
+
+    from vehicle_sil_gui.openapi import build_openapi_document
+
+    doc = build_openapi_document()
+    req_schema = doc["components"]["schemas"]["StepAndReadRequest"]
+    seq_prop = req_schema["properties"]["staged_operation_seq"]
+    int_branches = [b for b in seq_prop.get("anyOf", []) if b.get("type") == "integer"]
+    assert len(int_branches) == 1
+    assert int_branches[0]["minimum"] == 1
+    assert int_branches[0]["maximum"] == uint64_max
+
+    base_resp = {
+        "status": "partial",
+        "instance": "i1",
+        "run_id": "1",
+        "time_epoch": 2,
+        "all_writes_applied": False,
+        "time": {
+            "from_ms": 0,
+            "to_ms": 10,
+            "delta_ms": 10,
+            "from_ns": 0,
+            "to_ns": 10_000_000,
+            "initial_hold": False,
+        },
+        "writes": {
+            "Engine": {
+                "engine.throttle": {
+                    "status": "not-applied",
+                    "peer": "Engine",
+                    "name": "engine.throttle",
+                    "value": 10,
+                    "seq": 2,
+                    "applied_at_ms": None,
+                    "late": False,
+                    "reason": "invalid",
+                    "peer_state": "invalid",
+                },
+            },
+            "Engine.engine": {
+                "throttle": {
+                    "status": "applied",
+                    "peer": "Engine.engine",
+                    "name": "throttle",
+                    "value": 20,
+                    "seq": 2,
+                    "applied_at_ms": 10,
+                    "late": False,
+                },
+            },
+        },
+        "readings": {},
+        "staged_writes": {
+            "*": {
+                "": {
+                    "status": "unknown",
+                    "peer": "*",
+                    "name": "",
+                    "value": None,
+                    "seq": 99,
+                    "applied_at_ms": None,
+                    "late": False,
+                    "reason": "operation not found",
+                    "peer_state": "unknown",
+                },
+            },
+        },
+        "operation": None,
+        "error": {
+            "code": "write-not-applied",
+            "message": "one or more writes were not applied",
+            "outcome": "unknown",
+        },
+    }
+    C.StepAndReadResponse.model_validate(base_resp)
+    # Legacy flat writes dict must be rejected once writes is peer-nested.
+    flat_resp = {
+        **base_resp,
+        "writes": {
+            "Engine.engine.throttle": base_resp["writes"]["Engine"]["engine.throttle"],
+        },
+    }
+    with pytest.raises(ValidationError):
+        C.StepAndReadResponse.model_validate(flat_resp)
+
 
 
 

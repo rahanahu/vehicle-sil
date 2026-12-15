@@ -474,9 +474,9 @@ class StepAndReadResponse(ContractModel):
     time_epoch: NonNegInt
     all_writes_applied: StrictBool
     time: StepWindowWire
-    writes: dict[StrictStr, StepWriteOutcomeWire]
+    writes: dict[StrictStr, dict[StrictStr, StepWriteOutcomeWire]]
     readings: dict[StrictStr, SnapshotReadingWire]
-    staged_writes: dict[StrictStr, StepWriteOutcomeWire] | None
+    staged_writes: dict[StrictStr, dict[StrictStr, StepWriteOutcomeWire]] | None
     operation: OperationRecord | None
     error: StepAndReadInlineError | None
 

@@ -32,6 +32,7 @@ from .base import (
     OmitSpeedValue,
     OmitStepMs,
     OmitStr,
+    OperationSeq,
     ParamScalar,
     PosInt,
     RunTarget,
@@ -279,7 +280,7 @@ class StepAndReadRequest(ContractModel):
     at_ms: AtMs | None = None
     late: Annotated[LatePolicy, OmitOnly] = "reject"
     read: dict[NonEmptyStr, NonEmptyStr] | None = None
-    staged_operation_seq: PosInt | None = None
+    staged_operation_seq: OperationSeq | None = None
     timeout_ms: Annotated[StepTimeoutMs, OmitOnly] = STEP_AND_READ_TIMEOUT_MS_DEFAULT
 
     @field_validator("writes")

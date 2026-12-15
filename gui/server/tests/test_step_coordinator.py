@@ -341,7 +341,7 @@ def test_step_and_read_happy_path_strict_window_recording_and_run_until() -> Non
                 "to_ns": 10 * MS,
                 "initial_hold": True,
             }
-            assert body["writes"]["Engine.engine.throttle"] == {
+            assert body["writes"]["Engine"]["engine.throttle"] == {
                 "status": "applied",
                 "peer": "Engine",
                 "name": "engine.throttle",
@@ -529,8 +529,8 @@ def test_step_and_read_partial_outcomes_all_reading_variants_and_staged_operatio
             assert body["all_writes_applied"] is False
             assert body["error"] is not None
             assert body["error"]["outcome"] == "unknown"
-            assert body["writes"]["Engine.engine.throttle"]["status"] == "not-applied"
-            assert body["staged_writes"]["Engine.engine.throttle"]["status"] == "applied"
+            assert body["writes"]["Engine"]["engine.throttle"]["status"] == "not-applied"
+            assert body["staged_writes"]["Engine"]["engine.throttle"]["status"] == "applied"
             assert body["readings"]["ok"]["status"] == "observed"
             assert body["readings"]["hung"]["status"] == "not-settled"
             assert body["readings"]["hung"]["last_sample_ns"] == 0
@@ -569,7 +569,7 @@ def test_step_and_read_partial_outcomes_all_reading_variants_and_staged_operatio
             StepAndReadResponse.model_validate(body2)
             assert body2["status"] == "ok"
             assert body2["all_writes_applied"] is False
-            assert body2["writes"]["Engine.engine.throttle"]["status"] == "queued"
+            assert body2["writes"]["Engine"]["engine.throttle"]["status"] == "queued"
             assert body2["error"] is None
 
             await fake_run.finish()

@@ -120,7 +120,7 @@ def test_real_launcher_step_and_read_write_recording_snapshot_and_interrupts(tmp
             "to_ns": 500_000_000,
             "initial_hold": True,
         }
-        assert res1["staged_writes"]["Engine.engine.throttle"]["status"] == "applied"
+        assert res1["staged_writes"]["Engine"]["engine.throttle"]["status"] == "applied"
         assert res1["readings"]["rpm"]["status"] == "observed"
         assert res1["readings"]["rpm"]["value"] == 1800
         assert res1["readings"]["thr"]["value"] == 50.0
@@ -146,7 +146,7 @@ def test_real_launcher_step_and_read_write_recording_snapshot_and_interrupts(tmp
         assert res2["time"]["from_ms"] == 500
         assert res2["time"]["to_ms"] == 600
         assert res2["time_epoch"] > res1["time_epoch"]
-        assert res2["writes"]["Engine.engine.throttle"]["status"] == "applied"
+        assert res2["writes"]["Engine"]["engine.throttle"]["status"] == "applied"
         assert res2["readings"]["thr"]["value"] == 0.0
         assert res2["readings"]["rpm"]["value"] < 1800
 

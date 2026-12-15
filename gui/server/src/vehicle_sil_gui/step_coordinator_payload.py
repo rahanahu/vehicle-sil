@@ -398,7 +398,7 @@ def project_one_write(
             "applied_at_ms": applied_at_ms,
             "late": late,
         }
-    if pstate in ("queued", "sent"):
+    if pstate == "queued":
         return {
             "status": "queued",
             "peer": peer_name,
@@ -472,7 +472,7 @@ def project_one_write(
         "seq": seq,
         "applied_at_ms": applied_at_ms,
         "late": late,
-        "reason": reason or pstate,
+        "reason": reason or ("write has not been queued by the ECU yet" if pstate == "sent" else pstate),
         "peer_state": pstate,
     }
 
@@ -481,10 +481,10 @@ def build_write_outcomes(
     seq: int,
     writes: list[tuple[str, str, object]] | None,
     op_record: dict[str, Any] | None,
-) -> dict[str, dict[str, Any]]:
-    """Projects an operation record and write items into `StepWriteOutcomeWire` entries keyed by `<peer>.<var>`."""
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Projects an operation record and write items into peer-nested `StepWriteOutcomeWire` entries (`out[peer][var]`)."""
     peers_map: dict[str, dict[str, Any]] = op_record["peers"] if op_record is not None else {}
-    out: dict[str, dict[str, Any]] = {}
+    out: dict[str, dict[str, dict[str, Any]]] = {}
     if writes:
         per_peer_total: dict[str, int] = {}
         for peer_name, _, _ in writes:
@@ -493,7 +493,7 @@ def build_write_outcomes(
         for peer_name, var_name, value in writes:
             idx = per_peer_idx.get(peer_name, 0)
             per_peer_idx[peer_name] = idx + 1
-            out[f"{peer_name}.{var_name}"] = project_one_write(
+            out.setdefault(peer_name, {})[var_name] = project_one_write(
                 seq=seq,
                 peer_name=peer_name,
                 var_name=var_name,
@@ -505,7 +505,7 @@ def build_write_outcomes(
         return out
     if peers_map:
         for peer_name, peer_res in peers_map.items():
-            out[peer_name] = project_one_write(
+            out.setdefault(peer_name, {})[""] = project_one_write(
                 seq=seq,
                 peer_name=peer_name,
                 var_name="",
@@ -516,15 +516,17 @@ def build_write_outcomes(
             )
         return out
     out["*"] = {
-        "status": "unknown",
-        "peer": "*",
-        "name": "",
-        "value": None,
-        "seq": seq,
-        "applied_at_ms": None,
-        "late": False,
-        "reason": "operation not found",
-        "peer_state": "unknown",
+        "": {
+            "status": "unknown",
+            "peer": "*",
+            "name": "",
+            "value": None,
+            "seq": seq,
+            "applied_at_ms": None,
+            "late": False,
+            "reason": "operation not found",
+            "peer_state": "unknown",
+        },
     }
     return out
 
@@ -538,13 +540,23 @@ def build_step_and_read_response(
     from_ns: int,
     to_ns: int,
     initial_hold: bool,
-    writes_out: dict[str, dict[str, Any]],
-    staged_out: dict[str, dict[str, Any]] | None,
+    writes_out: dict[str, dict[str, dict[str, Any]]],
+    staged_out: dict[str, dict[str, dict[str, Any]]] | None,
     readings: dict[str, dict[str, Any]],
     op_record: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Assembles the HTTP 200 `StepAndReadResponse` wire dictionary including strict 6-key `StepWindowWire`."""
-    all_outcomes = [*writes_out.values(), *(staged_out.values() if staged_out is not None else ())]
+    all_outcomes = [
+        item
+        for peer_outcomes in writes_out.values()
+        for item in peer_outcomes.values()
+    ]
+    if staged_out is not None:
+        all_outcomes.extend(
+            item
+            for peer_outcomes in staged_out.values()
+            for item in peer_outcomes.values()
+        )
     all_writes_applied = all(item["status"] == "applied" for item in all_outcomes)
     failed_writes = [item for item in all_outcomes if item["status"] in ("not-applied", "unknown")]
     degraded_readings = any(r["status"] != "observed" for r in readings.values())

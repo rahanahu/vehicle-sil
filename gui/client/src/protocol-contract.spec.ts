@@ -1601,4 +1601,114 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     expect(readServerMessage(valuesConfirmed)).toEqual(valuesConfirmed);
     expect(readServerMessage(valuesUnconfirmed)).toEqual(valuesUnconfirmed);
   });
+
+  it('validates POST /api/runs/{run_id}/step-and-read OpenAPI schema (uint64 staged_operation_seq and peer-nested writes)', async () => {
+    const { openapi } = await protocolSchemas(protocolDir());
+    const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
+    const op = paths['/api/runs/{run_id}/step-and-read']['post'];
+    const reqSchema = (
+      op['requestBody'] as { content: { 'application/json': { schema: JsonSchema } } }
+    ).content['application/json'].schema;
+    const respSchema = (
+      op['responses'] as Record<string, { content: { 'application/json': { schema: JsonSchema } } }>
+    )['200'].content['application/json'].schema;
+
+    // Request: valid staged_operation_seq passes; 0 and > uint64 max are rejected.
+    expect(
+      validateAgainstSchema(openapi, reqSchema, {
+        instance: 'inst-1',
+        step_ms: 10,
+        writes: { Engine: { 'engine.throttle': 10 }, 'Engine.engine': { throttle: 20 } },
+        staged_operation_seq: 1,
+      }),
+    ).toEqual([]);
+    expect(
+      validateAgainstSchema(openapi, reqSchema, {
+        instance: 'inst-1',
+        step_ms: 10,
+        staged_operation_seq: 0,
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      validateAgainstSchema(openapi, reqSchema, {
+        instance: 'inst-1',
+        step_ms: 10,
+        staged_operation_seq: 1e20,
+      }).length,
+    ).toBeGreaterThan(0);
+
+    // Response: peer-nested writes & staged_writes pass; legacy flat writes dict is rejected.
+    const nestedResp = {
+      status: 'partial',
+      instance: 'inst-1',
+      run_id: 'inst-1-1',
+      time_epoch: 2,
+      all_writes_applied: false,
+      time: {
+        from_ms: 0,
+        to_ms: 10,
+        delta_ms: 10,
+        from_ns: 0,
+        to_ns: 10_000_000,
+        initial_hold: false,
+      },
+      writes: {
+        Engine: {
+          'engine.throttle': {
+            status: 'not-applied',
+            peer: 'Engine',
+            name: 'engine.throttle',
+            value: 10,
+            seq: 2,
+            applied_at_ms: null,
+            late: false,
+            reason: 'invalid',
+            peer_state: 'invalid',
+          },
+        },
+        'Engine.engine': {
+          throttle: {
+            status: 'applied',
+            peer: 'Engine.engine',
+            name: 'throttle',
+            value: 20,
+            seq: 2,
+            applied_at_ms: 10,
+            late: false,
+          },
+        },
+      },
+      readings: {},
+      staged_writes: {
+        Engine: {
+          '': {
+            status: 'unknown',
+            peer: 'Engine',
+            name: '',
+            value: null,
+            seq: 1,
+            applied_at_ms: null,
+            late: false,
+            reason: 'write has not been queued by the ECU yet',
+            peer_state: 'sent',
+          },
+        },
+      },
+      operation: null,
+      error: {
+        code: 'write-not-applied',
+        message: 'one or more writes were not applied',
+        outcome: 'unknown',
+      },
+    };
+    expect(validateAgainstSchema(openapi, respSchema, nestedResp)).toEqual([]);
+    expect(
+      validateAgainstSchema(openapi, respSchema, {
+        ...nestedResp,
+        writes: {
+          'Engine.engine.throttle': nestedResp.writes.Engine['engine.throttle'],
+        },
+      }).length,
+    ).toBeGreaterThan(0);
+  });
 });

@@ -1042,3 +1042,24 @@ def test_read_snapshot_settle_fallback_does_not_blacklist_too_large_or_fake_paus
 
     asyncio.run(main())
 
+
+def test_read_operation_rejects_out_of_uint64_range_without_value_error(fake) -> None:
+    """GrpcSource.read_operation guards uint64 bounds so seq >= 2^64 or < 0 never leaks protobuf ValueError."""
+    server = fake(token=TOKEN)
+
+    async def main() -> None:
+        source = control.GrpcSource(library(), server.address, TOKEN)
+        sink = Sink()
+        source.start(sink)
+        try:
+            await sink.until("synced")
+            assert await source.read_operation((1 << 64) - 1, 2) is None
+            assert await source.read_operation(1 << 64, 2) is None
+            assert await source.read_operation(-1, 2) is None
+            assert await source.wait_queued(1 << 64, 2) is None
+        finally:
+            await source.close()
+
+    asyncio.run(main())
+
+

@@ -69,6 +69,7 @@ class _RegressionSource:
         self.read_operation_entered: asyncio.Event | None = None
         self.read_operation_gate: asyncio.Event | None = None
         self.write_error: SourceError | None = None
+        self.wait_queued_error: SourceError | None = None
         self.snapshot_error: SourceError | None = None
         self.read_operation_error: SourceError | None = None
         self.on_snapshot: Callable[[_RegressionSource, list[str], bool], None] | None = None
@@ -115,6 +116,8 @@ class _RegressionSource:
             self.wait_queued_entered.set()
         if self.wait_queued_gate is not None:
             await self.wait_queued_gate.wait()
+        if self.wait_queued_error is not None:
+            raise self.wait_queued_error
         return self.operations.get(seq)
 
     async def write(
@@ -1343,7 +1346,7 @@ def test_reverse_order_write_conflict_blocks_step_while_queued_allows_step() -> 
             )
             _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
             cs, bs = await t_step
-            assert cs == 200 and bs["staged_writes"]["Engine.engine.throttle"]["status"] == "applied", (cs, bs)
+            assert cs == 200 and bs["staged_writes"]["Engine"]["engine.throttle"]["status"] == "applied", (cs, bs)
 
             # 3. Forward conflict: while step-and-read (writes=None) is active, normal writes on ANY peer get 409.
             fake_run.time_commands.clear()
@@ -1943,8 +1946,8 @@ def test_five_fault_injection_outcomes_unknown_detail_and_stage8_partial() -> No
             assert b5["all_writes_applied"] is False
             assert b5["time"]["to_ns"] == 20 * MS
             assert b5["readings"]["rpm"]["value"] == 1100.0
-            assert b5["writes"]["Engine.engine.throttle"]["status"] == "unknown"
-            assert b5["writes"]["Engine.engine.throttle"]["seq"] == 3
+            assert b5["writes"]["Engine"]["engine.throttle"]["status"] == "unknown"
+            assert b5["writes"]["Engine"]["engine.throttle"]["seq"] == 3
             assert b5["error"]["outcome"] == "unknown"
 
             await fake_run.finish()
@@ -2279,8 +2282,8 @@ def test_rejected_write_outcomes_require_strict_in_range_applied_writes() -> Non
             },
         }
         out = build_write_outcomes(1, writes, op)
-        assert out["Engine.a"]["status"] == "unknown", (bad, out)
-        assert out["Engine.b"]["status"] == "unknown", (bad, out)
+        assert out["Engine"]["a"]["status"] == "unknown", (bad, out)
+        assert out["Engine"]["b"]["status"] == "unknown", (bad, out)
 
     op_zero = {
         "seq": 1,
@@ -2298,8 +2301,8 @@ def test_rejected_write_outcomes_require_strict_in_range_applied_writes() -> Non
         },
     }
     out_zero = build_write_outcomes(1, writes, op_zero)
-    assert out_zero["Engine.a"]["status"] == "not-applied"
-    assert out_zero["Engine.b"]["status"] == "not-applied"
+    assert out_zero["Engine"]["a"]["status"] == "not-applied"
+    assert out_zero["Engine"]["b"]["status"] == "not-applied"
 
     op_one = {
         "seq": 1,
@@ -2317,8 +2320,8 @@ def test_rejected_write_outcomes_require_strict_in_range_applied_writes() -> Non
         },
     }
     out_one = build_write_outcomes(1, writes, op_one)
-    assert out_one["Engine.a"]["status"] == "applied"
-    assert out_one["Engine.b"]["status"] == "not-applied"
+    assert out_one["Engine"]["a"]["status"] == "applied"
+    assert out_one["Engine"]["b"]["status"] == "not-applied"
 
 
 def test_stage8_individual_read_operation_timeout_returns_partial_while_deadline_expiry_returns_504() -> None:
@@ -2367,7 +2370,7 @@ def test_stage8_individual_read_operation_timeout_returns_partial_while_deadline
             assert b_part["time"]["to_ns"] == 10 * MS
             assert b_part["time_epoch"] == 2
             assert b_part["readings"]["rpm"]["value"] == 1200.0
-            assert b_part["writes"]["Engine.engine.throttle"]["status"] == "unknown"
+            assert b_part["writes"]["Engine"]["engine.throttle"]["status"] == "unknown"
 
             # 2. Overall step deadline expiry in Stage 8 still returns 504 step-timeout.
             fake_run.time_commands.clear()
@@ -2452,3 +2455,446 @@ def test_own_command_ids_do_not_accumulate_in_external_command_ids() -> None:
             await fake_run.finish()
 
     asyncio.run(scenario())
+
+
+def test_step_and_read_write_outcome_key_collision_peer_nested() -> None:
+    """Dotted peer names (e.g. 'Engine' + 'Engine.engine') never collide in writes or staged_writes."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        dotted_peer_schema: list[dict[str, Any]] = [
+            {"name": "throttle", "type": "real", "role": "input", "min": 0.0, "max": 100.0},
+            {"name": "speed", "type": "real", "role": "output", "availability": "active"},
+        ]
+        dotted_peer = PeerInfo(
+            "Engine.engine",
+            "ee1",
+            True,
+            dotted_peer_schema,
+            virtual_time=True,
+            step_ns=10 * MS,
+            sample_period_ns=10 * MS,
+        )
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env,
+                sources,
+                paused_at_ms=0,
+                holding=False,
+                time_epoch=1,
+                extra_peers=[dotted_peer],
+            )
+            src.samples["Engine.engine"] = ListSample("ee1", 0, 1, [0.0, 900.0])
+            src.peer_settled["Engine.engine"] = True
+
+            rev = 1
+            epoch = 1
+            cur_ms = 0
+
+            async def _advance_step(step_ms: int, op_outcomes: dict[int, OperationInfo]) -> None:
+                nonlocal rev, epoch, cur_ms
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                cmd = fake_run.time_commands[0]
+                rev += 1
+                epoch += 1
+                cur_ms += step_ms
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=cmd["id"],
+                    accepted=True,
+                    ms=step_ms,
+                    at_ms=cur_ms,
+                    time_epoch=epoch,
+                )
+                src.time = TimeInfo(cur_ms * MS, True, True, False, holding=False, time_epoch=epoch)
+                src.samples["Engine"] = ListSample("e1", cur_ms * MS, rev, [10.0, 1000.0])
+                src.samples["Engine.engine"] = ListSample("ee1", cur_ms * MS, rev, [20.0, 1100.0])
+                for seq, op_info in op_outcomes.items():
+                    src.operations[seq] = op_info
+                _emit_state(
+                    fake_run,
+                    rev=rev,
+                    paused=True,
+                    paused_at_ms=cur_ms,
+                    holding=False,
+                    time_epoch=epoch,
+                )
+
+            # 1. writes forward order: Engine/engine.throttle -> invalid, Engine.engine/throttle -> applied
+            fake_run.time_commands.clear()
+            t1 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {
+                            "Engine": {"engine.throttle": 10},
+                            "Engine.engine": {"throttle": 20},
+                        },
+                    },
+                )
+            )
+            await _advance_step(
+                10,
+                {
+                    1: OperationInfo(
+                        seq=1,
+                        done=True,
+                        targets=[
+                            TargetInfo(peer="Engine", status="invalid", reason="out of range", applied_writes=0),
+                            TargetInfo(peer="Engine.engine", status="applied", applied_at_ns=10 * MS, applied_writes=1),
+                        ],
+                    ),
+                },
+            )
+            c1, b1 = await t1
+            assert c1 == 200, (c1, b1)
+            StepAndReadResponse.model_validate(b1)
+            assert b1["status"] == "partial"
+            assert b1["all_writes_applied"] is False
+            assert b1["error"] is not None and b1["error"]["code"] == "write-not-applied"
+            assert b1["operation"]["state"] == "mixed"
+            assert b1["writes"]["Engine"]["engine.throttle"]["status"] == "not-applied"
+            assert b1["writes"]["Engine.engine"]["throttle"]["status"] == "applied"
+
+            # 2. writes reverse order: Engine.engine/throttle -> applied first, Engine/engine.throttle -> invalid second
+            fake_run.time_commands.clear()
+            t2 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {
+                            "Engine.engine": {"throttle": 20},
+                            "Engine": {"engine.throttle": 10},
+                        },
+                    },
+                )
+            )
+            await _advance_step(
+                10,
+                {
+                    2: OperationInfo(
+                        seq=2,
+                        done=True,
+                        targets=[
+                            TargetInfo(peer="Engine.engine", status="applied", applied_at_ns=20 * MS, applied_writes=1),
+                            TargetInfo(peer="Engine", status="invalid", reason="out of range", applied_writes=0),
+                        ],
+                    ),
+                },
+            )
+            c2, b2 = await t2
+            assert c2 == 200, (c2, b2)
+            StepAndReadResponse.model_validate(b2)
+            assert b2["status"] == "partial"
+            assert b2["all_writes_applied"] is False
+            assert b2["error"] is not None and b2["error"]["code"] == "write-not-applied"
+            assert b2["operation"]["state"] == "mixed"
+            assert b2["writes"]["Engine"]["engine.throttle"]["status"] == "not-applied"
+            assert b2["writes"]["Engine.engine"]["throttle"]["status"] == "applied"
+
+            # 3a. staged_writes forward order via POST /api/write -> staged_operation_seq
+            cw3, bw3 = await env.client.post(
+                "api/write",
+                {
+                    "run_id": run_id,
+                    "instance": inst,
+                    "writes": {
+                        "Engine": {"engine.throttle": 10},
+                        "Engine.engine": {"throttle": 20},
+                    },
+                },
+            )
+            assert cw3 == 200, (cw3, bw3)
+            staged_seq_fwd = bw3["operation"]
+            fake_run.time_commands.clear()
+            t3 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "staged_operation_seq": staged_seq_fwd},
+                )
+            )
+            await _advance_step(
+                10,
+                {
+                    staged_seq_fwd: OperationInfo(
+                        seq=staged_seq_fwd,
+                        done=True,
+                        targets=[
+                            TargetInfo(peer="Engine", status="invalid", reason="out of range", applied_writes=0),
+                            TargetInfo(peer="Engine.engine", status="applied", applied_at_ns=30 * MS, applied_writes=1),
+                        ],
+                    ),
+                },
+            )
+            c3, b3 = await t3
+            assert c3 == 200, (c3, b3)
+            StepAndReadResponse.model_validate(b3)
+            assert b3["status"] == "partial"
+            assert b3["all_writes_applied"] is False
+            assert b3["error"] is not None and b3["error"]["code"] == "write-not-applied"
+            assert b3["staged_writes"]["Engine"]["engine.throttle"]["status"] == "not-applied"
+            assert b3["staged_writes"]["Engine.engine"]["throttle"]["status"] == "applied"
+
+            # 3b. staged_writes reverse order via POST /api/write -> staged_operation_seq
+            cw4, bw4 = await env.client.post(
+                "api/write",
+                {
+                    "run_id": run_id,
+                    "instance": inst,
+                    "writes": {
+                        "Engine.engine": {"throttle": 20},
+                        "Engine": {"engine.throttle": 10},
+                    },
+                },
+            )
+            assert cw4 == 200, (cw4, bw4)
+            staged_seq_rev = bw4["operation"]
+            fake_run.time_commands.clear()
+            t4 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "staged_operation_seq": staged_seq_rev},
+                )
+            )
+            await _advance_step(
+                10,
+                {
+                    staged_seq_rev: OperationInfo(
+                        seq=staged_seq_rev,
+                        done=True,
+                        targets=[
+                            TargetInfo(peer="Engine.engine", status="applied", applied_at_ns=40 * MS, applied_writes=1),
+                            TargetInfo(peer="Engine", status="invalid", reason="out of range", applied_writes=0),
+                        ],
+                    ),
+                },
+            )
+            c4, b4 = await t4
+            assert c4 == 200, (c4, b4)
+            StepAndReadResponse.model_validate(b4)
+            assert b4["status"] == "partial"
+            assert b4["all_writes_applied"] is False
+            assert b4["error"] is not None and b4["error"]["code"] == "write-not-applied"
+            assert b4["staged_writes"]["Engine"]["engine.throttle"]["status"] == "not-applied"
+            assert b4["staged_writes"]["Engine.engine"]["throttle"]["status"] == "applied"
+
+            # 4a. staged_writes fallback when operation_writes(seq) is None and external op_record exists
+            ext_seq = 500
+            fake_run.time_commands.clear()
+            t5 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "staged_operation_seq": ext_seq},
+                )
+            )
+            await _advance_step(
+                10,
+                {
+                    ext_seq: OperationInfo(
+                        seq=ext_seq,
+                        done=True,
+                        targets=[
+                            TargetInfo(peer="Engine", status="applied", applied_at_ns=50 * MS, applied_writes=1),
+                            TargetInfo(peer="Engine.engine", status="applied", applied_at_ns=50 * MS, applied_writes=1),
+                        ],
+                    ),
+                },
+            )
+            c5, b5 = await t5
+            assert c5 == 200, (c5, b5)
+            StepAndReadResponse.model_validate(b5)
+            assert b5["status"] == "ok"
+            assert b5["all_writes_applied"] is True
+            assert b5["staged_writes"]["Engine"][""]["status"] == "applied"
+            assert b5["staged_writes"]["Engine.engine"][""]["status"] == "applied"
+
+            # 4b. staged_writes fallback when operation_writes(seq) is None and op_record is missing
+            missing_seq = 999
+            fake_run.time_commands.clear()
+            t6 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "staged_operation_seq": missing_seq},
+                )
+            )
+            await _advance_step(10, {})
+            c6, b6 = await t6
+            assert c6 == 200, (c6, b6)
+            StepAndReadResponse.model_validate(b6)
+            assert b6["status"] == "partial"
+            assert b6["all_writes_applied"] is False
+            assert b6["staged_writes"]["*"][""]["status"] == "unknown"
+            assert b6["staged_writes"]["*"][""]["reason"] == "operation not found"
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_step_and_read_staged_operation_seq_overflow_rejected_before_side_effects() -> None:
+    """staged_operation_seq >= 2^64 returns HTTP 400 invalid-field with mutated=False and zero write/time RPCs."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            src.write_calls.clear()
+            fake_run.time_commands.clear()
+
+            code, body = await env.client.post(
+                f"api/runs/{run_id}/step-and-read",
+                {
+                    "instance": inst,
+                    "step_ms": 10,
+                    "writes": {"Engine": {"engine.throttle": 55}},
+                    "staged_operation_seq": 18_446_744_073_709_551_616,
+                    "timeout_ms": 250,
+                },
+            )
+            assert code == 400, (code, body)
+            assert body["error"]["code"] == "invalid-field"
+            StepAndReadErrorDetail.model_validate(body["error"]["detail"])
+            assert body["error"]["detail"]["mutated"] is False
+            assert len(src.write_calls) == 0
+            assert len(fake_run.time_commands) == 0
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_step_and_read_sent_write_projected_as_unknown_not_queued() -> None:
+    """Unqueued peer state 'sent' projects as 'unknown' (status='partial'), while 'queued' stays 'queued' ('ok')."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            rev = 1
+            epoch = 1
+            cur_ms = 0
+
+            async def _complete_step(step_ms: int) -> None:
+                nonlocal rev, epoch, cur_ms
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                cmd = fake_run.time_commands[0]
+                rev += 1
+                epoch += 1
+                cur_ms += step_ms
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=cmd["id"],
+                    accepted=True,
+                    ms=step_ms,
+                    at_ms=cur_ms,
+                    time_epoch=epoch,
+                )
+                src.time = TimeInfo(cur_ms * MS, True, True, False, holding=False, time_epoch=epoch)
+                src.samples["Engine"] = ListSample("e1", cur_ms * MS, rev, [0.0, 900.0])
+                _emit_state(
+                    fake_run,
+                    rev=rev,
+                    paused=True,
+                    paused_at_ms=cur_ms,
+                    holding=False,
+                    time_epoch=epoch,
+                )
+
+            # 1. POST /api/write times out in wait_queued -> HTTP 504 with detail.state == "sent".
+            src.wait_queued_error = SourceError("timeout", "DEADLINE_EXCEEDED: wait for queued timed out")
+            cw, bw = await env.client.post(
+                "api/write",
+                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 45}}},
+            )
+            src.wait_queued_error = None
+            assert cw == 504, (cw, bw)
+            assert bw["error"]["detail"]["state"] == "sent"
+            sent_seq = bw["error"]["detail"]["operation"]
+            src.operations[sent_seq] = OperationInfo(
+                seq=sent_seq,
+                done=False,
+                targets=[TargetInfo(peer="Engine", status="sent")],
+            )
+
+            fake_run.time_commands.clear()
+            t1 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "staged_operation_seq": sent_seq},
+                )
+            )
+            await _complete_step(10)
+            c1, b1 = await t1
+            assert c1 == 200, (c1, b1)
+            StepAndReadResponse.model_validate(b1)
+            assert b1["status"] == "partial"
+            assert b1["all_writes_applied"] is False
+            assert b1["error"] is not None
+            assert b1["error"]["code"] == "write-failed"
+            assert b1["error"]["outcome"] == "unknown"
+            assert b1["staged_writes"]["Engine"]["engine.throttle"]["status"] == "unknown"
+            assert b1["staged_writes"]["Engine"]["engine.throttle"]["peer_state"] == "sent"
+
+            # 2. External gRPC seq (done=False, target.status="sent") passed as staged_operation_seq.
+            ext_sent_seq = 777
+            src.operations[ext_sent_seq] = OperationInfo(
+                seq=ext_sent_seq,
+                done=False,
+                targets=[TargetInfo(peer="Engine", status="sent")],
+            )
+            fake_run.time_commands.clear()
+            t2 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "staged_operation_seq": ext_sent_seq},
+                )
+            )
+            await _complete_step(10)
+            c2, b2 = await t2
+            assert c2 == 200, (c2, b2)
+            StepAndReadResponse.model_validate(b2)
+            assert b2["status"] == "partial"
+            assert b2["all_writes_applied"] is False
+            assert b2["error"] is not None
+            assert b2["error"]["code"] == "write-failed"
+            assert b2["error"]["outcome"] == "unknown"
+            assert b2["staged_writes"]["Engine"][""]["status"] == "unknown"
+            assert b2["staged_writes"]["Engine"][""]["peer_state"] == "sent"
+
+            # 3. Control: genuine queued write (done=False, target.status="queued") remains ok / queued.
+            cw_ok, bw_ok = await env.client.post(
+                "api/write",
+                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 60}}, "at_ms": 100},
+            )
+            assert cw_ok == 200, (cw_ok, bw_ok)
+            queued_seq = bw_ok["operation"]
+            fake_run.time_commands.clear()
+            t3 = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {"instance": inst, "step_ms": 10, "staged_operation_seq": queued_seq},
+                )
+            )
+            await _complete_step(10)
+            c3, b3 = await t3
+            assert c3 == 200, (c3, b3)
+            StepAndReadResponse.model_validate(b3)
+            assert b3["status"] == "ok"
+            assert b3["all_writes_applied"] is False
+            assert b3["error"] is None
+            assert b3["staged_writes"]["Engine"]["engine.throttle"]["status"] == "queued"
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+

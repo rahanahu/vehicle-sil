@@ -986,12 +986,12 @@ class StepCoordinator:
                           "the GUI server is stopping while reconciling write outcomes", phase="operation")
 
         op_record: dict[str, Any] | None = None
-        writes_out: dict[str, dict[str, Any]] = {}
+        writes_out: dict[str, dict[str, dict[str, Any]]] = {}
         if step.operation_seq is not None:
             op_record = await self._reconcile_operation(run, step, step.operation_seq, timeout_ms=req.timeout_ms)
             writes_out = build_write_outcomes(step.operation_seq, parsed_writes, op_record)
 
-        staged_out: dict[str, dict[str, Any]] | None = None
+        staged_out: dict[str, dict[str, dict[str, Any]]] | None = None
         if req.staged_operation_seq is not None:
             staged_record = await self._reconcile_operation(
                 run, step, req.staged_operation_seq, timeout_ms=req.timeout_ms
