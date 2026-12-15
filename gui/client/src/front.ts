@@ -42,16 +42,15 @@ import { outsideRows } from './front-outside';
 import { type StagedParameterController, createStagedParameterController } from './front-staged';
 import { runFrontSweep } from './front-sweep';
 import {
+  copyWriteTarget,
+  enqueueFrontSingleVariable,
   enqueueFrontVariables,
-  externalWriteTrackerOf,
   makeVariable,
   normalizeFrontVariableWrites,
   refOf,
-  registerExternalWriteTracker,
-  registerVariableEditorBridge,
   validateFrontWriteOptions,
-  variableEditorBridge,
 } from './front-variable';
+import { sameRunTarget, type RunTarget } from './session';
 import { type CloseWaitHook, waitUntil } from './front-wait';
 import { Readable, derived } from './values';
 
@@ -328,15 +327,64 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     if (link === 'rejected' || link === 'incompatible') {
       return new ActionError(link, writeControl.get().reason?.message ?? link, 'refused');
     }
-    if (link === 'offline' && low.session.currentInstance() === null) {
+    if (link === 'offline') {
       const why = linkProblem(s);
       return new ActionError('offline', why?.message ?? 'offline', 'refused');
     }
     return null;
   };
 
-  const waitWriteSync = (signal?: AbortSignal): Promise<void> =>
-    actions.waitForSync('write', false, undefined, signal);
+  const snapshotWriteTarget = (): RunTarget | null => {
+    const current = low.session.currentTarget();
+    return current ? { instance: current.instance, run_id: current.run_id } : null;
+  };
+
+  const waitWriteSync = (entryTarget: RunTarget | null, signal?: AbortSignal): Promise<void> =>
+    actions.waitForSync('write', false, undefined, signal, undefined, entryTarget);
+
+  const checkPostSyncWriteGate = (
+    entryTarget: RunTarget | null,
+    signal?: AbortSignal,
+  ): { error: ActionError } | { target: RunTarget | null } => {
+    if (closed) {
+      return {
+        error: new ActionError(
+          'closed',
+          'the client was closed before the write was sent',
+          'refused',
+        ),
+      };
+    }
+    if (signal?.aborted) {
+      return {
+        error: new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+      };
+    }
+    const s = snapshot();
+    const link = linkOf(s);
+    if (link === 'rejected' || link === 'incompatible') {
+      return {
+        error: new ActionError(link, writeControl.get().reason?.message ?? link, 'refused'),
+      };
+    }
+    const current = snapshotWriteTarget();
+    if (entryTarget !== null && !sameRunTarget(entryTarget, current)) {
+      return {
+        error: new ActionError(
+          'session-changed',
+          'the target run changed before the write was sent',
+          'refused',
+        ),
+      };
+    }
+    const linkErr = refuseWriteForLink();
+    if (linkErr) return { error: linkErr };
+    if (link === 'connecting') {
+      const why = linkProblem(s);
+      return { error: new ActionError('offline', why?.message ?? 'offline', 'refused') };
+    }
+    return { target: entryTarget ?? current };
+  };
 
   const stagedController = createStagedParameterController({
     low,
@@ -350,7 +398,6 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     onError,
     makeCloseHook,
     refuseWriteForLink,
-    getVariable: lookupVariable,
   });
   staged = stagedController;
 
@@ -604,19 +651,30 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
             );
           }
+          const linkErr = refuseWriteForLink();
+          if (linkErr) return Promise.reject(linkErr);
+          const explicitTarget = copyWriteTarget(writeOptions);
+          const entryTarget = explicitTarget ?? snapshotWriteTarget();
           retain();
+          const send = (pinnedTarget: RunTarget | null) =>
+            enqueueFrontSingleVariable(
+              low,
+              named,
+              value,
+              refuseWriteForLink,
+              writeOptions,
+              pinnedTarget,
+            );
           const promise =
             linkOf(snapshot()) !== 'connecting'
-              ? base.enqueue(value, writeOptions)
-              : waitWriteSync(writeOptions?.signal).then(() => {
-                  if (closed) {
-                    throw new ActionError(
-                      'closed',
-                      'the client was closed before the write was sent',
-                      'refused',
-                    );
-                  }
-                  return base.enqueue(value, writeOptions);
+              ? (() => {
+                  const gate = checkPostSyncWriteGate(entryTarget, writeOptions?.signal);
+                  return 'error' in gate ? Promise.reject(gate.error) : send(gate.target);
+                })()
+              : waitWriteSync(entryTarget, writeOptions?.signal).then(() => {
+                  const gate = checkPostSyncWriteGate(entryTarget, writeOptions?.signal);
+                  if ('error' in gate) throw gate.error;
+                  return send(gate.target);
                 });
           return promise.finally(release);
         };
@@ -654,10 +712,6 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
             ),
         };
         variable = wrapped;
-        const bridge = variableEditorBridge(base);
-        if (bridge) registerVariableEditorBridge(variable, bridge);
-        const extTracker = externalWriteTrackerOf(base);
-        if (extTracker) registerExternalWriteTracker(variable, extTracker);
         variableRefs.set(key, new WeakRef(variable));
         variableFinalizer?.register(variable, key);
       }
@@ -682,22 +736,17 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       } catch (error) {
         return Promise.reject(actionError(error));
       }
+      const linkErr = refuseWriteForLink();
+      if (linkErr) return Promise.reject(linkErr);
+      const explicitTarget = copyWriteTarget(writeOptions);
+      const entryTarget = explicitTarget ?? snapshotWriteTarget();
       const send = () => {
-        if (closed) {
-          return Promise.reject(
-            new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
-          );
-        }
-        return enqueueFrontVariables(
-          low,
-          grouped,
-          refuseWriteForLink,
-          lookupVariable,
-          writeOptions,
-        );
+        const gate = checkPostSyncWriteGate(entryTarget, writeOptions?.signal);
+        if ('error' in gate) return Promise.reject(gate.error);
+        return enqueueFrontVariables(low, grouped, refuseWriteForLink, writeOptions, gate.target);
       };
       if (linkOf(snapshot()) !== 'connecting') return send();
-      return waitWriteSync(writeOptions?.signal).then(send);
+      return waitWriteSync(entryTarget, writeOptions?.signal).then(send);
     },
     writeVariables: (writes, writeOptions) => {
       if (closed) {
@@ -718,24 +767,19 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       } catch (error) {
         return Promise.reject(actionError(error));
       }
+      const linkErr = refuseWriteForLink();
+      if (linkErr) return Promise.reject(linkErr);
+      const explicitTarget = copyWriteTarget(writeOptions);
+      const entryTarget = explicitTarget ?? snapshotWriteTarget();
       const send = () => {
-        if (closed) {
-          return Promise.reject(
-            new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
-          );
-        }
-        return enqueueFrontVariables(
-          low,
-          grouped,
-          refuseWriteForLink,
-          lookupVariable,
-          writeOptions,
-        );
+        const gate = checkPostSyncWriteGate(entryTarget, writeOptions?.signal);
+        if ('error' in gate) return Promise.reject(gate.error);
+        return enqueueFrontVariables(low, grouped, refuseWriteForLink, writeOptions, gate.target);
       };
       const queuedPromise =
         linkOf(snapshot()) !== 'connecting'
           ? send()
-          : waitWriteSync(writeOptions?.signal).then(send);
+          : waitWriteSync(entryTarget, writeOptions?.signal).then(send);
       return queuedPromise.then((queued) =>
         queued.applied({
           ...(writeOptions?.timeoutMs !== undefined ? { timeoutMs: writeOptions.timeoutMs } : {}),

@@ -1,7 +1,12 @@
-import { clientBatchCoordinator, clientErrorSink, isClientVariableStale } from './client';
+import {
+  clientBatchCoordinator,
+  clientErrorSink,
+  clientVariableBinder,
+  isClientVariableStale,
+} from './client';
 import { sameData } from './front-compose';
 import { ActionError, type Control, type Front, type VariableView } from './front-types';
-import { refOf, variableEditorBridge, viewOf, type VariableEditorBridge } from './front-variable';
+import { refOf, viewOf } from './front-variable';
 import { isHolding, isRunActive, launcherAnswer } from './session-state';
 import { Writable, rethrowLater } from './values';
 import type { BoundVariable } from './variable-binding';
@@ -18,7 +23,6 @@ import {
 
 const WATCH_VARIABLES_OPTION_FIELDS = new Set(['periodMs', 'immediate']);
 const IDLE: WriteStatus = { kind: 'idle' };
-const NO_TRACK = { writing: false, problem: null };
 
 export type VariableRefMap = Readonly<Record<string, string | VariableRef>>;
 
@@ -121,17 +125,6 @@ interface ParsedEntry {
 interface UniqueTarget {
   readonly refKey: string;
   readonly ref: VariableRef;
-  readonly bridge: VariableEditorBridge | undefined;
-}
-
-function resolveBridge(front: Front, ref: VariableRef): VariableEditorBridge | undefined {
-  if (typeof front.variable !== 'function') return undefined;
-  try {
-    const arg = ref.peer.includes('.') ? ref : `${ref.peer}.${ref.name}`;
-    return variableEditorBridge(front.variable(arg));
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -182,13 +175,13 @@ export function watchVariables<T extends VariableRefMap>(
       uniqueByKey.set(refKey, {
         refKey,
         ref,
-        bridge: resolveBridge(front, ref),
       });
     }
   }
   const targets = [...uniqueByKey.values()];
 
   const low = front.low;
+  const binder = clientVariableBinder(low);
   const onError = clientErrorSink(low) ?? rethrowLater;
   const isStaleFn = (low.variables as { isStale?(ref: VariableRef): boolean }).isStale;
   const groupWatch = low.variables.watch(
@@ -248,46 +241,51 @@ export function watchVariables<T extends VariableRefMap>(
     const pauseStopPoint = pauseStopPointOf(session);
     const viewByKey = new Map<string, VariableView>();
     const readings: VariableReading[] = [];
-    for (const { refKey, ref, bridge } of targets) {
-      const info = table.get(ref.peer)?.get(ref.name);
-      const peerConnected = connectedPeers.has(ref.peer);
+    for (const { refKey, ref } of targets) {
       const reading = groupWatch.value(ref);
       if (reading) readings.push(reading);
-      const awaitingRefresh = isStaleFn
-        ? isStaleFn.call(low.variables, ref)
-        : isClientVariableStale(low, ref);
-      const condition = valueCondition({
-        status: varsState.status,
-        known: info !== undefined,
-        reading,
-        connected,
-        peerConnected,
-        readFailing,
-        awaitingRefresh,
-        pauseStopPoint,
-      });
-      const launcherRefuses =
-        bridge !== undefined || session !== null ? launcherAns.reason !== null : false;
-      const block = writeBlock({
-        info,
-        status: varsState.status,
-        connected,
-        beforeStart,
-        peerConnected,
-        launcherRefuses,
-      });
-      const bound: BoundVariable = {
-        ref,
-        info,
-        availability: varsState.availability.get(ref.peer)?.get(ref.name) ?? 'unknown',
-        reading,
-        condition,
-        block,
-        launcherReason: block === 'launcher' ? launcherAns.reason : null,
-        writeStatus: IDLE,
-        pending: null,
-      };
-      const view = bridge ? bridge.viewFor(bound) : viewOf(bound, NO_TRACK, fallbackLauncher);
+      let view: VariableView;
+      if (binder) {
+        const bound = binder.snapshotFor(ref, reading);
+        view = viewOf(bound, binder.hasActiveWrite(ref), binder.problem(ref), fallbackLauncher);
+      } else {
+        const info = table.get(ref.peer)?.get(ref.name);
+        const peerConnected = connectedPeers.has(ref.peer);
+        const awaitingRefresh = isStaleFn
+          ? isStaleFn.call(low.variables, ref)
+          : isClientVariableStale(low, ref);
+        const condition = valueCondition({
+          status: varsState.status,
+          known: info !== undefined,
+          reading,
+          connected,
+          peerConnected,
+          readFailing,
+          awaitingRefresh,
+          pauseStopPoint,
+        });
+        const launcherRefuses = session !== null ? launcherAns.reason !== null : false;
+        const block = writeBlock({
+          info,
+          status: varsState.status,
+          connected,
+          beforeStart,
+          peerConnected,
+          launcherRefuses,
+        });
+        const bound: BoundVariable = {
+          ref,
+          info,
+          availability: varsState.availability.get(ref.peer)?.get(ref.name) ?? 'unknown',
+          reading,
+          condition,
+          block,
+          launcherReason: block === 'launcher' ? launcherAns.reason : null,
+          writeStatus: IDLE,
+          pending: null,
+        };
+        view = viewOf(bound, false, null, fallbackLauncher);
+      }
       viewByKey.set(refKey, view);
     }
 
@@ -394,9 +392,10 @@ export function watchVariables<T extends VariableRefMap>(
     if (batch) {
       stops.push(batch.onFlush(flush));
     }
-    for (const { bridge } of targets) {
-      if (bridge) {
-        stops.push(bridge.subscribeWriteMeta(refresh));
+    if (binder) {
+      stops.push(binder.onCompoundChange(refresh));
+      for (const { ref } of targets) {
+        stops.push(binder.onChange(ref, refresh));
       }
     }
     stops.push(

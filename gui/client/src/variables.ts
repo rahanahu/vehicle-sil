@@ -3,6 +3,7 @@ import type { VariableAvailability } from './protocol';
 import { ErrorSink, Readable, Writable, rethrowLater } from './values';
 import {
   ClientVariables,
+  InternalQueuedOperation,
   NO_VARIABLES,
   OPERATIONS_KEPT,
   OperationView,
@@ -84,6 +85,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   private settlementSeq = 0;
   private resumedBeforeHello = false;
   private resyncedBeforeHello = false;
+  private readonly defaultWatchPeriod: number;
   private readonly stateValue: Writable<VariablesState>;
   private readonly operationsValue: Writable<readonly OperationView[]>;
   private readonly problemValue: Writable<WatchProblem | null>;
@@ -107,6 +109,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     defaultWatchPeriodMs: number = WATCH_PERIOD_MS,
     onMinPeriodChange?: (minPeriodMs: number | null) => void,
   ) {
+    this.defaultWatchPeriod = defaultWatchPeriodMs;
     this.stateValue = new Writable<VariablesState>(NO_VARIABLES, Object.is, onError);
     this.operationsValue = new Writable<readonly OperationView[]>([], Object.is, onError);
     this.problemValue = new Writable<WatchProblem | null>(null, Object.is, onError);
@@ -555,6 +558,18 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   }
 
   /**
+   * Internal path for `VariableBinder`: invokes `onQueuedSync(seq, queued)` synchronously when the HTTP 200 answer
+   * arrives so unified binder state updates in the same turn with passive `ON_SETTLED` settlement.
+   */
+  enqueueWithSyncHook(
+    writes: Record<string, Record<string, number | boolean | string>>,
+    options?: WriteOptions,
+    onQueuedSync?: (seq: number, queued: InternalQueuedOperation) => void,
+  ): Promise<InternalQueuedOperation> {
+    return this.writes.enqueueWithSyncHook(writes, options, onQueuedSync);
+  }
+
+  /**
    * Internal path for `VariableBinder`: invokes `onQueued(seq)` synchronously when the HTTP 200 answer arrives so
    * synchronous widget state (`BoundVariable.writeStatus` / held-value dispatch) transitions in the same turn, then
    * waits on the same four-mode clock-aware watchdog (`waitForApplied`).
@@ -564,6 +579,10 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     onQueued: (seq: number) => void,
   ): Promise<OperationView> {
     return this.writes.enqueueForBinder(writes, onQueued);
+  }
+
+  defaultWatchPeriodMs(): number {
+    return this.defaultWatchPeriod;
   }
 
   write(

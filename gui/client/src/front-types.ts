@@ -475,6 +475,8 @@ export interface VariableView {
 
 /** Options of `variable.enqueue(value, options)` and `variable.write(value, options)`. */
 export interface FrontWriteOptions {
+  /** Pins the write to a specific `{ instance, run_id }` run target; rejects with `session-changed`/`refused` if the active run differs. */
+  target?: RunTarget;
   /** Virtual time at which to apply the write (ms). Omitted: the next step of the ECU. */
   atMs?: number;
   /** If `atMs` cannot be met: `'reject'` (default; not applied) or `'apply'` (applied in the next step). */
@@ -485,6 +487,9 @@ export interface FrontWriteOptions {
   keepalive?: boolean;
   /** Aborts the write or wait (`ActionError('aborted', ...)`). */
   signal?: AbortSignal;
+  /** Compile-time guard rejecting bare `RunTarget` fields on write options. */
+  readonly instance?: never;
+  readonly run_id?: never;
 }
 
 /** Confirmed application of a variable write (`queued.applied()` / `variable.write()`). */

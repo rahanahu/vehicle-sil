@@ -396,6 +396,7 @@ export interface ClientParts {
   onError: ErrorSink;
   runControl: RunControl;
   sessionFeed: SessionFeed;
+  binder: VariableBinder;
   connectionEpoch: Readable<number>;
   valuesSimMs: Readable<number | null>;
 }
@@ -446,6 +447,7 @@ function createBatchCoordinator(onError: ErrorSink): BatchCoordinator {
 const clientErrorSinks = new WeakMap<GuiClient, ErrorSink>();
 const clientStaleChecks = new WeakMap<GuiClient, (ref: VariableRef) => boolean>();
 const clientBatches = new WeakMap<GuiClient, BatchCoordinator>();
+const clientBinders = new WeakMap<GuiClient, VariableBinder>();
 
 /** Use the client's error sink for readables built on top of it. */
 export function clientErrorSink(client: GuiClient): ErrorSink | undefined {
@@ -460,6 +462,11 @@ export function isClientVariableStale(client: GuiClient, ref: VariableRef): bool
 /** Internal helper for front-layer helpers to coalesce notifications across a single SessionFeed batch. */
 export function clientBatchCoordinator(client: GuiClient): BatchCoordinator | undefined {
   return clientBatches.get(client);
+}
+
+/** Internal accessor for the single GuiClient-owned VariableBinder coordinator. */
+export function clientVariableBinder(client: GuiClient): VariableBinder | undefined {
+  return clientBinders.get(client);
 }
 
 export const CLIENT_OPTION_FIELDS = new Set([
@@ -674,9 +681,14 @@ export function buildClient(options: ClientOptions): ClientParts {
 
   const binder = new VariableBinder({
     variables,
+    connectionState: connection.state,
     ready: session.ready,
-    connectionEpoch: () => connection.batchEpoch(),
+    rejected: session.rejected,
+    incompatible: session.incompatible,
+    connectionEpoch: () => connection.epoch.get(),
+    subscribeConnectionEpoch: (listener) => connection.epoch.subscribe(listener),
     session: session.session,
+    currentTarget: () => session.currentTarget(),
     onError,
   });
 
@@ -1334,12 +1346,14 @@ export function buildClient(options: ClientOptions): ClientParts {
   clientErrorSinks.set(client, onError);
   clientStaleChecks.set(client, (ref) => variables.isStale(ref));
   clientBatches.set(client, batch);
+  clientBinders.set(client, binder);
   return {
     client,
     http,
     onError,
     runControl: run,
     sessionFeed: session,
+    binder,
     connectionEpoch: connection.epoch,
     valuesSimMs: variables.valuesSimMs,
   };

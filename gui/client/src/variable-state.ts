@@ -170,6 +170,7 @@ export function sameCondition(a: ValueCondition, b: ValueCondition): boolean {
  * - ended: the run has ended.
  * - missing: the variable is not in the current run.
  * - peer-disconnected: that ECU is not connected to the Control Server.
+ * - step-in-progress: a compound step-and-read operation owns the write exclusion gate on this client.
  * - launcher: the launcher does not take a write now (`allowed.write` of its `state`, for example `scenario-running`
  *   while a scenario plays), or has not said yet that it does (no `state` yet: `unsupported`). Its reason, code and
  *   sentence, is BoundVariable.launcherReason (launcherAnswer of session-state.ts).
@@ -187,6 +188,7 @@ export type WriteBlock =
   | 'ended'
   | 'missing'
   | 'peer-disconnected'
+  | 'step-in-progress'
   | 'launcher'
   | 'parameter'
   | 'no-range'
@@ -203,6 +205,8 @@ export interface WriteBlockInput {
   peerConnected: boolean;
   /** Whether the launcher does not take a write now, or has not said that it does (launcherAnswer(state, 'write')). */
   launcherRefuses: boolean;
+  /** Whether a compound step-and-read operation currently holds the client write exclusion gate. */
+  compoundStepActive?: boolean;
 }
 
 /**
@@ -217,6 +221,7 @@ export function writeBlock(input: WriteBlockInput): WriteBlock | null {
   if (status !== 'ready') return 'not-ready';
   if (info === undefined) return 'missing';
   if (!input.peerConnected) return 'peer-disconnected';
+  if (input.compoundStepActive) return 'step-in-progress';
   if (input.launcherRefuses) return 'launcher';
   if (info.role === 'parameter' && !input.beforeStart) return 'parameter';
   return null;

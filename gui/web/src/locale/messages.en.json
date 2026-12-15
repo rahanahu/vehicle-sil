@@ -462,10 +462,6 @@
       "source": "TX キャンセル: {$INTERPOLATION} / RX 抑止: {$INTERPOLATION_1}",
       "target": "TX canceled: {$INTERPOLATION} / RX suppressed: {$INTERPOLATION_1}"
     },
-    "canFaultDropUnmeasured": {
-      "source": "未計測",
-      "target": "unmeasured"
-    },
     "canFaultPlacementEcuGate": {
       "source": "ECU ゲート (ecu_gate)",
       "target": "ECU gate (ecu_gate)"
@@ -485,6 +481,10 @@
     "canFaultDirectionBoth": {
       "source": "送受信遮断 (both)",
       "target": "Cut TX and RX (both)"
+    },
+    "canFaultDropUnmeasured": {
+      "source": "未計測",
+      "target": "unmeasured"
     },
     "canFaultUnappliedWindow": {
       "source": "未適用（要求: {$start} ms）",
@@ -4325,6 +4325,10 @@
     "4163783494160006079": {
       "source": "ECU がつながっていないので書けません",
       "target": "Cannot write: the ECU is not connected"
+    },
+    "8694408878515841960": {
+      "source": "ステップ実行と読み取りの途中なので書けません",
+      "target": "Cannot write while step-and-read is in progress"
     },
     "9099861318126985288": {
       "source": "範囲（最小と最大）のない変数なので、スライダーは使えません（数値の入力を使ってください）",

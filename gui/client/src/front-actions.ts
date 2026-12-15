@@ -1254,16 +1254,23 @@ export class FrontActions {
         new ActionError('closed', 'the client was closed before stop was sent', 'refused'),
       );
     }
+    const explicitTarget = target
+      ? { instance: target.instance, run_id: target.run_id }
+      : undefined;
     // Explicit stop on an already-observed controllable T works immediately, even while a start Ack is pending.
-    if (target && !this.hasUnobservedStart() && this.isObservedControllableTarget(target)) {
-      return this.stopReady(target);
+    if (
+      explicitTarget &&
+      !this.hasUnobservedStart() &&
+      this.isObservedControllableTarget(explicitTarget)
+    ) {
+      return this.stopReady(explicitTarget);
     }
     if (this.needsSyncForStop()) {
       const callStartEpoch = this.startEpoch;
-      const entryTarget = !target ? this.snapshotTarget() : null;
+      const entryTarget = explicitTarget ?? this.snapshotTarget();
       const entryKey = entryTarget ? JSON.stringify(entryTarget) : null;
       if (
-        !target &&
+        !explicitTarget &&
         this.syncingStop &&
         this.syncingStop.startEpoch === callStartEpoch &&
         this.syncingStop.entryKey === entryKey
@@ -1294,7 +1301,7 @@ export class FrontActions {
               new ActionError(postSyncLink, why?.message ?? postSyncLink, 'refused'),
             );
           }
-          if (!target && this.startEpoch !== callStartEpoch) {
+          if (!explicitTarget && this.startEpoch !== callStartEpoch) {
             return this.fail(
               new ActionError(
                 'not-running',
@@ -1303,17 +1310,19 @@ export class FrontActions {
               ),
             );
           }
-          return this.stopReady(target);
+          return this.stopReady(explicitTarget ?? entryTarget ?? undefined);
         },
         (error: unknown) => {
           if (this.syncingStop?.promise === pending) this.syncingStop = null;
           throw error;
         },
       );
-      if (!target) this.syncingStop = { promise: pending, startEpoch: callStartEpoch, entryKey };
+      if (!explicitTarget) {
+        this.syncingStop = { promise: pending, startEpoch: callStartEpoch, entryKey };
+      }
       return pending;
     }
-    return this.stopReady(target);
+    return this.stopReady(explicitTarget);
   }
 
   private stopReady(target?: RunTarget): Promise<void> {
@@ -1355,13 +1364,17 @@ export class FrontActions {
         new ActionError('starting', 'wait until the new run can be identified', 'refused'),
       );
     }
-    const observedExplicit = target !== undefined && this.isObservedControllableTarget(target);
+    const explicitTarget = target
+      ? { instance: target.instance, run_id: target.run_id }
+      : undefined;
+    const observedExplicit =
+      explicitTarget !== undefined && this.isObservedControllableTarget(explicitTarget);
     if (!observedExplicit && this.needsSyncForStop()) {
       const callStartEpoch = this.startEpoch;
-      const entryTarget = !target ? this.snapshotTarget() : null;
+      const entryTarget = explicitTarget ?? this.snapshotTarget();
       const entryKey = entryTarget ? JSON.stringify(entryTarget) : null;
       if (
-        !target &&
+        !explicitTarget &&
         this.syncingForceStop &&
         this.syncingForceStop.startEpoch === callStartEpoch &&
         this.syncingForceStop.entryKey === entryKey
@@ -1395,7 +1408,7 @@ export class FrontActions {
               new ActionError(postSyncLink, why?.message ?? postSyncLink, 'refused'),
             );
           }
-          if (!target && this.startEpoch !== callStartEpoch) {
+          if (!explicitTarget && this.startEpoch !== callStartEpoch) {
             return this.fail(
               new ActionError(
                 'not-running',
@@ -1404,19 +1417,19 @@ export class FrontActions {
               ),
             );
           }
-          return this.forceStopReady(target);
+          return this.forceStopReady(explicitTarget ?? entryTarget ?? undefined);
         },
         (error: unknown) => {
           if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
           throw error;
         },
       );
-      if (!target) {
+      if (!explicitTarget) {
         this.syncingForceStop = { promise: pending, startEpoch: callStartEpoch, entryKey };
       }
       return pending;
     }
-    return this.forceStopReady(target);
+    return this.forceStopReady(explicitTarget);
   }
 
   private forceStopReady(target?: RunTarget): Promise<void> {

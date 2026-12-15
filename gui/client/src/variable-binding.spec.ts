@@ -1,4 +1,4 @@
-import { GuiClient } from './client';
+import { GuiClient, clientVariableBinder } from './client';
 import {
   createFront,
   createVariableEditor,
@@ -2309,5 +2309,78 @@ describe('client.variables.bind', () => {
       message: 'refused by server',
     });
     b5.close();
+  });
+
+  it('PR3a: uses connection.epoch (not batchEpoch) on sending WS drop and enforces GuiClient compound exclusion seam', async () => {
+    await deliver(hello(), synced());
+    const binder = clientVariableBinder(client);
+    expect(binder).toBeDefined();
+
+    // 1) connection.epoch increments on WS close during sending notification -> 0 HTTP POSTs
+    const demand = client.variables.bind(ref('engine.demand'));
+    let closedOnce = false;
+    const stopDrop = demand.state.subscribe((s) => {
+      if (s.writeStatus.kind === 'sending' && !closedOnce) {
+        closedOnce = true;
+        socket().close(1006, 'drop');
+      }
+    });
+    demand.write(42);
+    expect(closedOnce).toBe(true);
+    http.expectNone('api/write');
+    expect(demand.state.get().writeStatus.kind).toBe('dropped');
+    stopDrop();
+
+    // Reconnect and verify compound seam
+    await vi.advanceTimersByTimeAsync(500);
+    socket().open();
+    deliver = createStreamDeliver(socket);
+    await deliver(hello(), synced());
+
+    // 2) Normal write in sending blocks beginCompoundStep(); queued-only allows beginCompoundStep()
+    const enqueueP = front.variable('Engine.engine.demand').enqueue(50);
+    expect(binder!.hasActiveNormalWriteAdmission()).toBe(true);
+    expect(binder!.beginCompoundStep()).toBeNull();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 10 });
+    await expect(enqueueP).resolves.toMatchObject({ seq: 10 });
+
+    // Now write is only queued (apply-wait): hasActiveNormalWriteAdmission() MUST be false!
+    expect(binder!.hasActiveNormalWriteAdmission()).toBe(false);
+    const tok = binder!.beginCompoundStep();
+    expect(tok).not.toBeNull();
+    expect(binder!.isCompoundStepActive()).toBe(true);
+
+    // 3) Compound step active blocks ALL keys with WriteBlock='step-in-progress', rejects writeLatest/enqueue/batch with 0 HTTP and no post-step auto-pump
+    expect(demand.state.get().block).toBe('step-in-progress');
+    expect(front.variable('Engine.engine.demand').get()).toMatchObject({
+      can_write: false,
+      block: 'step-in-progress',
+      why: { code: 'step-in-progress' },
+    });
+    expect(front.variable('Engine.engine.offset').get()).toMatchObject({
+      can_write: false,
+      block: 'step-in-progress',
+    });
+    demand.write(77); // latest dropped without storing
+    await expect(front.variable('Engine.engine.demand').enqueue(77)).rejects.toMatchObject({
+      code: 'step-in-progress',
+      outcome: 'refused',
+    });
+    await expect(front.enqueueVariables({ Engine: { 'engine.offset': 12 } })).rejects.toMatchObject(
+      {
+        code: 'step-in-progress',
+        outcome: 'refused',
+      },
+    );
+    http.expectNone('api/write');
+
+    // 4) Wrong token cannot end compound step; exact token releases with zero post-step auto-pump
+    expect(binder!.endCompoundStep(Symbol('wrong'))).toBe(false);
+    expect(binder!.isCompoundStepActive()).toBe(true);
+    expect(binder!.endCompoundStep(tok!)).toBe(true);
+    expect(binder!.isCompoundStepActive()).toBe(false);
+    expect(demand.state.get().block).toBeNull();
+    http.expectNone('api/write');
+    demand.close();
   });
 });

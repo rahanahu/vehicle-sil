@@ -85,6 +85,7 @@ const BLOCKS: Record<Exclude<WriteBlock, 'launcher'>, string> = {
   ended: $localize`実行が終わったので書けません`,
   missing: $localize`この実行にない変数なので書けません`,
   'peer-disconnected': $localize`ECU がつながっていないので書けません`,
+  'step-in-progress': $localize`ステップ実行と読み取りの途中なので書けません`,
   'no-range': $localize`範囲（最小と最大）のない変数なので、スライダーは使えません（数値の入力を使ってください）`,
   'no-value': $localize`値がまだないので動かせません（値が届くと動かせます）`,
   parameter: $localize`パラメーターは、止めて始めた実行の最初のステップの前だけ書けます`,

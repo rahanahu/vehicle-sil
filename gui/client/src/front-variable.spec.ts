@@ -345,21 +345,22 @@ describe('the front door: a variable', () => {
       });
       rig.http.expectNone('api/write');
 
-      // Competing scheduled writes (atMs: 50 and atMs: 100): writing stays true until BOTH settle!
+      // Competing scheduled writes (atMs: 50 and atMs: 100): HTTP admission is serialized per key,
+      // then both remain queued concurrently and writing stays true until BOTH settle!
       const q1Promise = variable.enqueue(25, { atMs: 50 });
       const q2Promise = variable.enqueue(75, { atMs: 100 });
       expect(variable.get().writing).toBe(true);
-      expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(2);
-      const [req1, req2] = rig.http.requests.splice(0, 2);
+      const req1 = rig.http.expectOne('api/write');
       expect(req1.request.body).toMatchObject({
         at_ms: 50,
         writes: { Engine: { 'engine.offset': 25 } },
       });
+      req1.flush({ run_id: '1', operation: 10 });
+      const req2 = rig.http.expectOne('api/write');
       expect(req2.request.body).toMatchObject({
         at_ms: 100,
         writes: { Engine: { 'engine.offset': 75 } },
       });
-      req1.flush({ run_id: '1', operation: 10 });
       req2.flush({ run_id: '1', operation: 11 });
       const [q1, q2] = await Promise.all([q1Promise, q2Promise]);
       expect(q1).toMatchObject({
@@ -516,9 +517,8 @@ describe('the front door: a variable', () => {
       // 3) Competing enqueued writes + VariableBinder slider write clear stale problem on subsequent applied
       const wFailP = variable.enqueue(10, { atMs: 50 });
       const wPassP = variable.enqueue(20, { atMs: 150 });
-      rig.http.requests[0].flush({ run_id: '1', operation: 21 });
-      rig.http.requests[1].flush({ run_id: '1', operation: 22 });
-      rig.http.requests.splice(0, 2);
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 21 });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 22 });
       const [wFail, wPass] = await Promise.all([wFailP, wPassP]);
       const failWait = wFail.applied().catch((e: unknown) => e);
       const passWait = wPass.applied();
@@ -620,17 +620,15 @@ describe('the front door: a variable', () => {
       expect(await run1Applied).toMatchObject({ code: 'no-answer', outcome: 'unknown' });
       expect(variable.get()).toMatchObject({ writing: false, problem: null });
 
-      // 5) Server restart during WS reconnect backoff includes stale instance in POST api/write -> 409 session-changed
-      rig.socket.fail();
-      await rig.turn();
-      const staleWrite = variable.write(77);
-      const staleReq = rig.http.expectOne('api/write');
-      expect(staleReq.request.body).toEqual({
+      // 5) Server restart 409 session-changed when online, and unconditional 0-HTTP offline refusal after WS drop
+      const onlineStaleWrite = variable.write(76);
+      const onlineStaleReq = rig.http.expectOne('api/write');
+      expect(onlineStaleReq.request.body).toEqual({
         run_id: '2',
         instance: 'x',
-        writes: { Engine: { 'engine.offset': 77 } },
+        writes: { Engine: { 'engine.offset': 76 } },
       });
-      staleReq.flush(
+      onlineStaleReq.flush(
         {
           error: {
             code: 'session-changed',
@@ -640,10 +638,18 @@ describe('the front door: a variable', () => {
         },
         { status: 409, statusText: 'Conflict' },
       );
-      await expect(staleWrite).rejects.toMatchObject({
+      await expect(onlineStaleWrite).rejects.toMatchObject({
         code: 'session-changed',
         outcome: 'refused',
       });
+
+      rig.socket.fail();
+      await rig.turn();
+      await expect(variable.write(77)).rejects.toMatchObject({
+        code: 'offline',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/write');
     });
 
     it('exposes WriteStatus queued.value while paused and supports front.enqueueVariables / front.writeVariables with ActionError', async () => {
@@ -1676,5 +1682,449 @@ describe('the front door: a variable', () => {
         unsub();
       },
     );
+  });
+
+  describe('PR3a write intake: 4x4 matrix, Setup A, sending reentry, offline 0-HTTP, options.target, X1, and RC-06', () => {
+    type WritePathKind =
+      'variable.enqueue' | 'variable.write' | 'enqueueVariables' | 'writeVariables';
+
+    const ALL_WRITE_PATHS: readonly WritePathKind[] = [
+      'variable.enqueue',
+      'variable.write',
+      'enqueueVariables',
+      'writeVariables',
+    ];
+
+    const multiVars = () =>
+      makeVariablesSummary([
+        { name: 'Engine', connected: true, variables: [makeVarDef('rpm', { unit: 'rpm' })] },
+        { name: 'Brake', connected: true, variables: [makeVarDef('pedal', { unit: '%' })] },
+      ]);
+
+    function invokeWrite(
+      front: Front,
+      kind: WritePathKind,
+      value: number,
+      options?: Record<string, unknown>,
+    ): Promise<unknown> {
+      const opts = options as Parameters<Front['enqueueVariables']>[1];
+      switch (kind) {
+        case 'variable.enqueue':
+          return front.variable('Engine.rpm').enqueue(value, opts);
+        case 'variable.write':
+          return front.variable('Engine.rpm').write(value, opts);
+        case 'enqueueVariables':
+          return front.enqueueVariables({ Engine: { rpm: value } }, opts);
+        case 'writeVariables':
+          return front.writeVariables({ Engine: { rpm: value } }, opts);
+      }
+    }
+
+    async function setupBatchZeroClient() {
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      const sentBodies: Record<string, unknown>[] = [];
+      const transport: HttpTransport = (req, done) => {
+        if (req.path === 'api/write') {
+          sentBodies.push(structuredClone(req.body as Record<string, unknown>));
+        }
+        http.transport(req, done);
+      };
+      const connectP = connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        batchMs: 0,
+        http: transport,
+        socket: fake.factory,
+        answerTimeoutMs: 1000,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      http.expectOne('api/app').flush(harness.app());
+      const front = await connectP;
+      const socket = fake.last();
+      socket.open();
+      socket.send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'x',
+          session: { ...summary({ launcher_state: stateEvent(1) }, 'x-1'), variables: multiVars() },
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+      );
+      socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(front.status.get().link).toBe('online');
+      return { front, http, fake, socket, sentBodies };
+    }
+
+    async function reconnectUnsyncedA() {
+      const ctx = await setupBatchZeroClient();
+      ctx.socket.close(1006, 'drop');
+      await vi.advanceTimersByTimeAsync(500);
+      const ws2 = ctx.fake.last();
+      expect(ws2).not.toBe(ctx.socket);
+      ws2.open();
+      ws2.send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'x',
+          session: { ...summary({ launcher_state: stateEvent(1) }, 'x-1'), variables: multiVars() },
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.front.status.get().link).toBe('connecting');
+      expect(ctx.front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+      return { ...ctx, ws2 };
+    }
+
+    it.each(ALL_WRITE_PATHS)(
+      'Order 2 (%s): status(online) subscriber injecting session(B) right on synced(A) emits 0 POSTs to Run B and rejects session-changed/refused',
+      async (kind) => {
+        const ctx = await reconnectUnsyncedA();
+        const v = ctx.front.variable('Engine.rpm');
+        let injected = false;
+        const stopStatus = ctx.front.status.subscribe((s) => {
+          if (!injected && s.link === 'online') {
+            injected = true;
+            ctx.ws2.send({
+              type: 'session',
+              stream_seq: 3,
+              session: {
+                ...summary({ launcher_state: stateEvent(1) }, 'x-2'),
+                variables: multiVars(),
+              },
+            });
+            ctx.ws2.send({
+              type: 'variables',
+              stream_seq: 4,
+              run_id: 'x-2',
+              variables: multiVars(),
+            });
+          }
+        });
+
+        const p = invokeWrite(ctx.front, kind, 500).catch((e: unknown) => e);
+        ctx.ws2.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(injected).toBe(true);
+        expect(await p).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.sentBodies).toHaveLength(0);
+        expect(v.get()).toMatchObject({
+          writing: false,
+          problem: null,
+          write_status: { kind: 'idle' },
+        });
+
+        // Legitimate write to Run B succeeds cleanly with exact receipt
+        const legitP = invokeWrite(ctx.front, kind, 600);
+        const req = ctx.http.expectOne('api/write');
+        expect(req.request.body).toEqual({
+          run_id: 'x-2',
+          instance: 'x',
+          writes: { Engine: { rpm: 600 } },
+        });
+        req.flush({ run_id: 'x-2', operation: 7 });
+        if (kind === 'variable.write' || kind === 'writeVariables') {
+          ctx.ws2.send({
+            type: 'operation',
+            stream_seq: 5,
+            run_id: 'x-2',
+            seq: 7,
+            state: 'applied',
+            done: true,
+            peers: { Engine: { state: 'applied', applied_at_ms: 120, late: false, reason: null } },
+          });
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        const receipt = await legitP;
+        expect(receipt).toMatchObject({ session: 'x-2', seq: 7 });
+        stopStatus();
+        ctx.front.close();
+      },
+    );
+
+    it.each(ALL_WRITE_PATHS)(
+      'Setup A (%s): queueMicrotask delivering session(B)+close(1006) right after synced(A) emits 0 POSTs to Run B and rejects without hang',
+      async (kind) => {
+        const ctx = await reconnectUnsyncedA();
+        const p = invokeWrite(ctx.front, kind, 500).catch((e: unknown) => e);
+
+        ctx.ws2.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+        queueMicrotask(() => {
+          ctx.ws2.send({
+            type: 'session',
+            stream_seq: 3,
+            session: {
+              ...summary({ launcher_state: stateEvent(1) }, 'x-2'),
+              variables: multiVars(),
+            },
+          });
+          ctx.ws2.close(1006, 'drop');
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(await p).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.sentBodies).toHaveLength(0);
+        ctx.http.expectNone('api/write');
+        ctx.front.close();
+      },
+    );
+
+    it.each(ALL_WRITE_PATHS)(
+      'sending reentry (%s): synchronous session(B)+ws.close() inside variable.subscribe() on sending transition emits 0 POSTs and rolls back cleanly',
+      async (kind) => {
+        const ctx = await setupBatchZeroClient();
+        const v = ctx.front.variable('Engine.rpm');
+        let injected = false;
+        const unsub = v.subscribe((view) => {
+          if (view.writing && !injected) {
+            injected = true;
+            ctx.socket.send({
+              type: 'session',
+              stream_seq: 3,
+              session: {
+                ...summary({ launcher_state: stateEvent(1) }, 'x-2'),
+                variables: multiVars(),
+              },
+            });
+            ctx.socket.close(1006, 'drop');
+          }
+        });
+
+        const err = await invokeWrite(ctx.front, kind, 500).catch((e: unknown) => e);
+        expect(injected).toBe(true);
+        expect(err).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        expect(ctx.sentBodies).toHaveLength(0);
+        ctx.http.expectNone('api/write');
+        expect(v.get().writing).toBe(false);
+        unsub();
+        ctx.front.close();
+      },
+    );
+
+    it.each(ALL_WRITE_PATHS)(
+      'RC-02 (%s): post-connect offline drop refuses unconditionally with 0 HTTP POSTs even when currentInstance() is set',
+      async (kind) => {
+        const ctx = await setupBatchZeroClient();
+        expect(ctx.front.low.session.currentInstance()).toBe('x');
+        ctx.socket.close(1006, 'drop');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(ctx.front.status.get().link).toBe('offline');
+        expect(ctx.front.low.session.currentInstance()).toBe('x');
+
+        await expect(invokeWrite(ctx.front, kind, 500)).rejects.toMatchObject({
+          code: 'offline',
+          outcome: 'refused',
+        });
+        expect(ctx.sentBodies).toHaveLength(0);
+        ctx.http.expectNone('api/write');
+        ctx.front.close();
+      },
+    );
+
+    it('options.target validates shape, rejects bare instance/run_id as unknown-field, value-copies target, and pins across writes', async () => {
+      const ctx = await setupBatchZeroClient();
+      const v = ctx.front.variable('Engine.rpm');
+
+      // Bare instance / run_id -> unknown-field
+      await expect(v.enqueue(10, { instance: 'x' } as never)).rejects.toMatchObject({
+        code: 'unknown-field',
+        outcome: 'refused',
+      });
+      await expect(v.enqueue(10, { run_id: 'x-1' } as never)).rejects.toMatchObject({
+        code: 'unknown-field',
+        outcome: 'refused',
+      });
+      // Invalid target shape -> invalid-argument
+      await expect(
+        v.enqueue(10, { target: { instance: '', run_id: 'x-1' } } as never),
+      ).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      // Mismatched target -> session-changed/refused with 0 HTTP
+      await expect(
+        v.enqueue(10, { target: { instance: 'x', run_id: 'x-999' } } as never),
+      ).rejects.toMatchObject({
+        code: 'session-changed',
+        outcome: 'refused',
+      });
+      expect(ctx.sentBodies).toHaveLength(0);
+
+      // Value-copy immunity across connecting -> synced
+      ctx.socket.close(1006, 'drop');
+      await vi.advanceTimersByTimeAsync(500);
+      const ws2 = ctx.fake.last();
+      ws2.open();
+      ws2.send(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'x',
+          session: { ...summary({ launcher_state: stateEvent(1) }, 'x-1'), variables: multiVars() },
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const mutableTarget = { instance: 'x', run_id: 'x-1' };
+      const p = v.enqueue(555, { target: mutableTarget } as never);
+      mutableTarget.run_id = 'mutated';
+      ws2.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const req = ctx.http.expectOne('api/write');
+      expect(req.request.body).toEqual({
+        run_id: 'x-1',
+        instance: 'x',
+        writes: { Engine: { rpm: 555 } },
+      });
+      req.flush({ run_id: 'x-1', operation: 1 });
+      await expect(p).resolves.toMatchObject({ session: 'x-1', seq: 1 });
+      ctx.front.close();
+    });
+
+    it('X1: serializes latest/explicit writes per key in monotonic entrySeq order, supersedes older unsent latest, and allows disjoint-key concurrency', async () => {
+      const ctx = await setupBatchZeroClient();
+      const binding = ctx.front.low.variables.bind({ peer: 'Engine', name: 'rpm' });
+      const vRpm = ctx.front.variable('Engine.rpm');
+      const vPedal = ctx.front.variable('Brake.pedal');
+
+      // 1) latest(10) sending -> enqueue(20) -> latest(30) => strictly serialized [10, 20, 30]
+      binding.write(10);
+      expect(ctx.http.requests).toHaveLength(1);
+      const p20 = vRpm.enqueue(20);
+      binding.write(30);
+      // Disjoint key runs concurrently!
+      const pPedal = vPedal.enqueue(99);
+      expect(ctx.http.requests).toHaveLength(2);
+      expect(ctx.sentBodies.map((b) => b['writes'])).toEqual([
+        { Engine: { rpm: 10 } },
+        { Brake: { pedal: 99 } },
+      ]);
+
+      // Complete 10 -> sends 20 (NOT 30)
+      ctx.http.requests.shift()!.flush({ run_id: 'x-1', operation: 1 });
+      // Complete pedal 99
+      ctx.http.requests.shift()!.flush({ run_id: 'x-1', operation: 2 });
+      await expect(pPedal).resolves.toMatchObject({ seq: 2 });
+
+      expect(ctx.http.requests).toHaveLength(1);
+      expect(ctx.http.requests[0]!.request.body).toMatchObject({ writes: { Engine: { rpm: 20 } } });
+      ctx.http.requests.shift()!.flush({ run_id: 'x-1', operation: 3 });
+      await expect(p20).resolves.toMatchObject({ seq: 3 });
+
+      // After 20 is accepted -> sends 30
+      expect(ctx.http.requests).toHaveLength(1);
+      expect(ctx.http.requests[0]!.request.body).toMatchObject({ writes: { Engine: { rpm: 30 } } });
+      ctx.http.requests.shift()!.flush({ run_id: 'x-1', operation: 4 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 2) latest(100) sending -> latest(150) unsent -> enqueue(200) supersedes 150 => sends [100, 200]
+      binding.write(100);
+      binding.write(150);
+      const p200 = vRpm.enqueue(200);
+      expect(ctx.http.requests).toHaveLength(1);
+      ctx.http.requests.shift()!.flush({ run_id: 'x-1', operation: 5 });
+      expect(ctx.http.requests).toHaveLength(1);
+      expect(ctx.http.requests[0]!.request.body).toMatchObject({
+        writes: { Engine: { rpm: 200 } },
+      });
+      ctx.http.requests.shift()!.flush({ run_id: 'x-1', operation: 6 });
+      await expect(p200).resolves.toMatchObject({ seq: 6 });
+      ctx.http.expectNone('api/write');
+
+      binding.close();
+      ctx.front.close();
+    });
+
+    it('X1: lexicographical multi-key reservation prevents deadlock, releases all keys on abort, and reflects uncached batch writes on variable().get()', async () => {
+      const ctx = await setupBatchZeroClient();
+
+      // Uncached batch write immediately reflects on subsequent front.variable(ref).get()
+      const uncachedBatchP = ctx.front.enqueueVariables({
+        Brake: { pedal: 40 },
+        Engine: { rpm: 800 },
+      });
+      expect(ctx.front.variable('Engine.rpm').get()).toMatchObject({
+        writing: true,
+        write_status: { kind: 'sending' },
+      });
+      expect(ctx.front.variable('Brake.pedal').get()).toMatchObject({
+        writing: true,
+        write_status: { kind: 'sending' },
+      });
+
+      // Queue two reversed-order overlapping batches while first batch is in flight; abort first waiting batch
+      const ac = new AbortController();
+      const waitingBatch1 = ctx.front.enqueueVariables(
+        { Engine: { rpm: 900 }, Brake: { pedal: 50 } },
+        { signal: ac.signal },
+      );
+      const waitingBatch2 = ctx.front.enqueueVariables({
+        Brake: { pedal: 60 },
+        Engine: { rpm: 950 },
+      });
+      expect(ctx.http.requests).toHaveLength(1);
+
+      // Abort waitingBatch1 -> releases BOTH keys so waitingBatch2 starts cleanly once uncachedBatchP finishes
+      ac.abort();
+      await expect(waitingBatch1).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+
+      ctx.http.requests.shift()!.flush({ run_id: 'x-1', operation: 10 });
+      await expect(uncachedBatchP).resolves.toMatchObject({ seq: 10 });
+
+      const batch2Req = ctx.http.expectOne('api/write');
+      expect(batch2Req.request.body).toMatchObject({
+        writes: { Brake: { pedal: 60 }, Engine: { rpm: 950 } },
+      });
+      batch2Req.flush({ run_id: 'x-1', operation: 11 });
+      await expect(waitingBatch2).resolves.toMatchObject({ seq: 11 });
+      ctx.front.close();
+    });
+
+    it('FrontVariable.subscribe opens only 1 upstream VariableWatch and unsubscribed get() is reference-stable without bind()', async () => {
+      const ctx = await setupBatchZeroClient();
+      const bindSpy = vi.spyOn(ctx.front.low.variables, 'bind');
+      const v = ctx.front.variable('Engine.rpm');
+
+      const g1 = v.get();
+      const g2 = v.get();
+      expect(Object.is(g1, g2)).toBe(true);
+      expect(bindSpy).not.toHaveBeenCalled();
+
+      const sentBefore = ctx.socket.sent.filter(
+        (m) => (m as { type: string }).type === 'watch',
+      ).length;
+      const unsub = v.subscribe(() => undefined, { periodMs: 50 });
+      await Promise.resolve();
+      const sentAfter = ctx.socket.sent.filter(
+        (m) => (m as { type: string }).type === 'watch',
+      ).length;
+      expect(sentAfter - sentBefore).toBe(1);
+      expect(bindSpy).not.toHaveBeenCalled();
+
+      unsub();
+      bindSpy.mockRestore();
+      ctx.front.close();
+    });
+
+    it('RC-06: recognizes both step-in-progress and write-in-progress 409 conflicts as non-mutating refusals', async () => {
+      const ctx = await setupBatchZeroClient();
+      const v = ctx.front.variable('Engine.rpm');
+      for (const code of ['step-in-progress', 'write-in-progress'] as const) {
+        const p = v.enqueue(42);
+        ctx.http
+          .expectOne('api/write')
+          .flush(
+            { error: { code, message: `${code} active`, detail: { mutated: false } } },
+            { status: 409, statusText: 'Conflict' },
+          );
+        await expect(p).rejects.toMatchObject({ code, outcome: 'refused' });
+      }
+      ctx.front.close();
+    });
   });
 });
