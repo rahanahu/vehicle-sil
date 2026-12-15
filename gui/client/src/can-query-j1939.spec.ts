@@ -136,7 +136,31 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
       'api/runs/run-1/can/j1939/messages?pgn_prefix=FEC&direction=backward&limit=50',
       'api/runs/run-1/can/j1939/messages/10',
     ]);
-    expect(seenReqs.every((r) => r.signal === ac.signal)).toBe(true);
+    expect(seenReqs.every((r) => r.signal instanceof AbortSignal && !r.signal.aborted)).toBe(true);
+    let inFlightReq: HttpRequest | undefined;
+    const acInFlight = new AbortController();
+    const guiClient2 = createClient({
+      baseUrl: 'http://127.0.0.1:8765/',
+      token: 'tok',
+      http: (req, done) => {
+        inFlightReq = req;
+        req.signal?.addEventListener(
+          'abort',
+          () => done({ ok: false, error: new HttpError(0, 'aborted', null) }),
+          { once: true },
+        );
+      },
+    });
+    const abortedCall = guiClient2.queryCanJ1939Messages(
+      'run-1',
+      { limit: 10 },
+      { signal: acInFlight.signal },
+    );
+    expect(inFlightReq?.signal?.aborted).toBe(false);
+    acInFlight.abort();
+    expect(inFlightReq?.signal?.aborted).toBe(true);
+    await expect(abortedCall).rejects.toThrow();
+    guiClient2.close();
     guiClient.close();
 
     // Verify CanQueryController J1939 composite-cursor paging, scan_limited continuation, detail, and 400 unsupported

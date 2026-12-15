@@ -4,6 +4,7 @@ import { connect } from './front';
 import { actionError } from './front-actions';
 import { ActionError } from './front-types';
 import { HttpError, HttpRequest, HttpTransport, fetchTransport } from './http';
+import { readServerMessage } from './protocol/server';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
@@ -68,7 +69,7 @@ function makeCanRetentionFixture(atNsLiteral: number | string = 0) {
   };
 }
 
-describe('PR2 failing counterexamples baseline (98852b79)', () => {
+describe('PR2 regressions', () => {
   const { app, event, open, running, track } = useFrontHarness();
 
   describe('1. R1 & R2 (Time ops & CAS)', () => {
@@ -85,19 +86,28 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
       const step = rig.front.time.step(1);
       step.catch(() => undefined);
 
-      const body = rig.timeBody();
-      expect(body).toMatchObject({ command: 'step', ms: 1, if_time_epoch: 1 });
+      const req = rig.http.expectOne('api/time');
+      const body = req.request.body as {
+        command: string;
+        id?: number;
+        ms?: number;
+        if_time_epoch?: number;
+      };
+      expect(body).toMatchObject({ command: 'step', ms: 1, if_time_epoch: 1, wait: true });
 
-      await rig.deliver(
-        event(
-          commandEvent(60, 'step', body.id, {
-            accepted: false,
-            reason: 'future-pause',
-            message: 'a future pause target is already scheduled',
-            time_epoch: 1,
-          }),
-        ),
-      );
+      req.flush({
+        run_id: '1',
+        command: body,
+        decision: {
+          accepted: false,
+          command: 'step',
+          id: body.id ?? 1,
+          seq: 60,
+          reason: 'future-pause',
+          message: 'a future pause target is already scheduled',
+          time_epoch: 1,
+        },
+      });
       await expect(step).rejects.toMatchObject({
         code: 'future-pause',
         outcome: 'refused',
@@ -137,10 +147,27 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
         },
         () => undefined,
       );
-      const body = rig.timeBody();
+      const req = rig.http.expectOne('api/time');
+      const body = req.request.body as { command: string; id?: number };
+      req.flush({
+        run_id: '1',
+        command: body,
+        decision: {
+          accepted: true,
+          command: 'step',
+          id: body.id ?? 1,
+          seq: 60,
+          reason: null,
+          message: null,
+          at_ms: 10,
+          ms: 10,
+          time_epoch: 2,
+        },
+      });
+      await Promise.resolve();
 
       await rig.deliver(
-        event(commandEvent(60, 'step', body.id, { at_ms: 10, ms: 10, time_epoch: 2 })),
+        event(commandEvent(60, 'step', body.id ?? 1, { at_ms: 10, ms: 10, time_epoch: 2 })),
         event(
           stateEvent(2, {
             paused: true,
@@ -171,10 +198,27 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
         },
         () => undefined,
       );
-      const body = rig.timeBody();
+      const req = rig.http.expectOne('api/time');
+      const body = req.request.body as { command: string; id?: number };
+      req.flush({
+        run_id: '1',
+        command: body,
+        decision: {
+          accepted: true,
+          command: 'step',
+          id: body.id ?? 1,
+          seq: 60,
+          reason: null,
+          message: null,
+          at_ms: 10,
+          ms: 10,
+          time_epoch: 2,
+        },
+      });
+      await Promise.resolve();
 
       await rig.deliver(
-        event(commandEvent(60, 'step', body.id, { at_ms: 10, ms: 10, time_epoch: 2 })),
+        event(commandEvent(60, 'step', body.id ?? 1, { at_ms: 10, ms: 10, time_epoch: 2 })),
         event(
           stateEvent(2, {
             paused: true,
@@ -205,10 +249,27 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
         },
         () => undefined,
       );
-      const body = rig.timeBody();
+      const req = rig.http.expectOne('api/time');
+      const body = req.request.body as { command: string; id?: number };
+      req.flush({
+        run_id: '1',
+        command: body,
+        decision: {
+          accepted: true,
+          command: 'step',
+          id: body.id ?? 1,
+          seq: 60,
+          reason: null,
+          message: null,
+          at_ms: 10,
+          ms: 10,
+          time_epoch: 2,
+        },
+      });
+      await Promise.resolve();
 
       await rig.deliver(
-        event(commandEvent(60, 'step', body.id, { at_ms: 10, ms: 10, time_epoch: 2 })),
+        event(commandEvent(60, 'step', body.id ?? 1, { at_ms: 10, ms: 10, time_epoch: 2 })),
         event(
           stateEvent(2, {
             paused: true,
@@ -234,11 +295,24 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
       const pause = rig.front.time.pause();
       pause.catch(() => undefined);
 
-      const body = rig.timeBody();
-      expect(body).toMatchObject({ command: 'pause', run_id: '1', instance: 'x' });
+      const req = rig.http.expectOne('api/time');
+      const body = req.request.body as { command: string; id?: number };
+      expect(body).toMatchObject({ command: 'pause', run_id: '1', instance: 'x', wait: true });
 
+      req.flush({
+        run_id: '1',
+        command: body,
+        decision: {
+          accepted: true,
+          command: 'pause',
+          id: body.id ?? 1,
+          seq: 60,
+          reason: null,
+          message: null,
+          time_epoch: 2,
+        },
+      });
       await rig.deliver(
-        event(commandEvent(60, 'pause', body.id, { accepted: true, time_epoch: 2 })),
         event(
           stateEvent(2, {
             paused: true,
@@ -264,10 +338,24 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
         },
         () => undefined,
       );
-      const body = rig.timeBody();
+      const req = rig.http.expectOne('api/time');
+      const body = req.request.body as { command: string; id?: number };
 
+      req.flush({
+        run_id: '1',
+        command: body,
+        decision: {
+          accepted: true,
+          command: 'pause',
+          id: body.id ?? 1,
+          seq: 60,
+          reason: null,
+          message: null,
+          time_epoch: 2,
+        },
+      });
       await rig.deliver(
-        event(commandEvent(60, 'pause', body.id, { accepted: true, time_epoch: 2 })),
+        event(commandEvent(60, 'pause', body.id ?? 1, { accepted: true, time_epoch: 2 })),
       );
       expect(pauseResolved).toBe(false);
 
@@ -302,10 +390,24 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
         },
         () => undefined,
       );
-      const body = rig.timeBody();
+      const req = rig.http.expectOne('api/time');
+      const body = req.request.body as { command: string; id?: number };
 
+      req.flush({
+        run_id: '1',
+        command: body,
+        decision: {
+          accepted: true,
+          command: 'resume',
+          id: body.id ?? 1,
+          seq: 60,
+          reason: null,
+          message: null,
+          time_epoch: 2,
+        },
+      });
       await rig.deliver(
-        event(commandEvent(60, 'resume', body.id, { accepted: true, time_epoch: 2 })),
+        event(commandEvent(60, 'resume', body.id ?? 1, { accepted: true, time_epoch: 2 })),
       );
       expect(resumeResolved).toBe(false);
 
@@ -537,11 +639,19 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
       check2.catch(() => undefined);
       queuedAc.abort();
       rig.http.expectOne('api/check').flush({
-        vehicle_sil_check: 1,
-        ok: true,
-        file: 'sim.yaml',
-        participants: [],
-        findings: [],
+        check: {
+          vehicle_sil_check: 2,
+          file: 'sim.yaml',
+          result: 'passed',
+          errors: 0,
+          warnings: 0,
+          notes: 0,
+          stop_at_ms: null,
+          participants: [],
+          networks: [],
+          findings: [],
+          scenario: null,
+        },
       });
       await check1;
 
@@ -942,13 +1052,21 @@ describe('PR2 failing counterexamples baseline (98852b79)', () => {
           m !== null &&
           (m as { type?: string }).type === 'event' &&
           (m as { event?: { event?: string } }).event?.event === 'state',
-      ) as { event?: { paused_at_ns?: unknown } } | undefined;
+      );
       const valuesBatchMsg = rawBatches.find(
         (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'values',
-      ) as { sim_ns?: unknown } | undefined;
+      );
 
-      expect<unknown>(stateBatchMsg?.event?.paused_at_ns).toBe(9007199254740993n);
-      expect<unknown>(valuesBatchMsg?.sim_ns).toBe(9007199254740993n);
+      const parsedState = readServerMessage(stateBatchMsg);
+      const parsedValues = readServerMessage(valuesBatchMsg);
+      expect(parsedState?.type).toBe('event');
+      if (parsedState?.type === 'event' && parsedState.event.event === 'state') {
+        expect(parsedState.event.paused_at_ns).toBe(9007199254740993n);
+      }
+      expect(parsedValues?.type).toBe('values');
+      if (parsedValues?.type === 'values') {
+        expect(parsedValues.sim_ns).toBe(9007199254740993n);
+      }
 
       unsub();
     });

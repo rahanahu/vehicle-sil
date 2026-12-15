@@ -808,7 +808,27 @@ describe('queryItemToCanFrame & CAN REST protocol builders/readers', () => {
       'api/runs/run-1/can/frames?direction=backward&limit=2',
       'api/runs/run-1/can/buckets?bucket_count=2',
     ]);
-    expect(requests.every((r) => r.signal === ac.signal)).toBe(true);
+    expect(requests.every((r) => r.signal instanceof AbortSignal && !r.signal.aborted)).toBe(true);
+    let inFlightReq: HttpRequest | undefined;
+    const acInFlight = new AbortController();
+    const client2 = createClient({
+      baseUrl: 'http://127.0.0.1:8765/',
+      token: 'tok',
+      http: (req, done) => {
+        inFlightReq = req;
+        req.signal?.addEventListener(
+          'abort',
+          () => done({ ok: false, error: new HttpError(0, 'aborted', null) }),
+          { once: true },
+        );
+      },
+    });
+    const abortedCall = client2.getCanSummary('run-1', { signal: acInFlight.signal });
+    expect(inFlightReq?.signal?.aborted).toBe(false);
+    acInFlight.abort();
+    expect(inFlightReq?.signal?.aborted).toBe(true);
+    await expect(abortedCall).rejects.toThrow();
+    client2.close();
 
     expect(() => readCanRunSummary({ format: 1 })).toThrow();
     expect(() => readCanFramesQuery({ items: 'bad' })).toThrow();
