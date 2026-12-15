@@ -356,12 +356,126 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       expect(stopSends).toBe(0);
 
       front.close();
-      await expect(stop).rejects.toMatchObject({ code: 'closed' });
+      await expect(stop).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
 
       http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await Promise.resolve();
       await Promise.resolve();
       expect(stopSends).toBe(0);
+    });
+
+    it('⑦ prepare-close / cancel-after-handoff: sync close() in status subscriber during stop() produces 0 sends + refused + 0 unhandled rejections; post-handoff close() yields unknown', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      const nodeProc = (
+        globalThis as {
+          process?: {
+            on?: (ev: string, fn: (reason: unknown) => void) => void;
+            off?: (ev: string, fn: (reason: unknown) => void) => void;
+          };
+        }
+      ).process;
+      nodeProc?.on?.('unhandledRejection', onUnhandled);
+      try {
+        // Case A: synchronous front.close() inside status subscriber triggered by failureValue.set(null) in once()
+        const fakeA = new FakeWebSockets();
+        const httpA = new FakeHttp();
+        let stopSendsA = 0;
+        const transportA: HttpTransport = (req, done) => {
+          if (req.path === 'api/stop-session') stopSendsA += 1;
+          httpA.transport(req, done);
+        };
+        const connectA = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          http: transportA,
+          socket: fakeA.factory,
+          answerTimeoutMs: ANSWER_MS,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        httpA.expectOne('api/app').flush(app());
+        const frontA = await connectA;
+        const socketA = fakeA.last();
+        socketA.open();
+        socketA.send(
+          helloMsg({
+            stream_seq: 1,
+            session: summary({ launcher_state: pausedAt(1, 0, 1) }, '1'),
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+        );
+        socketA.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+        // Seed a status.problem so once()'s failureValue.set(null) fires status subscribers synchronously.
+        await expect(frontA.time.step(-1)).rejects.toMatchObject({
+          code: 'invalid-argument',
+          outcome: 'refused',
+        });
+        expect(frontA.status.get().problem).not.toBeNull();
+
+        let closedInSubscriber = false;
+        const unsub = frontA.status.subscribe((st) => {
+          if (!closedInSubscriber && st.problem === null) {
+            closedInSubscriber = true;
+            frontA.close();
+          }
+        });
+
+        const stopA = frontA.run.stop();
+        await expect(stopA).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+        expect(closedInSubscriber).toBe(true);
+        expect(stopSendsA).toBe(0);
+        unsub();
+
+        // Flush microtasks to verify zero unhandled rejections.
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(unhandled).toEqual([]);
+
+        // Case B: post-handoff cancel sends 1 physical api/stop-session and rejects with outcome: 'unknown'.
+        const fakeB = new FakeWebSockets();
+        const httpB = new FakeHttp();
+        let stopSendsB = 0;
+        const transportB: HttpTransport = (req, done) => {
+          if (req.path === 'api/stop-session') stopSendsB += 1;
+          httpB.transport(req, done);
+        };
+        const connectB = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          http: transportB,
+          socket: fakeB.factory,
+          answerTimeoutMs: ANSWER_MS,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        httpB.expectOne('api/app').flush(app());
+        const frontB = await connectB;
+        const socketB = fakeB.last();
+        socketB.open();
+        socketB.send(
+          helloMsg({
+            stream_seq: 1,
+            session: summary({ launcher_state: pausedAt(1, 0, 1) }, '1'),
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+        );
+        socketB.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+        const stopB = frontB.run.stop();
+        expect(stopSendsB).toBe(1);
+        frontB.close();
+        await expect(stopB).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
+      } finally {
+        nodeProc?.off?.('unhandledRejection', onUnhandled);
+      }
     });
 
     it('pre-send spy: time.step() queued during connecting makes 0 physical api/time sends if target switches before sync', async () => {
@@ -803,6 +917,311 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       gc!();
       expect(ref0.deref()).toBeUndefined();
       unsub();
+    });
+  });
+
+  describe('6. Priority-7 formal-verification regressions', () => {
+    it('① same-run-reconnect: delayed matching state on oldSocket never resolves new step() on newSocket; newSocket resolves once', async () => {
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      const connectPromise = connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: http.transport,
+        socket: fake.factory,
+        answerTimeoutMs: ANSWER_MS,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      http.expectOne('api/app').flush(app());
+      const front = await connectPromise;
+      const oldSocket = fake.last();
+      oldSocket.open();
+      oldSocket.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({ launcher_state: pausedAt(1, 0, 1) }, '1'),
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+      );
+      oldSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+      // Drop WS #1 and reconnect WS #2 to the exact same (instance: 'x', run_id: '1').
+      oldSocket.close(1006, 'drop');
+      await vi.advanceTimersByTimeAsync(500);
+      const newSocket = fake.last();
+      expect(newSocket).not.toBe(oldSocket);
+      newSocket.open();
+      newSocket.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({ launcher_state: pausedAt(1, 0, 1) }, '1'),
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+      );
+      newSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+      let resolveCount = 0;
+      const stepP = front.time.step(10).then((win) => {
+        resolveCount += 1;
+        return win;
+      });
+      http.expectOne('api/time').flush(decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }));
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Matching (epoch=2, paused_at_ns=10_000_000) arriving from oldSocket MUST be ignored.
+      oldSocket.send({
+        type: 'event',
+        run_id: '1',
+        stream_seq: 10,
+        event: pausedAt(2, 10, 2),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(resolveCount).toBe(0);
+
+      // Matching frame from newSocket resolves stepP exactly once.
+      newSocket.send({
+        type: 'event',
+        run_id: '1',
+        stream_seq: 10,
+        event: pausedAt(2, 10, 2),
+      });
+      const win = await stepP;
+      expect(resolveCount).toBe(1);
+      expect(win).toEqual({
+        from_ms: 0,
+        to_ms: 10,
+        delta_ms: 10,
+        from_ns: 0n,
+        to_ns: 10_000_000n,
+        initial_hold: false,
+      });
+      front.close();
+    });
+
+    it('② old-owner-release (FrontActions): late done() of aborted step #1 never clears busy or interferes with step #2', async () => {
+      const fake = new FakeWebSockets();
+      const pendingTime: {
+        req: HttpRequest;
+        done: Parameters<HttpTransport>[1];
+      }[] = [];
+      let appDone!: Parameters<HttpTransport>[1];
+      const transport: HttpTransport = (req, done) => {
+        if (req.path === 'api/app') {
+          appDone = done;
+          return;
+        }
+        if (req.path === 'api/time') {
+          // Deliberately ignore req.signal (unresponsive transport).
+          pendingTime.push({ req, done });
+          return;
+        }
+        throw new Error(`unexpected ${req.path}`);
+      };
+
+      const connectPromise = connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: transport,
+        socket: fake.factory,
+        answerTimeoutMs: ANSWER_MS,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      appDone({ ok: true, body: app() });
+      const front = await connectPromise;
+      const socket = fake.last();
+      socket.open();
+      socket.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({ launcher_state: pausedAt(1, 0, 1) }, '1'),
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+      );
+      socket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+      // Step #1 aborted while transport ignores abort.
+      const ac1 = new AbortController();
+      const p1 = front.time.step(10, { signal: ac1.signal });
+      expect(pendingTime).toHaveLength(1);
+      ac1.abort();
+      await expect(p1).rejects.toMatchObject({ code: 'aborted', outcome: 'unknown' });
+
+      // Step #2 starts and holds busy('step').
+      let p2Settled = false;
+      const p2 = front.time.step(20).then((w) => {
+        p2Settled = true;
+        return w;
+      });
+      expect(pendingTime).toHaveLength(2);
+      expect(front.controls.get().step.reason?.code).toBe('busy');
+
+      // Fire step #1's late done() callback -> step #2 MUST remain busy and unsettled!
+      pendingTime[0].done({
+        ok: true,
+        body: decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(p2Settled).toBe(false);
+      expect(front.controls.get().step.reason?.code).toBe('busy');
+
+      // Now finish step #2 normally.
+      pendingTime[1].done({
+        ok: true,
+        body: decisionAck('step', { ms: 20, at_ms: 20, time_epoch: 2 }),
+      });
+      socket.send({
+        type: 'event',
+        run_id: '1',
+        stream_seq: 10,
+        event: pausedAt(2, 20, 2),
+      });
+      const win2 = await p2;
+      expect(win2.to_ns).toBe(20_000_000n);
+      expect(front.controls.get().step.ok).toBe(true);
+      front.close();
+    });
+
+    it('④ response-before-return: synchronous done() inside HttpTransport before http() returns works for step() and setSpeed()', async () => {
+      const fake = new FakeWebSockets();
+      const syncTransport: HttpTransport = (req, done) => {
+        if (req.path === 'api/app') {
+          done({ ok: true, body: app() });
+          return;
+        }
+        if (req.path === 'api/time') {
+          const body = req.body as { command: string };
+          if (body.command === 'speed') {
+            done({ ok: true, body: decisionAck('speed', { value: 2, time_epoch: 1 }) });
+            return;
+          }
+          if (body.command === 'step') {
+            done({ ok: true, body: decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }) });
+            return;
+          }
+        }
+        throw new Error(`unexpected ${req.path}`);
+      };
+
+      const front = await connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: syncTransport,
+        socket: fake.factory,
+        answerTimeoutMs: ANSWER_MS,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      const socket = fake.last();
+      socket.open();
+      socket.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({ launcher_state: pausedAt(1, 0, 1) }, '1'),
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+      );
+      socket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+      await expect(front.time.setSpeed(2)).resolves.toBeUndefined();
+
+      const stepP = front.time.step(10);
+      socket.send({
+        type: 'event',
+        run_id: '1',
+        stream_seq: 10,
+        event: pausedAt(2, 10, 2),
+      });
+      const win = await stepP;
+      expect(win).toEqual({
+        from_ms: 0,
+        to_ms: 10,
+        delta_ms: 10,
+        from_ns: 0n,
+        to_ns: 10_000_000n,
+        initial_hold: false,
+      });
+      front.close();
+    });
+
+    it('⑤ state-first-refused: matching stop state arriving BEFORE refused HTTP decision still rejects as refused (never resolves)', async () => {
+      const rig = await running(pausedAt(1, 0, 1));
+      const stepP = rig.front.time.step(10);
+      const req = rig.http.expectOne('api/time');
+
+      // Deliver matching stop state BEFORE HTTP 200 decision arrives.
+      rig.socket.send({
+        type: 'event',
+        run_id: '1',
+        stream_seq: 50,
+        event: pausedAt(2, 10, 2),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Server returns decision.accepted === false (epoch-mismatch).
+      req.flush(
+        decisionAck('step', {
+          accepted: false,
+          reason: 'epoch-mismatch',
+          message: 'time_epoch mismatch',
+        }),
+      );
+      await expect(stepP).rejects.toMatchObject({
+        code: 'epoch-mismatch',
+        outcome: 'refused',
+      });
+    });
+
+    it('⑥ overshoot-1ns: paused_at_ns off by +1 ns rejects interrupted/unknown while exact 10_000_000n resolves', async () => {
+      const rig1 = await running(pausedAt(1, 0, 1));
+      const pOvershoot = rig1.front.time.step(1).catch((e: unknown) => e);
+      rig1.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }));
+      await rig1.deliver({
+        type: 'event',
+        run_id: '1',
+        event: stateEvent(
+          2,
+          { paused: true, paused_at_ms: 10, paused_at_ns: 10_000_001, time_epoch: 2 },
+          { pause: ok, resume: ok, step: { ...ok, min_ms: 1, max_ms: 5000 } },
+        ),
+      });
+      expect(await pOvershoot).toMatchObject({
+        code: 'interrupted',
+        outcome: 'unknown',
+      });
+
+      const rig2 = await running(pausedAt(1, 0, 1));
+      const pExact = rig2.front.time.step(1);
+      rig2.http
+        .expectOne('api/time')
+        .flush(decisionAck('step', { ms: 10, at_ms: 10, time_epoch: 2 }));
+      await rig2.deliver({
+        type: 'event',
+        run_id: '1',
+        event: stateEvent(
+          2,
+          { paused: true, paused_at_ms: 10, paused_at_ns: 10_000_000, time_epoch: 2 },
+          { pause: ok, resume: ok, step: { ...ok, min_ms: 1, max_ms: 5000 } },
+        ),
+      });
+      await expect(pExact).resolves.toEqual({
+        from_ms: 0,
+        to_ms: 10,
+        delta_ms: 10,
+        from_ns: 0n,
+        to_ns: 10_000_000n,
+        initial_hold: false,
+      });
     });
   });
 });

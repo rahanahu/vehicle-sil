@@ -72,7 +72,6 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     runControl,
     sessionFeed,
     connectionEpoch,
-    linkEpoch,
     valuesSimMs,
   } = buildClient(options);
 
@@ -144,7 +143,6 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     activeTarget: () => runControl.activeTarget(),
     hasUnobservedStart: () => runControl.hasUnobservedStart(),
     runSwitchSeq: () => sessionFeed.runSwitchSeq(),
-    linkEpoch,
     connectionEpoch,
     snapshot,
     controls: () => controls.get(),

@@ -35,7 +35,7 @@ interface ActionFailure {
 export interface StopCapture {
   readonly key: object | string;
   readonly target: RunTarget | null;
-  readonly send: (force: boolean, canSend?: () => boolean) => Promise<RunAck>;
+  readonly send: (force: boolean, canSend?: () => boolean, onSend?: () => void) => Promise<RunAck>;
 }
 
 /** Run control and its state (GuiClient.run). */
@@ -261,7 +261,7 @@ export class RunControl implements ClientRun {
     return {
       key: starting ?? JSON.stringify(target),
       target,
-      send: (force, canSend) => this.requestStop(force, starting, target, canSend),
+      send: (force, canSend, onSend) => this.requestStop(force, starting, target, canSend, onSend),
     };
   }
 
@@ -270,6 +270,7 @@ export class RunControl implements ClientRun {
     starting = this.hasUnobservedStart() ? this.startOperation : null,
     target: RunTarget | null = starting ? null : this.activeTarget(),
     canSend?: () => boolean,
+    onSend?: () => void,
   ): Promise<RunAck> {
     const session = this.feed.session.get();
     const myGen = this.stopGeneration;
@@ -304,9 +305,14 @@ export class RunControl implements ClientRun {
         done();
         return Promise.reject(new Error('the client was closed before stop was sent'));
       }
-      return this.send('api/stop-session', { force, ...target }, undefined, done, () => {
-        return myGen === this.stopGeneration && canSend?.() !== false;
-      });
+      return this.send(
+        'api/stop-session',
+        { force, ...target },
+        undefined,
+        done,
+        () => myGen === this.stopGeneration && canSend?.() !== false,
+        onSend,
+      );
     }
     this.stopAskedWhileStarting.set(true);
     let cancelled = false;
@@ -350,6 +356,7 @@ export class RunControl implements ClientRun {
             undefined,
             () => undefined,
             () => !cancelled && !settled && myGen === this.stopGeneration && canSend?.() !== false,
+            onSend,
           ).then(finishOk, finishErr);
         },
         (error: unknown) => {
@@ -381,6 +388,7 @@ export class RunControl implements ClientRun {
     timeoutMs: number | undefined,
     done: (ack?: RunAck) => void,
     canSend?: () => boolean,
+    onSend?: () => void,
   ): Promise<RunAck> {
     const incompatible = this.feed.incompatible.get();
     if (incompatible) {
@@ -401,6 +409,7 @@ export class RunControl implements ClientRun {
       done();
       return Promise.reject(new Error(this.feed.incompatible.get()!));
     }
+    onSend?.();
     return new Promise((resolve, reject) => {
       this.transport({ method: 'POST', path, body, timeoutMs }, (outcome) => {
         if (!outcome.ok) {
