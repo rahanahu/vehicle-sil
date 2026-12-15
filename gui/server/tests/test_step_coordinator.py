@@ -537,8 +537,8 @@ def test_step_and_read_partial_outcomes_all_reading_variants_and_staged_operatio
             assert body["readings"]["hung"]["last_sample_seq"] == 1
             assert body["readings"]["wait"]["status"] == "waiting"
             assert body["readings"]["disc"]["status"] == "ecu-disconnected"
-            assert body["readings"]["disc"]["last_value"] == 99
-            assert body["readings"]["disc"]["last_sample_ns"] == 0
+            assert body["readings"]["disc"]["last_value"] is None
+            assert body["readings"]["disc"]["last_sample_ns"] is None
             assert body["readings"]["miss_peer"]["status"] == "missing"
             assert body["readings"]["miss_var"]["status"] == "missing"
             assert 1 in src.read_operation_calls and 2 in src.read_operation_calls
