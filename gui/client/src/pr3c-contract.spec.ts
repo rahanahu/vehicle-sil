@@ -1,6 +1,11 @@
 import { clientVariableBinder } from './client';
 import { createFront, watch } from './front';
-import type { FrontConnectionOptions, RangeInputLike, VariableGroupSnapshot } from './index';
+import {
+  createMomentary,
+  type FrontConnectionOptions,
+  type RangeInputLike,
+  type VariableGroupSnapshot,
+} from './index';
 import { createPanelVariableHandle } from './panel';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -1453,6 +1458,1519 @@ describe('PR3c contract reproducers and regressions', () => {
       } finally {
         unbindNoChange();
         stopWarm();
+      }
+    });
+  });
+
+  describe('PR3c External Review Item #1 regressions (writeLatest pending abort ownership)', () => {
+    it('restores active owner when pending writeLatest is aborted via AbortController so writing clears on settlement and new samples', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      const throttle = rig.front.variable('Engine.throttle');
+      const group = rig.front.variables({ throttle: 'Engine.throttle' });
+      const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+      const seenViews: { writing: boolean; pending_value: unknown; display_value: unknown }[] = [];
+      const stopVar = throttle.subscribe((v) => {
+        seenViews.push({
+          writing: v.writing,
+          pending_value: v.pending_value,
+          display_value: v.display_value,
+        });
+      });
+      const stopGroup = group.subscribe(() => undefined);
+
+      try {
+        // 1. writeLatest(10) in flight (hold HTTP response)
+        throttle.writeLatest(10);
+        const post10 = rig.http.expectOne('api/write');
+        expect((post10.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 10 } });
+        expect(throttle.get()).toMatchObject({
+          writing: true,
+          write_phase: 'sending',
+          pending_value: null,
+          display_value: 10,
+        });
+
+        // 2. Queue pending writeLatest(20, { signal }) using standard AbortController
+        const controller = new AbortController();
+        throttle.writeLatest(20, { signal: controller.signal });
+        expect(throttle.get()).toMatchObject({
+          writing: true,
+          pending_value: 20,
+          display_value: 20,
+        });
+        expect(lowBind.state.get().pending).toBe(20);
+
+        // 3. Abort only the unsent 20
+        controller.abort();
+        expect(throttle.get()).toMatchObject({
+          writing: true,
+          write_phase: 'sending',
+          pending_value: null,
+          display_value: 10,
+        });
+        expect(lowBind.state.get().pending).toBe(10);
+
+        // 4. Deliver HTTP 200 acceptance and WS applied for 10
+        post10.flush({ run_id: '1', operation: 1 });
+        await Promise.resolve();
+        expect(throttle.get()).toMatchObject({
+          writing: true,
+          write_phase: 'queued',
+          pending_value: null,
+          display_value: 10,
+        });
+
+        await rig.deliver(makeOperationMsg(1, 'applied', true));
+
+        // Only the single POST for 10 was sent; 0 POSTs for aborted 20.
+        expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          write_phase: 'applied',
+          write_status: { kind: 'applied', seq: 1, value: 10 },
+          pending_value: null,
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+        expect(group.get().views.throttle.writing).toBe(false);
+        expect(seenViews.at(-1)?.writing).toBe(false);
+
+        // 5. Deliver a new measured sample reading (12)
+        await rig.deliver(
+          makeValuesMsg(1, 200, false, {
+            Engine: { sample_ms: 200, values: { throttle: 12 } },
+          }),
+        );
+        expect(throttle.get()).toMatchObject({
+          value: 12,
+          display_value: 12,
+          pending_value: null,
+          writing: false,
+          write_phase: 'applied',
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+        expect(group.get().views.throttle).toMatchObject({
+          value: 12,
+          display_value: 12,
+          writing: false,
+        });
+
+        // 6. Follow-up normal write after abort succeeds and clears cleanly
+        throttle.writeLatest(40);
+        const post40 = rig.http.expectOne('api/write');
+        expect((post40.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 40 } });
+        post40.flush({ run_id: '1', operation: 2 });
+        await Promise.resolve();
+        await rig.deliver(makeOperationMsg(2, 'applied', true));
+        await rig.deliver(
+          makeValuesMsg(1, 300, false, {
+            Engine: { sample_ms: 300, values: { throttle: 40 } },
+          }),
+        );
+        expect(throttle.get()).toMatchObject({
+          value: 40,
+          display_value: 40,
+          pending_value: null,
+          writing: false,
+          write_phase: 'applied',
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+
+        // 7. Also verify WS rejected and HTTP failure settlements after pending abort clear writing
+        throttle.writeLatest(50);
+        const post50 = rig.http.expectOne('api/write');
+        const cRej = new AbortController();
+        throttle.writeLatest(60, { signal: cRej.signal });
+        cRej.abort();
+        post50.flush({ run_id: '1', operation: 3 });
+        await Promise.resolve();
+        await rig.deliver(
+          makeOperationMsg(3, 'rejected', true, { reason: 'rejected by ECU', applied_writes: 0 }),
+        );
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'not-applied',
+          write_status: { kind: 'failed' },
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+
+        throttle.writeLatest(70);
+        const post70 = rig.http.expectOne('api/write');
+        const cHttp = new AbortController();
+        throttle.writeLatest(80, { signal: cHttp.signal });
+        cHttp.abort();
+        post70.flush(
+          { code: 'internal', message: 'server error' },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'unknown',
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+
+        throttle.writeLatest(75);
+        const post75 = rig.http.expectOne('api/write');
+        const cRefused = new AbortController();
+        throttle.writeLatest(85, { signal: cRefused.signal });
+        cRefused.abort();
+        post75.flush(
+          { code: 'bad-value', message: 'value out of range' },
+          { status: 400, statusText: 'Bad Request' },
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'not-applied',
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+      } finally {
+        stopVar();
+        stopGroup();
+        lowBind.close();
+      }
+    });
+
+    it('clears writing cleanly after multi-replace pendingLatest abort, explicit in-flight + pending abort, waitQueue abort, and positive no-abort control', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      const throttle = rig.front.variable('Engine.throttle');
+      const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+      const stopVar = throttle.subscribe(() => undefined);
+
+      try {
+        // (a) Multi-replace: writeLatest(10) -> writeLatest(20) -> writeLatest(30, { signal }) -> abort() -> 10 settles
+        throttle.writeLatest(10);
+        const p10 = rig.http.expectOne('api/write');
+        throttle.writeLatest(20);
+        const c30 = new AbortController();
+        throttle.writeLatest(30, { signal: c30.signal });
+        expect(throttle.get().pending_value).toBe(30);
+        c30.abort();
+        expect(throttle.get()).toMatchObject({ writing: true, pending_value: null });
+        expect(lowBind.state.get().pending).toBe(10);
+        p10.flush({ run_id: '1', operation: 1 });
+        await Promise.resolve();
+        await rig.deliver(makeOperationMsg(1, 'applied', true));
+        // Only the single POST for 10 was sent; 0 POSTs for replaced 20 or aborted 30.
+        expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'applied',
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+
+        // (b) Explicit enqueue(10) in-flight -> writeLatest(20, { signal }) -> abort() -> 10 settles (applied & rejected)
+        const eq10 = throttle.enqueue(10);
+        const reqEq10 = rig.http.expectOne('api/write');
+        const cAfterEq = new AbortController();
+        throttle.writeLatest(20, { signal: cAfterEq.signal });
+        expect(lowBind.state.get().pending).toBe(20);
+        cAfterEq.abort();
+        expect(throttle.get()).toMatchObject({ writing: true, pending_value: null });
+        expect(lowBind.state.get().pending).toBe(10);
+        reqEq10.flush({ run_id: '1', operation: 2 });
+        await eq10;
+        await rig.deliver(makeOperationMsg(2, 'applied', true));
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'applied',
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+
+        const eq11 = throttle.enqueue(11);
+        const reqEq11 = rig.http.expectOne('api/write');
+        const cAfterEqFail = new AbortController();
+        throttle.writeLatest(21, { signal: cAfterEqFail.signal });
+        cAfterEqFail.abort();
+        expect(lowBind.state.get().pending).toBe(11);
+        reqEq11.flush({ run_id: '1', operation: 3 });
+        await eq11;
+        await rig.deliver(
+          makeOperationMsg(3, 'rejected', true, { reason: 'out of range', applied_writes: 0 }),
+        );
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'not-applied',
+          write_status: { kind: 'failed' },
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+
+        // (c) writeLatest(10) in-flight -> explicit enqueue(20, { signal }) in waitQueue -> abort() -> 10 settles
+        throttle.writeLatest(10);
+        const reqW10 = rig.http.expectOne('api/write');
+        const cWait = new AbortController();
+        const waitP = throttle.enqueue(20, { signal: cWait.signal }).catch((e: unknown) => e);
+        cWait.abort();
+        expect(await waitP).toMatchObject({ code: 'aborted', outcome: 'refused' });
+        reqW10.flush({ run_id: '1', operation: 4 });
+        await Promise.resolve();
+        await rig.deliver(makeOperationMsg(4, 'applied', true));
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'applied',
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+
+        // (d) Positive control (no abort): writeLatest(15) -> writeLatest(25) -> both settle -> writing === false
+        throttle.writeLatest(15);
+        const req15 = rig.http.expectOne('api/write');
+        throttle.writeLatest(25);
+        req15.flush({ run_id: '1', operation: 5 });
+        await Promise.resolve();
+        const req25 = rig.http.expectOne('api/write');
+        expect((req25.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 25 } });
+        req25.flush({ run_id: '1', operation: 6 });
+        await Promise.resolve();
+        await rig.deliver(makeOperationMsg(5, 'applied', true));
+        expect(throttle.get().writing).toBe(true);
+        await rig.deliver(makeOperationMsg(6, 'applied', true));
+        expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'applied',
+        });
+        expect(lowBind.state.get().pending).toBeNull();
+      } finally {
+        stopVar();
+        lowBind.close();
+      }
+    });
+
+    it('preserves newer owners after pendingLatest abort across subsequent writeLatest, waitQueue explicit writes, and already-settled queued writes', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      const throttle = rig.front.variable('Engine.throttle');
+      const mode = rig.front.variable('Engine.mode');
+      const lowThrottle = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+      const stopVar = throttle.subscribe(() => undefined);
+
+      try {
+        // (a) writeLatest(10) -> writeLatest(20, { signal }) -> abort() -> writeLatest(30) -> 10 settles MUST NOT clear 30
+        throttle.writeLatest(10);
+        const req10 = rig.http.expectOne('api/write');
+        const c20 = new AbortController();
+        throttle.writeLatest(20, { signal: c20.signal });
+        c20.abort();
+        throttle.writeLatest(30);
+        expect(throttle.get()).toMatchObject({
+          writing: true,
+          pending_value: 30,
+          display_value: 30,
+        });
+        req10.flush({ run_id: '1', operation: 1 });
+        await Promise.resolve();
+        const req30 = rig.http.expectOne('api/write');
+        expect((req30.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 30 } });
+
+        // 10 settles applied while 30 is still sending: MUST preserve 30's ownership
+        await rig.deliver(makeOperationMsg(1, 'applied', true));
+        expect(throttle.get()).toMatchObject({
+          writing: true,
+          display_value: 30,
+          write_phase: 'sending',
+        });
+        expect(lowThrottle.state.get().pending).toBe(30);
+
+        req30.flush({ run_id: '1', operation: 2 });
+        await Promise.resolve();
+        await rig.deliver(makeOperationMsg(2, 'applied', true));
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'applied',
+        });
+        expect(lowThrottle.state.get().pending).toBeNull();
+
+        // (b) writeLatest(10) in-flight -> enqueue(20) waiting -> writeLatest(30, { signal }) -> abort()
+        // Ordering 10 -> 20 preserved; 10 settling MUST NOT clear 20; 20 settling clears writing
+        throttle.writeLatest(10);
+        const reqB10 = rig.http.expectOne('api/write');
+        const eqB20 = throttle.enqueue(20);
+        const cB30 = new AbortController();
+        throttle.writeLatest(30, { signal: cB30.signal });
+        cB30.abort();
+        expect(throttle.get()).toMatchObject({ writing: true, pending_value: null });
+        expect(lowThrottle.state.get().pending).toBe(10);
+
+        reqB10.flush({ run_id: '1', operation: 3 });
+        await Promise.resolve();
+        const reqB20 = rig.http.expectOne('api/write');
+        expect((reqB20.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 20 } });
+
+        // 10 settles applied while 20 is in-flight -> 20 remains owner
+        await rig.deliver(makeOperationMsg(3, 'applied', true));
+        expect(throttle.get()).toMatchObject({
+          writing: true,
+          display_value: 20,
+          write_phase: 'sending',
+        });
+        expect(lowThrottle.state.get().pending).toBe(20);
+
+        reqB20.flush({ run_id: '1', operation: 4 });
+        await eqB20;
+        await rig.deliver(makeOperationMsg(4, 'applied', true));
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'applied',
+        });
+        expect(lowThrottle.state.get().pending).toBeNull();
+
+        // (c) Already-accepted queued write settles BEFORE pendingLatest aborts while multi-key explicit waits on sibling key
+        throttle.writeLatest(45);
+        const reqC45 = rig.http.expectOne('api/write');
+        reqC45.flush({ run_id: '1', operation: 5 });
+        await Promise.resolve();
+        // Hold sibling key Engine.mode busy so multi-key explicit stays in waitQueue on Engine.throttle
+        mode.writeLatest('DRIVE');
+        const reqMode = rig.http.expectOne('api/write');
+        const cMulti = new AbortController();
+        const multiP = rig.front
+          .enqueueVariables(
+            { 'Engine.throttle': 55, 'Engine.mode': 'SPORT' },
+            { signal: cMulti.signal },
+          )
+          .catch((e: unknown) => e);
+        const cC65 = new AbortController();
+        throttle.writeLatest(65, { signal: cC65.signal });
+        expect(throttle.get()).toMatchObject({ writing: true, pending_value: 65 });
+
+        // Queued op 5 (45) settles BEFORE cC65 aborts!
+        await rig.deliver(makeOperationMsg(5, 'applied', true));
+        // Now abort pendingLatest(65) AND abort waiting multi-key explicit -> must NOT resurrect settled 45!
+        cC65.abort();
+        expect(lowThrottle.state.get().pending).toBeNull();
+        expect(throttle.get().writing).toBe(true); // multi-key still in waitQueue
+        cMulti.abort();
+        expect(await multiP).toMatchObject({ code: 'aborted', outcome: 'refused' });
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'applied',
+        });
+        expect(lowThrottle.state.get().pending).toBeNull();
+
+        reqMode.flush({ run_id: '1', operation: 6 });
+        await Promise.resolve();
+        await rig.deliver(makeOperationMsg(6, 'applied', true));
+
+        // (d) Queued unsettled owner still active when pendingLatest aborts: restored while queued, cleared when settled
+        throttle.writeLatest(46);
+        const reqD46 = rig.http.expectOne('api/write');
+        reqD46.flush({ run_id: '1', operation: 7 });
+        await Promise.resolve();
+        mode.writeLatest('OFF');
+        const reqModeD = rig.http.expectOne('api/write');
+        const cMultiD = new AbortController();
+        const multiDP = rig.front
+          .enqueueVariables(
+            { 'Engine.throttle': 56, 'Engine.mode': 'DRIVE' },
+            { signal: cMultiD.signal },
+          )
+          .catch((e: unknown) => e);
+        const cD66 = new AbortController();
+        throttle.writeLatest(66, { signal: cD66.signal });
+        expect(lowThrottle.state.get().pending).toBe(66);
+
+        // Abort pendingLatest(66) while op 7 (46) is still queued -> restores 46 as pending owner
+        cD66.abort();
+        expect(lowThrottle.state.get().pending).toBe(46);
+        // Cancel waiting multi-key, then settle op 7 -> pending and writing clear cleanly
+        cMultiD.abort();
+        expect(await multiDP).toMatchObject({ code: 'aborted', outcome: 'refused' });
+        expect(throttle.get().writing).toBe(true);
+        await rig.deliver(makeOperationMsg(7, 'applied', true));
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+          write_phase: 'applied',
+        });
+        expect(lowThrottle.state.get().pending).toBeNull();
+
+        reqModeD.flush({ run_id: '1', operation: 8 });
+        await Promise.resolve();
+        await rig.deliver(makeOperationMsg(8, 'applied', true));
+
+        // (e) silentView explicit write in-flight -> writeLatest(77, { signal }) -> abort() MUST NOT attribute silentView to pending
+        const binder = clientVariableBinder(rig.front.low)!;
+        const silentP = binder.enqueueExplicit(
+          { Engine: { throttle: 75 } },
+          {
+            pinnedTarget: rig.front.low.session.currentTarget(),
+            checkGate: () => null,
+            silentView: true,
+          },
+        );
+        const reqSilent = rig.http.expectOne('api/write');
+        const cSilent = new AbortController();
+        throttle.writeLatest(77, { signal: cSilent.signal });
+        expect(lowThrottle.state.get().pending).toBe(77);
+        cSilent.abort();
+        expect(lowThrottle.state.get().pending).toBeNull();
+        reqSilent.flush({ run_id: '1', operation: 9 });
+        await silentP;
+        await rig.deliver(makeOperationMsg(9, 'applied', true));
+        expect(throttle.get()).toMatchObject({
+          writing: false,
+          pending_value: null,
+        });
+        expect(lowThrottle.state.get().pending).toBeNull();
+      } finally {
+        stopVar();
+        lowThrottle.close();
+      }
+    });
+
+    it('EXT1-B1: does not resurrect aborted pendingLatest during startExplicitAdmission finalGateError rollback (HTTP 200 and HTTP 500)', async () => {
+      for (const mode of ['http200', 'http500'] as const) {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const group = rig.front.variables({ throttle: 'Engine.throttle' });
+        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const ac = new AbortController();
+        let abortedOnSending20 = false;
+
+        const stopVar = throttle.subscribe((view) => {
+          if (
+            !abortedOnSending20 &&
+            view.write_phase === 'sending' &&
+            view.write_status.kind === 'sending' &&
+            view.write_status.value === 20
+          ) {
+            abortedOnSending20 = true;
+            ac.abort();
+          }
+        });
+        const stopGroup = group.subscribe(() => undefined);
+
+        try {
+          throttle.writeLatest(10);
+          const post10 = rig.http.expectOne('api/write');
+          expect((post10.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 10 } });
+
+          const eq20 = throttle.enqueue(20, { signal: ac.signal }).catch((e: unknown) => e);
+          throttle.writeLatest(30, { signal: ac.signal });
+          expect(throttle.get().pending_value).toBe(30);
+          expect(lowBind.state.get().pending).toBe(30);
+
+          if (mode === 'http200') {
+            post10.flush({ run_id: '1', operation: 1 });
+            await Promise.resolve();
+            expect(abortedOnSending20).toBe(true);
+            expect(await eq20).toMatchObject({ code: 'aborted', outcome: 'refused' });
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+            expect(lowBind.state.get().pending).toBe(10);
+            expect(throttle.get().writing).toBe(true);
+
+            await rig.deliver(makeOperationMsg(1, 'applied', true));
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              write_phase: 'applied',
+            });
+            expect(group.get().views.throttle.writing).toBe(false);
+            expect(lowBind.state.get().pending).toBeNull();
+
+            await rig.deliver(
+              makeValuesMsg(1, 200, false, {
+                Engine: { sample_ms: 200, values: { throttle: 12 } },
+              }),
+            );
+            expect(throttle.get()).toMatchObject({
+              value: 12,
+              display_value: 12,
+              writing: false,
+              pending_value: null,
+            });
+            expect(group.get().views.throttle.writing).toBe(false);
+            expect(lowBind.state.get().pending).toBeNull();
+          } else {
+            post10.flush(
+              { code: 'internal', message: 'server error' },
+              { status: 500, statusText: 'Internal Server Error' },
+            );
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(abortedOnSending20).toBe(true);
+            expect(await eq20).toMatchObject({ code: 'aborted', outcome: 'refused' });
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              write_phase: 'unknown',
+            });
+            expect(group.get().views.throttle.writing).toBe(false);
+            expect(lowBind.state.get().pending).toBeNull();
+          }
+        } finally {
+          stopVar();
+          stopGroup();
+          lowBind.close();
+          rig.front.close();
+        }
+      }
+    });
+
+    it('EXT1-B2: excludes silentView admissions from hasActiveWrite so subscribers clear writing while keeping compound-step exclusion active', async () => {
+      for (const outcome of ['http200', 'http400', 'http500'] as const) {
+        // (a) Public createMomentary + writeLatest(77, { signal }) + abort()
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const group = rig.front.variables({ throttle: 'Engine.throttle' });
+        const binder = clientVariableBinder(rig.front.low)!;
+        const ctrl = createMomentary(rig.front, 'Engine.throttle', {
+          on: 50,
+          off: 0,
+          onError: () => undefined,
+        });
+        const varLog: { writing: boolean; pending_value: unknown }[] = [];
+        const grpLog: { writing: boolean; pending_value: unknown }[] = [];
+        const stopVar = throttle.subscribe((v) => {
+          varLog.push({ writing: v.writing, pending_value: v.pending_value });
+        });
+        const stopGroup = group.subscribe((snap) => {
+          grpLog.push({
+            writing: snap.views.throttle.writing,
+            pending_value: snap.views.throttle.pending_value,
+          });
+        });
+
+        try {
+          ctrl.press('mouse');
+          const postOn = rig.http.expectOne('api/write');
+          expect((postOn.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 50 } });
+
+          // Compound-step exclusion MUST remain active while momentary HTTP write is in flight.
+          expect(binder.hasActiveNormalWriteAdmission()).toBe(true);
+          expect(binder.beginCompoundStep()).toBeNull();
+
+          const c = new AbortController();
+          throttle.writeLatest(77, { signal: c.signal });
+          expect(varLog.at(-1)).toEqual({ writing: true, pending_value: 77 });
+          expect(grpLog.at(-1)).toEqual({ writing: true, pending_value: 77 });
+
+          c.abort();
+          // Still blocked for compound step while momentary HTTP write is in flight.
+          expect(binder.hasActiveNormalWriteAdmission()).toBe(true);
+          expect(binder.beginCompoundStep()).toBeNull();
+
+          if (outcome === 'http200') {
+            postOn.flush({ run_id: '1', operation: 1 });
+            await Promise.resolve();
+            await rig.deliver(makeOperationMsg(1, 'applied', true));
+          } else if (outcome === 'http400') {
+            postOn.flush(
+              { code: 'bad-value', message: 'value out of range' },
+              { status: 400, statusText: 'Bad Request' },
+            );
+            await Promise.resolve();
+            await Promise.resolve();
+          } else {
+            postOn.flush(
+              { code: 'internal', message: 'server error' },
+              { status: 500, statusText: 'Internal Server Error' },
+            );
+            await Promise.resolve();
+            await Promise.resolve();
+          }
+
+          // Assert reactive subscriber emissions BEFORE calling .get().
+          expect(varLog.at(-1)).toEqual({ writing: false, pending_value: null });
+          expect(grpLog.at(-1)).toEqual({ writing: false, pending_value: null });
+          expect(throttle.get().writing).toBe(false);
+          expect(group.get().views.throttle.writing).toBe(false);
+        } finally {
+          stopVar();
+          stopGroup();
+          ctrl.close();
+          rig.front.close();
+        }
+      }
+
+      // (b) Direct silentView: true admission checked via BOTH variable & group subscribers BEFORE calling .get()
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      const throttle = rig.front.variable('Engine.throttle');
+      const group = rig.front.variables({ throttle: 'Engine.throttle' });
+      const binder = clientVariableBinder(rig.front.low)!;
+      const varLog: { writing: boolean; pending_value: unknown }[] = [];
+      const grpLog: { writing: boolean; pending_value: unknown }[] = [];
+      const stopVar = throttle.subscribe((v) => {
+        varLog.push({ writing: v.writing, pending_value: v.pending_value });
+      });
+      const stopGroup = group.subscribe((snap) => {
+        grpLog.push({
+          writing: snap.views.throttle.writing,
+          pending_value: snap.views.throttle.pending_value,
+        });
+      });
+
+      try {
+        const silentP = binder.enqueueExplicit(
+          { Engine: { throttle: 75 } },
+          {
+            pinnedTarget: rig.front.low.session.currentTarget(),
+            checkGate: () => null,
+            silentView: true,
+          },
+        );
+        const postSilent = rig.http.expectOne('api/write');
+        expect(binder.hasActiveNormalWriteAdmission()).toBe(true);
+        expect(binder.beginCompoundStep()).toBeNull();
+
+        const c = new AbortController();
+        throttle.writeLatest(77, { signal: c.signal });
+        c.abort();
+
+        postSilent.flush({ run_id: '1', operation: 1 });
+        await silentP;
+        await rig.deliver(makeOperationMsg(1, 'applied', true));
+
+        expect(varLog.at(-1)).toEqual({ writing: false, pending_value: null });
+        expect(grpLog.at(-1)).toEqual({ writing: false, pending_value: null });
+        expect(throttle.get().writing).toBe(false);
+        expect(group.get().views.throttle.writing).toBe(false);
+      } finally {
+        stopVar();
+        stopGroup();
+        rig.front.close();
+      }
+    });
+
+    it('EXT1-B3: detaches stale pendingLatest when reentrant writeLatest or Binding.write runs inside enqueue queued or HTTP-500 callbacks', async () => {
+      for (const trigger of ['queued', 'http500'] as const) {
+        for (const entryApi of ['writeLatest', 'lowBindWrite'] as const) {
+          const rig = await running();
+          await rig.deliver(makeReadyVarsMsg('1'));
+          const throttle = rig.front.variable('Engine.throttle');
+          const group = rig.front.variables({ throttle: 'Engine.throttle' });
+          const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+          let triggered40 = false;
+
+          const stopVar = throttle.subscribe((v) => {
+            if (triggered40) return;
+            const matchQueued =
+              trigger === 'queued' &&
+              v.write_phase === 'queued' &&
+              v.write_status.kind === 'queued' &&
+              v.write_status.value === 20;
+            const matchHttp500 =
+              trigger === 'http500' &&
+              v.write_phase === 'unknown' &&
+              v.write_status.kind === 'no-answer' &&
+              v.write_status.value === 20;
+            if (matchQueued || matchHttp500) {
+              triggered40 = true;
+              if (entryApi === 'writeLatest') {
+                throttle.writeLatest(40);
+              } else {
+                lowBind.write(40);
+              }
+            }
+          });
+          const stopGroup = group.subscribe(() => undefined);
+
+          try {
+            throttle.writeLatest(10);
+            const post10 = rig.http.expectOne('api/write');
+            expect((post10.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 10 } });
+
+            const eq20 = throttle.enqueue(20).catch((e: unknown) => e);
+            const c30 = new AbortController();
+            throttle.writeLatest(30, { signal: c30.signal });
+
+            // 10 finishes HTTP 200 -> promotes enqueue(20)
+            post10.flush({ run_id: '1', operation: 1 });
+            await Promise.resolve();
+            const post20 = rig.http.expectOne('api/write');
+            expect((post20.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 20 } });
+
+            // 20 finishes HTTP 200 (queued) or HTTP 500 -> subscriber reentrantly sends 40
+            if (trigger === 'queued') {
+              post20.flush({ run_id: '1', operation: 2 });
+              await eq20;
+            } else {
+              post20.flush(
+                { code: 'internal', message: 'server error' },
+                { status: 500, statusText: 'Internal Server Error' },
+              );
+              await eq20;
+            }
+            expect(triggered40).toBe(true);
+
+            // 40 must be sent once, with no stale pendingLatest(30) left behind.
+            const post40 = rig.http.expectOne('api/write');
+            expect((post40.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 40 } });
+            expect(throttle.get()).toMatchObject({
+              writing: true,
+              write_phase: 'sending',
+              pending_value: null,
+              display_value: 40,
+            });
+            expect(lowBind.state.get().pending).toBe(40);
+
+            // Aborting the superseded 30's signal later must be a harmless no-op.
+            c30.abort();
+            expect(throttle.get()).toMatchObject({
+              writing: true,
+              write_phase: 'sending',
+              pending_value: null,
+              display_value: 40,
+            });
+            expect(lowBind.state.get().pending).toBe(40);
+
+            post40.flush({ run_id: '1', operation: 3 });
+            await Promise.resolve();
+
+            // Zero stale POSTs for 30 after 40!
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+
+            await rig.deliver(makeOperationMsg(1, 'applied', true));
+            if (trigger === 'queued') {
+              await rig.deliver(makeOperationMsg(2, 'applied', true));
+            }
+            await rig.deliver(makeOperationMsg(3, 'applied', true));
+
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              write_phase: 'applied',
+            });
+            expect(group.get().views.throttle.writing).toBe(false);
+            expect(lowBind.state.get().pending).toBeNull();
+          } finally {
+            stopVar();
+            stopGroup();
+            lowBind.close();
+            rig.front.close();
+          }
+        }
+      }
+    });
+
+    it('EXT1-R2-B1: does not resurrect settled queued status on explicit finalGateError rollback across close and same-run reconnect', async () => {
+      for (const priorKind of ['writeLatest', 'enqueue'] as const) {
+        for (const mode of [
+          'front_close',
+          'low_close_reconnect',
+          'ws_fail_reconnect',
+          'multikey_low_close_reconnect',
+        ] as const) {
+          let streamSeq = 0;
+          const nextSeq = () => ++streamSeq;
+          const http = new FakeHttp();
+          const fake = new FakeWebSockets();
+          const front = createFront({
+            baseUrl: 'http://127.0.0.1:1/',
+            token: 'secret',
+            http: http.transport,
+            socket: fake.factory,
+            autoConnect: false,
+            onError: (err) => {
+              throw err;
+            },
+          });
+
+          const syncSameRun = async (sock: ReturnType<FakeWebSockets['last']>) => {
+            sock.send({ ...helloMsg({ session: summary({ id: '1' }) }), stream_seq: nextSeq() });
+            sock.send({
+              type: 'event',
+              stream_seq: nextSeq(),
+              run_id: '1',
+              event: stateEvent(1, { seq: nextSeq(), time_epoch: 1 }),
+            });
+            sock.send({ ...makeReadyVarsMsg('1'), stream_seq: nextSeq() });
+            sock.send({
+              type: 'synced',
+              stream_seq: nextSeq(),
+              run_id: '1',
+              last_seq: 40,
+            });
+            await vi.advanceTimersByTimeAsync(200);
+          };
+
+          const activeWatchIds = (sock: ReturnType<FakeWebSockets['last']>): number[] => {
+            const ids = new Set<number>();
+            for (const raw of sock.sent) {
+              const msg = raw as { type?: string; id?: number };
+              if (msg.type === 'watch' && typeof msg.id === 'number') ids.add(msg.id);
+              if (msg.type === 'unwatch' && typeof msg.id === 'number') ids.delete(msg.id);
+            }
+            return ids.size > 0 ? [...ids] : [1];
+          };
+
+          const sendSample = (
+            sock: ReturnType<FakeWebSockets['last']>,
+            simMs: number,
+            values: Record<string, number>,
+          ) => {
+            for (const id of activeWatchIds(sock)) {
+              sock.send(
+                makeValuesMsg(id, simMs, false, {
+                  Engine: { sample_ms: simMs, values },
+                }),
+              );
+            }
+          };
+
+          front.low.connect();
+          const sock1 = fake.last();
+          sock1.open();
+          await syncSameRun(sock1);
+
+          const throttle = front.variable('Engine.throttle');
+          const modeVar = front.variable('Engine.mode');
+          const group = front.variables({
+            throttle: 'Engine.throttle',
+            mode: 'Engine.mode',
+          });
+          const lowBind = front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+          const slider = new FakeRangeInput();
+          const unbindSlider = throttle.bindRange(slider);
+          const varLog: {
+            writing: boolean;
+            write_phase: string;
+            display_value: unknown;
+            problem_code: string | null;
+          }[] = [];
+          const grpLog: {
+            writing: boolean;
+            write_phase: string;
+            display_value: unknown;
+          }[] = [];
+
+          let triggeredOnSending20 = false;
+          const stopVar = throttle.subscribe((v) => {
+            varLog.push({
+              writing: v.writing,
+              write_phase: v.write_phase,
+              display_value: v.display_value,
+              problem_code: v.problem?.code ?? null,
+            });
+            if (
+              !triggeredOnSending20 &&
+              v.write_phase === 'sending' &&
+              v.write_status.kind === 'sending' &&
+              v.write_status.value === 20
+            ) {
+              triggeredOnSending20 = true;
+              if (mode === 'front_close') {
+                front.close();
+              } else if (mode === 'ws_fail_reconnect') {
+                sock1.fail();
+              } else {
+                front.low.close();
+              }
+            }
+          });
+          const stopMode = modeVar.subscribe(() => undefined);
+          const stopGroup = group.subscribe((snap) => {
+            grpLog.push({
+              writing: snap.views.throttle.writing,
+              write_phase: snap.views.throttle.write_phase,
+              display_value: snap.views.throttle.display_value,
+            });
+          });
+          await vi.advanceTimersByTimeAsync(200);
+
+          try {
+            // Seed initial confirmed sample (throttle = 5, mode = OFF/0)
+            sendSample(sock1, 100, { throttle: 5, mode: 0 });
+            await vi.advanceTimersByTimeAsync(200);
+            expect(throttle.get().display_value).toBe(5);
+
+            // 1. Accept prior write op 1 (value 10 -> queued in unsettledOwners)
+            let eq10: Promise<unknown> | null = null;
+            if (priorKind === 'writeLatest') {
+              throttle.writeLatest(10);
+            } else {
+              eq10 = throttle.enqueue(10);
+            }
+            const post10 = http.expectOne('api/write');
+            expect((post10.request.body as WriteBody).writes).toEqual({
+              Engine: { throttle: 10 },
+            });
+            post10.flush({ run_id: '1', operation: 1 });
+            if (eq10) await eq10;
+            else await Promise.resolve();
+            expect(throttle.get()).toMatchObject({
+              writing: true,
+              write_phase: 'queued',
+              display_value: 10,
+            });
+
+            // 2. Start explicit write 20 whose synchronous `sending` subscriber closes/disconnects
+            const op2Promise =
+              mode === 'multikey_low_close_reconnect'
+                ? front
+                    .enqueueVariables({ 'Engine.throttle': 20, 'Engine.mode': 'SPORT' })
+                    .catch((e: unknown) => e)
+                : throttle.enqueue(20).catch((e: unknown) => e);
+
+            const err2 = await op2Promise;
+            expect(triggeredOnSending20).toBe(true);
+            expect(http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+            expect(err2).toMatchObject({
+              code: mode === 'front_close' ? 'closed' : 'offline',
+              outcome: 'refused',
+            });
+
+            const expectedProblemCode = mode === 'ws_fail_reconnect' ? 'disconnected' : 'closed';
+
+            // Reactive subscriber notifications MUST already reflect writing: false before .get()
+            expect(varLog.at(-1)).toEqual({
+              writing: false,
+              write_phase: 'unknown',
+              display_value: 5,
+              problem_code: expectedProblemCode,
+            });
+            expect(grpLog.at(-1)).toEqual({
+              writing: false,
+              write_phase: 'unknown',
+              display_value: 5,
+            });
+            expect(lowBind.state.get().pending).toBeNull();
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              value: 5,
+              display_value: 5,
+              write_phase: 'unknown',
+              problem: { code: expectedProblemCode },
+            });
+            expect(group.get().views.throttle).toMatchObject({
+              writing: false,
+              display_value: 5,
+              write_phase: 'unknown',
+            });
+
+            if (mode === 'front_close') continue;
+
+            // 3. Reconnect to the SAME run ('1') and deliver live ECU sample 15
+            if (mode === 'ws_fail_reconnect') {
+              await vi.advanceTimersByTimeAsync(1_000);
+            } else {
+              front.low.connect();
+            }
+            const sock2 = fake.last();
+            expect(sock2).not.toBe(sock1);
+            sock2.open();
+            await syncSameRun(sock2);
+
+            sendSample(sock2, 300, { throttle: 15, mode: 1 });
+            await vi.advanceTimersByTimeAsync(200);
+
+            expect(varLog.at(-1)).toEqual({
+              writing: false,
+              write_phase: 'unknown',
+              display_value: 15,
+              problem_code: expectedProblemCode,
+            });
+            expect(grpLog.at(-1)).toEqual({
+              writing: false,
+              write_phase: 'unknown',
+              display_value: 15,
+            });
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              value: 15,
+              display_value: 15,
+              write_phase: 'unknown',
+              problem: { code: expectedProblemCode },
+            });
+            expect(group.get().views.throttle).toMatchObject({
+              writing: false,
+              value: 15,
+              display_value: 15,
+              write_phase: 'unknown',
+              problem: { code: expectedProblemCode },
+            });
+            expect(slider.value).toBe('15');
+            if (mode === 'multikey_low_close_reconnect') {
+              expect(group.get().views.mode).toMatchObject({
+                writing: false,
+                value: 1,
+                display_value: 1,
+                write_phase: 'idle',
+                problem: null,
+              });
+              expect(modeVar.get()).toMatchObject({
+                writing: false,
+                value: 1,
+                display_value: 1,
+                write_phase: 'idle',
+                problem: null,
+              });
+            }
+
+            // 4. Follow one step beyond transition: legitimate write on reconnected run succeeds cleanly
+            throttle.writeLatest(40);
+            const post40 = http.expectOne('api/write');
+            expect((post40.request.body as WriteBody).writes).toEqual({
+              Engine: { throttle: 40 },
+            });
+            post40.flush({ run_id: '1', operation: 2 });
+            await Promise.resolve();
+            sock2.send({ ...makeOperationMsg(2, 'applied', true), stream_seq: nextSeq() });
+            sendSample(sock2, 400, { throttle: 40, mode: 1 });
+            await vi.advanceTimersByTimeAsync(200);
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              value: 40,
+              display_value: 40,
+              write_phase: 'applied',
+              problem: null,
+            });
+          } finally {
+            unbindSlider();
+            stopVar();
+            stopMode();
+            stopGroup();
+            lowBind.close();
+            front.close();
+          }
+        }
+      }
+    });
+
+    it('EXT1-R2-B1: preserves settled unknown outcome for Case A promoted enqueue(20) on close and disconnect', async () => {
+      for (const scenario of ['caseA_promoted_enqueue'] as const) {
+        for (const disconnect of ['low_close', 'ws_fail'] as const) {
+          let streamSeq = 0;
+          const nextSeq = () => ++streamSeq;
+          const http = new FakeHttp();
+          const fake = new FakeWebSockets();
+          const front = createFront({
+            baseUrl: 'http://127.0.0.1:1/',
+            token: 'secret',
+            http: http.transport,
+            socket: fake.factory,
+            autoConnect: false,
+            onError: (err) => {
+              throw err;
+            },
+          });
+
+          const syncSameRun = async (sock: ReturnType<FakeWebSockets['last']>) => {
+            sock.send({ ...helloMsg({ session: summary({ id: '1' }) }), stream_seq: nextSeq() });
+            sock.send({
+              type: 'event',
+              stream_seq: nextSeq(),
+              run_id: '1',
+              event: stateEvent(1, { seq: nextSeq(), time_epoch: 1 }),
+            });
+            sock.send({ ...makeReadyVarsMsg('1'), stream_seq: nextSeq() });
+            sock.send({
+              type: 'synced',
+              stream_seq: nextSeq(),
+              run_id: '1',
+              last_seq: 40,
+            });
+            await vi.advanceTimersByTimeAsync(200);
+          };
+
+          const activeWatchIds = (sock: ReturnType<FakeWebSockets['last']>): number[] => {
+            const ids = new Set<number>();
+            for (const raw of sock.sent) {
+              const msg = raw as { type?: string; id?: number };
+              if (msg.type === 'watch' && typeof msg.id === 'number') ids.add(msg.id);
+              if (msg.type === 'unwatch' && typeof msg.id === 'number') ids.delete(msg.id);
+            }
+            return ids.size > 0 ? [...ids] : [1];
+          };
+
+          const sendSample = (
+            sock: ReturnType<FakeWebSockets['last']>,
+            simMs: number,
+            values: Record<string, number>,
+          ) => {
+            for (const id of activeWatchIds(sock)) {
+              sock.send(
+                makeValuesMsg(id, simMs, false, {
+                  Engine: { sample_ms: simMs, values },
+                }),
+              );
+            }
+          };
+
+          front.low.connect();
+          const sock1 = fake.last();
+          sock1.open();
+          await syncSameRun(sock1);
+
+          const throttle = front.variable('Engine.throttle');
+          const group = front.variables({ throttle: 'Engine.throttle' });
+          const lowBind = front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+
+          let triggeredOnSending20 = false;
+          const stopVar = throttle.subscribe((v) => {
+            if (
+              !triggeredOnSending20 &&
+              v.write_phase === 'sending' &&
+              v.write_status.kind === 'sending' &&
+              v.write_status.value === 20
+            ) {
+              triggeredOnSending20 = true;
+              if (disconnect === 'low_close') {
+                front.low.close();
+              } else {
+                sock1.fail();
+              }
+            }
+          });
+          const stopGroup = group.subscribe(() => undefined);
+          await vi.advanceTimersByTimeAsync(200);
+
+          try {
+            if (scenario === 'caseA_promoted_enqueue') {
+              // Case A: writeLatest(10) HTTP in-flight while enqueue(20) waits in waitQueue;
+              // HTTP 200 on 10 promotes 20 while entry.status is still sending(10).
+              throttle.writeLatest(10);
+              const post10 = http.expectOne('api/write');
+              const eq20 = throttle.enqueue(20).catch((e: unknown) => e);
+              post10.flush({ run_id: '1', operation: 1 });
+              const err20 = await eq20;
+              expect(err20).toMatchObject({ code: 'offline', outcome: 'refused' });
+            } else {
+              // Symmetric writeLatest(10) queued + writeLatest(20) pre-transport rollback
+              throttle.writeLatest(10);
+              const post10 = http.expectOne('api/write');
+              post10.flush({ run_id: '1', operation: 1 });
+              await Promise.resolve();
+              expect(throttle.get().write_phase).toBe('queued');
+              throttle.writeLatest(20);
+            }
+
+            expect(triggeredOnSending20).toBe(true);
+            expect(http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+
+            const expectedProblemCode = disconnect === 'ws_fail' ? 'disconnected' : 'closed';
+
+            if (disconnect === 'ws_fail') {
+              await vi.advanceTimersByTimeAsync(1_000);
+            } else {
+              front.low.connect();
+            }
+            const sock2 = fake.last();
+            expect(sock2).not.toBe(sock1);
+            sock2.open();
+            await syncSameRun(sock2);
+
+            sendSample(sock2, 300, { throttle: 15 });
+            await vi.advanceTimersByTimeAsync(200);
+
+            expect(lowBind.state.get().pending).toBeNull();
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              value: 15,
+              display_value: 15,
+              write_phase: 'unknown',
+              write_status: {
+                kind: disconnect === 'ws_fail' ? 'no-answer' : 'closed',
+                seq: 1,
+                value: 10,
+              },
+              problem: { code: expectedProblemCode },
+            });
+            expect(group.get().views.throttle).toMatchObject({
+              writing: false,
+              value: 15,
+              display_value: 15,
+              write_phase: 'unknown',
+              problem: { code: expectedProblemCode },
+            });
+          } finally {
+            stopVar();
+            stopGroup();
+            lowBind.close();
+            front.close();
+          }
+        }
+      }
+    });
+
+    it('EXT1-R2-B1: preserves prior settled unknown outcome on symmetric writeLatest(20) pre-transport rollback', async () => {
+      for (const priorMode of [
+        'writeLatest_queued',
+        'enqueue_queued',
+        'promoted_latest',
+      ] as const) {
+        for (const disconnect of ['front_close', 'low_close', 'ws_fail'] as const) {
+          let streamSeq = 0;
+          const nextSeq = () => ++streamSeq;
+          const http = new FakeHttp();
+          const fake = new FakeWebSockets();
+          const front = createFront({
+            baseUrl: 'http://127.0.0.1:1/',
+            token: 'secret',
+            http: http.transport,
+            socket: fake.factory,
+            autoConnect: false,
+            onError: (err) => {
+              throw err;
+            },
+          });
+
+          const syncSameRun = async (sock: ReturnType<FakeWebSockets['last']>) => {
+            sock.send({ ...helloMsg({ session: summary({ id: '1' }) }), stream_seq: nextSeq() });
+            sock.send({
+              type: 'event',
+              stream_seq: nextSeq(),
+              run_id: '1',
+              event: stateEvent(1, { seq: nextSeq(), time_epoch: 1 }),
+            });
+            sock.send({ ...makeReadyVarsMsg('1'), stream_seq: nextSeq() });
+            sock.send({
+              type: 'synced',
+              stream_seq: nextSeq(),
+              run_id: '1',
+              last_seq: 40,
+            });
+            await vi.advanceTimersByTimeAsync(200);
+          };
+
+          const activeWatchIds = (sock: ReturnType<FakeWebSockets['last']>): number[] => {
+            const ids = new Set<number>();
+            for (const raw of sock.sent) {
+              const msg = raw as { type?: string; id?: number };
+              if (msg.type === 'watch' && typeof msg.id === 'number') ids.add(msg.id);
+              if (msg.type === 'unwatch' && typeof msg.id === 'number') ids.delete(msg.id);
+            }
+            return ids.size > 0 ? [...ids] : [1];
+          };
+
+          const sendSample = (
+            sock: ReturnType<FakeWebSockets['last']>,
+            simMs: number,
+            values: Record<string, number>,
+          ) => {
+            for (const id of activeWatchIds(sock)) {
+              sock.send(
+                makeValuesMsg(id, simMs, false, {
+                  Engine: { sample_ms: simMs, values },
+                }),
+              );
+            }
+          };
+
+          front.low.connect();
+          const sock1 = fake.last();
+          sock1.open();
+          await syncSameRun(sock1);
+
+          const throttle = front.variable('Engine.throttle');
+          const group = front.variables({ throttle: 'Engine.throttle' });
+          const lowBind = front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+
+          let triggeredOnSending20 = false;
+          const stopVar = throttle.subscribe((v) => {
+            if (
+              !triggeredOnSending20 &&
+              v.write_phase === 'sending' &&
+              v.write_status.kind === 'sending' &&
+              v.write_status.value === 20
+            ) {
+              triggeredOnSending20 = true;
+              if (disconnect === 'front_close') {
+                front.close();
+              } else if (disconnect === 'low_close') {
+                front.low.close();
+              } else {
+                sock1.fail();
+              }
+            }
+          });
+          const stopGroup = group.subscribe(() => undefined);
+          await vi.advanceTimersByTimeAsync(200);
+
+          try {
+            if (priorMode === 'promoted_latest') {
+              throttle.writeLatest(10);
+              const post10 = http.expectOne('api/write');
+              throttle.writeLatest(20);
+              post10.flush({ run_id: '1', operation: 1 });
+              await Promise.resolve();
+            } else if (priorMode === 'enqueue_queued') {
+              const eq10 = throttle.enqueue(10);
+              const post10 = http.expectOne('api/write');
+              post10.flush({ run_id: '1', operation: 1 });
+              await eq10;
+              throttle.writeLatest(20);
+            } else {
+              throttle.writeLatest(10);
+              const post10 = http.expectOne('api/write');
+              post10.flush({ run_id: '1', operation: 1 });
+              await Promise.resolve();
+              throttle.writeLatest(20);
+            }
+
+            expect(triggeredOnSending20).toBe(true);
+            expect(http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+
+            const expectedProblemCode = disconnect === 'ws_fail' ? 'disconnected' : 'closed';
+
+            expect(lowBind.state.get().pending).toBeNull();
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              write_phase: 'unknown',
+              write_status: {
+                kind: disconnect === 'ws_fail' ? 'no-answer' : 'closed',
+                seq: 1,
+                value: 10,
+              },
+              problem: { code: expectedProblemCode },
+            });
+
+            if (disconnect === 'front_close') continue;
+
+            if (disconnect === 'ws_fail') {
+              await vi.advanceTimersByTimeAsync(1_000);
+            } else {
+              front.low.connect();
+            }
+            const sock2 = fake.last();
+            expect(sock2).not.toBe(sock1);
+            sock2.open();
+            await syncSameRun(sock2);
+
+            sendSample(sock2, 300, { throttle: 15 });
+            await vi.advanceTimersByTimeAsync(200);
+
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              value: 15,
+              display_value: 15,
+              write_phase: 'unknown',
+              write_status: {
+                kind: disconnect === 'ws_fail' ? 'no-answer' : 'closed',
+                seq: 1,
+                value: 10,
+              },
+              problem: { code: expectedProblemCode },
+            });
+            expect(group.get().views.throttle).toMatchObject({
+              writing: false,
+              value: 15,
+              display_value: 15,
+              write_phase: 'unknown',
+              problem: { code: expectedProblemCode },
+            });
+          } finally {
+            stopVar();
+            stopGroup();
+            lowBind.close();
+            front.close();
+          }
+        }
+      }
+
+      // Also verify buffered WS `applied` / `rejected` flushed synchronously on WS close during `sending(20)`:
+      for (const bufferedState of ['applied', 'rejected'] as const) {
+        let streamSeq = 0;
+        const nextSeq = () => ++streamSeq;
+        const http = new FakeHttp();
+        const fake = new FakeWebSockets();
+        const front = createFront({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          http: http.transport,
+          socket: fake.factory,
+          autoConnect: false,
+          onError: (err) => {
+            throw err;
+          },
+        });
+        front.low.connect();
+        const sock1 = fake.last();
+        sock1.open();
+        sock1.send({ ...helloMsg({ session: summary({ id: '1' }) }), stream_seq: nextSeq() });
+        sock1.send({
+          type: 'event',
+          stream_seq: nextSeq(),
+          run_id: '1',
+          event: stateEvent(1, { seq: nextSeq(), time_epoch: 1 }),
+        });
+        sock1.send({ ...makeReadyVarsMsg('1'), stream_seq: nextSeq() });
+        sock1.send({ type: 'synced', stream_seq: nextSeq(), run_id: '1', last_seq: 40 });
+        await vi.advanceTimersByTimeAsync(200);
+
+        const throttle = front.variable('Engine.throttle');
+        let failedOnSending20 = false;
+        const stopVar = throttle.subscribe((v) => {
+          if (
+            !failedOnSending20 &&
+            v.write_phase === 'sending' &&
+            v.write_status.kind === 'sending' &&
+            v.write_status.value === 20
+          ) {
+            failedOnSending20 = true;
+            sock1.fail();
+          }
+        });
+        await vi.advanceTimersByTimeAsync(200);
+
+        try {
+          throttle.writeLatest(10);
+          const post10 = http.expectOne('api/write');
+          post10.flush({ run_id: '1', operation: 1 });
+          await Promise.resolve();
+
+          // Buffer WS operation(1) inside Connection's batch queue (do NOT advance timer yet)
+          sock1.send({
+            ...(bufferedState === 'applied'
+              ? makeOperationMsg(1, 'applied', true)
+              : makeOperationMsg(1, 'rejected', true, {
+                  reason: 'out of range',
+                  applied_writes: 0,
+                })),
+            stream_seq: nextSeq(),
+          });
+
+          const err20 = await throttle.enqueue(20).catch((e: unknown) => e);
+          expect(failedOnSending20).toBe(true);
+          expect(err20).toMatchObject({ code: 'offline', outcome: 'refused' });
+          expect(http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+
+          if (bufferedState === 'applied') {
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              write_phase: 'applied',
+              write_status: { kind: 'applied', seq: 1, value: 10 },
+              problem: null,
+            });
+          } else {
+            expect(throttle.get()).toMatchObject({
+              writing: false,
+              pending_value: null,
+              write_phase: 'not-applied',
+              write_status: { kind: 'failed', seq: 1, value: 10 },
+              problem: { message: expect.stringContaining('out of range') },
+            });
+          }
+        } finally {
+          stopVar();
+          front.close();
+        }
       }
     });
   });

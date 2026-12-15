@@ -191,6 +191,8 @@ export interface WriteOwner {
   readonly session: string;
   readonly runEpoch: number;
   readonly value?: WriteValue;
+  readonly valuesByKey?: ReadonlyMap<string, WriteValue>;
+  readonly silentView?: boolean;
 }
 
 export interface PendingLatestSlot {
@@ -227,13 +229,19 @@ export interface ExplicitAdmission {
   state: 'waiting' | 'sending' | 'done';
 }
 
+export interface SettledViewSnapshot {
+  readonly ownerId: number;
+  readonly status: WriteStatus;
+  readonly phase: WriteOutcomePhase;
+  readonly clearProblem: boolean;
+  readonly problem: Reason | null;
+}
+
 export interface EntrySnapshot {
   readonly entry: Entry;
   readonly status: WriteStatus;
   readonly phase: WriteOutcomePhase;
   readonly invalidInfo: VariableInfo | undefined;
-  readonly pending: WriteValue | null;
-  readonly lastOwnerId: number;
   readonly shownOwnerId: number | null;
   readonly problem: Reason | null;
 }
@@ -252,10 +260,11 @@ export interface Entry {
   sendingOwner: WriteOwner | null;
   pendingLatest: PendingLatestSlot | null;
   waitQueue: ExplicitAdmission[];
-  unsettledOwners: Set<number>;
+  unsettledOwners: Map<number, WriteValue>;
   lastOwnerId: number;
   shownOwnerId: number | null;
   problem: Reason | null;
+  settledBehind: SettledViewSnapshot | null;
 }
 
 export const keyOf = (ref: VariableRef): string => `${ref.peer}\u0000${ref.name}`;

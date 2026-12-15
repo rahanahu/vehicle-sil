@@ -1,6 +1,7 @@
 import { ActionError, type AbortSignalLike } from './front-types';
 import { sameRunTarget, type RunTarget } from './session';
-import type { WriteValue } from './variable-state';
+import type { Reason } from './session-state';
+import type { WriteOutcomePhase, WriteStatus, WriteValue } from './variable-state';
 import {
   InternalQueuedOperation,
   ON_SETTLED,
@@ -19,6 +20,7 @@ import {
   Entry,
   EntrySnapshot,
   ExplicitAdmission,
+  SettledViewSnapshot,
   WriteOwner,
   detachPendingLatestAbort,
   keyOf,
@@ -35,6 +37,17 @@ export interface ExplicitAdmissionHost {
   pruneIfIdle(entry: Entry): void;
   changed(entry: Entry): void;
   scheduleKey(entry: Entry): void;
+  restorePendingOwner(entry: Entry): void;
+  restoreRolledBackView(snap: EntrySnapshot, settledBehind: SettledViewSnapshot | null): void;
+  applySettledView(
+    entry: Entry,
+    ownerId: number,
+    status: WriteStatus,
+    phase: WriteOutcomePhase,
+    clearProblem: boolean,
+    problem: Reason | null,
+    restoredOwnerId?: number,
+  ): void;
   canWriteFailureProblem(entry: Entry, ownerId: number): boolean;
   evaluateFinalGate(
     checkGate: () => ActionError | null,
@@ -393,6 +406,8 @@ export class ExplicitAdmissionCoordinator {
       keys: admission.keys,
       session: admission.session,
       runEpoch: admission.runEpoch,
+      valuesByKey: admission.valuesByKey,
+      silentView: admission.silentView,
     };
 
     const snapshots: EntrySnapshot[] = entries.map((entry) => ({
@@ -400,8 +415,6 @@ export class ExplicitAdmissionCoordinator {
       status: entry.status,
       phase: entry.phase,
       invalidInfo: entry.invalidInfo,
-      pending: entry.pending,
-      lastOwnerId: entry.lastOwnerId,
       shownOwnerId: entry.shownOwnerId,
       problem: entry.problem,
     }));
@@ -412,6 +425,7 @@ export class ExplicitAdmissionCoordinator {
       entry.sendingOwner = owner;
       if (!admission.silentView) {
         const val = admission.valuesByKey.get(entry.key)!;
+        entry.settledBehind = null;
         entry.status = { kind: 'sending', value: val };
         entry.phase = 'sending';
         entry.invalidInfo = undefined;
@@ -423,9 +437,14 @@ export class ExplicitAdmissionCoordinator {
     }
 
     // Broadcast `sending` synchronously; subscribers may re-entrantly close, abort, or switch runs.
+    const settledBehindByEntry = new Map<Entry, SettledViewSnapshot | null>();
     if (!admission.silentView) {
       for (const entry of entries) {
         this.host.changed(entry);
+      }
+      for (const entry of entries) {
+        settledBehindByEntry.set(entry, entry.settledBehind);
+        entry.settledBehind = null;
       }
     }
 
@@ -448,15 +467,10 @@ export class ExplicitAdmissionCoordinator {
         const { entry } = snap;
         if (entry.sendingOwner === owner) entry.sendingOwner = null;
         if (entry.shownOwnerId === owner.ownerId) {
-          entry.status = snap.status;
-          entry.phase = snap.phase;
-          entry.invalidInfo = snap.invalidInfo;
-          entry.problem = snap.problem;
-          entry.shownOwnerId = snap.shownOwnerId;
+          this.host.restoreRolledBackView(snap, settledBehindByEntry.get(entry) ?? null);
         }
         if (entry.lastOwnerId === owner.ownerId) {
-          entry.pending = snap.pending;
-          entry.lastOwnerId = snap.lastOwnerId;
+          this.host.restorePendingOwner(entry);
         }
         if (this.host.entriesMap().get(entry.key) === entry) {
           this.host.pruneIfIdle(entry);
@@ -498,28 +512,32 @@ export class ExplicitAdmissionCoordinator {
         admission.wirePeerKeys,
       );
       if (itemPhase === 'applied') {
-        if (entry.shownOwnerId === owner.ownerId) {
-          entry.problem = null;
-          entry.status = {
+        this.host.applySettledView(
+          entry,
+          owner.ownerId,
+          {
             kind: 'applied',
             at_ms: peerResult?.applied_at_ms ?? null,
             seq: operation.seq,
             value: val,
-          };
-          entry.phase = 'applied';
-        }
+          },
+          'applied',
+          true,
+          null,
+        );
         return;
       }
       const code =
         peerResult && peerResult.state !== 'applied' ? peerResult.state : operation.state;
       const message = peerResult?.reason ?? 'write operation did not apply';
-      if (this.host.canWriteFailureProblem(entry, owner.ownerId)) {
-        entry.problem = { code, message };
-      }
-      if (entry.shownOwnerId === owner.ownerId) {
-        entry.status = { kind: 'failed', message, code, seq: operation.seq, value: val };
-        entry.phase = itemPhase;
-      }
+      this.host.applySettledView(
+        entry,
+        owner.ownerId,
+        { kind: 'failed', message, code, seq: operation.seq, value: val },
+        itemPhase,
+        false,
+        { code, message },
+      );
     };
 
     const handleSettled = (outcome: OperationView | WriteError) => {
@@ -538,21 +556,23 @@ export class ExplicitAdmissionCoordinator {
             if (outcome.kind === 'failed' && outcome.operation !== null) {
               applyOperationToEntry(entry, outcome.operation);
             } else {
-              if (this.host.canWriteFailureProblem(entry, owner.ownerId)) {
-                entry.problem = failure
-                  ? { code: failure.code, message: failure.message }
-                  : { code: outcome.code ?? outcome.kind, message: outcome.message };
-              }
-              if (entry.shownOwnerId === owner.ownerId) {
-                entry.status = {
+              const problem = failure
+                ? { code: failure.code, message: failure.message }
+                : { code: outcome.code ?? outcome.kind, message: outcome.message };
+              this.host.applySettledView(
+                entry,
+                owner.ownerId,
+                {
                   kind: outcome.kind,
                   message: outcome.message,
                   code: outcome.code,
                   seq: outcome.operation?.seq ?? null,
                   value: val,
-                };
-                entry.phase = outcome.kind === 'refused' ? 'not-applied' : 'unknown';
-              }
+                },
+                outcome.kind === 'refused' ? 'not-applied' : 'unknown',
+                false,
+                problem,
+              );
             }
             toNotify.push(entry);
           }
@@ -578,7 +598,7 @@ export class ExplicitAdmissionCoordinator {
       for (const entry of entries) {
         if (entry.sendingOwner === owner) entry.sendingOwner = null;
         if (!admission.silentView) {
-          entry.unsettledOwners.add(owner.ownerId);
+          entry.unsettledOwners.set(owner.ownerId, admission.valuesByKey.get(entry.key)!);
         }
       }
       if (!admission.silentView && typeof queued[ON_SETTLED] === 'function') {

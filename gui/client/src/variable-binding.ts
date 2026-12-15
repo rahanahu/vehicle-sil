@@ -35,7 +35,9 @@ import {
   COMPOUND_BLOCK_MESSAGE,
   DROPPED_MESSAGE,
   Entry,
+  EntrySnapshot,
   PendingLatestSlot,
+  SettledViewSnapshot,
   VariableBinding,
   WriteOwner,
   detachPendingLatestAbort,
@@ -91,6 +93,19 @@ export class VariableBinder {
       pruneIfIdle: (entry) => this.pruneIfIdle(entry),
       changed: (entry) => this.changed(entry),
       scheduleKey: (entry) => this.scheduleKey(entry),
+      restorePendingOwner: (entry) => this.restorePendingOwner(entry),
+      restoreRolledBackView: (snap, settledBehind) =>
+        this.restoreRolledBackView(snap, settledBehind),
+      applySettledView: (entry, ownerId, status, phase, clearProblem, problem, restoredOwnerId) =>
+        this.applySettledView(
+          entry,
+          ownerId,
+          status,
+          phase,
+          clearProblem,
+          problem,
+          restoredOwnerId,
+        ),
       canWriteFailureProblem: (entry, ownerId) => this.canWriteFailureProblem(entry, ownerId),
       evaluateFinalGate: (
         checkGate,
@@ -322,13 +337,13 @@ export class VariableBinder {
     return this.existingEntry(ref)?.problem ?? null;
   }
 
-  /** Whether any write for this variable is queued for admission, sending, or awaiting ECU apply. */
+  /** Whether any non-silent write for this variable is queued for admission, sending, or awaiting ECU apply. */
   hasActiveWrite(ref: VariableRef): boolean {
     const entry = this.existingEntry(ref);
     if (!entry) return false;
     return (
-      entry.sendingOwner !== null ||
-      entry.waitQueue.length > 0 ||
+      (entry.sendingOwner !== null && !entry.sendingOwner.silentView) ||
+      entry.waitQueue.some((admission) => !admission.silentView) ||
       entry.pendingLatest !== null ||
       entry.unsettledOwners.size > 0
     );
@@ -438,8 +453,7 @@ export class VariableBinder {
           detachPendingLatestAbort(slot);
           entry.pendingLatest = null;
           if (entry.lastOwnerId === slot.entrySeq) {
-            entry.pending =
-              entry.sendingOwner?.kind === 'latest' ? (entry.sendingOwner.value ?? null) : null;
+            this.restorePendingOwner(entry);
           }
           if (this.entries.get(entry.key) === entry) {
             this.pruneIfIdle(entry);
@@ -462,6 +476,8 @@ export class VariableBinder {
       this.changed(entry);
       return;
     }
+    detachPendingLatestAbort(entry.pendingLatest);
+    entry.pendingLatest = null;
     this.sendLatest(
       entry,
       value,
@@ -651,6 +667,132 @@ export class VariableBinder {
     return null;
   }
 
+  /**
+   * Recomputes `(entry.pending, entry.lastOwnerId)` from the newest still-active non-silent owner
+   * (`pendingLatest`, non-silent `sendingOwner`, or `unsettledOwners`), or clears both when none exist.
+   */
+  private restorePendingOwner(entry: Entry): void {
+    if (entry.pendingLatest !== null) {
+      entry.pending = entry.pendingLatest.value;
+      entry.lastOwnerId = entry.pendingLatest.entrySeq;
+      return;
+    }
+    let bestId = 0;
+    let bestValue: WriteValue | null = null;
+    if (entry.sendingOwner !== null && !entry.sendingOwner.silentView) {
+      const val =
+        entry.sendingOwner.kind === 'latest'
+          ? (entry.sendingOwner.value ?? null)
+          : (entry.sendingOwner.valuesByKey?.get(entry.key) ?? null);
+      if (val !== null) {
+        bestId = entry.sendingOwner.ownerId;
+        bestValue = val;
+      }
+    }
+    for (const [id, val] of entry.unsettledOwners) {
+      if (id > bestId) {
+        bestId = id;
+        bestValue = val;
+      }
+    }
+    entry.lastOwnerId = bestId;
+    entry.pending = bestValue;
+  }
+
+  private applySettledView(
+    entry: Entry,
+    ownerId: number,
+    status: WriteStatus,
+    phase: WriteOutcomePhase,
+    clearProblem: boolean,
+    problem: Reason | null,
+    restoredOwnerId: number = ownerId,
+  ): void {
+    if (clearProblem) {
+      if (entry.shownOwnerId === ownerId) entry.problem = null;
+    } else if (problem && this.canWriteFailureProblem(entry, ownerId)) {
+      entry.problem = problem;
+    }
+    if (entry.shownOwnerId === ownerId) {
+      entry.status = status;
+      entry.phase = phase;
+      entry.shownOwnerId = restoredOwnerId;
+    } else if (
+      entry.sendingOwner !== null &&
+      !entry.sendingOwner.silentView &&
+      entry.shownOwnerId === entry.sendingOwner.ownerId &&
+      ownerId < entry.shownOwnerId
+    ) {
+      if (entry.settledBehind === null || ownerId >= entry.settledBehind.ownerId) {
+        entry.settledBehind = { ownerId, status, phase, clearProblem, problem };
+      }
+    }
+  }
+
+  private restoreRolledBackView(
+    snap: EntrySnapshot,
+    settledBehind: SettledViewSnapshot | null,
+  ): void {
+    const { entry } = snap;
+    const snapInProgress =
+      snap.status.kind === 'sending' ||
+      snap.status.kind === 'queued' ||
+      snap.phase === 'sending' ||
+      snap.phase === 'queued';
+    const snapStillActive =
+      snap.shownOwnerId !== null &&
+      (entry.unsettledOwners.has(snap.shownOwnerId) ||
+        (entry.sendingOwner !== null &&
+          !entry.sendingOwner.silentView &&
+          entry.sendingOwner.ownerId === snap.shownOwnerId));
+    if (snapInProgress && !snapStillActive) {
+      if (
+        settledBehind !== null &&
+        (snap.shownOwnerId === null || settledBehind.ownerId >= snap.shownOwnerId)
+      ) {
+        entry.status = settledBehind.status;
+        entry.phase = settledBehind.phase;
+        entry.invalidInfo = undefined;
+        if (settledBehind.clearProblem) {
+          entry.problem = null;
+        } else if (settledBehind.problem !== null) {
+          entry.problem = settledBehind.problem;
+        }
+        entry.shownOwnerId = settledBehind.ownerId;
+        return;
+      }
+      if (entry.problem !== null) {
+        entry.status = {
+          kind: entry.problem.code === 'closed' ? 'closed' : 'no-answer',
+          message: entry.problem.message,
+          code: entry.problem.code === 'closed' ? null : entry.problem.code,
+          seq: snap.status.kind === 'queued' ? snap.status.seq : null,
+          value: 'value' in snap.status ? snap.status.value : null,
+        };
+        entry.phase = 'unknown';
+        entry.invalidInfo = undefined;
+        entry.shownOwnerId = snap.shownOwnerId;
+        return;
+      }
+      entry.status = IDLE_WRITE_STATUS;
+      entry.phase = 'idle';
+      entry.invalidInfo = undefined;
+      entry.shownOwnerId = null;
+      return;
+    }
+    entry.status = snap.status;
+    entry.phase = snap.phase;
+    entry.invalidInfo = snap.invalidInfo;
+    entry.problem = entry.problem ?? snap.problem;
+    entry.shownOwnerId = snap.shownOwnerId;
+  }
+
+  private consumeSettledBehind(entry: Entry): SettledViewSnapshot | null {
+    const snap = entry.settledBehind;
+    entry.settledBehind = null;
+    return snap;
+  }
+
   private canWriteFailureProblem(entry: Entry, ownerId: number): boolean {
     if (entry.shownOwnerId === ownerId || entry.shownOwnerId === null) return true;
     if (entry.shownOwnerId < ownerId) return true;
@@ -762,10 +904,11 @@ export class VariableBinder {
         sendingOwner: null,
         pendingLatest: null,
         waitQueue: [],
-        unsettledOwners: new Set(),
+        unsettledOwners: new Map(),
         lastOwnerId: 0,
         shownOwnerId: null,
         problem: null,
+        settledBehind: null,
       };
       this.entries.set(key, entry);
     }
@@ -797,6 +940,15 @@ export class VariableBinder {
     };
     const { peer, name } = entry.ref;
     const singleWirePeerKeys = new Map<string, readonly string[]>([[peer, [name]]]);
+    const prevStatus = entry.status;
+    const prevPhase = entry.phase;
+    const prevShownOwnerId = entry.shownOwnerId;
+    const prevInProgress =
+      prevStatus.kind === 'sending' ||
+      prevStatus.kind === 'queued' ||
+      prevPhase === 'sending' ||
+      prevPhase === 'queued';
+    entry.settledBehind = null;
     entry.sendingOwner = owner;
     entry.lastOwnerId = ownerId;
     entry.shownOwnerId = ownerId;
@@ -811,6 +963,7 @@ export class VariableBinder {
       phase: WriteOutcomePhase,
       clearProblem: boolean,
       problem: Reason | null,
+      restoredOwnerId: number = ownerId,
     ) => {
       entry.unsettledOwners.delete(ownerId);
       let clearedPendingSeq: number | null = null;
@@ -833,15 +986,15 @@ export class VariableBinder {
         entry.pending = null;
       }
       if (this.entries.get(entry.key) === entry) {
-        if (clearProblem) {
-          if (entry.shownOwnerId === ownerId) entry.problem = null;
-        } else if (problem && this.canWriteFailureProblem(entry, ownerId)) {
-          entry.problem = problem;
-        }
-        if (entry.shownOwnerId === ownerId) {
-          entry.status = status;
-          entry.phase = phase;
-        }
+        this.applySettledView(
+          entry,
+          ownerId,
+          status,
+          phase,
+          clearProblem,
+          problem,
+          restoredOwnerId,
+        );
         this.changed(entry);
         this.scheduleKey(entry);
       }
@@ -849,6 +1002,7 @@ export class VariableBinder {
 
     // A synchronous subscriber can close the client, drop the WS, start a compound step, or switch runs.
     this.changed(entry);
+    const settledBehind = this.consumeSettledBehind(entry);
     if (
       signal?.aborted ||
       this.sources.connectionEpoch() !== linkEpoch ||
@@ -866,6 +1020,24 @@ export class VariableBinder {
       this.compoundOwner !== null ||
       this.block(entry.ref) !== null
     ) {
+      const prevStillActive =
+        prevShownOwnerId !== null && entry.unsettledOwners.has(prevShownOwnerId);
+      if (
+        prevInProgress &&
+        !prevStillActive &&
+        settledBehind !== null &&
+        (prevShownOwnerId === null || settledBehind.ownerId >= prevShownOwnerId) &&
+        !settledBehind.clearProblem
+      ) {
+        finishSettled(
+          settledBehind.status,
+          settledBehind.phase,
+          false,
+          settledBehind.problem,
+          settledBehind.ownerId,
+        );
+        return;
+      }
       finishSettled(
         { kind: 'dropped', message: DROPPED_MESSAGE, value },
         'not-applied',
@@ -961,7 +1133,7 @@ export class VariableBinder {
       acceptedSynced = true;
       if (entry.sendingOwner !== owner) return;
       entry.sendingOwner = null;
-      entry.unsettledOwners.add(ownerId);
+      entry.unsettledOwners.set(ownerId, value);
 
       let settledSynchronously = false;
       if (typeof queued[ON_SETTLED] === 'function') {
