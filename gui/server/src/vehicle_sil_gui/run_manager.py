@@ -78,6 +78,7 @@ from .run_state import (
 from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
 from .source import Source, SourceError
+from .variables_state import SnapshotProjectionError
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, Rejected, Variables
 
@@ -330,6 +331,143 @@ class RunManager:
         return encode({"instance": self.instance, "session": self.session_summary(),
                        "allowed": self.allowed(), "runtime": self.runtime.status(),
                        "timelines": self.timelines.summaries()})
+
+    @staticmethod
+    def _parse_snapshot_query(raw_query: Any) -> tuple[str | None, list[str] | None]:
+        if raw_query is None:
+            return None, None
+        items = list(raw_query.items()) if hasattr(raw_query, "items") else list(raw_query)
+        instances: list[str] = []
+        peers: list[str] = []
+        for key, value in items:
+            if key == "instance":
+                if not isinstance(value, str) or not value:
+                    raise Refused(400, "invalid-field", "instance must be a non-empty string")
+                instances.append(value)
+            elif key == "peer":
+                if not isinstance(value, str) or not value:
+                    raise Refused(400, "invalid-field", "peer must be a non-empty string")
+                peers.append(value)
+            else:
+                raise Refused(
+                    400,
+                    "invalid-field",
+                    f"api/runs/{{run_id}}/snapshot takes no {key!r}: the query parameters it takes are instance, peer",
+                )
+        if len(instances) > 1:
+            raise Refused(400, "invalid-field", "instance may be given at most once")
+        return (instances[0] if instances else None), (list(dict.fromkeys(peers)) if peers else None)
+
+    @staticmethod
+    def _require_variables_ready(run: Run, run_id: str) -> None:
+        if run.variables.state in ("off", "connecting", "failed"):
+            raise Refused(
+                409,
+                "variables-not-ready",
+                f"variables for run {run_id!r} are not ready (state: {run.variables.state})",
+                {"state": run.variables.state},
+            )
+
+    @staticmethod
+    def _require_snapshot_peers(run: Run, run_id: str, req_peers: list[str] | None) -> None:
+        if req_peers is None:
+            return
+        for name in req_peers:
+            if name not in run.variables.peers:
+                raise Refused(
+                    400,
+                    "unknown-participant",
+                    f"no participant named {name!r} has variables in run {run_id!r}",
+                    {"peer": name},
+                )
+
+    def _project_run_snapshot(
+        self,
+        run: Run,
+        *,
+        run_state: str,
+        peer_names: list[str] | None,
+        snapshot: Any = None,
+    ) -> dict[str, Any]:
+        try:
+            return run.variables.snapshot_payload(
+                instance=self.instance,
+                run_state=run_state,
+                peer_names=peer_names,
+                ended_sim_ms=run.session.ended_sim_ms,
+                snapshot=snapshot,
+            )
+        except SnapshotProjectionError as exc:
+            raise Refused(exc.http_status, exc.code, str(exc)) from None
+
+    async def get_run_snapshot(self, run_id: str, raw_query: Any = None) -> dict[str, Any]:
+        """Returns the authoritative variable snapshot for a paused active run or frozen ended run."""
+        self.not_closing()
+        req_instance, req_peers = self._parse_snapshot_query(raw_query)
+        if req_instance is not None and req_instance != self.instance:
+            raise Refused(
+                409,
+                "session-changed",
+                f"instance {req_instance!r} does not match this server instance ({self.instance!r})",
+            )
+        run = self._find_run_by_id(run_id) if run_id else None
+        if run is None:
+            raise Refused(404, "not-found", f"no run named {run_id!r} is available")
+        self._require_variables_ready(run, run_id)
+        self._require_snapshot_peers(run, run_id, req_peers)
+        if run.session.state == "ended" or run.variables.state == "ended":
+            return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
+        try:
+            snapshot = await run.variables.read_snapshot_for_api(req_peers, settle=True)
+        except SourceError as exc:
+            self.not_closing()
+            if run.session.state == "ended" or run.variables.state == "ended":
+                self._require_variables_ready(run, run_id)
+                self._require_snapshot_peers(run, run_id, req_peers)
+                return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
+            self._require_variables_ready(run, run_id)
+            self._require_snapshot_peers(run, run_id, req_peers)
+            detail_msg = run.variables._clean(str(exc))
+            if exc.kind == "timeout":
+                raise Refused(
+                    504,
+                    "snapshot-timeout",
+                    f"the control server did not answer the snapshot read in time: {detail_msg}",
+                ) from None
+            raise Refused(
+                502,
+                "snapshot-failed",
+                f"the control server could not read the snapshot: {detail_msg}",
+            ) from None
+        assert snapshot is not None
+        self.not_closing()
+        self._require_variables_ready(run, run_id)
+        self._require_snapshot_peers(run, run_id, req_peers)
+        latest = snapshot.latest_time or snapshot.time
+        all_ended = snapshot.all_ended if snapshot.latest_time is not None else snapshot.time.ended
+        if run.session.state == "ended" or run.variables.state == "ended":
+            return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
+        if all_ended:
+            return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers, snapshot=snapshot)
+        if latest.ended:
+            raise Refused(
+                409,
+                "snapshot-inconsistent",
+                f"run {run_id!r} ended while reading the snapshot: retry to read the final snapshot",
+            )
+        if not latest.paused:
+            raise Refused(
+                409,
+                "not-paused",
+                f"run {run_id!r} is running: pause it before reading a snapshot",
+            )
+        if not snapshot.consistent:
+            raise Refused(
+                409,
+                "snapshot-inconsistent",
+                f"run {run_id!r} changed time or epoch while reading the snapshot: retry at a stable pause point",
+            )
+        return self._project_run_snapshot(run, run_state="paused", peer_names=req_peers, snapshot=snapshot)
 
     def get_recording(self, *, directory: str | None = None) -> dict:
         run = self.current
@@ -842,13 +980,10 @@ class RunManager:
         try:
             self.not_closing()
             start = allowed_start(self.facts(), self.run_facts().running)
+            if start["reason"] == "can-monitor-active":
+                raise Refused(409, "can-monitor-active", start["message"])
             if start["reason"] in ("already-running", "starting"):
-                message = (
-                    start["message"]
-                    if self._can_monitor_active() and start["message"]
-                    else "a simulation is running: stop it before preparing another"
-                )
-                raise Refused(409, "already-running", message)
+                raise Refused(409, "already-running", "a simulation is running: stop it before preparing another")
             yield
         finally:
             self._prepares_in_flight -= 1
@@ -862,7 +997,7 @@ class RunManager:
         if self._can_monitor_active():
             raise Refused(
                 409,
-                "already-running",
+                "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
         why_not = await self._no_variables()
@@ -870,7 +1005,7 @@ class RunManager:
         if self._can_monitor_active():
             raise Refused(
                 409,
-                "already-running",
+                "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
         want_control = why_not is None
@@ -900,7 +1035,7 @@ class RunManager:
             await self.runtime.release_config(config.relative)
             raise Refused(
                 409,
-                "already-running",
+                "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
         return {"instance": self.instance}
@@ -908,7 +1043,7 @@ class RunManager:
     async def start_run(self, req: RunRequest, body: dict) -> dict:
         self.not_closing()
         start = allowed_start(self.facts(), self.run_facts().running)
-        if start["reason"] in ("already-running", "starting"):
+        if start["reason"] in ("already-running", "starting", "can-monitor-active"):
             raise Refused(409, start["reason"], start["message"])
         # From here until the launcher is registered (or the start fails), no other run may start.
         self._starting = True
@@ -1370,6 +1505,22 @@ class RunManager:
         # session.feed_event() has already stamped stream_seq on `messages`; broadcast them
         # before any side-effect (such as on_run_active()) that may emit follow-up frames.
         sent = self._hub.broadcast(messages, session.log_key)
+        for m in messages:
+            if m["type"] != "event":
+                continue
+            ev = m["event"]
+            ev_kind = ev["event"]
+            if ev_kind == "state" and ev.get("paused") is True:
+                paused_at_ns = ev.get("paused_at_ns") if type(ev.get("paused_at_ns")) is int else None
+                paused_at_ms = ev.get("paused_at_ms") if type(ev.get("paused_at_ms")) is int else None
+                if paused_at_ns is not None:
+                    session.can_trace.close_open_spans(paused_at_ns)
+                elif paused_at_ms is not None:
+                    session.can_trace.close_open_spans(paused_at_ms * 1_000_000)
+            elif ev_kind == "time":
+                sim_ms = ev.get("sim_ms")
+                if type(sim_ms) is int:
+                    session.can_trace.close_open_spans(sim_ms * 1_000_000)
         if run is not None:
             if has_run_active_event(messages):
                 run.variables.on_run_active()
@@ -1386,6 +1537,15 @@ class RunManager:
                 ):
                     run.variables.read_last()  # the simulation is over: its control server closes soon
                 elif m["event"]["event"] == "state":
+                    ev = m["event"]
+                    if isinstance(ev.get("paused"), bool):
+                        run.variables.on_launcher_state(
+                            paused=ev["paused"],
+                            paused_at_ms=ev.get("paused_at_ms") if type(ev.get("paused_at_ms")) is int else None,
+                            paused_at_ns=ev.get("paused_at_ns") if type(ev.get("paused_at_ns")) is int else None,
+                            holding=bool(ev.get("holding", False)),
+                            time_epoch=ev.get("time_epoch") if type(ev.get("time_epoch")) is int else None,
+                        )
                     self._push_allowed()
         return sent
 

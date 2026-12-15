@@ -184,7 +184,10 @@ def test_paused_is_what_one_read_says_of_the_time_and_the_values(monkeypatch) ->
         v, source, _ = make()
         v.on_time(running(90))
         v.on_synced()
-        assert message(v) == {"type": "values", "watch_id": 1, "run_id": "7", "sim_ms": 90, "paused": False, "peers": {}}
+        assert message(v) == {
+            "type": "values", "watch_id": 1, "run_id": "7",
+            "sim_ms": None, "sim_ns": None, "time_epoch": None, "paused": False, "peers": {},
+        }
         # While it runs: the values with the time they were read with (they are not older than it).
         source.time, source.values["Engine"] = running(80), sample(80, 8, rpm=80)
         await v.refresh({"Engine"})
@@ -198,8 +201,10 @@ def test_paused_is_what_one_read_says_of_the_time_and_the_values(monkeypatch) ->
         await v.refresh({"Engine"})
         m = message(v)
         assert (m["paused"], m["sim_ms"]) == (True, 100) and source.reads == [["Engine"]]
-        assert m["peers"]["Engine"] == {"sample_ms": 90, "values": {"throttle": 0.0, "rpm": 90, "gear": 0,
-                                                                    "lamp": False, "count": 0, "free": 0.0}}
+        assert m["peers"]["Engine"] == {
+            "sample_ms": 90, "sample_ns": 90_000_000, "sample_seq": 9,
+            "values": {"throttle": 0.0, "rpm": 90, "gear": 0, "lamp": False, "count": 0, "free": 0.0},
+        }
         # The step at 100 itself comes while it stands still: a second answer for the same time, with other
         # values. It is not asked for at every period (nothing else can come), but it is found, and it is news.
         watch = Watch(1, None, 0.02, 0.0, lambda w: None)
@@ -262,7 +267,9 @@ def test_peers_read_by_different_calls_are_paused_together_only_at_one_time(monk
         source.values = {"Engine": sample(90, 9), "Body": body(90, 9)}
         await v.refresh({"Engine"})
         assert message(v, engine)["paused"] is True
-        assert (message(v, both)["paused"], message(v, both)["sim_ms"]) == (False, 100)  # Body was never read
+        assert (message(v, both)["paused"], message(v, both)["sim_ms"], message(v, both)["sim_ns"], message(v, both)["time_epoch"]) == (
+            False, None, None, None
+        )  # Body was never read -> unconfirmed
         await v.refresh({"Body"})
         # Each was read standing at 100, by its own call: every step before 100 is in both.
         assert (message(v, both)["paused"], message(v, both)["sim_ms"]) == (True, 100)
@@ -273,7 +280,9 @@ def test_peers_read_by_different_calls_are_paused_together_only_at_one_time(monk
         await v.refresh({"Engine"})
         assert (message(v, engine)["paused"], message(v, engine)["sim_ms"]) == (True, 110)
         m = message(v, both)
-        assert (m["paused"], m["sim_ms"], m["peers"]["Body"]["sample_ms"]) == (False, 100, 90)
+        assert (m["paused"], m["sim_ms"], m["sim_ns"], m["time_epoch"], m["peers"]["Body"]["sample_ms"]) == (
+            False, None, None, None, 90
+        )
         assert message(v, [("Body", "throttle")])["paused"] is False  # read at 100, and it does not stand there now
         del source.reads[:]
         await v.refresh({"Body"})  # not put off, although the engine was read just now
@@ -447,12 +456,14 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
         assert "Engine" in v._awaiting_live_sample
         assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1350
 
-        # A paused refresh while disconnected (sample=None) keeps standstill and retains the latest sample.
+        # A paused refresh while disconnected (sample=None) keeps peer read standing and retains the latest sample,
+        # while the watch emits paused=False because zero connected peers remain in its plan.
         source.values["Engine"] = None
         source.time = standing(110)
         v.on_time(standing(110))
         await v.refresh()
-        assert (message(v)["paused"], message(v)["sim_ms"]) == (True, 110)
+        assert v.peers["Engine"].read is not None and v.peers["Engine"].read.standing is True
+        assert (message(v)["paused"], message(v)["sim_ms"]) == (False, 110)
         assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1350
         assert "Engine" in v._awaiting_live_sample
 
@@ -946,7 +957,9 @@ def test_the_stamp_of_a_watch_changes_only_with_what_it_shows() -> None:
     assert engine.sent == v.stamp(engine)  # another peer's sample
     v.on_samples({"Engine": sample(10, 1, rpm=7)})
     assert engine.sent != v.stamp(engine)
-    assert v.values_message(engine)["peers"] == {"Engine": {"sample_ms": 10, "values": {"rpm": 7}}}
+    assert v.values_message(engine)["peers"] == {
+        "Engine": {"sample_ms": 10, "sample_ns": 10_000_000, "sample_seq": 1, "values": {"rpm": 7}},
+    }
     v.on_time(running(20))
     assert engine.sent != v.stamp(engine)  # the time is in the message
 
@@ -1556,6 +1569,8 @@ def test_pre_start_hold_values_sets_holding_flag_and_post_step0_omits_it() -> No
             "watch_id": 1,
             "run_id": "run-hold",
             "sim_ms": 0,
+            "sim_ns": 0,
+            "time_epoch": 0,
             "paused": True,
             "holding": True,
             "peers": {},

@@ -31,6 +31,8 @@ class TimeInfo:
     paused: bool  # standing still at now_ns: every step that began before it has run, none after it
     running: bool  # started and not ended
     ended: bool
+    holding: bool = False  # held before step 0 (--start-paused with control server)
+    time_epoch: int = 0  # monotonic epoch incremented on accepted state-changing time/ownership commands
 
 
 @dataclass(frozen=True)
@@ -44,6 +46,9 @@ class PeerInfo:
     connected: bool
     variables: list[dict] = field(default_factory=list)
     simulation_state: str = ""
+    virtual_time: bool | None = None
+    step_ns: int | None = None
+    sample_period_ns: int | None = None
 
 
 class Sample(Protocol):
@@ -86,6 +91,12 @@ class SnapshotInfo:
     samples: dict[str, Sample | None]  # by peer, for every peer asked for (None: it has no sample yet, or is unknown)
     consistent: bool
     settled: bool | None = None
+    peer_settled: dict[str, bool] = field(default_factory=dict)
+    peer_availability: dict[str, dict[str, str]] = field(default_factory=dict)
+    peer_incarnation: dict[str, str] = field(default_factory=dict)
+    peer_connected: dict[str, bool] = field(default_factory=dict)
+    peer_virtual_time: dict[str, bool | None] = field(default_factory=dict)
+    peer_availability_invalid: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -136,7 +147,7 @@ class Source(Protocol):
     async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
         """Every peer the source knows now."""
 
-    async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
+    async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
         """The time and the last sample of each peer named (at least one), as the source has them now. This is
         the only way the values and their time are asked for."""
 

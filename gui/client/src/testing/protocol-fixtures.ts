@@ -500,6 +500,7 @@ function makeLauncherState(opts?: {
   stopBy?: string | null;
 }): JsonObject {
   const paused = opts?.paused ?? false;
+  const pausedAtMs = opts?.pausedAtMs ?? (paused ? 0 : null);
   const ok = { ok: true, reason: null, message: null, caution: null };
   const notPaused = { ok: false, reason: 'not-paused', message: 'not paused', caution: null };
   const alreadyPaused = { ok: false, reason: 'paused', message: 'already paused', caution: null };
@@ -508,8 +509,10 @@ function makeLauncherState(opts?: {
     seq: opts?.seq ?? 10,
     phase: opts?.phase ?? 'running',
     paused,
-    paused_at_ms: opts?.pausedAtMs ?? (paused ? 0 : null),
+    paused_at_ms: pausedAtMs,
+    paused_at_ns: pausedAtMs === null ? null : pausedAtMs * 1_000_000,
     holding: false,
+    time_epoch: 0,
     speed: opts?.speed ?? 'max',
     pacing: opts?.pacing ?? (opts?.speed === 1 ? 'on-time' : 'not-paced'),
     stop: { requests: opts?.stopRequests ?? 0, by: opts?.stopBy ?? null },
@@ -2084,6 +2087,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           ms: 25,
           at_ms: 25,
           id: null,
+          time_epoch: 1,
         }),
         ev('time', makeTimeFields(25)),
         st({ rev: 3, phase: 'running', paused: true, pausedAtMs: 25, speed: 'max' }),
@@ -2094,6 +2098,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           message: null,
           reason: null,
           id: null,
+          time_epoch: 1,
         }),
         st({ rev: 4, phase: 'running', paused: false, speed: 1, pacing: 'on-time' }),
         ev('command', {
@@ -2103,6 +2108,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           message: 'step works while paused',
           reason: 'not-paused',
           id: null,
+          time_epoch: 1,
         }),
         ev('phase', { phase: 'ended' }),
         st({ rev: 5, phase: 'ended', paused: false, speed: 1 }),
@@ -2456,16 +2462,32 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           variables: { ...makeVariablesOff('off'), state: 'connecting', reason: null },
         },
         { type: 'variables', stream_seq: 4, run_id: '1', variables: makeVariablesReady('active') },
-        { type: 'values', watch_id: 1, run_id: '1', sim_ms: 0, paused: true, peers: {} },
+        {
+          type: 'values',
+          watch_id: 1,
+          run_id: '1',
+          sim_ms: 0,
+          sim_ns: 0,
+          time_epoch: 0,
+          paused: true,
+          peers: {},
+        },
         makeOpFrame(5, 1, 'queued'),
         {
           type: 'values',
           watch_id: 1,
           run_id: '1',
           sim_ms: 200,
+          sim_ns: 200_000_000,
+          time_epoch: 1,
           paused: true,
           peers: {
-            Engine: { sample_ms: 200, values: { 'engine.demand': 40, 'engine.speed': 600 } },
+            Engine: {
+              sample_ms: 200,
+              sample_ns: 200_000_000,
+              sample_seq: 1,
+              values: { 'engine.demand': 40, 'engine.speed': 600 },
+            },
           },
         },
         makeOpFrame(6, 1, 'applied', 200, 2),

@@ -2091,43 +2091,277 @@ TEST_CASE(control_hub_latest_of_include_ended_preserves_final_sample_after_disco
     Hub hub;
     FakePeer engine("Engine", "e1", hub);
     FakePeer body("Body", "b1", hub);
+    FakePeer slow("SlowEcu", "s1", hub);
+    FakePeer faulted("Faulted", "f1", hub);
+    FakePeer quiet_reconn("QuietReconn", "q1", hub);
     engine.connect();
     body.connect();
-    engine.step(at(30ms));
+    slow.connect();
+    faulted.connect();
+    quiet_reconn.connect();
+    engine.step(at(10ms));
+    slow.step(at(10ms));
     body.step(at(30ms));
+    faulted.step(at(20ms));
+    quiet_reconn.step(at(10ms));
 
+    // Engine disconnects mid-run BEFORE mark_run_ending(); QuietReconn reconnects with the same
+    // incarnation before mark_run_ending() without sending any new sample yet.
     hub.agent_disconnected(engine.connection);
-    hub.agent_disconnected(body.connection);
+    hub.agent_disconnected(quiet_reconn.connection);
+    quiet_reconn.connect();
 
-    // Mid-run default (include_ended = false) omits disconnected peer snapshots.
+    // Run begins ending: Body, SlowEcu, Faulted, and QuietReconn are connected; Engine is already gone.
+    hub.mark_run_ending();
+    // Idempotent second call after peers start disconnecting must not clear connected_at_run_end.
+    hub.agent_ended(body.connection, "normal exit");
+    hub.agent_ended(slow.connection, "normal exit");
+    hub.agent_ended(quiet_reconn.connection, "normal exit");
+    hub.mark_run_ending();
+    // Faulted ends with clean=false (ParticipantState::Error racing with mark_run_ending).
+    hub.agent_ended(faulted.connection, "lifecycle state Error", /*clean=*/false);
+
+    // Mid-run default (include_ended = false) omits all disconnected peer snapshots.
     {
         const auto live_all = hub.latest_of({});
-        CHECK_EQ(live_all.size(), std::size_t{2});
-        CHECK(!live_all[0].connected && live_all[0].snapshot == nullptr);
-        CHECK(!live_all[1].connected && live_all[1].snapshot == nullptr);
-        const auto live_named = hub.latest_of({"Engine"});
-        CHECK_EQ(live_named.size(), std::size_t{1});
-        CHECK(!live_named[0].connected && live_named[0].snapshot == nullptr);
+        CHECK_EQ(live_all.size(), std::size_t{5});
+        for (const auto& v : live_all)
+        {
+            CHECK(!v.connected && v.snapshot == nullptr);
+        }
     }
 
-    // Post-end read (include_ended = true) exposes the final committed snapshot of exited peers.
+    // Post-end read (include_ended = true):
+    // - Body & SlowEcu (low-rate old 10ms sample) were connected at mark_run_ending -> connected_at_run_end=true + snapshot.
+    // - QuietReconn was connected at mark_run_ending but had no new sample since reconnect -> connected_at_run_end=true, snapshot=nullptr.
+    // - Engine (mid-run disconnect) & Faulted (clean=false) -> connected_at_run_end=false, snapshot=nullptr.
     {
         const auto ended_all = hub.latest_of({}, /*include_ended=*/true);
-        CHECK_EQ(ended_all.size(), std::size_t{2});
-        CHECK(!ended_all[0].connected && ended_all[0].snapshot != nullptr && ended_all[0].snapshot->time == at(30ms));
-        CHECK(!ended_all[1].connected && ended_all[1].snapshot != nullptr && ended_all[1].snapshot->time == at(30ms));
-        const auto ended_named = hub.latest_of({"Engine"}, /*include_ended=*/true);
-        CHECK_EQ(ended_named.size(), std::size_t{1});
-        CHECK(!ended_named[0].connected && ended_named[0].snapshot != nullptr && ended_named[0].snapshot->time == at(30ms));
+        CHECK_EQ(ended_all.size(), std::size_t{5});
+        // Ordered by participant name: Body, Engine, Faulted, QuietReconn, SlowEcu
+        CHECK(ended_all[0].participant == "Body" && !ended_all[0].connected && ended_all[0].connected_at_run_end
+              && ended_all[0].snapshot != nullptr && ended_all[0].snapshot->time == at(30ms));
+        CHECK(ended_all[1].participant == "Engine" && !ended_all[1].connected && !ended_all[1].connected_at_run_end
+              && ended_all[1].snapshot == nullptr);
+        CHECK(ended_all[2].participant == "Faulted" && !ended_all[2].connected && !ended_all[2].connected_at_run_end
+              && ended_all[2].snapshot == nullptr);
+        CHECK(ended_all[3].participant == "QuietReconn" && !ended_all[3].connected && ended_all[3].connected_at_run_end
+              && ended_all[3].snapshot == nullptr);
+        CHECK(ended_all[4].participant == "SlowEcu" && !ended_all[4].connected && ended_all[4].connected_at_run_end
+              && ended_all[4].snapshot != nullptr && ended_all[4].snapshot->time == at(10ms));
+
+        const auto ended_named = hub.latest_of({"Engine", "Body", "Faulted", "QuietReconn", "SlowEcu"}, /*include_ended=*/true);
+        CHECK_EQ(ended_named.size(), std::size_t{5});
+        CHECK(!ended_named[0].connected_at_run_end && ended_named[0].snapshot == nullptr);
+        CHECK(ended_named[1].connected_at_run_end && ended_named[1].snapshot != nullptr && ended_named[1].snapshot->time == at(30ms));
+        CHECK(!ended_named[2].connected_at_run_end && ended_named[2].snapshot == nullptr);
+        CHECK(ended_named[3].connected_at_run_end && ended_named[3].snapshot == nullptr);
+        CHECK(ended_named[4].connected_at_run_end && ended_named[4].snapshot != nullptr && ended_named[4].snapshot->time == at(10ms));
     }
 
-    // If a peer reconnects without emitting a sample yet, has_live_sample is cleared even with include_ended = true.
-    engine.connect();
-    hub.agent_disconnected(engine.connection);
+    // A late/post-ending reconnect after mark_run_ending() must preserve Body's latched run-end state.
+    body.connect();
     {
-        const auto after_empty_reconnect = hub.latest_of({"Engine"}, /*include_ended=*/true);
-        CHECK_EQ(after_empty_reconnect.size(), std::size_t{1});
-        CHECK(!after_empty_reconnect[0].connected && after_empty_reconnect[0].snapshot == nullptr);
+        const auto while_reconnected = hub.latest_of({"Body"}, /*include_ended=*/true);
+        CHECK_EQ(while_reconnected.size(), std::size_t{1});
+        CHECK(while_reconnected[0].connected_at_run_end && while_reconnected[0].incarnation == "b1"
+              && while_reconnected[0].snapshot != nullptr && while_reconnected[0].snapshot->time == at(30ms));
+    }
+    hub.agent_disconnected(body.connection);
+    {
+        const auto after_reconnect = hub.latest_of({"Body"}, /*include_ended=*/true);
+        CHECK_EQ(after_reconnect.size(), std::size_t{1});
+        CHECK(!after_reconnect[0].connected && after_reconnect[0].connected_at_run_end
+              && after_reconnect[0].incarnation == "b1"
+              && after_reconnect[0].snapshot != nullptr && after_reconnect[0].snapshot->time == at(30ms));
+    }
+}
+
+TEST_CASE(control_hub_run_end_state_ignores_post_ending_reconnects_and_late_peers)
+{
+    Hub hub;
+    FakePeer engine("Engine", "e1", hub, 256, /*reports=*/true);
+    FakePeer body("Body", "b1", hub, 256, /*reports=*/true);
+    engine.connect();
+    body.connect();
+
+    const std::vector<Availability> all_active{Availability::Active, Availability::Active, Availability::Active};
+    const std::vector<Availability> all_inactive{Availability::Inactive, Availability::Active, Availability::Inactive};
+    engine.step(at(10ms));
+    hub.agent_availability(engine.connection, at(10ms), 1, all_active);
+    body.step(at(20ms));
+    hub.agent_availability(body.connection, at(20ms), 1, all_active);
+
+    // Engine disconnects mid-run BEFORE mark_run_ending(); Body stays connected until run end.
+    CHECK(!hub.is_run_ending());
+    hub.agent_disconnected(engine.connection);
+    hub.mark_run_ending();
+    CHECK(hub.is_run_ending());
+    hub.agent_ended(body.connection, "normal exit");
+
+    const auto check_invariant = [&] {
+        const auto ended_all = hub.latest_of({}, /*include_ended=*/true);
+        CHECK_EQ(ended_all.size(), std::size_t{2});
+        CHECK(ended_all[0].participant == "Body");
+        CHECK(ended_all[0].incarnation == "b1");
+        CHECK(ended_all[0].connected_at_run_end);
+        CHECK(ended_all[0].snapshot != nullptr && ended_all[0].snapshot->time == at(20ms));
+        CHECK(ended_all[0].availability == all_active);
+        CHECK(ended_all[0].availability_time == std::optional<SimTime>(at(20ms)));
+
+        CHECK(ended_all[1].participant == "Engine");
+        CHECK(ended_all[1].incarnation == "e1");
+        CHECK(!ended_all[1].connected_at_run_end);
+        CHECK(ended_all[1].snapshot == nullptr);
+        CHECK(ended_all[1].availability.empty());
+        CHECK(!ended_all[1].availability_time.has_value());
+
+        const auto ended_named = hub.latest_of({"Engine", "Body"}, /*include_ended=*/true);
+        CHECK_EQ(ended_named.size(), std::size_t{2});
+        CHECK(ended_named[0].incarnation == "e1");
+        CHECK(!ended_named[0].connected_at_run_end);
+        CHECK(ended_named[0].snapshot == nullptr);
+        CHECK(ended_named[0].availability.empty());
+        CHECK(!ended_named[0].availability_time.has_value());
+
+        CHECK(ended_named[1].incarnation == "b1");
+        CHECK(ended_named[1].connected_at_run_end);
+        CHECK(ended_named[1].snapshot != nullptr && ended_named[1].snapshot->time == at(20ms));
+        CHECK(ended_named[1].availability == all_active);
+        CHECK(ended_named[1].availability_time == std::optional<SimTime>(at(20ms)));
+    };
+
+    check_invariant();
+
+    // 1a. Mid-run disconnected Engine reconnects after mark_run_ending() with the SAME incarnation.
+    engine.connect();
+    check_invariant();
+    engine.step(at(30ms));
+    hub.agent_availability(engine.connection, at(30ms), 2, all_inactive);
+    check_invariant();
+    hub.agent_disconnected(engine.connection);
+    check_invariant();
+
+    // 1b. Mid-run disconnected Engine reconnects after mark_run_ending() with a NEW incarnation.
+    FakePeer engine_v2("Engine", "e2", hub, 256, /*reports=*/true);
+    engine_v2.connect();
+    check_invariant();
+    engine_v2.step(at(40ms));
+    hub.agent_availability(engine_v2.connection, at(40ms), 1, all_active);
+    check_invariant();
+    hub.agent_disconnected(engine_v2.connection);
+    check_invariant();
+
+    // 2a. Cleanly ended Body receives a delayed Hello after mark_run_ending() with the SAME incarnation.
+    body.connect();
+    check_invariant();
+    body.step(at(35ms));
+    hub.agent_availability(body.connection, at(35ms), 2, all_inactive);
+    check_invariant();
+    hub.agent_disconnected(body.connection);
+    check_invariant();
+
+    // 2b. Cleanly ended Body receives a restarted Hello after mark_run_ending() with a NEW incarnation
+    //     (including a fault disconnect on that post-ending connection).
+    FakePeer body_v2("Body", "b2", hub, 256, /*reports=*/true);
+    body_v2.connect();
+    check_invariant();
+    body_v2.step(at(45ms));
+    hub.agent_availability(body_v2.connection, at(45ms), 1, all_inactive);
+    check_invariant();
+    hub.agent_ended(body_v2.connection, "post-end fault", /*clean=*/false);
+    check_invariant();
+
+    // 3. Brand-new LatePeer connects after mark_run_ending(): omitted from latest_of({}, true) and
+    //    reported disconnected with no sample/availability when explicitly named.
+    FakePeer late("LatePeer", "l1", hub, 256, /*reports=*/true);
+    late.connect();
+    late.step(at(50ms));
+    hub.agent_availability(late.connection, at(50ms), 1, all_active);
+    check_invariant();
+    {
+        const auto named_late = hub.latest_of({"LatePeer"}, /*include_ended=*/true);
+        CHECK_EQ(named_late.size(), std::size_t{1});
+        CHECK(named_late[0].participant == "LatePeer");
+        CHECK(named_late[0].incarnation.empty());
+        CHECK(!named_late[0].connected);
+        CHECK(!named_late[0].connected_at_run_end);
+        CHECK(named_late[0].run_ending);
+        CHECK(named_late[0].snapshot == nullptr);
+        CHECK(named_late[0].availability.empty());
+        CHECK(!named_late[0].availability_time.has_value());
+    }
+    hub.agent_disconnected(late.connection);
+    check_invariant();
+}
+
+TEST_CASE(control_hub_run_end_state_accepts_inflight_final_updates_and_preserves_standalone_hub)
+{
+    // 4. Latched connections continue updating RunEndState for in-flight final samples/availability
+    //    after mark_run_ending(), while clean=false fault disconnects invalidate RunEndState.
+    {
+        Hub hub;
+        FakePeer body("Body", "b1", hub, 256, /*reports=*/true);
+        FakePeer faulted("Faulted", "f1", hub, 256, /*reports=*/true);
+        body.connect();
+        faulted.connect();
+        const std::vector<Availability> initial{Availability::Unknown, Availability::Active, Availability::Inactive};
+        const std::vector<Availability> final_avail{Availability::Active, Availability::Active, Availability::Active};
+        body.step(at(10ms));
+        hub.agent_availability(body.connection, at(10ms), 1, initial);
+        faulted.step(at(10ms));
+        hub.agent_availability(faulted.connection, at(10ms), 1, initial);
+
+        hub.mark_run_ending();
+
+        // In-flight final step and availability on the latched Body connection after mark_run_ending().
+        body.step(at(20ms));
+        hub.agent_availability(body.connection, at(20ms), 2, final_avail);
+        hub.agent_ended(body.connection, "normal exit");
+
+        // Fault disconnect on Faulted's latched connection clears its RunEndState.
+        hub.agent_ended(faulted.connection, "lifecycle state Error", /*clean=*/false);
+
+        const auto ended = hub.latest_of({"Body", "Faulted"}, /*include_ended=*/true);
+        CHECK_EQ(ended.size(), std::size_t{2});
+        CHECK(ended[0].connected_at_run_end);
+        CHECK(ended[0].snapshot != nullptr && ended[0].snapshot->time == at(20ms));
+        CHECK(ended[0].availability == final_avail);
+        CHECK(ended[0].availability_time == std::optional<SimTime>(at(20ms)));
+
+        CHECK(!ended[1].connected_at_run_end);
+        CHECK(ended[1].snapshot == nullptr);
+        CHECK(ended[1].availability.empty());
+        CHECK(!ended[1].availability_time.has_value());
+    }
+
+    // 5. Standalone Hub without mark_run_ending() keeps live-connection semantics for latest_of(..., true).
+    {
+        Hub hub;
+        FakePeer live("Live", "l1", hub, 256, /*reports=*/true);
+        FakePeer dropped("Dropped", "d1", hub, 256, /*reports=*/true);
+        FakePeer quiet("QuietReconn", "q1", hub);
+        live.connect();
+        dropped.connect();
+        quiet.connect();
+        const std::vector<Availability> active{Availability::Active, Availability::Active, Availability::Active};
+        live.step(at(10ms));
+        hub.agent_availability(live.connection, at(10ms), 1, active);
+        dropped.step(at(10ms));
+        hub.agent_availability(dropped.connection, at(10ms), 1, active);
+        quiet.step(at(10ms));
+        hub.agent_disconnected(dropped.connection);
+        hub.agent_disconnected(quiet.connection);
+        quiet.connect(); // reconnected without a new sample yet
+
+        const auto vals = hub.latest_of({"Live", "Dropped", "QuietReconn"}, /*include_ended=*/true);
+        CHECK(!hub.is_run_ending());
+        CHECK_EQ(vals.size(), std::size_t{3});
+        CHECK(!vals[0].run_ending && vals[0].connected && !vals[0].connected_at_run_end && vals[0].snapshot != nullptr
+              && vals[0].snapshot->time == at(10ms) && vals[0].availability == active);
+        CHECK(!vals[1].run_ending && !vals[1].connected && !vals[1].connected_at_run_end && vals[1].snapshot == nullptr
+              && vals[1].availability.empty());
+        CHECK(!vals[2].run_ending && vals[2].connected && !vals[2].connected_at_run_end && vals[2].snapshot == nullptr);
     }
 }
 
@@ -2431,7 +2665,7 @@ TEST_CASE(control_hub_none_after_tracks_live_availability_time_for_virtual_time_
     hub.agent_availability(rt_conn, at(5000ms), 1, {Availability::Active});
     CHECK(none_after(hub.latest_of({"Dash", "Device"}), at(15ms)));
 
-    // Disconnected peer omits live availability (and availability_time) unless include_ended is true.
+    // Mid-run disconnected peer omits live availability (and availability_time) even when include_ended is true.
     hub.agent_disconnected(dash_conn);
     {
         const auto live = hub.latest_of({"Dash"});
@@ -2439,16 +2673,30 @@ TEST_CASE(control_hub_none_after_tracks_live_availability_time_for_virtual_time_
         CHECK(!live[0].availability_time.has_value());
         CHECK(none_after(live, at(10ms)));
 
-        const auto ended = hub.latest_of({"Dash"}, /*include_ended=*/true);
-        CHECK(ended[0].availability == std::vector<Availability>{Availability::Inactive});
-        CHECK(ended[0].availability_time == std::optional<SimTime>(at(15ms)));
+        const auto mid_ended = hub.latest_of({"Dash"}, /*include_ended=*/true);
+        CHECK(!mid_ended[0].connected_at_run_end);
+        CHECK(mid_ended[0].availability.empty());
+        CHECK(!mid_ended[0].availability_time.has_value());
     }
 
     // Same-incarnation reconnect retains the incarnation's last availability and its step timestamp;
-    // a new incarnation resets back to declared states with empty availability_time.
-    static_cast<void>(hub.agent_connected(dash_hello, std::make_shared<NoopLink>()));
+    // disconnecting after mark_run_ending() preserves availability for include_ended=true.
+    const auto dash_conn2 = hub.agent_connected(dash_hello, std::make_shared<NoopLink>());
     CHECK(!none_after(hub.latest_of({"Dash"}), at(10ms)));
     CHECK(none_after(hub.latest_of({"Dash"}), at(15ms)));
+
+    Hub end_hub;
+    const auto end_dash = end_hub.agent_connected(dash_hello, std::make_shared<NoopLink>());
+    end_hub.agent_availability(end_dash, at(15ms), 2, {Availability::Inactive});
+    end_hub.mark_run_ending();
+    end_hub.agent_ended(end_dash, "normal exit");
+    {
+        const auto ended = end_hub.latest_of({"Dash"}, /*include_ended=*/true);
+        CHECK(ended[0].connected_at_run_end);
+        CHECK(ended[0].availability == std::vector<Availability>{Availability::Inactive});
+        CHECK(ended[0].availability_time == std::optional<SimTime>(at(15ms)));
+    }
+    static_cast<void>(dash_conn2);
 
     PeerHello dash_v2 = dash_hello;
     dash_v2.incarnation = "d2";

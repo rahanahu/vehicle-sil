@@ -22,9 +22,21 @@ from .contracts import WatchCanPayload, format_validation_error
 from .variables_state import Rejected
 
 CAN_LIVE_FEATURE = "can-live"
+MAX_DROP_SPANS = 1024
 
 _FRAME_OVERHEAD_BYTES = 96
 _NS_PER_MS = 1_000_000
+_SINT64_MIN = -(1 << 63)
+_SINT64_MAX = (1 << 63) - 1
+
+
+@dataclass
+class DropSpan:
+    """Bounded virtual-time interval where timed CAN frames may have been dropped."""
+
+    lower_ns: int
+    upper_ns: int | None
+    network: str | None
 
 
 @dataclass(frozen=True)
@@ -173,6 +185,10 @@ class CanTraceStore:
         self._drop_gap = 0
         self._unabsorbed_timed_drops = 0
         self._net_drops: dict[str, _NetDrops] = {}
+        self._drop_spans: deque[DropSpan] = deque()
+        self._has_open_spans = False
+        self._last_at_ns: dict[str, int] = {}
+        self._last_at_ns_any = 0
 
     @property
     def networks(self) -> list[str]:
@@ -237,6 +253,76 @@ class CanTraceStore:
             entry = self._net_drops[name] = _NetDrops()
         return entry
 
+    def _append_drop_span(self, span: DropSpan) -> None:
+        while len(self._drop_spans) >= MAX_DROP_SPANS:
+            a = self._drop_spans.popleft()
+            b = self._drop_spans.popleft()
+            merged = DropSpan(
+                lower_ns=min(a.lower_ns, b.lower_ns),
+                upper_ns=None if (a.upper_ns is None or b.upper_ns is None) else max(a.upper_ns, b.upper_ns),
+                network=a.network if a.network == b.network else None,
+            )
+            self._drop_spans.appendleft(merged)
+        self._drop_spans.append(span)
+        if span.upper_ns is None:
+            self._has_open_spans = True
+
+    def _record_eviction_span(self, network: str, evicted_at_ns: int) -> None:
+        for span in reversed(self._drop_spans):
+            if span.lower_ns == 0 and span.upper_ns is not None and span.network == network:
+                if evicted_at_ns > span.upper_ns:
+                    span.upper_ns = evicted_at_ns
+                return
+        self._append_drop_span(DropSpan(lower_ns=0, upper_ns=evicted_at_ns, network=network))
+
+    def _close_matching_open_spans(self, network: str, at_ns: int) -> None:
+        if not self._has_open_spans:
+            return
+        still_open = False
+        for span in self._drop_spans:
+            if span.upper_ns is None:
+                if span.network is None or span.network == network:
+                    span.upper_ns = max(span.lower_ns, at_ns)
+                else:
+                    still_open = True
+        self._has_open_spans = still_open
+
+    def close_open_spans(self, bound_ns: int) -> None:
+        """Closes all open `DropSpan` intervals using `upper_ns = max(lower_ns, bound_ns)`."""
+        if not self._has_open_spans:
+            return
+        for span in self._drop_spans:
+            if span.upper_ns is None:
+                span.upper_ns = max(span.lower_ns, bound_ns)
+        self._has_open_spans = False
+
+    @staticmethod
+    def _span_overlaps(
+        span: DropSpan,
+        *,
+        from_ns: int | None,
+        to_ns: int | None,
+        net_set: set[str] | None,
+    ) -> bool:
+        if span.network is not None and net_set is not None and span.network not in net_set:
+            return False
+        if to_ns is not None and span.lower_ns > to_ns:
+            return False
+        if from_ns is not None and span.upper_ns is not None and span.upper_ns < from_ns:
+            return False
+        return True
+
+    def _network_may_have_drops(self, net_set: set[str] | None) -> bool:
+        if net_set is None or self._drop_gap > 0:
+            return True
+        if any(span.network is None for span in self._drop_spans):
+            return True
+        for net in net_set:
+            drops = self._net_drops.get(net)
+            if drops is not None and drops.total > 0:
+                return True
+        return False
+
     def on_status(
         self,
         state: str,
@@ -260,6 +346,7 @@ class CanTraceStore:
             if self.state != "off" or self.total_frames > 0:
                 self.state = "ended"
                 self.reason = None
+            self.close_open_spans(self._last_at_ns_any)
         return (self.state, self.reason, tuple(self._networks), self.ring_log_backed) != before
 
     def add_batch(
@@ -285,6 +372,7 @@ class CanTraceStore:
             at_ms, batch_net_idx, can_id, flags, dlc, data_hex = raw
             net_idx = idx_map[batch_net_idx]
             net_name = self._networks[net_idx]
+            at_ns = int(round(float(at_ms) * _NS_PER_MS)) if at_ms is not None else None
             if use_canonical:
                 assert seqs is not None
                 seq = int(seqs[idx])
@@ -294,16 +382,29 @@ class CanTraceStore:
                 if gap > 0:
                     absorbed = min(gap, self._unabsorbed_timed_drops)
                     self._unabsorbed_timed_drops -= absorbed
-                    self._drop_gap += gap - absorbed
+                    unexplained = gap - absorbed
+                    self._drop_gap += unexplained
+                    if unexplained > 0:
+                        gap_lower = self._last_at_ns_any
+                        gap_upper = max(gap_lower, at_ns) if at_ns is not None else None
+                        self._append_drop_span(DropSpan(lower_ns=gap_lower, upper_ns=gap_upper, network=None))
                 self._latest_seq = seq
             else:
                 self._latest_seq += 1
                 seq = self._latest_seq
+
+            if at_ns is not None:
+                self._close_matching_open_spans(net_name, at_ns)
+                self._last_at_ns[net_name] = max(self._last_at_ns.get(net_name, at_ns), at_ns)
+                self._last_at_ns_any = max(self._last_at_ns_any, at_ns)
+
             est_bytes = _FRAME_OVERHEAD_BYTES + len(data_hex)
 
             if max_frames <= 0 or max_per_net <= 0 or est_bytes > max_bytes:
                 self._drop_buffer += 1
                 self._drops_of(net_name).buffer += 1
+                if at_ns is not None:
+                    self._record_eviction_span(net_name, at_ns)
                 continue
 
             entry = [seq, at_ms, net_idx, can_id, flags, dlc, data_hex]
@@ -314,19 +415,26 @@ class CanTraceStore:
 
             while len(net_q) > max_per_net:
                 evicted_seq = net_q.popleft()
-                _, evicted_bytes = self._frames.pop(evicted_seq)
+                evicted_entry, evicted_bytes = self._frames.pop(evicted_seq)
                 self._bytes -= evicted_bytes
                 self._drop_buffer += 1
                 self._drops_of(net_name).buffer += 1
+                evicted_at_ms = evicted_entry[1]
+                if evicted_at_ms is not None:
+                    self._record_eviction_span(net_name, int(round(float(evicted_at_ms) * _NS_PER_MS)))
 
             while len(self._frames) > max_frames or self._bytes > max_bytes:
                 evicted_seq = next(iter(self._frames))
                 evicted_entry, evicted_bytes = self._frames.pop(evicted_seq)
                 evicted_net_idx = evicted_entry[2]
+                evicted_net_name = self._networks[evicted_net_idx]
                 self._by_net[evicted_net_idx].popleft()
                 self._bytes -= evicted_bytes
                 self._drop_buffer += 1
-                self._drops_of(self._networks[evicted_net_idx]).buffer += 1
+                self._drops_of(evicted_net_name).buffer += 1
+                evicted_at_ms = evicted_entry[1]
+                if evicted_at_ms is not None:
+                    self._record_eviction_span(evicted_net_name, int(round(float(evicted_at_ms) * _NS_PER_MS)))
 
         return state_changed
 
@@ -337,18 +445,31 @@ class CanTraceStore:
         untimed: Mapping[str, int],
     ) -> None:
         """Accumulates launcher-reported `can_dropped` counts per bucket and network."""
+        timed_nets: dict[str, None] = {}
         for net, count in queue.items():
             if count > 0:
                 self._register_network(net)
                 self._drop_queue += count
                 self._unabsorbed_timed_drops += count
                 self._drops_of(net).queue += count
+                timed_nets[net] = None
         for net, count in stream.items():
             if count > 0:
                 self._register_network(net)
                 self._drop_stream += count
                 self._unabsorbed_timed_drops += count
                 self._drops_of(net).stream += count
+                timed_nets[net] = None
+        for net in timed_nets:
+            lower_ns = self._last_at_ns.get(net, 0)
+            if not (
+                self._has_open_spans
+                and any(
+                    s.upper_ns is None and s.network == net and s.lower_ns <= lower_ns
+                    for s in self._drop_spans
+                )
+            ):
+                self._append_drop_span(DropSpan(lower_ns=lower_ns, upper_ns=None, network=net))
         for net, count in untimed.items():
             if count > 0:
                 self._register_network(net)
@@ -357,6 +478,7 @@ class CanTraceStore:
 
     def end(self) -> bool:
         """Marks an active CAN trace ended when the run finishes."""
+        self.close_open_spans(self._last_at_ns_any)
         if self.state in ("waiting", "recording"):
             self.state = "ended"
             self.reason = None
@@ -715,21 +837,33 @@ class CanTraceStore:
 
         requested_evicted = False
         if raw_dropped > 0:
+            has_time_filter = from_ns is not None or to_ns is not None
             if retention["retained_frames"] == 0:
                 max_seen_seq = max(self._latest_seq, retention["total_frames"], raw_dropped)
-                if (
-                    (after_seq is not None and after_seq < max_seen_seq)
-                    or before_seq is not None
-                    or from_ns is not None
+                if (after_seq is not None and after_seq < max_seen_seq) or before_seq is not None:
+                    requested_evicted = True
+                elif has_time_filter and any(
+                    self._span_overlaps(span, from_ns=from_ns, to_ns=to_ns, net_set=net_set)
+                    for span in self._drop_spans
                 ):
                     requested_evicted = True
-            elif oldest_seq > 1:
-                if after_seq is not None and after_seq < oldest_seq - 1:
-                    requested_evicted = True
-                if before_seq is not None and before_seq <= oldest_seq:
-                    requested_evicted = True
-                if from_ns is not None and oldest_at_ns is not None and from_ns < oldest_at_ns:
-                    requested_evicted = True
+            else:
+                if oldest_seq > 1:
+                    if after_seq is not None and after_seq < oldest_seq - 1:
+                        requested_evicted = True
+                    if before_seq is not None and before_seq <= oldest_seq:
+                        requested_evicted = True
+                    if (
+                        has_time_filter
+                        and self._network_may_have_drops(net_set)
+                        and (from_ns is None or (oldest_at_ns is not None and from_ns <= oldest_at_ns))
+                    ):
+                        requested_evicted = True
+                if not requested_evicted and has_time_filter:
+                    requested_evicted = any(
+                        self._span_overlaps(span, from_ns=from_ns, to_ns=to_ns, net_set=net_set)
+                        for span in self._drop_spans
+                    )
 
         selected: list[list[Any]] = []
         has_more = False
@@ -1069,7 +1203,7 @@ def _parse_time_range(query: Any) -> tuple[int | None, int | None]:
     if from_ns_s is not None and from_ms_s is not None:
         raise ValueError("cannot specify both from_ns and from_ms")
     from_ns = (
-        _parse_int_param(from_ns_s, "from_ns", min_val=-(1 << 62), max_val=(1 << 62))
+        _parse_int_param(from_ns_s, "from_ns", min_val=_SINT64_MIN, max_val=_SINT64_MAX)
         if from_ns_s is not None
         else (_parse_ms_to_ns(from_ms_s, "from_ms") if from_ms_s is not None else None)
     )
@@ -1079,7 +1213,7 @@ def _parse_time_range(query: Any) -> tuple[int | None, int | None]:
     if to_ns_s is not None and to_ms_s is not None:
         raise ValueError("cannot specify both to_ns and to_ms")
     to_ns = (
-        _parse_int_param(to_ns_s, "to_ns", min_val=-(1 << 62), max_val=(1 << 62))
+        _parse_int_param(to_ns_s, "to_ns", min_val=_SINT64_MIN, max_val=_SINT64_MAX)
         if to_ns_s is not None
         else (_parse_ms_to_ns(to_ms_s, "to_ms") if to_ms_s is not None else None)
     )
@@ -1246,8 +1380,8 @@ def parse_can_j1939_messages_params(query: Any) -> dict[str, Any]:
         max_scan_limit_chunks=256,
         min_before_seq=1,
         max_seq=(1 << 63) - 1,
-        min_ts_ns=-(1 << 62),
-        max_ts_ns=(1 << 62),
+        min_ts_ns=_SINT64_MIN,
+        max_ts_ns=_SINT64_MAX,
         pgn_prefix_max_len=64,
         pgn_prefix_printable_only=True,
         error_cls=ValueError,

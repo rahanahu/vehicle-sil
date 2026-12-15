@@ -187,6 +187,8 @@ class WsVariablesMessage(ContractModel):
 class PeerValuesSnapshot(ContractModel):
     sample_ms: StrictInt
     values: dict[StrictStr, StrictBool | StrictInt | FiniteFloat | None]
+    sample_ns: StrictInt | None = None
+    sample_seq: PosInt | None = None
 
 
 class WsValuesMessage(ContractModel):
@@ -194,6 +196,8 @@ class WsValuesMessage(ContractModel):
     watch_id: CommandId
     run_id: NonEmptyStr
     sim_ms: StrictInt | None
+    sim_ns: StrictInt | None = None
+    time_epoch: NonNegInt | None = None
     paused: StrictBool
     holding: OmitOptionalBool = None
     peers: dict[StrictStr, PeerValuesSnapshot]

@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
@@ -66,12 +66,17 @@ from .variables_state import (
     ROLES,
     TYPES,
     Limits,
+    MergedSnapshot,
+    ProjectedPeerSnapshot,
     Rejected,
+    SnapshotProjectionError,
     Watch,
     _Peer,
     _Read,
+    _time_is_holding,
     apply_peer_schema,
     build_availability_diff,
+    build_run_snapshot_payload,
     build_values_message,
     check_watch,
     clean_text,
@@ -80,12 +85,15 @@ from .variables_state import (
     finite_or_none as _finite_or_none,
     is_count as _is_count,
     merge_snapshot_reads,
+    merge_snapshot_reads_detailed,
     normalize_variable,
     peer_rank as _peer_rank,
     plan_watch,
+    project_merged_snapshot_peer,
     read_stands,
     show_peer_availability,
     update_omitted_counts,
+    validate_ended_snapshot,
 )
 
 __all__ = [
@@ -100,6 +108,7 @@ __all__ = [
     "INT64_MAX",
     "INT64_MIN",
     "Limits",
+    "MAX_SETTLE_ATTEMPTS",
     "NS_PER_MS",
     "OFF",
     "READY",
@@ -122,6 +131,7 @@ __all__ = [
 ]
 
 STANDING_READ_S = 0.25  # while it stands still with every value read, the watched peers are read this often
+MAX_SETTLE_ATTEMPTS = 3  # consecutive unsettled reads at one (now_ns, time_epoch) before peer settle=False quarantine
 READ_FAILURES = 3  # reads in a row that gave nothing, before the summary says so (state ready, with a reason)
 TOLD_TOGETHER_S = 0.05  # the changes of the summary, and of the availability, of this long are told in one message
 INITIAL_PEERS_GRACE_S = 0.5  # fallback wait when synced arrives before any expected ECU joins the control server
@@ -159,7 +169,11 @@ class Variables:
         self.schema_version = 0
         self.state_version = 0  # counts the changes of the state
         self._epoch = 0  # grows when a standstill that was read may be over (see _Read.epoch)
-        self._last: tuple[bool, int, bool] | None = None  # the last read: (standing, the time, holding)
+        self._last: tuple[bool, int, bool, int] | None = None  # last read: (consistent, now_ns, holding, time_epoch)
+        self._final_snapshot: MergedSnapshot | None = None  # frozen final read captured on run end
+        self._settle_key: tuple[int, int] | None = None  # (now_ns, time_epoch) scope for settle quarantine
+        self._unsettled_attempts: dict[str, int] = {}
+        self._quarantined_peers: set[str] = set()
         self._per_call: int | None = None  # at most this many peers in one call (None: any): more did not fit
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
         self._live_sample_gen = 0
@@ -329,6 +343,8 @@ class Variables:
             self._too_large.discard(name)
             self._awaiting_live_sample.pop(name, None)
             self._told_availability.pop(name, None)
+            self._unsettled_attempts.pop(name, None)
+            self._quarantined_peers.discard(name)
             if self._since_lost is not None:
                 self._since_lost.discard(name)
         for info in peers:
@@ -351,8 +367,13 @@ class Variables:
                 peer.version += 1
                 self._too_large.discard(peer.name)
                 self._awaiting_live_sample.pop(peer.name, None)
+                self._unsettled_attempts.pop(peer.name, None)
+                self._quarantined_peers.discard(peer.name)
             peer.incarnation, peer.connected = info.incarnation, info.connected
             peer.simulation_state = info.simulation_state
+            peer.virtual_time = info.virtual_time
+            peer.step_ns = info.step_ns
+            peer.sample_period_ns = info.sample_period_ns
             self._take_schema(peer, info.variables)
             pure_sim_state_update = (
                 same_incarnation
@@ -433,86 +454,319 @@ class Variables:
         peer.version += 1
         return peer
 
-    # ---- reading from the source. Everything that asks the source for values or for their time goes through
-    # refresh(), one read at a time.
+    # ---- reading from the source. Live WS reads go through refresh() (serialized by _reading); HTTP APIs
+    # go through read_snapshot_for_api() without acquiring _reading.
 
-    async def refresh(self, names: set[str] | None = None) -> None:
+    def _clear_settle_quarantine(self) -> None:
+        self._settle_key = None
+        self._unsettled_attempts.clear()
+        self._quarantined_peers.clear()
+
+    def _record_settle_quarantine(self, merged: MergedSnapshot) -> None:
+        """Updates per-peer settle quarantine counters monotonically within a `(now_ns, time_epoch)` stop scope."""
+        key = (merged.time.now_ns, merged.time.time_epoch)
+        if self._settle_key is not None:
+            if (key[1], key[0]) < (self._settle_key[1], self._settle_key[0]):
+                return
+            if key != self._settle_key:
+                self._settle_key = key
+                self._unsettled_attempts.clear()
+                self._quarantined_peers.clear()
+        else:
+            self._settle_key = key
+        for name in merged.samples:
+            peer = self.peers.get(name)
+            if peer is None:
+                continue
+            snap_inc = merged.peer_incarnation.get(name)
+            if snap_inc is not None and snap_inc != peer.incarnation:
+                continue
+            p_connected = merged.peer_connected.get(name, peer.connected)
+            p_virtual_time = merged.peer_virtual_time.get(name, peer.virtual_time)
+            trivial = (not p_connected) or (p_virtual_time is False)
+            if trivial:
+                p_settled = True
+            elif name in merged.peer_settled:
+                p_settled = bool(merged.peer_settled[name])
+            else:
+                p_settled = merged.standing
+            if p_settled:
+                self._unsettled_attempts.pop(name, None)
+                self._quarantined_peers.discard(name)
+            else:
+                attempts = self._unsettled_attempts.get(name, 0) + 1
+                self._unsettled_attempts[name] = attempts
+                if attempts >= MAX_SETTLE_ATTEMPTS:
+                    self._quarantined_peers.add(name)
+
+    @staticmethod
+    def _fill_missing_incarnations(
+        merged: MergedSnapshot,
+        read_incarnations: dict[str, str],
+    ) -> MergedSnapshot:
+        merged_incarnations = dict(merged.peer_incarnation)
+        for name in merged.samples:
+            if name not in merged_incarnations and name in read_incarnations:
+                merged_incarnations[name] = read_incarnations[name]
+        if merged_incarnations == merged.peer_incarnation:
+            return merged
+        return MergedSnapshot(
+            time=merged.time,
+            samples=merged.samples,
+            consistent=merged.consistent,
+            standing=merged.standing,
+            peer_settled=merged.peer_settled,
+            peer_availability=merged.peer_availability,
+            peer_incarnation=merged_incarnations,
+            peer_connected=merged.peer_connected,
+            peer_virtual_time=merged.peer_virtual_time,
+            peer_availability_invalid=merged.peer_availability_invalid,
+            latest_time=merged.latest_time,
+            all_ended=merged.all_ended,
+        )
+
+    @staticmethod
+    async def _call_read_snapshot(source: Source, group: list[str], timeout: float, *, settle: bool) -> SnapshotInfo:
+        if settle:
+            return await source.read_snapshot(group, timeout)
+        try:
+            return await source.read_snapshot(group, timeout, settle=False)
+        except TypeError as exc:
+            if "settle" not in str(exc):
+                raise
+            return await source.read_snapshot(group, timeout)
+
+    async def read_snapshot_for_api(
+        self,
+        peer_names: Collection[str] | None = None,
+        *,
+        settle: bool = True,
+        timeout_s: float | None = None,
+    ) -> MergedSnapshot | None:
+        """Reads an authoritative snapshot directly from the source for HTTP APIs.
+
+        Never acquires `self._reading` and never mutates live WS display caches (`_last`, `peer.read`, `peer.sample`,
+        `peer.states`, `_epoch`, `_news`, `_read_failures`, `_too_large`, `_awaiting_live_sample`). Only updates the
+        monotonic `(now_ns, time_epoch)` per-peer settle quarantine counters when `settle=True` and a consistent
+        paused snapshot is read (`settle=False` non-blocking pre-reads never increment quarantine attempts).
+
+        - `peer_names is None`: reads all currently known peers; for a 0-peer active run (`not self.peers`), issues
+          one non-blocking `GetSnapshot(peers=[], settle=False)` to fetch authoritative `TimeInfo`.
+        - Explicit empty `peer_names` (e.g. `[]` / `set()`): returns `None` immediately with zero gRPC calls (never
+          sends a wildcard `GetSnapshotRequest(peers=[])`).
+        - Propagates `SourceError` (including partial chunk failures and single-peer `too-large`) directly.
+        """
+        if peer_names is not None and not peer_names:
+            return None
+        source = self.source
+        if self._closed or self.state != READY or source is None:
+            raise SourceError("unavailable", "the variables source is not ready")
+        names = list(self.peers) if peer_names is None else list(dict.fromkeys(peer_names))
+        epoch = self._epoch
+        read_incarnations = {name: self.peers[name].incarnation for name in names if name in self.peers}
+        merged, _ = await self._read_chunks(source, names, settle=settle, strict=True, timeout_s=timeout_s)
+        assert merged is not None
+        merged = self._fill_missing_incarnations(merged, read_incarnations)
+        watch_ahead = (
+            self.time is not None
+            and (
+                self.time.ended
+                or (self.time.time_epoch, self.time.now_ns) > (merged.time.time_epoch, merged.time.now_ns)
+            )
+        )
+        if (
+            settle
+            and not self._closed
+            and self.source is source
+            and self.state == READY
+            and merged.consistent
+            and merged.time.paused
+            and not merged.time.ended
+            and not watch_ahead
+            and (
+                epoch == self._epoch
+                or self._settle_key == (merged.time.now_ns, merged.time.time_epoch)
+            )
+        ):
+            self._record_settle_quarantine(merged)
+        return merged
+
+    def _can_freeze_final_snapshot(self, merged: MergedSnapshot) -> bool:
+        if not merged.all_ended or not set(self.peers).issubset(merged.samples):
+            return False
+        try:
+            validate_ended_snapshot(
+                merged,
+                self.peers,
+                expected_peer_names=list(self.peers),
+            )
+        except SnapshotProjectionError:
+            return False
+        return True
+
+    @property
+    def final_snapshot(self) -> MergedSnapshot | None:
+        return self._final_snapshot
+
+    async def refresh(self, names: set[str] | None = None, *, force: bool = False) -> MergedSnapshot | None:
         """Reads the time and the last sample of the peers named (None: all) from the source. A read that fails
         changes nothing (READ_FAILURES in a row: the summary says why the values are old). While they stand still
         with their values read, at most every STANDING_READ_S (only the step it stands at can still come), unless
-        there is news of the time or a command was passed on."""
+        there is news of the time, a command was passed on, or `force=True`."""
         source = self.source
         if self._closed or self.state != READY or source is None:
-            return
+            return None
         peers = [p for p in self.peers.values() if (names is None or p.name in names) and p.name not in self._too_large]
         recent = asyncio.get_running_loop().time() - STANDING_READ_S
-        if not peers or (not self._news and all(self._stands(p.read) and p.read.at > recent for p in peers)):
-            return
+        if not peers or (not force and not self._news and all(self._stands(p.read) and p.read.at > recent for p in peers)):
+            return None
         async with self._reading:
             if self._closed or self.source is not source or self.state != READY:
-                return
+                return None
+            peers = [
+                p for p in self.peers.values()
+                if (names is None or p.name in names) and p.name not in self._too_large
+            ]
+            if not peers:
+                return None
             self._news = False
             epoch = self._epoch
             live_sample_gen = self._live_sample_gen
+            read_incarnations = {p.name: p.incarnation for p in peers}
             try:
-                read = await self._read(source, [p.name for p in peers if p.name not in self._too_large])
+                merged, error = await self._read(source, list(read_incarnations))
             except Exception:  # a source that breaks its word (SourceError only): not the end of reading
                 log.exception("reading the variables")
-                return
+                return None
             if self._closed or self.source is not source or self.state != READY:
-                return
-            time, samples, standing, error = read
-            if time is not None:
+                return None
+            if merged is not None:
+                merged = self._fill_missing_incarnations(merged, read_incarnations)
+                full_read = names is None
+                froze_final = False
+                if (
+                    full_read
+                    and error is None
+                    and not self._too_large
+                    and self._can_freeze_final_snapshot(merged)
+                ):
+                    self._final_snapshot = merged
+                    froze_final = True
                 # A standstill that was called over while this was read (a command, news of the time) is not
                 # called standing by an answer that may be from before that.
+                epoch_ok = epoch == self._epoch
                 self._take_read(
-                    time,
-                    samples,
-                    standing and epoch == self._epoch,
+                    merged.time,
+                    merged.samples,
+                    merged.standing and epoch_ok,
+                    consistent=merged.consistent and epoch_ok,
+                    peer_settled=merged.peer_settled if epoch_ok else {},
+                    peer_incarnation=merged.peer_incarnation,
+                    peer_connected=merged.peer_connected,
+                    peer_virtual_time=merged.peer_virtual_time,
                     live_sample_gen=live_sample_gen,
+                    epoch_ok=epoch_ok,
+                    mark_ended=froze_final,
                 )
-            self._count_read(time is not None, error)
+            self._count_read(merged is not None, error)
+            return merged
 
     async def _read(self, source: Source, names: list[str]) \
-            -> tuple[TimeInfo | None, dict[str, Sample | None], bool, SourceError | None]:
-        """One read: the time, the samples of the peers that could be read, whether these are the values of the
-        moment it stands still at, and an error if a call failed. The time is None when nothing could be read.
-        One call, unless the source says that the values do not fit one answer: then the peers of that call are
-        divided in two and asked for again (and the next reads begin with calls of that size). With several
-        calls the time is the earliest (no value is older), and it stands still if every call says so for the
-        same time (each call's promise is about its own peers; see the top of this file)."""
-        timeout = self.limits.read_timeout_s
+            -> tuple[MergedSnapshot | None, SourceError | None]:
+        """Live WS read wrapper over `_read_chunks(strict=False)`."""
+        return await self._read_chunks(source, names, settle=True, strict=False)
+
+    async def _read_chunks(
+        self,
+        source: Source,
+        names: list[str],
+        *,
+        settle: bool,
+        strict: bool,
+        timeout_s: float | None = None,
+    ) -> tuple[MergedSnapshot | None, SourceError | None]:
+        """Shared chunked `GetSnapshot` reader with quarantine splitting (`settle=False`) and `too-large` bisection.
+
+        When `strict=True`, any `SourceError` (including single-peer `too-large`) raises immediately without partial
+        merging or mutating `_too_large`.
+        """
+        timeout = self.limits.read_timeout_s if timeout_s is None else max(0.001, timeout_s)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        if not names:
+            try:
+                answer = await self._call_read_snapshot(source, [], timeout, settle=False)
+            except SourceError as exc:
+                if strict:
+                    raise
+                return None, exc
+            return merge_snapshot_reads_detailed([answer]), None
         size = self._per_call or len(names)
-        pending = [names[i:i + size] for i in range(0, len(names), size)]
+        if settle:
+            unquarantined = [n for n in names if n not in self._quarantined_peers]
+            quarantined = [n for n in names if n in self._quarantined_peers]
+            pending: list[tuple[list[str], bool]] = [
+                *[(unquarantined[i:i + size], True) for i in range(0, len(unquarantined), size)],
+                *[(quarantined[i:i + size], False) for i in range(0, len(quarantined), size)],
+            ]
+        else:
+            pending = [(names[i:i + size], False) for i in range(0, len(names), size)]
         good: list[SnapshotInfo] = []
         error: SourceError | None = None
+        first_round = True
         while pending:
-            answers = await asyncio.gather(*(source.read_snapshot(group, timeout) for group in pending),
-                                           return_exceptions=True)
-            again: list[list[str]] = []
-            for group, answer in zip(pending, answers):
+            if first_round:
+                round_timeout = timeout
+                first_round = False
+            else:
+                remaining = deadline - loop.time()
+                if remaining <= 0.0:
+                    timeout_err = SourceError(
+                        "timeout",
+                        f"the snapshot read timed out after {timeout:.3g}s while splitting oversized replies",
+                    )
+                    if strict:
+                        raise timeout_err
+                    error = timeout_err
+                    break
+                round_timeout = remaining
+            answers = await asyncio.gather(
+                *(
+                    self._call_read_snapshot(source, group, round_timeout, settle=grp_settle)
+                    for group, grp_settle in pending
+                ),
+                return_exceptions=True,
+            )
+            for answer in answers:
+                if not isinstance(answer, (SnapshotInfo, SourceError)):
+                    raise answer
+            again: list[tuple[list[str], bool]] = []
+            for (group, grp_settle), answer in zip(pending, answers):
                 if isinstance(answer, SnapshotInfo):
                     good.append(answer)
-                elif not isinstance(answer, SourceError):
-                    raise answer
                 elif answer.kind != "too-large":
+                    if strict:
+                        raise answer
                     error = answer
                 elif len(group) > 1:
                     half = len(group) // 2
-                    again += [group[:half], group[half:]]
+                    again += [(group[:half], grp_settle), (group[half:], grp_settle)]
                     if self._per_call is None:
                         log.warning("the values of the watched ECUs do not fit one answer of the control server: "
                                     "they are read with several calls")
                     self._per_call = min(self._per_call or half, half)
+                elif strict:
+                    raise answer
                 else:
                     self._too_large.add(group[0])
                     log.warning("the values of %s do not fit one answer of the control server: they are not read",
                                 group[0])
             pending = again
         if not good:
-            return None, {}, False, error
-        time, samples, standing = merge_snapshot_reads(good)
-        return time, samples, standing, error
+            if strict and error is not None:
+                raise error
+            return None, error
+        return merge_snapshot_reads_detailed(good), error
 
     def _count_read(self, ok: bool, error: SourceError | None) -> None:
         """The values that stop coming do so with a reason: after READ_FAILURES reads in a row that gave nothing,
@@ -533,35 +787,127 @@ class Variables:
         samples: dict[str, Sample | None],
         standing: bool,
         *,
+        consistent: bool | None = None,
+        peer_settled: dict[str, bool] | None = None,
+        peer_incarnation: dict[str, str] | None = None,
+        peer_connected: dict[str, bool] | None = None,
+        peer_virtual_time: dict[str, bool | None] | None = None,
         live_sample_gen: int | None = None,
+        epoch_ok: bool = True,
+        mark_ended: bool = True,
     ) -> None:
-        holding = standing and not time.running
-        if (standing, time.now_ns, holding) != self._last:
-            self._last = (standing, time.now_ns, holding)
+        raw_holding = _time_is_holding(time)
+        superseded_by_watch = (
+            self.time is not None
+            and not time.ended
+            and (
+                self.time.ended
+                or (
+                    time.paused
+                    and (
+                        self.time.now_ns > time.now_ns
+                        or self.time.time_epoch > time.time_epoch
+                        or (raw_holding and self.time.running)
+                    )
+                )
+            )
+        )
+        if (not epoch_ok or superseded_by_watch) and not time.ended:
+            # Standstill moved or ended while this read was in flight: accept strictly newer same-incarnation samples,
+            # but do not update `_last` or mark peers as standing at the superseded moment.
+            self._news = True
+            for name, sample in samples.items():
+                peer = self.peers.get(name)
+                if peer is None:
+                    continue
+                snap_inc = (peer_incarnation.get(name) if peer_incarnation else None) or (
+                    sample.incarnation if sample is not None else None
+                )
+                if sample is not None and (snap_inc is None or snap_inc == peer.incarnation):
+                    self._take_sample(name, sample)
+                peer.read = None
+            return
+        consistent_ok = standing if consistent is None else consistent
+        holding = consistent_ok and raw_holding
+        if (consistent_ok, time.now_ns, holding, time.time_epoch) != self._last:
+            self._last = (consistent_ok, time.now_ns, holding, time.time_epoch)
             self._epoch += 1  # it moved, or stands elsewhere: what was read standing before is not "now" any more
-        if time.ended:
+        if time.ended and mark_ended:
             self._last_read_ended = True
-        read = _Read(time.now_ns, standing, self._epoch, asyncio.get_running_loop().time(), holding=holding)
+        if consistent_ok and time.paused and not time.ended:
+            self._record_settle_quarantine(
+                MergedSnapshot(
+                    time=time,
+                    samples=samples,
+                    consistent=consistent_ok,
+                    standing=standing,
+                    peer_settled=peer_settled or {},
+                    peer_availability={},
+                    peer_incarnation=peer_incarnation or {},
+                    peer_connected=peer_connected or {},
+                    peer_virtual_time=peer_virtual_time or {},
+                )
+            )
+        else:
+            self._clear_settle_quarantine()
+        loop_now = asyncio.get_running_loop().time()
         read_gen = self._live_sample_gen if live_sample_gen is None else live_sample_gen
         for name, sample in samples.items():
             peer = self.peers.get(name)
             if peer is None:
                 continue
+            snap_inc = (peer_incarnation.get(name) if peer_incarnation else None) or (
+                sample.incarnation if sample is not None else None
+            )
+            if snap_inc is not None and snap_inc != peer.incarnation:
+                peer.read = None
+                continue
             if sample is not None:
                 self._take_sample(name, sample)
+            p_connected = peer_connected[name] if (peer_connected and name in peer_connected) else peer.connected
+            p_virtual_time = (
+                peer_virtual_time[name]
+                if (peer_virtual_time and name in peer_virtual_time)
+                else peer.virtual_time
+            )
+            trivial = (not p_connected) or (p_virtual_time is False)
+            if consistent_ok and trivial:
+                p_settled = True
+            elif peer_settled is not None and name in peer_settled:
+                p_settled = consistent_ok and bool(peer_settled[name])
+            else:
+                p_settled = standing
+            p_standing = consistent_ok and p_settled
             # The read speaks for the peer only if what is kept is what was read (not when the sample was not
             # taken: another incarnation or schema than the one known here). When the Hub omits `snapshot`
             # (`sample is None`) for a disconnected peer or a same-incarnation reconnect before its first live
-            # sample, `peer.sample` keeps the last known values and the read still stands for this peer.
+            # sample, `peer.sample` keeps the last known values and the read still stands for live WS Watch.
             mine = peer.sample
             if sample is None:
-                same = mine is None or not peer.connected or name in self._awaiting_live_sample
+                same = mine is None or (
+                    not raw_holding
+                    and mine.incarnation == peer.incarnation
+                    and mine.time_ns <= time.now_ns
+                    and (not peer.connected or name in self._awaiting_live_sample)
+                )
             else:
                 same = mine is not None and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
                 armed_gen = self._awaiting_live_sample.get(name)
                 if same and peer.connected and armed_gen is not None and read_gen >= armed_gen:
                     self._awaiting_live_sample.pop(name, None)
-            peer.read = read if same else None
+            peer.read = (
+                _Read(
+                    time.now_ns,
+                    p_standing,
+                    self._epoch,
+                    loop_now,
+                    holding=holding,
+                    settled=p_settled,
+                    time_epoch=time.time_epoch,
+                )
+                if same
+                else None
+            )
 
     def _stands(self, read: _Read | None) -> bool:
         return read_stands(read, self._epoch)
@@ -604,8 +950,25 @@ class Variables:
                     self._tell_availability()
                 if self.peers and not self._last_read_ended:
                     self._news = True
-                    await self.refresh()
+                    await self.refresh(force=True)
+                elif not self.peers and not self._last_read_ended:
+                    try:
+                        answer = await self._call_read_snapshot(source, [], flush_timeout, settle=False)
+                    except SourceError:
+                        answer = None
+                    if (
+                        answer is not None
+                        and not self._closed
+                        and self.source is source
+                        and self.state == READY
+                        and not self.peers
+                        and answer.time.ended
+                    ):
+                        self._final_snapshot = merge_snapshot_reads_detailed([answer])
+                        self._last_read_ended = True
         finally:
+            if self._last_read is asyncio.current_task() and not self._last_read_ended:
+                self._last_read = None
             if self._lost_at_end and not self._closed and not self._closing:
                 self._lost_at_end = False
                 self._finish_ended_on_lost()
@@ -628,7 +991,7 @@ class Variables:
 
     def on_time(self, time: TimeInfo) -> None:
         """News of the time. What a `values` message says comes from a read; the news makes the next one be read
-        without waiting (and is the time shown while there is no read). News that it has gone past the time it
+        without waiting. News that it has gone past the time it
         was last read standing at, or has ended, ends `paused` whether or not the next read works: the time does
         not go back, so such news is not older than that read. (News of that very time, not paused, may be older,
         and says nothing.)"""
@@ -638,15 +1001,82 @@ class Variables:
             return
         self.time = time
         self._news = True
-        if self._last is not None and self._last[0] and (
-            time.ended or time.now_ns > self._last[1] or (self._last[2] and time.running)
-        ):
-            self._last = None
+        if self._last is not None:
+            if (
+                time.ended
+                or time.now_ns > self._last[1]
+                or (self._last[2] and time.running)
+                or time.time_epoch > self._last[3]
+            ):
+                self._last = None
+                self._epoch += 1
+        elif time.ended or not time.paused:
             self._epoch += 1
+        if self._settle_key is not None:
+            sk_ns, sk_epoch = self._settle_key
+            if time.ended:
+                self._clear_settle_quarantine()
+            elif not time.paused:
+                if (time.time_epoch, time.now_ns) >= (sk_epoch, sk_ns):
+                    self._clear_settle_quarantine()
+            elif (time.time_epoch, time.now_ns) > (sk_epoch, sk_ns):
+                self._clear_settle_quarantine()
         if time.ended:
             self.read_last()
         elif time.paused and self.state == READY and not self._closed and self._on_wake is not None:
             self._on_wake()
+
+    def on_launcher_state(
+        self,
+        paused: bool,
+        paused_at_ms: int | None,
+        paused_at_ns: int | None = None,
+        holding: bool = False,
+        time_epoch: int | None = None,
+    ) -> None:
+        """Synchronously reflects a launcher `state` event so consecutive pause stops never skip on `STANDING_READ_S`."""
+        if self._closed or self.state == ENDED:
+            return
+        if time_epoch is not None:
+            known_epochs = [
+                e for e in (
+                    self._last[3] if self._last is not None else None,
+                    self._settle_key[1] if self._settle_key is not None else None,
+                    self.time.time_epoch if self.time is not None else None,
+                )
+                if e is not None
+            ]
+            if known_epochs and time_epoch < max(known_epochs):
+                return
+        if paused and (paused_at_ms is not None or paused_at_ns is not None):
+            if self._last is not None:
+                _, last_now_ns, last_holding, last_time_epoch = self._last
+                advanced = (
+                    (paused_at_ns is not None and paused_at_ns > last_now_ns)
+                    or (paused_at_ns is None and paused_at_ms is not None and paused_at_ms > last_now_ns // NS_PER_MS)
+                    or (time_epoch is not None and time_epoch > last_time_epoch)
+                    or (last_holding and not holding and (time_epoch is None or time_epoch >= last_time_epoch))
+                )
+                if advanced:
+                    self._last = None
+                    self._epoch += 1
+                    self._clear_settle_quarantine()
+            else:
+                self._epoch += 1
+            if self._settle_key is not None:
+                sk_ns, sk_epoch = self._settle_key
+                epoch_advanced = time_epoch is not None and time_epoch > sk_epoch
+                time_advanced = (
+                    (paused_at_ns is not None and paused_at_ns > sk_ns)
+                    or (paused_at_ns is None and paused_at_ms is not None and paused_at_ms > sk_ns // NS_PER_MS)
+                )
+                if epoch_advanced or time_advanced:
+                    self._clear_settle_quarantine()
+            self._news = True
+            if self.state == READY and self._on_wake is not None:
+                self._on_wake()
+        elif not paused:
+            self.unsettle()
 
     def unsettle(self) -> None:
         """A command that may end the standstill is on its way (this server passed it on): `paused` is not said
@@ -654,8 +1084,10 @@ class Variables:
         has not taken the command by then, the read finds it standing where it stood, which is true.)"""
         if self._closed or self.state == ENDED:
             return
+        self._last = None
         self._epoch += 1
         self._news = True
+        self._clear_settle_quarantine()
 
     def on_operations(self, operations: list[OperationInfo]) -> None:
         if self._closed:
@@ -771,9 +1203,10 @@ class Variables:
         self._synced = False
         self._epoch += 1
         self._since_lost = set()
+        ending = (self.time is not None and self.time.ended) or self._ending()
         for peer in self.peers.values():
             peer.connected = False
-        if (self.time is not None and self.time.ended) or self._ending():
+        if ending:
             if self._closing:
                 return
             if self._last_read is not None and not self._last_read.done():
@@ -1009,9 +1442,9 @@ class Variables:
         plan = self._plan(watch)
         return (self.run_id, self.state_version, self._epoch, self._moment(plan), sum(peer.version for peer, _ in plan))
 
-    def _moment(self, plan: list[tuple[_Peer, list[str] | None]]) -> tuple[bool, int | None, bool]:
-        """(`paused`, `sim_ms`, `holding`) of a message with these peers: see the top of this file."""
-        return compute_watch_moment(plan, state=self.state, epoch=self._epoch, time=self.time)
+    def _moment(self, plan: list[tuple[_Peer, list[str] | None]]) -> tuple[bool, int | None, int | None, int | None, bool]:
+        """(`paused`, `sim_ms`, `sim_ns`, `time_epoch`, `holding`) of a message with these peers."""
+        return compute_watch_moment(plan, state=self.state, epoch=self._epoch)
 
     def _plan(self, watch: Watch) -> list[tuple[_Peer, list[str] | None]]:
         return plan_watch(watch, run_id=self.run_id, schema_version=self.schema_version, peers=self.peers)
@@ -1027,6 +1460,33 @@ class Variables:
             epoch=self._epoch,
             time=self.time,
             peers=self.peers,
+        )
+
+    def snapshot_payload(
+        self,
+        *,
+        instance: str,
+        run_state: str,
+        peer_names: list[str] | None = None,
+        ended_sim_ms: int | None = None,
+        snapshot: MergedSnapshot | None = None,
+    ) -> dict:
+        """Projects an authoritative `MergedSnapshot` (active paused) or frozen ended state into `RunSnapshotResponse`."""
+        effective_snapshot = (
+            snapshot
+            if snapshot is not None
+            else (self._final_snapshot if run_state == "ended" else None)
+        )
+        return build_run_snapshot_payload(
+            instance=instance,
+            run_id=self.run_id,
+            run_state=run_state,
+            peers=self.peers,
+            peer_names=peer_names,
+            watch_time=self.time,
+            ended_sim_ms=ended_sim_ms,
+            reason=self.reason,
+            snapshot=effective_snapshot,
         )
 
     # ------------------------------------------------------------ writes

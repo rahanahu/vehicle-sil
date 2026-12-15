@@ -35,11 +35,12 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequ
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
                         PrepareResponse, REQUEST_FIELDS, RecordingResponse, RunRequest, RunResponse,
-                        ScenarioSaveRequest, ScenarioSaveResponse,
+                        RunSnapshotResponse, ScenarioSaveRequest, ScenarioSaveResponse,
                         ScenariosResponse, SessionResponse, StopSessionRequest, StopSessionResponse,
                         TimeCommandAck, TimeCommandRequest, WriteRequest, WriteResponse,
                         error_payload, format_validation_error, model_allowed_fields, parse_json_object,
                         validate_model_defer_file)
+from .hub import encode
 from .refusal import Refused
 from .run_manager import Limits, RunManager, SILENT_AFTER_S, VariableLimits
 from .static import MAX_FILE_BYTES, NOT_BUILT, StaticFiles, TooLarge
@@ -196,6 +197,23 @@ API_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/api/session", "get_session", "getSession",
               "Get the current run summary, server availability, and runtime status",
               tags=("runs",), response_model=SessionResponse, error_statuses=(401, 403)),
+    RouteSpec("GET", "/api/runs/{run_id}/snapshot", "get_run_snapshot", "getRunSnapshot",
+              "Get authoritative paused or retained-ended variable snapshot for a run",
+              tags=("runs",), path_params=("run_id",),
+              optional_query_params=("instance", "peer"),
+              response_model=RunSnapshotResponse,
+              error_statuses=(400, 401, 403, 404, 409, 502, 503, 504),
+              description=(
+                  "Returns the authoritative variable snapshot for a paused active run (projected directly from "
+                  "Control Server `GetSnapshot`) or from the frozen final snapshot of the most recently ended run "
+                  "without gRPC calls. Rejects running runs with `409 not-paused`, mid-read time/epoch/schema "
+                  "transitions with `409 snapshot-inconsistent`, ended runs without a captured final snapshot with "
+                  "`409 snapshot-unavailable`, Control Server RPC or availability projection failures with "
+                  "`502 snapshot-failed` or `504 snapshot-timeout`, invalid/unknown query keys or empty `peer` with "
+                  "`400 invalid-field`, mismatched `instance` with `409 session-changed`, unknown `run_id` with "
+                  "`404 not-found`, unready variables with `409 variables-not-ready`, and unknown `peer` names with "
+                  "`400 unknown-participant`."
+              )),
     RouteSpec("GET", "/api/dashboard", "get_dashboard", "getDashboard",
               "Read the dashboard layout for a configuration file",
               tags=("configs",), query_params=("file",), response_model=DashboardResponse,
@@ -687,6 +705,10 @@ class GuiServer:
     async def get_session(self, request: web.Request) -> web.Response:
         return web.Response(text=self.runs.get_session_payload(), content_type="application/json")
 
+    async def get_run_snapshot(self, request: web.Request) -> web.Response:
+        payload = await self.runs.get_run_snapshot(request.match_info["run_id"], request.query)
+        return web.Response(text=encode(payload), content_type="application/json")
+
     async def get_dashboard(self, request: web.Request) -> web.Response:
         return web.json_response(await self.configs.dashboard(request.query.get("file")))
 
@@ -927,23 +949,34 @@ class GuiServer:
             log.warning("%s", message)
 
     async def get_client_file(self, request: web.Request) -> web.StreamResponse:
-        """The client library and elements (client_files.FILES) under vsil/ (no token)."""
-        found = client_files.FILES.get(request.match_info.get("name", ""))
-        if found is None:
-            return error(404, "not-found", f"GET {request.path}: the GUI server serves only "
-                                           + " and ".join(f"/{client_files.PATH}{n}" for n in client_files.FILES))
+        """The client library, elements, subpath entries, and manifest-registered shared chunks under vsil/ (no token)."""
+        name = request.match_info.get("name", "")
+        raw_path = request.raw_path.split("?", 1)[0]
+        if raw_path != f"/{client_files.PATH}{name}" or not client_files.is_known_name(name):
+            return error(
+                404,
+                "not-found",
+                f"GET {request.path}: the GUI server serves only "
+                + ", ".join(f"/{client_files.PATH}{n}" for n in client_files.FILES)
+                + f", and manifest-registered /{client_files.PATH}chunks/chunk-*.mjs",
+            )
         if self.client_dir is None:
             self.client_dir = await asyncio.to_thread(client_files.find_dir)
         if self.client_dir is None:
             self._warn_client_files(client_files.missing_message(where=True))
             return error(404, "not-found", client_files.missing_message())
-        body = await asyncio.to_thread(read_page_file, self.client_dir, request.match_info["name"])
-        if body is None:
-            message = (f"GET {request.path}: {request.match_info['name']} cannot be read: build it again with "
-                       f"`{client_files.BUILD_COMMAND}` in gui/web (in the tools archive: unpack it again)")
-            self._warn_client_files(message)
-            return error(404, "not-found", message)
-        return web.Response(body=body, headers={"Content-Type": found})
+        loaded = await asyncio.to_thread(client_files.read_file, self.client_dir, name)
+        if loaded is None:
+            if name in client_files.FILES:
+                message = (
+                    f"GET {request.path}: {name} cannot be read: build it again with "
+                    f"`{client_files.BUILD_COMMAND}` in gui/web (in the tools archive: unpack it again)"
+                )
+                self._warn_client_files(message)
+                return error(404, "not-found", message)
+            return error(404, "not-found", f"GET {request.path}: chunk is not available")
+        body, content_type = loaded
+        return web.Response(body=body, headers={"Content-Type": content_type})
 
     def _warn_client_files(self, message: str) -> None:
         if not self._client_warned:

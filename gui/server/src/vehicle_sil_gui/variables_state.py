@@ -5,9 +5,10 @@ Contains only deterministic data structures and functions with no asyncio or I/O
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 import math
+from typing import Literal
 
 from pydantic import ValidationError
 from vehicle_sil_control.protocol import STEP_MS_MAX as AT_MS_MAX
@@ -100,10 +101,17 @@ class _Read:
     epoch: int  # Variables._epoch then: `standing` counts as long as that has not changed
     at: float  # when it was taken (the event loop's clock)
     holding: bool = False  # True while standing in pre-start hold (paused, not yet running)
+    settled: bool | None = None  # per-peer settled status from GetSnapshot (None falls back to `standing`)
+    time_epoch: int = 0  # time_epoch observed in this read
+
+    @property
+    def is_settled(self) -> bool:
+        return self.standing if self.settled is None else self.settled
 
 
 class _Peer:
-    __slots__ = ("name", "incarnation", "connected", "simulation_state", "variables", "index", "types", "slots",
+    __slots__ = ("name", "incarnation", "connected", "simulation_state", "virtual_time", "step_ns",
+                 "sample_period_ns", "variables", "index", "types", "slots",
                  "sample", "decoded", "version", "read", "declared", "states")
 
     def __init__(self, name: str):
@@ -111,6 +119,9 @@ class _Peer:
         self.incarnation = ""
         self.connected = False
         self.simulation_state = ""
+        self.virtual_time: bool | None = None
+        self.step_ns: int | None = None
+        self.sample_period_ns: int | None = None
         self.variables: list[dict] = []  # as the summary shows them
         self.index: dict[str, dict] = {}  # by name
         self.types: list[str] = []  # of every variable the source has for it, in the source's order
@@ -219,6 +230,79 @@ def show_peer_availability(peer: _Peer) -> None:
             entry["availability"] = state
 
 
+class SnapshotProjectionError(Exception):
+    """Raised when a `MergedSnapshot` cannot be consistently or validly projected onto known peer schemas."""
+
+    def __init__(self, code: str, message: str, *, http_status: int):
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+
+
+@dataclass(frozen=True)
+class ProjectedPeerSnapshot:
+    """Single-peer authoritative projection derived strictly from one `MergedSnapshot`."""
+
+    status: Literal["observed", "waiting", "not-settled", "disconnected"]
+    connected: bool
+    virtual_time: bool | None
+    settled: bool
+    sample: Sample | None
+    values: dict[str, object]
+    availability: dict[str, str]
+
+
+def project_peer_availability(
+    peer: _Peer,
+    av_map: Mapping[str, str] | None,
+    *,
+    connected: bool = True,
+    run_state: str = "paused",
+    invalid: bool = False,
+) -> dict[str, str]:
+    """Projects point-in-time snapshot availability over `peer`'s schema strictly from the RPC reply."""
+    fail_code = "snapshot-unavailable" if run_state == "ended" else "snapshot-failed"
+    fail_status = 409 if run_state == "ended" else 502
+    if invalid:
+        raise SnapshotProjectionError(
+            fail_code,
+            f"peer {peer.name!r} availability could not be projected from the snapshot reply",
+            http_status=fail_status,
+        )
+    has_declared = any(d is not None for d in peer.declared)
+    if not has_declared:
+        return {v["name"]: "active" for v in peer.variables}
+    if not connected:
+        return {
+            entry["name"]: ("active" if decl is None else "unknown")
+            for entry, decl in zip(peer.slots, peer.declared)
+            if entry is not None
+        }
+    if av_map is None:
+        raise SnapshotProjectionError(
+            fail_code,
+            f"peer {peer.name!r} declared availability was missing from the snapshot reply",
+            http_status=fail_status,
+        )
+    out: dict[str, str] = {}
+    for entry, decl in zip(peer.slots, peer.declared):
+        if entry is None:
+            continue
+        name = entry["name"]
+        if decl is None:
+            out[name] = "active"
+        else:
+            state = av_map.get(name)
+            if state not in AVAILABILITY:
+                raise SnapshotProjectionError(
+                    fail_code,
+                    f"peer {peer.name!r} availability for {name!r} could not be projected from the snapshot reply",
+                    http_status=fail_status,
+                )
+            out[name] = state
+    return out
+
+
 def update_omitted_counts(
     seen: dict[str, int],
     peers_by_name: dict[str, _Peer],
@@ -246,19 +330,98 @@ def build_availability_diff(peers: dict[str, _Peer], changed: set[str]) -> dict[
     return out
 
 
-def merge_snapshot_reads(good: list[SnapshotInfo]) -> tuple[TimeInfo, dict[str, Sample | None], bool]:
+@dataclass(frozen=True)
+class MergedSnapshot:
+    """Combined result of one or more `Source.read_snapshot` calls covering a refresh batch."""
+
+    time: TimeInfo
+    samples: dict[str, Sample | None]
+    consistent: bool
+    standing: bool
+    peer_settled: dict[str, bool]
+    peer_availability: dict[str, dict[str, str]]
+    peer_incarnation: dict[str, str] = field(default_factory=dict)
+    peer_connected: dict[str, bool] = field(default_factory=dict)
+    peer_virtual_time: dict[str, bool | None] = field(default_factory=dict)
+    peer_availability_invalid: frozenset[str] = field(default_factory=frozenset)
+    latest_time: TimeInfo | None = None
+    all_ended: bool = False
+
+
+def _snapshot_time_order(t: TimeInfo) -> tuple[int, int, int, int, int]:
+    return (t.time_epoch, t.now_ns, int(t.ended), int(not t.holding), int(not t.paused))
+
+
+def merge_snapshot_reads_detailed(good: list[SnapshotInfo]) -> MergedSnapshot:
     samples: dict[str, Sample | None] = {}
-    for answer in good:
-        samples.update(answer.samples)
-    earliest = min((a.time for a in good), key=lambda t: t.now_ns)
-    standing = all(
+    peer_settled: dict[str, bool] = {}
+    peer_availability: dict[str, dict[str, str]] = {}
+    peer_incarnation: dict[str, str] = {}
+    peer_connected: dict[str, bool] = {}
+    peer_virtual_time: dict[str, bool | None] = {}
+    peer_availability_invalid: set[str] = set()
+    earliest = min((a.time for a in good), key=_snapshot_time_order)
+    latest = max((a.time for a in good), key=_snapshot_time_order)
+    consistent = all(
         a.consistent
-        and (a.settled is not False)
         and a.time.now_ns == earliest.now_ns
+        and a.time.paused == earliest.paused
         and a.time.running == earliest.running
+        and a.time.ended == earliest.ended
+        and a.time.holding == earliest.holding
+        and a.time.time_epoch == earliest.time_epoch
         for a in good
     )
-    return earliest, samples, standing
+    all_ended = all(
+        a.time.ended
+        and a.time.now_ns == earliest.now_ns
+        and a.time.time_epoch == earliest.time_epoch
+        for a in good
+    )
+    for answer in good:
+        for name, sample in answer.samples.items():
+            samples[name] = sample
+            if name in answer.peer_incarnation:
+                peer_incarnation[name] = answer.peer_incarnation[name]
+            elif sample is not None and sample.incarnation:
+                peer_incarnation[name] = sample.incarnation
+            if name in answer.peer_connected:
+                peer_connected[name] = bool(answer.peer_connected[name])
+            if name in answer.peer_virtual_time:
+                peer_virtual_time[name] = answer.peer_virtual_time[name]
+            if name in answer.peer_settled:
+                peer_settled[name] = consistent and bool(answer.peer_settled[name])
+            else:
+                peer_settled[name] = consistent and (answer.settled is not False)
+        for name, av_map in answer.peer_availability.items():
+            if av_map:
+                peer_availability[name] = dict(av_map)
+        if answer.peer_availability_invalid:
+            peer_availability_invalid.update(answer.peer_availability_invalid)
+    standing = (
+        consistent and all(peer_settled.get(name, True) for name in samples)
+        if samples
+        else consistent and all(a.settled is not False for a in good)
+    )
+    return MergedSnapshot(
+        time=earliest,
+        samples=samples,
+        consistent=consistent,
+        standing=standing,
+        peer_settled=peer_settled,
+        peer_availability=peer_availability,
+        peer_incarnation=peer_incarnation,
+        peer_connected=peer_connected,
+        peer_virtual_time=peer_virtual_time,
+        peer_availability_invalid=frozenset(peer_availability_invalid),
+        latest_time=latest,
+        all_ended=all_ended,
+    )
+
+
+def merge_snapshot_reads(good: list[SnapshotInfo]) -> tuple[TimeInfo, dict[str, Sample | None], bool]:
+    merged = merge_snapshot_reads_detailed(good)
+    return merged.time, merged.samples, merged.standing
 
 
 def read_stands(read: _Read | None, epoch: int) -> bool:
@@ -291,15 +454,30 @@ def compute_watch_moment(
     *,
     state: str,
     epoch: int,
-    time: TimeInfo | None,
-) -> tuple[bool, int | None, bool]:
-    """(`paused`, `sim_ms`, `holding`) of a `values` message covering `plan`."""
+    time: TimeInfo | None = None,
+) -> tuple[bool, int | None, int | None, int | None, bool]:
+    """(`paused`, `sim_ms`, `sim_ns`, `time_epoch`, `holding`) of a `values` message covering `plan`.
+
+    Never backfills from session `time`: returns unconfirmed (`False, None, None, None, False`) whenever `plan` is
+    empty, any watched peer has no read yet, or peers carry different `(now_ns, time_epoch, holding)` points.
+    """
+    del time
+    if not plan:
+        return False, None, None, None, False
     reads = [peer.read for peer, _ in plan]
-    times = {read.now_ns for read in reads if read is not None}
-    paused = state == READY and len(times) == 1 and all(read_stands(read, epoch) for read in reads)
-    holding = paused and any(read is not None and read.holding for read in reads)
-    now_ns = min(times) if times else time.now_ns if time is not None else None
-    return paused, None if now_ns is None else now_ns // NS_PER_MS, holding
+    if any(read is None for read in reads):
+        return False, None, None, None, False
+    points = {(read.now_ns, read.time_epoch, read.holding) for read in reads if read is not None}
+    if len(points) != 1:
+        return False, None, None, None, False
+    now_ns, time_epoch, point_holding = next(iter(points))
+    paused = (
+        state == READY
+        and any(peer.connected for peer, _ in plan)
+        and all(read_stands(read, epoch) for read in reads)
+    )
+    holding = paused and point_holding
+    return paused, now_ns // NS_PER_MS, now_ns, time_epoch, holding
 
 
 def build_values_message(
@@ -310,10 +488,10 @@ def build_values_message(
     state_version: int,
     state: str,
     epoch: int,
-    time: TimeInfo | None,
+    time: TimeInfo | None = None,
     peers: dict[str, _Peer],
 ) -> dict:
-    """Projects `watch`'s current samples and pause moment into a `values` frame and updates `watch.sent`."""
+    """Projects `watch`'s current samples and read observation point into a `values` frame and updates `watch.sent`."""
     plan = plan_watch(watch, run_id=run_id, schema_version=schema_version, peers=peers)
     out_peers = {}
     for peer, names in plan:
@@ -322,19 +500,232 @@ def build_values_message(
         values = peer.values()
         out_peers[peer.name] = {
             "sample_ms": peer.sample.time_ns // NS_PER_MS,
+            "sample_ns": peer.sample.time_ns,
+            "sample_seq": peer.sample.sequence if peer.sample.sequence >= 1 else None,
             "values": values if names is None else {n: values[n] for n in names if n in values},
         }
     moment = compute_watch_moment(plan, state=state, epoch=epoch, time=time)
     watch.sent = (run_id, state_version, epoch, moment, sum(peer.version for peer, _ in plan))
-    paused, sim_ms, holding = moment
+    paused, sim_ms, sim_ns, time_epoch, holding = moment
     msg: dict = {
         "type": "values",
         "watch_id": watch.id,
         "run_id": run_id,
         "sim_ms": sim_ms,
+        "sim_ns": sim_ns,
+        "time_epoch": time_epoch,
         "paused": paused,
         "peers": out_peers,
     }
     if holding:
         msg["holding"] = True
     return msg
+
+
+def _time_is_holding(time: TimeInfo) -> bool:
+    return bool(time.holding or (time.paused and not time.running and not time.ended))
+
+
+def _decode_sample_for_peer(peer: _Peer, sample: Sample) -> dict[str, object]:
+    if peer.sample is sample:
+        return dict(peer.values())
+    raw = sample.decode(peer.types)
+    return {v["name"]: x for v, x in zip(peer.slots, raw) if v is not None}
+
+
+def _trivial_settled_for_sample(
+    trivial_settled: bool,
+    sample: Sample | None,
+    sim_ns: int | None,
+    *,
+    virtual_time: bool | None = True,
+) -> bool:
+    """Allows trivial-settled promotion; non-virtual peers are never judged against virtual `sim_ns`."""
+    if not trivial_settled:
+        return False
+    if virtual_time is False:
+        return True
+    return not (sample is not None and sim_ns is not None and sample.time_ns > sim_ns)
+
+
+def project_merged_snapshot_peer(
+    peer: _Peer,
+    *,
+    snapshot: MergedSnapshot,
+    run_state: str = "paused",
+) -> ProjectedPeerSnapshot:
+    """Projects one peer strictly from `snapshot`'s RPC response facts without reading mutable Watch state."""
+    mismatch_code = "snapshot-unavailable" if run_state == "ended" else "snapshot-inconsistent"
+    if peer.name not in snapshot.samples:
+        raise SnapshotProjectionError(
+            mismatch_code,
+            f"snapshot reply omitted peer {peer.name!r}",
+            http_status=409,
+        )
+    snap_sample = snapshot.samples[peer.name]
+    if peer.name in snapshot.peer_incarnation:
+        snap_inc: str | None = snapshot.peer_incarnation[peer.name]
+    elif snap_sample is not None:
+        snap_inc = snap_sample.incarnation
+    else:
+        snap_inc = None
+    if snap_inc is not None and snap_inc != peer.incarnation:
+        raise SnapshotProjectionError(
+            mismatch_code,
+            f"peer {peer.name!r} incarnation changed during snapshot read",
+            http_status=409,
+        )
+    if snap_sample is not None and (
+        snap_sample.incarnation != peer.incarnation or snap_sample.count != len(peer.types)
+    ):
+        raise SnapshotProjectionError(
+            mismatch_code,
+            f"peer {peer.name!r} schema changed during snapshot read",
+            http_status=409,
+        )
+
+    if run_state == "ended":
+        connected = snapshot.peer_connected.get(peer.name, False)
+    else:
+        connected = snapshot.peer_connected[peer.name] if peer.name in snapshot.peer_connected else peer.connected
+
+    virtual_time = (
+        snapshot.peer_virtual_time[peer.name]
+        if peer.name in snapshot.peer_virtual_time
+        else peer.virtual_time
+    )
+
+    if connected and snap_sample is not None:
+        sample: Sample | None = snap_sample
+        values = _decode_sample_for_peer(peer, snap_sample)
+    else:
+        sample = None
+        values = {}
+
+    if run_state == "ended":
+        peer_settled = True
+    elif virtual_time is False:
+        peer_settled = snapshot.consistent
+    elif not connected:
+        peer_settled = snapshot.consistent and _trivial_settled_for_sample(
+            True, sample, snapshot.time.now_ns, virtual_time=virtual_time,
+        )
+    else:
+        peer_settled = snapshot.consistent and bool(snapshot.peer_settled.get(peer.name, snapshot.standing))
+
+    availability = project_peer_availability(
+        peer,
+        snapshot.peer_availability.get(peer.name),
+        connected=connected,
+        run_state=run_state,
+        invalid=peer.name in snapshot.peer_availability_invalid,
+    )
+
+    if not connected:
+        status: Literal["observed", "waiting", "not-settled", "disconnected"] = "disconnected"
+    elif run_state != "ended" and not peer_settled:
+        status = "not-settled"
+    elif sample is None:
+        status = "waiting"
+    else:
+        status = "observed"
+    return ProjectedPeerSnapshot(
+        status=status,
+        connected=connected,
+        virtual_time=virtual_time,
+        settled=peer_settled,
+        sample=sample,
+        values=values,
+        availability=availability,
+    )
+
+
+def validate_ended_snapshot(
+    snapshot: MergedSnapshot,
+    peers: Mapping[str, _Peer],
+    *,
+    expected_peer_names: Collection[str] | None = None,
+) -> None:
+    """Validates that an ended `MergedSnapshot` is complete (`all_ended`, exhaustive, schema/availability valid)."""
+    if not snapshot.all_ended:
+        raise SnapshotProjectionError(
+            "snapshot-unavailable",
+            "the final snapshot did not observe ended=True consistently across all chunks",
+            http_status=409,
+        )
+    names = list(peers) if expected_peer_names is None else list(expected_peer_names)
+    for name in names:
+        peer = peers.get(name)
+        if peer is None:
+            raise SnapshotProjectionError(
+                "snapshot-unavailable",
+                f"peer {name!r} is missing from the run schema",
+                http_status=409,
+            )
+        project_merged_snapshot_peer(
+            peer,
+            snapshot=snapshot,
+            run_state="ended",
+        )
+
+
+def build_run_snapshot_payload(
+    *,
+    instance: str,
+    run_id: str,
+    run_state: str,
+    peers: dict[str, _Peer],
+    peer_names: list[str] | None,
+    watch_time: TimeInfo | None,
+    ended_sim_ms: int | None,
+    reason: str | None,
+    snapshot: MergedSnapshot | None = None,
+) -> dict:
+    """Projects an authoritative `MergedSnapshot` (active paused) or frozen ended snapshot into `RunSnapshotResponse`."""
+    del watch_time, ended_sim_ms
+    if run_state == "paused" and snapshot is None:
+        raise ValueError("authoritative snapshot is required when run_state == 'paused'")
+    if run_state == "ended" and (snapshot is None or not snapshot.all_ended):
+        raise SnapshotProjectionError(
+            "snapshot-unavailable",
+            f"the final snapshot for ended run {run_id!r} is unavailable",
+            http_status=409,
+        )
+    assert snapshot is not None
+    selected = [peers[name] for name in peer_names] if peer_names is not None else list(peers.values())
+
+    sim_ns: int = snapshot.time.now_ns
+    time_epoch: int = snapshot.time.time_epoch
+    holding = False if run_state == "ended" else _time_is_holding(snapshot.time)
+
+    out_peers: dict[str, dict] = {}
+    for peer in selected:
+        proj = project_merged_snapshot_peer(
+            peer,
+            snapshot=snapshot,
+            run_state=run_state,
+        )
+        out_peers[peer.name] = {
+            "status": proj.status,
+            "connected": proj.connected,
+            "virtual_time": proj.virtual_time,
+            "step_ns": peer.step_ns,
+            "sample_period_ns": peer.sample_period_ns,
+            "sample_ms": None if proj.sample is None else proj.sample.time_ns // NS_PER_MS,
+            "sample_ns": None if proj.sample is None else proj.sample.time_ns,
+            "sample_seq": proj.sample.sequence if (proj.sample is not None and proj.sample.sequence >= 1) else None,
+            "values": proj.values,
+            "availability": proj.availability,
+        }
+
+    return {
+        "instance": instance,
+        "run_id": run_id,
+        "run_state": run_state,
+        "sim_ms": sim_ns // NS_PER_MS,
+        "sim_ns": sim_ns,
+        "time_epoch": time_epoch,
+        "holding": holding,
+        "reason": reason,
+        "peers": out_peers,
+    }

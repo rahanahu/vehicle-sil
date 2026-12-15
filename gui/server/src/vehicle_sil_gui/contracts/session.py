@@ -19,6 +19,7 @@ from .base import (
     OmitCanMaxBytes,
     OmitNonEmptyStr,
     OmitNonEmptyUtf8Str,
+    OmitNonNegInt,
     OmitOnly,
     OmitOptionalBool,
     OmitRecordAfterFailMs,
@@ -64,6 +65,9 @@ class VariableSpec(ContractModel):
 class VariablePeer(ContractModel):
     name: NonEmptyStr
     connected: StrictBool
+    virtual_time: StrictBool | None = None
+    step_ns: NonNegInt | None = None
+    sample_period_ns: NonNegInt | None = None
     variables: list[VariableSpec]
 
 
@@ -238,6 +242,8 @@ class LauncherStateSummary(OpenContractModel):
     seq: NonNegInt
     rev: CommandId
     allowed: dict[StrictStr, LauncherAllowedItem]
+    paused_at_ns: StrictInt | None = None
+    time_epoch: OmitNonNegInt = None
     handed_over: StrictBool = False
     scenario_over_at_ms: NonNegInt | None = None
 

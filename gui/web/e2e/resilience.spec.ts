@@ -118,7 +118,7 @@ test.describe('operational resilience with WS route before initial load', () => 
                   ...allowed,
                   start: {
                     ok: false,
-                    reason: 'already-running',
+                    reason: 'can-monitor-active',
                     message:
                       'an external CAN monitor is active: disconnect it before starting a simulation',
                   },

@@ -863,7 +863,7 @@ Assumptions and limits:
 | If the assumption does not hold | The launcher prints the warning `control-link-late-values`, and values may be missing even when `consistent` is true. |
 | "The values of a step" | The last sample read before that time. An Agent reads every `sample_period`, which can be longer than a step. |
 | Values of real-time peers (`virtual_time` false in `peers()`) | No guarantee. `consistent` and `settled` are decided without looking at them. |
-| Disconnected peers | Their stale last values are not returned as live values by `GetSnapshot` or `GetValues` (nor after a reconnect until a new sample arrives): `GetSnapshotReply.values` omits `snapshot` and sets `connected = false`, `GetValues` returns `has_values = false`, and Python `snapshot().values` leaves the peer out. Check `snapshot().peers[name].connected` or `c.peers()` to see whether a peer is connected. |
+| Disconnected peers | Their stale last values are not returned as live values by `GetSnapshot` or `GetValues` (nor after a reconnect until a new sample arrives): `GetSnapshotReply.values` omits `snapshot` and sets `connected = false`, `GetValues` returns `has_values = false`, and Python `snapshot().values` leaves the peer out. Check `snapshot().peers[name].connected` or `c.peers()` to see whether a peer is connected. After simulation end (`time.ended == true`), `GetSnapshot` reports `connected = true` and retains the final committed `snapshot` (and availability) only for peers that were connected when the run began ending and did not fault-disconnect; peers that disconnected mid-run or fault-disconnected keep `connected = false` with no `snapshot` or availability. |
 
 Which peers `values` contains:
 

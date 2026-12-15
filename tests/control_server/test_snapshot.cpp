@@ -791,8 +791,10 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
 
     FedPeer engine(server.hub(), "Engine", "e1");
     FedPeer body(server.hub(), "Body", "b1");
+    FedPeer mid_drop(server.hub(), "MidDrop", "m1");
     engine.sample(at(50ms), 99.5);
     body.sample(at(50ms), 42.25);
+    mid_drop.sample(at(10ms), 7.5);
 
     const auto authed_snapshot = [&](const std::vector<std::string>& peers, v1::GetSnapshotReply& out) {
         auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
@@ -809,17 +811,21 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
         return stub->GetSnapshot(&ctx, req, &out);
     };
 
-    // Participants disconnect as the simulation stops. While time.ended is still false, snapshots are omitted.
+    // MidDrop disconnects mid-run BEFORE mark_run_ending(); Engine and Body disconnect as the simulation stops.
+    server.hub().agent_disconnected(mid_drop.connection);
+    server.hub().mark_run_ending();
     server.hub().agent_disconnected(engine.connection);
     server.hub().agent_disconnected(body.connection);
     v1::GetSnapshotReply snap;
     CHECK(authed_snapshot({}, snap).ok());
-    CHECK_EQ(snap.values_size(), 2);
+    CHECK_EQ(snap.values_size(), 3);
     CHECK(!snap.values(0).connected() && !snap.values(0).has_snapshot());
     CHECK(!snap.values(1).connected() && !snap.values(1).has_snapshot());
+    CHECK(!snap.values(2).connected() && !snap.values(2).has_snapshot());
 
-    // Once the simulation is marked ended, GetSnapshot serves the final committed values of exited peers
-    // and wakes wait_for_final_snapshot() immediately instead of waiting for the full timeout.
+    // Once the simulation is marked ended, GetSnapshot serves the final committed values of peers
+    // connected at run end (connected=true) while keeping mid-run disconnected peers connected=false
+    // with no snapshot, and wakes wait_for_final_snapshot() immediately.
     time.set(at(50ms), false, /*ended=*/true, /*running=*/false, 10ms);
     std::atomic<bool> drain_finished{false};
     const auto drain_start = std::chrono::steady_clock::now();
@@ -836,16 +842,18 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
     CHECK(drain_elapsed < vehicle_sil::test::scaled_timeout(2000ms));
     CHECK(snap.time().ended());
     CHECK(!snap.consistent() && !snap.settled());
-    CHECK_EQ(snap.values_size(), 2);
-    CHECK(snap.values(0).peer() == "Body" && !snap.values(0).connected() && snap.values(0).has_snapshot());
+    CHECK_EQ(snap.values_size(), 3);
+    CHECK(snap.values(0).peer() == "Body" && snap.values(0).connected() && snap.values(0).has_snapshot());
     CHECK_EQ(snap.values(0).snapshot().values(0).d(), 42.25);
-    CHECK(snap.values(1).peer() == "Engine" && !snap.values(1).connected() && snap.values(1).has_snapshot());
+    CHECK(snap.values(1).peer() == "Engine" && snap.values(1).connected() && snap.values(1).has_snapshot());
     CHECK_EQ(snap.values(1).snapshot().values(0).d(), 99.5);
+    CHECK(snap.values(2).peer() == "MidDrop" && !snap.values(2).connected() && !snap.values(2).has_snapshot());
 
-    CHECK(authed_snapshot({"Engine"}, snap).ok());
-    CHECK_EQ(snap.values_size(), 1);
-    CHECK(snap.values(0).peer() == "Engine" && snap.values(0).has_snapshot());
+    CHECK(authed_snapshot({"Engine", "MidDrop"}, snap).ok());
+    CHECK_EQ(snap.values_size(), 2);
+    CHECK(snap.values(0).peer() == "Engine" && snap.values(0).connected() && snap.values(0).has_snapshot());
     CHECK_EQ(snap.values(0).snapshot().values(0).d(), 99.5);
+    CHECK(snap.values(1).peer() == "MidDrop" && !snap.values(1).connected() && !snap.values(1).has_snapshot());
 }
 
 TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_reads)
@@ -884,6 +892,7 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
     p1.sample(at(50ms), 11.0);
     p2.sample(at(50ms), 22.0);
     p3.sample(at(50ms), 33.0);
+    server.hub().mark_run_ending();
     server.hub().agent_disconnected(p1.connection);
     server.hub().agent_disconnected(p2.connection);
     server.hub().agent_disconnected(p3.connection);
@@ -1288,4 +1297,607 @@ TEST_CASE(control_server_snapshot_settled_never_returns_stale_availability_on_sp
         CHECK((*seen)[2] == std::pair(at(20ms), control::Availability::Active));
         CHECK((*seen)[3] == std::pair(at(30ms), control::Availability::Inactive));
     }
+}
+
+TEST_CASE(control_server_snapshot_distinguishes_mid_run_disconnect_from_normal_end_real_silkit)
+{
+    InProcessRegistry registry;
+    SimulationControllerOptions controlOptions;
+    controlOptions.registry_uri = registry.uri;
+    controlOptions.required_participants = {"Body", "SlowEcu"};
+    controlOptions.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(controlOptions);
+    const auto time = control_grpc::time_control_of(controller);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = time.get()});
+    control_silkit::HubTransport hub_link(server.hub(), controller.runtime());
+    struct ClearBeforeStop
+    {
+        SimulationController& c;
+        ~ClearBeforeStop() { c.set_before_stop({}); }
+    } const clear_before_stop{controller};
+    controller.set_before_stop([&] { server.hub().mark_run_ending(); });
+
+    double body_rpm = 0.0;
+    PeerOptions body_opts = coordinated("Body", registry.uri, 10ms);
+    body_opts.monitor = false;
+    Peer body(body_opts);
+    body.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    body.output("rpm", &body_rpm);
+    body.on_step([&](SimTime t) { body_rpm = 1000.0 + static_cast<double>(to_ns(t) / 1'000'000) * 50.0; });
+
+    double slow_rpm = 500.0;
+    PeerOptions slow_opts = coordinated("SlowEcu", registry.uri, 10ms);
+    slow_opts.monitor = false;
+    Peer slow(slow_opts);
+    slow.set_agent_options(control::AgentOptions{.sample_period = 10000ms});
+    slow.output("rpm", &slow_rpm);
+    slow.on_step([&](SimTime) {});
+
+    double mid_rpm = 1000.0;
+    PeerOptions mid_opts;
+    mid_opts.participant = "MidDrop";
+    mid_opts.registry_uri = registry.uri;
+    mid_opts.lifecycle = LifecycleMode::Autonomous;
+    mid_opts.virtual_time = std::nullopt;
+    mid_opts.monitor = false;
+    Peer mid(mid_opts);
+    mid.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    mid.output("rpm", &mid_rpm);
+    mid.on_step([&](SimTime) { mid_rpm = 1000.0; });
+
+    auto body_link = std::make_unique<control_silkit::AgentTransport>(body.agent(), body.runtime());
+    auto slow_link = std::make_unique<control_silkit::AgentTransport>(slow.agent(), slow.runtime());
+    auto mid_link = std::make_unique<control_silkit::AgentTransport>(mid.agent(), mid.runtime());
+
+    mid.start(vehicle_sil::test::scaled_timeout(20s));
+    start_together(controller, {&body, &slow});
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == SimTime{});
+
+    // Wait for all three peers to connect and publish their initial sample at t=0ms.
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"Body", "MidDrop", "SlowEcu"});
+            return vals.size() == 3 && vals[0].connected && vals[0].snapshot != nullptr
+                   && vals[1].connected && vals[1].snapshot != nullptr
+                   && vals[2].connected && vals[2].snapshot != nullptr;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+
+    // Step to 10ms, then MidDrop disconnects mid-run while Body and SlowEcu keep running.
+    time->step(10ms);
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == at(10ms));
+    mid.stop("mid-run exit");
+    mid_link.reset();
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"MidDrop"});
+            return vals.size() == 1 && !vals[0].connected;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+
+    // Advance to 20ms, then stop normally and let Body and SlowEcu disconnect cleanly.
+    time->step(10ms);
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == at(20ms));
+    const Client client(server);
+    v1::GetSnapshotReply pre_end;
+    CHECK(client.snapshot({"Body", "MidDrop", "SlowEcu"}, pre_end, 5000).ok());
+    CHECK(pre_end.consistent() && pre_end.settled());
+
+    controller.stop("done");
+    body.stop("done");
+    slow.stop("done");
+    body_link.reset();
+    slow_link.reset();
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"Body", "SlowEcu"});
+            return time->state().ended && vals.size() == 2 && !vals[0].connected && !vals[1].connected;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+
+    v1::GetSnapshotReply reply;
+    CHECK(client.snapshot({"Body", "MidDrop", "SlowEcu"}, reply).ok());
+    CHECK(reply.time().ended());
+    CHECK_EQ(reply.values_size(), 3);
+    // Body: connected at run end -> connected=true with final 20ms sample (2000 rpm).
+    CHECK(reply.values(0).peer() == "Body" && reply.values(0).connected() && reply.values(0).has_snapshot());
+    CHECK_EQ(reply.values(0).snapshot().time_ns(), ns(20ms));
+    CHECK_EQ(reply.values(0).snapshot().values(1).d(), 2000.0);
+    // MidDrop: disconnected mid-run -> connected=false, no stale sample.
+    CHECK(reply.values(1).peer() == "MidDrop" && !reply.values(1).connected() && !reply.values(1).has_snapshot());
+    // SlowEcu: connected at run end with old 0ms sample -> connected=true with 0ms sample (500 rpm).
+    CHECK(reply.values(2).peer() == "SlowEcu" && reply.values(2).connected() && reply.values(2).has_snapshot());
+    CHECK_EQ(reply.values(2).snapshot().time_ns(), ns(0ms));
+    CHECK_EQ(reply.values(2).snapshot().values(1).d(), 500.0);
+}
+
+TEST_CASE(control_server_snapshot_stop_at_fires_before_stop_hook_before_ecu_disconnect)
+{
+    InProcessRegistry registry;
+    SimulationControllerOptions controlOptions;
+    controlOptions.registry_uri = registry.uri;
+    controlOptions.required_participants = {"Body"};
+    controlOptions.stop_at = 30ms;
+    controlOptions.time_control = TimeControlOptions{.step = 10ms, .start_paused = false};
+    SimulationController controller(controlOptions);
+    const auto time = control_grpc::time_control_of(controller);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = time.get()});
+    control_silkit::HubTransport hub_link(server.hub(), controller.runtime());
+    struct ClearBeforeStop
+    {
+        SimulationController& c;
+        ~ClearBeforeStop() { c.set_before_stop({}); }
+    } const clear_before_stop{controller};
+    controller.set_before_stop([&] { server.hub().mark_run_ending(); });
+
+    double body_rpm = 0.0;
+    PeerOptions body_opts = coordinated("Body", registry.uri, 10ms);
+    body_opts.monitor = false;
+    Peer body(body_opts);
+    body.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    body.output("rpm", &body_rpm);
+    body.on_step([&](SimTime t) { body_rpm = 1000.0 + static_cast<double>(to_ns(t) / 1'000'000) * 10.0; });
+
+    auto body_link = std::make_unique<control_silkit::AgentTransport>(body.agent(), body.runtime());
+    start_together(controller, {&body});
+
+    CHECK(controller.wait_until_finished(vehicle_sil::test::scaled_timeout(20s)).has_value());
+    body.stop("done");
+    body_link.reset();
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"Body"});
+            return time->state().ended && vals.size() == 1 && !vals[0].connected;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+
+    const Client client(server);
+    v1::GetSnapshotReply reply;
+    CHECK(client.snapshot({"Body"}, reply).ok());
+    CHECK(reply.time().ended());
+    CHECK_EQ(reply.values_size(), 1);
+    CHECK(reply.values(0).peer() == "Body" && reply.values(0).connected() && reply.values(0).has_snapshot());
+    CHECK(reply.values(0).snapshot().time_ns() >= ns(20ms));
+}
+
+TEST_CASE(control_server_snapshot_ended_ignores_post_ending_reconnects_and_late_peers)
+{
+    SetTime time;
+    time.set(at(20ms), false, /*ended=*/false, /*running=*/true, 10ms);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time, .monitor_period = 0ms});
+
+    double val = 0.0;
+    control::Agent schema_agent;
+    schema_agent.output("rpm", &val, control::VariableOptions{.availability = control::Availability::Unknown});
+    schema_agent.complete_schema();
+    const auto schema = schema_agent.schema();
+
+    const auto connect_peer = [&](const std::string& name, const std::string& inc) {
+        control::PeerHello hello{name, inc, schema, 4};
+        hello.virtual_time = true;
+        hello.step = 10ms;
+        hello.sample_period = 10ms;
+        return server.hub().agent_connected(std::move(hello), std::make_shared<SilentLink>());
+    };
+
+    const auto body_c1 = connect_peer("Body", "b1");
+    const auto mid_c1 = connect_peer("MidDrop", "m1");
+    server.hub().agent_availability(body_c1, at(20ms), 1, {control::Availability::Active});
+    server.hub().agent_values(body_c1, control::Snapshot{at(20ms), 1, {control::Value{2000.0}}});
+    server.hub().agent_availability(mid_c1, at(10ms), 1, {control::Availability::Active});
+    server.hub().agent_values(mid_c1, control::Snapshot{at(10ms), 1, {control::Value{1000.0}}});
+
+    // MidDrop disconnects mid-run BEFORE mark_run_ending(); Body disconnects cleanly after.
+    server.hub().agent_disconnected(mid_c1);
+    server.hub().mark_run_ending();
+    server.hub().agent_ended(body_c1, "normal exit");
+    time.set(at(20ms), false, /*ended=*/true, /*running=*/false, 10ms);
+
+    const Client client(server);
+    const auto check_ended_contract = [&] {
+        v1::GetSnapshotReply all;
+        CHECK(client.snapshot({}, all).ok());
+        CHECK(all.time().ended());
+        CHECK_EQ(all.values_size(), 2);
+        CHECK(all.values(0).peer() == "Body");
+        CHECK(all.values(0).incarnation() == "b1");
+        CHECK(all.values(0).connected());
+        CHECK(all.values(0).has_snapshot());
+        CHECK_EQ(all.values(0).snapshot().time_ns(), ns(20ms));
+        CHECK_EQ(all.values(0).snapshot().values(0).d(), 2000.0);
+        CHECK_EQ(all.values(0).availability_size(), 1);
+        CHECK_EQ(all.values(0).availability(0), v1::AVAILABILITY_ACTIVE);
+
+        CHECK(all.values(1).peer() == "MidDrop");
+        CHECK(all.values(1).incarnation() == "m1");
+        CHECK(!all.values(1).connected());
+        CHECK(!all.values(1).has_snapshot());
+        CHECK_EQ(all.values(1).availability_size(), 0);
+
+        v1::GetSnapshotReply named;
+        CHECK(client.snapshot({"MidDrop", "Body"}, named).ok());
+        CHECK_EQ(named.values_size(), 2);
+        CHECK(named.values(0).peer() == "MidDrop" && named.values(0).incarnation() == "m1"
+              && !named.values(0).connected() && !named.values(0).has_snapshot()
+              && named.values(0).availability_size() == 0);
+        CHECK(named.values(1).peer() == "Body" && named.values(1).incarnation() == "b1"
+              && named.values(1).connected() && named.values(1).has_snapshot()
+              && named.values(1).snapshot().time_ns() == ns(20ms)
+              && named.values(1).snapshot().values(0).d() == 2000.0
+              && named.values(1).availability_size() == 1
+              && named.values(1).availability(0) == v1::AVAILABILITY_ACTIVE);
+    };
+
+    check_ended_contract();
+
+    // Post-ending reconnect of MidDrop (same incarnation): while connected (no sample & with sample) and after disconnect.
+    const auto mid_c2 = connect_peer("MidDrop", "m1");
+    check_ended_contract();
+    server.hub().agent_availability(mid_c2, at(30ms), 2, {control::Availability::Active});
+    server.hub().agent_values(mid_c2, control::Snapshot{at(30ms), 2, {control::Value{3333.0}}});
+    check_ended_contract();
+    server.hub().agent_disconnected(mid_c2);
+    check_ended_contract();
+
+    // Post-ending reconnect of MidDrop (new incarnation): while connected and after disconnect.
+    const auto mid_c3 = connect_peer("MidDrop", "m2");
+    check_ended_contract();
+    server.hub().agent_availability(mid_c3, at(40ms), 1, {control::Availability::Active});
+    server.hub().agent_values(mid_c3, control::Snapshot{at(40ms), 1, {control::Value{4444.0}}});
+    check_ended_contract();
+    server.hub().agent_disconnected(mid_c3);
+    check_ended_contract();
+
+    // Post-ending delayed/restarted Hello for cleanly ended Body (same and new incarnation).
+    const auto body_c2 = connect_peer("Body", "b2");
+    check_ended_contract();
+    server.hub().agent_availability(body_c2, at(50ms), 1, {control::Availability::Inactive});
+    server.hub().agent_values(body_c2, control::Snapshot{at(50ms), 1, {control::Value{9999.0}}});
+    check_ended_contract();
+    server.hub().agent_ended(body_c2, "post-end fault", /*clean=*/false);
+    check_ended_contract();
+
+    // Brand-new LatePeer connecting after mark_run_ending(): excluded from GetSnapshot({}) and disconnected when named.
+    const auto late_c1 = connect_peer("LatePeer", "l1");
+    server.hub().agent_availability(late_c1, at(60ms), 1, {control::Availability::Active});
+    server.hub().agent_values(late_c1, control::Snapshot{at(60ms), 1, {control::Value{7777.0}}});
+    check_ended_contract();
+    {
+        v1::GetSnapshotReply late_reply;
+        CHECK(client.snapshot({"LatePeer"}, late_reply).ok());
+        CHECK_EQ(late_reply.values_size(), 1);
+        CHECK(late_reply.values(0).peer() == "LatePeer");
+        CHECK(late_reply.values(0).incarnation().empty());
+        CHECK(!late_reply.values(0).connected());
+        CHECK(!late_reply.values(0).has_snapshot());
+        CHECK_EQ(late_reply.values(0).availability_size(), 0);
+    }
+    server.hub().agent_disconnected(late_c1);
+    check_ended_contract();
+}
+
+TEST_CASE(control_server_snapshot_real_silkit_blocks_post_ending_reconnect_and_restart)
+{
+    InProcessRegistry registry;
+    SimulationControllerOptions controlOptions;
+    controlOptions.registry_uri = registry.uri;
+    controlOptions.required_participants = {"Anchor"};
+    controlOptions.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(controlOptions);
+    const auto time = control_grpc::time_control_of(controller);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = time.get()});
+    control_silkit::HubTransport hub_link(server.hub(), controller.runtime());
+    struct ClearBeforeStop
+    {
+        SimulationController& c;
+        ~ClearBeforeStop() { c.set_before_stop({}); }
+    } const clear_before_stop{controller};
+    controller.set_before_stop([&] { server.hub().mark_run_ending(); });
+
+    double anchor_rpm = 0.0;
+    PeerOptions anchor_opts = coordinated("Anchor", registry.uri, 10ms);
+    anchor_opts.monitor = false;
+    auto anchor = std::make_unique<Peer>(anchor_opts);
+    anchor->set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    anchor->output("rpm", &anchor_rpm);
+    anchor->on_step([&](SimTime t) { anchor_rpm = static_cast<double>(to_ns(t) / 1'000'000); });
+
+    double body_rpm = 2000.0;
+    PeerOptions body_opts;
+    body_opts.participant = "Body";
+    body_opts.registry_uri = registry.uri;
+    body_opts.lifecycle = LifecycleMode::Autonomous;
+    body_opts.virtual_time = std::nullopt;
+    body_opts.max_idle = 1ms;
+    body_opts.name_in_use_wait = 30s;
+    body_opts.monitor = false;
+    auto body = std::make_unique<Peer>(body_opts);
+    body->set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    body->output("rpm", &body_rpm, control::VariableOptions{.availability = control::Availability::Unknown});
+    body->on_step([&](SimTime) {
+        body_rpm = 2000.0;
+        body->set_availability("rpm", control::Availability::Active);
+    });
+
+    double mid_rpm = 1000.0;
+    PeerOptions mid_opts;
+    mid_opts.participant = "MidDrop";
+    mid_opts.registry_uri = registry.uri;
+    mid_opts.lifecycle = LifecycleMode::Autonomous;
+    mid_opts.virtual_time = std::nullopt;
+    mid_opts.max_idle = 1ms;
+    mid_opts.name_in_use_wait = 30s;
+    mid_opts.monitor = false;
+    auto mid = std::make_unique<Peer>(mid_opts);
+    mid->set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    mid->output("rpm", &mid_rpm);
+    mid->on_step([&](SimTime) { mid_rpm = 1000.0; });
+
+    auto anchor_link = std::make_unique<control_silkit::AgentTransport>(anchor->agent(), anchor->runtime());
+    auto body_link = std::make_unique<control_silkit::AgentTransport>(body->agent(), body->runtime());
+    auto mid_link = std::make_unique<control_silkit::AgentTransport>(mid->agent(), mid->runtime());
+
+    body->start(vehicle_sil::test::scaled_timeout(20s));
+    mid->start(vehicle_sil::test::scaled_timeout(20s));
+    start_together(controller, {anchor.get()});
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == SimTime{});
+
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"Body", "MidDrop"});
+            return vals.size() == 2 && vals[0].connected && vals[0].snapshot != nullptr
+                   && vals[0].availability.size() == 2 && vals[0].availability[1] == control::Availability::Active
+                   && vals[1].connected && vals[1].snapshot != nullptr;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+
+    // Step to 10ms, then MidDrop disconnects mid-run and leaves the SIL Kit registry.
+    time->step(10ms);
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == at(10ms));
+    mid->stop("mid-run exit");
+    mid_link.reset();
+    mid.reset();
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"MidDrop"});
+            return vals.size() == 1 && !vals[0].connected;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+
+    // Advance to 20ms, stop normally, and let Anchor & Body disconnect cleanly while HubTransport stays alive.
+    time->step(10ms);
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == at(20ms));
+    controller.stop("done");
+    anchor->stop("done");
+    body->stop("done");
+    anchor_link.reset();
+    body_link.reset();
+    anchor.reset();
+    body.reset();
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"Anchor", "Body"});
+            return time->state().ended && vals.size() == 2 && !vals[0].connected && !vals[1].connected;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+
+    const Client client(server);
+    v1::GetSnapshotReply baseline;
+    CHECK(client.snapshot({"Body", "MidDrop"}, baseline).ok());
+    CHECK(baseline.time().ended());
+    CHECK_EQ(baseline.values_size(), 2);
+    CHECK(baseline.values(0).peer() == "Body" && baseline.values(0).connected() && baseline.values(0).has_snapshot());
+    const std::string body_incarnation = baseline.values(0).incarnation();
+    const std::int64_t body_final_time_ns = baseline.values(0).snapshot().time_ns();
+    CHECK(!body_incarnation.empty());
+    CHECK_EQ(baseline.values(0).snapshot().values(1).d(), 2000.0);
+    CHECK_EQ(baseline.values(0).availability_size(), 2);
+    CHECK_EQ(baseline.values(0).availability(1), v1::AVAILABILITY_ACTIVE);
+    CHECK(baseline.values(1).peer() == "MidDrop" && !baseline.values(1).connected() && !baseline.values(1).has_snapshot());
+
+    // Subscribe to hub updates after end so we also confirm HubTransport::on_hello blocks post-ending
+    // Hellos before they reach Hub or Watch.
+    auto watch_sub = server.hub().subscribe();
+    static_cast<void>(watch_sub->poll(0, 0ms)); // drain initial state
+
+    const auto check_post_end_snapshot = [&] {
+        v1::GetSnapshotReply reply;
+        CHECK(client.snapshot({"Body", "MidDrop"}, reply).ok());
+        CHECK(reply.time().ended());
+        CHECK_EQ(reply.values_size(), 2);
+        CHECK(reply.values(0).peer() == "Body");
+        CHECK(reply.values(0).incarnation() == body_incarnation);
+        CHECK(reply.values(0).connected());
+        CHECK(reply.values(0).has_snapshot());
+        CHECK_EQ(reply.values(0).snapshot().time_ns(), body_final_time_ns);
+        CHECK_EQ(reply.values(0).snapshot().values(1).d(), 2000.0);
+        CHECK_EQ(reply.values(0).availability_size(), 2);
+        CHECK_EQ(reply.values(0).availability(1), v1::AVAILABILITY_ACTIVE);
+
+        CHECK(reply.values(1).peer() == "MidDrop");
+        CHECK(!reply.values(1).connected());
+        CHECK(!reply.values(1).has_snapshot());
+        CHECK_EQ(reply.values(1).availability_size(), 0);
+    };
+
+    // Real SIL Kit post-ending reconnect 1: Autonomous MidDrop restarts with a new AgentTransport
+    // while HubTransport (on controller.runtime()) is still alive after controller.stop().
+    {
+        double mid2_rpm = 3333.0;
+        std::atomic<int> mid2_steps{0};
+        Peer mid2(mid_opts);
+        mid2.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+        mid2.output("rpm", &mid2_rpm);
+        mid2.on_step([&](SimTime) {
+            mid2_rpm = 3333.0;
+            ++mid2_steps;
+        });
+        auto mid2_link = std::make_unique<control_silkit::AgentTransport>(mid2.agent(), mid2.runtime());
+        mid2.start(vehicle_sil::test::scaled_timeout(20s));
+        CHECK(vehicle_sil::unit::eventually(
+            [&] { return mid2_steps.load() >= 5; }, vehicle_sil::test::scaled_timeout(10s)));
+        check_post_end_snapshot();
+        mid2.stop("post-end exit");
+        mid2_link.reset();
+    }
+    check_post_end_snapshot();
+
+    // Real SIL Kit post-ending join 2: brand-new LatePeer joins while HubTransport is still alive.
+    {
+        double late_rpm = 7777.0;
+        std::atomic<int> late_steps{0};
+        PeerOptions late_opts = mid_opts;
+        late_opts.participant = "LatePeer";
+        Peer late(late_opts);
+        late.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+        late.output("rpm", &late_rpm);
+        late.on_step([&](SimTime) {
+            late_rpm = 7777.0;
+            ++late_steps;
+        });
+        auto late_link = std::make_unique<control_silkit::AgentTransport>(late.agent(), late.runtime());
+        late.start(vehicle_sil::test::scaled_timeout(20s));
+        CHECK(vehicle_sil::unit::eventually(
+            [&] { return late_steps.load() >= 5; }, vehicle_sil::test::scaled_timeout(10s)));
+        check_post_end_snapshot();
+        v1::GetSnapshotReply all_reply;
+        CHECK(client.snapshot({}, all_reply).ok());
+        for (int i = 0; i < all_reply.values_size(); ++i)
+        {
+            CHECK(all_reply.values(i).peer() != "LatePeer");
+        }
+        late.stop("post-end exit");
+        late_link.reset();
+    }
+    check_post_end_snapshot();
+
+    // HubTransport::on_hello blocked post-ending Hellos from reaching Hub / Watch.
+    for (const auto& update : watch_sub->poll(0, 0ms))
+    {
+        if (const auto* peer_upd = std::get_if<control::PeerUpdate>(&update))
+        {
+            CHECK(!peer_upd->peer.connected);
+        }
+    }
+}
+
+TEST_CASE(control_server_snapshot_real_silkit_blocks_same_name_body_restart_after_run_ending)
+{
+    // Dedicated Autonomous hub runtime stays connected across Body's clean exit so SIL Kit's
+    // registry/VAsio layer cleanly evicts the first Body participant and lets a restarted Body
+    // with the same participant name connect and send a real SIL Kit Hello after mark_run_ending().
+    InProcessRegistry registry;
+    ParticipantRuntimeOptions hub_rt_opts;
+    hub_rt_opts.participant_name = "ControlHub";
+    hub_rt_opts.registry_uri = registry.uri;
+    hub_rt_opts.lifecycle_mode = LifecycleMode::Autonomous;
+    ParticipantRuntime hub_runtime(hub_rt_opts);
+
+    SetTime time;
+    time.set(at(20ms), /*paused=*/false, /*ended=*/false, /*running=*/true, 10ms);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time, .monitor_period = 0ms});
+    control_silkit::HubTransport hub_link(server.hub(), hub_runtime);
+    hub_runtime.start(vehicle_sil::test::scaled_timeout(20s));
+
+    double body_rpm = 2000.0;
+    PeerOptions body_opts;
+    body_opts.participant = "Body";
+    body_opts.registry_uri = registry.uri;
+    body_opts.lifecycle = LifecycleMode::Autonomous;
+    body_opts.virtual_time = std::nullopt;
+    body_opts.max_idle = 1ms;
+    body_opts.name_in_use_wait = 30s;
+    body_opts.monitor = false;
+    auto body = std::make_unique<Peer>(body_opts);
+    body->set_agent_options(control::AgentOptions{.sample_period = 10ms});
+    body->output("rpm", &body_rpm, control::VariableOptions{.availability = control::Availability::Unknown});
+    body->on_step([&](SimTime) {
+        body_rpm = 2000.0;
+        body->set_availability("rpm", control::Availability::Active);
+    });
+    auto body_link = std::make_unique<control_silkit::AgentTransport>(body->agent(), body->runtime());
+    body->start(vehicle_sil::test::scaled_timeout(20s));
+
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"Body"});
+            return vals.size() == 1 && vals[0].connected && vals[0].snapshot != nullptr
+                   && vals[0].availability.size() == 2 && vals[0].availability[1] == control::Availability::Active;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+
+    // Run begins ending while Body is connected, then Body exits cleanly.
+    server.hub().mark_run_ending();
+    body->stop("done");
+    body_link.reset();
+    body.reset();
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto vals = server.hub().latest_of({"Body"});
+            return vals.size() == 1 && !vals[0].connected;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+    time.set(at(20ms), /*paused=*/false, /*ended=*/true, /*running=*/false, 10ms);
+
+    const Client client(server);
+    v1::GetSnapshotReply baseline;
+    CHECK(client.snapshot({"Body"}, baseline).ok());
+    CHECK(baseline.time().ended());
+    CHECK_EQ(baseline.values_size(), 1);
+    CHECK(baseline.values(0).connected() && baseline.values(0).has_snapshot());
+    const std::string body_incarnation = baseline.values(0).incarnation();
+    const std::int64_t body_final_time_ns = baseline.values(0).snapshot().time_ns();
+    CHECK(!body_incarnation.empty());
+    CHECK_EQ(baseline.values(0).snapshot().values(1).d(), 2000.0);
+    CHECK_EQ(baseline.values(0).availability_size(), 2);
+    CHECK_EQ(baseline.values(0).availability(1), v1::AVAILABILITY_ACTIVE);
+
+    auto watch_sub = server.hub().subscribe();
+    static_cast<void>(watch_sub->poll(0, 0ms));
+    const std::uint64_t hellos_before = hub_link.stats().hellos;
+
+    const auto check_body_intact = [&] {
+        v1::GetSnapshotReply reply;
+        CHECK(client.snapshot({"Body"}, reply).ok());
+        CHECK(reply.time().ended());
+        CHECK_EQ(reply.values_size(), 1);
+        CHECK(reply.values(0).peer() == "Body");
+        CHECK(reply.values(0).incarnation() == body_incarnation);
+        CHECK(reply.values(0).connected());
+        CHECK(reply.values(0).has_snapshot());
+        CHECK_EQ(reply.values(0).snapshot().time_ns(), body_final_time_ns);
+        CHECK_EQ(reply.values(0).snapshot().values(1).d(), 2000.0);
+        CHECK_EQ(reply.values(0).availability_size(), 2);
+        CHECK_EQ(reply.values(0).availability(1), v1::AVAILABILITY_ACTIVE);
+    };
+
+    // Restarted Body joins with the same participant name and a new AgentTransport after mark_run_ending().
+    {
+        double body2_rpm = 9999.0;
+        std::atomic<int> body2_steps{0};
+        Peer body2(body_opts);
+        body2.set_agent_options(control::AgentOptions{.sample_period = 10ms});
+        body2.output("rpm", &body2_rpm, control::VariableOptions{.availability = control::Availability::Inactive});
+        body2.on_step([&](SimTime) {
+            body2_rpm = 9999.0;
+            ++body2_steps;
+        });
+        auto body2_link = std::make_unique<control_silkit::AgentTransport>(body2.agent(), body2.runtime());
+        body2.start(vehicle_sil::test::scaled_timeout(20s));
+        CHECK(vehicle_sil::unit::eventually(
+            [&] { return body2_steps.load() >= 5; }, vehicle_sil::test::scaled_timeout(10s)));
+        check_body_intact();
+        body2.stop("post-end exit");
+        body2_link.reset();
+    }
+    check_body_intact();
+    CHECK_EQ(hub_link.stats().hellos, hellos_before);
+    for (const auto& update : watch_sub->poll(0, 0ms))
+    {
+        if (const auto* peer_upd = std::get_if<control::PeerUpdate>(&update))
+        {
+            CHECK(!peer_upd->peer.connected);
+        }
+    }
+    hub_runtime.stop("done");
 }

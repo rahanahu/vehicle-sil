@@ -96,7 +96,7 @@ def allowed_start(facts: Facts, running: bool) -> dict:
         return _answer("starting", "a run is starting: wait until it has started, "
                                    "then stop it before starting another")
     if facts.can_monitor_active:
-        return _answer("already-running", "an external CAN monitor is active: disconnect it before starting a simulation")
+        return _answer("can-monitor-active", "an external CAN monitor is active: disconnect it before starting a simulation")
     if not facts.launcher_usable:
         return _answer("launcher-unusable", facts.launcher_message or "the launcher is not usable")
     return _answer()

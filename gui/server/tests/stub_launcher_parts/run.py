@@ -93,6 +93,7 @@ class _RunContext:
     paused: bool
     holding: bool
     state_rev: int = 1
+    time_epoch: int = 0
     sim_ms: int = 0
     stop_reqs: int = 0
     paused_ms_total: int = 0
@@ -154,9 +155,12 @@ class _RunContext:
             )
 
     def emit_accepted_command(self, command: str, cmd_id: object, **extra) -> None:
+        if command != "speed":
+            self.time_epoch += 1
         emit(self.next_ev(
             "command", run=self.run_id, command=command, source="stdin",
-            accepted=True, message=None, reason=None, id=cmd_id, **extra,
+            accepted=True, message=None, reason=None, id=cmd_id,
+            time_epoch=self.time_epoch, **extra,
         ))
 
     def emit_state(self, phase_name: str) -> None:
@@ -175,11 +179,14 @@ class _RunContext:
             if self.has_outside_eth and phase_name in ("starting", "waiting", "running", "stopping")
             else []
         )
+        paused_at_ms = (0 if self.holding else self.sim_ms) if (self.paused and phase_name in ("waiting", "running")) else None
         emit(self.next_ev(
             "state", run=self.run_id, rev=self.state_rev, phase=phase_name,
             paused=self.paused if phase_name in ("waiting", "running") else False,
-            paused_at_ms=(0 if self.holding else self.sim_ms) if (self.paused and phase_name in ("waiting", "running")) else None,
+            paused_at_ms=paused_at_ms,
+            paused_at_ns=None if paused_at_ms is None else paused_at_ms * 1_000_000,
             holding=self.holding if phase_name == "waiting" else False,
+            time_epoch=self.time_epoch,
             speed=self.speed,
             pacing="not-paced" if self.speed == "max" else "on-time",
             stop={"requests": self.stop_reqs, "by": "stop command" if self.stop_reqs else None},
@@ -204,7 +211,7 @@ class _RunContext:
             self.ctrl_server.step(0)
         if target_ms > 0 and self.ctrl_server.last_step_ms != target_ms:
             self.ctrl_server.step(target_ms)
-        self.ctrl_server.set_time(target_ms, is_paused)
+        self.ctrl_server.set_time(target_ms, is_paused, time_epoch=self.time_epoch)
 
     def write_manual_timeline(self, recorded_to_ms: int | None) -> bool:
         return write_manual_timeline(
@@ -370,7 +377,7 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
         emit(ctx.next_ev("log", run=ctx.run_id, source="vehicle_sil_launch",
                          line="standing still before the first step (start-paused)"))
         if ctx.ctrl_server is not None:
-            ctx.ctrl_server.set_time(0, True)
+            ctx.ctrl_server.set_time(0, True, time_epoch=ctx.time_epoch)
     ctx.emit_state("waiting")
 
     while has_manual_wait or ctx.holding:
@@ -397,7 +404,7 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
             ctx.emit_state("ended")
             ctx.sleepers.cleanup()
             if ctx.ctrl_server is not None:
-                ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True)
+                ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True, time_epoch=ctx.time_epoch)
                 ctx.ctrl_server.stop()
             wrote_manual_tl = ctx.write_manual_timeline(None if has_manual_wait else ctx.sim_ms)
             res_hold: dict = {
@@ -415,6 +422,8 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
             return True, (0 if ctx.once else None)
         if ctx.holding and cname == "pause":
             ctx.emit_accepted_command("pause", cmd.get("id"), at_ms=0)
+            if ctx.ctrl_server is not None:
+                ctx.ctrl_server.set_time(0, True, time_epoch=ctx.time_epoch)
         elif ctx.holding and cname == "speed":
             ctx.speed = cmd.get("value", ctx.speed)
             ctx.emit_accepted_command("speed", cmd.get("id"))
@@ -718,6 +727,7 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
     emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s3, status="passed", start_ms=1000, at_ms=1000, end_ms=1000, code=None, message=None))
     ctx.sim_ms = 1000
     if ctx.req_dict.get("after_scenario") == "pause":
+        ctx.time_epoch += 1
         ctx.handed_over = True
         ctx.scenario_over_at_ms = ctx.sim_ms
         ctx.paused = True
@@ -763,7 +773,7 @@ def _finish_stopped_run(ctx: _RunContext) -> int | None:
     ctx.emit_state("ended")
     ctx.sleepers.cleanup()
     if ctx.ctrl_server is not None:
-        ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True)
+        ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True, time_epoch=ctx.time_epoch)
         ctx.ctrl_server.stop()
     res_stop: dict = {
         "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
@@ -841,7 +851,7 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
     ctx.emit_state("ended")
     ctx.sleepers.cleanup()
     if ctx.ctrl_server is not None:
-        ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True)
+        ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True, time_epoch=ctx.time_epoch)
         ctx.ctrl_server.stop()
     res_obj: dict = {
         "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
@@ -1101,31 +1111,33 @@ def execute_run(
         elif cname == "pause":
             if ctx.paused:
                 emit(next_ev("command", run=run_id, command="pause", source="stdin", accepted=False,
-                             reason="already-paused", id=cmd.get("id"), message="the simulation is already paused"))
+                             reason="already-paused", id=cmd.get("id"), time_epoch=ctx.time_epoch,
+                             message="the simulation is already paused"))
             else:
                 ctx.paused = True
                 ctx.paused_ms_total += 50
                 ctx.emit_accepted_command("pause", cmd.get("id"), at_ms=ctx.sim_ms)
                 if ctx.ctrl_server is not None:
-                    ctx.ctrl_server.set_time(ctx.sim_ms, True)
+                    ctx.ctrl_server.set_time(ctx.sim_ms, True, time_epoch=ctx.time_epoch)
                 emit(next_ev("time", run=run_id, sim_ms=ctx.sim_ms, actual_speed=None,
                              late_steps=0, max_late_ms=0, slipped_ms=0, late_ms=0))
                 ctx.emit_state("running")
         elif cname == "resume":
             if not ctx.paused:
                 emit(next_ev("command", run=run_id, command="resume", source="stdin", accepted=False,
-                             reason="not-paused", id=cmd.get("id"), message="the simulation is not paused"))
+                             reason="not-paused", id=cmd.get("id"), time_epoch=ctx.time_epoch,
+                             message="the simulation is not paused"))
             else:
                 ctx.paused = False
                 ctx.paused_ms_total += 50
                 ctx.emit_accepted_command("resume", cmd.get("id"))
                 if ctx.ctrl_server is not None:
-                    ctx.ctrl_server.set_time(ctx.sim_ms, False)
+                    ctx.ctrl_server.set_time(ctx.sim_ms, False, time_epoch=ctx.time_epoch)
                 ctx.emit_state("running")
         elif cname == "step":
             if not ctx.paused:
                 emit(next_ev("command", run=run_id, command="step", source="stdin", accepted=False,
-                             reason="not-paused", id=cmd.get("id"),
+                             reason="not-paused", id=cmd.get("id"), time_epoch=ctx.time_epoch,
                              message="step works while the simulation is paused: pause it first"))
             else:
                 raw_ms = int(cmd.get("ms", ctx.time_step_ms))

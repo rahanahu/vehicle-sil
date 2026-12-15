@@ -536,6 +536,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 | `busy` | クライアント | `save` 以外すべて | このページから送った同じ操作の応答がまだ返っていない。 |
 | `starting` | GUI サーバー / クライアント | `start`、`stop`、`force_stop` | 開始処理が進行中で、実行を識別または重複開始できない。 |
 | `already-running` | GUI サーバー / クライアント | `start` | すでに実行が動いている。停止して終了を待ってから次を開始する。 |
+| `can-monitor-active` | GUI サーバー | `start` | スタンドアロン外部 CAN モニターが稼働中。シミュレーションを開始する前に切断する。 |
 | `launcher-unusable` | GUI サーバー | `start` | 指定された `vehicle_sil_launch` がプローブまたは版・機能検査に失敗した。 |
 | `shutting-down` | GUI サーバー | `start`、`stop`、`force_stop`、`save` | GUI サーバーが終了処理中のため新しい操作を受け付けない。 |
 | `not-running` | GUI サーバー / クライアント / ランチャー | `stop`、`force_stop`、`pause`、`resume`、`step`、`run_until`、`speed` | 実行中のシミュレーションがない（またはすでに終了した）。 |

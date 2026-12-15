@@ -92,6 +92,7 @@ Every `api/` request has these conditions:
 | `POST api/time` `{command, ms, at_ms, value, id, run_id, instance}` | `{run_id, command}` (the command sent to the launcher, with its `id` if given) | `time.json` |
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | `{run_id, operation}` once every target ECU has queued or settled the operation (final outcome arrives as `operation` over WebSocket) | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}` (`session` is `null` if none; `allowed` as in "What the server accepts (`allowed`)" below; `timelines` is the list of retained `RetainedTimelineSummary` entries, oldest first) | `session-*.json` |
+| `GET api/runs/<run_id>/snapshot` (optional `?instance=<id>&peer=<name>`) | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: authoritative variable snapshot for a paused active run (`409 not-paused` while running, `409 snapshot-inconsistent` on mid-read time/epoch/schema transition, `502 snapshot-failed` / `504 snapshot-timeout` on Control Server RPC or availability projection failure) or frozen final snapshot of the most recently ended run (zero gRPC calls; `409 snapshot-unavailable` when no complete final snapshot was captured) | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: prepares a persistent launcher when eligible (`runtime` updates arrive over WebSocket) | — |
 | `GET api/dashboard?file=<configuration file>` | The dashboard file next to the configuration file: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | The scenarios in `scenarios` next to the configuration file (or `paths.scenarios` in `vehicle-sil.yaml`): `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -275,10 +276,14 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 404 | `not-found` | No such API or screen file |
 | 404 | `no-timeline` | `api/timeline/<run_id>`: the server has no timeline file of that run (see "Timeline of a scenario run (`api/timeline`)") |
 | 405 | `method-not-allowed` | A method other than `GET` on a screen file |
-| 409 | `already-running` | `api/run`: a run or standalone external CAN monitor is active; `POST api/can-monitor`: a simulation run or standalone external CAN monitor is already active |
+| 409 | `already-running` | `api/run`, `api/prepare`: a simulation run is active; `POST api/can-monitor`: a simulation run or standalone external CAN monitor is already active |
+| 409 | `can-monitor-active` | `api/run`, `api/prepare`: a standalone external CAN monitor is active; disconnect it before starting or preparing a simulation |
 | 409 | `starting` | `api/run`: another `api/run` is starting a run (the launcher has not been registered yet) |
 | 422 | `check-failed` | `api/run`: the check of what the run is made of did not pass, so no run was started (`detail` holds `{result, findings}`; "Check and start" above). Example: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`, `api/write`: no run is running |
+| 409 | `not-paused` | `GET api/runs/<run_id>/snapshot`: the target active run is currently running; pause it before reading an authoritative snapshot |
+| 409 | `snapshot-inconsistent` | `GET api/runs/<run_id>/snapshot`: simulation time, epoch, run state, or peer schema/incarnation changed while reading the snapshot; retry at a stable pause point |
+| 409 | `snapshot-unavailable` | `GET api/runs/<run_id>/snapshot`: the run has ended and no complete final snapshot could be frozen before close (zero gRPC calls are issued after run end) |
 | 409 | `launcher-unsupported` | Reserved in the error code schema for launcher capability mismatches (same-version launchers support all standard `api/check` and `api/run` options) |
 | 409 | `scenario-running` | `api/write`: the running run is running a scenario before handover (not written, so that the scenario result does not change). Example: `error-scenario-running.json` |
 | 409 | `session-changed` | `api/stop-session`, `api/time`, and `api/write`: the server `instance` or current `run_id` does not match the targeted run. No operation was sent. Example: `error-session-changed.json` |
@@ -300,6 +305,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 502 | `launcher-start` | The launcher cannot be started |
 | 502 | `launcher-output` | `check --json` did not write a check result, or `connections --json` no list |
 | 502 | `write-failed` | `api/write`: the write did not reach the Control Server, or the connection broke before every target ECU queued it (once an operation number was assigned, `detail` holds `{operation, state: "sent"}`) |
+| 502 | `snapshot-failed` | `GET api/runs/<run_id>/snapshot`: the Control Server could not serve the authoritative snapshot read (unavailable, refused, or single-peer payload too large), or declared variable availability could not be projected |
 | 503 | `launcher-unusable` | The launcher cannot be used (the reason is in `launcher.problems` of `api/app`) |
 | 503 | `check-busy` | Too many checks (and lists of `api/connections`, and saves) waiting, or waiting too long |
 | 503 | `write-busy` | `api/write`: 32 writes are already in flight, or an earlier write held submission for longer than `limits.write_timeout_s`, so this write was not sent |
@@ -309,6 +315,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 500 | `request-file` | The temporary file that carries the request to the launcher could not be made (no space, or a temporary directory that cannot be written: set `TMPDIR`) |
 | 504 | `check-timeout` | The check (or the list of `api/connections`) did not finish within the time limit (it was stopped) |
 | 504 | `write-timeout` | `api/write`: the Control Server or target ECUs did not queue the write within `limits.write_timeout_s` (once an operation number was assigned, `detail` holds `{operation, state: "sent"}`). It may still take effect (do not resend) |
+| 504 | `snapshot-timeout` | `GET api/runs/<run_id>/snapshot`: the Control Server did not answer the snapshot read within `limits.read_timeout_s` |
 
 - `api/check` and `api/run` take the same fields: `file`, `$schema`, `vehicle_sil_run_request`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `variant`, `params`, `disable`, `enable`, `manual`, `strict`, `connect`, `time_policy`, `speed`, `start_paused`, `stop_at_ms` and `late_tolerance_ms`. With `text`, `api/check` takes only `file`, `$schema`, `vehicle_sil_run_request`, `variant`, `strict` and `text`. `api/describe` takes `file` and `variant`. `POST api/config` takes `file`, `text` and `stamp` (`stamp` is required, and may be `null`). `POST api/scenario` takes `file`, `text` and optional `overwrite`. `api/connections` takes `file` and `network`. Any other field (a misspelled one, or a key of the launcher's side) and any `null` give 400 `invalid-field`, and the message names every unknown field and the fields the request takes, so that a field is never ignored without notice.
 - Fields covered by `invalid-field`: `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `after_scenario` (also `"pause"` without `scenario` or together with `stop_at_ms`), `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `variant`, `params`, `enable`, `strict`, `connect`, `time_policy`, `network`, `force`, `disable`, `manual` (also the same name twice), `command`, `ms`, `at_ms`, `value`, `id`, `run_id` and `instance` of `api/stop-session`, `api/time`, and `api/write`, `writes`, `at_ms` and `late` of `api/write`, and values that do not fit the variable's type or range. For a variable value, `detail` holds `{peer, name}`.
@@ -377,7 +384,7 @@ After authentication, a screen can send variable `watch` and `unwatch` messages 
 | `dropped` | `{run_id, reason, log, at_least, events}`. Counts of what was not sent to this screen (outside `stream_seq`) | `ws-dropped.json`, `ws-slow-client.json` |
 | `resync` | `{reason, message}`. The screen receives too slowly, and even notifications that must not be dropped overflowed. Right after this, the server sends everything again from `hello` | `ws-resync.json` |
 | `variables` | `{stream_seq, run_id, variables}`. The state or list of that run's variable feature (same shape as `variables` in the summary) | `ws-variables.json`, `ws-variables-failed.json` |
-| `values` | `{watch_id, run_id, sim_ms, paused, peers}`. The last values of the watched variables ("ECU variables" below; outside `stream_seq`) | `ws-variables.json` |
+| `values` | `{watch_id, run_id, sim_ms, sim_ns, time_epoch, paused, holding?, peers}`. The last values of the watched variables ("ECU variables" below; outside `stream_seq`) | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`. The result of a write changed ("ECU variables" below). Sent to every connection, never dropped | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`. Whether the ECUs use their variables changed ("ECU variables" below). Sent to every connection | `ws-availability.json` ("Availability" below) |
 | `can_status` | `{stream_seq, run_id, can, monitor?}`. Live CAN trace state or network list changed ("Live CAN trace" below; optional `monitor` carries `CanMonitorMeta` for a standalone external CAN monitor). Sent to every connection | `ws-can.json` |
@@ -501,13 +508,14 @@ If the launcher exits without writing `result`, the summary has `launcher.runnin
 
 ## What the server accepts (`allowed`)
 
-`allowed` is `{start, stop, force, save}`. Each of the four is `{ok, reason, message}`, and `save` also has `caution`: `ok` says whether the server would take the request now, `reason` is a code (`null` when `ok`), and `message` is one English sentence for a person (`null` when `ok`). As with error `code` in "Versioning and compatibility", `message` wording is not stable and may change; programs branch on `reason` (and `caution.code`). It is in `session` (the summary), in the `allowed` message, and, so that it is also there when there is no run, at the top of `hello` and of the answer of `api/session`. A screen can enable a button from `ok` and show `message`, without a table of its own. `api/run` that is sent anyway answers with the same code as the error of `start` (409 `already-running` and `starting`, 503 `shutting-down` and `launcher-unusable`). `api/stop-session` answers 200 `{instance, run_id}` or 409 `session-changed`. `POST api/config` sent anyway answers 403 `save-disabled` or 503 `shutting-down`.
+`allowed` is `{start, stop, force, save}`. Each of the four is `{ok, reason, message}`, and `save` also has `caution`: `ok` says whether the server would take the request now, `reason` is a code (`null` when `ok`), and `message` is one English sentence for a person (`null` when `ok`). As with error `code` in "Versioning and compatibility", `message` wording is not stable and may change; programs branch on `reason` (and `caution.code`). It is in `session` (the summary), in the `allowed` message, and, so that it is also there when there is no run, at the top of `hello` and of the answer of `api/session`. A screen can enable a button from `ok` and show `message`, without a table of its own. `api/run` that is sent anyway answers with the same code as the error of `start` (409 `already-running`, `starting`, and `can-monitor-active`, 503 `shutting-down` and `launcher-unusable`). `api/stop-session` answers 200 `{instance, run_id}` or 409 `session-changed`. `POST api/config` sent anyway answers 403 `save-disabled` or 503 `shutting-down`.
 
 | Field | `reason` | When |
 |---|---|---|
 | `start` | `shutting-down` | The server is ending |
 | | `already-running` | A run is running (its output is not yet read to the end), including the run that has just been registered while its `api/run` has not answered |
 | | `starting` | A run is starting (`api/run` has not answered) and no run is running |
+| | `can-monitor-active` | A standalone external CAN monitor is active; disconnect it before preparing or starting a managed simulation run |
 | | `launcher-unusable` | The launcher that was found cannot be used (`launcher.problems` of `api/app`). It is as the last probe found it |
 | `stop` | `shutting-down` | The server is ending, and stops the run itself |
 | | `starting` | A run is starting (`api/run` has not answered); `api/stop-session` rejects requests with `409 session-changed` until the new run is identified |
@@ -607,7 +615,7 @@ After authentication, a screen sends:
 - When the connection drops, all its watches are gone (send them again after reconnecting).
 - A watch continues across runs. Nothing arrives while there is no run, while the variable state is neither `ready` nor `ended`, or for variables the current run does not have (only for those). Naming a variable the current run does not have is not an error (you can watch before the run).
 
-The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "values": {"<name>": <value>}}}}`.
+The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "sim_ns", "time_epoch", "paused", "holding"?, "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}`.
 
 **When values arrive**
 
@@ -632,9 +640,9 @@ The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "
 | `true` | Paused at `sim_ms` | The values at that time. A screen can show them as "the values at the paused time" | The paused time |
 | `false` | Running, ended, or advanced during the read | The last values | The virtual time read together with the values |
 
-- When `true`, the values of every step that started before `sim_ms` are included, and no value of a step after `sim_ms` is.
-- When `false`, the values are not older than `sim_ms` (they may be newer). If nothing has been read yet, `sim_ms` is the last virtual time the server knows (`null` if unknown).
-- While paused before the first step (`start_paused`), `sim_ms` is 0, `paused` is `true`, `holding` is `true` (omitted once the simulation has started running or when not paused), and `peers` is empty.
+- When `true`, the values of every step that started before `sim_ns` (`sim_ms`) are included, no value of a step after `sim_ns` is, and every watched participant shares the exact same `(sim_ns, time_epoch, holding)` read point.
+- When `false`, if every watched participant has been read at the same `(sim_ns, time_epoch, holding)`, those fields reflect that read (values are not older than `sim_ns`). If no read has completed for any watched participant, or watched participants were read at different `(sim_ns, time_epoch, holding)` points, the frame is unconfirmed: `sim_ms`, `sim_ns`, and `time_epoch` are `null`, `paused` is `false`, and `holding` is omitted (the server never backfills session time onto unread or mixed frames).
+- While paused before the first step (`start_paused`), `sim_ms` is 0, `sim_ns` is 0, `time_epoch` is the read epoch, `paused` is `true`, `holding` is `true` (omitted once the simulation has started running or when not paused), and `peers` is empty.
 
 Whether the values of a step that starts exactly at `sim_ms` are included is not defined (they may arrive later while paused). If they arrive, another notification comes with the same `sim_ms`, `paused` `true`, and different values. While paused, the server reads again at the longer of the watch's `period_ms` and about 0.25 seconds. For a watch with a long period, this comes correspondingly later. The per-participant `sample_ms` tells whether they are included.
 
@@ -799,7 +807,7 @@ When the launcher advertises the `can-monitor` feature, clients can attach a pas
 | `POST api/can-monitor/stop` | `{}` (optional / empty body allowed) | `{instance, monitor}` (`CanMonitorSummary \| null`) |
 
 - **Request validation (`POST api/can-monitor`)**: `registry_uri` accepts a loopback `silkit://<loopback-host>:<port>` URI (`1`–`65535`) or a loopback shorthand (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, or `:<port>`, normalized to `silkit://127.0.0.1:<port>`, `silkit://localhost:<port>`, or `silkit://[::1]:<port>`), and rejects `0.0.0.0`, `[::]`, non-loopback hosts, other schemes, userinfo, paths, queries, fragments, and control characters; `networks` must contain `1`–`32` unique non-empty strings without control characters; optional `participant_name` (omit-only, non-empty string without control characters). Invalid values or unknown fields return `400 invalid-field`.
-- **Mutual exclusion (`409 already-running`)**: `POST api/can-monitor` returns `409 already-running` if a simulation run or another standalone external monitor is already active. Conversely, `POST api/run` returns `409 already-running` (and `allowed.start` has `ok: false`, `reason: "already-running"`) while an external monitor is active.
+- **Mutual exclusion (`409 already-running` / `409 can-monitor-active`)**: `POST api/can-monitor` returns `409 already-running` if a simulation run or another standalone external monitor is already active. Conversely, `POST api/run` and `POST api/prepare` return `409 can-monitor-active` (and `allowed.start` has `ok: false`, `reason: "can-monitor-active"`) while an external monitor is active.
 - **Feature gate (`400 unsupported`)**: `POST api/can-monitor` returns `400 unsupported` when the configured launcher does not advertise `"can-monitor"` in `version --json`.
 - **Summary and WebSocket notifications**: `CanMonitorMeta` is `{id, registry_uri, networks, participant_name, state, error}` (`id`: `"can-monitor-<n>"`, `state`: `"connecting" | "recording" | "ended" | "failed"`, `error`: string or `null`), and `CanMonitorSummary` adds `can` (`CanSummary`). State changes broadcast `can_status` with `run_id: monitor.id`, `can`, and `monitor: CanMonitorMeta`; `hello` carries `can_monitor: CanMonitorSummary | null` when the external monitor is the active (or most recently started) CAN source. Subscribed `watch_can` clients receive `can_frames` from the active source with `run_id` set to the monitor's `id`, and untimed external frames arrive with `at_ms: null` in the 7-element frame tuple.
 - **Graceful stop**: `POST api/can-monitor/stop` sends `{"command":"stop"}` + stdin EOF to `vehicle_sil_launch monitor` with bounded signal/process-group termination fallback and is idempotent when no monitor is active.

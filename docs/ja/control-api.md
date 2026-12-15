@@ -863,7 +863,7 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 | 前提が破れたとき | ランチャーが警告 `control-link-late-values` を表示し、`consistent` が真でも、値が欠けていることがあります。 |
 | 「ステップの値」 | その時刻より前に読んだ最後のサンプルです（Agent が読むのは `sample_period` ごとで、ステップより長いことがあります）。 |
 | 実時間の Peer（`peers()` の `virtual_time` が偽）の値 | 保証がありません（`consistent` と `settled` は、その値を見ずに決めます）。 |
-| 切断された Peer | 古い最後の値は `GetSnapshot` や `GetValues` でライブ値として返しません（再接続後に新しいサンプルが届く前も同じ）。`GetSnapshotReply.values` では `snapshot` が省かれて `connected = false` となり、`GetValues` は `has_values = false`、Python の `snapshot().values` にも入りません（接続しているかは `snapshot().peers[name].connected` または `c.peers()` で確認します）。 |
+| 切断された Peer | 古い最後の値は `GetSnapshot` や `GetValues` でライブ値として返しません（再接続後に新しいサンプルが届く前も同じ）。`GetSnapshotReply.values` では `snapshot` が省かれて `connected = false` となり、`GetValues` は `has_values = false`、Python の `snapshot().values` にも入りません（接続しているかは `snapshot().peers[name].connected` または `c.peers()` で確認します）。シミュレーション終了後（`time.ended == true`）の `GetSnapshot` では、終了開始時点で接続しており障害切断していない Peer のみ `connected = true` として最終確定 `snapshot`（および利用状態）を保持し、途中切断・障害切断した Peer は `connected = false` かつ `snapshot`・利用状態なしのままとなります。 |
 
 `values` に入る Peer は、次のとおりです。
 

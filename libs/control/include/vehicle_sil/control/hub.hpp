@@ -8,6 +8,7 @@
 #include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/control/variable_map.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -235,6 +236,11 @@ struct LatestValues
     SimDuration sample_period{};              ///< PeerInfo::sample_period (0: every step)
     std::vector<Availability> availability{}; ///< current availability in schema order when reported; else empty
     std::optional<SimTime> availability_time{}; ///< step time of `availability` when from a live report; else empty
+    /// True if the peer was connected when mark_run_ending() ran and did not end via a fault
+    /// disconnect (agent_ended(..., clean=false)).
+    bool connected_at_run_end = false;
+    /// True if mark_run_ending() had already run when latest_of() read the hub.
+    bool run_ending = false;
 };
 
 /// Whether no sample or live availability report in `values` of a peer on the simulation's
@@ -384,12 +390,21 @@ public:
     /// the peer's current connection, the peer is disconnected: its queued commands become
     /// Disconnected and commands not yet handed to a link become Invalid.
     void agent_disconnected(ConnectionId connection);
+    /// Marks that the simulation run is beginning to stop or end (idempotent). Latches each
+    /// known peer's run-end state so latest_of(..., include_ended=true) retains final values and
+    /// availability only for peers that were connected when the run began ending, immune to later
+    /// reconnects or newly arriving peers.
+    void mark_run_ending();
+    /// True once mark_run_ending() has run. Lock-free and safe to call from transport handlers.
+    [[nodiscard]] bool is_run_ending() const noexcept { return run_ending_.load(std::memory_order_acquire); }
     /// The connection is gone and the agent's process will not connect again as this incarnation
     /// (a transport that knows: the participant left the simulation, or the agent said its last
     /// word): as agent_disconnected(), and if it was the peer's current connection, every command
     /// still open for the incarnation becomes Unknown with `reason` (no result will come), so
-    /// that nothing waits for it.
-    void agent_ended(ConnectionId connection, const std::string& reason);
+    /// that nothing waits for it. `clean == false` marks a fault/error disconnect (such as
+    /// ParticipantState::Error), clearing the latched run-end state for `connection` even if it
+    /// races with mark_run_ending().
+    void agent_ended(ConnectionId connection, const std::string& reason, bool clean = true);
     /// What Agent::submit() returned for the command `seq`.
     void agent_submitted(ConnectionId connection, std::uint64_t seq, const SubmitResult& result);
     /// A result of the agent. Accepted from any connection of the incarnation the command was
@@ -518,9 +533,25 @@ private:
         std::shared_ptr<const Snapshot> latest;
         /// True once a sample arrived on the current/last ConnectionId (cleared whenever
         /// agent_connected() establishes a new connection so latest_of(..., false) never serves
-        /// stale values across mid-run disconnects/reconnects, while latest_of(..., true) can read
-        /// the final sample after participants exit at simulation end).
+        /// stale values across mid-run disconnects/reconnects).
         bool has_live_sample = false;
+        /// Immutable-to-reconnects snapshot of this peer latched when mark_run_ending() first ran.
+        /// Only updated by in-flight agent_values() / agent_availability() from the latched
+        /// `connection` or invalidated by a fault agent_ended(..., clean=false) on `connection`.
+        struct RunEndState
+        {
+            bool known = false;
+            bool connected = false;
+            ConnectionId connection = 0;
+            std::string incarnation;
+            bool virtual_time = false;
+            SimDuration step{};
+            SimDuration sample_period{};
+            std::shared_ptr<const Snapshot> snapshot;
+            std::vector<Availability> availability;
+            std::optional<SimTime> availability_time;
+        };
+        RunEndState run_end;
         std::shared_ptr<const MappedSchema> mapped; ///< of its incarnation; nullptr: no variable map
         /// Of its incarnation, one per variable: what the schema declares until the agent says
         /// otherwise (agent_availability()).
@@ -581,6 +612,9 @@ private:
     /// An agent's reason in the names the clients see (with the hub's lock held).
     [[nodiscard]] std::string reason_as_seen(const std::string& participant, const std::string& reason) const;
     void forget_finished();
+    /// Disconnects `id` while `mutex_` is held, moving any replaced link into `old_link` so the
+    /// caller can destroy it after unlocking `mutex_`.
+    void disconnect_locked(ConnectionId id, std::shared_ptr<AgentLink>& old_link);
     /// Commands still in the outbox (never handed to the link) become Invalid.
     void drop_outbox(PeerEntry& entry, const std::string& reason);
     /// Sends what the peer's outbox holds, one command at a time, releasing `lock` around send().
@@ -592,6 +626,7 @@ private:
     mutable std::condition_variable values_changed_;
     std::uint64_t next_seq_;
     ConnectionId next_connection_ = 1;
+    std::atomic<bool> run_ending_{false};
     std::map<std::string, PeerEntry, std::less<>> peers_;
     std::map<ConnectionId, Connection> connections_;
     std::map<std::uint64_t, Operation> operations_;

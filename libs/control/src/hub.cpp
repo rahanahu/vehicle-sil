@@ -610,10 +610,8 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     return id;
 }
 
-void Hub::agent_disconnected(ConnectionId id)
+void Hub::disconnect_locked(ConnectionId id, std::shared_ptr<AgentLink>& old_link)
 {
-    std::shared_ptr<AgentLink> old_link;
-    std::unique_lock lock(mutex_);
     const auto* c = connection(id);
     if (c == nullptr)
     {
@@ -666,14 +664,53 @@ void Hub::agent_disconnected(ConnectionId id)
         }
         values_changed_.notify_all();
     }
-    forget_finished();
-    lock.unlock();
+}
+
+void Hub::agent_disconnected(ConnectionId id)
+{
+    std::shared_ptr<AgentLink> old_link;
+    {
+        const std::lock_guard lock(mutex_);
+        disconnect_locked(id, old_link);
+        forget_finished();
+    }
     old_link.reset();
 }
 
-void Hub::agent_ended(ConnectionId id, const std::string& reason)
+void Hub::mark_run_ending()
 {
-    Connection conn;
+    const std::lock_guard lock(mutex_);
+    if (run_ending_.load(std::memory_order_relaxed))
+    {
+        return;
+    }
+    for (auto& [name, entry] : peers_)
+    {
+        auto& end = entry.run_end;
+        end = {};
+        end.known = true;
+        end.connected = entry.info.connected;
+        end.incarnation = entry.info.incarnation;
+        end.virtual_time = entry.info.virtual_time;
+        end.step = entry.info.step;
+        end.sample_period = entry.info.sample_period;
+        if (entry.info.connected)
+        {
+            end.connection = entry.connection;
+            end.snapshot = entry.has_live_sample ? entry.latest : nullptr;
+            if (entry.reports_availability)
+            {
+                end.availability = entry.availability;
+                end.availability_time = entry.availability_time;
+            }
+        }
+    }
+    run_ending_.store(true, std::memory_order_release);
+}
+
+void Hub::agent_ended(ConnectionId id, const std::string& reason, bool clean)
+{
+    std::shared_ptr<AgentLink> old_link;
     {
         const std::lock_guard lock(mutex_);
         const auto* c = connection(id);
@@ -681,18 +718,29 @@ void Hub::agent_ended(ConnectionId id, const std::string& reason)
         {
             return;
         }
-        conn = *c;
-    }
-    agent_disconnected(id);
-    const std::lock_guard lock(mutex_);
-    // Not if the same incarnation is connected (again, or by another connection all along), and
-    // a new incarnation has settled the old one's commands itself.
-    const auto it = peers_.find(conn.participant);
-    if (it != peers_.end() && it->second.info.incarnation == conn.incarnation && !it->second.info.connected)
-    {
-        settle_open(conn.participant, conn.incarnation, TargetStatus::Unknown, TargetStatus::Unknown, reason);
+        const Connection conn = *c;
+        if (!clean)
+        {
+            const auto it = peers_.find(conn.participant);
+            if (it != peers_.end() && it->second.run_end.connection == id)
+            {
+                it->second.run_end.connected = false;
+                it->second.run_end.snapshot.reset();
+                it->second.run_end.availability.clear();
+                it->second.run_end.availability_time.reset();
+            }
+        }
+        disconnect_locked(id, old_link);
+        // Not if the same incarnation is connected (again, or by another connection all along), and
+        // a new incarnation has settled the old one's commands itself.
+        const auto it = peers_.find(conn.participant);
+        if (it != peers_.end() && it->second.info.incarnation == conn.incarnation && !it->second.info.connected)
+        {
+            settle_open(conn.participant, conn.incarnation, TargetStatus::Unknown, TargetStatus::Unknown, reason);
+        }
         forget_finished();
     }
+    old_link.reset();
 }
 
 void Hub::set_variable_map(const std::string& participant, VariableMap map)
@@ -829,6 +877,10 @@ void Hub::agent_values(ConnectionId id, Snapshot snapshot)
     }
     entry.latest = std::make_shared<const Snapshot>(std::move(snapshot));
     entry.has_live_sample = true;
+    if (run_ending_.load(std::memory_order_relaxed) && entry.run_end.connected && entry.run_end.connection == id)
+    {
+        entry.run_end.snapshot = entry.latest;
+    }
     values_changed_.notify_all();
     if (values_tap_)
     {
@@ -903,6 +955,11 @@ void Hub::agent_availability(ConnectionId id, SimTime time, std::uint64_t versio
     else if (changed)
     {
         entry.availability = std::move(states);
+    }
+    if (run_ending_.load(std::memory_order_relaxed) && entry.run_end.connected && entry.run_end.connection == id)
+    {
+        entry.run_end.availability = entry.availability;
+        entry.run_end.availability_time = entry.availability_time;
     }
     if (!changed)
     {
@@ -1001,41 +1058,84 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
         }
     }
     const std::lock_guard lock(mutex_);
+    const bool is_ending = run_ending_.load(std::memory_order_relaxed);
+    const bool use_run_end = include_ended && is_ending;
     if (peers.empty())
     {
         out.reserve(peers_.size());
         for (const auto& [name, entry] : peers_)
         {
-            const auto live = (entry.info.connected || include_ended) && entry.has_live_sample ? entry.latest : nullptr;
+            if (use_run_end)
+            {
+                if (!entry.run_end.known)
+                {
+                    continue;
+                }
+                const auto& end = entry.run_end;
+                out.push_back(LatestValues{name, end.incarnation, end.connected ? end.snapshot : nullptr,
+                                           end.virtual_time, entry.info.connected, end.step, end.sample_period,
+                                           end.connected ? end.availability : std::vector<Availability>{},
+                                           end.connected ? end.availability_time : std::optional<SimTime>{},
+                                           end.connected, true});
+                continue;
+            }
+            const bool valid = entry.info.connected;
+            const auto live = valid && entry.has_live_sample ? entry.latest : nullptr;
             std::vector<Availability> availability;
             std::optional<SimTime> availability_time;
-            if ((entry.info.connected || include_ended) && entry.reports_availability)
+            if (valid && entry.reports_availability)
             {
                 availability = entry.availability;
                 availability_time = entry.availability_time;
             }
             out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
-                                       entry.info.step, entry.info.sample_period, std::move(availability), availability_time});
+                                       entry.info.step, entry.info.sample_period, std::move(availability), availability_time,
+                                       entry.run_end.connected, is_ending});
         }
         return out;
     }
     for (auto& values : out)
     {
+        values.run_ending = is_ending;
         const auto it = peers_.find(values.participant);
-        if (it != peers_.end())
+        if (it == peers_.end())
         {
-            values.incarnation = it->second.info.incarnation;
-            values.connected = it->second.info.connected;
-            values.snapshot =
-                (it->second.info.connected || include_ended) && it->second.has_live_sample ? it->second.latest : nullptr;
-            values.virtual_time = it->second.info.virtual_time;
-            values.step = it->second.info.step;
-            values.sample_period = it->second.info.sample_period;
-            if ((it->second.info.connected || include_ended) && it->second.reports_availability)
+            continue;
+        }
+        const auto& entry = it->second;
+        if (use_run_end)
+        {
+            if (!entry.run_end.known)
             {
-                values.availability = it->second.availability;
-                values.availability_time = it->second.availability_time;
+                continue;
             }
+            const auto& end = entry.run_end;
+            values.incarnation = end.incarnation;
+            values.connected = entry.info.connected;
+            values.connected_at_run_end = end.connected;
+            values.snapshot = end.connected ? end.snapshot : nullptr;
+            values.virtual_time = end.virtual_time;
+            values.step = end.step;
+            values.sample_period = end.sample_period;
+            if (end.connected)
+            {
+                values.availability = end.availability;
+                values.availability_time = end.availability_time;
+            }
+            continue;
+        }
+        const bool valid = entry.info.connected;
+        values.incarnation = entry.info.incarnation;
+        values.connected = entry.info.connected;
+        values.connected_at_run_end = entry.run_end.connected;
+        values.snapshot = valid && entry.has_live_sample ? entry.latest : nullptr;
+        values.virtual_time = entry.info.virtual_time;
+        values.step = entry.info.step;
+        values.sample_period = entry.info.sample_period;
+        if (valid && entry.reports_availability)
+        {
+            values.availability = entry.availability;
+            values.availability_time = entry.availability_time;
         }
     }
     return out;

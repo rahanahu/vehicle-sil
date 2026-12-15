@@ -40,6 +40,7 @@ class _CommandEventBase(ContractModel):
     source: CommandSource
     message: StrictStr | None
     id: CommandId | None
+    time_epoch: OmitNonNegInt = None
 
 
 class AcceptedStepCommandEvent(_CommandEventBase):
@@ -157,12 +158,15 @@ class InboundCommandEvent(_LauncherEventBase):
     command: StrictStr | None = None
     accepted: StrictBool
     id: CommandId | None = None
+    time_epoch: OmitNonNegInt = None
 
 
 class StateEvent(_LauncherEventBase):
     event: Literal["state"]
     rev: CommandId
     allowed: dict[StrictStr, Any]
+    paused_at_ns: StrictInt | None = None
+    time_epoch: OmitNonNegInt = None
     handed_over: StrictBool = False
     scenario_over_at_ms: NonNegInt | None = None
 
@@ -275,6 +279,8 @@ class WsStateEvent(_LauncherEventBase):
     event: Literal["state"]
     rev: CommandId
     allowed: dict[StrictStr, LauncherAllowedItem]
+    paused_at_ns: StrictInt | None = None
+    time_epoch: OmitNonNegInt = None
     handed_over: StrictBool = False
     scenario_over_at_ms: NonNegInt | None = None
 

@@ -138,7 +138,8 @@
 // - The functions given to the controller's participant by the transport (the observer of the
 //   peers' states, the three subscribers) hold the transport's own state, which keeps itself and
 //   does nothing once the transport has gone. Those of the controller (the step, the hold, the
-//   stop observer, the opening of the start window) use the controller's members only.
+//   stop observer, the opening of the start window) use the controller's members only, plus the
+//   before-stop hook which captures only the connection's shared_ptr<control::Hub>.
 // - The start window's function (Runner::run() gives it to the controller; it names the Runner,
 //   the transport and the controller): never called by the closing thread. It runs only inside
 //   SimulationController::start(), which waits for it before it returns or throws, and the
@@ -555,6 +556,10 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         // publisher of the commands and the subscribers with every participant that starts.
         connection->transport =
             std::make_unique<control_silkit::HubTransport>(*connection->hub, connection->controller->runtime());
+        // Latch currently connected peers on the hub before SIL Kit delivers Stop/Abort to any
+        // participant so post-end snapshots distinguish normal end-of-run disconnects from earlier
+        // mid-run disconnects. Captures only connection->hub (part of RunConnection).
+        connection->controller->set_before_stop([hub = connection->hub] { hub->mark_run_ending(); });
         // Called inside SimulationController::start() only (wait_for_start() below), never
         // once that has returned: not by the closing thread, which may outlive this Runner.
         connection->controller->set_start_window(
@@ -646,6 +651,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // now on would only cut short the end of the participants. A simulation that ran was detached
     // with how it ended (RunWatch); one that did not gets why it did not (the first detach() keeps
     // its clause).
+    connection->hub->mark_run_ending();
     ctx_.commands.detach(ran ? std::string{} : start_failure_clause(outcome_));
     if (!ran)
     {

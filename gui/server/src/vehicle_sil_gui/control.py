@@ -148,6 +148,12 @@ class GrpcSource:
         self._supports_settle_timeout = (
             req_desc is not None and "settle_timeout_ms" in req_desc.fields_by_name
         )
+        pv_desc = getattr(getattr(self._pb, "PeerValues", None), "DESCRIPTOR", None)
+        pv_fields = pv_desc.fields_by_name if pv_desc is not None else {}
+        self._supports_peer_settled = "settled" in pv_fields
+        self._supports_peer_connected = "connected" in pv_fields
+        self._supports_peer_virtual_time = "virtual_time" in pv_fields
+        self._peer_var_names: dict[tuple[str, str], list[str]] = {}
         self._address = address
         self._token = token
         metadata: list[tuple[str, str]] = []
@@ -242,9 +248,9 @@ class GrpcSource:
         reply = await self._unary(self._stub.ListPeers, self._pb.ListPeersRequest(), timeout_s)
         return [self._peer(p) for p in reply.peers]
 
-    async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
+    async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
         deadline = time.monotonic() + timeout_s
-        if self._supports_settle_timeout:
+        if settle and self._supports_settle_timeout:
             # Cap settle_timeout_ms strictly below timeout_s so short-timeout callers retain margin for
             # the server's settle timeout response and immediate settle_timeout_ms=0 fallback.
             settle_timeout_ms = min(500, max(1, int(timeout_s * 500)))
@@ -278,7 +284,49 @@ class GrpcSource:
         samples = {v.peer: _Snapshot(v.incarnation, v.snapshot) if v.HasField("snapshot") else None
                    for v in reply.values}
         settled = getattr(reply, "settled", reply.consistent)
-        return SnapshotInfo(_time(reply.time), samples, reply.consistent, settled=settled)
+        peer_settled: dict[str, bool] = {}
+        peer_availability: dict[str, dict[str, str]] = {}
+        peer_availability_invalid: set[str] = set()
+        peer_incarnation: dict[str, str] = {}
+        peer_connected: dict[str, bool] = {}
+        peer_virtual_time: dict[str, bool | None] = {}
+        for v in reply.values:
+            peer_incarnation[v.peer] = v.incarnation
+            if self._supports_peer_connected:
+                peer_connected[v.peer] = bool(v.connected)
+            if self._supports_peer_virtual_time:
+                peer_virtual_time[v.peer] = bool(v.virtual_time) if v.incarnation else None
+            peer_settled[v.peer] = (bool(v.settled) or bool(settled)) if self._supports_peer_settled else bool(settled)
+            raw_av = getattr(v, "availability", ())
+            if raw_av:
+                var_names = self._peer_var_names.get((v.peer, v.incarnation))
+                if var_names is None or len(var_names) != len(raw_av):
+                    peer_availability_invalid.add(v.peer)
+                else:
+                    projected: dict[str, str] = {}
+                    valid = True
+                    for name, s in zip(var_names, raw_av):
+                        st = self._state_strict(s)
+                        if st is None:
+                            valid = False
+                            break
+                        projected[name] = st
+                    if valid:
+                        peer_availability[v.peer] = projected
+                    else:
+                        peer_availability_invalid.add(v.peer)
+        return SnapshotInfo(
+            _time(reply.time),
+            samples,
+            reply.consistent,
+            settled=settled,
+            peer_settled=peer_settled,
+            peer_availability=peer_availability,
+            peer_incarnation=peer_incarnation,
+            peer_connected=peer_connected,
+            peer_virtual_time=peer_virtual_time,
+            peer_availability_invalid=frozenset(peer_availability_invalid),
+        )
 
     async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:
         reply = await self._unary(self._stub.GetOperation, self._pb.GetOperationRequest(seq=seq), timeout_s,
@@ -678,12 +726,40 @@ class GrpcSource:
                       "description": v.description, "enum": [(i.name, i.value) for i in v.items],
                       "builtin": bool(v.builtin), "availability": self._declared(v)}
                      for v in p.schema]
+        self._peer_var_names[(p.participant, p.incarnation)] = [v.name for v in p.schema]
+        p_desc = getattr(p, "DESCRIPTOR", None)
+        p_fields = p_desc.fields_by_name if p_desc is not None else {}
+        has_agent = bool(getattr(p, "has_agent", False))
+        if "virtual_time" in p_fields:
+            virtual_time: bool | None = bool(p.virtual_time) if has_agent else None
+        else:
+            raw_vt = getattr(p, "virtual_time", None)
+            virtual_time = bool(raw_vt) if raw_vt is not None else None
+        if "step_ns" in p_fields:
+            raw_step = int(p.step_ns)
+            step_ns: int | None = raw_step if has_agent and raw_step > 0 else None
+        else:
+            raw_step = getattr(p, "step_ns", None)
+            step_ns = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step >= 0 else None
+        if "sample_period_ns" in p_fields:
+            raw_period = int(p.sample_period_ns)
+            sample_period_ns: int | None = raw_period if has_agent and raw_period >= 0 else None
+        else:
+            raw_period = getattr(p, "sample_period_ns", None)
+            sample_period_ns = (
+                int(raw_period)
+                if isinstance(raw_period, int) and not isinstance(raw_period, bool) and raw_period >= 0
+                else None
+            )
         return PeerInfo(
             p.participant,
             p.incarnation,
             p.connected,
             variables,
             simulation_state=getattr(p, "simulation_state", "") or "",
+            virtual_time=virtual_time,
+            step_ns=step_ns,
+            sample_period_ns=sample_period_ns,
         )
 
     def _declared(self, v) -> str | None:
@@ -695,6 +771,11 @@ class GrpcSource:
         use, as a variable that does not report."""
         name = enum_name(self._pb.Availability, value, "AVAILABILITY_", default="active")
         return name if name in AVAILABILITY else "active"
+
+    def _state_strict(self, value: int) -> str | None:
+        """Strict Availability decoder for authoritative snapshots: returns None for unknown/unspecified enums."""
+        name = enum_name(self._pb.Availability, value, "AVAILABILITY_", default="")
+        return name if name in AVAILABILITY else None
 
     def _operation(self, o) -> OperationInfo:
         pb = self._pb
@@ -878,4 +959,11 @@ class GrpcSource:
 
 
 def _time(t) -> TimeInfo:
-    return TimeInfo(t.now_ns, t.paused, t.running, t.ended)
+    return TimeInfo(
+        t.now_ns,
+        t.paused,
+        t.running,
+        t.ended,
+        holding=bool(getattr(t, "holding", False)),
+        time_epoch=int(getattr(t, "time_epoch", 0) or 0),
+    )

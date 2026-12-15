@@ -264,3 +264,63 @@ def test_unsettle_and_same_sim_ms_empty_sample_reemits_values_via_epoch() -> Non
         assert v.stamp(watch) == watch.sent
 
     asyncio.run(main())
+
+
+def test_on_launcher_state_wakes_gateway_inside_standing_read_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Consecutive pauses within STANDING_READ_S wake WsGateway via Variables.on_launcher_state."""
+    from vehicle_sil_gui import variables as variables_mod
+
+    monkeypatch.setattr(variables_mod, "STANDING_READ_S", 60.0)
+
+    async def main() -> None:
+        ws, v, src = _make_gateway_and_run()
+        src.time = TimeInfo(10 * MS, True, True, False, time_epoch=1)
+        src.consistent = True
+        src.settled = True
+        src.samples["Engine"] = ListSample("1", 10 * MS, 1, [1000])
+
+        watch, client, _ = _register_watch(ws, period_s=5.0)
+        ticker = asyncio.create_task(ws._tick())
+        try:
+            await asyncio.wait_for(src.read_started.wait(), timeout=2.0)
+            for _ in range(50):
+                if watch in client.items:
+                    break
+                await asyncio.sleep(0.01)
+            raw1 = watch.render()
+            assert raw1 is not None
+            msg1 = json.loads(raw1)
+            assert (msg1["paused"], msg1["sim_ms"]) == (True, 10)
+            assert msg1["peers"]["Engine"]["sample_ns"] == 10 * MS
+            assert msg1["peers"]["Engine"]["sample_seq"] == 1
+            client.drop_deferred(watch)
+
+            # Still well inside STANDING_READ_S (60s): deliver next pause via on_launcher_state.
+            src.read_started.clear()
+            src.time = TimeInfo(20 * MS, True, True, False, time_epoch=2)
+            src.samples["Engine"] = ListSample("1", 20 * MS, 2, [2000])
+            v.on_launcher_state(paused=True, paused_at_ms=20, paused_at_ns=20 * MS, holding=False, time_epoch=2)
+
+            await asyncio.wait_for(src.read_started.wait(), timeout=2.0)
+            for _ in range(50):
+                if watch in client.items:
+                    break
+                await asyncio.sleep(0.01)
+            raw2 = watch.render()
+            assert raw2 is not None
+            msg2 = json.loads(raw2)
+            assert (msg2["paused"], msg2["sim_ms"]) == (True, 20)
+            assert msg2["peers"]["Engine"]["sample_ns"] == 20 * MS
+            assert msg2["peers"]["Engine"]["sample_seq"] == 2
+            assert msg2["peers"]["Engine"]["values"]["rpm"] == 2000
+
+            # Synchronous paused=False unsettles immediately without waiting for gRPC Watch poll.
+            v.on_launcher_state(paused=False, paused_at_ms=None, paused_at_ns=None, holding=False, time_epoch=3)
+            assert v.values_message(watch)["paused"] is False
+        finally:
+            ticker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await ticker
+
+    asyncio.run(main())
+

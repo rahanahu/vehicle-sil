@@ -311,8 +311,7 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
     real_run_st = next(e for e in real_events if e["event"] == "status" and e["launcher_state"] == "running")
     stub_run_st = next(e for e in stub_events if e["event"] == "status" and e["launcher_state"] == "running")
     assert set(real_run_st.keys()) == set(stub_run_st.keys())
-    # stub_launcher omits paused_at_ns/time_epoch until gui/server and gui/client protocol types add them.
-    assert set(real_run_st["run_state"].keys()) - {"paused_at_ns", "time_epoch"} == set(stub_run_st["run_state"].keys())
+    assert set(real_run_st["run_state"].keys()) == set(stub_run_st["run_state"].keys())
     assert "paused_at_ns" in real_run_st["run_state"]
     assert type(real_run_st["run_state"].get("time_epoch")) is int and real_run_st["run_state"]["time_epoch"] >= 0
     assert set(real_run_st["run_state"]["allowed"].keys()) == set(stub_run_st["run_state"]["allowed"].keys())
@@ -322,7 +321,7 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
     assert stub_run_st["launcher_allowed"]["run"]["ok"] is False
 
     real_state, stub_state = first_of(real_events, "state"), first_of(stub_events, "state")
-    assert set(real_state.keys()) - {"paused_at_ns", "time_epoch"} == set(stub_state.keys())
+    assert set(real_state.keys()) == set(stub_state.keys())
     assert "paused_at_ns" in real_state
     assert type(real_state.get("time_epoch")) is int and real_state["time_epoch"] >= 0
     for pstate in ("started", "joined", "ended"):
@@ -351,16 +350,17 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
 
     real_step_cmd = next(e for e in real_once if e["event"] == "command" and e.get("id") == 11)
     stub_step_cmd = next(e for e in stub_once if e["event"] == "command" and e.get("id") == 11)
-    # stub_launcher omits time_epoch on command events while WsCommandEventPayload remains closed (extra="forbid").
-    assert set(real_step_cmd.keys()) - {"time_epoch"} == set(stub_step_cmd.keys())
-    assert type(real_step_cmd.get("time_epoch")) is int and real_step_cmd["time_epoch"] >= 0
+    assert set(real_step_cmd.keys()) == set(stub_step_cmd.keys())
+    assert type(real_step_cmd.get("time_epoch")) is int and real_step_cmd["time_epoch"] > 0
+    assert stub_step_cmd["time_epoch"] == real_step_cmd["time_epoch"]
     assert real_step_cmd["message"] is None and real_step_cmd["reason"] is None
     assert stub_step_cmd["message"] is None and stub_step_cmd["reason"] is None
 
     real_stop_cmd = next(e for e in real_once if e["event"] == "command" and e.get("id") == 12)
     stub_stop_cmd = next(e for e in stub_once if e["event"] == "command" and e.get("id") == 12)
-    assert set(real_stop_cmd.keys()) - {"time_epoch"} == set(stub_stop_cmd.keys())
-    assert type(real_stop_cmd.get("time_epoch")) is int and real_stop_cmd["time_epoch"] >= 0
+    assert set(real_stop_cmd.keys()) == set(stub_stop_cmd.keys())
+    assert type(real_stop_cmd.get("time_epoch")) is int and real_stop_cmd["time_epoch"] > real_step_cmd["time_epoch"]
+    assert stub_stop_cmd["time_epoch"] == real_stop_cmd["time_epoch"]
     assert real_stop_cmd["accepted"] is True and real_stop_cmd["message"] is None and real_stop_cmd["reason"] is None
     assert stub_stop_cmd["accepted"] is True and stub_stop_cmd["message"] is None and stub_stop_cmd["reason"] is None
 
@@ -657,23 +657,54 @@ def test_real_template_provenance_multicase_error_and_recording_playback_parity(
         assert any(ln.get("file") == "scenarios/templates/throttle_check.yaml" for ln in tl["lines"])
 
         # 4. Record -> save -> playback parity on the same server
+        before_run2 = len(ws.received)
         st, started2 = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
         assert st == 200, started2
         rid2 = started2["run_id"]
-        await ws.until(
-            lambda m: m["type"] == "variables"
-            and m["variables"]["state"] == "ready"
-            and any(p["name"] == "Engine" and p["connected"] for p in m["variables"]["peers"]),
-            timeout=30,
-        )
+        # Wait for both the control schema (Engine connected) and the pre-step hold state:
+        # `holding=True` is emitted only after wait_for_hellos confirms every agent's command link is probe-ready.
+        def _run2_ready(m: dict) -> bool:
+            return (
+                m["type"] == "variables"
+                and m.get("run_id") == rid2
+                and m["variables"]["state"] == "ready"
+                and any(p["name"] == "Engine" and p["connected"] and p["variables"] for p in m["variables"]["peers"])
+            )
+
+        def _run2_holding(m: dict) -> bool:
+            return (
+                m["type"] == "event"
+                and m.get("run_id") == rid2
+                and m["event"]["event"] == "state"
+                and m["event"].get("paused") is True
+                and m["event"].get("holding") is True
+                and m["event"].get("paused_at_ms") == 0
+            )
+
+        while not (
+            any(_run2_ready(m) for m in ws.received[before_run2:])
+            and any(_run2_holding(m) for m in ws.received[before_run2:])
+        ):
+            await ws.until(lambda m: True, timeout=30)
+
+        before_write = len(ws.received)
         st, w = await c.post("api/write", {"run_id": rid2, "instance": started2["instance"], "writes": {"Engine": {"engine.throttle": 40}}})
         assert st == 200, w
-        await c.post("api/time", {"command": "step", "ms": 20, "run_id": rid2, "instance": started2["instance"]})
-        await ws.until(lambda m: m["type"] == "operation" and m["seq"] == w["operation"] and m["done"], timeout=30)
-        await c.post("api/stop-session", {"run_id": rid2, "instance": started2["instance"], "force": False})
+        st_step, step_resp = await c.post("api/time", {"command": "step", "ms": 20, "run_id": rid2, "instance": started2["instance"]})
+        assert st_step == 200, step_resp
+
+        def _write_done(m: dict) -> bool:
+            return m["type"] == "operation" and m.get("run_id") == rid2 and m["seq"] == w["operation"] and m["done"]
+
+        while not any(_write_done(m) for m in ws.received[before_write:]):
+            await ws.until(_write_done, timeout=30)
+        done_op = next(m for m in ws.received[before_write:] if _write_done(m))
+        assert done_op["state"] == "applied" and done_op["peers"]["Engine"]["state"] == "applied", done_op
+        st_stop, stop_resp = await c.post("api/stop-session", {"run_id": rid2, "instance": started2["instance"], "force": False})
+        assert st_stop == 200, stop_resp
         await ws.until(is_ended, timeout=30)
         _, rec = await c.get("api/recording")
-        assert rec["recording"]["available"] is True and rec["recording"]["yaml"]
+        assert rec["recording"]["available"] is True and rec["recording"]["yaml"], rec
         (configs / "scenarios" / "recorded_replay.yaml").write_text(rec["recording"]["yaml"], encoding="utf-8")
 
         st, chk_rec = await c.post("api/check", {"file": "simulation.yaml", "scenario": "scenarios/recorded_replay.yaml"})

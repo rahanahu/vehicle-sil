@@ -2915,8 +2915,8 @@ def test_parse_can_j1939_messages_params_preserves_strict_rest_bounds() -> None:
         "scan_limit_chunks": "256",
         "before_seq": "1",
         "after_seq": str((1 << 63) - 1),
-        "after_at_ns": str(-(1 << 62)),
-        "before_at_ns": str(1 << 62),
+        "after_at_ns": str(-(1 << 63)),
+        "before_at_ns": str((1 << 63) - 1),
     })
     assert ok["pgn_prefix"] == "0xF00"
     assert ok["transports"] == ["bam", "single"]
@@ -2933,8 +2933,8 @@ def test_parse_can_j1939_messages_params_preserves_strict_rest_bounds() -> None:
         {"before_seq": "0"},
         {"after_seq": str(1 << 63)},
         {"before_seq": str(1 << 63)},
-        {"after_at_ns": str(-(1 << 62) - 1)},
-        {"before_at_ns": str((1 << 62) + 1)},
+        {"after_at_ns": str(-(1 << 63) - 1)},
+        {"before_at_ns": str(1 << 63)},
         {"pgn_prefix": "A" * 65},
         {"pgn_prefix": "F0\t04"},
         {"transport": "bogus"},
@@ -3182,3 +3182,182 @@ def test_can_queries_inline_decode_summary_across_live_replay_inline_and_close_r
             assert [it["decode"] for it in fr_closed["items"]] == [None, None]
 
     asyncio.run(scenario())
+
+
+def test_parse_can_query_params_sint64_time_bounds() -> None:
+    from vehicle_sil_gui.can_trace import parse_can_query_params
+
+    ok = parse_can_query_params({"from_ns": str(-(1 << 63)), "to_ns": str((1 << 63) - 1)})
+    assert ok["from_ns"] == -(1 << 63)
+    assert ok["to_ns"] == (1 << 63) - 1
+
+    for bad in (
+        {"from_ns": str(-(1 << 63) - 1)},
+        {"to_ns": str(1 << 63)},
+    ):
+        with pytest.raises(ValueError):
+            parse_can_query_params(bad)
+
+
+def test_can_trace_store_drop_spans_isolation_close_merge_and_boundary() -> None:
+    from vehicle_sil_gui.can_trace import MAX_DROP_SPANS, DropSpan
+
+    # 1. Mid-run drops isolate unaffected networks and subsequent post-recovery windows
+    store = CanTraceStore(record_can=True, supported=True)
+    store.on_status("recording", ["CAN_A", "CAN_B"])
+    store.add_batch(["CAN_A", "CAN_B"], [
+        [10.0, 0, 0x100, 0, 1, "01"],
+        [10.0, 1, 0x200, 0, 1, "02"],
+    ], seqs=[1, 2])
+    # Drop occurs on CAN_A while untimed drops are ignored by timed DropSpan windows
+    store.add_dropped({"CAN_A": 3}, {}, {"CAN_B": 4})
+    # Open DropSpan on CAN_A is still open before any subsequent timed CAN_A frame
+    assert store.query(networks=["CAN_A"], from_ns=20_000_000, to_ns=30_000_000)["requested_evicted"] is True
+    assert store.query(networks=["CAN_B"], from_ns=20_000_000, to_ns=30_000_000)["requested_evicted"] is False
+
+    # Untimed frame on CAN_A must NOT close the open timed DropSpan
+    store.add_batch(["CAN_A"], [[None, 0, 0x101, 0, 1, "AA"]], seqs=[6])
+    assert store.query(networks=["CAN_A"], from_ns=25_000_000, to_ns=30_000_000)["requested_evicted"] is True
+
+    # Timed frame on CAN_A at 20 ms closes CAN_A's DropSpan at [10 ms, 20 ms]
+    store.add_batch(["CAN_A"], [[20.0, 0, 0x102, 0, 1, "BB"]], seqs=[7])
+    assert store.query(networks=["CAN_A"], from_ns=15_000_000, to_ns=25_000_000)["requested_evicted"] is True
+    assert store.query(networks=["CAN_A"], from_ns=20_000_000, to_ns=25_000_000)["requested_evicted"] is True
+    assert store.query(networks=["CAN_A"], from_ns=21_000_000, to_ns=30_000_000)["requested_evicted"] is False
+    assert store.query(networks=["CAN_B"], from_ns=15_000_000, to_ns=25_000_000)["requested_evicted"] is False
+
+    # Unexplained seq gap inserts closed wildcard DropSpan(last_at_ns_any=20ms, at_ns=30ms, network=None)
+    store.add_batch(["CAN_B"], [[30.0, 0, 0x201, 0, 1, "CC"]], seqs=[10])
+    assert store.query(networks=["CAN_B"], from_ns=25_000_000, to_ns=29_000_000)["requested_evicted"] is True
+    assert store.query(networks=["CAN_A"], from_ns=25_000_000, to_ns=29_000_000)["requested_evicted"] is True
+    assert store.query(networks=["CAN_A"], from_ns=31_000_000, to_ns=40_000_000)["requested_evicted"] is False
+
+    # 2. close_open_spans() prevents silent buses from poisoning later windows; on_status("ended") closes too
+    silent = CanTraceStore(record_can=True, supported=True)
+    silent.on_status("recording", ["CAN_SILENT", "CAN_ACTIVE"])
+    silent.add_batch(["CAN_SILENT"], [[5.0, 0, 0x100, 0, 1, "01"]], seqs=[1])
+    silent.add_dropped({}, {"CAN_SILENT": 2}, {})
+    assert silent.query(networks=["CAN_SILENT"], from_ns=50_000_000, to_ns=60_000_000)["requested_evicted"] is True
+    silent.close_open_spans(20_000_000)
+    assert silent.query(networks=["CAN_SILENT"], from_ns=10_000_000, to_ns=20_000_000)["requested_evicted"] is True
+    assert silent.query(networks=["CAN_SILENT"], from_ns=21_000_000, to_ns=60_000_000)["requested_evicted"] is False
+
+    # Re-opening and closing via on_status("ended") clamps upper_ns to max(lower_ns, last_at_ns_any)
+    silent.add_batch(["CAN_ACTIVE"], [[40.0, 0, 0x200, 0, 1, "02"]], seqs=[4])
+    silent.add_dropped({"CAN_SILENT": 1}, {}, {})
+    assert silent.query(networks=["CAN_SILENT"], from_ns=45_000_000, to_ns=60_000_000)["requested_evicted"] is True
+    silent.on_status("ended", ["CAN_SILENT", "CAN_ACTIVE"])
+    assert silent.query(networks=["CAN_SILENT"], from_ns=35_000_000, to_ns=40_000_000)["requested_evicted"] is True
+    assert silent.query(networks=["CAN_SILENT"], from_ns=41_000_000, to_ns=60_000_000)["requested_evicted"] is False
+
+    # 3. Same-timestamp head-eviction boundary (from_ns <= oldest_at_ns) and open lower bound (from_ns=None, to_ns=...)
+    head = CanTraceStore(
+        limits=CanLimits(max_frames=2, max_frames_per_network=2),
+        record_can=True,
+        supported=True,
+    )
+    head.on_status("recording", ["CAN_A"])
+    head.add_batch(["CAN_A"], [
+        [10.0, 0, 0x100, 0, 1, "01"],
+        [10.0, 0, 0x101, 0, 1, "02"],
+        [20.0, 0, 0x102, 0, 1, "03"],
+    ], seqs=[1, 2, 3])
+    assert head.oldest_seq == 2
+    # Exact boundary from_ns == oldest_at_ns (10 ms) catches same-timestamp seq=1 eviction
+    assert head.query(from_ns=10_000_000, to_ns=20_000_000)["requested_evicted"] is True
+    # Open lower bound with explicit to_ns catches head eviction
+    assert head.query(to_ns=20_000_000)["requested_evicted"] is True
+    # Strictly after oldest_at_ns and after DropSpan(0, 10ms) stays False
+    assert head.query(from_ns=11_000_000, to_ns=20_000_000)["requested_evicted"] is False
+
+    # 4. Bounded deque merge at MAX_DROP_SPANS (1024): merges oldest 2 spans on overflow
+    bounded = CanTraceStore(record_can=True, supported=True)
+    bounded.on_status("recording", ["CAN_A", "CAN_B"])
+    bounded._append_drop_span(DropSpan(lower_ns=10, upper_ns=20, network="CAN_A"))
+    bounded._append_drop_span(DropSpan(lower_ns=5, upper_ns=None, network="CAN_B"))
+    for i in range(MAX_DROP_SPANS - 2):
+        bounded._append_drop_span(DropSpan(lower_ns=100 + i * 2, upper_ns=101 + i * 2, network="CAN_A"))
+    assert len(bounded._drop_spans) == MAX_DROP_SPANS
+    # Adding one more merges the oldest two ([10, 20, CAN_A] and [5, None, CAN_B]) -> [5, None, None]
+    bounded._append_drop_span(DropSpan(lower_ns=999_999, upper_ns=1_000_000, network="CAN_A"))
+    assert len(bounded._drop_spans) == MAX_DROP_SPANS
+    assert bounded._drop_spans[0] == DropSpan(lower_ns=5, upper_ns=None, network=None)
+
+    # Same-network closed merge preserves network and takes max(upper_ns)
+    same_net = CanTraceStore(record_can=True, supported=True)
+    same_net._append_drop_span(DropSpan(lower_ns=20, upper_ns=30, network="CAN_A"))
+    same_net._append_drop_span(DropSpan(lower_ns=10, upper_ns=50, network="CAN_A"))
+    for i in range(MAX_DROP_SPANS - 1):
+        same_net._append_drop_span(DropSpan(lower_ns=100 + i * 2, upper_ns=101 + i * 2, network="CAN_A"))
+    assert len(same_net._drop_spans) == MAX_DROP_SPANS
+    assert same_net._drop_spans[0] == DropSpan(lower_ns=10, upper_ns=50, network="CAN_A")
+
+
+def test_run_manager_closes_open_drop_spans_on_pause_time_and_end(tmp_path: Path) -> None:
+    from conftest import CONFIGS, REPLAY
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.hub import Hub
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.run_manager import RunManager
+    from vehicle_sil_gui.session import Session
+
+    launcher = Launcher(REPLAY)
+    configs = ConfigService(CONFIGS, launcher)
+    rm = RunManager(instance="inst-1", launcher=launcher, configs=configs)
+    rm.bind_hub(Hub(lambda: "{}"), lambda: None, lambda: None)
+
+    session = Session(
+        "inst-1-1",
+        "simple.yaml",
+        [],
+        None,
+        False,
+        intent={"record_can": True},
+        can_live_supported=True,
+    )
+    seq = 0
+
+    def relay(ev: dict) -> None:
+        nonlocal seq
+        seq += 1
+        payload = {"seq": seq, **ev}
+        rm.relay_event(session, payload, 128)
+        assert session.problems == [], f"unexpected problem for {ev!r}: {session.problems}"
+
+    relay({"event": "can_status", "state": "recording", "networks": ["CAN_SILENT", "CAN_ACTIVE"]})
+    relay({"event": "can_batch", "networks": ["CAN_SILENT"], "frames": [[5.0, 0, 0x100, 0, 1, "01"]], "seqs": [1]})
+    relay({"event": "can_dropped", "count": 1, "queue": {}, "stream": {"CAN_SILENT": 1}, "untimed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=30_000_000, to_ns=40_000_000)["requested_evicted"] is True
+
+    # Running state (paused=False) must NOT close open drop spans.
+    relay({"event": "state", "paused": False, "paused_at_ms": None, "paused_at_ns": None, "holding": False, "rev": 1, "allowed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=30_000_000, to_ns=40_000_000)["requested_evicted"] is True
+
+    # Paused state with paused_at_ns closes open spans at paused_at_ns (preferred over paused_at_ms * 1e6).
+    relay({"event": "state", "paused": True, "paused_at_ms": 20, "paused_at_ns": 20_500_000, "holding": False, "rev": 2, "allowed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=20_200_000, to_ns=20_500_000)["requested_evicted"] is True
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=20_600_000, to_ns=40_000_000)["requested_evicted"] is False
+
+    # Legacy launcher state(paused=True) without paused_at_ns falls back to paused_at_ms * 1_000_000.
+    relay({"event": "can_batch", "networks": ["CAN_SILENT"], "frames": [[25.0, 0, 0x101, 0, 1, "02"]], "seqs": [3]})
+    relay({"event": "can_dropped", "count": 1, "queue": {"CAN_SILENT": 1}, "stream": {}, "untimed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=35_000_000, to_ns=40_000_000)["requested_evicted"] is True
+    relay({"event": "state", "paused": True, "paused_at_ms": 30, "holding": False, "rev": 3, "allowed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=28_000_000, to_ns=30_000_000)["requested_evicted"] is True
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=31_000_000, to_ns=40_000_000)["requested_evicted"] is False
+
+    # Drained time(sim_ms=T) closes open spans at T * 1_000_000.
+    relay({"event": "can_batch", "networks": ["CAN_SILENT"], "frames": [[35.0, 0, 0x102, 0, 1, "03"]], "seqs": [5]})
+    relay({"event": "can_dropped", "count": 1, "queue": {"CAN_SILENT": 1}, "stream": {}, "untimed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=50_000_000, to_ns=60_000_000)["requested_evicted"] is True
+    relay({"event": "time", "sim_ms": 45})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=40_000_000, to_ns=45_000_000)["requested_evicted"] is True
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=46_000_000, to_ns=60_000_000)["requested_evicted"] is False
+
+    # Ended run closes any remaining open drop spans via session.ended() / can_trace.end().
+    relay({"event": "can_batch", "networks": ["CAN_ACTIVE"], "frames": [[55.0, 0, 0x200, 0, 1, "04"]], "seqs": [7]})
+    relay({"event": "can_dropped", "count": 1, "queue": {}, "stream": {"CAN_SILENT": 1}, "untimed": {}})
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=60_000_000, to_ns=70_000_000)["requested_evicted"] is True
+    session.ended()
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=50_000_000, to_ns=55_000_000)["requested_evicted"] is True
+    assert session.can_trace.query(networks=["CAN_SILENT"], from_ns=56_000_000, to_ns=70_000_000)["requested_evicted"] is False

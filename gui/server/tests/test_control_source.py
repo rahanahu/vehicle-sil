@@ -118,7 +118,15 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
         # Before the first step: the time, and for every name asked for that there is no sample (a peer that
         # has none yet, a name that is no peer's).
         assert await source.read_snapshot(["Engine", "Nobody"], 2) == SnapshotInfo(
-            TimeInfo(0, False, False, False), {"Engine": None, "Nobody": None}, False, False)
+            TimeInfo(0, False, False, False),
+            {"Engine": None, "Nobody": None},
+            False,
+            False,
+            peer_settled={"Engine": False, "Nobody": False},
+            peer_incarnation={"Engine": "1", "Nobody": ""},
+            peer_connected={"Engine": True, "Nobody": False},
+            peer_virtual_time={"Engine": True, "Nobody": None},
+        )
         assert await source.read_operation(99, 2) is None
 
         seq = await source.write([("Engine", "engine.demand", 12.5), ("Engine", "engine.mode", "on"),

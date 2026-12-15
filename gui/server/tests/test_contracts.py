@@ -420,7 +420,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 34
+    assert len(specs) == 35
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -519,6 +519,30 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/time"): {"run_id": "1", "command": {"command": "step", "ms": 25, "id": 3}},
         ("POST", "/api/write"): {"run_id": "1", "operation": 1},
         ("GET", "/api/session"): {"instance": "0123456789abcdef", "session": session_summary, "allowed": allowed, "runtime": runtime_status},
+        ("GET", "/api/runs/{run_id}/snapshot"): {
+            "instance": "0123456789abcdef",
+            "run_id": "1",
+            "run_state": "paused",
+            "sim_ms": 10,
+            "sim_ns": 10_000_000,
+            "time_epoch": 2,
+            "holding": False,
+            "reason": None,
+            "peers": {
+                "Engine": {
+                    "status": "observed",
+                    "connected": True,
+                    "virtual_time": True,
+                    "step_ns": 10_000_000,
+                    "sample_period_ns": 10_000_000,
+                    "sample_ms": 10,
+                    "sample_ns": 10_000_000,
+                    "sample_seq": 2,
+                    "values": {"engine.demand": 50.0},
+                    "availability": {"engine.demand": "active"},
+                },
+            },
+        },
         ("GET", "/api/dashboard"): {"file": "simulation.yaml", "path": "simulation.dashboard.yaml", "found": False, "errors": [], "dashboard": None},
         ("GET", "/api/scenarios"): {"file": "simulation.yaml", "directory": "scenarios", "found": True, "scenarios": [], "truncated": False},
         ("POST", "/api/scenario"): {"file": "scenarios/saved.yaml", "stamp": stamp},
@@ -1841,6 +1865,185 @@ def test_retained_timeline_summary_and_envelope_contracts() -> None:
     schema = C.WsSessionMessage.model_json_schema(schema_generator=C.ContractJsonSchemaGenerator)
     assert "timelines" not in schema.get("required", [])
     assert schema["properties"]["timelines"].get("type") == "array"
+
+
+def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
+    """Validates Events v4 `time_epoch`/`paused_at_ns`, peer metadata, values fields, and RunSnapshotResponse."""
+    from fake_runtime import _RUN_STATE_KEYS, _validate_run_state
+    from vehicle_sil_gui.openapi import build_openapi_document, build_ws_command_event_schema, build_ws_server_schema
+
+    assert {"paused_at_ns", "time_epoch"} <= _RUN_STATE_KEYS
+
+    ws_cmd_schema = build_ws_command_event_schema()
+    ws_cmd_v = jsonschema.Draft202012Validator(ws_cmd_schema)
+    ws_srv_schema = build_ws_server_schema()
+    ws_srv_v = jsonschema.Draft202012Validator(ws_srv_schema)
+
+    base_cmd = {
+        "event": "command", "seq": 5, "t_ms": 100, "run": "inst-1-1",
+        "command": "step", "source": "stdin", "accepted": True,
+        "message": None, "reason": None, "ms": 10, "at_ms": 10, "id": 1,
+    }
+    # Accepted & refused command events accept integer time_epoch or omitted time_epoch
+    for good_ev in (
+        {**base_cmd, "time_epoch": 0},
+        {**base_cmd, "time_epoch": 42},
+        base_cmd,
+        {
+            "event": "command", "seq": 6, "t_ms": 110, "command": None, "source": "stdin",
+            "accepted": False, "message": "outside run", "reason": "run-changed",
+            "asked_run": "inst-1-0", "id": None,
+        },
+        {
+            "event": "command", "seq": 7, "t_ms": 120, "run": "inst-1-1", "command": "step",
+            "source": "stdin", "accepted": False, "message": "stale", "reason": "epoch-mismatch",
+            "id": 2, "time_epoch": 3,
+        },
+    ):
+        frame = {"type": "event", "stream_seq": 10, "run_id": "inst-1-1", "event": good_ev}
+        C.WsCommandEventMessage.model_validate(frame)
+        ws_cmd_v.validate(frame)
+        C.InboundCommandEvent.model_validate(good_ev)
+
+    # Explicit null, negative, bool, or unknown extra keys are rejected on _CommandEventBase
+    for bad_ev in (
+        {**base_cmd, "time_epoch": None},
+        {**base_cmd, "time_epoch": -1},
+        {**base_cmd, "time_epoch": True},
+        {**base_cmd, "time_epoch": "3"},
+        {**base_cmd, "time_epoch": 1, "unknown_extra": 123},
+    ):
+        frame = {"type": "event", "stream_seq": 10, "run_id": "inst-1-1", "event": bad_ev}
+        with pytest.raises(ValidationError):
+            C.WsCommandEventMessage.model_validate(frame)
+        with pytest.raises(jsonschema.ValidationError):
+            ws_cmd_v.validate(frame)
+
+    with pytest.raises(ValidationError):
+        C.InboundCommandEvent.model_validate({**base_cmd, "time_epoch": None})
+
+    # StateEvent, WsStateEvent, LauncherStateSummary accept paused_at_ns and OmitNonNegInt time_epoch
+    ok_item = {"ok": True, "reason": None, "message": None, "caution": None}
+    allowed_map = {k: ok_item for k in ("pause", "resume", "step", "speed", "run_until", "stop", "write")}
+    state_ev = {
+        "event": "state", "seq": 2, "t_ms": 20, "run": "inst-1-1",
+        "rev": 2, "phase": "running", "paused": True, "paused_at_ms": 10,
+        "paused_at_ns": 10_000_000, "holding": False, "time_epoch": 3,
+        "speed": 1, "pacing": "on-time", "stop": {"requests": 0, "by": None},
+        "scenario": False, "handed_over": False, "scenario_over_at_ms": None,
+        "allowed": allowed_map, "outside": [],
+    }
+    C.StateEvent.model_validate(state_ev)
+    C.WsStateEvent.model_validate(state_ev)
+    ws_srv_v.validate({"type": "event", "stream_seq": 4, "run_id": "inst-1-1", "event": state_ev})
+    _validate_run_state(state_ev, envelope=True)
+    summary_dict = {k: v for k, v in state_ev.items() if k not in ("event", "t_ms", "run")}
+    C.LauncherStateSummary.model_validate(summary_dict)
+
+    # Missing paused_at_ns / time_epoch rejected by fake_runtime._validate_run_state
+    for missing_key in ("paused_at_ns", "time_epoch"):
+        broken_rs = {k: v for k, v in state_ev.items() if k != missing_key}
+        with pytest.raises(AssertionError):
+            _validate_run_state(broken_rs, envelope=True)
+
+    # Explicit null time_epoch rejected on StateEvent / WsStateEvent / LauncherStateSummary
+    with pytest.raises(ValidationError):
+        C.StateEvent.model_validate({**state_ev, "time_epoch": None})
+    with pytest.raises(ValidationError):
+        C.WsStateEvent.model_validate({**state_ev, "time_epoch": None})
+    with pytest.raises(ValidationError):
+        C.LauncherStateSummary.model_validate({**summary_dict, "time_epoch": None})
+
+    # VariablePeer & PeerValuesSnapshot new fields validate in Pydantic and ws-server.schema.json
+    peer = C.VariablePeer.model_validate({
+        "name": "Engine", "connected": True,
+        "virtual_time": True, "step_ns": 10_000_000, "sample_period_ns": 10_000_000,
+        "variables": [],
+    })
+    assert (peer.virtual_time, peer.step_ns, peer.sample_period_ns) == (True, 10_000_000, 10_000_000)
+
+    values_frame = {
+        "type": "values", "watch_id": 1, "run_id": "inst-1-1",
+        "sim_ms": 10, "sim_ns": 10_000_000, "time_epoch": 2, "paused": True,
+        "peers": {
+            "Engine": {
+                "sample_ms": 10, "sample_ns": 10_000_000, "sample_seq": 2,
+                "values": {"engine.speed": 1500.0},
+            },
+        },
+    }
+    C.WsValuesMessage.model_validate(values_frame)
+    ws_srv_v.validate(values_frame)
+    unconfirmed_values_frame = {
+        "type": "values", "watch_id": 1, "run_id": "inst-1-1",
+        "sim_ms": None, "sim_ns": None, "time_epoch": None, "paused": False,
+        "peers": {},
+    }
+    C.WsValuesMessage.model_validate(unconfirmed_values_frame)
+    ws_srv_v.validate(unconfirmed_values_frame)
+    with pytest.raises(ValidationError):
+        C.WsValuesMessage.model_validate({**values_frame, "time_epoch": -1})
+    with pytest.raises(ValidationError):
+        C.WsValuesMessage.model_validate({**values_frame, "sim_ns": "10000000"})
+
+    # RunSnapshotResponse covers all 4 peer statuses and rejects unknown status or extra keys
+    snap_payload = {
+        "instance": "inst-1", "run_id": "inst-1-1", "run_state": "paused",
+        "sim_ms": 10, "sim_ns": 10_000_000, "time_epoch": 2, "holding": False, "reason": None,
+        "peers": {
+            "Observed": {
+                "status": "observed", "connected": True, "virtual_time": True,
+                "step_ns": 10_000_000, "sample_period_ns": 10_000_000,
+                "sample_ms": 10, "sample_ns": 10_000_000, "sample_seq": 2,
+                "values": {"x": 1.0}, "availability": {"x": "active"},
+            },
+            "Waiting": {
+                "status": "waiting", "connected": True, "virtual_time": True,
+                "step_ns": 10_000_000, "sample_period_ns": 0,
+                "sample_ms": None, "sample_ns": None, "sample_seq": None,
+                "values": {}, "availability": {"x": "unknown"},
+            },
+            "Slow": {
+                "status": "not-settled", "connected": True, "virtual_time": True,
+                "step_ns": 10_000_000, "sample_period_ns": 0,
+                "sample_ms": 0, "sample_ns": 0, "sample_seq": 1,
+                "values": {"x": 0.5}, "availability": {"x": "active"},
+            },
+            "Dropped": {
+                "status": "disconnected", "connected": False, "virtual_time": True,
+                "step_ns": 10_000_000, "sample_period_ns": 0,
+                "sample_ms": 0, "sample_ns": 0, "sample_seq": 1,
+                "values": {"x": 0.5}, "availability": {"x": "inactive"},
+            },
+        },
+    }
+    C.RunSnapshotResponse.model_validate(snap_payload)
+    with pytest.raises(ValidationError):
+        C.RunSnapshotResponse.model_validate({**snap_payload, "extra": 1})
+    with pytest.raises(ValidationError):
+        C.RunSnapshotPeer.model_validate({**snap_payload["peers"]["Observed"], "status": "stale"})
+
+    # ErrorCode catalog includes CAN_MONITOR_ACTIVE, NOT_PAUSED, SNAPSHOT_INCONSISTENT, SNAPSHOT_FAILED, SNAPSHOT_TIMEOUT
+    assert C.ErrorCode.CAN_MONITOR_ACTIVE == "can-monitor-active"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.CAN_MONITOR_ACTIVE] == 409
+    assert C.ErrorCode.NOT_PAUSED == "not-paused"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.NOT_PAUSED] == 409
+    assert C.ErrorCode.SNAPSHOT_INCONSISTENT == "snapshot-inconsistent"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_INCONSISTENT] == 409
+    assert C.ErrorCode.SNAPSHOT_UNAVAILABLE == "snapshot-unavailable"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_UNAVAILABLE] == 409
+    assert C.ErrorCode.SNAPSHOT_FAILED == "snapshot-failed"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_FAILED] == 502
+    assert C.ErrorCode.SNAPSHOT_TIMEOUT == "snapshot-timeout"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.SNAPSHOT_TIMEOUT] == 504
+
+    # OpenAPI 3.1 document exposes GET /api/runs/{run_id}/snapshot
+    doc = build_openapi_document()
+    op = doc["paths"]["/api/runs/{run_id}/snapshot"]["get"]
+    assert op["operationId"] == "getRunSnapshot"
+    assert op["tags"] == ["runs"]
+    assert {"200", "400", "401", "403", "404", "409", "502", "503", "504"} <= set(op["responses"])
+
 
 
 

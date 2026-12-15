@@ -279,10 +279,30 @@ def test_the_recorded_writes_pass_the_launchers_check_and_play_back(tmp_path: Pa
     async def talk(c: Client) -> None:
         ws = await c.ws()
         await ws.until(is_synced)
+        before_run = len(ws.received)
         _, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
         sid, instance = started["run_id"], started["instance"]
-        await ws.until(lambda m: m["type"] == "variables" and len(m["variables"]["peers"]) == 2
-                       and all(p["connected"] and p["variables"] for p in m["variables"]["peers"]))
+        # Wait for both the control schema (both peers connected) and the pre-step hold state so every
+        # agent's command link has finished its startup probe before POST api/write.
+        while not (
+            any(
+                m["type"] == "variables"
+                and m.get("run_id") == sid
+                and len(m["variables"]["peers"]) == 2
+                and all(p["connected"] and p["variables"] for p in m["variables"]["peers"])
+                for m in ws.received[before_run:]
+            )
+            and any(
+                m["type"] == "event"
+                and m.get("run_id") == sid
+                and m["event"]["event"] == "state"
+                and m["event"].get("paused") is True
+                and m["event"].get("holding") is True
+                and m["event"].get("paused_at_ms") == 0
+                for m in ws.received[before_run:]
+            )
+        ):
+            await ws.until(lambda m: True)
         before = len(ws.received)
         status, body = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.throttle": 40}}})
         assert status == 200, body
@@ -1016,6 +1036,92 @@ def test_real_scenario_negative_cases_never_hand_over(tmp_path: Path) -> None:
         assert end_inc["session"]["scenario"]["status"] == "incomplete"
         assert end_inc["session"]["scenario"]["handed_over"] is False
         await ws.close()
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
+
+
+def test_real_run_snapshot_paused_and_ended_preserves_present_peers(tmp_path: Path) -> None:
+    """Real launcher + real ECUs: GET /api/runs/{run_id}/snapshot preserves connected/observed final values across both stop_at_ms completion and stop-session."""
+    from vehicle_sil_gui.contracts import RunSnapshotResponse
+
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+
+        # 1. Start paused, write throttle=50, step 500ms -> paused snapshot observed, then stop -> ended snapshot observed.
+        st, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
+        assert st == 200, started
+        sid, inst = started["run_id"], started["instance"]
+        if not any(
+            m["type"] == "variables"
+            and len(m["variables"]["peers"]) == 2
+            and all(p["connected"] and p["variables"] for p in m["variables"]["peers"])
+            for m in ws.received
+        ):
+            await ws.until(
+                lambda m: m["type"] == "variables"
+                and len(m["variables"]["peers"]) == 2
+                and all(p["connected"] and p["variables"] for p in m["variables"]["peers"])
+            )
+        st_w, body_w = await c.post(
+            "api/write",
+            {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.throttle": 50}}},
+        )
+        assert st_w == 200, body_w
+        await ws.until(is_operation(body_w["operation"], "queued"))
+
+        st_step, _ = await c.post("api/time", {"command": "step", "ms": 500, "run_id": sid, "instance": inst})
+        assert st_step == 200
+        await ws.until(
+            lambda m: m["type"] == "event"
+            and m["event"]["event"] == "state"
+            and m["event"].get("paused") is True
+            and m["event"].get("paused_at_ms") == 500
+        )
+
+        st_snap, snap_paused = await c.get(f"api/runs/{sid}/snapshot")
+        assert st_snap == 200, snap_paused
+        RunSnapshotResponse.model_validate(snap_paused)
+        assert snap_paused["run_state"] == "paused"
+        assert snap_paused["sim_ms"] == 500
+        for peer_name in ("Engine", "Dashboard"):
+            assert snap_paused["peers"][peer_name]["status"] == "observed", snap_paused
+            assert snap_paused["peers"][peer_name]["connected"] is True, snap_paused
+        assert snap_paused["peers"]["Engine"]["values"]["engine.throttle"] == 50.0
+        assert snap_paused["peers"]["Engine"]["values"]["engine.speed"] == 1800.0
+
+        await c.post("api/stop-session", {"run_id": sid, "instance": inst})
+        await ws.until(is_ended)
+
+        st_end, snap_ended = await c.get(f"api/runs/{sid}/snapshot")
+        assert st_end == 200, snap_ended
+        RunSnapshotResponse.model_validate(snap_ended)
+        assert snap_ended["run_state"] == "ended"
+        for peer_name in ("Engine", "Dashboard"):
+            assert snap_ended["peers"][peer_name]["status"] == "observed", snap_ended
+            assert snap_ended["peers"][peer_name]["connected"] is True, snap_ended
+        assert snap_ended["peers"]["Engine"]["values"]["engine.speed"] == 1800.0
+
+        # 2. Normal stop_at_ms completion (speed="max") -> SimulationController stop_at fires before_stop before ECU exit.
+        before = len(ws.received)
+        st2, started2 = await c.post("api/run", {"file": "simulation.yaml", "stop_at_ms": 100, "speed": "max"})
+        assert st2 == 200, started2
+        sid2 = started2["run_id"]
+        if not any(is_ended(m) for m in ws.received[before:]):
+            await ws.until(is_ended)
+
+        st_end2, snap_ended2 = await c.get(f"api/runs/{sid2}/snapshot")
+        assert st_end2 == 200, snap_ended2
+        RunSnapshotResponse.model_validate(snap_ended2)
+        assert snap_ended2["run_state"] == "ended"
+        for peer_name in ("Engine", "Dashboard"):
+            assert snap_ended2["peers"][peer_name]["status"] == "observed", snap_ended2
+            assert snap_ended2["peers"][peer_name]["connected"] is True, snap_ended2
+            assert snap_ended2["peers"][peer_name]["values"], snap_ended2
+        await ws.close()
+
     run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 

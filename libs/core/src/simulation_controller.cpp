@@ -180,10 +180,10 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
             }
         });
     }
+    runtime_->set_stop_observer([this] { end_gate(); });
     if (gate_)
     {
         runtime_->set_step_hold([this](SimTime now, SimDuration step) { return hold_step(now, step); });
-        runtime_->set_stop_observer([this] { end_gate(); });
         gate_->thread = std::thread([this] { run_gate(); }); // last: nothing below may throw
     }
 }
@@ -266,8 +266,25 @@ void SimulationController::run_gate()
     }
 }
 
+void SimulationController::notify_before_stop() noexcept
+{
+    const std::lock_guard lock(before_stop_mutex_);
+    if (before_stop_)
+    {
+        try
+        {
+            before_stop_();
+        }
+        catch (...)
+        {
+            // A before-stop hook must not disturb shutdown.
+        }
+    }
+}
+
 void SimulationController::end_gate() noexcept
 {
+    notify_before_stop();
     if (gate_)
     {
         {
@@ -481,6 +498,12 @@ void SimulationController::set_gate_observer(std::function<void()> observer)
     auto& g = gate();
     const std::lock_guard lock(g.observer_mutex);
     g.observer = std::move(observer);
+}
+
+void SimulationController::set_before_stop(std::function<void()> hook)
+{
+    const std::lock_guard lock(before_stop_mutex_);
+    before_stop_ = std::move(hook);
 }
 
 void SimulationController::set_start_window(std::function<void(const StartWindow& window)> window)
@@ -712,6 +735,7 @@ std::optional<orch::ParticipantState> SimulationController::wait_until_finished(
 
 void SimulationController::stop(std::string_view reason) noexcept
 {
+    notify_before_stop();
     runtime_->stop(reason);
 }
 
