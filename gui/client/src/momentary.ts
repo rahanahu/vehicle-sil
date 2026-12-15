@@ -448,6 +448,7 @@ export function createMomentary(
   let inFlightTarget: 'on' | 'off' | null = null;
   let pendingOff = false;
   let heldOnConfirmed = false;
+  let unknownOnActive = false;
   let releaseUnconfirmed = false;
   let runGeneration = 0;
   let problem: Reason | null = null;
@@ -626,6 +627,7 @@ export function createMomentary(
         if (gen !== runGeneration) return;
         inFlightTarget = null;
         heldOnConfirmed = false;
+        unknownOnActive = false;
         activeTarget = null;
         releaseUnconfirmed = false;
         if (!closed) {
@@ -639,6 +641,7 @@ export function createMomentary(
         if (!sameRunTarget(targetCopy, settledTarget)) {
           inFlightTarget = null;
           heldOnConfirmed = false;
+          unknownOnActive = false;
           activeTarget = null;
           releaseUnconfirmed = false;
           publish();
@@ -647,6 +650,7 @@ export function createMomentary(
         const failure = writeFailure(error);
         inFlightTarget = null;
         heldOnConfirmed = false;
+        unknownOnActive = false;
         activeTarget = null;
         if (!isRunTerminalOrAbsent(front.status.get().run)) {
           releaseUnconfirmed = true;
@@ -682,6 +686,7 @@ export function createMomentary(
     const gen = runGeneration;
     const targetCopy: RunTarget = { instance: pinned.instance, run_id: pinned.run_id };
     inFlightTarget = 'on';
+    unknownOnActive = false;
     problem = null;
 
     let requestPromise: Promise<unknown>;
@@ -706,6 +711,7 @@ export function createMomentary(
         }
         inFlightTarget = null;
         heldOnConfirmed = true;
+        unknownOnActive = false;
         if (!closed) {
           problem = null;
         }
@@ -722,6 +728,7 @@ export function createMomentary(
           inFlightTarget = null;
           pendingOff = false;
           heldOnConfirmed = false;
+          unknownOnActive = false;
           activeTarget = null;
           releaseUnconfirmed = false;
           publish();
@@ -734,14 +741,19 @@ export function createMomentary(
         heldOnConfirmed = false;
         if (sources.size === 0) {
           activeTarget = null;
+          unknownOnActive = false;
         }
         // Never auto-send a compensating OFF after an uncertain ON; mark release unconfirmed instead.
-        if (
-          failure.outcome === 'unknown' &&
-          (hadPendingOff || sources.size === 0) &&
-          !isRunTerminalOrAbsent(front.status.get().run)
-        ) {
-          releaseUnconfirmed = true;
+        if (failure.outcome === 'unknown' && !isRunTerminalOrAbsent(front.status.get().run)) {
+          if (hadPendingOff || sources.size === 0) {
+            releaseUnconfirmed = true;
+            unknownOnActive = false;
+          } else {
+            // Still held while ON outcome is unknown: defer release_unconfirmed to release/disable/unload.
+            unknownOnActive = true;
+          }
+        } else {
+          unknownOnActive = false;
         }
         if (!closed) {
           problem = { code: failure.code, message: failure.message };
@@ -767,6 +779,7 @@ export function createMomentary(
       inFlightTarget = null;
       pendingOff = false;
       heldOnConfirmed = false;
+      unknownOnActive = false;
       sources.clear();
       activeTarget = null;
       releaseUnconfirmed = false;
@@ -785,6 +798,7 @@ export function createMomentary(
       sources.clear();
       pendingOff = false;
       heldOnConfirmed = false;
+      unknownOnActive = false;
       activeTarget = null;
       releaseUnconfirmed = false;
       publish();
@@ -793,7 +807,8 @@ export function createMomentary(
 
     const { enabled } = availabilityOf(status, view);
     if (!enabled) {
-      const hadActive = sources.size > 0 || heldOnConfirmed || inFlightTarget === 'on';
+      const hadActive =
+        sources.size > 0 || heldOnConfirmed || inFlightTarget === 'on' || unknownOnActive;
       sources.clear();
       if (hadActive) {
         if (inFlightTarget === 'on') {
@@ -804,6 +819,12 @@ export function createMomentary(
             return;
           }
           heldOnConfirmed = false;
+          activeTarget = null;
+          if (status.run !== 'stopping') {
+            releaseUnconfirmed = true;
+          }
+        } else if (inFlightTarget === null && unknownOnActive) {
+          unknownOnActive = false;
           activeTarget = null;
           if (status.run !== 'stopping') {
             releaseUnconfirmed = true;
@@ -831,7 +852,9 @@ export function createMomentary(
 
   const fireKeepaliveOff = (): void => {
     const pinned = activeTarget;
+    const hadUnknownOn = unknownOnActive;
     pendingOff = false;
+    unknownOnActive = false;
     const status = front.status.get();
     const connState = front.low.connection?.state?.get?.();
     const sessionReady = front.low.session?.ready?.get?.();
@@ -854,7 +877,7 @@ export function createMomentary(
     heldOnConfirmed = false;
     activeTarget = null;
 
-    if (canKeepalive) {
+    if (canKeepalive && !hadUnknownOn) {
       try {
         const keepaliveOpts = pinned.instance
           ? { instance: pinned.instance, keepalive: true }
@@ -900,7 +923,7 @@ export function createMomentary(
     if (closed) return;
     const removed = sources.delete(key);
     if (sources.size > 0) return;
-    const shouldRelease = removed || heldOnConfirmed || inFlightTarget === 'on';
+    const shouldRelease = removed || heldOnConfirmed || inFlightTarget === 'on' || unknownOnActive;
     if (!shouldRelease) return;
     if (inFlightTarget === 'off' || pendingOff) {
       if (keepalive) fireKeepaliveOff();
@@ -919,6 +942,20 @@ export function createMomentary(
       sendOff(activeTarget);
       return;
     }
+    if (unknownOnActive) {
+      const pinned = activeTarget;
+      unknownOnActive = false;
+      activeTarget = null;
+      if (
+        pinned !== null &&
+        sameRunTarget(pinned, readTarget()) &&
+        !isRunTerminalOrAbsent(front.status.get().run)
+      ) {
+        releaseUnconfirmed = true;
+      }
+      publish();
+      return;
+    }
     activeTarget = null;
     publish();
   };
@@ -928,7 +965,8 @@ export function createMomentary(
     if (closed) return;
     const hadSources = sources.size > 0;
     sources.clear();
-    const shouldRelease = hadSources || heldOnConfirmed || inFlightTarget === 'on';
+    const shouldRelease =
+      hadSources || heldOnConfirmed || inFlightTarget === 'on' || unknownOnActive;
     if (!shouldRelease) {
       publish();
       return;
@@ -950,6 +988,20 @@ export function createMomentary(
       sendOff(activeTarget);
       return;
     }
+    if (unknownOnActive) {
+      const pinned = activeTarget;
+      unknownOnActive = false;
+      activeTarget = null;
+      if (
+        pinned !== null &&
+        sameRunTarget(pinned, readTarget()) &&
+        !isRunTerminalOrAbsent(front.status.get().run)
+      ) {
+        releaseUnconfirmed = true;
+      }
+      publish();
+      return;
+    }
     activeTarget = null;
     publish();
   };
@@ -957,9 +1009,11 @@ export function createMomentary(
   const close = (): void => {
     if (closed) return;
     const wasActive = sources.size > 0 || heldOnConfirmed || inFlightTarget === 'on';
+    const hadUnknownOn = unknownOnActive;
     const canOff = canSendOffNow();
     const pinned = activeTarget;
     closed = true;
+    unknownOnActive = false;
     stopVariable();
     stopStatus();
     stopSession?.();
@@ -974,6 +1028,14 @@ export function createMomentary(
         sendOff(pinned);
         return;
       }
+    }
+    if (
+      hadUnknownOn &&
+      pinned !== null &&
+      sameRunTarget(pinned, readTarget()) &&
+      !isRunTerminalOrAbsent(front.status.get().run)
+    ) {
+      releaseUnconfirmed = true;
     }
     pendingOff = false;
     publish();

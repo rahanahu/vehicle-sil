@@ -1474,4 +1474,90 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
     unbindB();
     ctrl.close();
   });
+
+  it('C3A-B3: sets release_unconfirmed with 0 compensating OFFs when ON fails unknown while held and user subsequently releases or disables', async () => {
+    await deliver(hello(1), synced(1));
+
+    // Case 1: release(source) after unknown ON while held
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrl.state.get().pressed).toBe(true);
+
+      ctrl.release('mouse');
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+
+    // Case 2: releaseAll() after unknown ON while held
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl.releaseAll();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+
+    // Case 3: releaseAll({ keepalive: true }) after unknown ON while held sends 0 compensating keepalive OFFs
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl.releaseAll({ keepalive: true });
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+
+    // Case 4: lifecycle disable (offline) while held after unknown ON sets release_unconfirmed with 0 OFFs
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      sockets.last().close(1006, 'drop');
+      await Promise.resolve();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+  });
 });

@@ -298,12 +298,15 @@ export class RunControl implements ClientRun {
           : null;
     const target =
       explicitTarget !== undefined && explicitTarget !== null
-        ? { ...explicitTarget }
+        ? { instance: explicitTarget.instance, run_id: explicitTarget.run_id }
         : starting
           ? null
           : this.activeTarget();
+    const targetKey = target
+      ? JSON.stringify({ instance: target.instance, run_id: target.run_id })
+      : 'null';
     return {
-      key: starting ?? JSON.stringify(target),
+      key: starting ?? targetKey,
       target,
       send: (force, canSend, onSend) => this.requestStop(force, starting, target, canSend, onSend),
     };

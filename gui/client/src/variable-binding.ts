@@ -277,27 +277,42 @@ export class VariableBinder {
 
   constructor(readonly sources: BindingSources) {
     const reconcile = () => this.reconcileInvalid();
+    const onLinkOrReadyChange = () => {
+      this.reconcileInvalid();
+      if (!this.connected()) {
+        this.cancelOfflineWaiting();
+      }
+    };
     this.stops.push(
       sources.variables.state.subscribe(reconcile),
-      sources.ready.subscribe(reconcile),
+      sources.ready.subscribe(onLinkOrReadyChange),
       sources.session.subscribe(reconcile),
     );
+    if (sources.connectionState) {
+      this.stops.push(sources.connectionState.subscribe(onLinkOrReadyChange));
+    }
     if (sources.subscribeConnectionEpoch) {
       this.stops.push(sources.subscribeConnectionEpoch(() => this.onConnectionEpochChange()));
     }
   }
 
-  /** Cancels waiting unsent admissions on client close without permanently poisoning reconnectable clients. */
+  /**
+   * Cancels waiting unsent admissions on client close without removing internal store
+   * subscriptions, so a raw `GuiClient` that later calls `connect()` keeps full reactivity.
+   */
   dispose(): void {
+    const hadCompound = this.compoundOwner !== null;
     this.compoundOwner = null;
     this.cancelAllWaitingAdmissions(
       new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
     );
     for (const entry of this.entries.values()) {
       entry.pendingLatest = null;
+      this.pruneIfIdle(entry);
     }
-    for (const stop of this.stops) stop();
-    this.stops.length = 0;
+    if (hadCompound) {
+      this.notifyCompoundChange();
+    }
   }
 
   /** Binds to a variable (ClientVariables.bind). */
@@ -709,11 +724,13 @@ export class VariableBinder {
 
   private cancelAllWaitingAdmissions(error: ActionError): void {
     const seen = new Set<ExplicitAdmission>();
+    const affected = new Set<Entry>();
     for (const entry of this.entries.values()) {
       for (const admission of entry.waitQueue) {
         if (admission.state === 'waiting') seen.add(admission);
       }
     }
+    // Pass 1: atomically detach every waiting admission from all keys before any subscriber or rejection runs.
     for (const admission of seen) {
       admission.state = 'done';
       this.detachAdmissionAbort(admission);
@@ -721,8 +738,21 @@ export class VariableBinder {
         const entry = this.entries.get(key);
         if (!entry) continue;
         const idx = entry.waitQueue.indexOf(admission);
-        if (idx >= 0) entry.waitQueue.splice(idx, 1);
+        if (idx >= 0) {
+          entry.waitQueue.splice(idx, 1);
+          affected.add(entry);
+        }
       }
+    }
+    for (const entry of affected) {
+      this.pruneIfIdle(entry);
+    }
+    // Pass 2: notify subscribers on affected keys.
+    for (const entry of affected) {
+      this.changed(entry);
+    }
+    // Pass 3: reject cancelled admissions.
+    for (const admission of seen) {
       admission.reject(error);
     }
   }
@@ -944,6 +974,8 @@ export class VariableBinder {
     if (finalGateError) {
       this.detachAdmissionAbort(admission);
       admission.state = 'done';
+      // Pass 1: atomically release sendingOwner and restore state on ALL keys before any subscriber runs.
+      const sameRunEntries: Entry[] = [];
       for (const snap of snapshots) {
         const { entry } = snap;
         if (entry.sendingOwner === owner) entry.sendingOwner = null;
@@ -959,7 +991,16 @@ export class VariableBinder {
         }
         if (this.entries.get(entry.key) === entry) {
           this.pruneIfIdle(entry);
-          this.changed(entry);
+          sameRunEntries.push(entry);
+        }
+      }
+      // Pass 2: notify subscribers on all affected keys.
+      for (const entry of sameRunEntries) {
+        this.changed(entry);
+      }
+      // Pass 3: schedule next waiters/latest writes on all affected keys.
+      for (const entry of sameRunEntries) {
+        if (this.entries.get(entry.key) === entry) {
           this.scheduleKey(entry);
         }
       }
@@ -975,13 +1016,17 @@ export class VariableBinder {
     };
 
     const handleSettled = (outcome: OperationView | WriteError) => {
+      const failure =
+        outcome instanceof WriteError && admission.toActionError
+          ? admission.toActionError(outcome)
+          : null;
+      const toNotify: Entry[] = [];
       for (const entry of entries) {
         entry.unsettledOwners.delete(owner.ownerId);
         const sameRun = this.entries.get(entry.key) === entry;
         if (outcome instanceof WriteError) {
           if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
           if (sameRun) {
-            const failure = admission.toActionError ? admission.toActionError(outcome) : null;
             entry.problem = failure
               ? { code: failure.code, message: failure.message }
               : { code: outcome.code ?? outcome.kind, message: outcome.message };
@@ -992,7 +1037,7 @@ export class VariableBinder {
                 code: outcome.code,
               };
             }
-            this.changed(entry);
+            toNotify.push(entry);
           }
         } else {
           const peerResult = Object.hasOwn(outcome.peers, entry.ref.peer)
@@ -1005,7 +1050,7 @@ export class VariableBinder {
               if (entry.shownOwnerId === owner.ownerId) {
                 entry.status = { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null };
               }
-              this.changed(entry);
+              toNotify.push(entry);
             }
           } else {
             if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
@@ -1017,10 +1062,13 @@ export class VariableBinder {
               if (entry.shownOwnerId === owner.ownerId) {
                 entry.status = { kind: 'failed', message, code };
               }
-              this.changed(entry);
+              toNotify.push(entry);
             }
           }
         }
+      }
+      for (const entry of toNotify) {
+        this.changed(entry);
       }
     };
 
@@ -1043,6 +1091,7 @@ export class VariableBinder {
         });
       }
       if (!admission.silentView && !settledSynchronously) {
+        const queuedNotify: Entry[] = [];
         for (const entry of entries) {
           if (this.entries.get(entry.key) === entry && entry.shownOwnerId === owner.ownerId) {
             entry.status = {
@@ -1050,8 +1099,11 @@ export class VariableBinder {
               seq,
               value: admission.valuesByKey.get(entry.key)!,
             };
-            this.changed(entry);
+            queuedNotify.push(entry);
           }
+        }
+        for (const entry of queuedNotify) {
+          this.changed(entry);
         }
       }
       for (const entry of entries) {
@@ -1076,13 +1128,15 @@ export class VariableBinder {
       },
       (error: unknown) => {
         admission.state = 'done';
+        const failure =
+          !admission.silentView && admission.toActionError ? admission.toActionError(error) : null;
+        // Pass 1: atomically release sendingOwner and update view state on ALL keys before any subscriber runs.
+        const sameRunEntries: Entry[] = [];
         for (const entry of entries) {
           if (entry.sendingOwner === owner) entry.sendingOwner = null;
           if (!admission.silentView && entry.lastOwnerId === owner.ownerId) entry.pending = null;
-          const sameRun = this.entries.get(entry.key) === entry;
-          if (sameRun) {
+          if (this.entries.get(entry.key) === entry) {
             if (!admission.silentView) {
-              const failure = admission.toActionError ? admission.toActionError(error) : null;
               if (error instanceof WriteError) {
                 entry.problem = failure
                   ? { code: failure.code, message: failure.message }
@@ -1100,8 +1154,19 @@ export class VariableBinder {
                   };
                 }
               }
-              this.changed(entry);
             }
+            sameRunEntries.push(entry);
+          }
+        }
+        // Pass 2: notify subscribers on all affected keys.
+        if (!admission.silentView) {
+          for (const entry of sameRunEntries) {
+            this.changed(entry);
+          }
+        }
+        // Pass 3: schedule next waiters/latest writes on all affected keys.
+        for (const entry of sameRunEntries) {
+          if (this.entries.get(entry.key) === entry) {
             this.scheduleKey(entry);
           }
         }
@@ -1137,21 +1202,36 @@ export class VariableBinder {
     this.changed(entry);
   }
 
-  private onConnectionEpochChange(): void {
-    if (!this.connected()) {
-      this.cancelAllWaitingAdmissions(
-        new ActionError('offline', 'the connection to the GUI server is down', 'refused'),
-      );
-      for (const entry of this.entries.values()) {
-        if (entry.pendingLatest !== null && entry.sendingOwner === null) {
-          entry.pendingLatest = null;
+  private cancelOfflineWaiting(): void {
+    this.cancelAllWaitingAdmissions(
+      new ActionError('offline', 'the connection to the GUI server is down', 'refused'),
+    );
+    const updated: Entry[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.pendingLatest !== null) {
+        const clearedSeq = entry.pendingLatest.entrySeq;
+        entry.pendingLatest = null;
+        if (entry.sendingOwner === null) {
           entry.pending = null;
           entry.shownOwnerId = null;
           entry.status = { kind: 'dropped', message: DROPPED_MESSAGE };
           entry.invalidInfo = undefined;
-          this.changed(entry);
+          this.pruneIfIdle(entry);
+          updated.push(entry);
+        } else if (entry.lastOwnerId === clearedSeq) {
+          entry.pending = null;
+          updated.push(entry);
         }
       }
+    }
+    for (const entry of updated) {
+      this.changed(entry);
+    }
+  }
+
+  private onConnectionEpochChange(): void {
+    if (!this.connected()) {
+      this.cancelOfflineWaiting();
     }
   }
 
@@ -1274,9 +1354,15 @@ export class VariableBinder {
       entry.unsettledOwners.delete(ownerId);
       if (entry.sendingOwner === owner) {
         entry.sendingOwner = null;
-        entry.pendingLatest = null;
+        if (
+          entry.pendingLatest !== null &&
+          (entry.waitQueue.length === 0 ||
+            entry.pendingLatest.entrySeq < entry.waitQueue[0].ownerId)
+        ) {
+          entry.pendingLatest = null;
+        }
       }
-      if (entry.lastOwnerId === ownerId) {
+      if (entry.lastOwnerId === ownerId && entry.pendingLatest === null) {
         entry.pending = null;
       }
       if (this.entries.get(entry.key) === entry) {

@@ -1908,6 +1908,112 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         forceReq.flush({ instance: 'x', run_id: '1' });
         await expect(forceP).resolves.toBeUndefined();
       });
+
+      it('C3A-B1: initial connecting synced(A) -> session(B) (earlier subscriber and same-batch) rejects argless stop/forceStop with 0 HTTP POSTs', async () => {
+        for (const mode of ['subscriber', 'same-batch'] as const) {
+          for (const method of ['stop', 'forceStop'] as const) {
+            const http = new FakeHttp();
+            const fake = new FakeWebSockets();
+            const sentBodies: unknown[] = [];
+            const transport: HttpTransport = (req, done) => {
+              if (req.path === 'api/stop-session') sentBodies.push(req.body);
+              http.transport(req, done);
+            };
+            const connectP = connect({
+              baseUrl: 'http://127.0.0.1:1/',
+              token: 'secret',
+              batchMs: 0,
+              http: transport,
+              socket: fake.factory,
+              answerTimeoutMs: 1000,
+              onError: (error) => {
+                throw error;
+              },
+            });
+            http.expectOne('api/app').flush(harness.app());
+            const front = await connectP;
+            const socket = fake.last();
+            socket.open();
+            expect(front.status.get().link).toBe('connecting');
+            expect(front.low.session.currentTarget()).toBeNull();
+
+            let stopStatus: (() => void) | undefined;
+            if (mode === 'subscriber') {
+              let switched = false;
+              stopStatus = front.status.subscribe((s) => {
+                if (!switched && s.link === 'online' && s.run_id === 'x-1') {
+                  switched = true;
+                  socket.send({
+                    type: 'session',
+                    stream_seq: 3,
+                    session: summary({}, 'x-2'),
+                  });
+                }
+              });
+            }
+
+            const p = front.run[method]().catch((e: unknown) => e);
+            socket.send(
+              helloMsg({
+                stream_seq: 1,
+                instance: 'x',
+                session: summary({}, 'x-1'),
+                allowed: serverAllowed(1, startOk, ok),
+              }),
+            );
+            socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+            if (mode === 'same-batch') {
+              socket.send({
+                type: 'session',
+                stream_seq: 3,
+                session: summary({}, 'x-2'),
+              });
+            }
+            await vi.advanceTimersByTimeAsync(0);
+
+            expect(sentBodies).toHaveLength(0);
+            http.expectNone('api/stop-session');
+            expect(await p).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+            stopStatus?.();
+            front.close();
+          }
+        }
+      });
+
+      it('C3A-OCD1: argless stop/forceStop retain offline stop for last authenticated matching run and refuse unauthenticated offline', async () => {
+        // 1) Authenticated then offline: argless stop/forceStop target the last authenticated matching run
+        const rig = await running();
+        rig.socket.fail();
+        await rig.turn();
+        expect(rig.front.status.get().link).toBe('offline');
+        const stopP = rig.front.run.stop();
+        const stopReq = rig.http.expectOne('api/stop-session');
+        expect(stopReq.request.body).toEqual({ force: false, instance: 'x', run_id: '1' });
+        stopReq.flush({ instance: 'x', run_id: '1' });
+        await expect(stopP).resolves.toBeUndefined();
+
+        const forceP = rig.front.run.forceStop();
+        const forceReq = rig.http.expectOne('api/stop-session');
+        expect(forceReq.request.body).toEqual({ force: true, instance: 'x', run_id: '1' });
+        forceReq.flush({ instance: 'x', run_id: '1' });
+        await expect(forceP).resolves.toBeUndefined();
+
+        // 2) Never authenticated (currentInstance === null) and offline -> 0 HTTP, offline/refused
+        const unauth = await open();
+        unauth.socket.fail();
+        await unauth.turn();
+        expect(unauth.front.status.get().link).toBe('offline');
+        await expect(unauth.front.run.stop()).rejects.toMatchObject({
+          code: 'offline',
+          outcome: 'refused',
+        });
+        await expect(unauth.front.run.forceStop()).rejects.toMatchObject({
+          code: 'offline',
+          outcome: 'refused',
+        });
+        unauth.http.expectNone('api/stop-session');
+        unauth.front.close();
+      });
     });
   });
 });

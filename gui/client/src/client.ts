@@ -89,7 +89,7 @@ import {
   readSavedConfig,
 } from './protocol';
 import { ClientRun, RunControl } from './run';
-import { ClientSession, SessionFeed } from './session';
+import { ClientSession, SessionFeed, registerSessionSyncedTarget } from './session';
 import { ANSWER_TIMEOUT_MS, ClientTime, TimeControl } from './time';
 import { parseServerUrl } from './token';
 import { webSocketUrl } from './urls';
@@ -1347,6 +1347,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   clientStaleChecks.set(client, (ref) => variables.isStale(ref));
   clientBatches.set(client, batch);
   clientBinders.set(client, binder);
+  registerSessionSyncedTarget(client.session, () => session.syncedTarget());
   return {
     client,
     http,

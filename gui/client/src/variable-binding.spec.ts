@@ -2383,4 +2383,185 @@ describe('client.variables.bind', () => {
     http.expectNone('api/write');
     demand.close();
   });
+
+  it('C3A-B2: WS disconnect immediately cancels queued waitQueue admissions, releases sibling keys, clears pendingLatest, and unblocks compound step once in-flight HTTP settles', async () => {
+    await deliver(hello(), synced());
+    const binder = clientVariableBinder(client)!;
+    const bindDemand = client.variables.bind(ref('engine.demand'));
+    const bindOffset = client.variables.bind(ref('engine.offset'));
+
+    // W1 in-flight on engine.demand
+    const p1 = front.variable('Engine.engine.demand').enqueue(1);
+    const req1 = http.expectOne('api/write');
+
+    // W2 multi-key queued on { engine.demand, engine.offset }, plus pendingLatest on engine.offset
+    let w2Rejected = false;
+    const p2 = front
+      .enqueueVariables({ Engine: { 'engine.demand': 2, 'engine.offset': 2 } })
+      .catch((e: unknown) => {
+        w2Rejected = true;
+        return e;
+      });
+    bindOffset.write(99);
+
+    expect(binder.hasActiveWrite(ref('engine.offset'))).toBe(true);
+
+    // WS disconnects (close 1006 -> bumpLinkEpoch before stateValue.set('closed'))
+    socket().close(1006, 'drop');
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Immediately offline (well before 500ms reconnect backoff): W2 must already be rejected and sibling key released!
+    expect(w2Rejected).toBe(true);
+    expect(await p2).toMatchObject({ code: 'offline', outcome: 'refused' });
+    expect(binder.hasActiveWrite(ref('engine.offset'))).toBe(false);
+
+    // Once W1's in-flight HTTP settles, no active admission remains and beginCompoundStep() succeeds
+    req1.flush({ run_id: '1', operation: 1 });
+    await expect(p1).resolves.toMatchObject({ seq: 1 });
+    expect(binder.hasActiveNormalWriteAdmission()).toBe(false);
+    const tok = binder.beginCompoundStep();
+    expect(tok).not.toBeNull();
+    expect(binder.endCompoundStep(tok!)).toBe(true);
+
+    bindDemand.close();
+    bindOffset.close();
+  });
+
+  it('C3A-B4: sendLatest HTTP 409 error preserves newer pendingLatest queued after an intervening explicit enqueue', async () => {
+    await deliver(hello(), synced());
+    const bindDemand = client.variables.bind(ref('engine.demand'));
+
+    bindDemand.write(10);
+    const req10 = http.expectOne('api/write');
+    expect(req10.request.body).toMatchObject({ writes: { Engine: { 'engine.demand': 10 } } });
+
+    const p20 = front.variable('Engine.engine.demand').enqueue(20);
+    bindDemand.write(30);
+
+    // 10 fails HTTP 409 -> 20 dispatches next, then 30 dispatches after 20!
+    req10.flush(
+      { error: { code: 'write-in-progress', message: 'busy' } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await Promise.resolve();
+
+    const req20 = http.expectOne('api/write');
+    expect(req20.request.body).toMatchObject({ writes: { Engine: { 'engine.demand': 20 } } });
+    req20.flush({ run_id: '1', operation: 2 });
+    await expect(p20).resolves.toMatchObject({ seq: 2 });
+
+    const req30 = http.expectOne('api/write');
+    expect(req30.request.body).toMatchObject({ writes: { Engine: { 'engine.demand': 30 } } });
+    req30.flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+
+    expect(bindDemand.state.get().writeStatus).toEqual({ kind: 'queued', seq: 3, value: 30 });
+    bindDemand.close();
+  });
+
+  it('C3A-B5: multi-key HTTP-error and finalGateError rollback release all keys atomically before notifying any subscriber', async () => {
+    await deliver(hello(), synced());
+    const binder = clientVariableBinder(client)!;
+    const bindA = client.variables.bind(ref('engine.demand'));
+    const bindB = client.variables.bind(ref('engine.offset'));
+
+    // (a) HTTP 409 error on multi-key batch
+    let httpErrBStatus: string | null = null;
+    let httpErrCompoundOk: boolean | null = null;
+    const stopA1 = bindA.state.subscribe((s) => {
+      if (s.writeStatus.kind === 'refused' && httpErrBStatus === null) {
+        httpErrBStatus = bindB.state.get().writeStatus.kind;
+        const tok = binder.beginCompoundStep();
+        httpErrCompoundOk = tok !== null;
+        if (tok) binder.endCompoundStep(tok);
+      }
+    });
+    const pHttpErr = front
+      .enqueueVariables({ Engine: { 'engine.demand': 1, 'engine.offset': 2 } })
+      .catch((e: unknown) => e);
+    http
+      .expectOne('api/write')
+      .flush(
+        { error: { code: 'write-in-progress', message: 'busy' } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await pHttpErr;
+    stopA1();
+    expect(httpErrBStatus).toBe('refused');
+    expect(httpErrCompoundOk).toBe(true);
+
+    // (b) finalGateError rollback (abort inside A's sending subscriber)
+    const ac = new AbortController();
+    let rollbackBStatus: string | null = null;
+    let rollbackCompoundOk: boolean | null = null;
+    let sawSending = false;
+    const stopA2 = bindA.state.subscribe((s) => {
+      if (!sawSending && s.writeStatus.kind === 'sending') {
+        sawSending = true;
+        ac.abort();
+      } else if (sawSending && s.writeStatus.kind !== 'sending' && rollbackBStatus === null) {
+        rollbackBStatus = bindB.state.get().writeStatus.kind;
+        const tok = binder.beginCompoundStep();
+        rollbackCompoundOk = tok !== null;
+        if (tok) binder.endCompoundStep(tok);
+      }
+    });
+    const pRollback = front
+      .enqueueVariables(
+        { Engine: { 'engine.demand': 3, 'engine.offset': 4 } },
+        { signal: ac.signal },
+      )
+      .catch((e: unknown) => e);
+    expect(await pRollback).toMatchObject({ code: 'aborted', outcome: 'refused' });
+    stopA2();
+    http.expectNone('api/write');
+    expect(rollbackBStatus).not.toBe('sending');
+    expect(rollbackCompoundOk).toBe(true);
+
+    bindA.close();
+    bindB.close();
+  });
+
+  it('C3A-N2: VariableBinder retains reactive subscriptions across raw GuiClient close() -> connect()', async () => {
+    await deliver(hello(), synced());
+    const binder = clientVariableBinder(client)!;
+    const bindDemand = client.variables.bind(ref('engine.demand'));
+
+    client.close();
+    client.connect();
+    socket().open();
+    deliver = createStreamDeliver(socket);
+    await deliver(hello(), synced());
+
+    // 1) reconcileInvalid still clears client-side invalid status when write becomes blocked after reconnect
+    bindDemand.reject('out of range');
+    expect(bindDemand.state.get().writeStatus).toEqual({
+      kind: 'invalid',
+      message: 'out of range',
+    });
+    await deliver(hello('ready', '1', { variables: variables('ready', false) }), synced());
+    expect(bindDemand.state.get().writeStatus.kind).toBe('idle');
+
+    // 2) WS disconnect still immediately cancels queued waitQueue admissions after close() -> connect()
+    await deliver(hello(), synced());
+    const p1 = front.variable('Engine.engine.demand').enqueue(1);
+    const req1 = http.expectOne('api/write');
+    let w2Cancelled = false;
+    const p2 = front
+      .variable('Engine.engine.demand')
+      .enqueue(2)
+      .catch((e: unknown) => {
+        w2Cancelled = true;
+        return e;
+      });
+    socket().close(1006, 'drop');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(w2Cancelled).toBe(true);
+    expect(await p2).toMatchObject({ code: 'offline', outcome: 'refused' });
+    req1.flush({ run_id: '1', operation: 1 });
+    await expect(p1).resolves.toMatchObject({ seq: 1 });
+    expect(binder.hasActiveNormalWriteAdmission()).toBe(false);
+
+    bindDemand.close();
+  });
 });

@@ -17,7 +17,7 @@ import type {
 import { ActionError } from './front-types';
 import type { Snapshot } from './front-compose';
 import type { StopCapture } from './run';
-import { sameRunTarget, type RunTarget } from './session';
+import { readSessionSyncedTarget, sameRunTarget, type RunTarget } from './session';
 import { isRunActive } from './session-state';
 import { linkOf, linkProblem, runOf } from './front-compose';
 import {
@@ -1003,7 +1003,7 @@ export class FrontActions {
     signal?: AbortSignalLike,
     timeoutMs?: number,
     entryTarget: RunTarget | null = this.snapshotTarget(),
-  ): Promise<void> {
+  ): Promise<RunTarget | null> {
     if (this.disposed) {
       return Promise.reject(
         new ActionError('closed', `the client was closed before ${opLabel} was sent`, 'refused'),
@@ -1015,10 +1015,10 @@ export class FrontActions {
       );
     }
     const isDone = () => linkOf(this.src.snapshot()) !== 'connecting' || (extraDone?.() ?? false);
-    if (isDone()) return Promise.resolve();
+    if (isDone()) return Promise.resolve(entryTarget ?? this.snapshotTarget());
 
     const budgetMs = timeoutMs ?? this.src.answerTimeoutMs;
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<RunTarget | null>((resolve, reject) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined = undefined;
       const unsubscribes: (() => void)[] = [];
@@ -1057,11 +1057,19 @@ export class FrontActions {
       };
       const finishReady = () => {
         const link = linkOf(this.src.snapshot());
+        const currentTarget = this.snapshotTarget();
+        const syncedTargetRaw = readSessionSyncedTarget(this.src.low.session);
+        const syncedTarget = syncedTargetRaw
+          ? { instance: syncedTargetRaw.instance, run_id: syncedTargetRaw.run_id }
+          : null;
         if (
           link !== 'rejected' &&
           link !== 'incompatible' &&
-          entryTarget !== null &&
-          !sameRunTarget(entryTarget, this.src.low.session.currentTarget())
+          ((entryTarget !== null && !sameRunTarget(entryTarget, currentTarget)) ||
+            (entryTarget === null &&
+              link === 'online' &&
+              (syncedTarget !== null || currentTarget !== null) &&
+              !sameRunTarget(syncedTarget, currentTarget)))
         ) {
           const err = new ActionError(
             'session-changed',
@@ -1071,7 +1079,7 @@ export class FrontActions {
           reject(recordOnFailure ? this.record(err) : err);
           return;
         }
-        resolve();
+        resolve(entryTarget ?? syncedTarget);
       };
       const check = () => {
         if (this.disposed) {
@@ -1286,7 +1294,7 @@ export class FrontActions {
         undefined,
         entryTarget,
       ).then(
-        () => {
+        (syncedTarget) => {
           if (this.syncingStop?.promise === pending) this.syncingStop = null;
           if (this.disposed) {
             return Promise.reject(
@@ -1310,7 +1318,7 @@ export class FrontActions {
               ),
             );
           }
-          return this.stopReady(explicitTarget ?? entryTarget ?? undefined);
+          return this.stopReady(explicitTarget ?? entryTarget ?? syncedTarget ?? undefined);
         },
         (error: unknown) => {
           if (this.syncingStop?.promise === pending) this.syncingStop = null;
@@ -1389,7 +1397,7 @@ export class FrontActions {
         undefined,
         entryTarget,
       ).then(
-        () => {
+        (syncedTarget) => {
           if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
           if (this.disposed) {
             return Promise.reject(
@@ -1417,7 +1425,7 @@ export class FrontActions {
               ),
             );
           }
-          return this.forceStopReady(explicitTarget ?? entryTarget ?? undefined);
+          return this.forceStopReady(explicitTarget ?? entryTarget ?? syncedTarget ?? undefined);
         },
         (error: unknown) => {
           if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
@@ -1648,7 +1656,8 @@ export class FrontActions {
 
     if (linkOf(this.src.snapshot()) === 'connecting') {
       return this.waitForSync(op, true, undefined, signal, options.timeoutMs, entryTarget).then(
-        () => this.executeTimeReady<R>(op, baseBody, options, entryTarget, deadline),
+        (syncedTarget) =>
+          this.executeTimeReady<R>(op, baseBody, options, entryTarget ?? syncedTarget, deadline),
       );
     }
     return this.executeTimeReady<R>(op, baseBody, options, entryTarget, deadline);

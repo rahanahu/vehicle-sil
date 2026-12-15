@@ -2126,5 +2126,149 @@ describe('the front door: a variable', () => {
       }
       ctx.front.close();
     });
+
+    it.each(ALL_WRITE_PATHS)(
+      'C3A-B1 (%s): initial connecting synced(A) -> session(B) via earlier status subscriber emits 0 HTTP POSTs',
+      async (kind) => {
+        const http = new FakeHttp();
+        const fake = new FakeWebSockets();
+        const sentBodies: unknown[] = [];
+        const transport: HttpTransport = (req, done) => {
+          if (req.path === 'api/write') sentBodies.push(req.body);
+          http.transport(req, done);
+        };
+        const connectP = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          batchMs: 0,
+          http: transport,
+          socket: fake.factory,
+          answerTimeoutMs: 1000,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        http.expectOne('api/app').flush(harness.app());
+        const front = await connectP;
+        const socket = fake.last();
+        socket.open();
+        expect(front.status.get().link).toBe('connecting');
+        expect(front.low.session.currentTarget()).toBeNull();
+
+        let switched = false;
+        const stopStatus = front.status.subscribe((s) => {
+          if (!switched && s.link === 'online' && s.run_id === 'x-1') {
+            switched = true;
+            socket.send({
+              type: 'session',
+              stream_seq: 3,
+              session: {
+                ...summary({ launcher_state: stateEvent(1) }, 'x-2'),
+                variables: multiVars(),
+              },
+            });
+          }
+        });
+
+        const v = front.variable('Engine.rpm');
+        const p =
+          kind === 'variable.enqueue'
+            ? v.enqueue(11)
+            : kind === 'variable.write'
+              ? v.write(11)
+              : kind === 'enqueueVariables'
+                ? front.enqueueVariables({ Engine: { rpm: 11 } })
+                : front.writeVariables({ Engine: { rpm: 11 } });
+        const result = p.catch((e: unknown) => e);
+
+        socket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: {
+              ...summary({ launcher_state: stateEvent(1) }, 'x-1'),
+              variables: multiVars(),
+            },
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+        );
+        socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(sentBodies).toHaveLength(0);
+        http.expectNone('api/write');
+        expect(await result).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        stopStatus();
+        front.close();
+      },
+    );
+
+    it.each(ALL_WRITE_PATHS)(
+      'C3A-B1 (%s): initial connecting same-batch [hello(A), synced(A), session(B)] emits 0 HTTP POSTs',
+      async (kind) => {
+        const http = new FakeHttp();
+        const fake = new FakeWebSockets();
+        const sentBodies: unknown[] = [];
+        const transport: HttpTransport = (req, done) => {
+          if (req.path === 'api/write') sentBodies.push(req.body);
+          http.transport(req, done);
+        };
+        const connectP = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          batchMs: 0,
+          http: transport,
+          socket: fake.factory,
+          answerTimeoutMs: 1000,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        http.expectOne('api/app').flush(harness.app());
+        const front = await connectP;
+        const socket = fake.last();
+        socket.open();
+        expect(front.status.get().link).toBe('connecting');
+        expect(front.low.session.currentTarget()).toBeNull();
+
+        const v = front.variable('Engine.rpm');
+        const p =
+          kind === 'variable.enqueue'
+            ? v.enqueue(22)
+            : kind === 'variable.write'
+              ? v.write(22)
+              : kind === 'enqueueVariables'
+                ? front.enqueueVariables({ Engine: { rpm: 22 } })
+                : front.writeVariables({ Engine: { rpm: 22 } });
+        const result = p.catch((e: unknown) => e);
+
+        socket.send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'x',
+            session: {
+              ...summary({ launcher_state: stateEvent(1) }, 'x-1'),
+              variables: multiVars(),
+            },
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+        );
+        socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
+        socket.send({
+          type: 'session',
+          stream_seq: 3,
+          session: {
+            ...summary({ launcher_state: stateEvent(1) }, 'x-2'),
+            variables: multiVars(),
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(sentBodies).toHaveLength(0);
+        http.expectNone('api/write');
+        expect(await result).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        front.close();
+      },
+    );
   });
 });
