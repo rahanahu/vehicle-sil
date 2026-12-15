@@ -2039,12 +2039,18 @@ describe('client.variables.bind', () => {
       expect(seenMultiHop.every((e) => e.varSession === '3' && !e.canWrite)).toBe(true);
       expect(http.requests).toHaveLength(0);
 
-      // 2. Reconnect hello carrying settled operations for run 3 coalesced with a switch to run 4.
+      // 2. WS disconnect immediately settles open writeOn3 as disconnected/unknown (S-2);
+      // reconnect hello carrying run 3's settled op coalesced with a switch to run 4 never resurrects writeOn3.
       await deliver({ type: 'variables', run_id: '3', variables: variables('ready') });
-      const writeOn3 = fvar.write(42);
+      const writeOn3 = fvar.write(42).catch((e: unknown) => e);
       http.expectOne('api/write').flush({ run_id: '3', operation: 7 });
 
       socket().fail();
+      await expect(writeOn3).resolves.toMatchObject({
+        code: 'disconnected',
+        outcome: 'unknown',
+        operation: { session: '3', seq: 7 },
+      });
       await vi.advanceTimersByTimeAsync(550);
       socket().open();
 
@@ -2082,15 +2088,6 @@ describe('client.variables.bind', () => {
         { type: 'variables', run_id: '4', variables: variables('ready') },
       );
 
-      await expect(writeOn3).resolves.toEqual({
-        session: '3',
-        seq: 7,
-        peer: 'Engine',
-        name: 'engine.demand',
-        value: 42,
-        appliedAtMs: 200,
-        late: false,
-      });
       expect(client.variables.state.get().session).toBe('4');
       stopSub();
     });
@@ -2424,9 +2421,9 @@ describe('client.variables.bind', () => {
     expect(await p2).toMatchObject({ code: 'offline', outcome: 'refused' });
     expect(binder.hasActiveWrite(ref('engine.offset'))).toBe(false);
 
-    // Once W1's in-flight HTTP settles, no active admission remains and beginCompoundStep() succeeds
+    // S-2: WS disconnect also immediately settles in-flight W1 as disconnected/unknown and unblocks compound step; late HTTP 200 is ignored
+    await expect(p1).resolves.toMatchObject({ code: 'disconnected', outcome: 'unknown' });
     req1.flush({ run_id: '1', operation: 1 });
-    await expect(p1).resolves.toMatchObject({ seq: 1 });
     expect(binder.hasActiveNormalWriteAdmission()).toBe(false);
     const tok = binder.beginCompoundStep();
     expect(tok).not.toBeNull();
@@ -2570,8 +2567,8 @@ describe('client.variables.bind', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(w2Cancelled).toBe(true);
     expect(await p2).toMatchObject({ code: 'offline', outcome: 'refused' });
+    await expect(p1).resolves.toMatchObject({ code: 'disconnected', outcome: 'unknown' });
     req1.flush({ run_id: '1', operation: 1 });
-    await expect(p1).resolves.toMatchObject({ seq: 1 });
     expect(binder.hasActiveNormalWriteAdmission()).toBe(false);
 
     bindDemand.close();
@@ -2701,8 +2698,8 @@ describe('client.variables.bind', () => {
     // Atomic Pass 1 -> single Pass 2 notification on engine.offset (not two separate notifications)
     expect(offsetDisconnectNotifications).toBe(1);
 
+    await expect(p1).resolves.toMatchObject({ code: 'disconnected', outcome: 'unknown' });
     req1.flush({ run_id: '1', operation: 1 });
-    await expect(p1).resolves.toMatchObject({ seq: 1 });
     expect(bindDemand.state.get().pending).toBeNull();
 
     // Reconnect for (b)

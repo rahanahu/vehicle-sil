@@ -219,6 +219,17 @@ export function onItsWay(session: SessionView | null): boolean {
   const last = session?.lastCommand;
   if (!isRunActive(session) || !last || !last.accepted || last.atMs === null) return false;
   if (last.name !== 'step' && last.name !== 'run_until') return false;
+  const state = session?.launcherState;
+  if (!state || state.paused !== true) return true;
+  if (state.holding === true) return true;
+  if (last.timeEpoch !== undefined && state.time_epoch !== undefined) {
+    if (state.time_epoch < last.timeEpoch) return true;
+    if (state.time_epoch > last.timeEpoch) return false;
+  }
+  if (state.paused_at_ns !== undefined && state.paused_at_ns !== null) {
+    const targetNs = BigInt(Math.round(last.atMs * 1_000_000));
+    return state.paused_at_ns < targetNs;
+  }
   const stands = standsAt(session);
   return !(stands !== null && stands >= last.atMs);
 }

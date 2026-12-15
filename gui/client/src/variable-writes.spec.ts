@@ -271,25 +271,27 @@ describe('the writes of a bound variable', () => {
     expectNextIsSent(70);
   });
 
-  it('keeps waiting for its own open write after a reconnection with many operations after it', async () => {
-    // A write while paused: does not settle until time advances
+  it('immediately settles open write to unknown on WS disconnect and never resurrects it after reconnect (S-2)', async () => {
     writes.write(OFFSET, 50);
     requests()[0].flush({ run_id: '1', operation: 1 });
     await deliver(operation(1, 'queued', false));
+    expect(status()).toEqual({ kind: 'queued', seq: 1, value: 50 });
+    expect(pending()).toBe(50);
+
     socket().fail();
+    expect(status()).toMatchObject({ kind: 'no-answer', code: 'disconnected' });
+    expect(pending()).toBeNull();
+
     await vi.advanceTimersByTimeAsync(500);
     socket().open();
-    // 39 operations followed meanwhile: the summary has the unsettled 1 and the last 32. The boundary is 9
     const kept = [listed(1, 'queued', false)];
     for (let seq = 9; seq <= 40; seq++) kept.push(listed(seq, 'applied', true));
     await deliver(
       hello(1, { operations: kept, operations_from_seq: 9, operations_open_omitted: 0 }),
       synced(1),
     );
-    expect(status()).toEqual({ kind: 'queued', seq: 1, value: 50 });
-    expect(pending()).toBe(50);
     await deliver(operation(1, 'applied', true));
-    expect(status()).toEqual({ kind: 'applied', atMs: 200 });
+    expect(status()).toMatchObject({ kind: 'no-answer', code: 'disconnected' });
     expect(pending()).toBeNull();
   });
 

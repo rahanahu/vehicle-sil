@@ -1,0 +1,194 @@
+// Pure write-outcome, operation-detail normalization, HTTP error classification, and wire-order
+// partial-rejection helpers shared across WriteTracker, FrontActions, FrontVariable, VariableBinder,
+// and custom elements. Zero runtime class imports so elements bundles never duplicate ActionError/WriteError.
+import type { WriteOutcomePhase } from './variable-state';
+import type { OperationPeer, OperationView } from './variables-types';
+
+/** Server 503 error codes guaranteed to be pre-send refusals (zero side effects). */
+export const PRE_SEND_503_CODES: ReadonlySet<string> = new Set([
+  'check-busy',
+  'write-busy',
+  'launcher-unusable',
+  'too-many-connections',
+  'codec-unavailable',
+]);
+
+/** Settled peer states guaranteed to have applied zero writes. */
+const DEFINITIVELY_ZERO_APPLIED_PEER_STATES: ReadonlySet<string> = new Set([
+  'late',
+  'cancelled',
+  'invalid',
+  'busy',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteNumberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Normalizes a server error `detail.operation` value — either a non-negative integer sequence number
+ * (e.g. HTTP `504` / `502` `{ operation: 42, state: 'sent' }`) or a structured operation object —
+ * filling missing or empty `session` / `run_id` from `fallbackRunId`.
+ */
+export function normalizeOperationDetail(
+  rawOp: unknown,
+  fallbackRunId = '',
+  fallbackState = 'sent',
+): OperationView | null {
+  if (typeof rawOp === 'number') {
+    if (!Number.isSafeInteger(rawOp) || rawOp < 0) return null;
+    return {
+      session: fallbackRunId,
+      seq: rawOp,
+      state: fallbackState || 'sent',
+      done: false,
+      peers: {},
+    };
+  }
+  if (!isPlainObject(rawOp)) return null;
+  const seq = rawOp['seq'];
+  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return null;
+  const rawState = rawOp['state'];
+  const state =
+    typeof rawState === 'string' && rawState.length > 0 ? rawState : fallbackState || 'unknown';
+  const session =
+    typeof rawOp['session'] === 'string' && rawOp['session'].length > 0
+      ? rawOp['session']
+      : typeof rawOp['run_id'] === 'string' && rawOp['run_id'].length > 0
+        ? rawOp['run_id']
+        : fallbackRunId;
+
+  const peers: Record<string, OperationPeer> = {};
+  const rawPeers = rawOp['peers'];
+  if (isPlainObject(rawPeers)) {
+    for (const [peerName, rawPeer] of Object.entries(rawPeers)) {
+      if (!isPlainObject(rawPeer)) continue;
+      peers[peerName] = {
+        state: typeof rawPeer['state'] === 'string' ? rawPeer['state'] : 'unknown',
+        appliedAtMs:
+          finiteNumberOrNull(rawPeer['appliedAtMs']) ??
+          finiteNumberOrNull(rawPeer['applied_at_ms']),
+        late: Boolean(rawPeer['late']),
+        reason: typeof rawPeer['reason'] === 'string' ? rawPeer['reason'] : null,
+        appliedWrites:
+          finiteNumberOrNull(rawPeer['appliedWrites']) ??
+          finiteNumberOrNull(rawPeer['applied_writes']),
+        failedWrite:
+          finiteNumberOrNull(rawPeer['failedWrite']) ?? finiteNumberOrNull(rawPeer['failed_write']),
+      };
+    }
+  }
+  return {
+    session,
+    seq,
+    state,
+    done: Boolean(rawOp['done']),
+    peers,
+  };
+}
+
+/**
+ * Extracts and normalizes `detail.operation` from a structured server error `detail` payload,
+ * propagating `detail.run_id` / `detail.session` and `detail.state` when present.
+ */
+export function extractOperationFromDetail(
+  detail: unknown,
+  fallbackRunId = '',
+  fallbackState?: string,
+): OperationView | null {
+  if (!isPlainObject(detail)) return null;
+  const detailRunId =
+    typeof detail['run_id'] === 'string' && detail['run_id'].length > 0
+      ? detail['run_id']
+      : typeof detail['session'] === 'string' && detail['session'].length > 0
+        ? detail['session']
+        : fallbackRunId;
+  const detailState =
+    typeof detail['state'] === 'string' && detail['state'].length > 0
+      ? detail['state']
+      : fallbackState;
+  return normalizeOperationDetail(detail['operation'], detailRunId, detailState);
+}
+
+/**
+ * Classifies an HTTP failure on `POST api/write` following `01` §4.1 & `05` §6 precedence:
+ * 1. `mutated === true` -> `'no-answer'` (`ActionError.outcome = 'unknown'`), overriding HTTP 4xx.
+ * 2. `400 <= status < 500` (with `mutated !== true`), OR `status === 503` with allowlisted
+ *    pre-send code (or `mutated === false && code === 'shutting-down'`) -> `'refused'`.
+ * 3. All other `status >= 500` (`500`, `501`, `502`, non-allowlisted `503`, `504`, `505`, ...)
+ *    and `status === 0` -> `'no-answer'`.
+ */
+export function classifyHttpWriteFailure(
+  status: number,
+  code: string | null,
+  mutated: boolean | null | undefined,
+): 'refused' | 'no-answer' {
+  if (mutated === true) return 'no-answer';
+  if (status >= 400 && status < 500) return 'refused';
+  if (status === 503) {
+    if (code !== null && PRE_SEND_503_CODES.has(code)) return 'refused';
+    if (mutated === false && code === 'shutting-down') return 'refused';
+    return 'no-answer';
+  }
+  return 'no-answer';
+}
+
+/**
+ * Returns `'refused'` ONLY when every peer in a failed operation is definitively 0-applied
+ * (`state ∈ {'late', 'cancelled', 'invalid', 'busy'}` OR `state === 'rejected' && appliedWrites === 0`).
+ * Returns `'unknown'` for `null` operation, `'unknown'`/`'mixed'` overall state, missing/negative/non-integer/positive
+ * `appliedWrites`, or any non-definitive peer state (`sent`, `queued`, `disconnected`, `unknown`, `applied`).
+ */
+export function failedOutcome(operation: OperationView | null): 'refused' | 'unknown' {
+  if (!operation) return 'unknown';
+  if (operation.state === 'unknown' || operation.state === 'mixed') return 'unknown';
+  const peers = Object.values(operation.peers);
+  if (peers.length === 0) {
+    return DEFINITIVELY_ZERO_APPLIED_PEER_STATES.has(operation.state) ? 'refused' : 'unknown';
+  }
+  for (const peer of peers) {
+    if (DEFINITIVELY_ZERO_APPLIED_PEER_STATES.has(peer.state)) {
+      continue;
+    }
+    if (peer.state === 'rejected' && peer.appliedWrites === 0) {
+      continue;
+    }
+    return 'unknown';
+  }
+  return 'refused';
+}
+
+/**
+ * Computes the lossless per-item settlement phase (`'applied' | 'not-applied' | 'unknown'`) for
+ * `(peer, name)` using the exact serialized wire key order (`Object.keys(grouped[peer])`).
+ */
+export function settleItemPhase(
+  operation: OperationView,
+  peer: string,
+  name: string,
+  wirePeerKeys: ReadonlyMap<string, readonly string[]>,
+): Extract<WriteOutcomePhase, 'applied' | 'not-applied' | 'unknown'> {
+  const peerResult = Object.hasOwn(operation.peers, peer) ? operation.peers[peer] : undefined;
+  if (!peerResult) {
+    return operation.state === 'applied' ? 'applied' : 'unknown';
+  }
+  if (peerResult.state === 'applied') return 'applied';
+  if (DEFINITIVELY_ZERO_APPLIED_PEER_STATES.has(peerResult.state)) {
+    return 'not-applied';
+  }
+  if (peerResult.state === 'rejected') {
+    const names = wirePeerKeys.get(peer);
+    const n = names ? names.length : 0;
+    const idx = names ? names.indexOf(name) : -1;
+    const k = peerResult.appliedWrites;
+    if (idx >= 0 && n > 0 && typeof k === 'number' && Number.isInteger(k) && k >= 0 && k < n) {
+      return idx < k ? 'applied' : 'not-applied';
+    }
+    return 'unknown';
+  }
+  return 'unknown';
+}

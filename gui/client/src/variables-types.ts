@@ -187,9 +187,17 @@ export interface WriteWaitOptions {
    * target ECU step period while advancing towards due; bounded across disconnect/non-sync or past due.
    */
   timeoutMs?: number;
+  /**
+   * On high-level `Front` writes/waits, allow waiting while the run is stationary paused instead of immediately
+   * rejecting with `'run-paused'` (still bounded by real-time `timeoutMs` and WS disconnect).
+   */
+  allowPausedWait?: boolean;
   /** Aborts the wait (`WriteError('no-answer', ..., 'aborted', lastKnownOperation)`). */
   signal?: AbortSignal;
 }
+
+/** Alias for `WriteWaitOptions` aligned with the v0.13 write-applied wait options contract. */
+export type WriteAppliedWaitOptions = WriteWaitOptions;
 
 /**
  * Stages 1+2 result of `client.variables.enqueue`: the server accepted the write and every target ECU has queued it
@@ -303,11 +311,34 @@ export interface ClientVariables {
   bind(ref: VariableRef, options?: BindOptions): VariableBinding;
 }
 
+/** Snapshot of launcher pause/epoch clock captured when a write is accepted (HTTP 200). */
+export interface EnqueueClock {
+  readonly paused: boolean;
+  readonly timeEpoch: number | null;
+  readonly holding: boolean;
+  readonly pausedAtNs: bigint | null;
+}
+
 /** Internal hook letting `FrontVariable` release its in-flight token even when `queued.applied()` is never called. */
 export const ON_SETTLED = Symbol('onSettled');
+/** Internal hook reading the already-settled outcome (`OperationView | WriteError | null`) synchronously. */
+export const GET_SETTLED = Symbol('getSettled');
+/** Internal hook reading the latest known `OperationView` (or minimal `{ session, seq }` fallback) synchronously. */
+export const GET_LAST_OPERATION = Symbol('getLastOperation');
+/** Internal hook exposing the launcher clock snapshot captured at HTTP 200 acceptance. */
+export const ENQUEUE_CLOCK = Symbol('enqueueClock');
+/** Internal hook exposing the write's requested `atMs` (or `null` for immediate writes). */
+export const REQUESTED_AT_MS = Symbol('requestedAtMs');
+/** Internal hook exposing the write's default wait timeout (ms). */
+export const DEFAULT_TIMEOUT_MS = Symbol('defaultTimeoutMs');
 
 export interface InternalQueuedOperation extends QueuedOperation {
   [ON_SETTLED]?(listener: (outcome: OperationView | WriteError) => void): () => void;
+  [GET_SETTLED]?(): OperationView | WriteError | null;
+  [GET_LAST_OPERATION]?(): OperationView;
+  readonly [ENQUEUE_CLOCK]?: EnqueueClock | null;
+  readonly [REQUESTED_AT_MS]?: number | null;
+  readonly [DEFAULT_TIMEOUT_MS]?: number;
 }
 
 /** Internal hook exposing `VariablesFeed.runEpoch()` across server restarts with the same `run_id`. */
@@ -317,9 +348,10 @@ export interface InternalClientVariables extends ClientVariables {
   [RUN_EPOCH]?(): number;
 }
 
-/** Clock and link signals driving the four-mode write watchdog. */
+/** Clock and link signals driving the four-mode write watchdog and generation-L correlation. */
 export interface WriteClockSource {
   readonly connection: Readable<ConnectionState>;
+  readonly epoch?: Readable<number>;
   readonly ready: Readable<boolean>;
   readonly rejected: Readable<boolean>;
   readonly incompatible: Readable<string | null>;

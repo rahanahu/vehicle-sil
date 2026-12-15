@@ -127,6 +127,15 @@ export const readServerProblem: Reader<ServerProblem> = (value, path) => {
     const op = detail.operation;
     if (typeof op === 'number' && Number.isSafeInteger(op) && op >= 0) {
       problem.operation = op;
+    } else if (typeof op === 'object' && op !== null && 'seq' in op) {
+      const seq = (op as Record<string, unknown>)['seq'];
+      if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
+        problem.operation = seq;
+      }
+      const opState = (op as Record<string, unknown>)['state'];
+      if (problem.state === undefined && typeof opState === 'string' && opState.length > 0) {
+        problem.state = opState;
+      }
     }
   }
   if (typeof detail === 'object' && detail !== null && 'state' in detail) {

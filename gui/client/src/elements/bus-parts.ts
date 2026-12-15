@@ -9,7 +9,9 @@ import {
   busGateWritesForMode,
   computeBusGateState,
   discoverBusGateNetworks,
+  failedOutcome,
   launcherAnswer,
+  normalizeOperationDetail,
   onUiTextChange,
   uiText,
 } from '../index';
@@ -19,7 +21,6 @@ import type {
   Front,
   FrontStatus,
   Link,
-  OperationView,
   QueuedOperation,
   Reason,
   RunState,
@@ -61,21 +62,6 @@ let busIds = 0;
 
 type LocalWriteStatus = 'idle' | 'sending' | 'queued' | 'applied' | 'failed';
 
-function failedOutcome(operation: OperationView | null): 'refused' | 'unknown' {
-  if (!operation) return 'refused';
-  if (operation.state === 'unknown' || operation.state === 'mixed') return 'unknown';
-  for (const peer of Object.values(operation.peers)) {
-    if (
-      peer.state === 'unknown' ||
-      peer.state === 'applied' ||
-      (peer.appliedWrites !== null && peer.appliedWrites > 0)
-    ) {
-      return 'unknown';
-    }
-  }
-  return 'refused';
-}
-
 function toActionError(error: unknown): ActionError {
   if (error instanceof ActionError) return error;
   if (error instanceof WriteError) {
@@ -85,13 +71,22 @@ function toActionError(error: unknown): ActionError {
         : error.kind === 'failed'
           ? failedOutcome(error.operation)
           : 'refused';
-    return new ActionError(error.code ?? error.kind, error.message, outcome);
+    return new ActionError(
+      error.code ?? error.kind,
+      error.message,
+      outcome,
+      [],
+      undefined,
+      error.operation,
+    );
   }
   const message = error instanceof Error ? error.message : String(error);
   const obj = error !== null && typeof error === 'object' ? error : null;
   const code: unknown = obj ? Reflect.get(obj, 'code') : undefined;
   const kind: unknown = obj ? Reflect.get(obj, 'kind') : undefined;
   const outcome: unknown = obj ? Reflect.get(obj, 'outcome') : undefined;
+  const rawOperation: unknown = obj ? Reflect.get(obj, 'operation') : undefined;
+  const operation = normalizeOperationDetail(rawOperation);
   const resolvedCode =
     typeof code === 'string' && code !== ''
       ? code
@@ -100,7 +95,7 @@ function toActionError(error: unknown): ActionError {
         : 'error';
   const resolvedOutcome =
     outcome === 'unknown' || kind === 'no-answer' || kind === 'closed' ? 'unknown' : 'refused';
-  return new ActionError(resolvedCode, message, resolvedOutcome);
+  return new ActionError(resolvedCode, message, resolvedOutcome, [], undefined, operation);
 }
 
 function readBoolValue(
@@ -515,7 +510,7 @@ export class VsilBusGatesElement extends Part {
         if (!alive()) return;
 
         try {
-          const operation = await queued.applied();
+          const operation = await queued.applied({ allowPausedWait: true });
           if (!alive()) return;
           if (gen === boundaryGen) {
             removeQueued(rowDom, token);

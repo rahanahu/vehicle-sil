@@ -3,11 +3,17 @@ import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
 import { isHolding, isRunActive, type SessionView } from './session-state';
 import type { ErrorSink } from './values';
 import {
+  DEFAULT_TIMEOUT_MS,
+  ENQUEUE_CLOCK,
+  EnqueueClock,
   Fields,
+  GET_LAST_OPERATION,
+  GET_SETTLED,
   InternalQueuedOperation,
   ON_SETTLED,
   OperationView,
   QueuedOperation,
+  REQUESTED_AT_MS,
   TIMER_MAX_MS,
   WRITE_TIMEOUT_MS,
   VariablesState,
@@ -19,6 +25,11 @@ import {
   runIdOf,
 } from './variables-types';
 import { failedWriteError, validateWriteOptions, validateWriteWaitOptions } from './variables-wire';
+import {
+  classifyHttpWriteFailure,
+  extractOperationFromDetail,
+  normalizeOperationDetail,
+} from './write-outcome';
 
 /**
  * The operations part of a summary: the list, the boundary (`operations_from_seq`), and whether the
@@ -34,6 +45,7 @@ export interface ListedOperations {
 interface HttpInFlight {
   session: string;
   epoch: number;
+  linkEpoch: number;
   targetPeers: readonly string[];
   requestedAtMs: number | null;
   simMsAtEnqueue: number | null;
@@ -80,16 +92,29 @@ interface WatchdogWaiter {
 interface QueuedTracker {
   session: string;
   epoch: number;
+  linkEpoch: number;
   seq: number;
   targetPeers: readonly string[];
   requestedAtMs: number | null;
   queuedHolding: boolean;
+  enqueueClock: EnqueueClock | null;
   anchorSimMs: number | null;
   defaultTimeoutMs: number;
   lastOperation: OperationView | null;
   settled: OperationView | WriteError | null;
   waiters: Set<WatchdogWaiter>;
   doneListeners: Set<(outcome: OperationView | WriteError) => void>;
+}
+
+function snapshotEnqueueClock(session: SessionView | null): EnqueueClock | null {
+  if (!session) return null;
+  const ls = session.launcherState;
+  return {
+    paused: isHolding(session) || ls?.paused === true,
+    timeEpoch: ls?.time_epoch ?? null,
+    holding: ls?.holding === true,
+    pausedAtNs: ls?.paused_at_ns ?? null,
+  };
 }
 
 function lost(seq: number, summary: ListedOperations): WriteError | null {
@@ -153,33 +178,113 @@ export interface WriteTrackerHost {
   getInstanceId: () => string | null;
   getEpoch: () => number;
   getLastValuesSimMs: () => number | null;
+  getLinkEpoch?: () => number;
+  subscribeLinkEpoch?: (listener: () => void) => () => void;
 }
 
 /**
- * Tracks in-flight `POST api/write` requests and queued operations, driving the four-mode virtual-time-aware
+ * Tracks in-flight `POST api/write` requests and queued operations, driving generation-L correlation,
+ * immediate WS-disconnect `'unknown'` termination, and the low-level four-mode virtual-time-aware
  * watchdog for `queued.applied()` waiters.
  */
 export class WriteTracker {
   private readonly inFlight = new Set<HttpInFlight>();
   private readonly trackers = new Set<QueuedTracker>();
+  private readonly preArrivedOps = new Map<number, OperationView>();
+  private preArrivedKey: string | null = null;
+  private lastLinkEpoch: number;
 
-  constructor(private readonly host: WriteTrackerHost) {}
+  constructor(private readonly host: WriteTrackerHost) {
+    this.lastLinkEpoch = this.currentLinkEpoch();
+    if (host.subscribeLinkEpoch) {
+      host.subscribeLinkEpoch(() => this.onLinkEpochChange());
+    }
+  }
+
+  private currentLinkEpoch(): number {
+    return this.host.getLinkEpoch ? this.host.getLinkEpoch() : 0;
+  }
+
+  private currentPreArrivedKey(): string | null {
+    const session = this.host.getState().session;
+    if (session === null) return null;
+    return `${this.currentLinkEpoch()}:${this.host.getEpoch()}:${session}`;
+  }
+
+  private clearPreArrivedOps(): void {
+    this.preArrivedOps.clear();
+    this.preArrivedKey = null;
+  }
+
+  private knownOperationFor(tracker: QueuedTracker): OperationView {
+    return (
+      tracker.lastOperation ??
+      this.findOperation(tracker.session, tracker.seq) ?? {
+        session: tracker.session,
+        seq: tracker.seq,
+        state: 'unknown',
+        done: false,
+        peers: {},
+      }
+    );
+  }
+
+  /**
+   * Called whenever `connection.epoch` (`L`) advances (WS close after `handlers.close` flushes
+   * same-`L` trailing frames, or reconnect attempt). Clears `L`-scoped pre-arrived operations and
+   * immediately settles all unsettled pre-change `inFlight` and `trackers` to one-way terminal
+   * `'no-answer'` (`code: 'disconnected'`), preserving known `OperationView`.
+   */
+  private onLinkEpochChange(): void {
+    const nextL = this.currentLinkEpoch();
+    if (nextL === this.lastLinkEpoch) return;
+    this.lastLinkEpoch = nextL;
+    this.clearPreArrivedOps();
+    for (const flight of [...this.inFlight]) {
+      if (flight.linkEpoch === nextL) continue;
+      this.inFlight.delete(flight);
+      flight.reject(
+        new WriteError(
+          'no-answer',
+          'the WebSocket connection dropped before the answer to the write came: look at the values before writing again',
+          'disconnected',
+        ),
+      );
+    }
+    for (const tracker of [...this.trackers]) {
+      if (tracker.linkEpoch === nextL) continue;
+      const knownOp = this.knownOperationFor(tracker);
+      this.settleTracker(
+        tracker,
+        new WriteError(
+          'no-answer',
+          `the WebSocket connection dropped before the result of the write (operation ${tracker.seq}) came: look at the values before writing again`,
+          'disconnected',
+          knownOp,
+        ),
+      );
+    }
+  }
 
   /** The client was closed: fail the pending writes (including those waiting for the HTTP answer). */
   dispose(): void {
-    const closedError = () =>
-      new WriteError('closed', 'the client was closed before the result came');
+    this.clearPreArrivedOps();
     for (const flight of [...this.inFlight]) {
       this.inFlight.delete(flight);
-      flight.reject(closedError());
+      flight.reject(new WriteError('closed', 'the client was closed before the result came'));
     }
     for (const tracker of [...this.trackers]) {
-      this.settleTracker(tracker, closedError());
+      const knownOp = this.knownOperationFor(tracker);
+      this.settleTracker(
+        tracker,
+        new WriteError('closed', 'the client was closed before the result came', null, knownOp),
+      );
     }
   }
 
   /** Fails pending writes belonging to a run that has ended or been replaced. */
   failForRunSwitch(session: string | null, force: boolean): void {
+    this.clearPreArrivedOps();
     for (const flight of [...this.inFlight]) {
       if (force || flight.session !== session) {
         this.inFlight.delete(flight);
@@ -193,12 +298,15 @@ export class WriteTracker {
     }
     for (const tracker of [...this.trackers]) {
       if (force || tracker.session !== session) {
+        const knownOp = this.knownOperationFor(tracker);
         this.settleTracker(
           tracker,
           new WriteError(
             'no-answer',
             `the run ${tracker.session} is over (another one has started): the result of the write ` +
               `(operation ${tracker.seq}) did not come`,
+            null,
+            knownOp,
           ),
         );
       }
@@ -206,24 +314,48 @@ export class WriteTracker {
   }
 
   /**
-   * With the summary after a reconnect, settles as "no answer came" (lost) the writes waiting for
-   * a result that will no longer arrive. For writes whose number is not known yet (before the HTTP answer), the summary
-   * is kept and checked the same way once the number is known.
+   * With a same-`L` summary (e.g. server-initiated `resync` on the same open socket), settles as
+   * "no answer came" (lost) any same-`L` tracker that the server stopped tracking. Pre-disconnect
+   * flights/trackers are already settled on `L` change and are never revived or touched across reconnects.
    */
   forgetLost(session: string, summary: ListedOperations): void {
+    const currentL = this.currentLinkEpoch();
     for (const flight of [...this.inFlight]) {
-      if (flight.session === session) flight.summary = summary;
+      if (flight.session === session && flight.linkEpoch === currentL) {
+        flight.summary = summary;
+      }
     }
     for (const tracker of [...this.trackers]) {
-      if (tracker.session !== session) continue;
+      if (tracker.session !== session || tracker.linkEpoch !== currentL) continue;
       const error = lost(tracker.seq, summary);
-      if (error) this.settleTracker(tracker, error);
+      if (error) {
+        const knownOp = this.knownOperationFor(tracker);
+        this.settleTracker(tracker, new WriteError(error.kind, error.message, error.code, knownOp));
+      }
     }
   }
 
-  /** Updates active trackers from the latest operation list and re-evaluates all watchdog waiters. */
+  /** Updates active same-`L` trackers from the latest operation list and records same-`L` pre-arrived ops while `inFlight > 0`. */
   reconcileOperations(operations: readonly OperationView[], fresh: readonly OperationView[]): void {
+    const currentL = this.currentLinkEpoch();
+    if (this.inFlight.size > 0 && fresh.length > 0) {
+      const key = this.currentPreArrivedKey();
+      if (key !== null) {
+        if (this.preArrivedKey !== key) {
+          this.preArrivedOps.clear();
+          this.preArrivedKey = key;
+        }
+        const activeSession = this.host.getState().session;
+        for (const op of fresh) {
+          if (op.session !== activeSession) continue;
+          const existing = this.preArrivedOps.get(op.seq);
+          if (existing?.done) continue;
+          this.preArrivedOps.set(op.seq, op);
+        }
+      }
+    }
     for (const tracker of [...this.trackers]) {
+      if (tracker.linkEpoch !== currentL) continue;
       let latest: OperationView | undefined;
       for (let i = fresh.length - 1; i >= 0; i--) {
         const candidate = fresh[i];
@@ -270,8 +402,9 @@ export class WriteTracker {
     writes: Record<string, Record<string, number | boolean | string>>,
     options?: WriteOptions,
     onQueuedSync?: (seq: number, queued: InternalQueuedOperation) => void,
+    httpTimeoutMs?: number,
   ): Promise<InternalQueuedOperation> {
-    return this.enqueueInternal(writes, options, onQueuedSync);
+    return this.enqueueInternal(writes, options, onQueuedSync, httpTimeoutMs);
   }
 
   write(
@@ -493,6 +626,7 @@ export class WriteTracker {
     if (remainingMs <= 0) {
       const last =
         tracker.lastOperation ?? this.findOperation(tracker.session, tracker.seq) ?? null;
+      const knownOp = last ?? this.knownOperationFor(tracker);
       this.finishWaiter(
         waiter,
         new WriteError(
@@ -502,7 +636,7 @@ export class WriteTracker {
               ? `: it is ${last.state} (it is applied when the simulation reaches its step)`
               : ''),
           null,
-          last,
+          knownOp,
         ),
       );
       return;
@@ -530,9 +664,7 @@ export class WriteTracker {
     if (signal?.aborted) {
       const last =
         (tracker.settled && !(tracker.settled instanceof WriteError) ? tracker.settled : null) ??
-        tracker.lastOperation ??
-        this.findOperation(tracker.session, tracker.seq) ??
-        null;
+        this.knownOperationFor(tracker);
       return Promise.reject(
         new WriteError(
           'no-answer',
@@ -569,8 +701,7 @@ export class WriteTracker {
       };
       if (signal) {
         const onAbort = () => {
-          const last =
-            tracker.lastOperation ?? this.findOperation(tracker.session, tracker.seq) ?? null;
+          const last = this.knownOperationFor(tracker);
           this.finishWaiter(
             waiter,
             new WriteError(
@@ -593,6 +724,7 @@ export class WriteTracker {
     writes: Record<string, Record<string, number | boolean | string>>,
     options?: WriteOptions,
     onQueuedSync?: (seq: number, queued: InternalQueuedOperation) => void,
+    httpTimeoutMs?: number,
   ): Promise<InternalQueuedOperation> {
     const bad = validateWriteOptions(options);
     if (bad) return Promise.reject(bad);
@@ -605,6 +737,7 @@ export class WriteTracker {
     const session = this.host.getState().session;
     const instance = options?.instance ?? this.host.getInstanceId();
     const epoch = this.host.getEpoch();
+    const linkEpoch = this.currentLinkEpoch();
     if (session === null || instance === null || instance === '') {
       return Promise.reject(
         new WriteError('refused', 'there is no run to write to', 'not-running'),
@@ -617,10 +750,11 @@ export class WriteTracker {
     if (options?.atMs !== undefined) body['at_ms'] = options.atMs;
     if (options?.late !== undefined) body['late'] = options.late;
 
-    return new Promise<QueuedOperation>((resolve, reject) => {
+    return new Promise<InternalQueuedOperation>((resolve, reject) => {
       const flight: HttpInFlight = {
         session,
         epoch,
+        linkEpoch,
         targetPeers,
         requestedAtMs: options?.atMs ?? null,
         simMsAtEnqueue,
@@ -633,8 +767,15 @@ export class WriteTracker {
       const request: HttpRequest = { method: 'POST', path: 'api/write', body };
       if (options?.keepalive !== undefined) request.keepalive = options.keepalive;
       if (options?.signal !== undefined) request.signal = options.signal;
+      if (httpTimeoutMs !== undefined) request.timeoutMs = httpTimeoutMs;
       this.host.http(request, (outcome) => {
-        if (!this.inFlight.delete(flight)) return; // close() or run switch failed it first
+        if (!this.inFlight.delete(flight)) return; // close(), disconnect, or run switch failed it first
+        const expectedPreArrivedKey = `${flight.linkEpoch}:${flight.epoch}:${flight.session}`;
+        const preArrivedSnapshot =
+          this.preArrivedKey === expectedPreArrivedKey ? new Map(this.preArrivedOps) : null;
+        if (this.inFlight.size === 0) {
+          this.clearPreArrivedOps();
+        }
         if (!outcome.ok) {
           const error = outcome.error;
           if (flight.signal?.aborted && error instanceof HttpError && error.status === 0) {
@@ -647,30 +788,51 @@ export class WriteTracker {
             );
             return;
           }
-          const code = error instanceof HttpError ? (error.problem?.code ?? null) : null;
-          const unsure = error instanceof HttpError && [0, 500, 502, 504].includes(error.status);
-          const detailSeq = error instanceof HttpError ? error.problem?.operation : undefined;
-          const partialOp: OperationView | null =
-            detailSeq !== undefined
-              ? (this.findOperation(flight.session, detailSeq) ?? {
-                  session: flight.session,
-                  seq: detailSeq,
-                  state: error.problem?.state ?? 'sent',
-                  done: false,
-                  peers: {},
-                })
-              : null;
-          reject(
-            new WriteError(
-              unsure ? 'no-answer' : 'refused',
-              unsure
-                ? `${errorMessage(error)} (the write may have been taken: look at the operations ` +
-                    'and the values before writing again)'
-                : errorMessage(error),
-              code,
-              partialOp,
-            ),
-          );
+          if (error instanceof HttpError) {
+            const code = error.problem?.code ?? null;
+            const detail = error.problem?.detail;
+            const rawMutated =
+              error.problem?.mutated !== undefined
+                ? error.problem.mutated
+                : isObject(detail)
+                  ? (detail['mutated'] as boolean | null | undefined)
+                  : undefined;
+            const kind = classifyHttpWriteFailure(error.status, code, rawMutated);
+            const extracted =
+              extractOperationFromDetail(detail, flight.session, error.problem?.state) ??
+              (error.problem?.operation !== undefined
+                ? normalizeOperationDetail(
+                    error.problem.operation,
+                    flight.session,
+                    error.problem.state,
+                  )
+                : null);
+            let partialOp: OperationView | null = extracted;
+            if (
+              extracted !== null &&
+              Object.keys(extracted.peers).length === 0 &&
+              this.currentLinkEpoch() === flight.linkEpoch &&
+              this.host.getEpoch() === flight.epoch
+            ) {
+              partialOp =
+                preArrivedSnapshot?.get(extracted.seq) ??
+                this.findOperation(flight.session, extracted.seq) ??
+                extracted;
+            }
+            reject(
+              new WriteError(
+                kind,
+                kind === 'no-answer'
+                  ? `${errorMessage(error)} (the write may have been taken: look at the operations ` +
+                      'and the values before writing again)'
+                  : errorMessage(error),
+                code,
+                partialOp,
+              ),
+            );
+            return;
+          }
+          reject(new WriteError('refused', errorMessage(error), null, null));
           return;
         }
         const answer = outcome.body;
@@ -685,23 +847,37 @@ export class WriteTracker {
           );
           return;
         }
-        if (
+        const opSeq = seq as number;
+        const linkChanged = this.currentLinkEpoch() !== flight.linkEpoch;
+        const runChanged =
           answered !== flight.session ||
           this.host.getState().session !== flight.session ||
-          this.host.getEpoch() !== flight.epoch
-        ) {
+          this.host.getEpoch() !== flight.epoch;
+        if (linkChanged || runChanged) {
+          const knownOp: OperationView = {
+            session: answered,
+            seq: opSeq,
+            state: 'unknown',
+            done: false,
+            peers: {},
+          };
           reject(
             new WriteError(
               'no-answer',
-              `the run ${flight.session} ended before the answer to the write came (operation ${String(seq)}): ` +
-                'its result will not come; look at the values before writing again',
+              linkChanged
+                ? `the WebSocket connection changed before the answer to the write came (operation ${opSeq}): ` +
+                    'its result will not come; look at the values before writing again'
+                : `the run ${flight.session} ended before the answer to the write came (operation ${opSeq}): ` +
+                    'its result will not come; look at the values before writing again',
+              linkChanged ? 'disconnected' : null,
+              knownOp,
             ),
           );
           return;
         }
-        const opSeq = seq as number;
         const summary = flight.summary;
         const already =
+          preArrivedSnapshot?.get(opSeq) ??
           this.findOperation(flight.session, opSeq) ??
           summary?.operations.find((o) => o.seq === opSeq && o.session === flight.session);
         if (already?.done && already.state !== 'applied') {
@@ -709,19 +885,32 @@ export class WriteTracker {
           return;
         }
         const lostErr = !already?.done && summary ? lost(opSeq, summary) : null;
-        const initialSettled: OperationView | WriteError | null = already?.done ? already : lostErr;
+        const initialSettled: OperationView | WriteError | null = already?.done
+          ? already
+          : lostErr
+            ? new WriteError(lostErr.kind, lostErr.message, lostErr.code, {
+                session: flight.session,
+                seq: opSeq,
+                state: 'unknown',
+                done: false,
+                peers: {},
+              })
+            : null;
         const activeSessionView = this.host.clock?.session.get() ?? null;
         const sameSessionView =
           activeSessionView && activeSessionView.id === flight.session ? activeSessionView : null;
         const queuedHolding = isHolding(sameSessionView);
+        const enqueueClock = snapshotEnqueueClock(sameSessionView);
         const anchorSimMs = this.currentSimMs(flight.session) ?? flight.simMsAtEnqueue;
         const tracker: QueuedTracker = {
           session: flight.session,
           epoch: flight.epoch,
+          linkEpoch: flight.linkEpoch,
           seq: opSeq,
           targetPeers: flight.targetPeers,
           requestedAtMs: flight.requestedAtMs,
           queuedHolding,
+          enqueueClock,
           anchorSimMs,
           defaultTimeoutMs: flight.defaultTimeoutMs,
           lastOperation: already ?? null,
@@ -746,6 +935,11 @@ export class WriteTracker {
               tracker.doneListeners.delete(listener);
             };
           },
+          [GET_SETTLED]: () => tracker.settled,
+          [GET_LAST_OPERATION]: () => this.knownOperationFor(tracker),
+          [ENQUEUE_CLOCK]: tracker.enqueueClock,
+          [REQUESTED_AT_MS]: tracker.requestedAtMs,
+          [DEFAULT_TIMEOUT_MS]: tracker.defaultTimeoutMs,
         };
         if (onQueuedSync) {
           try {

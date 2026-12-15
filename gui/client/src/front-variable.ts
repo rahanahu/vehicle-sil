@@ -8,6 +8,7 @@ import {
   FrontQueuedOperation,
   FrontVariable,
   FrontVariableWrites,
+  FrontWriteAppliedOptions,
   FrontWriteOptions,
   QueuedWrite,
   Reason,
@@ -15,32 +16,45 @@ import {
   WriteResult,
 } from './front-types';
 import { actionError } from './front-actions';
-import { sameData } from './front-compose';
+import { onItsWay, sameData } from './front-compose';
 import type { RunTarget } from './session';
+import { isHolding, isRunActive, type SessionView } from './session-state';
 import type { BoundVariable } from './variable-binding';
 import type { ValueCondition, WriteBlock, WriteValue } from './variable-state';
 import { Readable, Writable, rethrowLater } from './values';
 import {
+  DEFAULT_TIMEOUT_MS,
+  ENQUEUE_CLOCK,
+  EnqueueClock,
+  GET_LAST_OPERATION,
+  GET_SETTLED,
   InternalClientVariables,
+  InternalQueuedOperation,
+  ON_SETTLED,
   OperationView,
+  REQUESTED_AT_MS,
   RUN_EPOCH,
   VariableRef,
   VariableWatch,
   WATCH_PERIOD_MS,
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
+  WRITE_TIMEOUT_MS,
   WriteError,
   WriteOptions,
-  WriteWaitOptions,
   validateWriteOptions,
   validateWriteWaitOptions,
 } from './variables';
+import { TIMER_MAX_MS } from './variables-types';
+import { failedWriteError } from './variables-wire';
+import { failedOutcome } from './write-outcome';
 
 const FRONT_WRITE_OPTION_FIELDS = new Set([
   'target',
   'atMs',
   'late',
   'timeoutMs',
+  'allowPausedWait',
   'keepalive',
   'signal',
 ]);
@@ -174,9 +188,17 @@ export function validateFrontWriteOptions(options: unknown): ActionError | null 
       );
     }
   }
+  const allowPausedWait = candidate['allowPausedWait'];
+  if (allowPausedWait !== undefined && typeof allowPausedWait !== 'boolean') {
+    return new ActionError(
+      'invalid-argument',
+      'options.allowPausedWait must be true or false',
+      'refused',
+    );
+  }
   const rest: Record<string, unknown> = {};
   for (const key of Object.keys(candidate)) {
-    if (key !== 'target') rest[key] = candidate[key];
+    if (key !== 'target' && key !== 'allowPausedWait') rest[key] = candidate[key];
   }
   const err = validateWriteOptions(rest);
   return err ? new ActionError(err.code ?? 'invalid-argument', err.message, 'refused') : null;
@@ -274,19 +296,106 @@ export function viewOf(
   };
 }
 
-function failedOutcome(operation: OperationView | null): 'refused' | 'unknown' {
-  if (!operation) return 'refused';
-  if (operation.state === 'unknown' || operation.state === 'mixed') return 'unknown';
-  for (const peer of Object.values(operation.peers)) {
-    if (
-      peer.state === 'unknown' ||
-      peer.state === 'applied' ||
-      (peer.appliedWrites !== null && peer.appliedWrites > 0)
-    ) {
-      return 'unknown';
+/**
+ * 2-channel-safe stationary-pause predicate (`04-unified-design.md` §1.3C):
+ * returns `true` only when the active run is stationary paused (`!onItsWay`) AND has not already
+ * advanced past the write's enqueue clock (or scheduled `atMs`) on the Runner stdout channel while
+ * the WS `operation` result is still in flight on the gRPC channel.
+ */
+export function isStationaryPausedBeforeApply(
+  session: SessionView | null,
+  enqueueClock: EnqueueClock | null,
+  requestedAtMs: number | null,
+): boolean {
+  if (!session || !isRunActive(session)) return false;
+  if (onItsWay(session)) return false;
+  const ls = session.launcherState;
+  const pausedNow = isHolding(session) || ls?.paused === true;
+  if (!pausedNow) return false;
+  if (enqueueClock !== null) {
+    if (requestedAtMs === null) {
+      if (
+        enqueueClock.paused &&
+        ((ls?.time_epoch !== undefined &&
+          enqueueClock.timeEpoch !== null &&
+          ls.time_epoch > enqueueClock.timeEpoch) ||
+          (enqueueClock.holding && ls?.holding === false))
+      ) {
+        return false;
+      }
+    } else {
+      const targetNs = BigInt(Math.round(requestedAtMs * 1_000_000));
+      if (ls?.holding === false && ls?.paused_at_ns != null && ls.paused_at_ns >= targetNs) {
+        return false;
+      }
+      if (
+        ls?.holding === false &&
+        ls?.paused_at_ns == null &&
+        ls?.paused_at_ms != null &&
+        ls.paused_at_ms >= requestedAtMs
+      ) {
+        return false;
+      }
     }
   }
-  return 'refused';
+  return true;
+}
+
+export function runPausedError(
+  operation: OperationView | null = null,
+  outcome: 'refused' | 'unknown' = 'refused',
+): ActionError {
+  return new ActionError(
+    'run-paused',
+    'the run is paused: resume or step the run (or pass allowPausedWait: true) to wait for the write to apply',
+    outcome,
+    [],
+    undefined,
+    operation,
+  );
+}
+
+/** Computes a single monotonic real-time deadline (`Date.now()` ms) for a high-level write. */
+export function computeWriteDeadline(options?: FrontWriteOptions): number {
+  const budgetMs = Math.min(options?.timeoutMs ?? WRITE_TIMEOUT_MS, TIMER_MAX_MS);
+  return Date.now() + budgetMs;
+}
+
+/**
+ * Escalates uncertain post-POST `queued.applied()` failures (`run-paused`, `aborted`, `timeout`,
+ * `disconnected`, `closed`, `no-answer`) to `outcome: 'unknown'` while always preserving `err.operation`.
+ * Confirmed zero-applied ECU settlements (e.g. `late`, `rejected` with `appliedWrites === 0`) keep `'refused'`.
+ */
+export function escalatePostPostWriteError(
+  error: unknown,
+  queued: { readonly session: string; readonly seq: number },
+): ActionError {
+  const err = writeFailure(error);
+  const op: OperationView = err.operation ?? {
+    session: queued.session,
+    seq: queued.seq,
+    state: 'unknown',
+    done: false,
+    peers: {},
+  };
+  const uncertainCode =
+    err.code === 'run-paused' ||
+    err.code === 'aborted' ||
+    err.code === 'timeout' ||
+    err.code === 'disconnected' ||
+    err.code === 'closed' ||
+    err.code === 'no-answer';
+  if ((uncertainCode && err.outcome !== 'unknown') || err.operation === null) {
+    return new ActionError(
+      err.code,
+      err.message,
+      uncertainCode ? 'unknown' : err.outcome,
+      err.findings,
+      err.detail,
+      op,
+    );
+  }
+  return err;
 }
 
 /** A write that failed, as an ActionError (`no-answer` and `closed` may have been applied: `unknown`). */
@@ -299,9 +408,180 @@ export function writeFailure(error: unknown): ActionError {
         : error.kind === 'failed'
           ? failedOutcome(error.operation)
           : 'refused';
-    return new ActionError(error.code ?? error.kind, error.message, outcome);
+    return new ActionError(
+      error.code ?? error.kind,
+      error.message,
+      outcome,
+      [],
+      undefined,
+      error.operation,
+    );
   }
   return actionError(error);
+}
+
+function waitFrontApplied(
+  low: GuiClient,
+  queuedOp: InternalQueuedOperation,
+  waitOptions?: FrontWriteAppliedOptions,
+  deadline?: number,
+): Promise<OperationView> {
+  const badWait = validateFrontWaitOptions(waitOptions);
+  if (badWait) return Promise.reject(badWait);
+  if (typeof queuedOp[ON_SETTLED] !== 'function') {
+    return queuedOp.applied(waitOptions).catch((error: unknown) => {
+      throw writeFailure(error);
+    });
+  }
+  const knownOp = (): OperationView =>
+    queuedOp[GET_LAST_OPERATION]?.() ?? {
+      session: queuedOp.session,
+      seq: queuedOp.seq,
+      state: 'unknown',
+      done: false,
+      peers: {},
+    };
+  const signal = waitOptions?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(
+      new ActionError(
+        'aborted',
+        `the wait for the write (operation ${queuedOp.seq}) was aborted: it may still take effect`,
+        'unknown',
+        [],
+        undefined,
+        knownOp(),
+      ),
+    );
+  }
+  const alreadySettled = queuedOp[GET_SETTLED]?.() ?? null;
+  if (alreadySettled !== null) {
+    if (alreadySettled instanceof WriteError) {
+      return Promise.reject(writeFailure(alreadySettled));
+    }
+    if (alreadySettled.state === 'applied') {
+      return Promise.resolve(alreadySettled);
+    }
+    return Promise.reject(writeFailure(failedWriteError(alreadySettled)));
+  }
+
+  const allowPausedWait = waitOptions?.allowPausedWait === true;
+  const enqueueClock = queuedOp[ENQUEUE_CLOCK] ?? null;
+  const requestedAtMs = queuedOp[REQUESTED_AT_MS] ?? null;
+  if (
+    !allowPausedWait &&
+    isStationaryPausedBeforeApply(low.session.session.get(), enqueueClock, requestedAtMs)
+  ) {
+    return Promise.reject(runPausedError(knownOp(), 'refused'));
+  }
+
+  const defaultMs = queuedOp[DEFAULT_TIMEOUT_MS] ?? WRITE_TIMEOUT_MS;
+  const rawTimeoutMs =
+    deadline !== undefined
+      ? deadline - Date.now()
+      : waitOptions?.timeoutMs !== undefined
+        ? waitOptions.timeoutMs
+        : defaultMs;
+  if (rawTimeoutMs <= 0) {
+    return Promise.reject(
+      new ActionError(
+        'timeout',
+        `no result of the write (operation ${queuedOp.seq}) came in time`,
+        'unknown',
+        [],
+        undefined,
+        knownOp(),
+      ),
+    );
+  }
+  const timeoutMs = Math.min(rawTimeoutMs, TIMER_MAX_MS);
+
+  return new Promise<OperationView>((resolve, reject) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined = undefined;
+    let unsubSettled: (() => void) | null = null;
+    let unsubSession: (() => void) | null = null;
+    let onAbort: (() => void) | null = null;
+
+    const cleanup = () => {
+      if (done) return false;
+      done = true;
+      clearTimeout(timer);
+      timer = undefined;
+      unsubSettled?.();
+      unsubSettled = null;
+      unsubSession?.();
+      unsubSession = null;
+      if (onAbort && signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        onAbort = null;
+      }
+      return true;
+    };
+
+    const finishSettled = (outcome: OperationView | WriteError) => {
+      if (!cleanup()) return;
+      if (outcome instanceof WriteError) {
+        reject(writeFailure(outcome));
+      } else if (outcome.state === 'applied') {
+        resolve(outcome);
+      } else {
+        reject(writeFailure(failedWriteError(outcome)));
+      }
+    };
+
+    if (signal) {
+      onAbort = () => {
+        if (!cleanup()) return;
+        reject(
+          new ActionError(
+            'aborted',
+            `the wait for the write (operation ${queuedOp.seq}) was aborted: it may still take effect`,
+            'unknown',
+            [],
+            undefined,
+            knownOp(),
+          ),
+        );
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    unsubSettled = queuedOp[ON_SETTLED]!(finishSettled);
+    if (done) return;
+
+    if (!allowPausedWait) {
+      unsubSession = low.session.session.subscribe(() => {
+        if (done) return;
+        if (isStationaryPausedBeforeApply(low.session.session.get(), enqueueClock, requestedAtMs)) {
+          if (cleanup()) {
+            reject(runPausedError(knownOp(), 'refused'));
+          }
+        }
+      });
+      if (done) return;
+    }
+
+    const delayMs = Math.min(TIMER_MAX_MS, Math.max(1, Math.ceil(timeoutMs)));
+    timer = setTimeout(() => {
+      if (!cleanup()) return;
+      reject(
+        new ActionError(
+          'timeout',
+          `no result of the write (operation ${queuedOp.seq}) came in ${timeoutMs / 1000} s`,
+          'unknown',
+          [],
+          undefined,
+          knownOp(),
+        ),
+      );
+    }, delayMs);
+    (timer as { unref?: () => void }).unref?.();
+  });
 }
 
 export function toLowWriteOptions(options?: FrontWriteOptions): WriteOptions | undefined {
@@ -419,16 +699,35 @@ function currentRunEpoch(low: GuiClient): number {
   return vars[RUN_EPOCH]?.() ?? vars.runEpoch?.() ?? 0;
 }
 
+export interface InternalFrontQueuedOperation extends FrontQueuedOperation {
+  /** Internal deadline-aware apply wait used by `front.writeVariables()` to share a single monotonic budget. */
+  appliedWithDeadline?(
+    deadline: number,
+    options?: FrontWriteAppliedOptions,
+  ): Promise<OperationView>;
+}
+
+export interface InternalQueuedWrite extends QueuedWrite {
+  /** Internal deadline-aware apply wait used by `variable.write()` to share a single monotonic budget. */
+  appliedWithDeadline?(deadline: number, options?: FrontWriteAppliedOptions): Promise<WriteResult>;
+}
+
 export function enqueueFrontVariables(
   low: GuiClient,
   grouped: Record<string, Record<string, WriteValue>>,
   refuse: () => ActionError | null,
   options?: FrontWriteOptions,
   pinnedTarget: RunTarget | null = copyWriteTarget(options),
-): Promise<FrontQueuedOperation> {
+  deadline?: number,
+): Promise<InternalFrontQueuedOperation> {
   if (options?.signal?.aborted) {
     return Promise.reject(
       new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+    );
+  }
+  if (deadline !== undefined && Date.now() >= deadline) {
+    return Promise.reject(
+      new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
     );
   }
   const own = refuse();
@@ -439,26 +738,26 @@ export function enqueueFrontVariables(
     ? binder.enqueueExplicit(grouped, {
         pinnedTarget,
         writeOptions: toLowWriteOptions(options),
+        deadline,
         signal: options?.signal,
         checkGate: refuse,
         toActionError: writeFailure,
       })
-    : low.variables.enqueue(grouped, {
+    : (low.variables.enqueue(grouped, {
         ...(toLowWriteOptions(options) ?? {}),
         ...(pinnedTarget ? { instance: pinnedTarget.instance } : {}),
-      });
+      }) as Promise<InternalQueuedOperation>);
 
   return enqueuePromise.then(
-    (queuedOp): FrontQueuedOperation => ({
+    (queuedOp): InternalFrontQueuedOperation => ({
       session: queuedOp.session,
       seq: queuedOp.seq,
-      applied: (waitOptions?: WriteWaitOptions): Promise<OperationView> => {
-        const badWait = validateFrontWaitOptions(waitOptions);
-        if (badWait) return Promise.reject(badWait);
-        return queuedOp.applied(waitOptions).catch((error: unknown) => {
-          throw writeFailure(error);
-        });
-      },
+      applied: (waitOptions?: FrontWriteAppliedOptions): Promise<OperationView> =>
+        waitFrontApplied(low, queuedOp, waitOptions),
+      appliedWithDeadline: (
+        waitDeadline: number,
+        waitOptions?: FrontWriteAppliedOptions,
+      ): Promise<OperationView> => waitFrontApplied(low, queuedOp, waitOptions, waitDeadline),
     }),
     (error: unknown) => {
       throw writeFailure(error);
@@ -466,7 +765,7 @@ export function enqueueFrontVariables(
   );
 }
 
-/** Internal single-variable enqueue helper that accepts a pre-captured `pinnedTarget`. */
+/** Internal single-variable enqueue helper that accepts a pre-captured `pinnedTarget` and optional `deadline`. */
 export function enqueueFrontSingleVariable(
   low: GuiClient,
   ref: VariableRef,
@@ -474,12 +773,18 @@ export function enqueueFrontSingleVariable(
   refuse: () => ActionError | null,
   options?: FrontWriteOptions,
   pinnedTarget: RunTarget | null = copyWriteTarget(options),
-): Promise<QueuedWrite> {
+  deadline?: number,
+): Promise<InternalQueuedWrite> {
   const bad = validateFrontWriteOptions(options);
   if (bad) return Promise.reject(bad);
   if (options?.signal?.aborted) {
     return Promise.reject(
       new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+    );
+  }
+  if (deadline !== undefined && Date.now() >= deadline) {
+    return Promise.reject(
+      new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
     );
   }
   const own = refuse();
@@ -495,48 +800,57 @@ export function enqueueFrontSingleVariable(
     ? binder.enqueueExplicit(grouped, {
         pinnedTarget,
         writeOptions: toLowWriteOptions(options),
+        deadline,
         signal: options?.signal,
         checkGate: refuse,
         toActionError: writeFailure,
       })
-    : low.variables.enqueue(grouped, {
+    : (low.variables.enqueue(grouped, {
         ...(toLowWriteOptions(options) ?? {}),
         ...(pinnedTarget ? { instance: pinnedTarget.instance } : {}),
-      });
+      }) as Promise<InternalQueuedOperation>);
+
+  const runApplied = (
+    queuedOp: InternalQueuedOperation,
+    waitOptions?: FrontWriteAppliedOptions,
+    waitDeadline?: number,
+  ): Promise<WriteResult> =>
+    waitFrontApplied(low, queuedOp, waitOptions, waitDeadline).then(
+      (operation): WriteResult => {
+        const peerResult = operation.peers[ref.peer];
+        return {
+          session: operation.session,
+          seq: operation.seq,
+          peer: ref.peer,
+          name: ref.name,
+          value,
+          appliedAtMs: peerResult?.appliedAtMs ?? null,
+          late: peerResult?.late ?? false,
+        };
+      },
+      (error: unknown) => {
+        const failure = writeFailure(error);
+        binder?.recordWaitProblem(ref, queuedOp.session, writeRunEpoch, {
+          code: failure.code,
+          message: failure.message,
+        });
+        throw failure;
+      },
+    );
 
   return enqueuePromise.then(
-    (queuedOp): QueuedWrite => ({
+    (queuedOp): InternalQueuedWrite => ({
       session: queuedOp.session,
       seq: queuedOp.seq,
       peer: ref.peer,
       name: ref.name,
       value,
-      applied: (waitOptions?: WriteWaitOptions): Promise<WriteResult> => {
-        const badWait = validateFrontWaitOptions(waitOptions);
-        if (badWait) return Promise.reject(badWait);
-        return queuedOp.applied(waitOptions).then(
-          (operation): WriteResult => {
-            const peerResult = operation.peers[ref.peer];
-            return {
-              session: operation.session,
-              seq: operation.seq,
-              peer: ref.peer,
-              name: ref.name,
-              value,
-              appliedAtMs: peerResult?.appliedAtMs ?? null,
-              late: peerResult?.late ?? false,
-            };
-          },
-          (error: unknown) => {
-            const failure = writeFailure(error);
-            binder?.recordWaitProblem(ref, queuedOp.session, writeRunEpoch, {
-              code: failure.code,
-              message: failure.message,
-            });
-            throw failure;
-          },
-        );
-      },
+      applied: (waitOptions?: FrontWriteAppliedOptions): Promise<WriteResult> =>
+        runApplied(queuedOp, waitOptions),
+      appliedWithDeadline: (
+        waitDeadline: number,
+        waitOptions?: FrontWriteAppliedOptions,
+      ): Promise<WriteResult> => runApplied(queuedOp, waitOptions, waitDeadline),
     }),
     (error: unknown) => {
       throw writeFailure(error);
@@ -691,12 +1005,43 @@ export function makeVariable(
     get,
     subscribe,
     enqueue,
-    write: (value: WriteValue, writeOptions?: FrontWriteOptions): Promise<WriteResult> =>
-      enqueue(value, writeOptions).then((queued) =>
-        queued.applied({
-          ...(writeOptions?.timeoutMs !== undefined ? { timeoutMs: writeOptions.timeoutMs } : {}),
+    write: (value: WriteValue, writeOptions?: FrontWriteOptions): Promise<WriteResult> => {
+      const bad = validateFrontWriteOptions(writeOptions);
+      if (bad) return Promise.reject(bad);
+      const deadline = computeWriteDeadline(writeOptions);
+      const checkPause = () => {
+        const baseErr = refuse();
+        if (baseErr) return baseErr;
+        if (
+          writeOptions?.allowPausedWait !== true &&
+          isStationaryPausedBeforeApply(low.session.session.get(), null, writeOptions?.atMs ?? null)
+        ) {
+          return runPausedError(null, 'refused');
+        }
+        return null;
+      };
+      return enqueueFrontSingleVariable(
+        low,
+        ref,
+        value,
+        checkPause,
+        writeOptions,
+        copyWriteTarget(writeOptions),
+        deadline,
+      ).then((queued) => {
+        const waitOpts: FrontWriteAppliedOptions = {
+          ...(writeOptions?.allowPausedWait !== undefined
+            ? { allowPausedWait: writeOptions.allowPausedWait }
+            : {}),
           ...(writeOptions?.signal !== undefined ? { signal: writeOptions.signal } : {}),
-        }),
-      ),
+        };
+        const waitP = queued.appliedWithDeadline
+          ? queued.appliedWithDeadline(deadline, waitOpts)
+          : queued.applied(waitOpts);
+        return waitP.catch((error: unknown) => {
+          throw escalatePostPostWriteError(error, queued);
+        });
+      });
+    },
   };
 }

@@ -42,12 +42,16 @@ import { outsideRows } from './front-outside';
 import { type StagedParameterController, createStagedParameterController } from './front-staged';
 import { runFrontSweep } from './front-sweep';
 import {
+  computeWriteDeadline,
   copyWriteTarget,
   enqueueFrontSingleVariable,
   enqueueFrontVariables,
+  escalatePostPostWriteError,
+  isStationaryPausedBeforeApply,
   makeVariable,
   normalizeFrontVariableWrites,
   refOf,
+  runPausedError,
   validateFrontWriteOptions,
 } from './front-variable';
 import { sameOptionalRunTarget, type RunTarget } from './session';
@@ -342,8 +346,9 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   const waitWriteSync = (
     entryTarget: RunTarget | null,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<WaitSyncResult> =>
-    actions.waitForSync('write', false, undefined, signal, undefined, entryTarget);
+    actions.waitForSync('write', false, undefined, signal, timeoutMs, entryTarget);
 
   const checkPostSyncWriteGate = (
     pin: WaitSyncResult,
@@ -637,6 +642,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
         const enqueueWithSync = (
           value: number | boolean | string,
           writeOptions?: Parameters<typeof base.enqueue>[1],
+          deadline?: number,
+          preSendPauseCheck = false,
         ) => {
           if (closed) {
             return Promise.reject(
@@ -656,6 +663,22 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           }
           const linkErr = refuseWriteForLink();
           if (linkErr) return Promise.reject(linkErr);
+          const checkPauseIfNeeded = (): ActionError | null => {
+            if (
+              preSendPauseCheck &&
+              writeOptions?.allowPausedWait !== true &&
+              isStationaryPausedBeforeApply(
+                low.session.session.get(),
+                null,
+                writeOptions?.atMs ?? null,
+              )
+            ) {
+              return runPausedError(null, 'refused');
+            }
+            return null;
+          };
+          const refuseForWrite = (): ActionError | null =>
+            refuseWriteForLink() ?? checkPauseIfNeeded();
           const explicitTarget = copyWriteTarget(writeOptions);
           const entryTarget = explicitTarget ?? snapshotWriteTarget();
           retain();
@@ -664,9 +687,10 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               low,
               named,
               value,
-              refuseWriteForLink,
+              refuseForWrite,
               writeOptions,
               pinnedTarget,
+              deadline,
             );
           const promise =
             linkOf(snapshot()) !== 'connecting'
@@ -675,13 +699,39 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                     { pinned: true, target: entryTarget },
                     writeOptions?.signal,
                   );
-                  return 'error' in gate ? Promise.reject(gate.error) : send(gate.target);
-                })()
-              : waitWriteSync(entryTarget, writeOptions?.signal).then((sync) => {
-                  const gate = checkPostSyncWriteGate(sync, writeOptions?.signal);
-                  if ('error' in gate) throw gate.error;
+                  if ('error' in gate) return Promise.reject(gate.error);
+                  const pauseErr = checkPauseIfNeeded();
+                  if (pauseErr) return Promise.reject(pauseErr);
                   return send(gate.target);
-                });
+                })()
+              : (() => {
+                  const syncBudget = deadline !== undefined ? deadline - Date.now() : undefined;
+                  if (syncBudget !== undefined && syncBudget <= 0) {
+                    return Promise.reject(
+                      new ActionError(
+                        'timeout',
+                        'the write timed out before it was sent',
+                        'refused',
+                      ),
+                    );
+                  }
+                  return waitWriteSync(entryTarget, writeOptions?.signal, syncBudget).then(
+                    (sync) => {
+                      const gate = checkPostSyncWriteGate(sync, writeOptions?.signal);
+                      if ('error' in gate) throw gate.error;
+                      if (deadline !== undefined && Date.now() >= deadline) {
+                        throw new ActionError(
+                          'timeout',
+                          'the write timed out before it was sent',
+                          'refused',
+                        );
+                      }
+                      const pauseErr = checkPauseIfNeeded();
+                      if (pauseErr) throw pauseErr;
+                      return send(gate.target);
+                    },
+                  );
+                })();
           return promise.finally(release);
         };
         const wrapped: FrontVariable = {
@@ -706,16 +756,26 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               }
             };
           },
-          enqueue: enqueueWithSync,
-          write: (value, writeOptions) =>
-            enqueueWithSync(value, writeOptions).then((queued) =>
-              queued.applied({
-                ...(writeOptions?.timeoutMs !== undefined
-                  ? { timeoutMs: writeOptions.timeoutMs }
+          enqueue: (value, writeOptions) => enqueueWithSync(value, writeOptions),
+          write: (value, writeOptions) => {
+            const bad = validateFrontWriteOptions(writeOptions);
+            if (bad) return Promise.reject(bad);
+            const deadline = computeWriteDeadline(writeOptions);
+            return enqueueWithSync(value, writeOptions, deadline, true).then((queued) => {
+              const waitOpts = {
+                ...(writeOptions?.allowPausedWait !== undefined
+                  ? { allowPausedWait: writeOptions.allowPausedWait }
                   : {}),
                 ...(writeOptions?.signal !== undefined ? { signal: writeOptions.signal } : {}),
-              }),
-            ),
+              };
+              const waitP = queued.appliedWithDeadline
+                ? queued.appliedWithDeadline(deadline, waitOpts)
+                : queued.applied(waitOpts);
+              return waitP.catch((error: unknown) => {
+                throw escalatePostPostWriteError(error, queued);
+              });
+            });
+          },
         };
         variable = wrapped;
         variableRefs.set(key, new WeakRef(variable));
@@ -775,23 +835,66 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       }
       const linkErr = refuseWriteForLink();
       if (linkErr) return Promise.reject(linkErr);
+      const deadline = computeWriteDeadline(writeOptions);
+      const checkPauseIfNeeded = (): ActionError | null => {
+        if (
+          writeOptions?.allowPausedWait !== true &&
+          isStationaryPausedBeforeApply(low.session.session.get(), null, writeOptions?.atMs ?? null)
+        ) {
+          return runPausedError(null, 'refused');
+        }
+        return null;
+      };
+      const refuseForWrite = (): ActionError | null => refuseWriteForLink() ?? checkPauseIfNeeded();
       const explicitTarget = copyWriteTarget(writeOptions);
       const entryTarget = explicitTarget ?? snapshotWriteTarget();
       const send = (pin: WaitSyncResult) => {
         const gate = checkPostSyncWriteGate(pin, writeOptions?.signal);
         if ('error' in gate) return Promise.reject(gate.error);
-        return enqueueFrontVariables(low, grouped, refuseWriteForLink, writeOptions, gate.target);
+        if (Date.now() >= deadline) {
+          return Promise.reject(
+            new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
+          );
+        }
+        const pauseErr = checkPauseIfNeeded();
+        if (pauseErr) return Promise.reject(pauseErr);
+        return enqueueFrontVariables(
+          low,
+          grouped,
+          refuseForWrite,
+          writeOptions,
+          gate.target,
+          deadline,
+        );
       };
       const queuedPromise =
         linkOf(snapshot()) !== 'connecting'
           ? send({ pinned: true, target: entryTarget })
-          : waitWriteSync(entryTarget, writeOptions?.signal).then((sync) => send(sync));
-      return queuedPromise.then((queued) =>
-        queued.applied({
-          ...(writeOptions?.timeoutMs !== undefined ? { timeoutMs: writeOptions.timeoutMs } : {}),
+          : (() => {
+              const syncBudget = deadline - Date.now();
+              if (syncBudget <= 0) {
+                return Promise.reject(
+                  new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
+                );
+              }
+              return waitWriteSync(entryTarget, writeOptions?.signal, syncBudget).then((sync) =>
+                send(sync),
+              );
+            })();
+      return queuedPromise.then((queued) => {
+        const waitOpts = {
+          ...(writeOptions?.allowPausedWait !== undefined
+            ? { allowPausedWait: writeOptions.allowPausedWait }
+            : {}),
           ...(writeOptions?.signal !== undefined ? { signal: writeOptions.signal } : {}),
-        }),
-      );
+        };
+        const waitP = queued.appliedWithDeadline
+          ? queued.appliedWithDeadline(deadline, waitOpts)
+          : queued.applied(waitOpts);
+        return waitP.catch((error: unknown) => {
+          throw escalatePostPostWriteError(error, queued);
+        });
+      });
     },
     close: () => {
       if (closed) return;

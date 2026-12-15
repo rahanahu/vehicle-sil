@@ -879,4 +879,66 @@ describe('<vsil-bus-gates>', () => {
     setReasonText(null);
     expect(rowNote.textContent).not.toBe('未対応のランチャー');
   });
+
+  it('PR3b RC-05: preserves ActionError.operation and classifies rejected appliedWrites=null/-1 as unknown', async () => {
+    const front = fakeFront();
+    // Exercise bus-parts.ts's own toActionError path directly via low-level varsApi.enqueue
+    (front as { enqueueVariables?: unknown }).enqueueVariables = undefined;
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+    const part = await mount(front);
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-result', (e) => {
+      results.push((e as CustomEvent<WriteOutcome>).detail);
+    });
+
+    for (const appliedWrites of [null, -1] as const) {
+      const enq = deferred<QueuedOperation>();
+      const app = deferred<OperationView>();
+      front.enqueueBatch.mockReturnValueOnce(enq.promise);
+      const rxCutBtn = part.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+      rxCutBtn.click();
+      await settle();
+      const op: OperationView = {
+        session: 'r1',
+        seq: appliedWrites === null ? 41 : 42,
+        state: 'rejected',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'rejected',
+            appliedAtMs: null,
+            late: false,
+            reason: 'partial apply uncertain',
+            appliedWrites,
+            failedWrite: 1,
+          },
+        },
+      };
+      enq.resolve({ session: 'r1', seq: op.seq, applied: () => app.promise });
+      await settle();
+      app.reject(new WriteError('failed', 'rejected', 'rejected', op));
+      await settle();
+    }
+
+    expect(results).toHaveLength(2);
+    for (const [idx, expectedSeq] of [
+      [0, 41],
+      [1, 42],
+    ] as const) {
+      const r = results[idx]!;
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.error).toBeInstanceOf(ActionError);
+        expect(r.error.outcome).toBe('unknown');
+        expect(r.error.operation).toMatchObject({ session: 'r1', seq: expectedSeq });
+      }
+    }
+  });
 });

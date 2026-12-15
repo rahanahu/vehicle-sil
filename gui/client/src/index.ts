@@ -27,6 +27,7 @@ export { ANSWER_TIMEOUT_MS } from './time';
 export { connect, createFront, until, watch } from './front';
 export type { ConnectOptions, UntilOptions } from './front';
 export { noteReasonOf } from './front-variable';
+export { failedOutcome, normalizeOperationDetail } from './write-outcome';
 export { watchVariables } from './watch-variables';
 export type {
   VariableGroupSnapshot,
@@ -53,6 +54,7 @@ export type {
   FrontTime,
   FrontVariable,
   FrontVariableWrites,
+  FrontWriteAppliedOptions,
   FrontWriteOptions,
   Intent,
   Link,
@@ -105,6 +107,7 @@ export type {
   WatchOptions,
   WatchProblem,
   WatchValues,
+  WriteAppliedWaitOptions,
   WriteOptions,
   WriteWaitOptions,
 } from './variables';
@@ -132,6 +135,7 @@ export type {
   ValueCondition,
   WriteBlock,
   WriteBlockInput,
+  WriteOutcomePhase,
   WriteStatus,
   WriteValue,
 } from './variable-state';

@@ -1,13 +1,18 @@
+import { onItsWay } from './front-compose';
+import { actionError } from './front-actions';
 import { clientVariableBinder } from './client';
 import { connect } from './front';
 import { ActionError, type Front } from './front-types';
-import { noteOf, noteReasonOf } from './front-variable';
+import { noteOf, noteReasonOf, writeFailure } from './front-variable';
 import { HttpError, type HttpTransport } from './http';
-import { parseProtocolJson } from './protocol';
+import { parseProtocolJson, readServerProblem } from './protocol';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { type ValueCondition, valueCondition } from './variable-state';
+import { WriteError } from './variables';
+import { failedWriteError } from './variables-wire';
 import { WatchRegistry } from './variables-watches';
+import { settleItemPhase } from './write-outcome';
 import {
   Rig,
   alreadyRunning,
@@ -555,7 +560,15 @@ describe('the front door: a variable', () => {
         seq: 23,
         state: 'rejected',
         done: true,
-        peers: { Engine: { state: 'rejected', applied_at_ms: null, late: false, reason: 'no' } },
+        peers: {
+          Engine: {
+            state: 'rejected',
+            applied_at_ms: null,
+            late: false,
+            reason: 'no',
+            applied_writes: 0,
+          },
+        },
       });
       await expect(wFail2.applied()).rejects.toMatchObject({
         code: 'rejected',
@@ -792,8 +805,11 @@ describe('the front door: a variable', () => {
       expect(opView.state).toBe('applied');
       expect(rxVar.get().write_status).toEqual({ kind: 'applied', atMs: 520 });
 
-      // 3. writeVariables resolves once applied and maps validation + server refusals to ActionError without polluting status.problem
-      const writeAllP = rig.front.writeVariables({ 'Engine.engine.offset': 100 });
+      // 3. writeVariables resolves once applied (allowPausedWait while paused) and maps validation + server refusals to ActionError without polluting status.problem
+      const writeAllP = rig.front.writeVariables(
+        { 'Engine.engine.offset': 100 },
+        { allowPausedWait: true },
+      );
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 33 });
       await rig.deliver({
         type: 'operation',
@@ -822,7 +838,10 @@ describe('the front door: a variable', () => {
         }),
       );
 
-      const refusedP = rig.front.writeVariables({ 'Engine.engine.offset': 5 });
+      const refusedP = rig.front.writeVariables(
+        { 'Engine.engine.offset': 5 },
+        { allowPausedWait: true },
+      );
       rig.http.expectOne('api/write').flush(
         {
           error: { code: 'scenario-owns-writes', message: 'scenario owns writes', detail: null },
@@ -920,14 +939,16 @@ describe('the front door: a variable', () => {
       const unsub = variable.subscribe(() => undefined);
 
       // 1. Fail a write with HTTP timeout (`no-answer`) on instance 'x', run_id '1'
-      const timedOutWrite = variable.write(15).catch((e: unknown) => e);
+      const timedOutWrite = variable.write(15, { allowPausedWait: true }).catch((e: unknown) => e);
       rig.http.expectOne('api/write').fail(HttpError.noAnswer('POST', 'api/write', 10_000));
       await expect(timedOutWrite).resolves.toMatchObject({ code: 'no-answer', outcome: 'unknown' });
       expect(variable.get().write_status.kind).toBe('no-answer');
       expect(variable.get().problem?.code).toBe('no-answer');
 
       // 2. Also enqueue an in-flight write on instance 'x', run_id '1'
-      const interruptedWrite = variable.write(25).catch((e: unknown) => e);
+      const interruptedWrite = variable
+        .write(25, { allowPausedWait: true })
+        .catch((e: unknown) => e);
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 50 });
       await rig.turn();
       expect(variable.get().write_status).toEqual({ kind: 'queued', seq: 50, value: 25 });
@@ -2419,6 +2440,704 @@ describe('the front door: a variable', () => {
       ctx.http.expectNone('api/write');
       expect(res).toMatchObject({ code: 'offline', outcome: 'refused' });
       ctx.front.close();
+    });
+  });
+
+  describe('PR3b write correlation, RC-05 error/partial-reject, RC-13 post-send op, and RC-04 stationary-pause', () => {
+    const numKeyVars = () =>
+      makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          variables: [
+            makeVarDef('10', { unit: '' }),
+            makeVarDef('2', { unit: '' }),
+            makeVarDef('rpm', { unit: 'rpm' }),
+          ],
+        },
+      ]);
+
+    async function setupRun(launcherState: Record<string, unknown>) {
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      const sentRequests: { path: string; body: Record<string, unknown>; timeoutMs?: number }[] =
+        [];
+      const transport: HttpTransport = (req, done) => {
+        if (req.path === 'api/write') {
+          sentRequests.push({
+            path: req.path,
+            body: structuredClone(req.body as Record<string, unknown>),
+            timeoutMs: req.timeoutMs,
+          });
+        }
+        http.transport(req, done);
+      };
+      const connectP = connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        batchMs: 0,
+        http: transport,
+        socket: fake.factory,
+        answerTimeoutMs: 1000,
+        onError: (err) => {
+          throw err;
+        },
+      });
+      http.expectOne('api/app').flush(harness.app());
+      const front = await connectP;
+      const socket = fake.last();
+      let nextStreamSeq = 1;
+      const send = (msg: Record<string, unknown>) => {
+        socket.send({ ...msg, stream_seq: nextStreamSeq++ });
+      };
+      socket.open();
+      send(
+        helloMsg({
+          instance: 'x',
+          session: {
+            ...summary({ launcher_state: launcherState }, 'x-1'),
+            variables: numKeyVars(),
+          },
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+      );
+      send({ type: 'synced', run_id: 'x-1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(front.status.get().link).toBe('online');
+      return { fake, http, front, socket, send, sentRequests };
+    }
+
+    it('RC-01: W(done:true) before H on same L skips fake queued state; WS disconnect settles unknown & releases pending', async () => {
+      const ctx = await setupRun(stateEvent(1));
+      const v = ctx.front.variable('Engine.rpm');
+      const seenKinds: string[] = [];
+      const unsub = v.subscribe((view) => seenKinds.push(view.write_status.kind));
+
+      // W(done:true) arrives before HTTP 200 on same L -> sending -> applied (NEVER queued)
+      const enqP = v.enqueue(50);
+      const req1 = ctx.http.expectOne('api/write');
+      ctx.send({
+        type: 'operation',
+        run_id: 'x-1',
+        seq: 1,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 10, late: false, reason: null } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      req1.flush({ run_id: 'x-1', operation: 1 });
+      const q1 = await enqP;
+      await expect(q1.applied()).resolves.toMatchObject({ seq: 1, appliedAtMs: 10 });
+      expect(seenKinds).not.toContain('queued');
+      expect(seenKinds.slice(-2)).toEqual(['sending', 'applied']);
+
+      // WS disconnect while queued -> immediately settles disconnected/unknown, releases pending, preserves operation
+      const enq2P = v.enqueue(75);
+      ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 2 });
+      const q2 = await enq2P;
+      expect(v.get().write_status).toEqual({ kind: 'queued', seq: 2, value: 75 });
+      const app2Result = q2.applied().catch((e: unknown) => e);
+      ctx.socket.fail();
+      const err2 = (await app2Result) as ActionError;
+      expect(err2).toBeInstanceOf(ActionError);
+      expect(err2).toMatchObject({
+        code: 'disconnected',
+        outcome: 'unknown',
+        operation: { session: 'x-1', seq: 2 },
+      });
+      expect(v.get().write_status.kind).toBe('no-answer');
+      expect(v.get().writing).toBe(false);
+      expect(
+        clientVariableBinder(ctx.front.low)!.pending({ peer: 'Engine', name: 'rpm' }),
+      ).toBeNull();
+      unsub();
+      ctx.front.close();
+    });
+
+    it('RC-13 post-send: onQueued synchronous close(), abort(), and session(B) all preserve ActionError.operation', async () => {
+      // 1. close() inside queued callback
+      {
+        const ctx = await setupRun(stateEvent(1));
+        const v = ctx.front.variable('Engine.rpm');
+        const unsub = v.subscribe((view) => {
+          if (view.write_status.kind === 'queued') ctx.front.close();
+        });
+        const writeP = v.write(10).catch((e: unknown) => e);
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 61 });
+        const err = (await writeP) as ActionError;
+        expect(err).toMatchObject({
+          code: 'closed',
+          outcome: 'unknown',
+          operation: { session: 'x-1', seq: 61 },
+        });
+        unsub();
+      }
+      // 2. abort() inside queued callback
+      {
+        const ctx = await setupRun(stateEvent(1));
+        const v = ctx.front.variable('Engine.rpm');
+        const ac = new AbortController();
+        const unsub = v.subscribe((view) => {
+          if (view.write_status.kind === 'queued') ac.abort();
+        });
+        const writeP = v.write(10, { signal: ac.signal }).catch((e: unknown) => e);
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 62 });
+        const err = (await writeP) as ActionError;
+        expect(err).toMatchObject({
+          code: 'aborted',
+          outcome: 'unknown',
+          operation: { session: 'x-1', seq: 62 },
+        });
+        unsub();
+        ctx.front.close();
+      }
+      // 3. session(B) switch inside queued callback
+      {
+        const ctx = await setupRun(stateEvent(1));
+        const v = ctx.front.variable('Engine.rpm');
+        let switched = false;
+        const unsub = v.subscribe((view) => {
+          if (view.write_status.kind === 'queued' && !switched) {
+            switched = true;
+            ctx.send({ type: 'session', session: summary({}, 'x-2') });
+          }
+        });
+        const writeP = v.write(10).catch((e: unknown) => e);
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 63 });
+        await vi.advanceTimersByTimeAsync(0);
+        const err = (await writeP) as ActionError;
+        expect(err).toMatchObject({
+          code: 'no-answer',
+          outcome: 'unknown',
+          operation: { session: 'x-1', seq: 63 },
+        });
+        unsub();
+        ctx.front.close();
+      }
+    });
+
+    it('RC-05: actionError & writeFailure normalize numeric/object operation and preserve ActionError.operation', () => {
+      const prob504 = readServerProblem(
+        {
+          code: 'write-timeout',
+          message: 'timeout',
+          detail: { operation: 42, state: 'sent' },
+        },
+        'error',
+      );
+      expect(prob504.operation).toBe(42);
+      const err504 = actionError(new HttpError(504, 'Gateway Timeout', prob504));
+      expect(err504.outcome).toBe('unknown');
+      expect(err504.operation).toMatchObject({ seq: 42, state: 'sent', done: false });
+
+      const prob409Obj = readServerProblem(
+        {
+          code: 'write-rejected',
+          message: 'rejected',
+          detail: {
+            mutated: true,
+            operation: {
+              seq: 44,
+              state: 'rejected',
+              done: true,
+              peers: { Engine: { state: 'rejected', applied_writes: 1 } },
+            },
+          },
+        },
+        'error',
+      );
+      expect(prob409Obj.operation).toBe(44);
+      const err409 = actionError(new HttpError(409, 'Conflict', prob409Obj));
+      expect(err409.outcome).toBe('unknown');
+      expect(err409.operation).toMatchObject({ seq: 44, state: 'rejected' });
+
+      const wf = writeFailure(
+        new WriteError('no-answer', 'lost', 'disconnected', {
+          session: 'x-1',
+          seq: 99,
+          state: 'unknown',
+          done: false,
+          peers: {},
+        }),
+      );
+      expect(wf).toMatchObject({
+        code: 'disconnected',
+        outcome: 'unknown',
+        operation: { session: 'x-1', seq: 99 },
+      });
+    });
+
+    it('RC-05 wire-order partial rejection: {"Engine.10": 1, "Engine.2": 2} indexes applied_writes=1 by Object.keys(grouped.Engine) (Mutant 3b-2 target)', async () => {
+      const ctx = await setupRun(stateEvent(1));
+      const binder = clientVariableBinder(ctx.front.low)!;
+      const v10 = ctx.front.variable('Engine.10');
+      const v2 = ctx.front.variable('Engine.2');
+
+      const qP = ctx.front.enqueueVariables({ 'Engine.10': 1, 'Engine.2': 2 });
+      const req = ctx.http.expectOne('api/write');
+      // Verify wire payload order is ["2", "10"]
+      expect(
+        Object.keys(
+          (req.request.body as { writes: { Engine: Record<string, number> } }).writes.Engine,
+        ),
+      ).toEqual(['2', '10']);
+      req.flush({ run_id: 'x-1', operation: 70 });
+      const q = await qP;
+      const appResult = q.applied().catch((e: unknown) => e);
+
+      ctx.send({
+        type: 'operation',
+        run_id: 'x-1',
+        seq: 70,
+        state: 'rejected',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'rejected',
+            applied_at_ms: 20,
+            late: false,
+            reason: 'var 10 rejected',
+            applied_writes: 1,
+            failed_write: 1,
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const err = (await appResult) as ActionError;
+      expect(err).toMatchObject({
+        code: 'rejected',
+        outcome: 'unknown',
+        operation: { session: 'x-1', seq: 70 },
+      });
+      // Wire index 0 ("2") < applied_writes(1) -> applied; Wire index 1 ("10") >= 1 -> not-applied
+      expect(v2.get().write_status).toEqual({ kind: 'applied', atMs: 20 });
+      expect(v2.get().problem).toBeNull();
+      expect(binder.phase({ peer: 'Engine', name: '2' })).toBe('applied');
+
+      expect(v10.get().write_status.kind).toBe('failed');
+      expect(binder.phase({ peer: 'Engine', name: '10' })).toBe('not-applied');
+      ctx.front.close();
+    });
+
+    it('RC-05 applied_writes edge cases (0, null, -1, >=n, 1.5) and uncertain peer states enforce strict failedOutcome & lossless phase', async () => {
+      const ctx = await setupRun(stateEvent(1));
+      const binder = clientVariableBinder(ctx.front.low)!;
+
+      const cases: readonly {
+        seq: number;
+        peerState: string;
+        appliedWrites: number | null;
+        expectedOutcome: 'refused' | 'unknown';
+        expectedPhase: 'not-applied' | 'unknown';
+      }[] = [
+        {
+          seq: 80,
+          peerState: 'rejected',
+          appliedWrites: 0,
+          expectedOutcome: 'refused',
+          expectedPhase: 'not-applied',
+        },
+        {
+          seq: 81,
+          peerState: 'rejected',
+          appliedWrites: null,
+          expectedOutcome: 'unknown',
+          expectedPhase: 'unknown',
+        },
+        {
+          seq: 83,
+          peerState: 'rejected',
+          appliedWrites: 2,
+          expectedOutcome: 'unknown',
+          expectedPhase: 'unknown',
+        },
+        {
+          seq: 85,
+          peerState: 'unknown',
+          appliedWrites: null,
+          expectedOutcome: 'unknown',
+          expectedPhase: 'unknown',
+        },
+        {
+          seq: 86,
+          peerState: 'disconnected',
+          appliedWrites: null,
+          expectedOutcome: 'unknown',
+          expectedPhase: 'unknown',
+        },
+        {
+          seq: 87,
+          peerState: 'sent',
+          appliedWrites: null,
+          expectedOutcome: 'unknown',
+          expectedPhase: 'unknown',
+        },
+      ];
+
+      for (const tc of cases) {
+        const qP = ctx.front.enqueueVariables({ 'Engine.10': 1, 'Engine.2': 2 });
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: tc.seq });
+        const q = await qP;
+        const appResult = q.applied().catch((e: unknown) => e);
+        ctx.send({
+          type: 'operation',
+          run_id: 'x-1',
+          seq: tc.seq,
+          state: tc.peerState,
+          done: true,
+          peers: {
+            Engine: {
+              state: tc.peerState,
+              applied_at_ms: null,
+              late: false,
+              reason: 'err',
+              applied_writes: tc.appliedWrites,
+              failed_write: null,
+            },
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const err = (await appResult) as ActionError;
+        expect(err.outcome).toBe(tc.expectedOutcome);
+        expect(err.operation?.seq).toBe(tc.seq);
+        expect(binder.phase({ peer: 'Engine', name: '2' })).toBe(tc.expectedPhase);
+        expect(binder.phase({ peer: 'Engine', name: '10' })).toBe(tc.expectedPhase);
+      }
+
+      // Out-of-domain synthetic appliedWrites (-1, 1.5) are also strictly classified as 'unknown'
+      const wireKeys = new Map<string, readonly string[]>([['Engine', ['2', '10']]]);
+      for (const badK of [-1, 1.5] as const) {
+        const op = {
+          session: 'x-1',
+          seq: 88,
+          state: 'rejected',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'rejected',
+              appliedAtMs: null,
+              late: false,
+              reason: 'bad count',
+              appliedWrites: badK,
+              failedWrite: null,
+            },
+          },
+        };
+        const err = writeFailure(failedWriteError(op));
+        expect(err.outcome).toBe('unknown');
+        expect(err.operation).toBe(op);
+        expect(settleItemPhase(op, 'Engine', '2', wireKeys)).toBe('unknown');
+        expect(settleItemPhase(op, 'Engine', '10', wireKeys)).toBe('unknown');
+      }
+      ctx.front.close();
+    });
+
+    it('RC-04: stationary-pause 0-HTTP run-paused on write/writeVariables, standalone applied() refused keeping queued, and binder passive queued', async () => {
+      const ctx = await setupRun({
+        ...pausedState(1, 0),
+        paused_at_ns: 0,
+        time_epoch: 1,
+        holding: true,
+      });
+      const v = ctx.front.variable('Engine.rpm');
+
+      // 1. Pre-send variable.write() & front.writeVariables() -> 0 HTTP, run-paused/refused
+      await expect(v.write(50)).rejects.toMatchObject({
+        code: 'run-paused',
+        outcome: 'refused',
+      });
+      await expect(ctx.front.writeVariables({ 'Engine.rpm': 50 })).rejects.toMatchObject({
+        code: 'run-paused',
+        outcome: 'refused',
+      });
+      expect(ctx.sentRequests).toHaveLength(0);
+
+      // 2. Standalone enqueue() succeeds while paused, then q.applied() rejects run-paused/refused with op while view stays queued
+      const qP = v.enqueue(55);
+      ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 90 });
+      const q = await qP;
+      expect(v.get().write_status).toEqual({ kind: 'queued', seq: 90, value: 55 });
+      const err = (await q.applied().catch((e: unknown) => e)) as ActionError;
+      expect(err).toMatchObject({
+        code: 'run-paused',
+        outcome: 'refused',
+        operation: { session: 'x-1', seq: 90 },
+      });
+      expect(v.get().write_status).toEqual({ kind: 'queued', seq: 90, value: 55 });
+
+      // 3. VariableBinder (binding.write / slider) stays passively queued while paused (never fails run-paused)
+      const binding = ctx.front.low.variables.bind({ peer: 'Engine', name: '2' });
+      binding.write(33);
+      ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 91 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(binding.state.get().writeStatus).toEqual({ kind: 'queued', seq: 91, value: 33 });
+      binding.close();
+      ctx.front.close();
+    });
+
+    it('RC-04 2-channel grace: enqueue -> step(10) -> applied() waits under real-time timeout instead of false run-paused (Mutant 3b-3 target)', async () => {
+      // Paused at t=10ms (holding: false, time_epoch: 2) so ONLY time_epoch > enqueueTimeEpoch distinguishes stepped from stationary!
+      const ctx = await setupRun({
+        ...pausedState(2, 10),
+        paused_at_ns: 10_000_000,
+        time_epoch: 2,
+        holding: false,
+      });
+      const v = ctx.front.variable('Engine.rpm');
+      const qP = v.enqueue(60);
+      ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 95 });
+      const q = await qP;
+
+      // Runner stdout delivers state(paused: true, holding: false, paused_at_ns: 20_000_000, time_epoch: 3) BEFORE gRPC operation arrives
+      ctx.send(
+        event(
+          {
+            ...pausedState(3, 20),
+            paused_at_ns: 20_000_000,
+            time_epoch: 3,
+            holding: false,
+          },
+          'x-1',
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      let settled: unknown = 'pending';
+      const appP = q.applied({ timeoutMs: 2_000 }).then(
+        (r) => (settled = r),
+        (e: unknown) => (settled = e),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+      expect(settled).toBe('pending');
+
+      // gRPC operation arrives 50ms later -> resolves cleanly!
+      ctx.send({
+        type: 'operation',
+        run_id: 'x-1',
+        seq: 95,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 20, late: false, reason: null } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await appP;
+      expect(settled).toMatchObject({ seq: 95, appliedAtMs: 20 });
+      ctx.front.close();
+    });
+
+    it('RC-04: single monotonic deadline budget, post-POST unknown escalation, and allowPausedWait real-time timeout + disconnect', async () => {
+      // 1. Single deadline budget shared across HTTP and applied()
+      {
+        const ctx = await setupRun(stateEvent(1));
+        const v = ctx.front.variable('Engine.rpm');
+        let settled: unknown = 'pending';
+        const wP = v.write(40, { timeoutMs: 1_000 }).then(
+          (r) => (settled = r),
+          (e: unknown) => (settled = e),
+        );
+        const req = ctx.http.expectOne('api/write');
+        await vi.advanceTimersByTimeAsync(700);
+        req.flush({ run_id: 'x-1', operation: 101 });
+        await vi.advanceTimersByTimeAsync(299);
+        expect(settled).toBe('pending');
+        await vi.advanceTimersByTimeAsync(1);
+        await wP;
+        expect(settled).toMatchObject({
+          code: 'timeout',
+          outcome: 'unknown',
+          operation: { session: 'x-1', seq: 101 },
+        });
+        ctx.front.close();
+      }
+
+      // 2. Post-POST pause transition escalates write() & writeVariables() run-paused to outcome: 'unknown' with err.operation
+      {
+        const ctx = await setupRun(stateEvent(1));
+        const v = ctx.front.variable('Engine.rpm');
+        const wP = v.write(45).catch((e: unknown) => e);
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 102 });
+        await vi.advanceTimersByTimeAsync(0);
+        ctx.send(
+          event(
+            {
+              ...pausedState(2, 50),
+              paused_at_ns: 50_000_000,
+              time_epoch: 2,
+              holding: false,
+            },
+            'x-1',
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await wP).toMatchObject({
+          code: 'run-paused',
+          outcome: 'unknown',
+          operation: { session: 'x-1', seq: 102 },
+        });
+        ctx.front.close();
+      }
+
+      // 3. allowPausedWait: true enforces real-time timeoutMs AND immediate WS-disconnect unknown
+      {
+        const ctx = await setupRun({
+          ...pausedState(1, 0),
+          paused_at_ns: 0,
+          time_epoch: 1,
+          holding: true,
+        });
+        const v = ctx.front.variable('Engine.rpm');
+        let settled: unknown = 'pending';
+        const wP = v.write(60, { allowPausedWait: true, timeoutMs: 500 }).then(
+          (r) => (settled = r),
+          (e: unknown) => (settled = e),
+        );
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 103 });
+        await vi.advanceTimersByTimeAsync(499);
+        expect(settled).toBe('pending');
+        await vi.advanceTimersByTimeAsync(1);
+        await wP;
+        expect(settled).toMatchObject({
+          code: 'timeout',
+          outcome: 'unknown',
+          operation: { session: 'x-1', seq: 103 },
+        });
+
+        // Immediate WS disconnect under allowPausedWait: true
+        const w2P = v
+          .write(61, { allowPausedWait: true, timeoutMs: 10_000 })
+          .catch((e: unknown) => e);
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 104 });
+        await vi.advanceTimersByTimeAsync(0);
+        ctx.socket.fail();
+        expect(await w2P).toMatchObject({
+          code: 'disconnected',
+          outcome: 'unknown',
+          operation: { session: 'x-1', seq: 104 },
+        });
+        ctx.front.close();
+      }
+
+      // 4. allowPausedWait validation, scheduled atMs pause boundary, writeVariables post-POST escalation vs confirmed late='refused', and onItsWay paused_at_ns/time_epoch
+      {
+        const ctx = await setupRun({
+          ...pausedState(2, 10),
+          paused_at_ns: 10_000_000,
+          time_epoch: 2,
+          holding: false,
+        });
+        const v = ctx.front.variable('Engine.rpm');
+        await expect(
+          v.write(1, { allowPausedWait: 'yes' as unknown as boolean }),
+        ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+
+        // Scheduled write atMs: 50 while paused at 10ms -> step to 20ms still rejects run-paused; step to 50ms waits and resolves!
+        const qAt50P = v.enqueue(70, { atMs: 50 });
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 110 });
+        const qAt50 = await qAt50P;
+        ctx.send(
+          event(
+            { ...pausedState(3, 20), paused_at_ns: 20_000_000, time_epoch: 3, holding: false },
+            'x-1',
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(qAt50.applied()).rejects.toMatchObject({
+          code: 'run-paused',
+          outcome: 'refused',
+          operation: { session: 'x-1', seq: 110 },
+        });
+        ctx.send(
+          event(
+            { ...pausedState(4, 50), paused_at_ns: 50_000_000, time_epoch: 4, holding: false },
+            'x-1',
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        const wait50 = qAt50.applied({ timeoutMs: 2_000 });
+        ctx.send({
+          type: 'operation',
+          run_id: 'x-1',
+          seq: 110,
+          state: 'applied',
+          done: true,
+          peers: { Engine: { state: 'applied', applied_at_ms: 50, late: false, reason: null } },
+        });
+        await expect(wait50).resolves.toMatchObject({ seq: 110, appliedAtMs: 50 });
+
+        // onItsWay uses paused_at_ns & time_epoch (sub-ms 9_999_999n < 10_000_000n stays onItsWay=true)
+        const session = ctx.front.low.session.session.get()!;
+        expect(
+          onItsWay({
+            ...session,
+            lastCommand: {
+              name: 'step',
+              accepted: true,
+              message: null,
+              ms: 10,
+              atMs: 10,
+              id: 1,
+              timeEpoch: 5,
+              seq: 99,
+            },
+            launcherState: {
+              ...session.launcherState!,
+              paused: true,
+              holding: false,
+              paused_at_ms: 10,
+              paused_at_ns: 9_999_999n,
+              time_epoch: 5,
+            },
+          }),
+        ).toBe(true);
+        ctx.front.close();
+      }
+
+      // 5. writeVariables post-POST pause escalation -> unknown, while confirmed late stays refused with operation
+      {
+        const ctx = await setupRun(stateEvent(1));
+        const wBatch = ctx.front.writeVariables({ 'Engine.rpm': 88 }).catch((e: unknown) => e);
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 120 });
+        await vi.advanceTimersByTimeAsync(0);
+        ctx.send(
+          event(
+            { ...pausedState(2, 40), paused_at_ns: 40_000_000, time_epoch: 2, holding: false },
+            'x-1',
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await wBatch).toMatchObject({
+          code: 'run-paused',
+          outcome: 'unknown',
+          operation: { session: 'x-1', seq: 120 },
+        });
+
+        // Resume -> confirmed late settlement stays outcome: 'refused' with operation attached
+        ctx.send(event({ ...stateEvent(3), time_epoch: 3 }, 'x-1'));
+        await vi.advanceTimersByTimeAsync(0);
+        const wLate = ctx.front
+          .writeVariables({ 'Engine.rpm': 89 }, { atMs: 10, late: 'reject' })
+          .catch((e: unknown) => e);
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 121 });
+        await vi.advanceTimersByTimeAsync(0);
+        ctx.send({
+          type: 'operation',
+          run_id: 'x-1',
+          seq: 121,
+          state: 'late',
+          done: true,
+          peers: {
+            Engine: { state: 'late', applied_at_ms: null, late: true, reason: 'missed' },
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await wLate).toMatchObject({
+          code: 'late',
+          outcome: 'refused',
+          operation: { session: 'x-1', seq: 121, state: 'late' },
+        });
+        ctx.front.close();
+      }
     });
   });
 });

@@ -452,7 +452,7 @@ abstract class WritingVariablePart extends VariablePart {
     onSettled?: () => void,
   ): Promise<void> {
     try {
-      const result = await queued.applied();
+      const result = await queued.applied({ allowPausedWait: true });
       if (!ctx.alive()) return;
       ctx.trackLifecycle.appliedSucceeded(token);
       onSettled?.();
