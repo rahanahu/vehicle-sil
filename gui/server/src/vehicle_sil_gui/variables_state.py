@@ -110,14 +110,15 @@ class _Read:
 
 
 class _Peer:
-    __slots__ = ("name", "incarnation", "connected", "simulation_state", "virtual_time", "step_ns",
-                 "sample_period_ns", "variables", "index", "types", "slots",
+    __slots__ = ("name", "incarnation", "connected", "connection_epoch", "simulation_state", "virtual_time",
+                 "step_ns", "sample_period_ns", "variables", "index", "types", "slots",
                  "sample", "decoded", "version", "read", "declared", "states")
 
     def __init__(self, name: str):
         self.name = name
         self.incarnation = ""
         self.connected = False
+        self.connection_epoch = 0
         self.simulation_state = ""
         self.virtual_time: bool | None = None
         self.step_ns: int | None = None

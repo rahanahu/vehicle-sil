@@ -1602,3 +1602,128 @@ def test_pre_start_hold_values_sets_holding_flag_and_post_step0_omits_it() -> No
         await v.close()
 
     asyncio.run(main())
+
+
+def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monkeypatch) -> None:
+    """An exception in `before_dispatch` aborts before `source.write`, releases locks, and preserves FIFO order."""
+    advance = install_fake_clock(monkeypatch)
+
+    class _AbortWrite(RuntimeError):
+        pass
+
+    async def main() -> None:
+        v, source, sent = make(Limits(writes_waiting=2, write_timeout_s=5.0))
+        v.on_synced()
+
+        # 1. Exception in before_dispatch prevents source.write, skips on_wrote, and releases both locks.
+        on_wrote_seqs: list[int] = []
+
+        def _abort() -> None:
+            raise _AbortWrite("aborted before dispatch")
+
+        with pytest.raises(_AbortWrite):
+            await v.write(
+                [("Engine", "throttle", 15.0)],
+                None,
+                "reject",
+                on_wrote=on_wrote_seqs.append,
+                before_dispatch=_abort,
+            )
+        assert source.written == []
+        assert on_wrote_seqs == []
+        assert v.operations == {}
+        assert not v._writing.locked()
+        assert not v._write_slots.locked()
+        assert [m for m in sent if m["type"] == "operation"] == []
+
+        # 2. Normal write without before_dispatch succeeds immediately afterwards.
+        seq_ok = await v.write([("Engine", "throttle", 20.0)], None, "reject")
+        assert seq_ok == 1
+        assert [w[0][0][2] for w in source.written] == [20.0]
+        assert not v._writing.locked()
+        assert not v._write_slots.locked()
+
+        # 3. FIFO ordering under _writing contention: 1st succeeds, 2nd aborts in before_dispatch after acquiring
+        #    _writing, 3rd succeeds next without blocking or corruption.
+        source.written.clear()
+        source.write_gate = asyncio.Event()
+        before_called = asyncio.Event()
+        events: list[str] = []
+
+        def _abort_second() -> None:
+            events.append("second-before-dispatch")
+            before_called.set()
+            raise _AbortWrite("second aborted")
+
+        t1 = asyncio.create_task(v.write([("Engine", "throttle", 30.0)], None, "reject"))
+        await settle()
+        # Waiters must stay within writes_waiting=2; hold slot 1 in t1 and slot 2 in t2, then verify t3 after t2 fails.
+        t2 = asyncio.create_task(
+            v.write([("Engine", "throttle", 40.0)], None, "reject", before_dispatch=_abort_second)
+        )
+        await settle()
+        assert not before_called.is_set()
+        source.write_gate.set()
+        assert await t1 == 1
+        with pytest.raises(_AbortWrite):
+            await t2
+        assert events == ["second-before-dispatch"]
+        assert [w[0][0][2] for w in source.written] == [30.0]
+        assert not v._writing.locked()
+        assert not v._write_slots.locked()
+
+        # Third write runs cleanly and receives next FIFO sequence number.
+        source.write_gate = None
+        seq_third = await v.write([("Engine", "throttle", 50.0)], None, "reject")
+        assert seq_third == 2
+        assert [w[0][0][2] for w in source.written] == [30.0, 50.0]
+
+        # 4. before_dispatch is NOT invoked when rejected earlier by _write_slots full, remaining <= 0, or on_lost.
+        unexpected_calls: list[str] = []
+
+        def _should_not_run() -> None:
+            unexpected_calls.append("called")
+
+        # 4a. _write_slots full -> 503 write-busy without calling before_dispatch
+        await v._write_slots.acquire()
+        await v._write_slots.acquire()
+        try:
+            with pytest.raises(Rejected) as exc_slots:
+                await v.write([("Engine", "throttle", 55.0)], None, "reject", before_dispatch=_should_not_run)
+            assert (exc_slots.value.status, exc_slots.value.code) == (503, "write-busy")
+        finally:
+            v._write_slots.release()
+            v._write_slots.release()
+        assert unexpected_calls == []
+
+        # 4b. remaining <= 0 after _writing.acquire() -> 503 write-busy without calling before_dispatch
+        await v._writing.acquire()
+        t_exp = asyncio.create_task(
+            v.write([("Engine", "throttle", 56.0)], None, "reject", before_dispatch=_should_not_run, timeout_s=1.0)
+        )
+        await settle()
+        advance(2.0)
+        v._writing.release()
+        with pytest.raises(Rejected) as exc_exp:
+            await t_exp
+        assert (exc_exp.value.status, exc_exp.value.code) == (503, "write-busy")
+        assert unexpected_calls == []
+
+        # 4c. on_lost while waiting -> 409 variables-not-ready without calling before_dispatch
+        await v._writing.acquire()
+        t_lost = asyncio.create_task(
+            v.write([("Engine", "throttle", 57.0)], None, "reject", before_dispatch=_should_not_run)
+        )
+        await settle()
+        v.on_lost("connection dropped", False)
+        v._writing.release()
+        with pytest.raises(Rejected) as exc_lost:
+            await t_lost
+        assert (exc_lost.value.status, exc_lost.value.code) == (409, "variables-not-ready")
+        assert unexpected_calls == []
+        assert not v._writing.locked()
+        assert not v._write_slots.locked()
+
+        await v.close()
+
+    asyncio.run(main())

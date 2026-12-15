@@ -141,6 +141,13 @@ class _Snapshot:
         return decode_proto_snapshot_values(self._values, types)
 
 
+_UINT64_MAX = (1 << 64) - 1
+
+
+def _is_valid_uint64(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _UINT64_MAX
+
+
 class GrpcSource:
     def __init__(self, library: Library, address: str, token: str | None, *, run_id: str | None = None):
         self._grpc, self._pb = library.grpc, library.pb
@@ -329,11 +336,15 @@ class GrpcSource:
         )
 
     async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:
+        if not _is_valid_uint64(seq):
+            return None
         reply = await self._unary(self._stub.GetOperation, self._pb.GetOperationRequest(seq=seq), timeout_s,
                                   missing=None)
         return None if reply is None else self._operation(reply)
 
     async def wait_queued(self, seq: int, timeout_s: float) -> OperationInfo | None:
+        if not _is_valid_uint64(seq):
+            return None
         if timeout_s <= 0:
             raise SourceError("timeout", "DEADLINE_EXCEEDED: wait for queued timed out")
         pb = self._pb

@@ -3,7 +3,7 @@
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
 
-  - `build/gui-protocol/openapi.yaml`                        (all 35 `/api/*` HTTP endpoints)
+  - `build/gui-protocol/openapi.yaml`                        (all 36 `/api/*` HTTP endpoints)
   - `build/gui-protocol/schemas/ws-server.schema.json`       (all 15 server -> client WebSocket frames)
   - `build/gui-protocol/schemas/ws-client.schema.json`       (all 5 client -> server WebSocket frames)
   - `build/gui-protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
@@ -39,6 +39,7 @@ from .contracts import (
     ErrorResponse,
     PROTOCOL,
     RunTarget,
+    StepAndReadErrorDetail,
     TimeCommand,
     TimeCommandRequest,
     WS_CLIENT_MESSAGE_ADAPTER,
@@ -59,7 +60,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all 35 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
+    "OpenAPI 3.1.0 schema covering all 36 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -133,14 +134,14 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     401: "Missing or wrong bearer token (`unauthorized`). Skipped when the server is started with `--no-auth`.",
     403: "Forbidden `Host` or `Origin` header, CORS preflight, disabled save, or disallowed command change (`forbidden-host`, `forbidden-origin`, `cors-not-allowed`, `save-disabled`, `commands-changed`).",
     404: "Requested resource, file, or timeline was not found (`file-not-found`, `not-found`, `no-timeline`).",
-    409: "Conflict with current server, run, or file state (`already-running`, `can-monitor-active`, `starting`, `not-running`, `not-paused`, `snapshot-inconsistent`, `snapshot-unavailable`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `already-exists`, `variables-not-ready`, `codec-conflict`, `run-active`).",
+    409: "Conflict with current server, run, or file state (`already-running`, `can-monitor-active`, `starting`, `not-running`, `not-paused`, `snapshot-inconsistent`, `snapshot-unavailable`, `future-pause`, `step-in-progress`, `write-in-progress`, `interrupted`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `already-exists`, `variables-not-ready`, `codec-conflict`, `run-active`).",
     413: "Request body or file exceeds the configured size limit (`too-large`, `text-too-large`, `config-too-large`).",
     415: "`Content-Type` is not `application/json` (`unsupported-media-type`).",
     422: "Configuration or scenario check failed, file is not valid UTF-8, CAN/J1939 codec definition is invalid/unsupported, or CAN export encountered an unrepresentable frame (`check-failed`, `config-unreadable`, `invalid-scenario`, `invalid-codec`, `export-format-error`).",
     500: "Internal server error or request-file write failure (`internal`, `request-file`).",
-    502: "Launcher start/output failure or Control Server RPC failure (`launcher-start`, `launcher-output`, `write-failed`, `snapshot-failed`; post-registration `write-failed` includes `detail: {operation, state: \"sent\"}`).",
+    502: "Launcher start/output failure or Control Server RPC failure (`launcher-start`, `launcher-output`, `write-failed`, `snapshot-failed`; post-registration `write-failed` includes `detail: {operation, state: \"sent\"}`; step-phase `snapshot-failed` includes `StepAndReadErrorDetail`).",
     503: "Server is shutting down, launcher is unusable, native CAN codec library is unavailable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `check-busy`, `write-busy`, `too-many-connections`, `codec-unavailable`).",
-    504: "Launcher check or Control Server wait/read timed out (`check-timeout`, `write-timeout`, `snapshot-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`).",
+    504: "Launcher check, Control Server wait/read, or coordinated step timed out (`check-timeout`, `write-timeout`, `snapshot-timeout`, `step-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`; `step-timeout` and step-phase `snapshot-timeout` include `StepAndReadErrorDetail`).",
 }
 
 OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {}
@@ -267,6 +268,7 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
     # Shared & named component schemas first
     register(ErrorBody, ErrorBody)
     register(ErrorResponse, ErrorResponse)
+    register(StepAndReadErrorDetail, StepAndReadErrorDetail)
     register(RunTarget, RunTarget)
     for name, typ, _ in named_unions:
         register(name, typ)
@@ -316,7 +318,7 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
 
 
 def build_openapi_document() -> dict[str, Any]:
-    """Builds the complete OpenAPI 3.1.0 document for all 35 `/api/*` endpoints."""
+    """Builds the complete OpenAPI 3.1.0 document for all 36 `/api/*` endpoints."""
     routes = route_specs()
     refs, schemas = _collect_openapi_schemas(routes)
 

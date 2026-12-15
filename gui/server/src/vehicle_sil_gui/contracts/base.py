@@ -68,6 +68,7 @@ DEFAULT_PERIOD_MS_MAX: int = 60_000
 CAN_MAX_BYTES_MIN: int = 65_536
 CAN_MAX_BYTES_MAX: int = 4_294_967_296
 CAN_MAX_BYTES_DEFAULT: int = 67_108_864
+UINT64_MAX: int = (1 << 64) - 1
 
 
 # ------------------------------------------------------------ Strict JSON helpers
@@ -234,6 +235,7 @@ Utf8Str = Annotated[StrictStr, AfterValidator(_check_utf8_str)]
 NonEmptyUtf8Str = Annotated[Utf8Str, Field(min_length=1)]
 NonNegInt = Annotated[StrictInt, Field(ge=0)]
 PosInt = Annotated[StrictInt, Field(ge=1)]
+OperationSeq = Annotated[StrictInt, Field(ge=1, le=UINT64_MAX)]
 CommandId = Annotated[StrictInt, Field(ge=0, le=MAX_ID)]
 StepMs = Annotated[StrictInt, Field(ge=1, le=STEP_MS_MAX)]
 AtMs = Annotated[StrictInt, Field(ge=0, le=STEP_MS_MAX)]

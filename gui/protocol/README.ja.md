@@ -93,6 +93,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation}`（最終結果は WebSocket の `operation`） | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」、`timelines` は保持中の `RetainedTimelineSummary` 一覧・古い順） | `session-*.json` |
 | `GET api/runs/<run_id>/snapshot`（任意の `?instance=<id>&peer=<name>`） | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: 一時停止中の実行（走行中は `409 not-paused`、読取り中の時刻・世代・スキーマ遷移は `409 snapshot-inconsistent`、Control Server RPC または Availability 射影の失敗は `502 snapshot-failed` / `504 snapshot-timeout`）または直近終了 1 Run の凍結最終スナップショット（gRPC 0 回、完全な最終読取りを取得できなかった場合は `409 snapshot-unavailable`）の権威変数スナップショット | — |
+| `POST api/runs/<run_id>/step-and-read` `{instance, step_ms?, run_until_ms?, writes?, at_ms?, late?, read?, staged_operation_seq?, timeout_ms?}` | `{status, instance, run_id, time_epoch, all_writes_applied, time, writes, readings, staged_writes, operation, error}`: 単一 HTTP 往復での複合書込み・`if_time_epoch` CAS 付き時間進行・停止確定・スナップショット読取り・書込み結果照合（`staged_operation_seq` は `uint64` 範囲 `1..18446744073709551615`。`time` は厳密 6 キー `{from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold}`。`writes` と `staged_writes` は peer ネスト `{peer: {var: StepWriteOutcomeWire}}` で、先行書込み項目が未知のフォールバックは変数キー `""` を使用。未キューの `sent` は `status: "unknown"`（応答 `status: "partial"`・`error.outcome: "unknown"`）、キュー済みの `queued` は `status: "queued"` に射影。非キュー単一スロット排他により競合操作は `409 step-in-progress`・`detail.mutated: false` で即拒否） | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
 | `GET api/dashboard?file=<configuration file>` | 設定ファイルの隣のダッシュボードのファイル: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -281,9 +282,13 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `starting` | `api/run`: 別の `api/run` が実行を始めている途中（ランチャーをまだ登録していない） |
 | 422 | `check-failed` | `api/run`: 実行を成す内容の照合が通らなかったので、実行を始めなかった（`detail` は `{result, findings}`。上の「照合と開始」）。例: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`、`api/write`: 動いている実行がない |
-| 409 | `not-paused` | `GET api/runs/<run_id>/snapshot`: 対象のアクティブ実行が走行中。スナップショット読取り前に一時停止が必要 |
-| 409 | `snapshot-inconsistent` | `GET api/runs/<run_id>/snapshot`: スナップショット読取り中に仮想時刻・世代・実行状態・peer スキーマ/incarnation が遷移した。安定した一時停止点で再試行する |
+| 409 | `not-paused` | `GET api/runs/<run_id>/snapshot`、`POST api/runs/<run_id>/step-and-read`: 対象のアクティブ実行が走行中。先に一時停止が必要 |
+| 409 | `snapshot-inconsistent` | `GET api/runs/<run_id>/snapshot`、`POST api/runs/<run_id>/step-and-read`: スナップショット読取り中に仮想時刻・世代・実行状態・peer スキーマ/incarnation が遷移した。安定した一時停止点で再試行する（`step-and-read` では `detail` に `StepAndReadErrorDetail` が入り、ステップ前基準読取り時は `mutated: false`、ステップ後読取り時は `mutated: true`） |
 | 409 | `snapshot-unavailable` | `GET api/runs/<run_id>/snapshot`: 実行は終了済みだが終了前の完全な最終スナップショットを凍結できなかった（終了後は gRPC 0 回） |
+| 409 | `future-pause` | `POST api/runs/<run_id>/step-and-read`: 未来の Pause 予約が存在するため条件付き相対 `step_ms` を書込み前に拒否した（`detail.mutated: false`。明示的な絶対 `run_until_ms` を使うか予約を解除してから再試行する） |
+| 409 | `step-in-progress` | `POST api/runs/<run_id>/step-and-read`、`POST api/write`、`POST api/time`（`step` / `run_until` / `resume`）: 同一実行で別の `step-and-read` が進行中（非キュー即拒否、`detail.mutated: false`） |
+| 409 | `write-in-progress` | `POST api/runs/<run_id>/step-and-read`: 同一実行で通常の `POST api/write` 受付が進行中（非キュー即拒否、`detail.mutated: false`。受付済みで ECU 適用待ちの `queued` は進行を妨げない） |
+| 409 | `interrupted` | `POST api/runs/<run_id>/step-and-read`: ステップ調停が `pause`・`stop`・`forceStop`・実行終了・クライアント切断・Runner の命令拒否（`epoch-mismatch` / `future-pause` 等）・外部 `time_epoch` 変化で中断された（`detail` は `mutated`・`reason`・`operation`・`phase` および判明時は `instance`・`run_id`・`time_epoch`・`time` を持つ `StepAndReadErrorDetail`） |
 | 409 | `launcher-unsupported` | ランチャー機能不一致向けにエラーコードのスキーマで予約（同一バージョンのランチャーは標準の `api/check`・`api/run` オプションをすべてサポート） |
 | 409 | `scenario-running` | `api/write`: 動いている実行が引き継ぎ前のシナリオを実行している（シナリオの結果を変えないため、書かない）。例 `error-scenario-running.json` |
 | 409 | `session-changed` | `api/stop-session`、`api/time`、`api/write`: サーバーの `instance` または現在の `run_id` が対象と一致しない。操作は送られていない。例 `error-session-changed.json` |
@@ -305,7 +310,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 502 | `launcher-start` | ランチャーを起動できない |
 | 502 | `launcher-output` | `check --json` が照合の結果を、または `connections --json` が一覧を書かなかった |
 | 502 | `write-failed` | `api/write`: 書き込みが Control Server に届かなかった、または全対象 ECU のキュー投入前に切断された（操作番号の確定後は `detail` に `{operation, state: "sent"}`） |
-| 502 | `snapshot-failed` | `GET api/runs/<run_id>/snapshot`: Control Server が権威スナップショット読取りを返せなかった（接続不可・拒否・単一 peer サイズ超過）、または宣言あり変数の Availability を射影できなかった |
+| 502 | `snapshot-failed` | `GET api/runs/<run_id>/snapshot`、`POST api/runs/<run_id>/step-and-read`: Control Server が権威スナップショット読取りを返せなかった（接続不可・拒否・単一 peer サイズ超過）、または宣言あり変数の Availability を射影できなかった（`step-and-read` では `detail` に `mutated`・採番済み `operation`・ステップ確定後の区間情報を持つ `StepAndReadErrorDetail` が入る） |
 | 503 | `launcher-unusable` | ランチャーが使えない（`api/app` の `launcher.problems` に理由） |
 | 503 | `check-busy` | 照合（と `api/connections` の一覧、保存）の待ちが多すぎるか、待ちが長すぎる |
 | 503 | `write-busy` | `api/write`: すでに 32 件の書き込みが処理中か、前の書き込みの送信登録が `limits.write_timeout_s` を超えて順番が来なかった（送っていない） |
@@ -315,7 +320,8 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 500 | `request-file` | ランチャーに要求を渡す一時ファイルを作れなかった（空きがない、一時ディレクトリに書けない。`TMPDIR` を設定する） |
 | 504 | `check-timeout` | 照合（または `api/connections` の一覧）が時間の上限までに終わらなかった（止めた） |
 | 504 | `write-timeout` | `api/write`: `limits.write_timeout_s` 以内に Control Server の応答または全対象 ECU のキュー投入が完了しなかった（操作番号の確定後は `detail` に `{operation, state: "sent"}`）。反映される可能性がある（送り直さない） |
-| 504 | `snapshot-timeout` | `GET api/runs/<run_id>/snapshot`: `limits.read_timeout_s` 以内に Control Server からスナップショット応答が返らなかった |
+| 504 | `snapshot-timeout` | `GET api/runs/<run_id>/snapshot`、`POST api/runs/<run_id>/step-and-read`: 制限時間内に Control Server からスナップショット応答が返らなかった（`step-and-read` では `detail` に `StepAndReadErrorDetail` が入り、ステップ前基準読取り失敗時は `mutated: false`、副作用発生後は `mutated: true` と採番済み `operation` を持つ） |
+| 504 | `step-timeout` | `POST api/runs/<run_id>/step-and-read`: ステップ調停が `timeout_ms` 以内に完了しなかった（`detail` は `StepAndReadErrorDetail` で、ステップ前基準読取り等の副作用前は `mutated: false`、書込みや時間進行開始後は `mutated: true` と採番済み `operation` を持つ） |
 
 - `api/check` と `api/run` は同じフィールドを受けます: `file`、`$schema`、`vehicle_sil_run_request`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`。`text` があるとき、`api/check` が受けるのは `file`、`$schema`、`vehicle_sil_run_request`、`variant`、`strict`、`text` だけです。`api/describe` は `file` と `variant` を受けます。`POST api/config` は `file`、`text`、`stamp` を受けます（`stamp` は必須で、`null` でもよい）。`POST api/scenario` は `file`、`text`、任意の `overwrite` を受けます。`api/connections` は `file` と `network` を受けます。ほかのフィールド（打ち間違い、実行をする側のキー）と `null` は 400 `invalid-field` で、メッセージに未知のフィールドをすべてと、そのリクエストが受けるフィールドの一覧が入ります。フィールドが気づかれずに無視されることはありません。
 - `invalid-field` の対象: `speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`（`scenario` なしの `"pause"` や `stop_at_ms` との併用も含む）、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`enable`、`strict`、`connect`、`time_policy`、`network`、`force`、`disable`、`manual`（同じ名前を 2 度も）、`api/stop-session`・`api/time`・`api/write` の `run_id` と `instance`、`api/time` の `command`、`ms`、`at_ms`、`value`、`id`、`api/write` の `writes`、`at_ms`、`late` と、変数の型か範囲に合わない値です。変数の値のときは、`detail` に `{peer, name}` が入ります。

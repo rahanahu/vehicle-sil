@@ -45,7 +45,7 @@ from .can_trace import (
     parse_can_query_params,
 )
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
-from .contracts import CanExportCreateRequest, PrepareRequest, RunRequest, StopSessionRequest
+from .contracts import CanExportCreateRequest, PrepareRequest, RunRequest, StepAndReadRequest, StopSessionRequest
 from .hub import Hub, encode
 from .launcher import Launcher, hide_request, hide_request_in_event
 from .refusal import Refused
@@ -78,6 +78,7 @@ from .run_state import (
 from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
 from .source import Source, SourceError
+from .step_coordinator import StepCoordinator
 from .variables_state import SnapshotProjectionError
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, Rejected, Variables
@@ -170,6 +171,8 @@ class RunManager:
         self._auth = auth
         self.timelines = Timelines(kept=keep_runs)
         self.can_exports = CanExportStore()
+        self._normal_writes_in_flight: dict[str, int] = {}
+        self.step_coord = StepCoordinator(self)
         self.current: Run | None = None  # the last run started (the one the screens see)
         self._runs: set[Run] = set()  # every launcher not yet followed to its end
         self._starting = False
@@ -1323,6 +1326,20 @@ class RunManager:
             await self._close_variables(run)
         self._runs.discard(run)
 
+    def normal_writes_in_flight(self, run_id: str) -> int:
+        """Returns the number of normal `POST /api/write` admissions currently in flight for `run_id`."""
+        return self._normal_writes_in_flight.get(run_id, 0)
+
+    async def step_and_read(
+        self,
+        run_id: str,
+        req: StepAndReadRequest,
+        *,
+        is_disconnected: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Delegates coordinated single-slot step-and-read execution to `StepCoordinator`."""
+        return await self.step_coord.step_and_read(run_id, req, is_disconnected=is_disconnected)
+
     async def stop_session(self, req: StopSessionRequest) -> dict:
         """Stop one identified run, never a run that replaced it."""
         validate_stop_target(
@@ -1333,8 +1350,11 @@ class RunManager:
         )
         assert self.current is not None
         run = self.current
-        if not self._closing and self._write_stop(run, req.force):  # decided, recorded and written before any await
-            await run.handle.drain(STDIN_DRAIN_S)
+        if not self._closing:
+            sent = self._write_stop(run, req.force)  # decided, recorded and written before any await
+            self.step_coord.on_stop_requested(run.session.id, force=req.force)
+            if sent:
+                await run.handle.drain(STDIN_DRAIN_S)
         return {"instance": self.instance, "run_id": run.session.id}
 
     async def send_time(self, body: dict) -> dict:
@@ -1351,6 +1371,13 @@ class RunManager:
             launcher_state=run.session.launcher_state if run is not None else None,
         )
         assert run is not None
+        if command["command"] in ("step", "run_until", "resume"):
+            self.step_coord.reject_if_active(command["command"], run_id=run.session.id)
+        elif command["command"] == "pause":
+            self.step_coord.on_pause_requested(run.session.id)
+        cmd_id = command.get("id")
+        if type(cmd_id) is int:
+            self.step_coord.note_external_command_id(run.session.id, cmd_id)
         gone = Refused(409, "not-running", "the launcher's input is closed (it is ending): the command was not sent")
         if not run.handle.send_time(command):  # written before any await: in the order the requests came
             raise gone
@@ -1376,8 +1403,14 @@ class RunManager:
             features=run.features if run is not None else (),
         )
         assert run is not None
+        self.step_coord.reject_if_active("write", run_id=run.session.id)
         try:
             writes, at_ns, late = run.variables.check_write(body)
+        except Rejected as e:
+            raise Refused(e.status, e.code, str(e), e.detail) from None
+        run_id = run.session.id
+        self._normal_writes_in_flight[run_id] = self._normal_writes_in_flight.get(run_id, 0) + 1
+        try:
             seq = await run.variables.write(
                 writes,
                 at_ns,
@@ -1386,7 +1419,13 @@ class RunManager:
             )
         except Rejected as e:
             raise Refused(e.status, e.code, str(e), e.detail) from None
-        return {"run_id": run.session.id, "operation": seq}
+        finally:
+            remaining = self._normal_writes_in_flight.get(run_id, 0) - 1
+            if remaining <= 0:
+                self._normal_writes_in_flight.pop(run_id, None)
+            else:
+                self._normal_writes_in_flight[run_id] = remaining
+        return {"run_id": run_id, "operation": seq}
 
     # ------------------------------------------------------------ variables, events, helpers
 
@@ -1536,6 +1575,9 @@ class RunManager:
                     or m["event"]["event"] == "result"
                 ):
                     run.variables.read_last()  # the simulation is over: its control server closes soon
+                    self.step_coord.on_launcher_event(run.session.id, m["event"])
+                elif m["event"]["event"] == "command":
+                    self.step_coord.on_launcher_event(run.session.id, m["event"])
                 elif m["event"]["event"] == "state":
                     ev = m["event"]
                     if isinstance(ev.get("paused"), bool):
@@ -1546,6 +1588,7 @@ class RunManager:
                             holding=bool(ev.get("holding", False)),
                             time_epoch=ev.get("time_epoch") if type(ev.get("time_epoch")) is int else None,
                         )
+                    self.step_coord.on_launcher_event(run.session.id, ev)
                     self._push_allowed()
         return sent
 
@@ -1590,6 +1633,7 @@ class RunManager:
             self._hurry.set()
             return False
         self._closing = True
+        self.step_coord.on_shutdown()
         self._push_allowed()
         return True
 
@@ -1599,6 +1643,7 @@ class RunManager:
                 await self._started.wait()
         except TimeoutError:
             log.warning("a run was still starting when the server stopped")
+        await self.step_coord.aclose()
         await self.runtime.shutdown(self._hurry, self._stop_timeout_s)
         try:
             async with asyncio.timeout(START_WAIT_S):

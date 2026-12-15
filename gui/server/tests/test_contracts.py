@@ -420,7 +420,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 35
+    assert len(specs) == 36
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -542,6 +542,70 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                     "availability": {"engine.demand": "active"},
                 },
             },
+        },
+        ("POST", "/api/runs/{run_id}/step-and-read"): {
+            "status": "ok",
+            "instance": "0123456789abcdef",
+            "run_id": "1",
+            "time_epoch": 3,
+            "all_writes_applied": True,
+            "time": {
+                "from_ms": 0,
+                "to_ms": 10,
+                "delta_ms": 10,
+                "from_ns": 0,
+                "to_ns": 10_000_000,
+                "initial_hold": True,
+            },
+            "writes": {
+                "Engine": {
+                    "engine.demand": {
+                        "status": "applied",
+                        "peer": "Engine",
+                        "name": "engine.demand",
+                        "value": 50,
+                        "seq": 1,
+                        "applied_at_ms": 0,
+                        "late": False,
+                    },
+                },
+            },
+            "readings": {
+                "rpm": {
+                    "status": "observed",
+                    "peer": "Engine",
+                    "name": "engine.speed",
+                    "value": 1500.0,
+                    "changed": True,
+                    "availability": "active",
+                    "sample_ms": 10,
+                    "sample_ns": 10_000_000,
+                    "sample_seq": 2,
+                    "sample_updated": True,
+                    "virtual_time": True,
+                    "step_ns": 10_000_000,
+                    "step_ms": 10,
+                    "sample_period_ns": 10_000_000,
+                    "sample_period_ms": 10,
+                },
+            },
+            "staged_writes": None,
+            "operation": {
+                "seq": 1,
+                "state": "applied",
+                "done": True,
+                "peers": {
+                    "Engine": {
+                        "state": "applied",
+                        "applied_at_ms": 0,
+                        "late": False,
+                        "reason": None,
+                        "applied_writes": 1,
+                        "failed_write": None,
+                    },
+                },
+            },
+            "error": None,
         },
         ("GET", "/api/dashboard"): {"file": "simulation.yaml", "path": "simulation.dashboard.yaml", "found": False, "errors": [], "dashboard": None},
         ("GET", "/api/scenarios"): {"file": "simulation.yaml", "directory": "scenarios", "found": True, "scenarios": [], "truncated": False},
@@ -1101,6 +1165,19 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/stop-session"): [{"run_id": "1", "instance": "0123456789abcdef", "force": False}],
         ("POST", "/api/time"): [{"command": "step", "ms": 25, "id": 1, "run_id": "1", "instance": "0123456789abcdef"}],
         ("POST", "/api/write"): [{"run_id": "1", "instance": "0123456789abcdef", "writes": {"Engine": {"engine.demand": 40}}}],
+        ("POST", "/api/runs/{run_id}/step-and-read"): [
+            {"instance": "0123456789abcdef", "step_ms": 10},
+            {
+                "instance": "0123456789abcdef",
+                "run_until_ms": 20,
+                "writes": {"Engine": {"engine.demand": 50}},
+                "at_ms": 15,
+                "late": "apply",
+                "read": {"rpm": "Engine.engine.speed"},
+                "staged_operation_seq": 1,
+                "timeout_ms": 5000,
+            },
+        ],
         ("POST", "/api/can-monitor"): [{"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]}],
         ("POST", "/api/can-monitor/stop"): [{}],
         ("POST", "/api/can-codecs/register"): [
@@ -2043,6 +2120,207 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
     assert op["operationId"] == "getRunSnapshot"
     assert op["tags"] == ["runs"]
     assert {"200", "400", "401", "403", "404", "409", "502", "503", "504"} <= set(op["responses"])
+
+    # Step-and-read error codes, strict models, and OpenAPI registration
+    assert C.ErrorCode.FUTURE_PAUSE == "future-pause"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.FUTURE_PAUSE] == 409
+    assert C.ErrorCode.STEP_IN_PROGRESS == "step-in-progress"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.STEP_IN_PROGRESS] == 409
+    assert C.ErrorCode.WRITE_IN_PROGRESS == "write-in-progress"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.WRITE_IN_PROGRESS] == 409
+    assert C.ErrorCode.INTERRUPTED == "interrupted"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.INTERRUPTED] == 409
+    assert C.ErrorCode.STEP_TIMEOUT == "step-timeout"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.STEP_TIMEOUT] == 504
+
+    C.ObservedReadingWire.model_validate({
+        "status": "observed",
+        "peer": "Engine",
+        "name": "engine.speed",
+        "value": 800.0,
+        "changed": None,
+        "availability": "active",
+        "sample_ms": 10,
+        "sample_ns": 10_000_000,
+        "sample_seq": 1,
+        "sample_updated": None,
+        "virtual_time": True,
+        "step_ns": 10_000_000,
+        "step_ms": 10,
+        "sample_period_ns": 10_000_000,
+        "sample_period_ms": 10,
+    })
+    with pytest.raises(ValidationError):
+        C.ObservedReadingWire.model_validate({
+            "status": "observed",
+            "peer": "Engine",
+            "name": "engine.speed",
+            "value": 800.0,
+            "changed": 1,
+            "availability": "active",
+            "sample_ms": 10,
+            "sample_ns": 10_000_000,
+            "sample_seq": 1,
+            "sample_updated": False,
+            "virtual_time": True,
+            "step_ns": 10_000_000,
+            "step_ms": 10,
+            "sample_period_ns": 10_000_000,
+            "sample_period_ms": 10,
+        })
+
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1"})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "run_until_ms": 20})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "at_ms": 5})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "timeout_ms": 60_001})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "read": {"x": "NoDot"}})
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "extra_key": True})
+    with pytest.raises(ValidationError):
+        C.StepWindowWire.model_validate({
+            "from_ms": 0, "to_ms": 10, "delta_ms": 10, "from_ns": 0, "to_ns": 10_000_000,
+            "initial_hold": False, "time_epoch": 1,
+        })
+    with pytest.raises(ValidationError):
+        C.StepAndReadInlineError.model_validate({"code": "write-not-applied", "message": "failed", "outcome": "refused"})
+    with pytest.raises(ValidationError):
+        C.StepAndReadErrorDetail.model_validate({"reason": "interrupted"})
+    C.StepAndReadErrorDetail.model_validate({
+        "mutated": True,
+        "reason": "snapshot-failed",
+        "operation": None,
+        "phase": "snapshot",
+        "instance": "i1",
+        "run_id": "i1-1",
+        "time_epoch": 2,
+        "time": {
+            "from_ms": 0,
+            "to_ms": 10,
+            "delta_ms": 10,
+            "from_ns": 0,
+            "to_ns": 10_000_000,
+            "initial_hold": False,
+        },
+    })
+
+    step_op = doc["paths"]["/api/runs/{run_id}/step-and-read"]["post"]
+    assert step_op["operationId"] == "stepAndRead"
+    assert step_op["tags"] == ["runs"]
+    assert {"200", "400", "401", "403", "404", "409", "413", "415", "502", "503", "504"} <= set(step_op["responses"])
+    assert "StepAndReadErrorDetail" in doc["components"]["schemas"]
+
+
+def test_step_and_read_staged_operation_seq_uint64_bounds_and_nested_write_outcomes() -> None:
+    """Validates uint64 bounds on staged_operation_seq and peer-nested writes/staged_writes wire schema."""
+    uint64_max = (1 << 64) - 1
+    req_max = C.StepAndReadRequest.model_validate({
+        "instance": "i1",
+        "step_ms": 10,
+        "staged_operation_seq": uint64_max,
+    })
+    assert req_max.staged_operation_seq == uint64_max
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({
+            "instance": "i1",
+            "step_ms": 10,
+            "staged_operation_seq": 1 << 64,
+        })
+    with pytest.raises(ValidationError):
+        C.StepAndReadRequest.model_validate({
+            "instance": "i1",
+            "step_ms": 10,
+            "staged_operation_seq": 0,
+        })
+
+    from vehicle_sil_gui.openapi import build_openapi_document
+
+    doc = build_openapi_document()
+    req_schema = doc["components"]["schemas"]["StepAndReadRequest"]
+    seq_prop = req_schema["properties"]["staged_operation_seq"]
+    int_branches = [b for b in seq_prop.get("anyOf", []) if b.get("type") == "integer"]
+    assert len(int_branches) == 1
+    assert int_branches[0]["minimum"] == 1
+    assert int_branches[0]["maximum"] == uint64_max
+
+    base_resp = {
+        "status": "partial",
+        "instance": "i1",
+        "run_id": "1",
+        "time_epoch": 2,
+        "all_writes_applied": False,
+        "time": {
+            "from_ms": 0,
+            "to_ms": 10,
+            "delta_ms": 10,
+            "from_ns": 0,
+            "to_ns": 10_000_000,
+            "initial_hold": False,
+        },
+        "writes": {
+            "Engine": {
+                "engine.throttle": {
+                    "status": "not-applied",
+                    "peer": "Engine",
+                    "name": "engine.throttle",
+                    "value": 10,
+                    "seq": 2,
+                    "applied_at_ms": None,
+                    "late": False,
+                    "reason": "invalid",
+                    "peer_state": "invalid",
+                },
+            },
+            "Engine.engine": {
+                "throttle": {
+                    "status": "applied",
+                    "peer": "Engine.engine",
+                    "name": "throttle",
+                    "value": 20,
+                    "seq": 2,
+                    "applied_at_ms": 10,
+                    "late": False,
+                },
+            },
+        },
+        "readings": {},
+        "staged_writes": {
+            "*": {
+                "": {
+                    "status": "unknown",
+                    "peer": "*",
+                    "name": "",
+                    "value": None,
+                    "seq": 99,
+                    "applied_at_ms": None,
+                    "late": False,
+                    "reason": "operation not found",
+                    "peer_state": "unknown",
+                },
+            },
+        },
+        "operation": None,
+        "error": {
+            "code": "write-not-applied",
+            "message": "one or more writes were not applied",
+            "outcome": "unknown",
+        },
+    }
+    C.StepAndReadResponse.model_validate(base_resp)
+    # Legacy flat writes dict must be rejected once writes is peer-nested.
+    flat_resp = {
+        **base_resp,
+        "writes": {
+            "Engine.engine.throttle": base_resp["writes"]["Engine"]["engine.throttle"],
+        },
+    }
+    with pytest.raises(ValidationError):
+        C.StepAndReadResponse.model_validate(flat_resp)
+
 
 
 

@@ -32,7 +32,9 @@ from .base import (
     OmitSpeedValue,
     OmitStepMs,
     OmitStr,
+    OperationSeq,
     ParamScalar,
+    PosInt,
     RunTarget,
     SpeedValue,
     StampStr,
@@ -263,6 +265,65 @@ class WritePayload(ContractModel):
 class WriteRequest(WritePayload):
     run_id: NonEmptyStr
     instance: NonEmptyStr
+
+
+STEP_AND_READ_TIMEOUT_MS_DEFAULT: int = 10_000
+STEP_AND_READ_TIMEOUT_MS_MAX: int = 60_000
+StepTimeoutMs = Annotated[StrictInt, Field(ge=1, le=STEP_AND_READ_TIMEOUT_MS_MAX)]
+
+
+class StepAndReadRequest(ContractModel):
+    instance: NonEmptyStr
+    step_ms: StepMs | None = None
+    run_until_ms: AtMs | None = None
+    writes: dict[StrictStr, dict[StrictStr, Any]] | None = None
+    at_ms: AtMs | None = None
+    late: Annotated[LatePolicy, OmitOnly] = "reject"
+    read: dict[NonEmptyStr, NonEmptyStr] | None = None
+    staged_operation_seq: OperationSeq | None = None
+    timeout_ms: Annotated[StepTimeoutMs, OmitOnly] = STEP_AND_READ_TIMEOUT_MS_DEFAULT
+
+    @field_validator("writes")
+    @classmethod
+    def _check_step_writes(
+        cls,
+        value: dict[str, dict[str, Any]] | None,
+        info: ValidationInfo,
+    ) -> dict[str, dict[str, Any]] | None:
+        if not value:
+            return value
+        for peer, vars_map in value.items():
+            if not peer or not vars_map or not all(isinstance(k, str) and k for k in vars_map):
+                raise ValueError(
+                    'writes must be {"<peer>": {"<variable>": <value>}} with at least one variable for each peer named'
+                )
+        count = sum(len(v) for v in value.values())
+        limits = info.context.get("limits") if isinstance(info.context, dict) else None
+        max_writes = getattr(limits, "writes_per_request", DEFAULT_WRITES_PER_REQUEST)
+        if count > max_writes:
+            raise ValueError(
+                f"one request writes at most {max_writes} variables (this one {count}): send more requests"
+            )
+        return value
+
+    @field_validator("read")
+    @classmethod
+    def _check_read_refs(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if not value:
+            return value
+        for alias, ref in value.items():
+            peer, sep, var = ref.partition(".")
+            if not (peer and sep and var):
+                raise ValueError(f"read[{alias!r}] must be '<peer>.<variable>', got {ref!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _check_step_and_read_constraints(self) -> StepAndReadRequest:
+        if (self.step_ms is not None) == (self.run_until_ms is not None):
+            raise ValueError("specify exactly one of 'step_ms' or 'run_until_ms'")
+        if self.at_ms is not None and not self.writes:
+            raise ValueError("at_ms requires non-empty writes")
+        return self
 
 
 def _has_control_char(value: str) -> bool:
