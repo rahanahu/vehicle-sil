@@ -1,4 +1,5 @@
 import { onItsWay } from './front-compose';
+import * as publicIndex from './index';
 import { actionError } from './front-actions';
 import { clientVariableBinder } from './client';
 import { connect } from './front';
@@ -3138,6 +3139,270 @@ describe('the front door: a variable', () => {
         });
         ctx.front.close();
       }
+    });
+
+    it('C3B-B1: public index does not re-export internal write-outcome helpers', () => {
+      expect('failedOutcome' in publicIndex).toBe(false);
+      expect('normalizeOperationDetail' in publicIndex).toBe(false);
+    });
+
+    it('C3B-B2: same-WS-batch [operation(done:true, applied), event(state: paused)] resolves applied on both v.write() and q.applied()', async () => {
+      const ctx = await setupRun(stateEvent(1));
+      const v = ctx.front.variable('Engine.rpm');
+
+      // 1. v.write() awaiting applied when [operation(applied), event(paused)] arrive in one WS batch
+      const writeP = v.write(42);
+      ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 201 });
+      await vi.advanceTimersByTimeAsync(0);
+      ctx.send({
+        type: 'operation',
+        run_id: 'x-1',
+        seq: 201,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 15, late: false, reason: null } },
+      });
+      ctx.send(
+        event(
+          { ...pausedState(2, 15), paused_at_ns: 15_000_000, time_epoch: 2, holding: false },
+          'x-1',
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(writeP).resolves.toMatchObject({ seq: 201, appliedAtMs: 15 });
+
+      // Resume and test standalone q.applied() with the same single-batch race
+      ctx.send(event({ ...stateEvent(3), time_epoch: 3 }, 'x-1'));
+      await vi.advanceTimersByTimeAsync(0);
+      const enqP = v.enqueue(43);
+      ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 202 });
+      const q = await enqP;
+      const appP = q.applied();
+      ctx.send({
+        type: 'operation',
+        run_id: 'x-1',
+        seq: 202,
+        state: 'applied',
+        done: true,
+        peers: { Engine: { state: 'applied', applied_at_ms: 25, late: false, reason: null } },
+      });
+      ctx.send(
+        event(
+          { ...pausedState(4, 25), paused_at_ns: 25_000_000, time_epoch: 4, holding: false },
+          'x-1',
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(appP).resolves.toMatchObject({ seq: 202, appliedAtMs: 25 });
+      ctx.front.close();
+    });
+
+    it('C3B-B4: scheduled atMs <= paused_at with 0 steps rejects run-paused immediately, and pausedAtNs fallback honors advance when time_epoch is absent', async () => {
+      // 1. Paused at 100ms, time_epoch: 3; scheduled atMs: 80 with 0 steps -> immediate run-paused/refused
+      {
+        const ctx = await setupRun({
+          ...pausedState(3, 100),
+          paused_at_ns: 100_000_000,
+          time_epoch: 3,
+          holding: false,
+        });
+        const v = ctx.front.variable('Engine.rpm');
+        const enqP = v.enqueue(50, { atMs: 80, late: 'apply' });
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 301 });
+        const q = await enqP;
+
+        // Zero steps occurred -> must reject immediately without waiting for timeoutMs
+        let settled = false;
+        const appP = q.applied({ timeoutMs: 5000 }).catch((e: unknown) => {
+          settled = true;
+          return e;
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(settled).toBe(true);
+        expect(await appP).toMatchObject({
+          code: 'run-paused',
+          outcome: 'refused',
+          operation: { session: 'x-1', seq: 301 },
+        });
+
+        // After advancing 1 step (time_epoch 3 -> 4, paused_at 110ms >= 80ms), q.applied() waits and resolves
+        ctx.send(
+          event(
+            { ...pausedState(4, 110), paused_at_ns: 110_000_000, time_epoch: 4, holding: false },
+            'x-1',
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        const appAfterStep = q.applied({ timeoutMs: 5000 });
+        ctx.send({
+          type: 'operation',
+          run_id: 'x-1',
+          seq: 301,
+          state: 'applied',
+          done: true,
+          peers: { Engine: { state: 'applied', applied_at_ms: 110, late: true, reason: null } },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(appAfterStep).resolves.toMatchObject({ seq: 301, appliedAtMs: 110 });
+        ctx.front.close();
+      }
+
+      // 2. time_epoch absent, paused_at_ns advances 10ms -> 20ms -> immediate write waits instead of false run-paused
+      {
+        const initialPaused = {
+          running: true,
+          paused: true,
+          holding: false,
+          paused_at_ms: 10,
+          paused_at_ns: 10_000_000,
+          speed: 1,
+          pacing: 'on-time',
+        };
+        const ctx = await setupRun(initialPaused);
+        const v = ctx.front.variable('Engine.rpm');
+        const enqP = v.enqueue(55);
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 302 });
+        const q = await enqP;
+
+        ctx.send(
+          event(
+            {
+              ...initialPaused,
+              paused_at_ms: 20,
+              paused_at_ns: 20_000_000,
+            },
+            'x-1',
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+
+        let rejected: unknown = null;
+        const appP = q.applied({ timeoutMs: 5000 }).catch((e: unknown) => {
+          rejected = e;
+          throw e;
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(rejected).toBeNull();
+        ctx.send({
+          type: 'operation',
+          run_id: 'x-1',
+          seq: 302,
+          state: 'applied',
+          done: true,
+          peers: { Engine: { state: 'applied', applied_at_ms: 20, late: false, reason: null } },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(appP).resolves.toMatchObject({ seq: 302, appliedAtMs: 20 });
+        ctx.front.close();
+      }
+    });
+
+    it('C3B-B5: huge finite atMs (1e305) never throws RangeError in q.applied() or onItsWay() / Front derived stores', async () => {
+      const ctx = await setupRun({
+        ...pausedState(1, 10),
+        paused_at_ns: 10_000_000,
+        time_epoch: 1,
+        holding: false,
+      });
+      const v = ctx.front.variable('Engine.rpm');
+      const enqP = v.enqueue(50, { atMs: 1e305 });
+      ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 305 });
+      const q = await enqP;
+
+      let syncError: unknown = null;
+      let appPromise: Promise<unknown> | null = null;
+      try {
+        appPromise = q.applied({ timeoutMs: 100 });
+      } catch (err) {
+        syncError = err;
+      }
+      expect(syncError).toBeNull();
+      expect(await appPromise!.catch((e: unknown) => e)).toMatchObject({
+        code: 'run-paused',
+        outcome: 'refused',
+        operation: { session: 'x-1', seq: 305 },
+      });
+
+      // onItsWay() direct check + Front derived stores on run_until(1e305)
+      const hugeSession = {
+        ...ctx.front.low.session.session.get()!,
+        lastCommand: {
+          id: 1,
+          name: 'run_until',
+          accepted: true,
+          message: null,
+          ms: null,
+          atMs: 1e305,
+          seq: 1,
+          timeEpoch: 1,
+        },
+        launcherState: {
+          ...ctx.front.low.session.session.get()!.launcherState!,
+          paused: true,
+          holding: false,
+          paused_at_ms: 10,
+          paused_at_ns: 10_000_000n,
+          time_epoch: 1,
+        },
+      };
+      expect(() => onItsWay(hugeSession)).not.toThrow();
+      expect(onItsWay(hugeSession)).toBe(true);
+
+      // Deliver run_until command with at_ms: 1e305; onError throws if any derived store crashes
+      ctx.send({
+        type: 'event',
+        run_id: 'x-1',
+        event: {
+          type: 'command',
+          id: 9,
+          command: 'run_until',
+          accepted: true,
+          at_ms: 1e305,
+          time_epoch: 1,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.front.clock.get().sim_ms).toBe(10);
+      ctx.front.close();
+    });
+
+    it('C3B-OCD1: POST /api/write 503 shutting-down without detail produces refused on Front writes while mutated:true stays unknown', async () => {
+      const ctx = await setupRun(stateEvent(1));
+      const v = ctx.front.variable('Engine.rpm');
+
+      const pRefused = v.write(11).catch((e: unknown) => e);
+      ctx.http.expectOne('api/write').flush(
+        {
+          error: {
+            code: 'shutting-down',
+            message: 'the GUI server is stopping: start it again to go on',
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      expect(await pRefused).toMatchObject({
+        code: 'shutting-down',
+        outcome: 'refused',
+      });
+
+      const pMutated = v.write(12).catch((e: unknown) => e);
+      ctx.http.expectOne('api/write').flush(
+        {
+          error: {
+            code: 'shutting-down',
+            message: 'the GUI server is stopping',
+            detail: { mutated: true },
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      expect(await pMutated).toMatchObject({
+        code: 'shutting-down',
+        outcome: 'unknown',
+      });
+      ctx.front.close();
     });
   });
 });

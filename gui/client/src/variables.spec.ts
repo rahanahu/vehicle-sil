@@ -2607,5 +2607,100 @@ describe('four-stage write contract and virtual-time watchdog', () => {
         operation: { session: '1', seq: 88 },
       });
     });
+
+    it('C3B-B6: bounds preArrivedOps at 512 while inFlight > 0 while preserving >64-op correlation', async () => {
+      const { client, http, deliver } = setup();
+      await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+
+      // Two HTTP writes in-flight simultaneously
+      const pOld = client.variables.enqueue({ Engine: { 'engine.demand': 1 } });
+      const reqOld = http.expectOne('api/write');
+      const pMid = client.variables.enqueue({ Engine: { 'engine.demand': 2 } });
+      const reqMid = http.expectOne('api/write');
+
+      // Deliver 600 operations while both HTTP requests remain in flight (>64 ring buffer AND >512 cap)
+      const ops = [];
+      for (let seq = 1; seq <= 600; seq++) {
+        ops.push(operation(seq, 'applied', true, { applied_at_ms: seq }));
+      }
+      await deliver(...ops);
+
+      // seq: 100 is 500 ops behind head (> OPERATIONS_KEPT=64, within MAX_PRE_ARRIVED_OPS=512) -> settles immediately
+      reqMid.flush({ run_id: '1', operation: 100 });
+      const qMid = await pMid;
+      await expect(qMid.applied({ timeoutMs: 50 })).resolves.toMatchObject({
+        seq: 100,
+        state: 'applied',
+      });
+
+      // seq: 1 is 599 ops behind head (> MAX_PRE_ARRIVED_OPS=512) -> evicted from preArrivedOps (does NOT settle instantaneously)
+      reqOld.flush({ run_id: '1', operation: 1 });
+      const qOld = await pOld;
+      let oldSettled = false;
+      const pOldApp = qOld.applied({ timeoutMs: 500 }).then(
+        () => {
+          oldSettled = true;
+        },
+        () => {
+          oldSettled = true;
+        },
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(oldSettled).toBe(false);
+
+      client.close();
+      await pOldApp;
+    });
+
+    it('C3B-OCD1 & C3B-N: WriteTracker classifies 503 shutting-down without detail as refused and non-HttpError post-send fallback as no-answer', async () => {
+      const { client, http, deliver } = setup();
+      await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+
+      // 503 shutting-down with no detail (real GUI server not_closing()) -> refused
+      const pShuttingDown = client.variables
+        .enqueue({ Engine: { 'engine.demand': 1 } })
+        .catch((e: unknown) => e);
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'shutting-down', message: 'the GUI server is stopping' } },
+          { status: 503, statusText: 'Service Unavailable' },
+        );
+      expect(await pShuttingDown).toMatchObject({
+        kind: 'refused',
+        code: 'shutting-down',
+      });
+
+      // 503 shutting-down with mutated: true -> no-answer
+      const pMutated = client.variables
+        .enqueue({ Engine: { 'engine.demand': 2 } })
+        .catch((e: unknown) => e);
+      http.expectOne('api/write').flush(
+        {
+          error: {
+            code: 'shutting-down',
+            message: 'the GUI server is stopping',
+            detail: { mutated: true },
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      expect(await pMutated).toMatchObject({
+        kind: 'no-answer',
+        code: 'shutting-down',
+      });
+
+      // Non-HttpError transport callback after dispatch -> no-answer (not refused)
+      const pNonHttp = client.variables
+        .enqueue({ Engine: { 'engine.demand': 3 } })
+        .catch((e: unknown) => e);
+      http
+        .expectOne('api/write')
+        .fail(new Error('unexpected transport error') as unknown as HttpError);
+      expect(await pNonHttp).toMatchObject({
+        kind: 'no-answer',
+      });
+    });
   });
 });

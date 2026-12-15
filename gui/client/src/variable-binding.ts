@@ -18,6 +18,7 @@ import {
   writeBlock,
 } from './variable-state';
 import { failedWriteError } from './variables-wire';
+import { TIMER_MAX_MS } from './variables-types';
 import { settleItemPhase } from './write-outcome';
 import {
   HistoryPoint,
@@ -226,6 +227,7 @@ interface ExplicitAdmission {
   readonly resolve: (queued: InternalQueuedOperation) => void;
   readonly reject: (error: unknown) => void;
   onAbort: (() => void) | null;
+  waitTimer: ReturnType<typeof setTimeout> | undefined;
   state: 'waiting' | 'sending' | 'done';
 }
 
@@ -681,6 +683,7 @@ export class VariableBinder {
         resolve,
         reject,
         onAbort: null,
+        waitTimer: undefined,
         state: 'waiting',
       };
 
@@ -718,6 +721,16 @@ export class VariableBinder {
 
       const started = this.tryStartAdmission(admission);
       if (!started) {
+        if (admission.state === 'waiting' && admission.deadline !== undefined) {
+          const delayMs = Math.min(TIMER_MAX_MS, Math.max(1, admission.deadline - Date.now()));
+          admission.waitTimer = setTimeout(() => {
+            this.cancelWaitingAdmission(
+              admission,
+              new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
+            );
+          }, delayMs);
+          (admission.waitTimer as { unref?: () => void }).unref?.();
+        }
         const toNotify = admission.silentView ? reconciledEntries : entries;
         for (const entry of toNotify) {
           this.changed(entry);
@@ -727,6 +740,10 @@ export class VariableBinder {
   }
 
   private detachAdmissionAbort(admission: ExplicitAdmission): void {
+    if (admission.waitTimer !== undefined) {
+      clearTimeout(admission.waitTimer);
+      admission.waitTimer = undefined;
+    }
     if (admission.onAbort && admission.signal) {
       try {
         admission.signal.removeEventListener('abort', admission.onAbort);

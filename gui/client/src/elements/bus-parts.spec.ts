@@ -941,4 +941,59 @@ describe('<vsil-bus-gates>', () => {
       }
     }
   });
+
+  it('C3B-N: delegates plain-object kind=failed fallback to failedOutcome(operation)', async () => {
+    const front = fakeFront();
+    (front as { enqueueVariables?: unknown }).enqueueVariables = undefined;
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+    const part = await mount(front);
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-result', (e) => {
+      results.push((e as CustomEvent<WriteOutcome>).detail);
+    });
+
+    const enq = deferred<QueuedOperation>();
+    const app = deferred<OperationView>();
+    front.enqueueBatch.mockReturnValueOnce(enq.promise);
+    part.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!.click();
+    await settle();
+    enq.resolve({ session: 'r1', seq: 51, applied: () => app.promise });
+    await settle();
+    // Plain cross-realm / duck-typed error object (not instanceof WriteError)
+    app.reject({
+      kind: 'failed',
+      code: 'rejected',
+      message: 'rejected',
+      operation: {
+        session: 'r1',
+        seq: 51,
+        state: 'rejected',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'rejected',
+            appliedWrites: null,
+            failedWrite: 1,
+          },
+        },
+      },
+    });
+    await settle();
+
+    expect(results).toHaveLength(1);
+    const r = results[0]!;
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBeInstanceOf(ActionError);
+      expect(r.error.outcome).toBe('unknown');
+      expect(r.error.operation).toMatchObject({ session: 'r1', seq: 51 });
+    }
+  });
 });

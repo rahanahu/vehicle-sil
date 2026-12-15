@@ -4,8 +4,9 @@
 import type { WriteOutcomePhase } from './variable-state';
 import type { OperationPeer, OperationView } from './variables-types';
 
-/** Server 503 error codes guaranteed to be pre-send refusals (zero side effects). */
+/** Server 503 error codes guaranteed to be pre-send refusals on `POST /api/write` (zero side effects). */
 export const PRE_SEND_503_CODES: ReadonlySet<string> = new Set([
+  'shutting-down',
   'check-busy',
   'write-busy',
   'launcher-unusable',
@@ -118,7 +119,8 @@ export function extractOperationFromDetail(
  * Classifies an HTTP failure on `POST api/write` following `01` §4.1 & `05` §6 precedence:
  * 1. `mutated === true` -> `'no-answer'` (`ActionError.outcome = 'unknown'`), overriding HTTP 4xx.
  * 2. `400 <= status < 500` (with `mutated !== true`), OR `status === 503` with allowlisted
- *    pre-send code (or `mutated === false && code === 'shutting-down'`) -> `'refused'`.
+ *    pre-send write code (including `'shutting-down'`, which GUI server `POST /api/write` raises
+ *    strictly pre-send in `not_closing()` without `detail`) -> `'refused'`.
  * 3. All other `status >= 500` (`500`, `501`, `502`, non-allowlisted `503`, `504`, `505`, ...)
  *    and `status === 0` -> `'no-answer'`.
  */
@@ -129,10 +131,8 @@ export function classifyHttpWriteFailure(
 ): 'refused' | 'no-answer' {
   if (mutated === true) return 'no-answer';
   if (status >= 400 && status < 500) return 'refused';
-  if (status === 503) {
-    if (code !== null && PRE_SEND_503_CODES.has(code)) return 'refused';
-    if (mutated === false && code === 'shutting-down') return 'refused';
-    return 'no-answer';
+  if (status === 503 && code !== null && PRE_SEND_503_CODES.has(code)) {
+    return 'refused';
   }
   return 'no-answer';
 }

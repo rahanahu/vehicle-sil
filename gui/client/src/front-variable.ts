@@ -313,28 +313,30 @@ export function isStationaryPausedBeforeApply(
   const pausedNow = isHolding(session) || ls?.paused === true;
   if (!pausedNow) return false;
   if (enqueueClock !== null) {
+    const advancedPastEnqueue =
+      (ls?.time_epoch !== undefined &&
+        enqueueClock.timeEpoch !== null &&
+        ls.time_epoch > enqueueClock.timeEpoch) ||
+      (enqueueClock.holding && ls?.holding === false) ||
+      (ls?.paused_at_ns != null &&
+        enqueueClock.pausedAtNs != null &&
+        ls.paused_at_ns > enqueueClock.pausedAtNs);
     if (requestedAtMs === null) {
-      if (
-        enqueueClock.paused &&
-        ((ls?.time_epoch !== undefined &&
-          enqueueClock.timeEpoch !== null &&
-          ls.time_epoch > enqueueClock.timeEpoch) ||
-          (enqueueClock.holding && ls?.holding === false))
-      ) {
+      if (enqueueClock.paused && advancedPastEnqueue) {
         return false;
       }
-    } else {
-      const targetNs = BigInt(Math.round(requestedAtMs * 1_000_000));
-      if (ls?.holding === false && ls?.paused_at_ns != null && ls.paused_at_ns >= targetNs) {
-        return false;
-      }
-      if (
-        ls?.holding === false &&
-        ls?.paused_at_ns == null &&
-        ls?.paused_at_ms != null &&
-        ls.paused_at_ms >= requestedAtMs
-      ) {
-        return false;
+    } else if (!enqueueClock.paused || advancedPastEnqueue) {
+      if (ls?.holding === false) {
+        if (ls.paused_at_ns != null) {
+          const scaled = Math.round(requestedAtMs * 1_000_000);
+          if (!Number.isFinite(scaled)) {
+            if (scaled < 0) return false;
+          } else if (ls.paused_at_ns >= BigInt(scaled)) {
+            return false;
+          }
+        } else if (ls.paused_at_ms != null && ls.paused_at_ms >= requestedAtMs) {
+          return false;
+        }
       }
     }
   }
@@ -555,13 +557,21 @@ function waitFrontApplied(
     if (done) return;
 
     if (!allowPausedWait) {
+      let pauseCheckQueued = false;
       unsubSession = low.session.session.subscribe(() => {
-        if (done) return;
-        if (isStationaryPausedBeforeApply(low.session.session.get(), enqueueClock, requestedAtMs)) {
-          if (cleanup()) {
-            reject(runPausedError(knownOp(), 'refused'));
+        if (done || pauseCheckQueued) return;
+        pauseCheckQueued = true;
+        queueMicrotask(() => {
+          pauseCheckQueued = false;
+          if (done) return;
+          if (
+            isStationaryPausedBeforeApply(low.session.session.get(), enqueueClock, requestedAtMs)
+          ) {
+            if (cleanup()) {
+              reject(runPausedError(knownOp(), 'refused'));
+            }
           }
-        }
+        });
       });
       if (done) return;
     }

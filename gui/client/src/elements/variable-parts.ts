@@ -13,6 +13,7 @@ import {
   uiText,
   watch,
 } from '../index';
+import { toActionError } from './write-errors';
 import type {
   Front,
   FrontVariable,
@@ -77,25 +78,6 @@ const valueNoteReason = (v: VariableView): Reason | null => {
 function parseFallbackRef(raw: string): VariableRef {
   const dot = raw.indexOf('.');
   return dot > 0 ? { peer: raw.slice(0, dot), name: raw.slice(dot + 1) } : { peer: raw, name: raw };
-}
-
-/** Preserves concrete `ActionError` instances and wraps any non-`ActionError` rejection cleanly. */
-function toActionError(error: unknown): ActionError {
-  if (error instanceof ActionError) return error;
-  const message = error instanceof Error ? error.message : String(error);
-  const obj = error !== null && typeof error === 'object' ? error : null;
-  const code: unknown = obj ? Reflect.get(obj, 'code') : undefined;
-  const kind: unknown = obj ? Reflect.get(obj, 'kind') : undefined;
-  const outcome: unknown = obj ? Reflect.get(obj, 'outcome') : undefined;
-  const resolvedCode =
-    typeof code === 'string' && code !== ''
-      ? code
-      : typeof kind === 'string' && kind !== ''
-        ? kind
-        : 'error';
-  const resolvedOutcome =
-    outcome === 'unknown' || kind === 'no-answer' || kind === 'closed' ? 'unknown' : 'refused';
-  return new ActionError(resolvedCode, message, resolvedOutcome);
 }
 
 const RUN_BOUNDARY_STATES = new Set<RunState>(['none', 'starting', 'ended', 'crashed']);

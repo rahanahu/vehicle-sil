@@ -227,8 +227,11 @@ export function onItsWay(session: SessionView | null): boolean {
     if (state.time_epoch > last.timeEpoch) return false;
   }
   if (state.paused_at_ns !== undefined && state.paused_at_ns !== null) {
-    const targetNs = BigInt(Math.round(last.atMs * 1_000_000));
-    return state.paused_at_ns < targetNs;
+    const scaled = Math.round(last.atMs * 1_000_000);
+    if (!Number.isFinite(scaled)) {
+      return scaled > 0;
+    }
+    return state.paused_at_ns < BigInt(scaled);
   }
   const stands = standsAt(session);
   return !(stands !== null && stands >= last.atMs);

@@ -27,7 +27,6 @@ export { ANSWER_TIMEOUT_MS } from './time';
 export { connect, createFront, until, watch } from './front';
 export type { ConnectOptions, UntilOptions } from './front';
 export { noteReasonOf } from './front-variable';
-export { failedOutcome, normalizeOperationDetail } from './write-outcome';
 export { watchVariables } from './watch-variables';
 export type {
   VariableGroupSnapshot,

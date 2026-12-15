@@ -5,16 +5,14 @@ import {
   BUS_GATE_MODES,
   ECU_CONNECTED_VARIABLE,
   WATCH_PERIODS_MS,
-  WriteError,
   busGateWritesForMode,
   computeBusGateState,
   discoverBusGateNetworks,
-  failedOutcome,
   launcherAnswer,
-  normalizeOperationDetail,
   onUiTextChange,
   uiText,
 } from '../index';
+import { toActionError } from './write-errors';
 import type {
   BusGateNetwork,
   BusGateTargetMode,
@@ -61,42 +59,6 @@ const OVERRIDE_WARNING_TEXT =
 let busIds = 0;
 
 type LocalWriteStatus = 'idle' | 'sending' | 'queued' | 'applied' | 'failed';
-
-function toActionError(error: unknown): ActionError {
-  if (error instanceof ActionError) return error;
-  if (error instanceof WriteError) {
-    const outcome =
-      error.kind === 'no-answer' || error.kind === 'closed'
-        ? 'unknown'
-        : error.kind === 'failed'
-          ? failedOutcome(error.operation)
-          : 'refused';
-    return new ActionError(
-      error.code ?? error.kind,
-      error.message,
-      outcome,
-      [],
-      undefined,
-      error.operation,
-    );
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  const obj = error !== null && typeof error === 'object' ? error : null;
-  const code: unknown = obj ? Reflect.get(obj, 'code') : undefined;
-  const kind: unknown = obj ? Reflect.get(obj, 'kind') : undefined;
-  const outcome: unknown = obj ? Reflect.get(obj, 'outcome') : undefined;
-  const rawOperation: unknown = obj ? Reflect.get(obj, 'operation') : undefined;
-  const operation = normalizeOperationDetail(rawOperation);
-  const resolvedCode =
-    typeof code === 'string' && code !== ''
-      ? code
-      : typeof kind === 'string' && kind !== ''
-        ? kind
-        : 'error';
-  const resolvedOutcome =
-    outcome === 'unknown' || kind === 'no-answer' || kind === 'closed' ? 'unknown' : 'refused';
-  return new ActionError(resolvedCode, message, resolvedOutcome, [], undefined, operation);
-}
 
 function readBoolValue(
   values: WatchValues | null,

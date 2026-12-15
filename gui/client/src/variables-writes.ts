@@ -31,6 +31,9 @@ import {
   normalizeOperationDetail,
 } from './write-outcome';
 
+/** Maximum number of same-`L` pre-arrived operations cached while HTTP writes remain in flight. */
+const MAX_PRE_ARRIVED_OPS = 512;
+
 /**
  * The operations part of a summary: the list, the boundary (`operations_from_seq`), and whether the
  * server could not keep all unsettled operations.
@@ -350,7 +353,15 @@ export class WriteTracker {
           if (op.session !== activeSession) continue;
           const existing = this.preArrivedOps.get(op.seq);
           if (existing?.done) continue;
+          if (existing !== undefined) {
+            this.preArrivedOps.delete(op.seq);
+          }
           this.preArrivedOps.set(op.seq, op);
+          while (this.preArrivedOps.size > MAX_PRE_ARRIVED_OPS) {
+            const oldest = this.preArrivedOps.keys().next().value;
+            if (oldest === undefined) break;
+            this.preArrivedOps.delete(oldest);
+          }
         }
       }
     }
@@ -772,7 +783,9 @@ export class WriteTracker {
         if (!this.inFlight.delete(flight)) return; // close(), disconnect, or run switch failed it first
         const expectedPreArrivedKey = `${flight.linkEpoch}:${flight.epoch}:${flight.session}`;
         const preArrivedSnapshot =
-          this.preArrivedKey === expectedPreArrivedKey ? new Map(this.preArrivedOps) : null;
+          this.preArrivedKey === expectedPreArrivedKey && this.preArrivedOps.size > 0
+            ? new Map(this.preArrivedOps)
+            : null;
         if (this.inFlight.size === 0) {
           this.clearPreArrivedOps();
         }
@@ -832,7 +845,7 @@ export class WriteTracker {
             );
             return;
           }
-          reject(new WriteError('refused', errorMessage(error), null, null));
+          reject(new WriteError('no-answer', errorMessage(error), null, null));
           return;
         }
         const answer = outcome.body;

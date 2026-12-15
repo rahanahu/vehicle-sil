@@ -1,6 +1,7 @@
 // A small stand-in for the front door, for the tests of the parts: each state is a cell that the test sets, and each
 // operation is a spy. The count of subscriptions shows whether a part cleaned up.
-import { ActionError, WriteError, failedOutcome } from '../index';
+import { ActionError, WriteError } from '../index';
+import { failedOutcome } from './write-errors';
 import type {
   CheckResult,
   Control,

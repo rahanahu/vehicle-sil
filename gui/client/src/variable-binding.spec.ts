@@ -2881,4 +2881,62 @@ describe('client.variables.bind', () => {
       binding.close();
     }
   });
+
+  it('C3B-B3: enforces admission.deadline in waitQueue for single-key and multi-key writes and immediately unblocks sibling keys and compound steps', async () => {
+    await deliver(hello(), synced());
+    const binder = clientVariableBinder(client)!;
+    const vDemand = front.variable('Engine.engine.demand');
+    const vOffset = front.variable('Engine.engine.offset');
+
+    // 1. Single-key write queued behind slow HTTP times out at timeoutMs without waiting for req1
+    const p1 = vDemand.enqueue(10);
+    const req1 = http.expectOne('api/write');
+
+    let singleSettled = false;
+    const pSingle = vDemand.write(20, { timeoutMs: 200 }).catch((e: unknown) => {
+      singleSettled = true;
+      return e;
+    });
+    await vi.advanceTimersByTimeAsync(199);
+    expect(singleSettled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(singleSettled).toBe(true);
+    expect(await pSingle).toMatchObject({ code: 'timeout', outcome: 'refused' });
+
+    // 2. Multi-key writeVariables queued behind req1 times out at timeoutMs and immediately unblocks sibling key
+    let multiSettled = false;
+    const pMulti = front
+      .writeVariables(
+        { 'Engine.engine.demand': 25, 'Engine.engine.offset': 30 },
+        { timeoutMs: 150 },
+      )
+      .catch((e: unknown) => {
+        multiSettled = true;
+        return e;
+      });
+    const pSibling = vOffset.enqueue(40);
+    // Sibling is blocked behind pMulti's reservation on engine.offset while req1 is still pending
+    http.expectNone('api/write');
+
+    await vi.advanceTimersByTimeAsync(150);
+    expect(multiSettled).toBe(true);
+    expect(await pMulti).toMatchObject({ code: 'timeout', outcome: 'refused' });
+
+    // Immediately after pMulti times out (req1 STILL in flight!), sibling write on engine.offset dispatches!
+    const reqSibling = http.expectOne('api/write');
+    expect(reqSibling.request.body).toMatchObject({
+      writes: { Engine: { 'engine.offset': 40 } },
+    });
+    reqSibling.flush({ run_id: '1', operation: 2 });
+    await expect(pSibling).resolves.toMatchObject({ seq: 2 });
+
+    // Finish req1 -> zero stale admissions left, compound step unblocked immediately
+    req1.flush({ run_id: '1', operation: 1 });
+    await expect(p1).resolves.toMatchObject({ seq: 1 });
+    http.expectNone('api/write');
+    expect(binder.hasActiveNormalWriteAdmission()).toBe(false);
+    const tok = binder.beginCompoundStep();
+    expect(tok).not.toBeNull();
+    expect(binder.endCompoundStep(tok!)).toBe(true);
+  });
 });

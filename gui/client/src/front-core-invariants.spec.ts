@@ -867,6 +867,28 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         }),
       );
       expect(err503Post).toMatchObject({ code: 'shutting-down', outcome: 'unknown' });
+
+      // C3B-OCD1: generic actionError stays conservative for 503 shutting-down without detail (POST /api/run safety),
+      // while non-shutting-down pre-send 503 codes allow mutated: null or omitted -> refused
+      const err503ShuttingDownNoDetail = actionError(
+        HttpError.from(503, 'Service Unavailable', {
+          error: { code: 'shutting-down', message: 'stopping' },
+        }),
+      );
+      expect(err503ShuttingDownNoDetail).toMatchObject({
+        code: 'shutting-down',
+        outcome: 'unknown',
+      });
+
+      const err503WriteBusyNullMutated = actionError(
+        HttpError.from(503, 'Service Unavailable', {
+          error: { code: 'write-busy', message: 'busy', detail: { mutated: null } },
+        }),
+      );
+      expect(err503WriteBusyNullMutated).toMatchObject({
+        code: 'write-busy',
+        outcome: 'refused',
+      });
     });
 
     it('wraps aborted AbortSignal on check() as ActionError(aborted, ..., refused) with zero raw DOMException', async () => {

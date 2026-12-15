@@ -182,9 +182,9 @@ export function actionError(error: unknown, fallbackRunId = ''): ActionError {
     } else if (error.status >= 400 && error.status < 500) {
       outcome = 'refused';
     } else if (error.status === 503) {
-      if (mutated === false && (PRE_SEND_503_CODES.has(code) || code === 'shutting-down')) {
-        outcome = 'refused';
-      } else if (mutated === undefined && PRE_SEND_503_CODES.has(code)) {
+      if (code === 'shutting-down') {
+        outcome = mutated === false ? 'refused' : 'unknown';
+      } else if (PRE_SEND_503_CODES.has(code)) {
         outcome = 'refused';
       } else {
         outcome = 'unknown';
