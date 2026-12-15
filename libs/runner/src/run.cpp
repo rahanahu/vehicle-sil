@@ -651,8 +651,8 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // now on would only cut short the end of the participants. A simulation that ran was detached
     // with how it ended (RunWatch); one that did not gets why it did not (the first detach() keeps
     // its clause).
-    ctx_.commands.detach(ran ? std::string{} : start_failure_clause(outcome_));
     connection->hub->mark_run_ending();
+    ctx_.commands.detach(ran ? std::string{} : start_failure_clause(outcome_));
     if (!ran)
     {
         watch_.finish_live_can();
