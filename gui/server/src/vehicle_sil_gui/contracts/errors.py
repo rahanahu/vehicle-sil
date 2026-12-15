@@ -105,6 +105,7 @@ class ErrorCode(StrEnum):
     WRITE_TIMEOUT = ("write-timeout", 504)
     SNAPSHOT_TIMEOUT = ("snapshot-timeout", 504)
     STEP_TIMEOUT = ("step-timeout", 504)
+    COMMAND_TIMEOUT = ("command-timeout", 504)
     # WebSocket / run problem codes
     INVALID_MESSAGE = "invalid-message"
     INVALID_WATCH = "invalid-watch"

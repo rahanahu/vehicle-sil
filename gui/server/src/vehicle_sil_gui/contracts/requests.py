@@ -11,6 +11,7 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr, TypeAdapter, Valid
 from .base import (
     AtMs,
     CanId,
+    CommandId,
     ContractModel,
     DEFAULT_WRITES_PER_REQUEST,
     ExactLiteral1,
@@ -26,8 +27,10 @@ from .base import (
     OmitCommandId,
     OmitNonEmptyStr,
     OmitNonEmptyUtf8Str,
+    OmitNonNegInt,
     OmitOnly,
     OmitOptionalBool,
+    OmitPosInt,
     OmitRecordAfterFailMs,
     OmitSpeedValue,
     OmitStepMs,
@@ -51,6 +54,11 @@ from .responses import CanJ1939MessageStatus, CanJ1939Transport
 # ------------------------------------------------------------ POST /api/time contracts
 
 
+TIME_WAIT_TIMEOUT_MS_DEFAULT: int = 5_000
+TIME_WAIT_TIMEOUT_MS_MAX: int = 60_000
+TimeWaitTimeoutMs = Annotated[StrictInt, Field(ge=1, le=TIME_WAIT_TIMEOUT_MS_MAX)]
+
+
 class PauseCommand(ContractModel):
     command: Literal["pause"]
     id: OmitCommandId = None
@@ -65,12 +73,14 @@ class StepCommand(ContractModel):
     command: Literal["step"]
     ms: StepMs
     id: OmitCommandId = None
+    if_time_epoch: OmitNonNegInt = None
 
 
 class RunUntilCommand(ContractModel):
     command: Literal["run_until"]
     at_ms: AtMs
     id: OmitCommandId = None
+    if_time_epoch: OmitNonNegInt = None
 
 
 class SpeedCommand(ContractModel):
@@ -86,8 +96,17 @@ TimeCommand = Annotated[
 
 
 class _TimeTargetMixin(RunTarget):
+    wait: OmitBool = False
+    wait_timeout_ms: Annotated[TimeWaitTimeoutMs | None, OmitOnly] = None
+
+    @model_validator(mode="after")
+    def _check_wait_timeout_requires_wait(self) -> _TimeTargetMixin:
+        if self.wait_timeout_ms is not None and not self.wait:
+            raise ValueError("wait_timeout_ms requires wait: true")
+        return self
+
     def to_launcher_command(self) -> dict[str, Any]:
-        data = self.model_dump(exclude={"run_id", "instance"}, exclude_none=True)
+        data = self.model_dump(exclude={"run_id", "instance", "wait", "wait_timeout_ms"}, exclude_none=True)
         if data["command"] == "speed" and data["value"] != "max":
             data["value"] = float(data["value"])
         return data
@@ -126,13 +145,28 @@ TimeCommandRequest = Annotated[
 TIME_COMMAND_REQUEST_ADAPTER: TypeAdapter[TimeCommandRequest] = TypeAdapter(TimeCommandRequest)
 
 
+class TimeCommandDecision(ContractModel):
+    accepted: StrictBool
+    command: NonEmptyStr
+    id: CommandId | None = None
+    seq: NonNegInt | None = None
+    reason: StrictStr | None = None
+    message: StrictStr | None = None
+    ms: OmitPosInt = None
+    at_ms: OmitNonNegInt = None
+    time_epoch: OmitNonNegInt = None
+
+
 class TimeCommandAck(ContractModel):
     run_id: NonEmptyStr
     command: TimeCommand
+    decision: Annotated[TimeCommandDecision | None, OmitOnly] = None
 
 
-def parse_time_command_request(body: Mapping[str, Any]) -> tuple[dict[str, Any], str, str]:
-    """Validates `POST /api/time` body, returning `(normalized_command, run_id, instance)` or raising ValueError."""
+def parse_time_command_request_with_options(
+    body: Mapping[str, Any],
+) -> tuple[dict[str, Any], str, str, bool, int | None]:
+    """Validates `POST /api/time` body, returning `(normalized_command, run_id, instance, wait, wait_timeout_ms)`."""
     if not isinstance(body, Mapping):
         raise ValueError("the body must be a JSON object")
     if body.get("command") not in TIME_COMMANDS:
@@ -144,7 +178,13 @@ def parse_time_command_request(body: Mapping[str, Any]) -> tuple[dict[str, Any],
     except ValidationError as exc:
         _, message = format_validation_error(exc)
         raise ValueError(message) from None
-    return req.to_launcher_command(), req.run_id, req.instance
+    return req.to_launcher_command(), req.run_id, req.instance, bool(req.wait), req.wait_timeout_ms
+
+
+def parse_time_command_request(body: Mapping[str, Any]) -> tuple[dict[str, Any], str, str]:
+    """Validates `POST /api/time` body, returning `(normalized_command, run_id, instance)` or raising ValueError."""
+    cmd, run_id, inst, _, _ = parse_time_command_request_with_options(body)
+    return cmd, run_id, inst
 
 
 # ------------------------------------------------------------ HTTP Request Models (24 endpoints)

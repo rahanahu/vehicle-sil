@@ -45,7 +45,14 @@ from .can_trace import (
     parse_can_query_params,
 )
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
-from .contracts import CanExportCreateRequest, PrepareRequest, RunRequest, StepAndReadRequest, StopSessionRequest
+from .contracts import (
+    CanExportCreateRequest,
+    PrepareRequest,
+    RunRequest,
+    StepAndReadRequest,
+    StopSessionRequest,
+    TIME_WAIT_TIMEOUT_MS_DEFAULT,
+)
 from .hub import Hub, encode
 from .launcher import Launcher, hide_request, hide_request_in_event
 from .refusal import Refused
@@ -72,6 +79,7 @@ from .run_state import (
     validate_control_started,
     validate_stop_target,
     validate_time_command,
+    validate_time_command_with_options,
     validate_write_target,
     variables_ending as _variables_ending,
 )
@@ -79,6 +87,7 @@ from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRunt
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
 from .source import Source, SourceError
 from .step_coordinator import StepCoordinator
+from .time_command_waiters import ADVANCING_TIME_COMMANDS, TimeCommandWaiters, build_time_command_decision
 from .variables_state import SnapshotProjectionError
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, Rejected, Variables
@@ -173,6 +182,7 @@ class RunManager:
         self.can_exports = CanExportStore()
         self._normal_writes_in_flight: dict[str, int] = {}
         self.step_coord = StepCoordinator(self)
+        self.time_waiters = TimeCommandWaiters(self.step_coord)
         self.current: Run | None = None  # the last run started (the one the screens see)
         self._runs: set[Run] = set()  # every launcher not yet followed to its end
         self._starting = False
@@ -1360,7 +1370,7 @@ class RunManager:
     async def send_time(self, body: dict) -> dict:
         """Forwards one validated time command to the running launcher's standard input."""
         run = self.current
-        command = validate_time_command(
+        command, wait, wait_timeout_ms = validate_time_command_with_options(
             body,
             instance=self.instance,
             starting=self._starting,
@@ -1371,21 +1381,82 @@ class RunManager:
             launcher_state=run.session.launcher_state if run is not None else None,
         )
         assert run is not None
+        run_id = run.session.id
         if command["command"] in ("step", "run_until", "resume"):
-            self.step_coord.reject_if_active(command["command"], run_id=run.session.id)
+            self.step_coord.reject_if_active(command["command"], run_id=run_id)
         elif command["command"] == "pause":
-            self.step_coord.on_pause_requested(run.session.id)
+            self.step_coord.on_pause_requested(run_id)
         cmd_id = command.get("id")
         if type(cmd_id) is int:
-            self.step_coord.note_external_command_id(run.session.id, cmd_id)
+            self.step_coord.note_external_command_id(run_id, cmd_id)
         gone = Refused(409, "not-running", "the launcher's input is closed (it is ending): the command was not sent")
-        if not run.handle.send_time(command):  # written before any await: in the order the requests came
-            raise gone
-        if command["command"] in ("resume", "step", "run_until"):
-            run.variables.unsettle()  # it runs on: the values are not called paused until they are read again
-        if not await run.handle.drain(STDIN_DRAIN_S):
-            raise gone
-        return {"run_id": run.session.id, "command": command}
+        if not wait:
+            if not run.handle.send_time(command):  # written before any await: in the order the requests came
+                raise gone
+            if command["command"] in ADVANCING_TIME_COMMANDS:
+                run.variables.unsettle()  # it runs on: the values are not called paused until they are read again
+            if not await run.handle.drain(STDIN_DRAIN_S):
+                raise Refused(
+                    409,
+                    "not-running",
+                    "the launcher's input closed while sending the command: its outcome is unknown",
+                    {"mutated": True, "command": command["command"], "reason": "not-running"},
+                )
+            return {"run_id": run_id, "command": command}
+
+        wire_id = self.time_waiters.allocate_id(run_id)
+        wire_command = {**command, "id": wire_id}
+        advancing = command["command"] in ADVANCING_TIME_COMMANDS
+        waiter = self.time_waiters.register(run_id, wire_id, command["command"], advancing=advancing)
+        try:
+            if not run.handle.send_time(wire_command):  # written before any await: in the order the requests came
+                self.time_waiters.cancel_unsent(run_id, wire_id, waiter)
+                raise Refused(
+                    409,
+                    "not-running",
+                    "the launcher's input is closed (it is ending): the command was not sent",
+                    {"mutated": False, "id": wire_id, "command": command["command"], "reason": "not-running"},
+                )
+            drained = await run.handle.drain(STDIN_DRAIN_S)
+            if not drained and not (waiter.future.done() and waiter.future.result()[0] == "command"):
+                raise Refused(
+                    409,
+                    "not-running",
+                    "the launcher's input closed before the command decision arrived",
+                    {"mutated": True, "id": wire_id, "command": command["command"], "reason": "not-running"},
+                )
+            timeout_s = (wait_timeout_ms if wait_timeout_ms is not None else TIME_WAIT_TIMEOUT_MS_DEFAULT) / 1000.0
+            try:
+                async with asyncio.timeout(timeout_s):
+                    outcome_kind, ev = await asyncio.shield(waiter.future)
+            except TimeoutError:
+                raise Refused(
+                    504,
+                    "command-timeout",
+                    f"the launcher did not emit a decision for {command['command']!r} within {timeout_s:g} s",
+                    {"mutated": True, "id": wire_id, "command": command["command"], "reason": "command-timeout"},
+                ) from None
+            if outcome_kind == "shutdown":
+                raise Refused(
+                    503,
+                    "shutting-down",
+                    "the GUI server is stopping before the command decision arrived",
+                    {"mutated": True, "id": wire_id, "command": command["command"], "reason": "shutting-down"},
+                )
+            if outcome_kind == "run-ended" or ev is None:
+                raise Refused(
+                    409,
+                    "not-running",
+                    f"run {run_id!r} ended before the command decision arrived",
+                    {"mutated": True, "id": wire_id, "command": command["command"], "reason": "run-ended"},
+                )
+            return {
+                "run_id": run_id,
+                "command": command,
+                "decision": build_time_command_decision(ev, fallback_command=command["command"]),
+            }
+        finally:
+            self.time_waiters.discard(run_id, wire_id, waiter)
 
     async def write_variables(self, body: dict) -> dict:
         """Validates and forwards a variable write to the running simulation's control server."""
@@ -1576,8 +1647,14 @@ class RunManager:
                 ):
                     run.variables.read_last()  # the simulation is over: its control server closes soon
                     self.step_coord.on_launcher_event(run.session.id, m["event"])
+                    self.time_waiters.on_launcher_event(
+                        run.session.id, m["event"], on_accept_advancing=run.variables.unsettle,
+                    )
                 elif m["event"]["event"] == "command":
                     self.step_coord.on_launcher_event(run.session.id, m["event"])
+                    self.time_waiters.on_launcher_event(
+                        run.session.id, m["event"], on_accept_advancing=run.variables.unsettle,
+                    )
                 elif m["event"]["event"] == "state":
                     ev = m["event"]
                     if isinstance(ev.get("paused"), bool):
@@ -1589,6 +1666,9 @@ class RunManager:
                             time_epoch=ev.get("time_epoch") if type(ev.get("time_epoch")) is int else None,
                         )
                     self.step_coord.on_launcher_event(run.session.id, ev)
+                    self.time_waiters.on_launcher_event(
+                        run.session.id, ev, on_accept_advancing=run.variables.unsettle,
+                    )
                     self._push_allowed()
         return sent
 
@@ -1634,6 +1714,7 @@ class RunManager:
             return False
         self._closing = True
         self.step_coord.on_shutdown()
+        self.time_waiters.on_shutdown()
         self._push_allowed()
         return True
 

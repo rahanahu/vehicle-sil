@@ -215,15 +215,30 @@ class StepCoordinator:
         if cmd_id > self._command_seq:
             self._external_command_ids.setdefault(run_id, set()).add(cmd_id)
 
-    def _next_command_id(self, run_id: str) -> int:
+    def allocate_command_id(
+        self,
+        run_id: str,
+        *,
+        is_in_flight: Callable[[str, int], bool] | None = None,
+    ) -> int:
+        """Allocates the next server-owned command id, skipping external and in-flight ids."""
         reserved = self._external_command_ids.get(run_id)
         while True:
             self._command_seq += 1
             if self._command_seq > MAX_ID:
                 self._command_seq = _COMMAND_ID_BASE + 1
-            if reserved is None or self._command_seq not in reserved:
-                return self._command_seq
-            reserved.discard(self._command_seq)
+            candidate = self._command_seq
+            if reserved is not None and candidate in reserved:
+                reserved.discard(candidate)
+                continue
+            if is_in_flight is not None and is_in_flight(run_id, candidate):
+                continue
+            if self._active_step is not None and self._active_step.run_id == run_id and self._active_step.command_id == candidate:
+                continue
+            return candidate
+
+    def _next_command_id(self, run_id: str) -> int:
+        return self.allocate_command_id(run_id)
 
     def _release(self, run: Run, step: _ActiveStep) -> None:
         if self._active_step is step:

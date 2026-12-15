@@ -160,6 +160,8 @@ def test_time_command_and_ack_json_schemas_enforce_exact_contracts() -> None:
         {"command": "pause", "run_id": "abc-1", "instance": "abc"},
         {"command": "resume", "id": 0, "run_id": "abc-1", "instance": "abc"},
         {"command": "step", "ms": 1, "id": 1 << 53, "run_id": "abc-1", "instance": "abc"},
+        {"command": "step", "ms": 10, "if_time_epoch": 0, "wait": True, "wait_timeout_ms": 5000, "run_id": "abc-1", "instance": "abc"},
+        {"command": "run_until", "at_ms": 0, "if_time_epoch": 42, "wait": True, "run_id": "abc-1", "instance": "abc"},
         {"command": "run_until", "at_ms": 0, "run_id": "abc-1", "instance": "abc"},
         {"command": "run_until", "at_ms": 10**12, "run_id": "abc-1", "instance": "abc"},
         {"command": "speed", "value": "max", "run_id": "abc-1", "instance": "abc"},
@@ -193,13 +195,44 @@ def test_time_command_and_ack_json_schemas_enforce_exact_contracts() -> None:
         {"command": "pause", "id": (1 << 53) + 1, "run_id": "abc-1", "instance": "abc"},
         {"command": "pause", "id": True, "run_id": "abc-1", "instance": "abc"},
         {"command": "pause", "id": "7", "run_id": "abc-1", "instance": "abc"},
+        {"command": "step", "ms": 10, "if_time_epoch": None, "run_id": "abc-1", "instance": "abc"},
+        {"command": "step", "ms": 10, "if_time_epoch": -1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "step", "ms": 10, "if_time_epoch": True, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "if_time_epoch": 0, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "wait": None, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "wait": 1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "wait": True, "wait_timeout_ms": None, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "wait": True, "wait_timeout_ms": 0, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "wait": True, "wait_timeout_ms": 60_001, "run_id": "abc-1", "instance": "abc"},
     ):
         with pytest.raises(jsonschema.ValidationError):
             req_v.validate(bad)
 
+    with pytest.raises(ValidationError):
+        C.TIME_COMMAND_REQUEST_ADAPTER.validate_python(
+            {"command": "pause", "wait_timeout_ms": 1000, "run_id": "abc-1", "instance": "abc"}
+        )
+
     ack_v.validate({"run_id": "abc-1", "command": {"command": "step", "ms": 25, "id": 3}})
+    ack_v.validate({
+        "run_id": "abc-1",
+        "command": {"command": "step", "ms": 25, "if_time_epoch": 0},
+        "decision": {
+            "accepted": True,
+            "command": "step",
+            "id": 1_000_000_001,
+            "seq": 9,
+            "reason": None,
+            "message": None,
+            "ms": 25,
+            "at_ms": 25,
+            "time_epoch": 1,
+        },
+    })
     with pytest.raises(jsonschema.ValidationError):
         ack_v.validate({"run_id": "abc-1", "command": {"command": "step", "ms": 25, "run_id": "abc-1", "instance": "abc"}})
+    with pytest.raises(jsonschema.ValidationError):
+        ack_v.validate({"run_id": "abc-1", "command": {"command": "step", "ms": 25}, "decision": None})
 
 
 def test_ws_command_event_enforces_all_six_conditional_rules() -> None:
@@ -2132,6 +2165,8 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
     assert C.HTTP_ERROR_CODES[C.ErrorCode.INTERRUPTED] == 409
     assert C.ErrorCode.STEP_TIMEOUT == "step-timeout"
     assert C.HTTP_ERROR_CODES[C.ErrorCode.STEP_TIMEOUT] == 504
+    assert C.ErrorCode.COMMAND_TIMEOUT == "command-timeout"
+    assert C.HTTP_ERROR_CODES[C.ErrorCode.COMMAND_TIMEOUT] == 504
 
     C.ObservedReadingWire.model_validate({
         "status": "observed",

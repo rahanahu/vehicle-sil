@@ -171,16 +171,23 @@ API_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/api/time", "post_time", "sendTimeCommand",
               "Send a time command to the running simulation",
               tags=("control",), request_model=TimeCommandRequest, response_model=TimeCommandAck,
-              error_statuses=(400, 401, 403, 409, 413, 415, 503),
+              error_statuses=(400, 401, 403, 409, 413, 415, 503, 504),
               description=(
-                  "Validates the command and writes one NDJSON line to the launcher's standard input, returning HTTP 200 "
-                  "as soon as the command is forwarded. HTTP 200 acknowledges forwarding only; whether the launcher "
-                  "accepted or refused the command arrives asynchronously on `/ws` as an `event` message with "
-                  "`event.event == \"command\"` (correlated by the optional numeric `id`; see "
-                  "`schemas/ws-command-event.schema.json`).\n\n"
+                  "Validates the command and writes one NDJSON line to the launcher's standard input. "
+                  "`step` and `run_until` accept optional `if_time_epoch` (non-negative integer CAS guard). "
+                  "By default (`wait` omitted or `false`), HTTP 200 `{run_id, command}` acknowledges forwarding only "
+                  "and the launcher's decision arrives asynchronously on `/ws` (`event.event == \"command\"`; see "
+                  "`schemas/ws-command-event.schema.json`). When `wait: true` (with optional `wait_timeout_ms`, "
+                  "1..60000 ms, default 5000 ms), the server assigns an internal monotonic wire `id`, pre-registers a "
+                  "one-shot waiter before writing stdin, only unsettles variables on accepted advancing commands, and "
+                  "returns HTTP 200 `{run_id, command, decision}` carrying Runner's authoritative verdict "
+                  "(`decision.accepted`, `reason`, `message`, `ms`, `at_ms`, `time_epoch`). Ambiguous post-send "
+                  "failures (`504 command-timeout`, `503 shutting-down`, or post-send `409 not-running`) carry "
+                  "`detail: {mutated: true, id, command, reason}`.\n\n"
                   "Targeting: Requires both `instance` and `run_id` (missing or empty fields return "
                   "`400 invalid-field`; mismatches return `409 session-changed`; targeting an ended run returns "
-                  "`409 not-running`)."
+                  "`409 not-running`; conflicting advancing commands during an active `step-and-read` return "
+                  "`409 step-in-progress` with `detail.mutated: false`)."
               )),
     RouteSpec("POST", "/api/write", "post_write", "writeVariables",
               "Write ECU variables in the running simulation",

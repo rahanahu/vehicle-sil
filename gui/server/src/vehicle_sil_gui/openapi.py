@@ -82,11 +82,13 @@ TAGS: list[dict[str, str]] = [
 REQUEST_EXAMPLES: dict[str, dict[str, Any]] = {
     "sendTimeCommand": {
         "step": {
-            "summary": "Targeted step command (recommended for new clients, AI agents, and CI)",
+            "summary": "Targeted conditional step awaiting Runner decision (recommended for new clients, AI agents, and CI)",
             "value": {
                 "command": "step",
                 "ms": 100,
-                "id": 1,
+                "if_time_epoch": 1,
+                "wait": True,
+                "wait_timeout_ms": 5000,
                 "instance": "inst-1",
                 "run_id": "inst-1-1",
             },
@@ -114,8 +116,8 @@ REQUEST_EXAMPLES: dict[str, dict[str, Any]] = {
 
 SUCCESS_DESCRIPTIONS: dict[str, str] = {
     "sendTimeCommand": (
-        "Command forwarded to the launcher's standard input (asynchronous launcher decision follows as a "
-        "WebSocket `command` event)."
+        "Command forwarded to the launcher's standard input (when `wait: true`, includes Runner's authoritative "
+        "`decision` verdict; otherwise the decision arrives asynchronously as a WebSocket `command` event)."
     ),
     "writeVariables": (
         "Write registered and acknowledged by every target ECU (`WAIT_FOR_QUEUED`, queued or immediately settled; "
@@ -141,7 +143,7 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     500: "Internal server error or request-file write failure (`internal`, `request-file`).",
     502: "Launcher start/output failure or Control Server RPC failure (`launcher-start`, `launcher-output`, `write-failed`, `snapshot-failed`; post-registration `write-failed` includes `detail: {operation, state: \"sent\"}`; step-phase `snapshot-failed` includes `StepAndReadErrorDetail`).",
     503: "Server is shutting down, launcher is unusable, native CAN codec library is unavailable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `check-busy`, `write-busy`, `too-many-connections`, `codec-unavailable`).",
-    504: "Launcher check, Control Server wait/read, or coordinated step timed out (`check-timeout`, `write-timeout`, `snapshot-timeout`, `step-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`; `step-timeout` and step-phase `snapshot-timeout` include `StepAndReadErrorDetail`).",
+    504: "Launcher check, Control Server wait/read, coordinated step, or awaited time command timed out (`check-timeout`, `write-timeout`, `snapshot-timeout`, `step-timeout`, `command-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`; `step-timeout` and step-phase `snapshot-timeout` include `StepAndReadErrorDetail`; `command-timeout` includes `detail: {mutated: true, id, command, reason: \"command-timeout\"}`).",
 }
 
 OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {}
