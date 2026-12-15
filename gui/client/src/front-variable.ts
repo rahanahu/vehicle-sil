@@ -189,6 +189,7 @@ export interface ExternalWriteTracker {
   onApplied(appliedAtMs: number | null): void;
   onWaitFailed(error: unknown): ActionError;
   onFailed(error: unknown): ActionError;
+  onRollback(): void;
 }
 
 function whyOf(bound: BoundVariable, launcher: Control): Reason | null {
@@ -446,6 +447,15 @@ export function enqueueFrontVariables(
       const existing = lookupVariable(peer, name);
       const tracker = existing ? beginTrackedVariableWrite(existing, value) : undefined;
       if (tracker) trackers.push({ peer, tracker });
+      const refusedAfterTrack =
+        refuse() ??
+        (options?.signal?.aborted
+          ? new ActionError('aborted', 'the write was aborted before it was sent', 'refused')
+          : null);
+      if (refusedAfterTrack) {
+        for (const { tracker: activeTracker } of trackers) activeTracker.onRollback();
+        return Promise.reject(refusedAfterTrack);
+      }
     }
   }
 
@@ -721,6 +731,15 @@ export function makeVariable(
     if (own) return Promise.reject(own);
 
     const tracker = beginWriteTracker(value);
+    const refusedAfterTrack =
+      refuse() ??
+      (options?.signal?.aborted
+        ? new ActionError('aborted', 'the write was aborted before it was sent', 'refused')
+        : null);
+    if (refusedAfterTrack) {
+      tracker.onRollback();
+      return Promise.reject(refusedAfterTrack);
+    }
     return low.variables
       .enqueue({ [ref.peer]: { [ref.name]: value } }, toLowWriteOptions(options))
       .then(
@@ -791,6 +810,9 @@ export function makeVariable(
     const writeScope = currentScope();
     const token = Symbol('write');
     let settled = false;
+    const prevLatestToken = latestToken;
+    const prevLastProblem = lastProblem;
+    const prevSettledStatus = settledStatus;
     latestToken = token;
     active.set(token, { scope: writeScope, status: { kind: 'sending' } });
     lastProblem = null;
@@ -852,6 +874,18 @@ export function makeVariable(
         syncTrack();
         notifyIdleIfNeeded();
         return failure;
+      },
+      onRollback: () => {
+        if (settled) return;
+        settled = true;
+        active.delete(token);
+        if (latestToken === token) {
+          latestToken = prevLatestToken;
+          lastProblem = prevLastProblem;
+          settledStatus = prevSettledStatus;
+        }
+        syncTrack();
+        notifyIdleIfNeeded();
       },
     };
   };

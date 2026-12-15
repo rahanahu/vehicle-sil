@@ -982,17 +982,25 @@ export class FrontActions {
     return Math.min(Math.max(0, budgetMs), TIMER_MAX_MS);
   }
 
+  private snapshotTarget(): RunTarget | null {
+    const current = this.src.low.session.currentTarget();
+    return current ? { ...current } : null;
+  }
+
   /**
    * Waits while `link === 'connecting'` (bounded by `timeoutMs ?? answerTimeoutMs`).
    * Resolves once `link !== 'connecting'` (or `extraDone()` holds), and never hangs on WS close,
    * auth rejection, protocol mismatch, signal abort, timeout, or `dispose()`.
+   * When `entryTarget` is non-null, rejects with `session-changed`/`refused` if the observed run
+   * target changed before sync completed (unless the link ended `rejected` or `incompatible`).
    */
   waitForSync(
     opLabel: string,
-    recordOnTimeout = true,
+    recordOnFailure = true,
     extraDone?: () => boolean,
     signal?: AbortSignalLike,
     timeoutMs?: number,
+    entryTarget: RunTarget | null = this.snapshotTarget(),
   ): Promise<void> {
     if (this.disposed) {
       return Promise.reject(
@@ -1045,6 +1053,24 @@ export class FrontActions {
           );
         }
       };
+      const finishReady = () => {
+        const link = linkOf(this.src.snapshot());
+        if (
+          link !== 'rejected' &&
+          link !== 'incompatible' &&
+          entryTarget !== null &&
+          !sameRunTarget(entryTarget, this.src.low.session.currentTarget())
+        ) {
+          const err = new ActionError(
+            'session-changed',
+            `the target run changed before ${opLabel} was sent`,
+            'refused',
+          );
+          reject(recordOnFailure ? this.record(err) : err);
+          return;
+        }
+        resolve();
+      };
       const check = () => {
         if (this.disposed) {
           onDispose();
@@ -1055,7 +1081,7 @@ export class FrontActions {
           return;
         }
         if (isDone() && cleanup()) {
-          resolve();
+          finishReady();
         }
       };
 
@@ -1106,7 +1132,7 @@ export class FrontActions {
         } catch {
           // Ignore removeEventListener errors during cleanup.
         }
-        resolve();
+        finishReady();
         return;
       }
 
@@ -1136,7 +1162,7 @@ export class FrontActions {
             `initial WebSocket sync did not complete within ${budgetMs / 1000} s before ${opLabel}: try again once status.link is online`,
             'refused',
           );
-          reject(recordOnTimeout ? this.record(error) : error);
+          reject(recordOnFailure ? this.record(error) : error);
         }
       }, this.timeoutDelayMs(budgetMs));
       check();
@@ -1232,8 +1258,7 @@ export class FrontActions {
     }
     if (this.needsSyncForStop()) {
       const callStartEpoch = this.startEpoch;
-      const observedAtEntry = !target ? this.src.low.session.currentTarget() : null;
-      const entryTarget: RunTarget | null = observedAtEntry ? { ...observedAtEntry } : null;
+      const entryTarget = !target ? this.snapshotTarget() : null;
       const entryKey = entryTarget ? JSON.stringify(entryTarget) : null;
       if (
         !target &&
@@ -1244,7 +1269,14 @@ export class FrontActions {
         return this.syncingStop.promise;
       }
       // Untargeted stop before start must NOT wake up or future-reserve onto a subsequent start().
-      const pending = this.waitForSync('stop', true).then(
+      const pending = this.waitForSync(
+        'stop',
+        true,
+        undefined,
+        undefined,
+        undefined,
+        entryTarget,
+      ).then(
         () => {
           if (this.syncingStop?.promise === pending) this.syncingStop = null;
           if (this.disposed) {
@@ -1265,19 +1297,6 @@ export class FrontActions {
               new ActionError(
                 'not-running',
                 'no run was running when stop was requested (a later start is not stopped)',
-                'refused',
-              ),
-            );
-          }
-          if (
-            !target &&
-            entryTarget !== null &&
-            !sameRunTarget(entryTarget, this.src.low.session.currentTarget())
-          ) {
-            return this.fail(
-              new ActionError(
-                'session-changed',
-                'the target run changed before stop was sent',
                 'refused',
               ),
             );
@@ -1337,8 +1356,7 @@ export class FrontActions {
     const observedExplicit = target !== undefined && this.isObservedControllableTarget(target);
     if (!observedExplicit && this.needsSyncForStop()) {
       const callStartEpoch = this.startEpoch;
-      const observedAtEntry = !target ? this.src.low.session.currentTarget() : null;
-      const entryTarget: RunTarget | null = observedAtEntry ? { ...observedAtEntry } : null;
+      const entryTarget = !target ? this.snapshotTarget() : null;
       const entryKey = entryTarget ? JSON.stringify(entryTarget) : null;
       if (
         !target &&
@@ -1348,7 +1366,14 @@ export class FrontActions {
       ) {
         return this.syncingForceStop.promise;
       }
-      const pending = this.waitForSync('force_stop', true).then(
+      const pending = this.waitForSync(
+        'force_stop',
+        true,
+        undefined,
+        undefined,
+        undefined,
+        entryTarget,
+      ).then(
         () => {
           if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
           if (this.disposed) {
@@ -1373,19 +1398,6 @@ export class FrontActions {
               new ActionError(
                 'not-running',
                 'no run was running when force_stop was requested (a later start is not stopped)',
-                'refused',
-              ),
-            );
-          }
-          if (
-            !target &&
-            entryTarget !== null &&
-            !sameRunTarget(entryTarget, this.src.low.session.currentTarget())
-          ) {
-            return this.fail(
-              new ActionError(
-                'session-changed',
-                'the target run changed before force_stop was sent',
                 'refused',
               ),
             );
@@ -1616,13 +1628,12 @@ export class FrontActions {
     }
     // Fix observed target by value at operation entry (before any async wait) so a target switch
     // while waiting for sync never retargets this operation to another Run.
-    const observedAtEntry = this.src.low.session.currentTarget();
-    const entryTarget: RunTarget | null = observedAtEntry ? { ...observedAtEntry } : null;
+    const entryTarget = this.snapshotTarget();
     const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
 
     if (linkOf(this.src.snapshot()) === 'connecting') {
-      return this.waitForSync(op, true, undefined, signal, options.timeoutMs).then(() =>
-        this.executeTimeReady<R>(op, baseBody, options, entryTarget, deadline),
+      return this.waitForSync(op, true, undefined, signal, options.timeoutMs, entryTarget).then(
+        () => this.executeTimeReady<R>(op, baseBody, options, entryTarget, deadline),
       );
     }
     return this.executeTimeReady<R>(op, baseBody, options, entryTarget, deadline);

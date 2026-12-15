@@ -316,6 +316,13 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       : null;
 
   const refuseWriteForLink = (): ActionError | null => {
+    if (closed) {
+      return new ActionError(
+        'closed',
+        'the client was closed before the write was sent',
+        'refused',
+      );
+    }
     const s = snapshot();
     const link = linkOf(s);
     if (link === 'rejected' || link === 'incompatible') {
@@ -328,25 +335,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     return null;
   };
 
-  const waitWriteSync = (signal?: AbortSignal): Promise<void> => {
-    if (linkOf(snapshot()) !== 'connecting') return Promise.resolve();
-    if (!signal) return actions.waitForSync('write', false);
-    return new Promise<void>((resolve, reject) => {
-      const onAbort = () =>
-        reject(new ActionError('aborted', 'the write was aborted before it was sent', 'refused'));
-      signal.addEventListener('abort', onAbort, { once: true });
-      actions.waitForSync('write', false).then(
-        () => {
-          signal.removeEventListener('abort', onAbort);
-          resolve();
-        },
-        (error: unknown) => {
-          signal.removeEventListener('abort', onAbort);
-          reject(error);
-        },
-      );
-    });
-  };
+  const waitWriteSync = (signal?: AbortSignal): Promise<void> =>
+    actions.waitForSync('write', false, undefined, signal);
 
   const stagedController = createStagedParameterController({
     low,
