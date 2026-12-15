@@ -1399,10 +1399,10 @@ class RunManager:
                         {"mutated": False, "id": cmd_id, "command": command["command"], "reason": "id-in-flight"},
                     )
                 self.step_coord.note_external_command_id(run_id, cmd_id)
-            if command["command"] == "pause":
-                self.step_coord.on_pause_requested(run_id)
             if not run.handle.send_time(command):  # written before any await: in the order the requests came
                 raise gone
+            if command["command"] == "pause":
+                self.step_coord.on_pause_requested(run_id)
             if command["command"] in ADVANCING_TIME_COMMANDS:
                 run.variables.unsettle()  # it runs on: the values are not called paused until they are read again
             if not await run.handle.drain(STDIN_DRAIN_S):
@@ -1414,8 +1414,6 @@ class RunManager:
                 )
             return {"run_id": run_id, "command": command}
 
-        if command["command"] == "pause":
-            self.step_coord.on_pause_requested(run_id)
         wire_id = self.time_waiters.allocate_id(run_id)
         wire_command = {**command, "id": wire_id}
         advancing = command["command"] in ADVANCING_TIME_COMMANDS
@@ -1429,25 +1427,37 @@ class RunManager:
                     "the launcher's input is closed (it is ending): the command was not sent",
                     {"mutated": False, "id": wire_id, "command": command["command"], "reason": "not-running"},
                 )
-            drained = await run.handle.drain(STDIN_DRAIN_S)
-            if not drained and not (waiter.future.done() and waiter.future.result()[0] == "command"):
-                raise Refused(
-                    409,
-                    "not-running",
-                    "the launcher's input closed before the command decision arrived",
-                    {"mutated": True, "id": wire_id, "command": command["command"], "reason": "not-running"},
-                )
+            if command["command"] == "pause":
+                self.step_coord.on_pause_requested(run_id)
             timeout_s = (wait_timeout_ms if wait_timeout_ms is not None else TIME_WAIT_TIMEOUT_MS_DEFAULT) / 1000.0
-            try:
-                async with asyncio.timeout(timeout_s):
-                    outcome_kind, ev = await asyncio.shield(waiter.future)
-            except TimeoutError:
-                raise Refused(
-                    504,
-                    "command-timeout",
-                    f"the launcher did not emit a decision for {command['command']!r} within {timeout_s:g} s",
-                    {"mutated": True, "id": wire_id, "command": command["command"], "reason": "command-timeout"},
-                ) from None
+            deadline = asyncio.get_running_loop().time() + timeout_s
+            drained = await run.handle.drain(min(STDIN_DRAIN_S, timeout_s))
+            if not drained:
+                if waiter.future.done() and waiter.future.result()[0] in ("command", "shutdown"):
+                    outcome_kind, ev = waiter.future.result()
+                else:
+                    raise Refused(
+                        409,
+                        "not-running",
+                        "the launcher's input closed before the command decision arrived",
+                        {"mutated": True, "id": wire_id, "command": command["command"], "reason": "not-running"},
+                    )
+            elif waiter.future.done():
+                outcome_kind, ev = waiter.future.result()
+            else:
+                remaining_s = deadline - asyncio.get_running_loop().time()
+                try:
+                    if remaining_s <= 0:
+                        raise TimeoutError
+                    async with asyncio.timeout(remaining_s):
+                        outcome_kind, ev = await asyncio.shield(waiter.future)
+                except TimeoutError:
+                    raise Refused(
+                        504,
+                        "command-timeout",
+                        f"the launcher did not emit a decision for {command['command']!r} within {timeout_s:g} s",
+                        {"mutated": True, "id": wire_id, "command": command["command"], "reason": "command-timeout"},
+                    ) from None
             if outcome_kind == "shutdown":
                 raise Refused(
                     503,
