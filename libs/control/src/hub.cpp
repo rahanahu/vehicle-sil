@@ -569,6 +569,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     }
     entry.mapped = std::move(mapped);
     entry.info.connected = true;
+    entry.connected_at_run_end = false;
     entry.info.virtual_time = hello.virtual_time;
     entry.info.step = hello.step;
     entry.info.sample_period = hello.sample_period;
@@ -671,7 +672,21 @@ void Hub::agent_disconnected(ConnectionId id)
     old_link.reset();
 }
 
-void Hub::agent_ended(ConnectionId id, const std::string& reason)
+void Hub::mark_run_ending()
+{
+    const std::lock_guard lock(mutex_);
+    if (run_ending_)
+    {
+        return;
+    }
+    run_ending_ = true;
+    for (auto& [name, entry] : peers_)
+    {
+        entry.connected_at_run_end = entry.info.connected;
+    }
+}
+
+void Hub::agent_ended(ConnectionId id, const std::string& reason, bool clean)
 {
     Connection conn;
     {
@@ -682,6 +697,14 @@ void Hub::agent_ended(ConnectionId id, const std::string& reason)
             return;
         }
         conn = *c;
+        if (!clean)
+        {
+            const auto it = peers_.find(conn.participant);
+            if (it != peers_.end() && it->second.connection == id)
+            {
+                it->second.connected_at_run_end = false;
+            }
+        }
     }
     agent_disconnected(id);
     const std::lock_guard lock(mutex_);
@@ -690,6 +713,10 @@ void Hub::agent_ended(ConnectionId id, const std::string& reason)
     const auto it = peers_.find(conn.participant);
     if (it != peers_.end() && it->second.info.incarnation == conn.incarnation && !it->second.info.connected)
     {
+        if (!clean)
+        {
+            it->second.connected_at_run_end = false;
+        }
         settle_open(conn.participant, conn.incarnation, TargetStatus::Unknown, TargetStatus::Unknown, reason);
         forget_finished();
     }
@@ -1006,16 +1033,18 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
         out.reserve(peers_.size());
         for (const auto& [name, entry] : peers_)
         {
-            const auto live = (entry.info.connected || include_ended) && entry.has_live_sample ? entry.latest : nullptr;
+            const bool valid = entry.info.connected || (include_ended && entry.connected_at_run_end);
+            const auto live = valid && entry.has_live_sample ? entry.latest : nullptr;
             std::vector<Availability> availability;
             std::optional<SimTime> availability_time;
-            if ((entry.info.connected || include_ended) && entry.reports_availability)
+            if (valid && entry.reports_availability)
             {
                 availability = entry.availability;
                 availability_time = entry.availability_time;
             }
             out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
-                                       entry.info.step, entry.info.sample_period, std::move(availability), availability_time});
+                                       entry.info.step, entry.info.sample_period, std::move(availability), availability_time,
+                                       entry.connected_at_run_end});
         }
         return out;
     }
@@ -1024,17 +1053,19 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
         const auto it = peers_.find(values.participant);
         if (it != peers_.end())
         {
-            values.incarnation = it->second.info.incarnation;
-            values.connected = it->second.info.connected;
-            values.snapshot =
-                (it->second.info.connected || include_ended) && it->second.has_live_sample ? it->second.latest : nullptr;
-            values.virtual_time = it->second.info.virtual_time;
-            values.step = it->second.info.step;
-            values.sample_period = it->second.info.sample_period;
-            if ((it->second.info.connected || include_ended) && it->second.reports_availability)
+            const auto& entry = it->second;
+            const bool valid = entry.info.connected || (include_ended && entry.connected_at_run_end);
+            values.incarnation = entry.info.incarnation;
+            values.connected = entry.info.connected;
+            values.connected_at_run_end = entry.connected_at_run_end;
+            values.snapshot = valid && entry.has_live_sample ? entry.latest : nullptr;
+            values.virtual_time = entry.info.virtual_time;
+            values.step = entry.info.step;
+            values.sample_period = entry.info.sample_period;
+            if (valid && entry.reports_availability)
             {
-                values.availability = it->second.availability;
-                values.availability_time = it->second.availability_time;
+                values.availability = entry.availability;
+                values.availability_time = entry.availability_time;
             }
         }
     }

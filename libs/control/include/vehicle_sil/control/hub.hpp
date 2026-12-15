@@ -235,6 +235,9 @@ struct LatestValues
     SimDuration sample_period{};              ///< PeerInfo::sample_period (0: every step)
     std::vector<Availability> availability{}; ///< current availability in schema order when reported; else empty
     std::optional<SimTime> availability_time{}; ///< step time of `availability` when from a live report; else empty
+    /// True if the peer was connected when mark_run_ending() ran and did not end via a fault
+    /// disconnect (agent_ended(..., clean=false)).
+    bool connected_at_run_end = false;
 };
 
 /// Whether no sample or live availability report in `values` of a peer on the simulation's
@@ -384,12 +387,19 @@ public:
     /// the peer's current connection, the peer is disconnected: its queued commands become
     /// Disconnected and commands not yet handed to a link become Invalid.
     void agent_disconnected(ConnectionId connection);
+    /// Marks that the simulation run is beginning to stop or end (idempotent). Latches each
+    /// currently connected peer as present at run end so latest_of(..., include_ended=true)
+    /// retains final values only for peers that were connected when the run began ending, and
+    /// never for peers that disconnected mid-run.
+    void mark_run_ending();
     /// The connection is gone and the agent's process will not connect again as this incarnation
     /// (a transport that knows: the participant left the simulation, or the agent said its last
     /// word): as agent_disconnected(), and if it was the peer's current connection, every command
     /// still open for the incarnation becomes Unknown with `reason` (no result will come), so
-    /// that nothing waits for it.
-    void agent_ended(ConnectionId connection, const std::string& reason);
+    /// that nothing waits for it. `clean == false` marks a fault/error disconnect (such as
+    /// ParticipantState::Error), clearing `connected_at_run_end` even if it races with
+    /// mark_run_ending().
+    void agent_ended(ConnectionId connection, const std::string& reason, bool clean = true);
     /// What Agent::submit() returned for the command `seq`.
     void agent_submitted(ConnectionId connection, std::uint64_t seq, const SubmitResult& result);
     /// A result of the agent. Accepted from any connection of the incarnation the command was
@@ -519,8 +529,11 @@ private:
         /// True once a sample arrived on the current/last ConnectionId (cleared whenever
         /// agent_connected() establishes a new connection so latest_of(..., false) never serves
         /// stale values across mid-run disconnects/reconnects, while latest_of(..., true) can read
-        /// the final sample after participants exit at simulation end).
+        /// the final sample of peers that were connected when mark_run_ending() ran).
         bool has_live_sample = false;
+        /// True if the peer was connected when mark_run_ending() first ran and did not later end
+        /// via a fault disconnect (agent_ended(..., clean=false)). Reset on agent_connected().
+        bool connected_at_run_end = false;
         std::shared_ptr<const MappedSchema> mapped; ///< of its incarnation; nullptr: no variable map
         /// Of its incarnation, one per variable: what the schema declares until the agent says
         /// otherwise (agent_availability()).
@@ -592,6 +605,7 @@ private:
     mutable std::condition_variable values_changed_;
     std::uint64_t next_seq_;
     ConnectionId next_connection_ = 1;
+    bool run_ending_ = false;
     std::map<std::string, PeerEntry, std::less<>> peers_;
     std::map<ConnectionId, Connection> connections_;
     std::map<std::uint64_t, Operation> operations_;

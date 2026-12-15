@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -375,6 +376,13 @@ public:
     /// Pass an empty function to clear. Thread safe.
     void set_gate_observer(std::function<void()> observer);
 
+    /// Sets a hook invoked before SIL Kit Stop/Abort is delivered to participants (stop_at reached,
+    /// stop(), runtime().request_stop(), abort(), or lifecycle leaving Running). May be called
+    /// more than once during shutdown (including from ~SimulationController()); the hook must be
+    /// idempotent, short, must not call back into this controller, and must not throw. Clear with
+    /// an empty function before destroying any object captured by reference. Thread safe.
+    void set_before_stop(std::function<void()> hook);
+
 private:
     struct Gate;
     struct Window;
@@ -390,6 +398,7 @@ private:
     void run_gate();
     /// The pacing numbers stop here (a stop was requested, or the lifecycle left Running).
     void end_gate() noexcept;
+    void notify_before_stop() noexcept;
 
     SimulationControllerOptions options_;
     /// Only with time_control. Before runtime_, so that it outlives it: the runtime's handlers
@@ -397,6 +406,9 @@ private:
     std::unique_ptr<Gate> gate_;
     /// Only with set_start_window(). Before runtime_ as well: the runtime's handler uses it.
     std::unique_ptr<Window> window_;
+    /// Before runtime_, so the stop observer can invoke it throughout runtime_'s lifetime.
+    std::mutex before_stop_mutex_;
+    std::function<void()> before_stop_;
     std::unique_ptr<ParticipantRuntime> runtime_;
     SilKit::Experimental::Services::Orchestration::ISystemController* system_controller_ = nullptr;
     std::atomic<std::int64_t> wall_start_ns_{-1};

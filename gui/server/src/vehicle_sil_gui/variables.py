@@ -175,7 +175,6 @@ class Variables:
         self._settle_key: tuple[int, int] | None = None  # (now_ns, time_epoch) scope for settle quarantine
         self._unsettled_attempts: dict[str, int] = {}
         self._quarantined_peers: set[str] = set()
-        self._pre_end_connected: dict[str, bool] | None = None
         self._per_call: int | None = None  # at most this many peers in one call (None: any): more did not fit
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
         self._live_sample_gen = 0
@@ -638,7 +637,6 @@ class Variables:
                 merged,
                 self.peers,
                 expected_peer_names=list(self.peers),
-                pre_end_connected=self._pre_end_connected,
             )
         except SnapshotProjectionError:
             return False
@@ -694,11 +692,6 @@ class Variables:
                     and not self._too_large
                     and self._can_freeze_final_snapshot(merged)
                 ):
-                    if self._pre_end_connected is None:
-                        self._pre_end_connected = {
-                            name: merged.peer_connected.get(name, peer.connected)
-                            for name, peer in self.peers.items()
-                        }
                     self._final_snapshot = merged
                     froze_final = True
                 # A standstill that was called over while this was read (a command, news of the time) is not
@@ -1071,8 +1064,6 @@ class Variables:
             elif (time.time_epoch, time.now_ns) > (sk_epoch, sk_ns):
                 self._clear_settle_quarantine()
         if time.ended:
-            if self._pre_end_connected is None:
-                self._pre_end_connected = {name: peer.connected for name, peer in self.peers.items()}
             self.read_last()
         elif time.paused and self.state == READY and not self._closed and self._on_wake is not None:
             self._on_wake()
@@ -1259,8 +1250,6 @@ class Variables:
         self._connection_gen += 1
         self._since_lost = set()
         ending = (self.time is not None and self.time.ended) or self._ending()
-        if ending and self._pre_end_connected is None:
-            self._pre_end_connected = {name: peer.connected for name, peer in self.peers.items()}
         for peer in self.peers.values():
             peer.connected = False
         if ending:
@@ -1378,8 +1367,6 @@ class Variables:
         if self.state == OFF:
             return
         before = self.summary()
-        if self._pre_end_connected is None:
-            self._pre_end_connected = {name: peer.connected for name, peer in self.peers.items()}
         for peer in self.peers.values():
             peer.connected = False
         if self.was_ready:
@@ -1545,7 +1532,6 @@ class Variables:
             watch_time=self.time,
             ended_sim_ms=ended_sim_ms,
             reason=self.reason,
-            pre_end_connected=self._pre_end_connected,
             snapshot=effective_snapshot,
         )
 

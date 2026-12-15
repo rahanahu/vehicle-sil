@@ -208,7 +208,7 @@ struct HubTransport::State
 
     /// Ends the link: no more sends, out of the directory, and the hub settles what is open.
     /// Not with `mutex` held.
-    void end(const std::shared_ptr<Link>& link, const std::string& reason)
+    void end(const std::shared_ptr<Link>& link, const std::string& reason, bool clean = true)
     {
         link->close();
         {
@@ -227,7 +227,7 @@ struct HubTransport::State
         }
         discard_partial_availability(*link);
         changed.notify_all();
-        hub->agent_ended(link->connection, reason);
+        hub->agent_ended(link->connection, reason, clean);
     }
 
     /// Tells the agent `session` that its last word has arrived: its transport waits for this
@@ -608,7 +608,7 @@ struct HubTransport::State
         }
         if (link)
         {
-            end(link, "the participant failed or its connection was lost (lifecycle state Error)");
+            end(link, "the participant failed or its connection was lost (lifecycle state Error)", /*clean=*/false);
         }
         changed.notify_all();
     }
