@@ -475,7 +475,7 @@ describe('PR2 regressions', () => {
       expect(stopSends).toBe(0);
 
       front.close();
-      await expect(stop).rejects.toMatchObject({ code: 'closed' });
+      await expect(stop).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
 
       http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await Promise.resolve();
