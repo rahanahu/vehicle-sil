@@ -1,6 +1,6 @@
 import { connect } from './front';
 import { ActionError } from './front-types';
-import { HttpError, fetchTransport } from './http';
+import { HttpError, HttpTransport, fetchTransport } from './http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
   defaultRuntime,
@@ -1218,56 +1218,184 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       }
     });
 
-    it('start() sync close() inside low.run.starting, front.status, and front.controls subscribers leaks 0 sends and rejects closed/refused', async () => {
-      // 1. Sync close inside low.run.starting subscriber
-      const rig1 = await open();
-      const unsub1 = rig1.front.low.run.starting.subscribe((starting) => {
-        if (starting) rig1.front.close();
-      });
-      await expect(rig1.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
-        code: 'closed',
-        outcome: 'refused',
-      });
-      unsub1();
-      rig1.http.expectNone('api/run');
+    it('start() sync close() inside low.run.starting, front.status, and front.controls subscribers leaks 0 sends, rejects closed/refused, and emits 0 unhandled rejections', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      const nodeProc = (
+        globalThis as {
+          process?: {
+            on?: (ev: string, fn: (reason: unknown) => void) => void;
+            off?: (ev: string, fn: (reason: unknown) => void) => void;
+          };
+        }
+      ).process;
+      nodeProc?.on?.('unhandledRejection', onUnhandled);
+      try {
+        // 1. Sync close inside low.run.starting subscriber
+        const rig1 = await open();
+        const unsub1 = rig1.front.low.run.starting.subscribe((starting) => {
+          if (starting) rig1.front.close();
+        });
+        await expect(rig1.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+          code: 'closed',
+          outcome: 'refused',
+        });
+        unsub1();
+        expect(rig1.front.low.run.starting.get()).toBe(false);
+        rig1.http.expectNone('api/run');
 
-      // 2. Sync close inside front.status subscriber (triggered by problem === null / busy change)
-      const rig2 = await open();
-      const badIntent = { scenaro: 'x' } as unknown as Parameters<typeof rig2.front.run.start>[0];
-      await expect(rig2.front.run.start(badIntent, { file: 'sim.yaml' })).rejects.toThrow();
-      expect(rig2.front.status.get().problem).not.toBeNull();
-      const unsub2 = rig2.front.status.subscribe((status) => {
-        if (status.problem === null) rig2.front.close();
-      });
-      await expect(rig2.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
-        code: 'closed',
-        outcome: 'refused',
-      });
-      unsub2();
-      rig2.http.expectNone('api/run');
+        // 2. Sync close inside front.status subscriber (triggered by problem === null / busy change)
+        const rig2 = await open();
+        const badIntent = { scenaro: 'x' } as unknown as Parameters<typeof rig2.front.run.start>[0];
+        await expect(rig2.front.run.start(badIntent, { file: 'sim.yaml' })).rejects.toThrow();
+        expect(rig2.front.status.get().problem).not.toBeNull();
+        const unsub2 = rig2.front.status.subscribe((status) => {
+          if (status.problem === null) rig2.front.close();
+        });
+        await expect(rig2.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+          code: 'closed',
+          outcome: 'refused',
+        });
+        unsub2();
+        expect(rig2.front.low.run.starting.get()).toBe(false);
+        rig2.http.expectNone('api/run');
 
-      // 3. Sync close inside front.controls subscriber (triggered by busy('start'))
-      const rig3 = await open();
-      const unsub3 = rig3.front.controls.subscribe((controls) => {
-        if (controls.start.reason?.code === 'busy') rig3.front.close();
-      });
-      await expect(rig3.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
-        code: 'closed',
-        outcome: 'refused',
-      });
-      unsub3();
-      rig3.http.expectNone('api/run');
+        // 3. Sync close inside front.controls subscriber (triggered by busy('start'))
+        const rig3 = await open();
+        const unsub3 = rig3.front.controls.subscribe((controls) => {
+          if (controls.start.reason?.code === 'busy') rig3.front.close();
+        });
+        await expect(rig3.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+          code: 'closed',
+          outcome: 'refused',
+        });
+        unsub3();
+        expect(rig3.front.low.run.starting.get()).toBe(false);
+        rig3.http.expectNone('api/run');
+
+        // 4. Re-entrant start() inside front.controls subscriber rejects 'busy' with only 1 send
+        const rig4 = await open();
+        let reentrant: Promise<unknown> | null = null;
+        const unsub4 = rig4.front.controls.subscribe((controls) => {
+          if (controls.start.reason?.code === 'busy' && reentrant === null) {
+            reentrant = rig4.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+          }
+        });
+        const outer = rig4.front.run.start({}, { file: 'sim.yaml' });
+        unsub4();
+        expect(reentrant).not.toBeNull();
+        expect(await reentrant).toMatchObject({ code: 'busy', outcome: 'refused' });
+        rig4.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+        rig4.http.expectNone('api/run');
+        await outer;
+
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(unhandled).toEqual([]);
+      } finally {
+        nodeProc?.off?.('unhandledRejection', onUnhandled);
+      }
     });
 
-    it('start() settles immediately as closed/unknown on front.close() after handoff to an unresponsive transport', async () => {
-      const fake = new FakeWebSockets();
+    it('B1.4a: idle sync front.run.stop() inside front.controls subscriber during start() queues stop for the new run', async () => {
+      const rig = await open();
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
+
+      let syncStop: Promise<void> | null = null;
+      const unsub = rig.front.controls.subscribe((controls) => {
+        if (controls.stop.ok && controls.start.reason?.code === 'busy' && syncStop === null) {
+          syncStop = rig.front.run.stop();
+        }
+      });
+
+      const start = rig.front.run.start({}, { file: 'sim.yaml' });
+      unsub();
+      expect(syncStop).not.toBeNull();
+      rig.http.expectNone('api/stop-session');
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await start;
+      await rig.turn();
+
+      const stopReq = rig.http.expectOne('api/stop-session');
+      expect(stopReq.request.body).toEqual({ force: false, instance: 'x', run_id: '1' });
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await syncStop;
+    });
+
+    it('B1.4b: after ended run 1, sync front.run.stop() inside front.controls subscriber during start() sends 0 early stops for run 1 and stops new run 2 after Ack', async () => {
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          session: endedSummary(true, 'done', 'stopped'),
+          allowed: serverAllowed(2, startOk, notRunning),
+        }),
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+
+      let syncStop: Promise<void> | null = null;
+      const unsub = rig.front.controls.subscribe((controls) => {
+        if (controls.stop.ok && controls.start.reason?.code === 'busy' && syncStop === null) {
+          syncStop = rig.front.run.stop();
+        }
+      });
+
+      const start = rig.front.run.start({}, { file: 'sim.yaml' });
+      unsub();
+      expect(syncStop).not.toBeNull();
+      // Must NOT send an early stop for ended run '1' before api/run Ack.
+      rig.http.expectNone('api/stop-session');
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
+      await start;
+      await rig.turn();
+
+      const stopReq = rig.http.expectOne('api/stop-session');
+      expect(stopReq.request.body).toEqual({ force: false, instance: 'x', run_id: '2' });
+      stopReq.flush({ instance: 'x', run_id: '2' });
+      await syncStop;
+    });
+
+    it('B1.4c: while run 1 is stopping, sync front.run.forceStop(run 1) inside front.controls subscriber during start() rejects starting/refused with 0 early stops', async () => {
+      const rig = await running();
+      await rig.deliver({ type: 'session', session: summary({ stop: 'requested' }) });
+
+      let syncForceStop: Promise<unknown> | null = null;
+      const unsub = rig.front.controls.subscribe((controls) => {
+        if (controls.start.reason?.code === 'busy' && syncForceStop === null) {
+          syncForceStop = rig.front.run
+            .forceStop({ run_id: '1', instance: 'x' })
+            .catch((e: unknown) => e);
+        }
+      });
+
+      const start = rig.front.run.start({}, { file: 'sim.yaml' });
+      unsub();
+      expect(syncForceStop).not.toBeNull();
+      expect(await syncForceStop).toMatchObject({ code: 'starting', outcome: 'refused' });
+      rig.http.expectNone('api/stop-session');
+
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
+      await start;
+    });
+
+    it('B1.3/B1.3c: start() and stop() settle immediately as closed/unknown on front.close() after handoff to unresponsive transports, reset low.run state, and ignore late errors', async () => {
+      // Case 1: unresponsive api/run transport
+      const fake1 = new FakeWebSockets();
       let startSignal: AbortSignal | undefined;
+      let startDone: Parameters<HttpTransport>[1] | undefined;
       let startSent = 0;
-      const front = await (async () => {
+      const front1 = await (async () => {
         const p = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 't',
-          socket: fake.factory,
+          socket: fake1.factory,
           http: (req, done) => {
             if (req.path === 'api/app') {
               done({ ok: true, body: harness.app() });
@@ -1276,24 +1404,84 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             if (req.path === 'api/run') {
               startSent += 1;
               startSignal = req.signal;
-              // Unresponsive transport: intentionally never invokes done(), even after signal abort.
+              startDone = done;
+              // Unresponsive transport: intentionally ignores req.signal abort.
               return;
             }
             done({ ok: false, error: new HttpError(404, 'Not Found', null) });
           },
         });
-        fake.last().open();
-        fake.last().send(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }));
+        fake1.last().open();
+        fake1.last().send(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }));
         return p;
       })();
 
-      const starting = front.run.start({}, { file: 'sim.yaml' });
+      const starting = front1.run.start({}, { file: 'sim.yaml' });
       expect(startSent).toBe(1);
       expect(startSignal?.aborted).toBe(false);
+      expect(front1.low.run.starting.get()).toBe(true);
 
-      front.close();
+      front1.close();
       expect(startSignal?.aborted).toBe(true);
       await expect(starting).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
+      expect(front1.low.run.starting.get()).toBe(false);
+      expect(front1.low.run.error.get()).toBeNull();
+
+      // Late transport error callback after close MUST NOT mutate low.run.error.
+      startDone?.({ ok: false, error: new HttpError(500, 'late error', null) });
+      expect(front1.low.run.error.get()).toBeNull();
+      expect(front1.low.run.starting.get()).toBe(false);
+
+      // Case 2: unresponsive api/stop-session transport
+      const fake2 = new FakeWebSockets();
+      let stopSignal: AbortSignal | undefined;
+      let stopDone: Parameters<HttpTransport>[1] | undefined;
+      let stopSent = 0;
+      const front2 = await connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 't',
+        socket: fake2.factory,
+        http: (req, done) => {
+          if (req.path === 'api/app') {
+            done({ ok: true, body: harness.app() });
+            return;
+          }
+          if (req.path === 'api/stop-session') {
+            stopSent += 1;
+            stopSignal = req.signal;
+            stopDone = done;
+            // Unresponsive transport: intentionally ignores req.signal abort.
+            return;
+          }
+          done({ ok: false, error: new HttpError(404, 'Not Found', null) });
+        },
+      });
+      fake2.last().open();
+      fake2.last().send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({}),
+          allowed: serverAllowed(1, startOk, ok),
+        }),
+      );
+      fake2.last().send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+      await vi.advanceTimersByTimeAsync(100);
+
+      const stopping = front2.run.stop();
+      expect(stopSent).toBe(1);
+      expect(stopSignal?.aborted).toBe(false);
+      expect(front2.low.run.stopping.get()).toBe('stop');
+
+      front2.close();
+      expect(stopSignal?.aborted).toBe(true);
+      await expect(stopping).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
+      expect(front2.low.run.stopping.get()).toBeNull();
+      expect(front2.low.run.error.get()).toBeNull();
+
+      // Late transport error callback after close MUST NOT mutate low.run.error.
+      stopDone?.({ ok: false, error: new HttpError(500, 'late stop error', null) });
+      expect(front2.low.run.error.get()).toBeNull();
+      expect(front2.low.run.stopping.get()).toBeNull();
     });
   });
 });

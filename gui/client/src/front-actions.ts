@@ -383,6 +383,7 @@ export class FrontActions {
   private readonly stopConfirmedForValue: Writable<string | null>;
   private readonly activeTimeOps = new Set<ActiveTimeOp>();
   private activeStart: { cancel: () => void } | null = null;
+  private pendingStartNotify: (() => void) | null = null;
   private readonly inFlight = new Map<
     'stop' | 'force_stop',
     { key: object | string; promise: Promise<void>; cancel: () => void }
@@ -414,6 +415,12 @@ export class FrontActions {
       src.low.session.onMessages((batch) => this.onMessages(batch)),
       src.low.session.session.subscribe(() => {
         this.startedRunIdValue.set(null);
+      }),
+      src.low.run.starting.subscribe((starting) => {
+        if (!starting || !this.pendingStartNotify) return;
+        const notify = this.pendingStartNotify;
+        this.pendingStartNotify = null;
+        notify();
       }),
     );
   }
@@ -448,18 +455,6 @@ export class FrontActions {
     if (own) return this.fail(own);
     const startSwitchSeq = this.currentRunSwitchSeq();
     this.startEpoch += 1;
-    // Set busy and clear prior failure BEFORE dispatching low.run.start so any synchronous close()
-    // or re-entrant start() inside status/controls subscribers cannot leak a physical send.
-    this.setBusy('start', true);
-    if (!this.disposed) this.failureValue.set(null);
-    if (!this.disposed) this.stopConfirmedForValue.set(null);
-    // Final synchronous pre-send re-check right before physical start dispatch.
-    if (this.disposed) {
-      this.setBusy('start', false);
-      return Promise.reject(
-        new ActionError('closed', 'the client was closed before start was sent', 'refused'),
-      );
-    }
     let resolveStart!: () => void;
     let rejectStart!: (reason: unknown) => void;
     const promise = new Promise<void>((resolve, reject) => {
@@ -490,6 +485,21 @@ export class FrontActions {
       },
     };
     this.activeStart = entry;
+    const priorFailure = this.failureValue.get();
+    const priorStopConfirmed = this.stopConfirmedForValue.get();
+    // Notify Front busy/status/controls subscribers AFTER RunControl reserves startOperation,
+    // startSwitchSeq, and startSending (hasUnobservedStart() === true) and BEFORE physical send:
+    // sync stop()/forceStop() in subscribers bind to the new start while sync close() sends 0 HTTP.
+    this.pendingStartNotify = () => {
+      if (this.disposed || finished) return;
+      this.setBusy('start', true);
+      if (!this.disposed && !finished && this.failureValue.get() === priorFailure) {
+        this.failureValue.set(null);
+      }
+      if (!this.disposed && !finished && this.stopConfirmedForValue.get() === priorStopConfirmed) {
+        this.stopConfirmedForValue.set(null);
+      }
+    };
     const start = this.src.startRun
       ? this.src.startRun(
           request,
@@ -499,6 +509,7 @@ export class FrontActions {
           },
         )
       : this.src.low.run.start(request);
+    this.pendingStartNotify = null;
     start.then(
       (started) => {
         if (finished) return;
@@ -862,7 +873,7 @@ export class FrontActions {
       const why = this.src.controls().start.reason;
       return new ActionError(link, why?.message ?? link, 'refused');
     }
-    return this.busyValue.get().has('start')
+    return this.activeStart !== null || this.busyValue.get().has('start')
       ? new ActionError(
           'busy',
           'the previous start has not been answered yet: wait for it',
@@ -2116,6 +2127,7 @@ export class FrontActions {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.pendingStartNotify = null;
     const activeStart = this.activeStart;
     this.activeStart = null;
     activeStart?.cancel();

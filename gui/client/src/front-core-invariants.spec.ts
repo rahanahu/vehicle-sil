@@ -752,6 +752,75 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       await expect(pause).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
     });
 
+    it('pre-send spy: sync stop() + sync close() inside front.controls subscriber during start() leaks 0 sends, settles both as closed/refused, and resets low.run state', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      const nodeProc = (
+        globalThis as {
+          process?: {
+            on?: (ev: string, fn: (reason: unknown) => void) => void;
+            off?: (ev: string, fn: (reason: unknown) => void) => void;
+          };
+        }
+      ).process;
+      nodeProc?.on?.('unhandledRejection', onUnhandled);
+      try {
+        const fake = new FakeWebSockets();
+        const http = new FakeHttp();
+        let runSends = 0;
+        let stopSends = 0;
+        const spiedTransport: HttpTransport = (req, done) => {
+          if (req.path === 'api/run') runSends += 1;
+          if (req.path === 'api/stop-session') stopSends += 1;
+          http.transport(req, done);
+        };
+        const connectP = connect({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          http: spiedTransport,
+          socket: fake.factory,
+          answerTimeoutMs: ANSWER_MS,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        http.expectOne('api/app').flush(app());
+        const front = await connectP;
+        const socket = fake.last();
+        socket.open();
+        socket.send(helloMsg({ stream_seq: 1, allowed: serverAllowed(1, startOk, notRunning) }));
+        socket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+        let syncStop: Promise<void> | null = null;
+        const unsub = front.controls.subscribe((controls) => {
+          if (controls.stop.ok && controls.start.reason?.code === 'busy' && syncStop === null) {
+            syncStop = front.run.stop();
+            front.close();
+          }
+        });
+
+        const startP = front.run.start({}, { file: 'sim.yaml' });
+        unsub();
+        expect(syncStop).not.toBeNull();
+        await expect(startP).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+        await expect(syncStop).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+        expect(runSends).toBe(0);
+        expect(stopSends).toBe(0);
+        expect(front.low.run.starting.get()).toBe(false);
+        expect(front.low.run.stopping.get()).toBeNull();
+        expect(front.low.run.stopWhileStarting.get()).toBe(false);
+
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(unhandled).toEqual([]);
+      } finally {
+        nodeProc?.off?.('unhandledRejection', onUnhandled);
+      }
+    });
+
     it('enforces §6 ActionError outcome precedence (mutated: true > 4xx/503 > 5xx) and preserves detail & operation', async () => {
       const err409Mutated = actionError(
         HttpError.from(409, 'Conflict', {
