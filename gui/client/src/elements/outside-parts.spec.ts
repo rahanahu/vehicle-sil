@@ -1,5 +1,9 @@
-import { ActionError } from '../index';
+import { ActionError, createFront } from '../index';
 import type { CheckResult, ConnectEntry, Finding, Outside } from '../index';
+import { FakeHttp } from '../testing/fake-http';
+import { FakeWebSockets } from '../testing/fake-web-socket';
+import { helloMsg } from '../testing/front-harness';
+import { buildProtocolExample } from '../testing/protocol-fixtures';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { pageIntent } from './index';
@@ -631,6 +635,128 @@ describe('<vsil-connect>', () => {
     expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
     expect(session1.intent.get().connect).toEqual({ CAN_FIXED: 'eth1' });
   });
+
+  for (const early of [false, true]) {
+    it(
+      'never carries the old bridge into a synchronous Start from an IntentStore observer registered ' +
+        (early ? 'before' : 'after') +
+        ' the elements, while keeping explicit-file, other-network, sibling-session, and post-switch selections',
+      async () => {
+        const example = (name: string) =>
+          (buildProtocolExample(name) as { response: Record<string, unknown> }).response;
+        const fileA = 'connect.yaml';
+        const fileB = 'simulation.yaml';
+        const http = new FakeHttp();
+        const sockets = new FakeWebSockets();
+        const front = createFront({
+          baseUrl: 'http://test.invalid/',
+          token: 'tok',
+          http: http.transport,
+          socket: sockets.factory,
+          batchMs: 0,
+        });
+        const siblingFront = fakeFront();
+        const cleanups: (() => void)[] = [() => front.close()];
+        try {
+          const session = document.createElement('vsil-session');
+          session.client = front;
+          const config = document.createElement('vsil-config-select');
+          const run = document.createElement('vsil-run-controls');
+          const bridge = document.createElement('vsil-connect');
+          bridge.network = 'ETH_EXT';
+          const fixedBridge = document.createElement('vsil-connect');
+          fixedBridge.network = 'CAN_FIXED';
+          fixedBridge.file = 'fixed.yaml';
+          session.append(config, run, bridge, fixedBridge);
+
+          const siblingSession = document.createElement('vsil-session');
+          siblingSession.client = siblingFront;
+          const siblingBridge = document.createElement('vsil-connect');
+          siblingBridge.network = 'ETH_EXT';
+          siblingSession.append(siblingBridge);
+
+          let fired = false;
+          const arm = () => {
+            const off = session.intent.subscribe(() => {
+              if (fired || session.intent.getFile() !== fileB) return;
+              fired = true;
+              run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+            });
+            cleanups.push(off);
+          };
+          if (early) arm();
+
+          document.body.append(session, siblingSession);
+          await settle();
+          http.expectOne('api/app').flush({ ...example('app'), initial_file: fileA });
+          const ws = sockets.last();
+          ws.open();
+          ws.send({ ...helloMsg(), stream_seq: 1 });
+          ws.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+          await settle();
+          http.expectOne('api/configs').flush(example('configs'));
+          await settle();
+          expect(config.querySelector('select')!.value).toBe(fileA);
+
+          // Select ETH_EXT=fake0 on file A, plus explicit-file CAN_FIXED, unmanaged OTHER_NET, and sibling session.
+          const ethSel = bridge.querySelector('select')!;
+          ethSel.dispatchEvent(new Event('pointerdown'));
+          await settle();
+          http.expectOne('api/connections').flush(example('connections'));
+          await settle();
+          choose(ethSel, 'fake0');
+          session.intent.update({
+            connect: { ...session.intent.get().connect, CAN_FIXED: 'can0', OTHER_NET: 'can1' },
+          });
+          siblingSession.intent.update({ connect: { ETH_EXT: 'sib0' } });
+          expect(session.intent.get().connect).toEqual({
+            ETH_EXT: 'fake0',
+            CAN_FIXED: 'can0',
+            OTHER_NET: 'can1',
+          });
+
+          if (!early) arm();
+          choose(config.querySelector('select')!, fileB);
+          const firstReq = http.expectOne('api/run');
+          const body = firstReq.request.body as {
+            file: string;
+            connect?: Record<string, string>;
+          };
+          expect(session.intent.get().connect).toEqual({ CAN_FIXED: 'can0', OTHER_NET: 'can1' });
+          expect(siblingSession.intent.get().connect).toEqual({ ETH_EXT: 'sib0' });
+          expect(body.file).toBe(fileB);
+          expect(body.connect).toEqual({ CAN_FIXED: 'can0', OTHER_NET: 'can1' });
+          firstReq.flush({ run_id: '1' });
+          await settle();
+
+          // Explicit selection written AFTER switching back to file A inside an early observer is preserved.
+          let armedPostSwitch = false;
+          const offPost = session.intent.subscribe(() => {
+            if (armedPostSwitch || session.intent.getFile() !== fileA) return;
+            armedPostSwitch = true;
+            session.intent.update({
+              connect: { ...session.intent.get().connect, ETH_EXT: 'freshA0' },
+            });
+            run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+          });
+          cleanups.push(offPost);
+          choose(config.querySelector('select')!, fileA);
+          const secondBody = http.expectOne('api/run').request.body as {
+            file: string;
+            connect?: Record<string, string>;
+          };
+          expect(secondBody.file).toBe(fileA);
+          expect(secondBody.connect).toEqual({
+            CAN_FIXED: 'can0',
+            OTHER_NET: 'can1',
+            ETH_EXT: 'freshA0',
+          });
+        } finally {
+          for (const fn of cleanups.splice(0)) fn();
+        }
+      },
+    );
+  }
 });
 
 const outside = (fields: Partial<Outside> = {}): Outside => ({

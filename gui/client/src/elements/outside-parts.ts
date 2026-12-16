@@ -11,6 +11,8 @@ import type {
   Intent,
   Outside,
 } from '../index';
+import { registerFileInvalidator } from './page-intent';
+import type { IntentPatch } from './page-intent';
 import { Part, h, setData } from './part';
 
 let ids = 0;
@@ -139,12 +141,13 @@ export class VsilConnectElement extends Part {
     const sayNotes = () => say(notes, reverted === null ? listNotes : [...listNotes, reverted]);
 
     /** Writes the choice into the active intent store (`none`: the network is left out of `connect`). */
-    const write = (value: string) => {
+    const writeWith = (value: string, apply: (patch: IntentPatch) => void) => {
       const connect = { ...intentStore.get().connect };
       if (value === 'none') delete connect[network];
       else connect[network] = value;
-      intentStore.update({ connect: Object.keys(connect).length > 0 ? connect : undefined });
+      apply({ connect: Object.keys(connect).length > 0 ? connect : undefined });
     };
+    const write = (value: string) => writeWith(value, (patch) => intentStore.update(patch));
 
     /** The option of a choice that the list does not have, shown as written (the page put it into the intent). */
     let written: HTMLOptionElement | null = null;
@@ -285,7 +288,11 @@ export class VsilConnectElement extends Part {
     let lastChosen: string = chosen();
 
     /** Invalidates file-scoped connection options, notes, checks, and (when switching from a known file) stale choice. */
-    const resetForFileChange = (nextFile: string | undefined, prevFile: string | undefined) => {
+    const resetForFileChange = (
+      nextFile: string | undefined,
+      prevFile: string | undefined,
+      applyWrite: (value: string) => void = write,
+    ) => {
       const prevChosen = lastChosen;
       lastFile = nextFile;
       listSeq++;
@@ -308,11 +315,22 @@ export class VsilConnectElement extends Part {
       const currentChosen = chosen();
       if (prevFile !== undefined && currentChosen !== 'none' && currentChosen === prevChosen) {
         lastChosen = 'none';
-        write('none');
+        applyWrite('none');
       } else {
         lastChosen = currentChosen;
       }
     };
+
+    this.own(
+      registerFileInvalidator(intentStore, (silentUpdate) => {
+        if (!alive()) return;
+        const nextFile = file();
+        if (nextFile === lastFile) return;
+        const prevFile = lastFile;
+        resetForFileChange(nextFile, prevFile, (value) => writeWith(value, silentUpdate));
+        show();
+      }),
+    );
 
     /** The page intent or effective file changed: reset on file switch, else check after settling while chosen. */
     const changed = () => {

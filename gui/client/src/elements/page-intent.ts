@@ -25,6 +25,32 @@ interface ListenerEntry {
   active: boolean;
 }
 
+type FileInvalidator = (silentUpdate: (patch: IntentPatch) => void) => void;
+
+interface IntentStoreInternals {
+  readonly getFileEpoch: () => number;
+  readonly registerFileInvalidator: (hook: FileInvalidator) => () => void;
+}
+
+const internalsByStore = new WeakMap<IntentStore, IntentStoreInternals>();
+
+/**
+ * @internal Returns a monotonic counter incremented on `setFile()` transitions and `reset()` (not `update()`).
+ * Used by `<vsil-config-select>` to invalidate superseded pending values when an explicit `setFile`/`reset` arrives.
+ */
+export function intentFileEpoch(store: IntentStore): number {
+  return internalsByStore.get(store)?.getFileEpoch() ?? 0;
+}
+
+/**
+ * @internal Registers a synchronous pre-notification file-change invalidator on `store`.
+ * Runs inside `setFile()` after `file` changes and before public `subscribe()` observers are notified,
+ * so public observers never see a new `file` paired with stale file-scoped choices.
+ */
+export function registerFileInvalidator(store: IntentStore, hook: FileInvalidator): () => void {
+  return internalsByStore.get(store)?.registerFileInvalidator(hook) ?? (() => undefined);
+}
+
 function sanitize(raw: IntentPatch): Intent {
   const next: Record<string, unknown> = { ...raw };
   for (const key of Object.keys(next))
@@ -40,7 +66,13 @@ function createIntentStore(): IntentStore {
   let intent: Intent = {};
   let file: string | null = null;
   let version = 0;
+  let fileEpoch = 0;
   const entries = new Set<ListenerEntry>();
+  const fileInvalidators = new Set<FileInvalidator>();
+
+  const silentUpdate = (patch: IntentPatch): void => {
+    intent = sanitize({ ...intent, ...patch });
+  };
 
   const notify = (): void => {
     const currentVersion = ++version;
@@ -52,13 +84,18 @@ function createIntentStore(): IntentStore {
     }
   };
 
-  return {
+  const store: IntentStore = {
     get: (): Intent => intent,
     getFile: (): string | null => file,
     setFile(nextFile: string | null): void {
       const normalized = normalizeFile(nextFile);
+      fileEpoch++;
       if (normalized === file) return;
       file = normalized;
+      for (const hook of [...fileInvalidators]) {
+        if (!fileInvalidators.has(hook)) continue;
+        hook(silentUpdate);
+      }
       notify();
     },
     subscribe(listener: Listener, options?: SubscribeOptions): () => void {
@@ -97,9 +134,22 @@ function createIntentStore(): IntentStore {
     reset(next: Intent = {}): void {
       intent = sanitize(next);
       file = null;
+      fileEpoch++;
       notify();
     },
   };
+
+  internalsByStore.set(store, {
+    getFileEpoch: () => fileEpoch,
+    registerFileInvalidator(hook: FileInvalidator): () => void {
+      fileInvalidators.add(hook);
+      return () => {
+        fileInvalidators.delete(hook);
+      };
+    },
+  });
+
+  return store;
 }
 
 /** Default page-level `IntentStore` used by `<vsil-*>` elements outside any `<vsil-session>`. */
