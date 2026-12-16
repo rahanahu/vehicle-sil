@@ -101,6 +101,9 @@ describe('EcuVariables', () => {
     const error = await write;
     expect(error).toBeInstanceOf(WriteError);
     expect(error).toMatchObject({ kind: 'refused', code: 'not-writable' });
+    for (const req of http.match('api/configs')) {
+      req.flush({ root: '/root', files: [], truncated: false });
+    }
     http.verify();
   });
 
@@ -152,11 +155,45 @@ describe('EcuVariables', () => {
     expect(variables.isShowingOtherConfig()).toBe(false);
     expect(variables.catalogPeers().map((p) => p.name)).toEqual(['Engine', 'Dashboard']);
 
-    runCommands.setLaunchDraft({
-      file: 'other.yaml',
-      intent: {},
-      pageBlocked: false,
+    for (const req of http.match('api/configs')) {
+      req.flush({
+        root: '/root',
+        files: [
+          { path: 'forever.yaml', simulation: true, modified: '', size: 10 },
+          { path: 'other.yaml', simulation: true, modified: '', size: 10 },
+        ],
+        truncated: false,
+      });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+      if (!req.cancelled) {
+        req.flush({
+          file: 'other.yaml',
+          directory: 'scenarios',
+          found: true,
+          scenarios: [],
+          truncated: false,
+        });
+      }
+    }
+    runCommands.draft.setFile('other.yaml');
+    await vi.advanceTimersByTimeAsync(0);
+    for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+      if (!req.cancelled) {
+        req.flush({
+          file: 'other.yaml',
+          directory: 'scenarios',
+          found: true,
+          scenarios: [],
+          truncated: false,
+        });
+      }
+    }
+    const checked = runCommands.draft.check();
+    http.expectOne('api/check').flush({
       check: {
+        vehicle_sil_check: 2,
         result: 'passed',
         file: 'other.yaml',
         errors: 0,
@@ -193,8 +230,9 @@ describe('EcuVariables', () => {
             ],
           },
         ],
-      } as never,
+      },
     });
+    await checked;
 
     expect(variables.isShowingOtherConfig()).toBe(true);
     expect(variables.activeConfigFile()).toBe('other.yaml');

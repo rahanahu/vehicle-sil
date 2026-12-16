@@ -1,13 +1,15 @@
 import {
   CaseOption,
-  CheckResult,
   ConnectionState,
+  LaunchDraftSnapshot,
+  Reason,
   RuntimeStatus,
   SessionView,
   checkSelectionGuidance,
   errorMessage,
   isRunActive,
 } from '@vehicle-sil/gui-client';
+import { formatDraftRefusal } from '../core/session/run-commands';
 import { STDERR_CODE } from './launcher-stderr';
 
 /** 画面に出すサーバーの知らせの種類（code）の数。 */
@@ -111,65 +113,51 @@ export function runtimeNoteText(rt: RuntimeStatus | null): string | null {
   return null;
 }
 
-export interface BlockedByInput {
-  selected: string | null;
-  speedInvalid: boolean;
-  pauseAfterScenario: boolean;
-  stopAtInvalid: boolean;
-  chosenScenario: string | null;
-  recordAfterFailInvalid: boolean;
-  paramInvalid: boolean;
-  scenarioChoice: string | null;
-  scenariosError: unknown;
-  scenariosHasValue: boolean;
-  scenariosIsLoading: boolean;
-  checkIsLoading: boolean;
-  checkError: unknown;
-  shownCheck: CheckResult | null;
+/** 保留中の照合理由（`check.status === 'deferred'`）の日本語表示。 */
+export function deferredCheckText(reason: Reason): string {
+  switch (reason.code) {
+    case 'check-deferred-while-running':
+      return $localize`:@@checkDeferredWhileRunning:実行中のため照合を保留しています。実行終了後に最新の条件で自動照合します。`;
+    case 'offline':
+    case 'connecting':
+      return $localize`:@@checkDeferredOffline:サーバーに接続すると自動で照合します。`;
+    default:
+      return reason.message;
+  }
 }
 
-/** 始められない理由（なければ空）。ランチャーやサーバーが断る理由は、帯が正面の口の `controls.start` から出す。 */
-export function blockedByReasons(input: BlockedByInput): string[] {
-  if (input.selected === null) return [$localize`構成ファイルを選んでください。`];
-  if (input.speedInvalid) {
-    return [$localize`速度の倍率が範囲の外です。`];
+/**
+ * `LaunchDraftSnapshot` の判定結果（`startRefusal` と `check`）を画面の言葉へ整形する純粋関数。
+ * ドラフトの開始可否やフリーラン除外・ファイル確認の判定はすべて `LaunchDraft` が所有する。
+ */
+export function blockedByDraft(snapshot: LaunchDraftSnapshot): string[] {
+  if (snapshot.startRefusal !== null) {
+    return [formatDraftRefusal(snapshot.startRefusal).text];
   }
-  if (!input.pauseAfterScenario && input.stopAtInvalid)
-    return [$localize`停止時刻は 1 から 1000000000000 までの整数にしてください。`];
-  if (input.chosenScenario !== null && input.recordAfterFailInvalid) {
-    return [$localize`失敗後の追加記録は 1 から 600000 までの整数にしてください。`];
+  const check = snapshot.check;
+  if (check.status === 'loading') return [$localize`照合しています。`];
+  if (check.status === 'error' && check.error) {
+    return [$localize`照合できませんでした: ${errorMessage(check.error)}:reason:`];
   }
-  if (input.chosenScenario !== null && input.paramInvalid) {
-    return [$localize`パラメータの入力値を確認してください。`];
+  if (check.status === 'deferred') {
+    return check.reason ? [deferredCheckText(check.reason)] : [];
   }
-  // 選んだシナリオを送れないうちは始めない（シナリオなしの実行が始まらないように）
-  const scenario = input.scenarioChoice;
-  if (scenario !== null && input.chosenScenario === null) {
-    if (input.scenariosError) {
-      return [$localize`シナリオの一覧を読めないので、選んだシナリオで始められません。`];
-    }
-    if (!input.scenariosHasValue || input.scenariosIsLoading) {
-      return [$localize`シナリオの一覧を読んでいます。`];
-    }
-    return [$localize`選んだシナリオ ${scenario}:file: が一覧にありません。選び直してください。`];
+  if (!check.matchesCurrent || !check.result) {
+    return [$localize`照合の結果を待っています。`];
   }
-  if (input.checkIsLoading) return [$localize`照合しています。`];
-  if (input.checkError)
-    return [$localize`照合できませんでした: ${errorMessage(input.checkError)}:reason:`];
-  const check = input.shownCheck;
-  if (!check) return [$localize`照合の結果を待っています。`];
-  const guidance = checkSelectionGuidance(check);
+  const result = check.result;
+  const guidance = checkSelectionGuidance(result);
   if (guidance === 'variant') return [$localize`バリアントを選んでください。`];
   if (guidance === 'case') return [$localize`シナリオのケースを選んでください。`];
-  if (check.result !== 'passed') {
-    const missing = check.scenario?.missing_params;
+  if (result.result !== 'passed') {
+    const missing = result.scenario?.missing_params;
     if (missing && missing.length > 0) {
       return [
         $localize`未指定の必須パラメータ（${missing.join(', ')}:names:）を入力してください。`,
       ];
     }
     return [
-      $localize`照合で誤りが見つかりました（誤り ${check.errors}:count: 件）。直してから始めてください。`,
+      $localize`照合で誤りが見つかりました（誤り ${result.errors}:count: 件）。直してから始めてください。`,
     ];
   }
   return [];

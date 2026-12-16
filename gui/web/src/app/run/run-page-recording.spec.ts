@@ -1,9 +1,9 @@
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
-import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { BehaviorSubject } from 'rxjs';
 import { LanguageChoice, PAGE_RELOAD } from '../core/i18n/language-choice';
+import { RunCommands } from '../core/session/run-commands';
 import { readRunChoices } from './run-page';
 import { useRunPageHarness } from './run-page-test-harness';
 
@@ -91,14 +91,14 @@ describe('RunPage: recording options', () => {
     return { reloaded, check: await checkRequest() };
   };
 
-  it('shows Recorded signals on manual and scenario runs, resets drafts on file switch, and preserves cleared record across language switch', async () => {
+  it('shows Recorded signals on manual and scenario runs, resets on file switch via LaunchDraft, and preserves cleared record across language switch', async () => {
     const scenario = harness.scenarioPath();
     const fixture = await openWithFiles();
+    const commands = TestBed.inject(RunCommands);
     const initialCheck = await checkRequest();
     expect(body(initialCheck)['record']).toBeUndefined();
     initialCheck.flush(checkWithVars());
     await settle();
-    // Available for manual runs too (closed and empty by default)
     expect(element(fixture, 'record-signals')).not.toBeNull();
 
     const page = harness.runPage<Page>(fixture);
@@ -120,7 +120,9 @@ describe('RunPage: recording options', () => {
     ).click();
     TestBed.tick();
     expect(text(fixture, 'record-signals-count')).toContain('1');
-    expect(pageIntent.get().record).toEqual(['Dashboard.dashboard.speed']);
+    expect(commands.draftSnapshot().checkRequest?.intent.record).toEqual([
+      'Dashboard.dashboard.speed',
+    ]);
 
     const recCheck = await checkRequest();
     expect(recCheck.request.body).toMatchObject({
@@ -131,18 +133,22 @@ describe('RunPage: recording options', () => {
     const runReq = await startRun(fixture);
     expect(runReq.request.body).toMatchObject({ scenario, record: ['Dashboard.dashboard.speed'] });
     runReq.flush(response('run'));
+    // Return server to idle so LaunchDraft auto-check runs immediately rather than deferring (D7)
+    await harness.sendSession(harness.endedSession({ id: '91', scenario }), 30);
 
     // Switching back to manual keeps selector visible and preserves selected record signals
     page.selectScenario(null);
     TestBed.tick();
     expect(element(fixture, 'record-signals')).not.toBeNull();
-    expect(pageIntent.get().record).toEqual(['Dashboard.dashboard.speed']);
+    expect(commands.draftSnapshot().checkRequest?.intent.record).toEqual([
+      'Dashboard.dashboard.speed',
+    ]);
     const manualCheck = await checkRequest();
     expect(manualCheck.request.body).toMatchObject({ record: ['Dashboard.dashboard.speed'] });
     manualCheck.flush(checkWithVars());
     await settle();
 
-    // Switching config file resets filter and custom draft inputs inside RecordSignals
+    // Switching config file atomically resets record (FILE_SCOPED_FIELDS) and local RecordSignals inputs
     page.selectScenario(scenario);
     await passCheck(checkWithVars());
     element<HTMLDetailsElement>(fixture, 'record-signals').open = true;
@@ -151,6 +157,7 @@ describe('RunPage: recording options', () => {
     type(element(fixture, 'record-signal-custom'), 'Engine.custom');
     page.selectFile(harness.configPath(1));
     await passCheck(checkWithVars());
+    expect(commands.draftSnapshot().selection.record).toEqual([]);
     page.selectScenario(scenario);
     await passCheck(checkWithVars());
     element<HTMLDetailsElement>(fixture, 'record-signals').open = true;
@@ -160,32 +167,15 @@ describe('RunPage: recording options', () => {
     page.selectFile('bad-lines.yaml');
     await passCheck(checkWithVars());
 
-    // Ended session with intent.scenario + intent.record restores selected signals
+    // Incoming ended session with intent.record does NOT overwrite user's LaunchDraft
     const ended = harness.endedSession({
       id: '77',
       intent: { disable: [], manual: [], scenario, record: ['Engine.engine.mode'], speed: 1 },
     });
     await harness.sendSession(ended, 40);
-    const restoredCheck = await checkRequest();
-    expect(restoredCheck.request.body).toMatchObject({
-      scenario,
-      record: ['Engine.engine.mode'],
-    });
-    restoredCheck.flush(checkWithVars());
-    await settle();
+    expect(commands.draftSnapshot().selection.record).toEqual([]);
 
-    // Clear all omits record from intent and next check, and persists record: [] across language switch
-    element<HTMLDetailsElement>(fixture, 'record-signals').open = true;
-    TestBed.tick();
-    element(fixture, 'record-signals-clear').click();
-    TestBed.tick();
-    expect(pageIntent.get().record).toBeUndefined();
-    const clearedCheck = await checkRequest();
-    expect(body(clearedCheck)['record']).toBeUndefined();
-    clearedCheck.flush(checkWithVars());
-    await settle();
-
-    // JA -> EN language switch carryover on the SAME ended session whose intent.record is non-empty
+    // JA -> EN language switch carryover preserves cleared record even on ended session with intent.record
     const { reloaded, check } = await reopenAfterLanguageSwitch(fixture, response('app'), ended);
     expect(body(check)['record']).toBeUndefined();
     check.flush(checkWithVars());
@@ -193,15 +183,15 @@ describe('RunPage: recording options', () => {
     expect(element(reloaded, 'record-signals-count')).toBeNull();
   });
 
-  it('shows Record after failure input only with a scenario when record-after-fail is advertised, validates 1..600000, resets on file switch, restores from session.intent, and preserves clearing across language switch', async () => {
+  it('shows Record after failure input only with a scenario, validates 1..600000, strips in FreeRun, and preserves across language switch', async () => {
     const scenario = harness.scenarioPath();
     const app = harness.appWith('record-after-fail');
     const fixture = await openWithFiles({ app });
+    const commands = TestBed.inject(RunCommands);
     const initialCheck = await checkRequest();
     expect(body(initialCheck)['record_after_fail_ms']).toBeUndefined();
     initialCheck.flush(response('check-passed'));
     await settle();
-    // Hidden without a scenario
     expect(element(fixture, 'record-after-fail-ms')).toBeNull();
 
     const page = harness.runPage<Page>(fixture);
@@ -217,9 +207,9 @@ describe('RunPage: recording options', () => {
     type(tailInput(), '600001');
     expect(text(fixture, 'blocked')).toContain('失敗後の追加記録は 1 から 600000 までの整数');
 
-    // Valid value 300 is forwarded in check, pageIntent, and run
+    // Valid value 300 is forwarded in check, LaunchDraft, and run
     type(tailInput(), '300');
-    expect(pageIntent.get().record_after_fail_ms).toBe(300);
+    expect(commands.draftSnapshot().checkRequest?.intent.record_after_fail_ms).toBe(300);
     const tailCheck = await checkRequest();
     expect(tailCheck.request.body).toMatchObject({ scenario, record_after_fail_ms: 300 });
     tailCheck.flush(response('check-passed'));
@@ -229,36 +219,20 @@ describe('RunPage: recording options', () => {
     const runReq = await startRun(fixture);
     expect(runReq.request.body).toMatchObject({ scenario, record_after_fail_ms: 300 });
     runReq.flush(response('run'));
-
-    // Switching config file resets recordAfterFailMs
-    page.selectFile(harness.configPath(1));
-    await passCheck();
-    page.selectScenario(scenario);
-    await passCheck();
-    expect(tailInput().value).toBe('');
-    page.selectFile('bad-lines.yaml');
-    await passCheck();
-
-    // Ended session with intent.record_after_fail_ms restores '300'
-    const ended = harness.endedSession({
-      id: '88',
-      intent: { disable: [], manual: [], scenario, record_after_fail_ms: 300, speed: 1 },
-    });
-    await harness.sendSession(ended, 44);
-    const restoredCheck = await checkRequest();
-    expect(restoredCheck.request.body).toMatchObject({ scenario, record_after_fail_ms: 300 });
-    restoredCheck.flush(response('check-passed'));
-    await settle();
-    expect(tailInput().value).toBe('300');
+    await harness.sendSession(harness.endedSession({ id: '92', scenario }), 30);
 
     // Clearing the field omits record_after_fail_ms and persists empty across JA -> EN language switch
     type(tailInput(), '');
-    expect(pageIntent.get().record_after_fail_ms).toBeUndefined();
+    expect(commands.draftSnapshot().checkRequest?.intent.record_after_fail_ms).toBeUndefined();
     const clearedCheck = await checkRequest();
     expect(body(clearedCheck)['record_after_fail_ms']).toBeUndefined();
     clearedCheck.flush(response('check-passed'));
     await settle();
 
+    const ended = harness.endedSession({
+      id: '88',
+      intent: { disable: [], manual: [], scenario, record_after_fail_ms: 300, speed: 1 },
+    });
     const { reloaded, check } = await reopenAfterLanguageSwitch(fixture, app, ended);
     expect(body(check)['record_after_fail_ms']).toBeUndefined();
     check.flush(response('check-passed'));
@@ -274,10 +248,10 @@ describe('RunPage: recording options', () => {
       [signal('engine.speed', 'integer', 'output', 'rpm')],
     ]);
     const fixture = await openWithFiles({ app });
+    const commands = TestBed.inject(RunCommands);
     (await checkRequest()).flush(engineSpeed);
     await settle();
 
-    // Manual run (no scenario): Recorded signals is visible, while Record after failure stays hidden
     const details = element<HTMLDetailsElement>(fixture, 'record-signals');
     expect(details).not.toBeNull();
     expect(element(fixture, 'record-after-fail-ms')).toBeNull();
@@ -285,7 +259,7 @@ describe('RunPage: recording options', () => {
     TestBed.tick();
     element(fixture, 'record-signal-option-Engine.engine.speed', 'input[type="checkbox"]').click();
     TestBed.tick();
-    expect(pageIntent.get().record).toEqual(['Engine.engine.speed']);
+    expect(commands.draftSnapshot().checkRequest?.intent.record).toEqual(['Engine.engine.speed']);
 
     const manualRecCheck = await checkRequest();
     expect(body(manualRecCheck)['scenario']).toBeUndefined();
@@ -296,7 +270,7 @@ describe('RunPage: recording options', () => {
     expect(runReq.request.body).toMatchObject({ record: ['Engine.engine.speed'] });
     runReq.flush(response('run'));
 
-    // Ended manual session with top-level timeline_url mounts the full-width manual timeline card (no scenario card)
+    // Ended manual session with top-level timeline_url mounts the full-width manual timeline card
     await harness.sendSession(
       harness.endedSession({
         id: 'manual-99',
@@ -321,22 +295,19 @@ describe('RunPage: recording options', () => {
       testId: 'record-events',
       field: 'record_events',
       carried: 'recordEvents',
-      id: 'ev-run-1',
-      seq: 60,
     },
     {
       what: 'virtual-time CAN frames',
       testId: 'record-can',
       field: 'record_can',
       carried: 'recordCan',
-      id: 'can-run-1',
-      seq: 62,
     },
   ] as const)(
-    'shows the Record $what checkbox on manual and scenario runs, sends $field, restores from session.intent, resets on file switch, and preserves unchecking across language switch',
-    async ({ testId, field, carried, id, seq }) => {
+    'shows the Record $what checkbox on manual and scenario runs, sends $field, preserves independent setting across file switch, and preserves unchecking across language switch',
+    async ({ testId, field, carried }) => {
       const scenario = harness.scenarioPath();
       const fixture = await openWithFiles();
+      const commands = TestBed.inject(RunCommands);
       const checkbox = () => element<HTMLInputElement>(fixture, testId, 'input[type="checkbox"]');
       const initCheck = await checkRequest();
       expect(body(initCheck)[field]).toBeUndefined();
@@ -344,7 +315,6 @@ describe('RunPage: recording options', () => {
       await settle();
       expect(element(fixture, testId)).not.toBeNull();
 
-      // Select a scenario -> checkbox remains visible (off by default)
       const page = harness.runPage<Page>(fixture);
       page.selectScenario(scenario);
       const scenCheck = await checkRequest();
@@ -353,41 +323,30 @@ describe('RunPage: recording options', () => {
       await settle();
       expect(checkbox().checked).toBe(false);
 
-      // Enable checkbox -> sends the field on api/check, pageIntent, and api/run
+      // Enable checkbox -> sends the field on api/check, LaunchDraft, and api/run
       checkbox().click();
       TestBed.tick();
-      expect(pageIntent.get()[field]).toBe(true);
+      expect(commands.draftSnapshot().checkRequest?.intent[field]).toBe(true);
       const enabledCheck = await checkRequest();
       expect(enabledCheck.request.body).toMatchObject({ [field]: true });
       enabledCheck.flush(response('check-passed'));
       const runReq = await startRun(fixture);
       expect(runReq.request.body).toMatchObject({ [field]: true });
       runReq.flush(response('run'));
+      await harness.sendSession(harness.endedSession({ id: '93', scenario }), 30);
 
-      // Switching config file resets it back to false
+      // Switching config file preserves independent recording toggle (LaunchDraft contract)
       page.selectFile(harness.configPath(1));
       const otherCheck = await checkRequest();
-      expect(body(otherCheck)[field]).toBeUndefined();
+      expect(otherCheck.request.body).toMatchObject({ [field]: true });
       otherCheck.flush(response('check-passed'));
       await settle();
-      page.selectFile('bad-lines.yaml');
-      await passCheck();
-
-      // Ended session with the field set restores the checkbox
-      await harness.sendSession(
-        harness.endedSession({ id, intent: { disable: [], manual: [], scenario, [field]: true } }),
-        seq,
-      );
-      const restoredCheck = await checkRequest();
-      expect(restoredCheck.request.body).toMatchObject({ [field]: true });
-      restoredCheck.flush(response('check-passed'));
-      await settle();
+      expect(checkbox().checked).toBe(true);
 
       // Unchecking clears the field and persists false across language switch via language.keep('run', ...)
-      expect(checkbox().checked).toBe(true);
       checkbox().click();
       TestBed.tick();
-      expect(pageIntent.get()[field]).toBeUndefined();
+      expect(commands.draftSnapshot().checkRequest?.intent[field]).toBeUndefined();
       const uncheckedCheck = await checkRequest();
       expect(body(uncheckedCheck)[field]).toBeUndefined();
       uncheckedCheck.flush(response('check-passed'));
@@ -459,11 +418,12 @@ describe('RunPage: recording options', () => {
       fixture: Parameters<typeof element>[0],
       navigateSpy: ReturnType<typeof vi.fn>,
     ) => {
+      const commands = TestBed.inject(RunCommands);
       expect(element<HTMLDetailsElement>(fixture, 'advanced-options').open).toBe(true);
       expect(
         element<HTMLInputElement>(fixture, 'record-can', 'input[type="checkbox"]').checked,
       ).toBe(true);
-      expect(pageIntent.get().record_can).toBe(true);
+      expect(commands.draftSnapshot().checkRequest?.intent.record_can).toBe(true);
       expect(navigateSpy).toHaveBeenCalledWith(
         [],
         expect.objectContaining({
@@ -500,11 +460,9 @@ describe('RunPage: recording options', () => {
       TestBed.tick();
       harness.http.expectOne('api/app').flush(response('app'));
       harness.http.expectOne('api/configs').flush(response('configs'));
-      // api/configs completes before WS hello arrives (simulating direct / new-tab load).
       await settle();
       expect(navigateSpy).not.toHaveBeenCalled();
 
-      // Delayed WS hello arrives carrying a previously ended session with record_can: false.
       harness.fake.last().open();
       harness.fake.last().send({
         ...(server('ws-pass')[0] as Record<string, unknown>),

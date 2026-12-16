@@ -1,5 +1,12 @@
 import { TestBed } from '@angular/core/testing';
-import { ActionError, CheckResult, Front, Readable } from '@vehicle-sil/gui-client';
+import {
+  ActionError,
+  CheckResult,
+  ConfigList,
+  Front,
+  Readable,
+  ScenarioList,
+} from '@vehicle-sil/gui-client';
 import { GUI_FRONT } from './gui-client';
 import { RunCommands, extractTimeLock } from './run-commands';
 
@@ -17,6 +24,20 @@ class Cell<T> implements Readable<T> {
   }
 }
 
+const PASSING_CHECK: CheckResult = {
+  result: 'passed',
+  file: 'sim.yaml',
+  errors: 0,
+  warnings: 0,
+  notes: 0,
+  findings: [],
+  networks: [],
+  variants: [],
+  variant: null,
+  scenario: null,
+  participants: [],
+} as unknown as CheckResult;
+
 describe('RunCommands', () => {
   const starting = new Cell(false);
   const currentStopping = new Cell<'stop' | 'force' | null>(null);
@@ -32,53 +53,107 @@ describe('RunCommands', () => {
     resume: { ok: false, reason: null, caution: null },
     step: { ok: false, reason: null, caution: null, min_ms: 1, max_ms: 1000 },
     run_until: { ok: false, reason: null, caution: null },
-    speed: { ok: false, reason: null, caution: null, min: 0.1, max: 10, fastest: true },
+    speed: {
+      ok: false,
+      reason: null as { code: string; message: string } | null,
+      caution: null as { code: string; message: string } | null,
+      min: 0.1,
+      max: 10,
+      fastest: true,
+    },
     save: { ok: true, reason: null, caution: null },
   });
   const status = new Cell({
-    link: 'online' as const,
-    run: 'none' as const,
-    run_id: null,
+    link: 'online' as 'online' | 'offline' | 'connecting',
+    run: 'none' as
+      'none' | 'starting' | 'waiting' | 'running' | 'paused' | 'stopping' | 'ended' | 'crashed',
+    run_id: null as string | null,
     target: null,
-    file: 'sim.yaml',
+    file: 'sim.yaml' as string | null,
     result: null,
-    problem: null,
+    problem: null as { code: string; message: string } | null,
   });
+  const clock = new Cell({
+    sim_ms: null as number | null,
+    speed: null as number | 'max' | null,
+    actual_speed: null as number | null,
+  });
+  const appCell = new Cell({ initial_file: 'sim.yaml' as string | null });
+  const limitsCell = new Cell({ speed_min: 0.1, speed_max: 10, speed_default: 1 });
+  const sessionCell = new Cell<unknown>(null);
 
   let stopMonitorSpy: ReturnType<typeof vi.fn>;
   let startSpy: ReturnType<typeof vi.fn>;
   let forceStopSpy: ReturnType<typeof vi.fn>;
+  let setSpeedSpy: ReturnType<typeof vi.fn>;
+  let configsSpy: ReturnType<typeof vi.fn>;
+  let scenariosSpy: ReturnType<typeof vi.fn>;
+  let checkSpy: ReturnType<typeof vi.fn>;
   let commands: RunCommands;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     starting.set(false);
     currentStopping.set(null);
+    status.set({
+      link: 'online',
+      run: 'none',
+      run_id: null,
+      target: null,
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
+    clock.set({ sim_ms: null, speed: null, actual_speed: null });
+    appCell.set({ initial_file: 'sim.yaml' });
+    limitsCell.set({ speed_min: 0.1, speed_max: 10, speed_default: 1 });
+    sessionCell.set(null);
     controls.set({
       ...controls.get(),
       start: { ok: true, reason: null, caution: null },
+      speed: { ok: false, reason: null, caution: null, min: 0.1, max: 10, fastest: true },
     });
+
     stopMonitorSpy = vi.fn(async () => ({ monitor: null, can: null }));
-    startSpy = vi.fn(async () => undefined);
+    startSpy = vi.fn(async () => ({}));
     forceStopSpy = vi.fn(async () => undefined);
+    setSpeedSpy = vi.fn(async () => undefined);
+    configsSpy = vi.fn(async (): Promise<ConfigList> => ({
+      files: [
+        { path: 'sim.yaml', simulation: true },
+        { path: 'forever.yaml', simulation: true },
+      ],
+      truncated: false,
+    }));
+    scenariosSpy = vi.fn(async (): Promise<ScenarioList> => ({
+      file: 'sim.yaml',
+      directory: 'scenarios',
+      found: true,
+      scenarios: [{ name: 'throttle', path: 'scenarios/throttle.yaml', title: null }],
+      truncated: false,
+    }));
+    checkSpy = vi.fn(async () => PASSING_CHECK);
 
     const fakeFront = {
       controls,
       status,
+      clock,
       low: {
         run: { starting, currentStopping },
-        session: { session: new Cell(null) },
+        session: { session: sessionCell },
+        app: appCell,
+        limits: limitsCell,
+        scenarios: scenariosSpy,
       },
+      configs: configsSpy,
       run: {
         start: startSpy,
         stop: vi.fn(async () => undefined),
         forceStop: forceStopSpy,
       },
-      check: vi.fn(async () => ({
-        result: 'passed',
-        participants: [],
-        networks: [],
-        findings: [],
-      })),
+      time: {
+        setSpeed: setSpeedSpy,
+      },
+      check: checkSpy,
       stopCanMonitor: stopMonitorSpy,
     };
 
@@ -86,13 +161,18 @@ describe('RunCommands', () => {
       providers: [{ provide: GUI_FRONT, useValue: fakeFront as unknown as Front }],
     });
     commands = TestBed.inject(RunCommands);
+    // Let initial configs + scenarios promises settle
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await commands.draft.check();
   });
 
   afterEach(() => {
     TestBed.resetTestingModule();
   });
 
-  it('chains stopCanMonitor -> start cleanly and prevents double-starting while in-flight', async () => {
+  it('chains stopCanMonitor -> start cleanly through LaunchDraft and prevents double-starting while in-flight', async () => {
     let resolveStop!: () => void;
     stopMonitorSpy.mockImplementation(
       () =>
@@ -100,9 +180,11 @@ describe('RunCommands', () => {
           resolveStop = () => resolve({ monitor: null, can: null });
         }),
     );
+    await commands.setSpeed(2);
+    await commands.draft.check();
 
-    const first = commands.disconnectMonitorAndStart({ speed: 2 }, 'sim.yaml');
-    const second = commands.disconnectMonitorAndStart({ speed: 2 }, 'sim.yaml');
+    const first = commands.disconnectMonitorAndStart();
+    const second = commands.disconnectMonitorAndStart();
     expect(commands.disconnectingAndStarting()).toBe(true);
     expect(stopMonitorSpy).toHaveBeenCalledTimes(1);
     expect(startSpy).not.toHaveBeenCalled();
@@ -114,6 +196,31 @@ describe('RunCommands', () => {
     expect(commands.disconnectStartError()).toBeNull();
     expect(startSpy).toHaveBeenCalledTimes(1);
     expect(startSpy).toHaveBeenCalledWith({ speed: 2 }, { file: 'sim.yaml' });
+    // Preferred speed is preserved after start (D7)
+    expect(commands.preferredSpeed()).toBe(2);
+  });
+
+  it('aborts disconnectMonitorAndStart with 0 POST /api/run if the draft mutates while awaiting stopCanMonitor', async () => {
+    let resolveStop!: () => void;
+    stopMonitorSpy.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStop = () => resolve({ monitor: null, can: null });
+        }),
+    );
+    const pending = commands.disconnectMonitorAndStart();
+    expect(commands.disconnectingAndStarting()).toBe(true);
+
+    // Mutate the draft mid-await (D7)
+    commands.draft.setFile('forever.yaml');
+    resolveStop();
+    const ok = await pending;
+
+    expect(ok).toBe(false);
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(commands.disconnectingAndStarting()).toBe(false);
+    expect(commands.disconnectStartError()).toContain('変更された');
+    expect(commands.disconnectStartErrorEnglish()).toBe(false);
   });
 
   it('waits for controls.start monitor block to clear after stopCanMonitor before starting', async () => {
@@ -128,7 +235,7 @@ describe('RunCommands', () => {
         caution: null,
       },
     });
-    const pending = commands.disconnectMonitorAndStart({}, 'sim.yaml');
+    const pending = commands.disconnectMonitorAndStart();
     await Promise.resolve();
     await Promise.resolve();
     expect(stopMonitorSpy).toHaveBeenCalledTimes(1);
@@ -146,7 +253,7 @@ describe('RunCommands', () => {
 
   it('surfaces stopCanMonitor error and does not call start when disconnect fails', async () => {
     stopMonitorSpy.mockRejectedValue(new Error('monitor stop refused'));
-    await commands.disconnectMonitorAndStart({}, 'sim.yaml');
+    await commands.disconnectMonitorAndStart();
 
     expect(commands.disconnectingAndStarting()).toBe(false);
     expect(commands.disconnectStartError()).toContain('monitor stop refused');
@@ -169,7 +276,7 @@ describe('RunCommands', () => {
         },
       });
 
-      const pending = commands.disconnectMonitorAndStart({}, 'sim.yaml');
+      const pending = commands.disconnectMonitorAndStart();
       await vi.advanceTimersByTimeAsync(2000);
       await pending;
 
@@ -196,7 +303,7 @@ describe('RunCommands', () => {
       },
     });
 
-    const pending = commands.disconnectMonitorAndStart({}, 'sim.yaml');
+    const pending = commands.disconnectMonitorAndStart();
     await Promise.resolve();
     await Promise.resolve();
     controls.set({
@@ -214,10 +321,16 @@ describe('RunCommands', () => {
     expect(commands.disconnectStartErrorEnglish()).toBe(true);
   });
 
-  it('refuses locally without sending POST /api/run when scenario and staged Step-0 parameters are combined', () => {
+  it('refuses locally without sending POST /api/run when scenario and staged Step-0 parameters are combined', async () => {
+    commands.draft.setFile('forever.yaml');
+    await Promise.resolve();
+    await Promise.resolve();
+    commands.draft.update({ scenario: 'scenarios/throttle.yaml' });
+    await commands.draft.check();
     commands.stageParameters({ 'Engine.engine.mode': 1 });
-    commands.start({ scenario: 'scenarios/throttle.yaml' }, 'forever.yaml');
 
+    const ok = await commands.startDraft();
+    expect(ok).toBe(false);
     expect(startSpy).not.toHaveBeenCalled();
     expect(commands.failure()).toMatchObject({
       op: 'start',
@@ -228,7 +341,8 @@ describe('RunCommands', () => {
     // Clearing staged parameters automatically clears the refusal and allows scenario start
     commands.clearStagedParameters();
     expect(commands.failure()).toBeNull();
-    commands.start({ scenario: 'scenarios/throttle.yaml' }, 'forever.yaml');
+    const ok2 = await commands.startDraft();
+    expect(ok2).toBe(true);
     expect(startSpy).toHaveBeenCalledTimes(1);
     expect(startSpy).toHaveBeenCalledWith(
       { scenario: 'scenarios/throttle.yaml' },
@@ -236,25 +350,110 @@ describe('RunCommands', () => {
     );
   });
 
-  it('allows staged Step-0 parameters when FreeRun override strips scenario fields', () => {
+  it('allows staged Step-0 parameters and start_paused when FreeRun is enabled and preserves scenario', async () => {
+    commands.draft.setFile('forever.yaml');
+    await Promise.resolve();
+    await Promise.resolve();
+    commands.draft.update({ scenario: 'scenarios/throttle.yaml', start_paused: true });
     commands.stageParameters({ 'Engine.engine.mode': 1 });
-    commands.setFreeRunOverride(true);
-    commands.start({ scenario: 'scenarios/throttle.yaml', speed: 2 }, 'forever.yaml');
+    await commands.setSpeed(2);
+    commands.draft.setFreeRun(true);
+    await commands.draft.check();
 
+    const ok = await commands.startDraft();
+    expect(ok).toBe(true);
     expect(commands.failure()).toBeNull();
     expect(startSpy).toHaveBeenCalledTimes(1);
     expect(startSpy).toHaveBeenCalledWith(
-      { speed: 2 },
+      { speed: 2, start_paused: true },
       { file: 'forever.yaml', parameters: [{ peer: 'Engine', name: 'engine.mode', value: 1 }] },
     );
+    // Preserved scenario remains intact in draft after FreeRun start (D6 bug b)
+    expect(commands.draftSnapshot().selection.scenario).toBe('scenarios/throttle.yaml');
   });
 
-  it('manages UI-local stagedParameters, clearStagedParameters, and forceStop({ target })', () => {
+  it('refuses start with 0 POST /api/run in all selector non-confirmed states (cleared, out-of-list, truncated-unconfirmed, error, empty)', async () => {
+    // Cleared
+    commands.draft.clearFile();
+    expect(await commands.startDraft({ requirePassingCheck: false })).toBe(false);
+    expect(commands.draftSnapshot().fileStatus).toBe('cleared');
+    expect(startSpy).not.toHaveBeenCalled();
+
+    // Out of list
+    commands.draft.setFile('missing.yaml');
+    expect(await commands.startDraft({ requirePassingCheck: false })).toBe(false);
+    expect(commands.draftSnapshot().fileStatus).toBe('out-of-list');
+    expect(startSpy).not.toHaveBeenCalled();
+
+    // Truncated unconfirmed
+    configsSpy.mockResolvedValueOnce({
+      files: [{ path: 'other.yaml', simulation: true }],
+      truncated: true,
+    });
+    await commands.draft.reloadConfigs();
+    expect(commands.draftSnapshot().fileStatus).toBe('unconfirmed');
+    expect(await commands.startDraft({ requirePassingCheck: false })).toBe(false);
+    expect(startSpy).not.toHaveBeenCalled();
+
+    // Empty
+    configsSpy.mockResolvedValueOnce({ files: [], truncated: false });
+    await commands.draft.reloadConfigs();
+    expect(commands.draftSnapshot().fileStatus).toBe('empty');
+    expect(await commands.startDraft({ requirePassingCheck: false })).toBe(false);
+    expect(startSpy).not.toHaveBeenCalled();
+
+    // Error
+    configsSpy.mockRejectedValueOnce(new Error('disk error'));
+    await commands.draft.reloadConfigs().catch(() => undefined);
+    expect(commands.draftSnapshot().fileStatus).toBe('error');
+    expect(await commands.startDraft({ requirePassingCheck: false })).toBe(false);
+    expect(startSpy).not.toHaveBeenCalled();
+  });
+
+  it('preserves preferred speed across draft edits, starts, reruns, and active run speed changes (D7)', async () => {
+    await commands.setSpeed(5);
+    expect(commands.preferredSpeed()).toBe(5);
+
+    // Draft file edit does NOT clear preferred speed
+    commands.draft.setFile('forever.yaml');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(commands.preferredSpeed()).toBe(5);
+
+    // Another screen's run speed does NOT overwrite preferred speed
+    status.set({ ...status.get(), run: 'running', run_id: 'other-1' });
+    clock.set({ sim_ms: 100, speed: 0.5, actual_speed: 0.5 });
+    expect(commands.preferredSpeed()).toBe(5);
+    expect(commands.speedView().effective).toBe(0.5);
+
+    // Active operator speed change updates preferred AND forwards to front.time.setSpeed with target
+    const target = { instance: 'inst-1', run_id: 'other-1' };
+    await commands.setSpeed(2, target);
+    expect(commands.preferredSpeed()).toBe(2);
+    expect(setSpeedSpy).toHaveBeenCalledWith(2, { target });
+
+    // Rerun leaves draft and preferred speed untouched
+    status.set({ ...status.get(), run: 'ended', run_id: 'other-1' });
+    commands.rerun({ scenario: 'scenarios/throttle.yaml', speed: 1 }, 'sim.yaml');
+    expect(startSpy).toHaveBeenCalledWith(
+      { scenario: 'scenarios/throttle.yaml', speed: 1 },
+      { file: 'sim.yaml' },
+    );
+    expect(commands.preferredSpeed()).toBe(2);
+    expect(commands.draftSnapshot().file).toBe('forever.yaml');
+  });
+
+  it('manages stagedParameters on LaunchDraft, clears them on file switch, and forwards forceStop({ target })', async () => {
     expect(commands.stagedParameterCount()).toBe(0);
     commands.stageParameters({ 'Engine.engine.mode': 1 });
     expect(commands.stagedParameterCount()).toBe(1);
     expect(commands.stagedParameterEntries()).toEqual([['Engine.engine.mode', 1]]);
 
+    // File switch atomically clears FILE_SCOPED_FIELDS including Step-0 parameters
+    commands.draft.setFile('forever.yaml');
+    expect(commands.stagedParameterCount()).toBe(0);
+
+    commands.stageParameters({ 'Engine.engine.mode': 2 });
     commands.clearStagedParameters();
     expect(commands.stagedParameterCount()).toBe(0);
 
@@ -273,17 +472,20 @@ describe('RunCommands', () => {
     expect(extractTimeLock(locked)).toEqual({ locked: true, because: ['ETH_EXT', 'CanBridge'] });
   });
 
-  it('increments selfRunStartedSeq strictly after front.run.start resolves and never on refusal, 409 rejection, or starting()', async () => {
+  it('increments selfRunStartedSeq strictly after start resolves and never on refusal, 409 rejection, or starting()', async () => {
     expect(commands.selfRunStartedSeq()).toBe(0);
 
     // 1. Pre-validation refusal (staged params + scenario) must not increment
+    commands.draft.update({ scenario: 'scenarios/throttle.yaml' });
+    await commands.draft.check();
     commands.stageParameters({ 'Engine.engine.mode': 1 });
-    commands.start({ scenario: 'scenarios/throttle.yaml' }, 'forever.yaml');
-    await Promise.resolve();
+    await commands.startDraft();
     expect(commands.selfRunStartedSeq()).toBe(0);
     commands.clearStagedParameters();
+    commands.draft.update({ scenario: null });
+    await commands.draft.check();
 
-    // 2. While starting() is true and POST /api/run is still pending, must not increment
+    // 2. While POST /api/run is still pending, must not increment
     let resolveStart!: () => void;
     let rejectStart!: (err: unknown) => void;
     startSpy.mockImplementationOnce(
@@ -294,14 +496,13 @@ describe('RunCommands', () => {
         }),
     );
     starting.set(true);
-    commands.start({ speed: 1 }, 'sim.yaml');
+    const failedStart = commands.startDraft();
     await Promise.resolve();
     expect(commands.selfRunStartedSeq()).toBe(0);
 
     // 3. HTTP 409 / ActionError rejection must not increment
     rejectStart(new ActionError('already-running', 'a run is already running', 'refused'));
-    await Promise.resolve();
-    await Promise.resolve();
+    await failedStart;
     starting.set(false);
     expect(commands.selfRunStartedSeq()).toBe(0);
 
@@ -313,13 +514,12 @@ describe('RunCommands', () => {
         }),
     );
     starting.set(true);
-    commands.start({ speed: 1 }, 'sim.yaml');
+    const okStart = commands.startDraft();
     await Promise.resolve();
     expect(commands.selfRunStartedSeq()).toBe(0);
 
     resolveStart();
-    await Promise.resolve();
-    await Promise.resolve();
+    await okStart;
     starting.set(false);
     expect(commands.selfRunStartedSeq()).toBe(1);
   });

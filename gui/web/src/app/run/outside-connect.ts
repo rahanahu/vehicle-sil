@@ -4,17 +4,15 @@ import {
   Directive,
   ElementRef,
   OnInit,
-  Signal,
   computed,
-  effect,
   inject,
   input,
   output,
   signal,
 } from '@angular/core';
 import { MatCardModule } from '@angular/material/card';
-import { CheckResult, Front } from '@vehicle-sil/gui-client';
-import { pageIntent } from '@vehicle-sil/gui-client/elements';
+import { CheckResult, Front, LaunchDraft } from '@vehicle-sil/gui-client';
+import '@vehicle-sil/gui-client/elements';
 import { GUI_FRONT, readableSignal } from '../core/session/gui-client';
 import { extractRemediationCommands } from './labels';
 
@@ -51,11 +49,9 @@ function collectConnectRemediations(part: HTMLElement): readonly OutsideRemediat
 const CONNECTABLE = ['can', 'ethernet'];
 
 /**
- * クライアントのライブラリの部品（`<vsil-connect>`、`<vsil-outside>`）を作り、この要素の中に置く。部品は、ページに
- * 入ったときに描く。そのとき接続がなければ自分の接続を開き（この画面の接続と 2 本になる）、`network` がなければ
- * 誤りを出す。Angular の束縛（`[client]`、`[attr.network]`）は要素がページに入った後に当たるので、使わない: 接続と
- * 属性を渡してから置く。属性は作ったときのまま（ネットワークかファイルが替わるときは、`@for` の track で部品ごと
- * 替わる）。
+ * クライアントのライブラリの部品（`<vsil-connect>`、`<vsil-outside>`）を作り、この要素の中に置く。
+ * `<vsil-connect>` には `.draft` を明示的に渡し、`file` 属性は付けない（Angular の `LaunchDraft` へ直接結び付け、
+ * 別の固定ファイルドラフトへ隔離しない）。
  */
 @Directive({ selector: '[appPart]' })
 export class PartHost implements OnInit {
@@ -67,17 +63,27 @@ export class PartHost implements OnInit {
   readonly appPart = input.required<'vsil-connect' | 'vsil-outside'>();
   /** 部品の `network` 属性（`<vsil-connect>`）。 */
   readonly partNetwork = input<string | null>(null);
-  /** 部品の `file` 属性（`<vsil-connect>`: 一覧を取り、照合する構成ファイル）。 */
+  /** 部品へ直接渡す `LaunchDraft`（`<vsil-connect>`）。渡したときは `file` 属性を付けない。 */
+  readonly partDraft = input<LaunchDraft | null>(null);
+  /** 部品の `file` 属性（`.draft` を渡さない単独利用時のみ）。 */
   readonly partFile = input<string | null>(null);
   /** Emits extracted remediation notes/commands whenever `<vsil-connect>` populates targets or findings. */
   readonly remediationsChange = output<readonly OutsideRemediationItem[]>();
 
   ngOnInit(): void {
-    const part = document.createElement(this.appPart()) as HTMLElement & { client: Front | null };
+    const part = document.createElement(this.appPart()) as HTMLElement & {
+      client: Front | null;
+      draft?: LaunchDraft | null;
+    };
     part.client = this.front;
+    const draft = this.partDraft();
+    if (draft !== null) {
+      part.draft = draft;
+    }
     const network = this.partNetwork();
     if (network !== null) part.setAttribute('network', network);
-    const file = this.partFile();
+    // Omit `file` attribute when passing `.draft` so <vsil-connect> binds directly to Angular's LaunchDraft.
+    const file = draft === null ? this.partFile() : null;
     if (file !== null) part.setAttribute('file', file);
     // 部品の語は英語のまま（部品の約束）
     part.lang = 'en';
@@ -93,25 +99,9 @@ export class PartHost implements OnInit {
   }
 }
 
-const sameConnect = (a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>) =>
-  JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
-
 /**
- * 部品が選んだ、次の実行で外につなぐ先（`pageIntent.connect`。ネットワーク名から先へ。つながないネットワークはない）。
- * 注入の文脈で呼ぶ。部品は、ページから外れるときに自分の選択を消すので、部品を置く画面より長く購読する。
- */
-export function connectChoice(): Signal<Readonly<Record<string, string>>> {
-  const value = signal(pageIntent.get().connect ?? {}, { equal: sameConnect });
-  const stop = pageIntent.subscribe((intent) => value.set(intent.connect ?? {}));
-  inject(DestroyRef).onDestroy(stop);
-  return value.asReadonly();
-}
-
-/**
- * 次の実行で外につなぐネットワークを選ぶ（ネットワークごとに `<vsil-connect>`）。照合の結果の `networks[]` のうち、
- * 種類が can か ethernet のもの。最初は「つながない」で、先の一覧は、利用者が選択を開いたときに部品が取る。
- * 選んだ先は `pageIntent` に入り、画面が `connectChoice()` で読む。選択は部品がページにある間だけ残る: 走行中は
- * `hidden` で隠し（外さない）、構成ファイルを替えると部品ごと替わって消える。保存はしない（読み込み直すと「つながない」）。
+ * 次の実行で外につなぐネットワークを選ぶ（ネットワークごとに `<vsil-connect>`）。
+ * 部品は Angular の `LaunchDraft`（`.draft`）へ直接書き込む。ファイル変更時の無効化は `LaunchDraft` が原子的に行う。
  */
 @Component({
   selector: 'app-outside-choice',
@@ -129,7 +119,7 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
           <span
             [appPart]="'vsil-connect'"
             [partNetwork]="network.name"
-            [partFile]="network.file"
+            [partDraft]="draft()"
             (remediationsChange)="setRemediations(network.key, $event)"
           ></span>
         </label>
@@ -260,8 +250,10 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
 export class OutsideChoice {
   /** 見せている照合の結果（照合し直している間も前の結果。ファイルを替えたら null）。 */
   readonly check = input.required<CheckResult | null>();
-  /** 次に始める構成ファイル（root からの相対。部品が一覧を取り、照合するファイル）。 */
+  /** 次に始める構成ファイル（root からの相対。ネットワーク要素のトラックキー用）。 */
   readonly file = input.required<string | null>();
+  /** 接続先の読み書きを束ねるアプリ全体の `LaunchDraft`。 */
+  readonly draft = input.required<LaunchDraft>();
 
   private readonly remediationsByKey = signal<
     Readonly<Record<string, readonly OutsideRemediationItem[]>>
@@ -272,40 +264,10 @@ export class OutsideChoice {
     if (file === null) return [];
     return (this.check()?.networks ?? []).flatMap((network) =>
       network.name !== null && CONNECTABLE.includes(network.kind ?? '')
-        ? [{ key: `${file}\n${network.name}`, file, name: network.name, kind: network.kind }]
+        ? [{ key: `${file}\n${network.name}`, name: network.name, kind: network.kind }]
         : [],
     );
   });
-
-  private previousFile: string | null = null;
-  private previousNetworkNames: ReadonlySet<string> = new Set();
-
-  constructor() {
-    effect(() => {
-      const nextFile = this.file();
-      const nextNames = new Set(this.networks().map((n) => n.name));
-      const fileChanged = this.previousFile !== null && nextFile !== this.previousFile;
-      const removed = fileChanged
-        ? [...this.previousNetworkNames]
-        : [...this.previousNetworkNames].filter((name) => !nextNames.has(name));
-      this.previousFile = nextFile;
-      this.previousNetworkNames = nextNames;
-      if (removed.length === 0) return;
-      const current = pageIntent.get().connect;
-      if (!current) return;
-      let changed = false;
-      const next = { ...current };
-      for (const name of removed) {
-        if (Object.hasOwn(next, name)) {
-          delete next[name];
-          changed = true;
-        }
-      }
-      if (changed) {
-        pageIntent.update({ connect: Object.keys(next).length > 0 ? next : undefined });
-      }
-    });
-  }
 
   protected setRemediations(key: string, items: readonly OutsideRemediationItem[]): void {
     this.remediationsByKey.update((current) => ({ ...current, [key]: items }));

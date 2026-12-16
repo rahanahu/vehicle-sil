@@ -22,6 +22,7 @@ import {
   OK_CONTROL,
   controlBarProviders,
   createControlBarMocks,
+  makeDraftSnapshot,
   onlineStatus,
 } from './testing/control-bar-test-harness';
 
@@ -285,7 +286,7 @@ describe('App', () => {
     const runTarget = { run_id: 'r2', instance: 'i2' };
     m.target.set(runTarget);
     m.status.set(onlineStatus({ file: 'sim.yaml' }));
-    m.launchDraft.set({ file: 'custom.yaml', intent: { variant: 'fast' }, pageBlocked: false });
+    m.draftSnapshot.set(makeDraftSnapshot({ file: 'custom.yaml' }));
     m.setControl('start', { ok: true, reason: null, caution: null });
 
     const fixture = TestBed.createComponent(App);
@@ -310,12 +311,11 @@ describe('App', () => {
 
     (query(element, 'header-speed-max') as HTMLButtonElement).click();
     await fixture.whenStable();
-    expect(m.draftSpeed()).toBe('max');
+    expect(m.preferredSpeed()).toBe('max');
     expect(query(element, 'header-speed-max')?.getAttribute('aria-pressed')).toBe('true');
 
     startBtn().click();
-    // RunCommands.start() owns applying draftSpeed; ControlBar forwards the base launchDraft intent.
-    expect(m.calls.start).toEqual([{ intent: { variant: 'fast' }, file: 'custom.yaml' }]);
+    expect(m.calls.startDraft).toBe(1);
 
     // Running state: Start aria-disabled, Pause and Stop enabled, Resume aria-disabled
     m.setControl('start', {
@@ -529,15 +529,9 @@ describe('App', () => {
 describe('ControlBar FreeRun toggle and fixed Stop label', () => {
   // 開始時に意図から何を落とすかは RunCommands の仕事（下の「本物の RunCommands」の試験と run-commands.spec.ts）。
   // ここは、ボタンが偽の RunCommands の状態をどう映し、押すと何を呼ぶかだけを見る。
-  it('toggles the FreeRun button, disables it while running, and keeps the Stop label fixed', async () => {
-    const scenarioIntent = { variant: 'fast', scenario: 'scenarios/a.yaml', case: 'fast' };
+  it('toggles the FreeRun button (including while running for next launch) and keeps the Stop label fixed', async () => {
     const { m, fixture, el } = await mountControlBar({
-      launchDraft: {
-        file: 'sim.yaml',
-        intent: scenarioIntent,
-        pageBlocked: false,
-        onRunPage: false,
-      },
+      draft: { file: 'sim.yaml', scenario: 'scenarios/a.yaml', freeRun: false },
       controls: { start: OK_CONTROL },
     });
     const freeRunBtn = el.querySelector('[data-testid="header-freerun"]') as HTMLButtonElement;
@@ -551,55 +545,31 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
 
     freeRunBtn.click();
     await fixture.whenStable();
-    expect(m.freeRunOverride()).toBe(true);
+    expect(m.calls.setFreeRun).toEqual([true]);
     expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
     expect(freeRunBtn.disabled).toBe(false);
     expect(freeRunBtn.getAttribute('title')).toBe('フリーラン上書き中 — クリックでシナリオに戻す');
 
-    // While stopping in FreeRun: stays lit (aria-pressed=true, opacity>=0.95) and Stop label stays fixed 停止
+    // While stopping in FreeRun: stays lit (aria-pressed=true) and editable for next launch (D7), Stop label stays fixed
     m.status.set(onlineStatus({ run: 'stopping', run_id: 'r1', file: 'sim.yaml' }));
     m.setControl('stop', {
       reason: { code: 'already-stopping', message: 'already stopping' },
     });
     await fixture.whenStable();
-    expect(freeRunBtn.disabled).toBe(true);
+    expect(freeRunBtn.disabled).toBe(false);
     expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(Number(getComputedStyle(freeRunBtn).opacity)).toBeGreaterThanOrEqual(0.95);
     expect(stopBtn.textContent).toContain('停止');
     expect(stopBtn.textContent).not.toContain('止めています');
     expect(stopBtn.getAttribute('title')).toBe('停止を要求しました。');
 
-    // Active run with scenario reflects scenario mode (aria-pressed=false)
-    m.session.set({
-      id: 'run-scn',
-      state: 'running',
-      launcher: { running: true },
-      result: null,
-      scenario: { file: 'scenarios/a.yaml' },
-      intent: { scenario: 'scenarios/a.yaml' },
-    } as unknown as SessionView);
-    await fixture.whenStable();
-    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
-    expect(freeRunBtn.disabled).toBe(true);
-    m.session.set(null);
-
-    // Toggle FreeRun OFF once idle again
-    m.setControl('stop', { reason: null });
-    m.status.set(onlineStatus({ file: 'sim.yaml' }));
-    await fixture.whenStable();
-    expect(freeRunBtn.disabled).toBe(false);
+    // Toggle FreeRun OFF while running edits next-run draft without touching active run (D7)
     freeRunBtn.click();
     await fixture.whenStable();
-    expect(m.freeRunOverride()).toBe(false);
+    expect(m.calls.setFreeRun).toEqual([true, false]);
     expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
 
     // When no scenario is selected at all -> effectiveFreeRun=true, disabled=true, and stays glowing
-    m.launchDraft.set({
-      file: 'sim.yaml',
-      intent: { variant: 'fast' },
-      pageBlocked: false,
-      onRunPage: false,
-    });
+    m.draftSnapshot.set(makeDraftSnapshot({ file: 'sim.yaml', scenario: null }));
     await fixture.whenStable();
     expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
     expect(freeRunBtn.disabled).toBe(true);
@@ -608,8 +578,7 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
   });
 });
 
-describe('ControlBar idle launch-intent overrides with real RunCommands off /run', () => {
-  // 偽のタイマーで BATCH_MS を進める（実時間で待たない）。
+describe('ControlBar LaunchDraft + SpeedPreference integration with real RunCommands off /run', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
@@ -633,9 +602,23 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
     const fixture = TestBed.createComponent(ControlBar);
     const element = fixture.nativeElement as HTMLElement;
     TestBed.tick();
-    http.expectOne('api/app').flush(httpEx.get('app')?.response as object);
+    http.expectOne('api/configs').flush({
+      root: '/root',
+      files: [{ path: 'sim.yaml', simulation: true, modified: '', size: 10 }],
+      truncated: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+      req.flush({
+        file: 'sim.yaml',
+        directory: 'scenarios',
+        found: true,
+        scenarios: [{ name: 'a', path: 'scenarios/a.yaml', title: null }],
+        truncated: false,
+      });
+    }
 
-    // Bring Front online so idle controls are enabled
+    // Bring Front online so idle controls and auto-check are enabled
     fake.last().open();
     fake.last().send((wsEx.get('ws-pass') ?? [])[0]);
     fake.last().send((wsEx.get('ws-pass') ?? [])[1]);
@@ -648,27 +631,39 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
     const freeRunBtn = () =>
       element.querySelector('[data-testid="header-freerun"]') as HTMLButtonElement;
 
-    return { httpEx, wsEx, fake, http, runCommands, speedBtn, startBtn, freeRunBtn };
+    const passDraftCheck = async () => {
+      const checked = runCommands.draft.check();
+      for (const req of http.match('api/check')) {
+        req.flush(httpEx.get('check-passed')?.response as object);
+      }
+      await checked;
+      TestBed.tick();
+    };
+
+    return {
+      httpEx,
+      wsEx,
+      fake,
+      http,
+      runCommands,
+      speedBtn,
+      startBtn,
+      freeRunBtn,
+      passDraftCheck,
+    };
   }
 
-  const scenarioDraft = {
-    file: 'sim.yaml',
-    intent: { variant: 'fast', speed: 1, scenario: 'scenarios/a.yaml', case: 'c1' },
-    pageBlocked: false,
-    onRunPage: false,
-  };
+  it('applies SpeedPreference on start off /run and preserves preferred speed after start (D7)', async () => {
+    const { httpEx, http, runCommands, speedBtn, startBtn, passDraftCheck } =
+      await mountControlBar();
 
-  it('applies Tier 2 idle draftSpeed off /run when launchDraft.intent.speed is populated', async () => {
-    const { httpEx, http, runCommands, speedBtn, startBtn } = await mountControlBar();
-
-    // Off /run after visiting /run — launchDraft.intent.speed is already populated (1)
-    runCommands.setLaunchDraft(scenarioDraft);
-    TestBed.tick();
+    runCommands.draft.update({ variant: 'fast', scenario: 'scenarios/a.yaml', case: 'c1' });
+    await passDraftCheck();
     expect(speedBtn('1').getAttribute('aria-pressed')).toBe('true');
 
     speedBtn('2').click();
-    TestBed.tick();
-    expect(runCommands.draftSpeed()).toBe(2);
+    await passDraftCheck();
+    expect(runCommands.preferredSpeed()).toBe(2);
     expect(speedBtn('2').getAttribute('aria-pressed')).toBe('true');
     expect(speedBtn('1').getAttribute('aria-pressed')).toBe('false');
 
@@ -683,19 +678,20 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
       case: 'c1',
       if_current: { instance: '0123456789abcdef', run_id: null },
     });
-    expect(runCommands.draftSpeed()).toBeUndefined();
+    // Preferred speed MUST NOT be cleared on start (D7)
+    expect(runCommands.preferredSpeed()).toBe(2);
     firstRun.flush(httpEx.get('run')?.response as object);
   });
 
-  it('applies both FreeRun override and Tier 2 idle draftSpeed off /run', async () => {
-    const { httpEx, http, runCommands, speedBtn, startBtn, freeRunBtn } = await mountControlBar();
+  it('applies both FreeRun and SpeedPreference off /run while preserving scenario in draft (D6/D7)', async () => {
+    const { httpEx, http, runCommands, speedBtn, startBtn, freeRunBtn, passDraftCheck } =
+      await mountControlBar();
 
-    runCommands.setLaunchDraft(scenarioDraft);
+    runCommands.draft.update({ variant: 'fast', scenario: 'scenarios/a.yaml', case: 'c1' });
     TestBed.tick();
-
     freeRunBtn().click();
     speedBtn('max').click();
-    TestBed.tick();
+    await passDraftCheck();
     expect(speedBtn('max').getAttribute('aria-pressed')).toBe('true');
 
     startBtn().click();
@@ -707,12 +703,14 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
       speed: 'max',
       if_current: { instance: '0123456789abcdef', run_id: null },
     });
-    expect(runCommands.draftSpeed()).toBeUndefined();
+    expect(runCommands.preferredSpeed()).toBe('max');
+    expect(runCommands.draftSnapshot().selection.scenario).toBe('scenarios/a.yaml');
     secondRun.flush(httpEx.get('run')?.response as object);
   });
 
-  it('applies Tier 2 idle draftSpeed off /run when starting from ended session.intent without launchDraft', async () => {
-    const { httpEx, wsEx, fake, http, runCommands, speedBtn, startBtn } = await mountControlBar();
+  it('does not leak another screen ended session speed into SpeedPreference off /run (D7)', async () => {
+    const { httpEx, wsEx, fake, http, runCommands, speedBtn, startBtn, passDraftCheck } =
+      await mountControlBar();
 
     const baseSession = ((wsEx.get('ws-pass') ?? [])[3] as { session: Record<string, unknown> })
       .session;
@@ -723,7 +721,7 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
         ...baseSession,
         id: 'ended-1',
         file: 'sim.yaml',
-        speed: 1,
+        speed: 5,
         state: 'ended',
         launcher: {
           mode: 'cold',
@@ -737,7 +735,7 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
           ...(baseSession['allowed'] as Record<string, unknown>),
           start: { ok: true, reason: null, message: null },
         },
-        intent: { variant: 'small', speed: 1 },
+        intent: { variant: 'small', speed: 5 },
         result: {
           vehicle_sil_run: 3,
           file: 'sim.yaml',
@@ -757,11 +755,13 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
       },
     });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
-    TestBed.tick();
+    await passDraftCheck();
+    // Another screen's speed (5x) does NOT overwrite idle effective speed (default 1x)
     expect(speedBtn('1').getAttribute('aria-pressed')).toBe('true');
+    expect(runCommands.preferredSpeed()).toBeNull();
 
     speedBtn('5').click();
-    TestBed.tick();
+    await passDraftCheck();
     expect(speedBtn('5').getAttribute('aria-pressed')).toBe('true');
 
     startBtn().click();
@@ -769,11 +769,10 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
     expect(thirdRun.request.body).toEqual({
       file: 'sim.yaml',
       disable: [],
-      variant: 'small',
       speed: 5,
       if_current: { instance: '0123456789abcdef', run_id: 'ended-1' },
     });
-    expect(runCommands.draftSpeed()).toBeUndefined();
+    expect(runCommands.preferredSpeed()).toBe(5);
     thirdRun.flush(httpEx.get('run')?.response as object);
   });
 });
@@ -856,11 +855,13 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
       target: runTarget,
       speed: 1,
       paused: false,
-      launchDraft: {
+      draft: {
         file: 'connect.yaml',
-        intent: { connect: { ETH_EXT: 'fake0' } },
-        pageBlocked: false,
-        timeLock: { locked: true, because: ['ETH_EXT'] },
+        timeLock: {
+          locked: true,
+          because: ['ETH_EXT'],
+          reason: { code: 'outside-real-time', message: 'real-time lock active (ETH_EXT)' },
+        },
       },
       staged: new Map([['Engine.engine.mode', 1]]),
       controls: {
@@ -874,10 +875,11 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
       },
     });
 
-    // 1. Explicit 1x real-time lock badge visible from pre-run timeLock
+    // 1. Explicit 1x real-time lock badge visible from SpeedPreference.realTimeLock with reason
     const lockBadge = el.querySelector('[data-testid="header-realtime-lock"]');
     expect(lockBadge?.textContent).toContain('1x 実時間固定');
     expect(lockBadge?.textContent).toContain('ETH_EXT');
+    expect(lockBadge?.getAttribute('title')).toContain('real-time lock active (ETH_EXT)');
 
     // 2. 1-click Disconnect external monitor & Start action visible and dispatches cleanly
     const disconnectBtn = el.querySelector<HTMLButtonElement>(
@@ -886,9 +888,7 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     expect(disconnectBtn).not.toBeNull();
     expect(disconnectBtn.textContent).toContain('外部モニターを切断して開始');
     disconnectBtn.click();
-    expect(m.calls.disconnectAndStart).toEqual([
-      { intent: { connect: { ETH_EXT: 'fake0' } }, file: 'connect.yaml' },
-    ]);
+    expect(m.calls.disconnectAndStart).toBe(1);
 
     // 3. Staged Step-0 parameter count pill, tooltip, & clear button (idle vs active)
     const stagedPill = el.querySelector('[data-testid="header-staged-params"]');
@@ -958,15 +958,10 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
   });
 
   it('surfaces action failure and disconnect-monitor error off /run and deduplicates both on /run', async () => {
-    const draft = {
-      file: 'forever.yaml',
-      intent: { scenario: 'scenarios/throttle.yaml' },
-      pageBlocked: false,
-      onRunPage: false,
-    };
     const { m, fixture, el } = await mountControlBar({
       status: { file: 'forever.yaml' },
-      launchDraft: draft,
+      draft: { file: 'forever.yaml', scenario: 'scenarios/throttle.yaml' },
+      onRunPage: false,
       staged: new Map([['Engine.engine.mode', 1]]),
       controls: { start: OK_CONTROL },
       failure: {
@@ -989,14 +984,13 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     expect(el.querySelector('[data-testid="header-action-error-clear-staged"]')).not.toBeNull();
 
     // On /run: both banners are suppressed in app-control-bar to avoid duplicating run-page banners
-    m.launchDraft.set({ ...draft, onRunPage: true });
+    m.onRunPage.set(true);
     await fixture.whenStable();
     expect(el.querySelector('[data-testid="disconnect-monitor-error"]')).toBeNull();
     expect(el.querySelector('[data-testid="header-action-error"]')).toBeNull();
 
     // Returning off /run restores the banner; the clear-staged button asks RunCommands to clear
-    // (that it also clears the refusal is RunCommands' job: run-commands.spec.ts)
-    m.launchDraft.set(draft);
+    m.onRunPage.set(false);
     await fixture.whenStable();
     (
       el.querySelector('[data-testid="header-action-error-clear-staged"]') as HTMLButtonElement

@@ -1,7 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
-import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { BehaviorSubject } from 'rxjs';
 import { RunCommands } from '../core/session/run-commands';
 import { useRunPageHarness } from './run-page-test-harness';
@@ -131,29 +130,29 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(stopCheck.request.body).toEqual({
       file: 'bad-lines.yaml',
       disable: [],
-      manual: [],
       scenario,
-      speed: 1,
       stop_at_ms: 1003,
     });
     stopCheck.flush(response('check-passed'));
     await settle();
 
     // Switch to 'pause' (handover): stop-at-ms becomes disabled/cleared, stop_at_ms omitted everywhere
+    const commands = TestBed.inject(RunCommands);
     element(fixture, 'after-scenario-pause', 'input[type="radio"]').click();
     TestBed.tick();
     expect(stopInput.disabled).toBe(true);
     expect(stopInput.value).toBe('');
-    expect(pageIntent.get()).toMatchObject({ scenario, after_scenario: 'pause' });
-    expect(pageIntent.get().stop_at_ms).toBeUndefined();
+    expect(commands.draftSnapshot().checkRequest?.intent).toMatchObject({
+      scenario,
+      after_scenario: 'pause',
+    });
+    expect(commands.draftSnapshot().checkRequest?.intent.stop_at_ms).toBeUndefined();
     const pauseCheck = await checkRequest();
     const handover = {
       file: 'bad-lines.yaml',
       disable: [],
-      manual: [],
       scenario,
       after_scenario: 'pause',
-      speed: 1,
     };
     expect(pauseCheck.request.body).toEqual(handover);
     pauseCheck.flush(response('check-passed'));
@@ -288,7 +287,6 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(checkReq.request.body).toEqual({
       file: 'forever.yaml',
       disable: [],
-      manual: [],
       scenario,
       after_scenario: 'pause',
       speed: 1,
@@ -297,14 +295,18 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     await advance(1);
     await settle();
 
+    const commands = TestBed.inject(RunCommands);
     const stopInput = element<HTMLInputElement>(fixture, 'stop-at-ms');
     expect(element<HTMLInputElement>(fixture, 'after-scenario-pause', 'input').checked).toBe(true);
     expect(stopInput.disabled).toBe(true);
     expect(stopInput.value).toBe('');
     expect(text(fixture, 'blocked')).toBe('');
     expect(disabled(button(fixture, 'start'))).toBe(false);
-    expect(pageIntent.get()).toMatchObject({ scenario, after_scenario: 'pause' });
-    expect(pageIntent.get().stop_at_ms).toBeUndefined();
+    expect(commands.draftSnapshot().checkRequest?.intent).toMatchObject({
+      scenario,
+      after_scenario: 'pause',
+    });
+    expect(commands.draftSnapshot().checkRequest?.intent.stop_at_ms).toBeUndefined();
   });
 
   it('shows calm guidance for variant and case usage, sends typed params, and restores session.intent on session switch', async () => {
@@ -433,18 +435,18 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     );
     await flushChecks();
 
-    // afterScenario was restored to 'pause' from session.intent (not reset to 'stop')
-    expect(element<HTMLInputElement>(fixture, 'after-scenario-pause', 'input').checked).toBe(true);
+    // Incoming ended session does NOT overwrite the operator's LaunchDraft (D7)
+    expect(element<HTMLInputElement>(fixture, 'after-scenario-pause', 'input').checked).toBe(false);
 
-    // Selecting an idle Tier 2 speed before clicking rerun must not alter session.intent.speed or wipe draftSpeed
+    // Selecting an idle Tier 2 speed before clicking rerun must not alter session.intent.speed or wipe preferredSpeed
     button(fixture, 'header-speed-2').click();
     TestBed.tick();
     await flushChecks();
     expect(button(fixture, 'header-speed-2').getAttribute('aria-pressed')).toBe('true');
 
-    // Clicking rerun sends session.intent directly to POST /api/run without consuming draftSpeed
+    // Clicking rerun sends session.intent directly to POST /api/run without consuming preferredSpeed
     const runCommands = TestBed.inject(RunCommands);
-    expect(runCommands.draftSpeed()).toBe(2);
+    expect(runCommands.preferredSpeed()).toBe(2);
     button(fixture, 'scenario-rerun').click();
     const rerunReq = harness.http.expectOne('api/run');
     expect(rerunReq.request.body).toEqual({
@@ -452,9 +454,22 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       ...endedIntent,
       if_current: { instance: '0123456789abcdef', run_id: '42' },
     });
-    expect(runCommands.draftSpeed()).toBe(2);
+    expect(runCommands.preferredSpeed()).toBe(2);
     rerunReq.flush(response('run'));
+    // Rerun does not wipe SpeedPreference; once the rerun ends, idle effective speed returns to 2 (D7)
+    expect(runCommands.preferredSpeed()).toBe(2);
+    await harness.sendSession(
+      scenarioSession({
+        id: '43',
+        intent: endedIntent,
+        scenarioCase: 'c1',
+        params: params(75, '0123', 'request_file'),
+      }),
+      60,
+    );
+    await flushChecks();
     await settle();
+    expect(runCommands.preferredSpeed()).toBe(2);
     expect(button(fixture, 'header-speed-2').getAttribute('aria-pressed')).toBe('true');
   });
 
@@ -538,7 +553,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     smallCheck.flush(makeCheck('small', null, 40, 'usage'));
     await settle();
 
-    // External session update while idle refreshes input display to the new intent params
+    // External session update while idle does NOT overwrite operator's LaunchDraft params (D7)
     page.selectCase('case_a');
     await passCheck(makeCheck('small', 'case_a', 40));
     type(thrInput(), '55');
@@ -558,10 +573,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       }),
       60,
     );
-    await passCheck(makeCheck('small', 'case_a', 77));
-    expect(thrInput().value).toBe('77');
+    await settle();
+    expect(thrInput().value).toBe('55');
 
-    // Switching to case_b after an ended case_a session does not apply case_a's session.intent.params
+    // Switching to case_b clears params via LaunchDraft reducer
     page.selectCase('case_b');
     const afterSessionCaseB = await checkRequest();
     expect(body(afterSessionCaseB)['params']).toBeUndefined();
@@ -660,18 +675,24 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     });
     await flushChecks();
 
-    // Variant badges shown on both Scenario and Result cards; no stale banners yet
+    // Variant badges shown on both Scenario and Result cards; draft differs from ended session until matching target is chosen
     expect(text(fixture, 'scenario-variant')).toContain('small');
     expect(text(fixture, 'result-variant')).toContain('small');
+    expect(element(fixture, 'stale-scenario-result')).not.toBeNull();
+
+    const page = harness.runPage<{
+      selectVariant: (v: string | null) => void;
+      selectScenario: (s: string | null) => void;
+      recordAfterFailMs: () => string;
+    }>(fixture);
+    page.selectVariant('small');
+    page.selectScenario(firstScenario);
+    await flushChecks();
     expect(element(fixture, 'stale-scenario-result')).toBeNull();
     expect(element(fixture, 'stale-run-result')).toBeNull();
     expect(button(fixture, 'start').textContent).toContain('開始');
 
     // Switching scenario marks previous result stale across status bar, scenario card, and result card
-    const page = harness.runPage<{
-      selectScenario: (s: string | null) => void;
-      recordAfterFailMs: () => string;
-    }>(fixture);
     page.selectScenario(secondScenario);
     await flushChecks();
     expect(text(fixture, 'outcome')).toContain('前の実行:');
@@ -680,13 +701,12 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(text(fixture, 'stale-scenario-result')).toContain(firstScenario);
     expect(text(fixture, 'stale-run-result')).toContain(firstScenario);
 
-    // 1-click failure tail rerun sets recordAfterFailMs='500' and starts with record_after_fail_ms: 500
-    // without overwriting session.intent.speed or wiping an unrelated idle draftSpeed
+    // 1-click failure tail rerun starts with record_after_fail_ms: 500 without mutating draft or preferredSpeed
     const runCommands = TestBed.inject(RunCommands);
     button(fixture, 'header-speed-5').click();
     TestBed.tick();
     await flushChecks();
-    expect(runCommands.draftSpeed()).toBe(5);
+    expect(runCommands.preferredSpeed()).toBe(5);
     const tailBtn = button(fixture, 'rerun-with-tail');
     expect(tailBtn.textContent).toContain('+500 ms');
     tailBtn.click();
@@ -698,14 +718,9 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       speed: 1,
       record_after_fail_ms: 500,
     });
-    expect(runCommands.draftSpeed()).toBe(5);
+    expect(runCommands.preferredSpeed()).toBe(5);
     runReq.flush(response('run'));
-    expect(page.recordAfterFailMs()).toBe('500');
-
-    // Switching scenarios preserves recordAfterFailMs on the same config file
-    page.selectScenario(firstScenario);
-    TestBed.tick();
-    expect(page.recordAfterFailMs()).toBe('500');
+    expect(page.recordAfterFailMs()).toBe('');
   });
 
   describe('Tier 2 header-freerun override', () => {
@@ -822,6 +837,105 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       const runReq = harness.http.expectOne('api/run');
       expect(body(runReq)['scenario']).toBeUndefined();
       expect(body(runReq)['params']).toBeUndefined();
+    });
+
+    it('enables start-paused while FreeRun is ON and preserves scenario across a full FreeRun start/stop cycle (D6 regressions a & b)', async () => {
+      const scenario = harness.scenarioPath();
+      const fixture = await openWithFiles();
+      const commands = TestBed.inject(RunCommands);
+      await passCheck();
+
+      const page = harness.runPage<Page & { scenarioChoice: () => string | null }>(fixture);
+      const startPausedBox = () =>
+        element<HTMLInputElement>(fixture, 'start-paused', 'input[type="checkbox"]');
+      const freeRunBtn = button(fixture, 'header-freerun');
+
+      // Select scenario -> start-paused is disabled while scenario is active
+      page.selectScenario(scenario);
+      await passCheck();
+      expect(startPausedBox().disabled).toBe(true);
+
+      // D6 Bug (a): Toggle FreeRun ON -> start-paused MUST be enabled and forward start_paused: true
+      freeRunBtn.click();
+      TestBed.tick();
+      expect(startPausedBox().disabled).toBe(false);
+      startPausedBox().click();
+      TestBed.tick();
+      const freeCheck = await checkRequest();
+      expect(body(freeCheck)['scenario']).toBeUndefined();
+      expect(body(freeCheck)['start_paused']).toBe(true);
+      freeCheck.flush(response('check-passed'));
+      await advance(1);
+      await settle();
+
+      // Start FreeRun session and receive running + ended session events without scenario
+      button(fixture, 'start').click();
+      const runReq = harness.http.expectOne('api/run');
+      expect(body(runReq)['scenario']).toBeUndefined();
+      expect(body(runReq)['start_paused']).toBe(true);
+      runReq.flush(response('run'));
+
+      const runningBase = (server('ws-pass')[3] as { session: Record<string, unknown> }).session;
+      await harness.sendSession(
+        {
+          ...runningBase,
+          id: 'freerun-1',
+          file: 'bad-lines.yaml',
+          state: 'running',
+          scenario: null,
+          intent: { disable: [], start_paused: true },
+          result: null,
+        },
+        10,
+      );
+      await harness.sendSession(
+        harness.endedSession({
+          id: 'freerun-1',
+          file: 'bad-lines.yaml',
+          scenario: null,
+          intent: { disable: [], start_paused: true },
+        }),
+        12,
+      );
+      await settle();
+
+      // D6 Bug (b): Preserved scenario MUST NOT be wiped by starting/stopping the FreeRun session!
+      expect(page.scenarioChoice()).toBe(scenario);
+      expect(commands.draftSnapshot().selection.scenario).toBe(scenario);
+      expect(commands.draftSnapshot().selection.freeRun).toBe(true);
+
+      // Toggle FreeRun OFF -> restores scenario cleanly and disables start-paused again
+      freeRunBtn.click();
+      TestBed.tick();
+      expect(startPausedBox().disabled).toBe(true);
+      const restoredCheck = await checkRequest();
+      expect(body(restoredCheck)['scenario']).toBe(scenario);
+      expect(body(restoredCheck)['start_paused']).toBeUndefined();
+      restoredCheck.flush(response('check-passed'));
+      await settle();
+
+      // Toggle FreeRun ON, drop the scenario from reloaded scenarios list, then toggle FreeRun OFF -> refuses (never silent free-run)
+      freeRunBtn.click();
+      TestBed.tick();
+      (await checkRequest()).flush(response('check-passed'));
+      await settle();
+      const reloaded = commands.draft.reloadScenarios();
+      for (const req of harness.http.match((r) => r.url.startsWith('api/scenarios'))) {
+        req.flush({
+          file: 'bad-lines.yaml',
+          directory: 'scenarios',
+          found: true,
+          scenarios: [],
+          truncated: false,
+        });
+      }
+      await reloaded;
+      freeRunBtn.click();
+      TestBed.tick();
+      expect(commands.draftSnapshot().scenarioStatus).toBe('out-of-list');
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+      expect(text(fixture, 'blocked')).toContain('一覧にありません');
+      harness.http.expectNone('api/run');
     });
   });
 });

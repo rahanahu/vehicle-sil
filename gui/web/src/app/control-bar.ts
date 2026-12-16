@@ -15,22 +15,23 @@ import {
 import { MatDialog, MatDialogRef } from '@angular/material/dialog';
 import { Router } from '@angular/router';
 import {
+  DraftSpeed,
   RunTarget,
-  Speed,
+  extractTimeLock,
   isRunActive,
   isScenarioHandedOver,
   normalizeNumberText,
 } from '@vehicle-sil/gui-client';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
-import { RunCommands, extractTimeLock } from './core/session/run-commands';
+import { RunCommands } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
-import { ServerInfo } from './core/session/server-info';
 import { SimulationTime } from './core/session/simulation-time';
 import { settledAfter } from './core/streams/stream-signals';
 import { ForceStopDialog } from './run/force-stop-dialog';
 import { failureLine } from './run/labels';
 import { GlobalCrashAlert, extractCrashAlert } from './run/launcher-stderr';
+import { blockedByDraft } from './run/run-guidance';
 import { ACTION_GUARD, computeRunOutcome, stopRequestsOf } from './run/run-outcome';
 import {
   WAITING_TEXT,
@@ -413,9 +414,9 @@ class ControlBarAlerts {
             class="transport-btn freerun-toggle"
             data-testid="header-freerun"
             [attr.aria-pressed]="effectiveFreeRun()"
-            [disabled]="isRunActiveOrStarting() || !hasSelectedScenario()"
+            [disabled]="!hasSelectedScenario()"
             [attr.title]="freeRunTitle()"
-            (click)="runCommands.toggleFreeRunOverride?.()"
+            (click)="toggleFreeRun()"
           >
             <span class="btn-mark" aria-hidden="true">◎</span>
             <span class="freerun-label" i18n="@@headerFreeRun">フリーラン</span>
@@ -1138,7 +1139,6 @@ export class ControlBar {
   protected readonly time = inject(SimulationTime);
   protected readonly runCommands = inject(RunCommands);
   private readonly server = inject(ServerConnection);
-  private readonly info = inject(ServerInfo, { optional: true });
   private readonly guardMs = inject(ACTION_GUARD);
 
   private forceDialog: MatDialogRef<ForceStopDialog, boolean> | null = null;
@@ -1166,59 +1166,22 @@ export class ControlBar {
   protected readonly dismissAlertLabel = $localize`:@@crashAlertDismiss:アラートを閉じる`;
   protected readonly switchTo1xLabel = $localize`:@@headerHandoverSpeed1xAria:目標速度を 1x に変更`;
 
-  private readonly speedRange = computed(() => {
-    const infoLimits = this.info?.app.hasValue() ? this.info.app.value().limits : null;
-    const ctrl = this.time.controls().speed;
-    return {
-      min: infoLimits?.speed_min ?? ctrl.min ?? 0.000001,
-      max: infoLimits?.speed_max ?? ctrl.max ?? 1000000,
-      defaultSpeed: (infoLimits?.speed_default ?? 1) as Speed,
-    };
-  });
+  private readonly draftSnapshot = this.runCommands.draftSnapshot;
+  private readonly speedView = this.runCommands.speedView;
 
-  private readonly launchTarget = computed(() => {
-    const draft = this.runCommands.launchDraft?.() ?? null;
-    const initialFile = this.info?.app.hasValue() ? this.info.app.value().initial_file : null;
-    const file = draft ? draft.file : (this.runCommands.status().file ?? initialFile);
-    const session = this.server.session();
-    const baseIntent = draft
-      ? draft.intent
-      : session?.file === file && session?.intent
-        ? { ...session.intent }
-        : {};
-    const freeRun = this.runCommands.freeRunOverride?.() ?? false;
-    const sessionDiffersOffRunPage =
-      freeRun &&
-      session !== null &&
-      !isRunActive(session) &&
-      this.runCommands.status().run !== 'starting' &&
-      session.scenario != null;
-    return {
-      file,
-      intent: baseIntent,
-      hasSelectedScenario: Boolean(baseIntent.scenario),
-      hasDraftOrServerFile: draft !== null || file !== null || !this.info,
-      pageBlocked: draft?.pageBlocked ?? false,
-      blockedReason: draft?.blockedReason ?? null,
-      otherSelection: (draft?.otherSelection ?? false) || sessionDiffersOffRunPage,
-      onRunPage: draft?.onRunPage ?? false,
-      timeLock: draft?.timeLock ?? null,
-    };
-  });
+  protected readonly hasSelectedScenario = computed(
+    () => this.draftSnapshot().selection.scenario !== null,
+  );
 
-  protected readonly hasSelectedScenario = computed(() => this.launchTarget().hasSelectedScenario);
+  private readonly draftFreeRun = computed(() => this.draftSnapshot().selection.freeRun);
 
-  protected readonly effectiveFreeRun = computed(() => {
-    const session = this.server.session();
-    if (isRunActive(session) && !session!.result) {
-      return !session!.intent?.scenario && !session!.scenario;
-    }
-    return (this.runCommands.freeRunOverride?.() ?? false) || !this.hasSelectedScenario();
-  });
+  protected readonly effectiveFreeRun = computed(
+    () => this.draftFreeRun() || !this.hasSelectedScenario(),
+  );
 
   protected readonly freeRunTitle = computed(() => {
     if (!this.effectiveFreeRun()) return this.freeRunScenarioTitle;
-    return this.hasSelectedScenario() && (this.runCommands.freeRunOverride?.() ?? false)
+    return this.hasSelectedScenario() && this.draftFreeRun()
       ? this.freeRunOverrideTitle
       : this.freeRunNoScenarioTitle;
   });
@@ -1294,19 +1257,25 @@ export class ControlBar {
   protected readonly startBlocked = computed<string | null>(() => {
     const control = this.runCommands.controls().start;
     if (control.reason) return reasonText('start', control.reason);
-    const target = this.launchTarget();
-    if (target.pageBlocked) return target.blockedReason ?? $localize`設定を確認してください。`;
-    if (target.file === null && target.hasDraftOrServerFile && this.info) {
-      return $localize`実行の画面で構成ファイルを選んでください。`;
+    const snap = this.draftSnapshot();
+    // Off /run, keep Start clickable when the only draft refusal is staged-parameters-with-scenario
+    // so clicking Start refuses locally with 0 POST /api/run and opens the alert strip with 1-click clear.
+    if (
+      !(this.runCommands.onRunPage?.() ?? false) &&
+      snap.file !== null &&
+      snap.startRefusal?.code === 'staged-parameters-with-scenario'
+    ) {
+      return null;
     }
-    return null;
+    const blocked = blockedByDraft(snap);
+    return blocked[0] ?? null;
   });
 
   protected readonly canDisconnectMonitorAndStart = computed(() => {
     if (this.isRunActiveOrStarting()) return false;
     if (!isCanMonitorStartBlock(this.runCommands.controls().start.reason)) return false;
-    const target = this.launchTarget();
-    return !target.pageBlocked && target.file !== null;
+    const snap = this.draftSnapshot();
+    return snap.file !== null && blockedByDraft(snap).length === 0;
   });
 
   protected readonly disconnectingAndStarting = computed(
@@ -1314,7 +1283,7 @@ export class ControlBar {
   );
   protected readonly disconnectStartError = computed<{ text: string; english: boolean } | null>(
     () => {
-      if (this.launchTarget().onRunPage) return null;
+      if (this.runCommands.onRunPage?.() ?? false) return null;
       const text = this.runCommands.disconnectStartError?.() ?? null;
       if (!text) return null;
       const english = this.runCommands.disconnectStartErrorEnglish?.() ?? true;
@@ -1323,7 +1292,7 @@ export class ControlBar {
   );
   private readonly dismissedActionErrorKey = signal<string | null>(null);
   protected readonly actionError = computed<HeaderActionError | null>(() => {
-    if (this.launchTarget().onRunPage) return null;
+    if (this.runCommands.onRunPage?.() ?? false) return null;
     const failure = this.runCommands.failure?.() ?? null;
     const line = failureLine(failure);
     if (!failure || !line) return null;
@@ -1357,7 +1326,7 @@ export class ControlBar {
   protected readonly startDescribedBy = computed(() => {
     if (this.startBlocked() === null) return null;
     if (this.stopApplies()) return 'run-outcome';
-    return this.launchTarget().onRunPage ? 'run-reason' : 'header-start-why';
+    return (this.runCommands.onRunPage?.() ?? false) ? 'run-reason' : 'header-start-why';
   });
 
   protected readonly pauseWhy = computed(() => this.timeWhy('pause'));
@@ -1379,11 +1348,12 @@ export class ControlBar {
     () => this.time.controls().step.ok && this.stepMs() !== null,
   );
 
-  /** Explicit 1-line persistent `1x` real-time lock badge when `time_lock` / `outside-real-time` is active. */
+  /** Explicit 1-line persistent `1x` real-time lock badge from `SpeedPreference.realTimeLock` / active controls. */
   protected readonly realTimeLock = computed<{ label: string; title: string } | null>(() => {
     const session = this.server.session();
     const active = isRunActive(session) && !session!.result;
-    const lockFromCheck = active ? extractTimeLock(session?.check) : this.launchTarget().timeLock;
+    const speedLock = this.speedView().realTimeLock;
+    const lockFromCheck = active ? extractTimeLock(session?.check) : null;
 
     const controls = this.time.controls();
     const lockReasons = active
@@ -1399,15 +1369,20 @@ export class ControlBar {
         ].filter((r) => r?.code === 'outside-real-time')
       : [];
 
-    const locked = lockFromCheck?.locked === true || lockReasons.length > 0;
+    const locked =
+      speedLock?.locked === true || lockFromCheck?.locked === true || lockReasons.length > 0;
     if (!locked) return null;
 
-    const because = lockFromCheck?.because ?? [];
+    const because =
+      speedLock && speedLock.because.length > 0
+        ? speedLock.because
+        : (lockFromCheck?.because ?? []);
     const label =
       because.length > 0
         ? $localize`:@@headerRealTimeLockBecause:1x 実時間固定 (${because.join(', ')}:because:)`
         : $localize`:@@headerRealTimeLock:1x 実時間固定`;
     const title =
+      speedLock?.reason?.message ??
       lockReasons[0]?.message ??
       $localize`:@@headerRealTimeLockTitle:外部接続または bridge により実時間 (1x) に固定されています`;
     return { label, title };
@@ -1468,7 +1443,7 @@ export class ControlBar {
       starting: this.runCommands.starting(),
       stopWhileStarting: this.runCommands.stopWhileStarting?.() ?? false,
       paused: this.time.paused(),
-      otherSelection: this.launchTarget().otherSelection,
+      otherSelection: this.runCommands.otherSelection?.() ?? false,
     }),
   );
 
@@ -1532,22 +1507,23 @@ export class ControlBar {
     return controlLine(op, this.time.controls()[op]);
   }
 
+  protected toggleFreeRun(): void {
+    if (!this.hasSelectedScenario()) return;
+    this.runCommands.draft.setFreeRun(!this.draftFreeRun());
+  }
+
   protected pressStart(): void {
     if (this.startBlocked() !== null || !this.startArmed()) return;
-    const { file, intent } = this.launchTarget();
-    if (file === null) return;
     this.dismissedActionErrorKey.set(null);
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    this.runCommands.start(intent, file);
+    void this.runCommands.startDraft();
   }
 
   protected pressDisconnectMonitorAndStart(): void {
     if (!this.canDisconnectMonitorAndStart() || this.disconnectingAndStarting()) return;
-    const { file, intent } = this.launchTarget();
-    if (file === null) return;
     this.dismissedActionErrorKey.set(null);
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    void this.runCommands.disconnectMonitorAndStart?.(intent, file);
+    void this.runCommands.disconnectMonitorAndStart?.();
   }
 
   protected pressStop(): void {
@@ -1605,27 +1581,17 @@ export class ControlBar {
     void this.router?.navigate(['/'], { fragment });
   }
 
-  protected isSpeedSelected(value: number | 'max'): boolean {
+  protected isSpeedSelected(value: DraftSpeed): boolean {
     if (this.timeButtonsShown()) return this.time.speed() === value;
-    const { file, intent } = this.launchTarget();
-    const effective = this.runCommands.applyLaunchOverrides
-      ? this.runCommands.applyLaunchOverrides(intent)
-      : (() => {
-          const draft = this.runCommands.draftSpeed?.();
-          return draft !== undefined ? { ...intent, speed: draft } : intent;
-        })();
-    if (effective.speed !== undefined) return effective.speed === value;
-    const session = this.server.session();
-    const fallback = session?.file === file ? session?.speed : null;
-    return (fallback ?? this.speedRange().defaultSpeed) === value;
+    return this.speedView().effective === value;
   }
 
-  protected isSpeedEnabled(value: number | 'max'): boolean {
+  protected isSpeedEnabled(value: DraftSpeed): boolean {
     if (!this.timeButtonsShown()) {
       if (this.runCommands.status().link !== 'online' || this.runCommands.starting()) return false;
-      if (value === 'max') return true;
-      const { min, max } = this.speedRange();
-      return value >= min && value <= max;
+      const limits = this.speedView().limits;
+      if (value === 'max') return limits.fastest;
+      return value >= limits.min && value <= limits.max;
     }
     const control = this.time.controls().speed;
     if (!control.ok) return false;
@@ -1633,16 +1599,9 @@ export class ControlBar {
     return value >= control.min && value <= control.max;
   }
 
-  protected selectSpeed(
-    value: number | 'max',
-    target: RunTarget | null = this.time.target(),
-  ): void {
+  protected selectSpeed(value: DraftSpeed, target: RunTarget | null = this.time.target()): void {
     if (!this.isSpeedEnabled(value)) return;
-    if (!this.timeButtonsShown()) {
-      this.runCommands.setDraftSpeed?.(value);
-      return;
-    }
-    void this.time.setSpeed(value, target);
+    void this.runCommands.setSpeed(value, target);
   }
 
   protected pause(target: RunTarget | null): void {
