@@ -387,7 +387,18 @@ class RunManager:
     def _is_locally_ended(run: Run) -> bool:
         ls = run.session.launcher_state if isinstance(run.session.launcher_state, dict) else None
         wt = run.variables.time
-        return (wt is not None and wt.ended) or (ls is not None and ls.get("phase") == "ended")
+        return (
+            run.session.state == "ended"
+            or run.variables.state == "ended"
+            or run.variables.final_snapshot is not None
+            or run.variables.closed
+            or run.variables._closing
+            or run.session.phase == "ended"
+            or run.session.result is not None
+            or not run.session.launcher_running
+            or (wt is not None and wt.ended)
+            or (ls is not None and ls.get("phase") == "ended")
+        )
 
     @staticmethod
     def _resolve_local_pause_point(run: Run) -> tuple[int | None, int | None, bool] | None:
@@ -411,7 +422,17 @@ class RunManager:
         if ls is not None and ls_epoch is None and ls.get("paused") is False:
             return None
         if wt is not None and (ls_epoch is None or wt.time_epoch > ls_epoch):
-            return (wt.now_ns, wt.time_epoch, _time_is_holding(wt)) if wt_paused else None
+            if not wt_paused:
+                return None
+            if (
+                ls is not None
+                and ls_epoch is None
+                and ls_paused
+                and ls_ns is not None
+                and (ls_ns, not bool(ls.get("holding"))) > (wt.now_ns, not _time_is_holding(wt))
+            ):
+                return ls_ns, None, bool(ls.get("holding"))
+            return wt.now_ns, wt.time_epoch, _time_is_holding(wt)
         if ls_epoch is not None and (wt is None or ls_epoch > wt.time_epoch):
             if ls_paused and ls_ns is not None:
                 return ls_ns, ls_epoch, bool(ls.get("holding"))
