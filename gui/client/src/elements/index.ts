@@ -4,7 +4,7 @@
 // does not import it.
 import { DEFAULT_UI_TEXT, setUiText } from '../index';
 import type { UiTextDictionary, UiTextInput, UiTextKey, UiTextResolver } from '../index';
-import { intentFor, pageIntent } from './page-intent';
+import { pageIntent } from './page-intent';
 import type { IntentPatch, IntentStore } from './page-intent';
 import { VsilPartElement } from './part';
 import { setReasonText } from './reasons';
@@ -47,7 +47,7 @@ import {
   VsilWritingVariablePartElement,
 } from './variable-parts';
 
-export { DEFAULT_UI_TEXT, intentFor, pageIntent, setReasonText, setUiText };
+export { DEFAULT_UI_TEXT, pageIntent, setReasonText, setUiText };
 export type {
   BooleanAttr,
   ElementContract,

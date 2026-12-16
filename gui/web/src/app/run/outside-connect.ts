@@ -6,6 +6,7 @@ import {
   OnInit,
   Signal,
   computed,
+  effect,
   inject,
   input,
   output,
@@ -275,6 +276,36 @@ export class OutsideChoice {
         : [],
     );
   });
+
+  private previousFile: string | null = null;
+  private previousNetworkNames: ReadonlySet<string> = new Set();
+
+  constructor() {
+    effect(() => {
+      const nextFile = this.file();
+      const nextNames = new Set(this.networks().map((n) => n.name));
+      const fileChanged = this.previousFile !== null && nextFile !== this.previousFile;
+      const removed = fileChanged
+        ? [...this.previousNetworkNames]
+        : [...this.previousNetworkNames].filter((name) => !nextNames.has(name));
+      this.previousFile = nextFile;
+      this.previousNetworkNames = nextNames;
+      if (removed.length === 0) return;
+      const current = pageIntent.get().connect;
+      if (!current) return;
+      let changed = false;
+      const next = { ...current };
+      for (const name of removed) {
+        if (Object.hasOwn(next, name)) {
+          delete next[name];
+          changed = true;
+        }
+      }
+      if (changed) {
+        pageIntent.update({ connect: Object.keys(next).length > 0 ? next : undefined });
+      }
+    });
+  }
 
   protected setRemediations(key: string, items: readonly OutsideRemediationItem[]): void {
     this.remediationsByKey.update((current) => ({ ...current, [key]: items }));

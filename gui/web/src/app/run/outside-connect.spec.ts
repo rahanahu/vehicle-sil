@@ -51,10 +51,11 @@ function fakeFront() {
 
 @Component({
   imports: [OutsideChoice],
-  template: `<app-outside-choice [check]="check()" [file]="'connect.yaml'" [hidden]="hidden()" />`,
+  template: `<app-outside-choice [check]="check()" [file]="file()" [hidden]="hidden()" />`,
 })
 class ChoiceHost {
   readonly check = signal<CheckResult | null>(null);
+  readonly file = signal<string | null>('connect.yaml');
   readonly hidden = signal(false);
   readonly connect = connectChoice();
 }
@@ -125,7 +126,7 @@ describe('OutsideChoice', () => {
     await vi.waitFor(() => expect(select.querySelector('option[value="fake0"]')).not.toBeNull());
     expect(fake.front.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
-      { file: 'connect.yaml' },
+      expect.objectContaining({ file: 'connect.yaml', signal: expect.any(AbortSignal) }),
     );
     expect(select.querySelector('option[value="fake0"]')?.textContent).toContain(
       'in use by a vehicle-sil bridge (process 4321)',
@@ -179,6 +180,18 @@ describe('OutsideChoice', () => {
     await fixture.whenStable();
     expect(part('ETH_EXT')).toBe(before);
     expect(fixture.componentInstance.connect()).toEqual({ ETH_EXT: 'fake0' });
+  });
+
+  it('clears the choice when switching files even if the next file has the same network name', async () => {
+    fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
+    await fixture.whenStable();
+    pageIntent.update({ connect: { ETH_EXT: 'fake0' } });
+    expect(fixture.componentInstance.connect()).toEqual({ ETH_EXT: 'fake0' });
+
+    fixture.componentInstance.file.set('other.yaml');
+    fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
+    await fixture.whenStable();
+    expect(fixture.componentInstance.connect()).toEqual({});
   });
 
   it('keeps the part and the choice while hidden (a run), and nothing in it can be reached or opened', async () => {

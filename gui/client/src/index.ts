@@ -595,6 +595,64 @@ export type {
 } from './protocol';
 
 // Reusable view state for custom monitoring screens.
+export {
+  DEFAULT_LAUNCH_DRAFT_SELECTION,
+  DEFAULT_LAUNCH_DRAFT_VALIDATION,
+  FILE_SCOPED_FIELDS,
+  SCENARIO_SCOPED_FIELDS,
+  buildCanonicalLaunchRequest,
+  createInitialLaunchDraftState,
+  evaluateFileStatus,
+  evaluateScenarioStatus,
+  extractTimeLock,
+  isSpeedWithinLimits,
+  reduceLaunchDraft,
+  resolveDefaultFileSelection,
+  resolveEffectiveTimeLock,
+} from './launch-draft-rules';
+export type {
+  CanonicalCheckRequest,
+  CanonicalLaunchBuildContext,
+  CanonicalLaunchBuildResult,
+  CanonicalStartRequest,
+  ConfigsListState,
+  DraftCheckStatus,
+  DraftFileStatus,
+  DraftScenarioStatus,
+  DraftSpeed,
+  FileSelection,
+  LaunchCheckMode,
+  LaunchDraftAction,
+  LaunchDraftCoreState,
+  LaunchDraftPatch,
+  LaunchDraftReduceContext,
+  LaunchDraftReduceResult,
+  LaunchDraftSelection,
+  LaunchDraftValidation,
+  LaunchFileMode,
+  RealTimeLockInfo,
+  ScenarioSelection,
+  ScenariosListState,
+  SpeedLimitsInfo,
+  StagedParameterEntry,
+} from './launch-draft-rules';
+export { createLaunchDraft } from './launch-draft';
+export type {
+  LaunchDraft,
+  LaunchDraftCheckSnapshot,
+  LaunchDraftDisconnectStartOptions,
+  LaunchDraftOptions,
+  LaunchDraftSnapshot,
+  LaunchDraftStartOptions,
+} from './launch-draft';
+export { createSpeedPreference } from './speed-preference';
+export type {
+  IdleTimeLockSource,
+  SpeedPreference,
+  SpeedPreferenceOptions,
+  SpeedPreferenceRealTimeLock,
+  SpeedPreferenceView,
+} from './speed-preference';
 export { createWaveforms } from './waveforms';
 export type { Waveforms, WaveformSeries } from './waveforms';
 export { createVariableEditor } from './variable-editor';
@@ -674,6 +732,7 @@ export const DEFAULT_UI_TEXT = {
   'start-paused': 'Start paused',
   'record-can': 'Record CAN',
   'record-events': 'Record events',
+  'free-run': 'Free run',
   pause: 'Pause',
   resume: 'Resume',
   step: 'Step',

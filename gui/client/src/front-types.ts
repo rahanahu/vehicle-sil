@@ -1354,14 +1354,20 @@ export interface Front {
    * backend that cannot list is an entry with `error`, not a failure. Rejects with an ActionError (`check-busy`,
    * `unknown-network`, ...).
    */
-  connections(request: { network: string }, options?: { file?: string }): Promise<ConnectEntry[]>;
+  connections(
+    request: { network: string },
+    options?: { file?: string; readonly signal?: AbortSignal | undefined },
+  ): Promise<ConnectEntry[]>;
   /**
    * The scenario files next to `file` (default: the start-up file, as for `run.start` and `connections()`; pass the
    * same `file` to this and to `run.start` when a run uses another file), as the list that
    * `client.low.scenarios(file)` gives, without its directory. Give `path` of an entry as `intent.scenario`. Rejects
    * with an ActionError (`no-file` when there is no file to ask for, and the server's code otherwise).
    */
-  scenarios(options?: { file?: string }): Promise<ScenarioFile[]>;
+  scenarios(options?: {
+    file?: string;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<ScenarioFile[]>;
   /**
    * Checks what `intent` would start, without starting it (`POST api/check`), and returns the launcher's check result
    * (`findings`; `time_lock` and `networks[].outside` are in `raw`). Rejects with an ActionError (`target-not-listed`,

@@ -92,7 +92,6 @@ import '@vehicle-sil/gui-client/elements';
 import '@vehicle-sil/gui-client/elements.css';
 import {
   DEFAULT_UI_TEXT,
-  intentFor,
   pageIntent,
   setReasonText,
   setUiText,
@@ -123,7 +122,7 @@ setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
 setUiText({ start: 'Run', 'no-configs': '(none)' });
 setUiText(null);
 const noConfigsLabel: '(no configurations)' = DEFAULT_UI_TEXT['no-configs'];
-const defaultIntent: IntentStore = intentFor();
+const defaultIntent: IntentStore = pageIntent;
 const patchSample: IntentPatch = { scenario: 'scenarios/a.yaml', case: '' };
 pageIntent.update(patchSample);
 pageIntent.setFile('simulation.yaml');
@@ -133,6 +132,8 @@ const sessionEl: VsilSessionElement = document.createElement('vsil-session');
 sessionEl.url = 'http://127.0.0.1:8765/';
 sessionEl.token = 'tok';
 sessionEl.watchPeriodMs = 100;
+sessionEl.file = 'simulation.yaml';
+sessionEl.fileMode = 'selector';
 sessionEl.addEventListener('vsil-status', (ev) => {
   const runState: string = ev.detail.run;
   void runState;
@@ -158,6 +159,7 @@ if (controls) {
   controls.intent = { speed: 'max' };
   controls.labelStart = 'Run';
   controls.file = 'bench.yaml';
+  controls.freeRun = false;
 }
 const caseSelect: VsilCaseSelectElement = document.createElement('vsil-case-select');
 caseSelect.file = 'bench.yaml';

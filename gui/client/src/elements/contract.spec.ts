@@ -47,12 +47,17 @@ type CheckWritable = {
 const _writableVsil: CheckWritable = {
   'vsil-session': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
+    el.speedPreference = p.speedPreference;
     el.url = p.url;
     el.token = p.token;
     el.watchPeriodMs = p.watchPeriodMs;
+    el.file = p.file;
+    el.fileMode = p.fileMode;
   },
   'vsil-config-select': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.value = p.value;
   },
   'vsil-status': (el, p) => {
@@ -60,6 +65,7 @@ const _writableVsil: CheckWritable = {
   },
   'vsil-run-controls': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.intent = p.intent;
     el.labelStart = p.labelStart;
     el.labelStop = p.labelStop;
@@ -68,9 +74,11 @@ const _writableVsil: CheckWritable = {
     el.startPaused = p.startPaused;
     el.recordCan = p.recordCan;
     el.recordEvents = p.recordEvents;
+    el.freeRun = p.freeRun;
   },
   'vsil-time-controls': (el, p) => {
     el.client = p.client;
+    el.speedPreference = p.speedPreference;
     el.speeds = p.speeds;
     el.stepMs = p.stepMs;
     el.labelPause = p.labelPause;
@@ -153,14 +161,17 @@ const _writableVsil: CheckWritable = {
   },
   'vsil-scenario-select': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.file = p.file;
   },
   'vsil-variant-select': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.file = p.file;
   },
   'vsil-case-select': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.file = p.file;
   },
   'vsil-scenario-result': (el, p) => {
@@ -171,6 +182,7 @@ const _writableVsil: CheckWritable = {
   },
   'vsil-connect': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.network = p.network;
     el.file = p.file;
   },
@@ -354,7 +366,7 @@ describe('vsil-* element contracts and property reflection', () => {
         expect(hasAccessor(el, prop), `${tag}.${prop} (from ${attr})`).toBe(true);
       }
     }
-    expect(totalObserved).toBe(74);
+    expect(totalObserved).toBe(77);
   });
 
   it('reflects vsil-session, vsil-config-select, and vsil-meter properties to attributes', async () => {

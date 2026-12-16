@@ -6,6 +6,8 @@ import type {
   Front,
   FrontStatus,
   Intent,
+  LaunchDraft,
+  SpeedPreference,
   WriteOutcomePhase,
   WriteResult,
   WriteValue,
@@ -112,11 +114,17 @@ export interface VsilElementContracts {
       url?: string | undefined;
       token?: string | undefined;
       'watch-period-ms'?: string | number | undefined;
+      file?: string | undefined;
+      'file-mode'?: string | undefined;
     },
     VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
+      speedPreference?: SpeedPreference | null | undefined;
       url?: string | null | undefined;
       token?: string | null | undefined;
       watchPeriodMs?: number | string | null | undefined;
+      file?: string | null | undefined;
+      fileMode?: string | null | undefined;
     },
     VsilSessionEventMap
   >;
@@ -126,6 +134,7 @@ export interface VsilElementContracts {
       value?: string | undefined;
     },
     VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
       value?: string | null | undefined;
     },
     VsilConfigSelectEventMap
@@ -141,8 +150,10 @@ export interface VsilElementContracts {
       'start-paused'?: BooleanAttr | undefined;
       'record-can'?: BooleanAttr | undefined;
       'record-events'?: BooleanAttr | undefined;
+      'free-run'?: BooleanAttr | undefined;
     },
     VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
       intent?: Intent | null | undefined;
       labelStart?: string | null | undefined;
       labelStop?: string | null | undefined;
@@ -151,6 +162,7 @@ export interface VsilElementContracts {
       startPaused?: boolean | undefined;
       recordCan?: boolean | undefined;
       recordEvents?: boolean | undefined;
+      freeRun?: boolean | undefined;
     }
   >;
   'vsil-time-controls': ElementContract<
@@ -164,6 +176,7 @@ export interface VsilElementContracts {
       'label-run-until'?: string | undefined;
     },
     VsilPartProps & {
+      speedPreference?: SpeedPreference | null | undefined;
       speeds?: string | null | undefined;
       stepMs?: number | string | null | undefined;
       labelPause?: string | null | undefined;
@@ -337,6 +350,7 @@ export interface VsilElementContracts {
       file?: string | undefined;
     },
     VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
       file?: string | null | undefined;
     }
   >;
@@ -346,6 +360,7 @@ export interface VsilElementContracts {
       file?: string | undefined;
     },
     VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
       file?: string | null | undefined;
     }
   >;
@@ -355,6 +370,7 @@ export interface VsilElementContracts {
       file?: string | undefined;
     },
     VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
       file?: string | null | undefined;
     }
   >;
@@ -371,6 +387,7 @@ export interface VsilElementContracts {
       file?: string | undefined;
     },
     VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
       network?: string | null | undefined;
       file?: string | null | undefined;
     }

@@ -270,7 +270,10 @@ export interface GuiClient {
    * server. It starts that network's bridge to list (on Windows, Npcap may ask to raise the rights), so ask only when
    * the user opens the choice. Waits in the queue of the checks, as long as `check`.
    */
-  connections(request: ConnectionsRequest): Promise<Connections>;
+  connections(
+    request: ConnectionsRequest,
+    options?: { readonly signal?: AbortSignal | undefined },
+  ): Promise<Connections>;
   /** `POST api/prepare`: prepares a persistent launcher when eligible. */
   prepare(request: PrepareRequest): Promise<PrepareResponse>;
   /**
@@ -279,7 +282,10 @@ export interface GuiClient {
    */
   dashboard(file: string): Promise<DashboardResponse>;
   /** `GET api/scenarios`: the scenario files in `scenarios` next to the configuration file (relative to root). */
-  scenarios(file: string): Promise<ScenarioList>;
+  scenarios(
+    file: string,
+    options?: { readonly signal?: AbortSignal | undefined },
+  ): Promise<ScenarioList>;
   /** `POST api/scenario`: validate and atomically save a format-2 scenario YAML file under `scenarios/<relative>.yaml`. */
   saveScenario(request: ScenarioSaveRequest): Promise<ScenarioSaveResponse>;
   /**
@@ -862,9 +868,13 @@ export function buildClient(options: ClientOptions): ClientParts {
         { method: 'GET', path: `api/dashboard?file=${encodeURIComponent(file)}` },
         readDashboardResponse,
       ),
-    scenarios: (file) =>
+    scenarios: (file, reqOptions) =>
       call(
-        { method: 'GET', path: `api/scenarios?file=${encodeURIComponent(file)}` },
+        {
+          method: 'GET',
+          path: `api/scenarios?file=${encodeURIComponent(file)}`,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
         readScenarioList,
       ),
     saveScenario: (body) =>
@@ -1084,13 +1094,14 @@ export function buildClient(options: ClientOptions): ClientParts {
         },
         readCheckResponse,
       ),
-    connections: (body) =>
+    connections: (body, reqOptions) =>
       call(
         {
           method: 'POST',
           path: 'api/connections',
           body,
           timeoutMs: longRequestMs(limits.get()),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
         },
         readConnections,
       ),

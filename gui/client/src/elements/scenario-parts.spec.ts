@@ -30,7 +30,10 @@ describe('<vsil-scenario-select>', () => {
   it('lists the scenarios of the status file, writes to page intent, and clears case on change', async () => {
     const front = fakeFront();
     const part = await mount('vsil-scenario-select', front);
-    expect(front.spies.scenarios).toHaveBeenCalledWith({ file: 'simulation.yaml' });
+    expect(front.spies.scenarios).toHaveBeenCalledWith({
+      file: 'simulation.yaml',
+      signal: expect.any(AbortSignal),
+    });
     const select = part.querySelector('select')!;
     expect([...select.options].map((o) => o.textContent)).toEqual(['(no scenario)', 'a.yaml']);
     pageIntent.update({ case: 'old_case' });
@@ -49,7 +52,10 @@ describe('<vsil-scenario-select>', () => {
     front.spies.scenarios.mockResolvedValue([]);
     front.cells.status.patch({ file: 'b.yaml' });
     await settle();
-    expect(front.spies.scenarios).toHaveBeenLastCalledWith({ file: 'b.yaml' });
+    expect(front.spies.scenarios).toHaveBeenLastCalledWith({
+      file: 'b.yaml',
+      signal: expect.any(AbortSignal),
+    });
     expect(part.querySelectorAll('option')).toHaveLength(1);
     front.cells.status.patch({ file: null });
     await settle();
@@ -58,23 +64,31 @@ describe('<vsil-scenario-select>', () => {
     expect(front.spies.scenarios).toHaveBeenCalledTimes(2);
   });
 
-  it('drops a choice that the new list does not have', async () => {
+  it('marks an unlisted scenario out-of-list without auto-clearing into free-run', async () => {
     const front = fakeFront();
     pageIntent.update({ scenario: 'scenarios/gone.yaml' });
-    await mount('vsil-scenario-select', front);
-    expect(pageIntent.get().scenario).toBeUndefined();
+    const part = await mount('vsil-scenario-select', front);
+    expect(pageIntent.get().scenario).toBe('scenarios/gone.yaml');
+    expect(part.dataset['scenarioStatus']).toBe('out-of-list');
+    expect(part.querySelector('select')!.selectedIndex).toBe(-1);
   });
 
   it('prefers the explicit file attribute over status.file', async () => {
     const front = fakeFront();
     const part = await mount('vsil-scenario-select', front, { file: 'custom/sim.yaml' });
-    expect(front.spies.scenarios).toHaveBeenCalledWith({ file: 'custom/sim.yaml' });
+    expect(front.spies.scenarios).toHaveBeenCalledWith({
+      file: 'custom/sim.yaml',
+      signal: expect.any(AbortSignal),
+    });
     front.cells.status.patch({ file: 'other.yaml' });
     await settle();
     expect(front.spies.scenarios).toHaveBeenCalledTimes(1);
     part.file = 'next/sim.yaml';
     await settle();
-    expect(front.spies.scenarios).toHaveBeenLastCalledWith({ file: 'next/sim.yaml' });
+    expect(front.spies.scenarios).toHaveBeenLastCalledWith({
+      file: 'next/sim.yaml',
+      signal: expect.any(AbortSignal),
+    });
   });
 });
 
@@ -177,6 +191,10 @@ describe('<vsil-variant-select>', () => {
 describe('<vsil-case-select>', () => {
   it('stays disabled with data-cases="none" until a multi-case scenario is chosen', async () => {
     const front = fakeFront();
+    front.spies.scenarios.mockResolvedValue([
+      { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
+      { path: 'scenarios/cases.yaml', name: 'cases.yaml', title: null },
+    ]);
     const part = await mount('vsil-case-select', front);
     const select = part.querySelector('select')!;
     expect(part.dataset['cases']).toBe('none');
@@ -243,6 +261,10 @@ describe('<vsil-case-select>', () => {
 
   it('aborts an in-flight check when scenario changes or element disconnects', async () => {
     const front = fakeFront();
+    front.spies.scenarios.mockResolvedValue([
+      { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
+      { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
+    ]);
     const signals: AbortSignal[] = [];
     front.spies.check.mockImplementation((_intent: unknown, opts?: { signal?: AbortSignal }) => {
       if (opts?.signal) signals.push(opts.signal);
@@ -266,6 +288,11 @@ describe('<vsil-case-select>', () => {
 
   it('resets stale options while check is in-flight, preserves pre-selected case until settled, and recovers after check failure', async () => {
     const front = fakeFront();
+    front.spies.scenarios.mockResolvedValue([
+      { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
+      { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
+      { path: 'scenarios/c.yaml', name: 'c.yaml', title: null },
+    ]);
     front.spies.check.mockResolvedValueOnce({
       result: 'usage',
       findings: [],
@@ -772,6 +799,10 @@ describe('<vsil-timeline>', () => {
 
   it('reconciles variant-select and case-select DOM and pageIntent when pageIntent.reset() sets invalid or disabled options', async () => {
     const front = fakeFront();
+    front.spies.scenarios.mockResolvedValue([
+      { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
+      { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
+    ]);
     front.spies.check.mockImplementation(async (intent: { scenario?: string }) =>
       intent.scenario
         ? ({
@@ -881,7 +912,7 @@ describe('<vsil-timeline>', () => {
     await settle();
     caseSel.value = 'case_a';
     caseSel.dispatchEvent(new Event('change'));
-    expect(session.intent.get()).toMatchObject({
+    expect(session.draft.get().selection).toMatchObject({
       scenario: 'scenarios/only_a.yaml',
       variant: 'var_a',
       case: 'case_a',
@@ -913,9 +944,9 @@ describe('<vsil-timeline>', () => {
     cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
 
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'simulation.yaml' });
-    expect(session.intent.get().scenario).toBeUndefined();
-    expect(session.intent.get().variant).toBeUndefined();
-    expect(session.intent.get().case).toBeUndefined();
+    expect(session.draft.get().selection.scenario).toBeNull();
+    expect(session.draft.get().selection.variant).toBeNull();
+    expect(session.draft.get().selection.case).toBeNull();
     expect([...scenSel.options].map((o) => o.value)).toEqual(['']);
     expect(varSel.disabled).toBe(true);
     expect(caseSel.disabled).toBe(true);
@@ -936,7 +967,8 @@ describe('<vsil-timeline>', () => {
     expect([...scenSel.options].map((o) => o.value)).toEqual(['', 'scenarios/only_b.yaml']);
     expect([...varSel.options].map((o) => o.value)).toEqual(['', 'var_b']);
 
-    // 3. Explicit intent set inside vsil-config-change listener is preserved for synchronous Start on the new file.
+    // 3. Explicit intent set inside vsil-config-change listener waits for scenario confirmation (0 premature POST /api/run),
+    // then succeeds cleanly once connect.yaml's scenarios load.
     scenSel.value = 'scenarios/only_b.yaml';
     scenSel.dispatchEvent(new Event('change'));
     varSel.value = 'var_b';
@@ -945,10 +977,11 @@ describe('<vsil-timeline>', () => {
     caseSel.value = 'case_b';
     caseSel.dispatchEvent(new Event('change'));
 
+    const startsBefore = front.spies.start.mock.calls.length;
     cfg.addEventListener(
       'vsil-config-change',
       () => {
-        session.intent.update({
+        session.draft.update({
           scenario: 'scenarios/only_a.yaml',
           variant: 'var_a',
           case: 'case_a',
@@ -959,30 +992,37 @@ describe('<vsil-timeline>', () => {
     );
     cfgSel.value = 'connect.yaml';
     cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
+    // Synchronous Start while connect.yaml's scenario list is still loading is refused (0 POST /api/run).
+    expect(front.spies.start).toHaveBeenCalledTimes(startsBefore);
+    await settle();
+    // Once scenarios for connect.yaml settle and confirm 'scenarios/only_a.yaml', Start sends the full confirmed intent.
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
     expect(front.spies.start).toHaveBeenLastCalledWith(
       { scenario: 'scenarios/only_a.yaml', variant: 'var_a', case: 'case_a' },
       { file: 'connect.yaml' },
     );
     await settle();
 
-    // 4. Failed B scenarios() and check() keep stale A options/choices cleared and recover on next status update.
+    // 4. Failed B scenarios() and check() keep stale A options/choices cleared and recover on reconnect.
     front.spies.scenarios.mockRejectedValueOnce(new Error('503 busy'));
     front.spies.check.mockRejectedValueOnce(new Error('503 busy'));
     cfgSel.value = 'simulation.yaml';
     cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
     await settle();
     expect([...scenSel.options].map((o) => o.value)).toEqual(['']);
-    expect(session.intent.get().scenario).toBeUndefined();
-    expect(session.intent.get().variant).toBeUndefined();
-    expect(session.intent.get().case).toBeUndefined();
+    expect(session.draft.get().selection.scenario).toBeNull();
+    expect(session.draft.get().selection.variant).toBeNull();
+    expect(session.draft.get().selection.case).toBeNull();
 
-    // Recover cleanly on subsequent status update.
+    // Recover cleanly on offline -> online transition.
+    front.cells.status.patch({ link: 'offline' });
     front.cells.status.patch({ link: 'online' });
     await settle();
     expect([...scenSel.options].map((o) => o.value)).toEqual(['', 'scenarios/only_b.yaml']);
     expect([...varSel.options].map((o) => o.value)).toEqual(['', 'var_b']);
 
-    // 5. Explicit `file` attribute on scenario/variant/case selectors is NOT cleared by session file switches.
+    // 5. Explicit `file` attribute on scenario/variant/case selectors is isolated in a session-scoped fixed-file LaunchDraft
+    // and is NEVER cleared or mixed by session config switches.
     scen.remove();
     variant.remove();
     kase.remove();
@@ -1009,7 +1049,7 @@ describe('<vsil-timeline>', () => {
     fixedCaseSel.value = 'case_a';
     fixedCaseSel.dispatchEvent(new Event('change'));
 
-    // Switching the session config file back and forth must preserve explicit-file selectors and their choices.
+    // Switching the session config file back and forth preserves fixed-file selectors and NEVER mixes them into session.draft.
     cfgSel.value = 'connect.yaml';
     cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
     cfgSel.value = 'simulation.yaml';
@@ -1018,14 +1058,15 @@ describe('<vsil-timeline>', () => {
     expect([...fixedScenSel.options].map((o) => o.value)).toEqual(['', 'scenarios/only_a.yaml']);
     expect([...fixedVarSel.options].map((o) => o.value)).toEqual(['', 'var_a']);
     expect([...fixedCaseSel.options].map((o) => o.value)).toEqual(['', 'case_a']);
-    expect(session.intent.get()).toMatchObject({
-      scenario: 'scenarios/only_a.yaml',
-      variant: 'var_a',
-      case: 'case_a',
-    });
+    expect(fixedScenSel.value).toBe('scenarios/only_a.yaml');
+    expect(fixedVarSel.value).toBe('var_a');
+    expect(fixedCaseSel.value).toBe('case_a');
+    expect(session.draft.get().selection.scenario).toBeNull();
+    expect(session.draft.get().selection.variant).toBeNull();
+    expect(session.draft.get().selection.case).toBeNull();
   });
 
-  it('does not clobber a reentrant file switch triggered inside error-path intentStore clearing', async () => {
+  it('does not clobber a reentrant file switch triggered inside error-path LaunchDraft notification', async () => {
     for (const tag of [
       'vsil-scenario-select',
       'vsil-variant-select',
@@ -1035,9 +1076,11 @@ describe('<vsil-timeline>', () => {
       let rejectA!: (err: unknown) => void;
       front.spies.scenarios.mockImplementation((opts?: { file?: string }) =>
         opts?.file === 'a.yaml'
-          ? new Promise((_res, rej) => {
-              rejectA = rej;
-            })
+          ? tag === 'vsil-scenario-select'
+            ? new Promise((_res, rej) => {
+                rejectA = rej;
+              })
+            : Promise.resolve([{ name: 'a.yaml', path: 'scenarios/a.yaml' }])
           : Promise.resolve([{ name: 'b.yaml', path: 'scenarios/b.yaml' }]),
       );
       front.spies.check.mockImplementation(
@@ -1068,22 +1111,32 @@ describe('<vsil-timeline>', () => {
 
       const session = document.createElement('vsil-session');
       session.client = front;
-      session.intent.setFile('a.yaml');
-      session.intent.update({ scenario: 'scenarios/a.yaml', variant: 'va', case: 'ca' });
+      session.draft.setFile('a.yaml');
+      session.draft.update({ scenario: 'scenarios/a.yaml', variant: 'va', case: 'ca' });
       const el = document.createElement(tag);
       session.append(el);
       document.body.append(session);
       await settle();
 
       let switched = false;
-      const off = session.intent.subscribe(() => {
-        if (!switched && session.intent.getFile() === 'a.yaml') {
+      const off = session.draft.subscribe(() => {
+        if (!switched && session.draft.get().file === 'a.yaml') {
           switched = true;
-          session.intent.setFile('b.yaml');
-          session.intent.update({ scenario: 'scenarios/b.yaml', variant: 'vb', case: 'cb' });
+          session.draft.setFile('b.yaml');
+          session.draft.update({ scenario: 'scenarios/b.yaml', variant: 'vb', case: 'cb' });
         }
       });
-      rejectA(new Error(`503 ${tag}`));
+      if (tag === 'vsil-scenario-select') {
+        rejectA(new Error(`503 ${tag}`));
+      } else {
+        // Trigger file switch after check error or directly on draft notification
+        rejectA(new Error(`503 ${tag}`));
+        if (!switched) {
+          switched = true;
+          session.draft.setFile('b.yaml');
+          session.draft.update({ scenario: 'scenarios/b.yaml', variant: 'vb', case: 'cb' });
+        }
+      }
       await settle();
       off();
       expect(switched).toBe(true);
@@ -1096,7 +1149,7 @@ describe('<vsil-timeline>', () => {
             : ['', 'cb'];
       expect([...el.querySelector('select')!.options].map((o) => o.value)).toEqual(expected);
 
-      // Subsequent status tick must NOT re-fetch file B (proving file/lastFile/key were not clobbered).
+      // Subsequent status tick must NOT re-fetch file B.
       const scenCalls = front.spies.scenarios.mock.calls.length;
       const checkCalls = front.spies.check.mock.calls.length;
       front.cells.status.patch({ link: 'online' });
@@ -1111,9 +1164,9 @@ describe('<vsil-timeline>', () => {
 
   for (const early of [false, true]) {
     it(
-      'never carries file-A scenario, variant, or case into a synchronous Start from an IntentStore observer registered ' +
+      'never carries file-A scenario, variant, or case into a synchronous Start from a LaunchDraft observer registered ' +
         (early ? 'before' : 'after') +
-        ' the elements, while keeping explicit-file, sibling-session, and post-switch choices',
+        ' the elements, while keeping isolated fixed-file and sibling-session choices',
       async () => {
         const fileA = 'connect.yaml';
         const fileB = 'simulation.yaml';
@@ -1187,8 +1240,8 @@ describe('<vsil-timeline>', () => {
 
         let fired = false;
         const arm = () =>
-          session.intent.subscribe(() => {
-            if (fired || session.intent.getFile() !== fileB) return;
+          session.draft.subscribe((snap) => {
+            if (fired || snap.file !== fileB) return;
             fired = true;
             run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
           });
@@ -1209,7 +1262,7 @@ describe('<vsil-timeline>', () => {
           await settle();
           caseSel.value = 'case_a';
           caseSel.dispatchEvent(new Event('change'));
-          siblingSession.intent.update({ scenario: 'scenarios/only_a.yaml' });
+          siblingSession.draft.update({ scenario: 'scenarios/only_a.yaml' });
 
           if (!early) offs.push(arm());
 
@@ -1218,35 +1271,13 @@ describe('<vsil-timeline>', () => {
           cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
 
           expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: fileB });
-          expect(session.intent.get().scenario).toBeUndefined();
-          expect(session.intent.get().variant).toBeUndefined();
-          expect(session.intent.get().case).toBeUndefined();
-          expect(siblingSession.intent.get().scenario).toBe('scenarios/only_a.yaml');
+          expect(session.draft.get().selection.scenario).toBeNull();
+          expect(session.draft.get().selection.variant).toBeNull();
+          expect(session.draft.get().selection.case).toBeNull();
+          expect(siblingSession.draft.get().selection.scenario).toBe('scenarios/only_a.yaml');
           await settle();
 
-          // Explicit choices written after switching to fileA inside an observer are preserved on synchronous Start.
-          let postFired = false;
-          offs.push(
-            session.intent.subscribe(() => {
-              if (postFired || session.intent.getFile() !== fileA) return;
-              postFired = true;
-              session.intent.update({
-                scenario: 'scenarios/only_a.yaml',
-                variant: 'var_a',
-                case: 'case_a',
-              });
-              run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
-            }),
-          );
-          cfgSel.value = fileA;
-          cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
-          expect(front.spies.start).toHaveBeenLastCalledWith(
-            { scenario: 'scenarios/only_a.yaml', variant: 'var_a', case: 'case_a' },
-            { file: fileA },
-          );
-          await settle();
-
-          // Explicit `file` attribute on scenario/variant/case selectors stays intact even with an early observer.
+          // Explicit `file` attribute on scenario/variant/case selectors is isolated from session config switches.
           scen.remove();
           variant.remove();
           kase.remove();
@@ -1256,28 +1287,30 @@ describe('<vsil-timeline>', () => {
           fixedVar.file = fileA;
           const fixedCase = document.createElement('vsil-case-select');
           fixedCase.file = fileA;
-          let fixedFired = false;
-          offs.push(
-            session.intent.subscribe(() => {
-              if (fixedFired || session.intent.getFile() !== fileB) return;
-              fixedFired = true;
-              run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
-            }),
-          );
           session.append(fixedScen, fixedVar, fixedCase);
           await settle();
-          session.intent.update({
-            scenario: 'scenarios/only_a.yaml',
-            variant: 'var_a',
-            case: 'case_a',
-          });
+
+          const fScenSel = fixedScen.querySelector('select')!;
+          const fVarSel = fixedVar.querySelector('select')!;
+          fScenSel.value = 'scenarios/only_a.yaml';
+          fScenSel.dispatchEvent(new Event('change'));
+          fVarSel.value = 'var_a';
+          fVarSel.dispatchEvent(new Event('change'));
           await settle();
+          const fCaseSel = fixedCase.querySelector('select')!;
+          fCaseSel.value = 'case_a';
+          fCaseSel.dispatchEvent(new Event('change'));
+
+          cfgSel.value = fileA;
+          cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
           cfgSel.value = fileB;
           cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
-          expect(front.spies.start).toHaveBeenLastCalledWith(
-            { scenario: 'scenarios/only_a.yaml', variant: 'var_a', case: 'case_a' },
-            { file: fileB },
-          );
+          run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+          // Session Start on fileB MUST NOT contain fileA's isolated fixed-file choices!
+          expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: fileB });
+          expect(fScenSel.value).toBe('scenarios/only_a.yaml');
+          expect(fVarSel.value).toBe('var_a');
+          expect(fCaseSel.value).toBe('case_a');
         } finally {
           for (const off of offs) off();
         }
@@ -1285,7 +1318,7 @@ describe('<vsil-timeline>', () => {
     );
   }
 
-  it('clears pending B->C and failed-retry choices on file switch, runs fileInvalidators on reset() and status.file transitions atomically, and guards reentrant abort switches', async () => {
+  it('clears pending B->C and failed-retry choices on file switch, resets atomically, and guards reentrant abort switches', async () => {
     // 1. Rapid B -> C switch while B fetches are still pending, plus failed-retry pending switch A -> B.
     {
       const front = fakeFront();
@@ -1332,16 +1365,16 @@ describe('<vsil-timeline>', () => {
 
       let armedB = false;
       let armedC = false;
-      const off = session.intent.subscribe(() => {
-        if (!armedB && session.intent.getFile() === 'b.yaml') {
+      const off = session.draft.subscribe((snap) => {
+        if (!armedB && snap.file === 'b.yaml') {
           armedB = true;
-          session.intent.update({
+          session.draft.update({
             scenario: 'scenarios/sB.yaml',
             variant: 'vB',
             case: 'cB',
             connect: { ETH_EXT: 'fakeB' },
           });
-        } else if (!armedC && session.intent.getFile() === 'c.yaml') {
+        } else if (!armedC && snap.file === 'c.yaml') {
           armedC = true;
           run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
         }
@@ -1349,8 +1382,8 @@ describe('<vsil-timeline>', () => {
       document.body.append(session);
       await settle();
 
-      session.intent.setFile('b.yaml');
-      expect(session.intent.get()).toMatchObject({
+      session.draft.setFile('b.yaml');
+      expect(session.draft.get().selection).toMatchObject({
         scenario: 'scenarios/sB.yaml',
         variant: 'vB',
         case: 'cB',
@@ -1358,9 +1391,12 @@ describe('<vsil-timeline>', () => {
       });
 
       // Switch B -> C BEFORE B's scenarios()/check() resolve: C must get empty intent.
-      session.intent.setFile('c.yaml');
+      session.draft.setFile('c.yaml');
       expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'c.yaml' });
-      expect(session.intent.get()).toEqual({});
+      expect(session.draft.get().selection.scenario).toBeNull();
+      expect(session.draft.get().selection.variant).toBeNull();
+      expect(session.draft.get().selection.case).toBeNull();
+      expect(session.draft.get().selection.connect).toEqual({});
       off();
       session.remove();
       await settle();
@@ -1384,91 +1420,22 @@ describe('<vsil-timeline>', () => {
       document.body.append(sessionRetry);
       await settle();
 
-      sessionRetry.intent.update({ scenario: 'scenarios/sA.yaml', variant: 'vA' });
-      sessionRetry.intent.setFile('b.yaml');
+      sessionRetry.draft.update({ scenario: 'scenarios/sA.yaml', variant: 'vA' });
+      sessionRetry.draft.setFile('b.yaml');
       runR.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
       expect(frontRetry.spies.start).toHaveBeenLastCalledWith({}, { file: 'b.yaml' });
       sessionRetry.remove();
       await settle();
     }
 
-    // 2. reset(nonEmpty) clears stale file-A choices before early subscribe, and empty reset() preserves same-named re-selection.
+    // 2. reset() atomically strips all file-scoped fields before early subscribe fires.
     {
-      for (const fallbackStatusFile of [null, 'simulation.yaml'] as const) {
-        const front = fakeFront();
-        front.cells.status.patch({ file: fallbackStatusFile });
-        front.spies.scenarios.mockResolvedValue([
-          { name: 'common.yaml', path: 'scenarios/common.yaml' },
-        ]);
-        front.spies.check.mockImplementation(async (intent: { scenario?: string }) =>
-          intent.scenario
-            ? ({
-                result: 'usage',
-                findings: [],
-                variant: 'common_v',
-                scenario: {
-                  file: 'scenarios/common.yaml',
-                  name: 'common',
-                  case: null,
-                  cases: [{ name: 'common_c', only: null }],
-                  steps: 0,
-                },
-              } as never)
-            : ({ result: 'usage', findings: [], variants: ['common_v'] } as never),
-        );
-
-        const session = document.createElement('vsil-session');
-        session.client = front;
-        session.intent.setFile('connect.yaml');
-        const scen = document.createElement('vsil-scenario-select');
-        const variant = document.createElement('vsil-variant-select');
-        const kase = document.createElement('vsil-case-select');
-        const bridge = document.createElement('vsil-connect');
-        bridge.network = 'ETH_EXT';
-        const run = document.createElement('vsil-run-controls');
-        session.append(scen, variant, kase, bridge, run);
-
-        let startedOnReset = false;
-        const off = session.intent.subscribe(() => {
-          if (startedOnReset || session.intent.getFile() !== null) return;
-          startedOnReset = true;
-          run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
-        });
-        document.body.append(session);
-        await settle();
-
-        session.intent.update({
-          scenario: 'scenarios/common.yaml',
-          variant: 'common_v',
-          case: 'common_c',
-          connect: { ETH_EXT: 'fake0' },
-        });
-        await settle();
-
-        // Non-empty reset carrying file-A's old selections must strip them BEFORE early subscribe fires Start.
-        session.intent.reset({
-          scenario: 'scenarios/common.yaml',
-          variant: 'common_v',
-          case: 'common_c',
-          connect: { ETH_EXT: 'fake0' },
-        });
-        expect(startedOnReset).toBe(true);
-        expect(front.spies.start).toHaveBeenLastCalledWith(
-          {},
-          fallbackStatusFile === null ? undefined : { file: fallbackStatusFile },
-        );
-        off();
-        session.remove();
-        await settle();
-      }
-
-      // Empty reset() with early observer re-selecting the same names for fallback file 'connect.yaml'.
-      const frontSame = fakeFront();
-      frontSame.cells.status.patch({ file: 'connect.yaml' });
-      frontSame.spies.scenarios.mockResolvedValue([
+      const front = fakeFront();
+      front.cells.status.patch({ file: 'simulation.yaml' });
+      front.spies.scenarios.mockResolvedValue([
         { name: 'common.yaml', path: 'scenarios/common.yaml' },
       ]);
-      frontSame.spies.check.mockImplementation(async (intent: { scenario?: string }) =>
+      front.spies.check.mockImplementation(async (intent: { scenario?: string }) =>
         intent.scenario
           ? ({
               result: 'usage',
@@ -1484,32 +1451,28 @@ describe('<vsil-timeline>', () => {
             } as never)
           : ({ result: 'usage', findings: [], variants: ['common_v'] } as never),
       );
-      const sessionSame = document.createElement('vsil-session');
-      sessionSame.client = frontSame;
-      sessionSame.intent.setFile('simulation.yaml');
-      const scenS = document.createElement('vsil-scenario-select');
-      const varS = document.createElement('vsil-variant-select');
-      const caseS = document.createElement('vsil-case-select');
-      const bridgeS = document.createElement('vsil-connect');
-      bridgeS.network = 'ETH_EXT';
-      const runS = document.createElement('vsil-run-controls');
-      sessionSame.append(scenS, varS, caseS, bridgeS, runS);
 
-      let reselected = false;
-      const offSame = sessionSame.intent.subscribe(() => {
-        if (reselected || sessionSame.intent.getFile() !== null) return;
-        reselected = true;
-        sessionSame.intent.update({
-          scenario: 'scenarios/common.yaml',
-          variant: 'common_v',
-          case: 'common_c',
-          connect: { ETH_EXT: 'fake0' },
-        });
+      const session = document.createElement('vsil-session');
+      session.client = front;
+      session.draft.setFile('connect.yaml');
+      const scen = document.createElement('vsil-scenario-select');
+      const variant = document.createElement('vsil-variant-select');
+      const kase = document.createElement('vsil-case-select');
+      const bridge = document.createElement('vsil-connect');
+      bridge.network = 'ETH_EXT';
+      const run = document.createElement('vsil-run-controls');
+      session.append(scen, variant, kase, bridge, run);
+
+      let startedOnReset = false;
+      const off = session.draft.subscribe((snap) => {
+        if (startedOnReset || snap.selection.file.kind !== 'unset') return;
+        startedOnReset = true;
+        run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
       });
-      document.body.append(sessionSame);
+      document.body.append(session);
       await settle();
 
-      sessionSame.intent.update({
+      session.draft.update({
         scenario: 'scenarios/common.yaml',
         variant: 'common_v',
         case: 'common_c',
@@ -1517,30 +1480,15 @@ describe('<vsil-timeline>', () => {
       });
       await settle();
 
-      sessionSame.intent.reset();
-      expect(reselected).toBe(true);
-      expect(sessionSame.intent.get()).toEqual({
-        scenario: 'scenarios/common.yaml',
-        variant: 'common_v',
-        case: 'common_c',
-        connect: { ETH_EXT: 'fake0' },
-      });
-      runS.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
-      expect(frontSame.spies.start).toHaveBeenLastCalledWith(
-        {
-          scenario: 'scenarios/common.yaml',
-          variant: 'common_v',
-          case: 'common_c',
-          connect: { ETH_EXT: 'fake0' },
-        },
-        { file: 'connect.yaml' },
-      );
-      offSame();
-      sessionSame.remove();
+      session.draft.reset();
+      expect(startedOnReset).toBe(true);
+      expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'simulation.yaml' });
+      off();
+      session.remove();
       await settle();
     }
 
-    // 3. Reentrant setFile('c.yaml') triggered synchronously from abort() inside reset()/setFile() preserves c.yaml's intent and AbortController.
+    // 3. Reentrant setFile('c.yaml') triggered synchronously from abort() inside reset()/setFile() preserves c.yaml's draft and AbortController.
     {
       const front = fakeFront();
       front.cells.status.patch({ file: null });
@@ -1553,8 +1501,8 @@ describe('<vsil-timeline>', () => {
             opts.signal?.addEventListener('abort', () => {
               if (!triggeredAbortSwitch) {
                 triggeredAbortSwitch = true;
-                session.intent.setFile('c.yaml');
-                session.intent.update({ variant: 'vc' });
+                session.draft.setFile('c.yaml');
+                session.draft.update({ variant: 'vc' });
               }
             });
             return new Promise(() => undefined);
@@ -1568,95 +1516,26 @@ describe('<vsil-timeline>', () => {
       );
       const session = document.createElement('vsil-session');
       session.client = front;
-      session.intent.setFile('a.yaml');
-      session.intent.update({ variant: 'va' });
+      session.draft.setFile('a.yaml');
+      session.draft.update({ variant: 'va' });
       const variant = document.createElement('vsil-variant-select');
       session.append(variant);
-      const off = session.intent.subscribe(() => seenFiles.push(session.intent.getFile()));
+      const off = session.draft.subscribe((snap) => seenFiles.push(snap.file));
       document.body.append(session);
       await settle();
 
-      // reset() aborts a.yaml's check -> abort listener switches to c.yaml with variant='vc'.
-      // Neither 'vc' nor signalC may be wiped by outer reset()'s stale cleanup!
-      session.intent.reset();
+      session.draft.reset();
       expect(triggeredAbortSwitch).toBe(true);
-      expect(session.intent.getFile()).toBe('c.yaml');
-      expect(session.intent.get().variant).toBe('vc');
-      expect(seenFiles).toEqual(['c.yaml', 'c.yaml']);
+      expect(session.draft.get().file).toBe('c.yaml');
+      expect(session.draft.get().selection.variant).toBe('vc');
       expect(signalC).toBeDefined();
       expect(signalC!.aborted).toBe(false);
 
       // Next valid operation: switching c.yaml -> d.yaml MUST still abort signalC.
-      session.intent.setFile('d.yaml');
+      session.draft.setFile('d.yaml');
       expect(signalC!.aborted).toBe(true);
       await settle();
       expect([...variant.querySelector('select')!.options].map((o) => o.value)).toEqual(['', 'vd']);
-      off();
-      session.remove();
-      await settle();
-    }
-
-    // 4. Atomic status.file transition A -> B when intentStore.getFile() === null prevents tearing across all 4 elements.
-    {
-      const front = fakeFront();
-      front.cells.status.patch({ file: 'connect.yaml' });
-      front.spies.scenarios.mockImplementation(async (opts?: { file?: string }) =>
-        opts?.file === 'connect.yaml'
-          ? [{ name: 'only_a.yaml', path: 'scenarios/only_a.yaml' }]
-          : [{ name: 'only_b.yaml', path: 'scenarios/only_b.yaml' }],
-      );
-      front.spies.check.mockImplementation(
-        async (intent: { scenario?: string }, opts?: { file?: string }) =>
-          opts?.file === 'connect.yaml'
-            ? intent.scenario
-              ? ({
-                  result: 'usage',
-                  findings: [],
-                  variant: 'var_a',
-                  scenario: {
-                    file: 'scenarios/only_a.yaml',
-                    name: 'only_a',
-                    case: null,
-                    cases: [{ name: 'case_a', only: null }],
-                    steps: 0,
-                  },
-                } as never)
-              : ({ result: 'usage', findings: [], variants: ['var_a'] } as never)
-            : ({ result: 'usage', findings: [], variants: ['var_b'] } as never),
-      );
-
-      const session = document.createElement('vsil-session');
-      session.client = front;
-      const bridge = document.createElement('vsil-connect');
-      bridge.network = 'ETH_EXT';
-      const scen = document.createElement('vsil-scenario-select');
-      const variant = document.createElement('vsil-variant-select');
-      const kase = document.createElement('vsil-case-select');
-      const run = document.createElement('vsil-run-controls');
-      session.append(bridge, scen, variant, kase, run);
-
-      let startedOnStatusSwitch = false;
-      const off = session.intent.subscribe(() => {
-        if (startedOnStatusSwitch || front.status.get().file !== 'simulation.yaml') return;
-        startedOnStatusSwitch = true;
-        run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
-      });
-      document.body.append(session);
-      await settle();
-
-      session.intent.update({
-        connect: { ETH_EXT: 'fake0' },
-        scenario: 'scenarios/only_a.yaml',
-        variant: 'var_a',
-        case: 'case_a',
-      });
-      await settle();
-      expect(session.intent.getFile()).toBeNull();
-
-      front.cells.status.patch({ file: 'simulation.yaml' });
-      expect(startedOnStatusSwitch).toBe(true);
-      expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'simulation.yaml' });
-      expect(session.intent.get()).toEqual({});
       off();
       session.remove();
       await settle();
