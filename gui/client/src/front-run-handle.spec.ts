@@ -1127,4 +1127,914 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       expect(handle.staged_operation?.seq).toBe(1);
     });
   });
+
+  describe('Round 1 review & Challenger regressions (F1-F7, OCD-2, low-risk improvements)', () => {
+    it('F1: starting a next run after an ended run never resurrects the ended run as active starting (local & remote start)', async () => {
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'inst-1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+      );
+      const run1 = rig.front.run.current()!;
+      expect(run1).not.toBeNull();
+      expect(run1.active).toBe(true);
+
+      // End r1 with a terminal result.
+      await rig.deliver(
+        {
+          type: 'session',
+          stream_seq: 3,
+          session: summary(
+            {
+              state: 'ended',
+              phase: 'ended',
+              launcher: {
+                mode: 'direct',
+                pid: 1,
+                running: false,
+                process_alive: false,
+                exit_code: 0,
+                signal: null,
+                silent_s: null,
+              },
+              result: {
+                result: 'stopped',
+                ok: true,
+                end: 'stopped',
+                message: 'Stopped cleanly.',
+                scenario: null,
+              },
+              allowed: serverAllowed(2, startOk, notRunning, notRunning),
+            },
+            'r1',
+          ),
+        },
+        {
+          type: 'allowed',
+          stream_seq: 4,
+          run_id: null,
+          allowed: serverAllowed(2, startOk, notRunning, notRunning),
+        },
+      );
+      expect(rig.front.status.get().run).toBe('ended');
+      expect(rig.front.run.current()).toBeNull();
+      expect(run1.active).toBe(false);
+      expect(run1.status.get()).toMatchObject({ state: 'ended', active: false });
+
+      // 1) Remote start in progress: allowed.start.reason === 'starting' while session is still ended r1.
+      await rig.deliver({
+        type: 'allowed',
+        stream_seq: 5,
+        run_id: null,
+        allowed: serverAllowed(3, refusal('starting', 'starting'), notRunning, notRunning),
+      });
+      expect(rig.front.status.get().run).toBe('starting');
+      expect(rig.front.status.get().target).toBeNull();
+      expect(rig.front.run.current()).toBeNull();
+      expect(run1.active).toBe(false);
+      expect(run1.status.get()).toMatchObject({ state: 'ended', active: false });
+      const attachedRemote = rig.front.run.attach({ instance: 'inst-1', run_id: 'r1' });
+      expect(attachedRemote.active).toBe(false);
+      expect(attachedRemote.status.get()).toMatchObject({ state: 'ended', active: false });
+      expect(rig.front.run.current()).toBeNull();
+      await expect(attachedRemote.time.pause()).rejects.toMatchObject({
+        code: 'not-running',
+        outcome: 'refused',
+      });
+      await expect(attachedRemote.stop()).rejects.toMatchObject({
+        code: 'not-running',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/time');
+      rig.http.expectNone('api/stop-session');
+
+      // Back to startOk, then 2) Local start in progress before r2 WS session arrives.
+      await rig.deliver({
+        type: 'allowed',
+        stream_seq: 6,
+        run_id: null,
+        allowed: serverAllowed(4, startOk, notRunning, notRunning),
+      });
+      const start2P = rig.front.run.start({}, { file: 'sim.yaml' });
+      const runReq = rig.http.expectOne('api/run');
+      expect(rig.front.status.get().run).toBe('starting');
+      expect(rig.front.status.get().target).toBeNull();
+      expect(rig.front.run.current()).toBeNull();
+      expect(run1.active).toBe(false);
+      expect(run1.status.get()).toMatchObject({ state: 'ended', active: false });
+      const attachedLocal = rig.front.run.attach({ instance: 'inst-1', run_id: 'r1' });
+      expect(attachedLocal.active).toBe(false);
+      expect(attachedLocal.status.get()).toMatchObject({ state: 'ended', active: false });
+      expect(rig.front.run.current()).toBeNull();
+
+      // Normal control (one step beyond): r2 arrives on WS -> current() & attach(r2) are active, r1 is replaced.
+      runReq.flush({ instance: 'inst-1', run_id: 'r2' });
+      await rig.deliver({
+        type: 'session',
+        stream_seq: 7,
+        session: summary({ phase: 'starting' }, 'r2'),
+      });
+      const run2 = await start2P;
+      expect(run2.run_id).toBe('r2');
+      expect(run2.active).toBe(true);
+      expect(rig.front.run.current()?.target).toEqual({ instance: 'inst-1', run_id: 'r2' });
+      expect(rig.front.run.attach(run2.target)).toBe(rig.front.run.current());
+      expect(run1.active).toBe(false);
+      expect(run1.status.get().state).toBe('replaced');
+      await expect(run1.done()).resolves.toMatchObject({ end: 'stopped', ok: true });
+    });
+
+    it('F2: stopConfirmedForValue is scoped to (instance, run_id) and never inherited across server instances with the same run_id', async () => {
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'I1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+      );
+
+      const stopP = rig.front.run.stop();
+      const stopReq1 = rig.http.expectOne('api/stop-session');
+      expect(stopReq1.request.body).toEqual({ force: false, instance: 'I1', run_id: 'r1' });
+      stopReq1.flush({ instance: 'I1', run_id: 'r1' });
+      await expect(stopP).resolves.toBeUndefined();
+      expect(rig.front.status.get().run).toBe('stopping');
+      expect(rig.front.run.current()).toBeNull();
+      expect(rig.front.controls.get().stop.ok).toBe(false);
+
+      // Control: same instance I1 with same run_id r1 stays stopping.
+      await rig.deliver(
+        helloMsg({
+          stream_seq: 3,
+          instance: 'I1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(2) }, 'r1'),
+          allowed: serverAllowed(2, alreadyRunning, ok),
+        }),
+        { type: 'synced', stream_seq: 4, run_id: 'r1', last_seq: 2 },
+      );
+      expect(rig.front.status.get().run).toBe('stopping');
+      expect(rig.front.run.current()).toBeNull();
+      expect(rig.front.controls.get().stop.ok).toBe(false);
+
+      // Counterexample: server restarts with new instance I2 and same run_id r1 -> active running!
+      await rig.deliver(
+        helloMsg({
+          stream_seq: 5,
+          instance: 'I2',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        { type: 'synced', stream_seq: 6, run_id: 'r1', last_seq: 1 },
+      );
+      expect(rig.front.status.get().run).toBe('running');
+      const cur = rig.front.run.current();
+      expect(cur).not.toBeNull();
+      expect(cur?.target).toEqual({ instance: 'I2', run_id: 'r1' });
+      expect(rig.front.controls.get().stop.ok).toBe(true);
+
+      // Next normal operation: stop() succeeds targeting (I2, r1).
+      const stopP2 = rig.front.run.stop();
+      const stopReq2 = rig.http.expectOne('api/stop-session');
+      expect(stopReq2.request.body).toEqual({ force: false, instance: 'I2', run_id: 'r1' });
+      stopReq2.flush({ instance: 'I2', run_id: 'r1' });
+      await expect(stopP2).resolves.toBeUndefined();
+    });
+
+    it('F3: ensurePaused({ parameters }) fails immediately with interrupted/unknown preserving staged_operation.seq if another actor resumes during POST api/write', async () => {
+      const rig = await open();
+      await syncIdle(rig, 'inst-1');
+
+      const ensureP = rig.front.run
+        .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2 }, timeoutMs: 5000 })
+        .catch((e: unknown) => e as ActionError);
+
+      const runReq = rig.http.expectOne('api/run');
+      runReq.flush({ instance: 'inst-1', run_id: 'r-p1' });
+
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting' }, 'r-p1'),
+      });
+      await rig.deliver(
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 'r-p1'),
+        varsMsg('r-p1', 'ready'),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      const writeReq = rig.http.expectOne('api/write');
+      expect(writeReq.request.body).toEqual({
+        instance: 'inst-1',
+        run_id: 'r-p1',
+        writes: { Engine: { k_p: 2 } },
+      });
+
+      // Another actor resumes the run while POST api/write is still in flight!
+      await rig.deliver(
+        event(
+          stateEvent(2, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+          'r-p1',
+        ),
+      );
+
+      // POST api/write responds and queues seq 9.
+      writeReq.flush({ instance: 'inst-1', run_id: 'r-p1', operation: 9 });
+      await rig.deliver({
+        type: 'operation',
+        run_id: 'r-p1',
+        seq: 9,
+        state: 'queued',
+        done: false,
+        peers: { Engine: { state: 'queued', applied_at_ms: null, late: false, reason: null } },
+      });
+
+      // Must reject immediately without waiting for timeoutMs (no timer advance!).
+      const err = await ensureP;
+      expect(err).toBeInstanceOf(ActionError);
+      expect(err).toMatchObject({
+        code: 'interrupted',
+        outcome: 'unknown',
+        detail: {
+          target: { instance: 'inst-1', run_id: 'r-p1' },
+          instance: 'inst-1',
+          run_id: 'r-p1',
+          stage: 'wait-paused',
+          seq: 9,
+        },
+        operation: {
+          run_id: 'r-p1',
+          seq: 9,
+          state: 'unknown',
+          done: false,
+          peers: {},
+        },
+      });
+      rig.http.expectNone('api/stop-session');
+
+      // Normal control: ensurePaused({ parameters }) when nobody resumes succeeds with staged_operation.seq.
+      const rig2 = await open();
+      await syncIdle(rig2, 'inst-2');
+      const okP = rig2.front.run.ensurePaused(
+        {},
+        { file: 'sim.yaml', parameters: { 'Engine.k_p': 3 }, timeoutMs: 5000 },
+      );
+      rig2.http.expectOne('api/run').flush({ instance: 'inst-2', run_id: 'r-p2' });
+      await rig2.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting' }, 'r-p2'),
+      });
+      await rig2.deliver(
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 'r-p2'),
+        varsMsg('r-p2', 'ready'),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      rig2.http.expectOne('api/write').flush({ instance: 'inst-2', run_id: 'r-p2', operation: 11 });
+      await rig2.deliver({
+        type: 'operation',
+        run_id: 'r-p2',
+        seq: 11,
+        state: 'queued',
+        done: false,
+        peers: { Engine: { state: 'queued', applied_at_ms: null, late: false, reason: null } },
+      });
+      const h = await okP;
+      expect(h.active).toBe(true);
+      expect(h.status.get().state).toBe('paused');
+      expect(h.staged_operation?.seq).toBe(11);
+    });
+
+    it('F4: dispatchStart blocks physical api/run on synchronous WS drop, stopping, or if_current mismatch inside signal/status listeners', async () => {
+      // 1) WS drop synchronously inside signal.addEventListener -> offline/refused, 0 api/run sends.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        const dropOnListenSignal = {
+          aborted: false,
+          addEventListener: () => {
+            rig.socket.fail();
+          },
+          removeEventListener: () => undefined,
+        };
+        await expect(
+          rig.front.run.start({}, { file: 'sim.yaml', signal: dropOnListenSignal }),
+        ).rejects.toMatchObject({ code: 'offline', outcome: 'refused' });
+        rig.http.expectNone('api/run');
+      }
+
+      // 2) Synchronous WS disconnect inside front.status subscriber during pendingStartNotify -> offline/refused, 0 api/run sends.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        let injected = false;
+        const off = rig.front.status.subscribe((s) => {
+          if (!injected && s.run === 'starting') {
+            injected = true;
+            rig.socket.fail();
+          }
+        });
+        await expect(rig.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+          code: 'offline',
+          outcome: 'refused',
+        });
+        off();
+        expect(injected).toBe(true);
+        rig.http.expectNone('api/run');
+      }
+
+      // 2c) Synchronous stopping transition inside low.run.starting subscriber -> stopping/refused, 0 api/run sends.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+            allowed: serverAllowed(1, startOk, ok),
+          }),
+          { type: 'synced', run_id: 'r1', last_seq: 1 },
+        );
+        let injected = false;
+        const off = rig.front.low.run.starting.subscribe((starting) => {
+          if (!injected && starting) {
+            injected = true;
+            rig.socket.send(
+              helloMsg({
+                stream_seq: 100,
+                instance: 'inst-1',
+                session: summary({ stop: 'requested', phase: 'running' }, 'r1'),
+                allowed: serverAllowed(2, startOk, ok),
+              }),
+            );
+            rig.socket.send({ type: 'synced', stream_seq: 101, run_id: 'r1', last_seq: 1 });
+            vi.advanceTimersByTime(BATCH_MS);
+          }
+        });
+        const err = await rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+        off();
+        expect(injected).toBe(true);
+        expect(err).toMatchObject({ code: 'stopping', outcome: 'refused' });
+        rig.http.expectNone('api/run');
+      }
+
+      // 2d) Synchronous if_current mismatch inside low.run.starting subscriber -> session-changed/refused, 0 api/run sends.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        let injected = false;
+        const off = rig.front.low.run.starting.subscribe((starting) => {
+          if (!injected && starting) {
+            injected = true;
+            rig.socket.send(
+              helloMsg({
+                stream_seq: 200,
+                instance: 'inst-1',
+                session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r-other'),
+                allowed: serverAllowed(2, alreadyRunning, ok),
+              }),
+            );
+            rig.socket.send({ type: 'synced', stream_seq: 201, run_id: 'r-other', last_seq: 1 });
+            vi.advanceTimersByTime(BATCH_MS);
+          }
+        });
+        const err = await rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+        off();
+        expect(injected).toBe(true);
+        expect(err).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        rig.http.expectNone('api/run');
+      }
+
+      // 3) Normal control: non-interfering signal + status subscriber sends 1 api/run and resolves.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        const ac = new AbortController();
+        const seenRuns: string[] = [];
+        const off = rig.front.status.subscribe((s) => seenRuns.push(s.run));
+        const p = rig.front.run.start({}, { file: 'sim.yaml', signal: ac.signal });
+        const req = rig.http.expectOne('api/run');
+        req.flush({ instance: 'inst-1', run_id: 'r-ok' });
+        await rig.deliver({
+          type: 'session',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r-ok'),
+        });
+        const h = await p;
+        off();
+        expect(h.run_id).toBe('r-ok');
+        expect(seenRuns).toContain('starting');
+      }
+    });
+
+    it('F4: createFront opens 0 WebSockets and sends 0 HTTP requests if signal.addEventListener aborts synchronously', () => {
+      // Counterexample: signal.addEventListener synchronously invokes onAbort -> 0 WS opens, 0 HTTP.
+      const http1 = new FakeHttp();
+      const fake1 = new FakeWebSockets();
+      let aborted = false;
+      const syncAbortSignal = {
+        get aborted() {
+          return aborted;
+        },
+        addEventListener: (_type: 'abort', listener: () => void) => {
+          aborted = true;
+          listener();
+        },
+        removeEventListener: () => undefined,
+      };
+      const front1 = createFront({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: http1.transport,
+        socket: fake1.factory,
+        signal: syncAbortSignal,
+      });
+      expect(fake1.sockets).toHaveLength(0);
+      expect(http1.requests).toHaveLength(0);
+      front1.close();
+
+      // Normal control: live signal opens 1 WS and loads /api/app, then closes on later abort.
+      const http2 = new FakeHttp();
+      const fake2 = new FakeWebSockets();
+      const ac = new AbortController();
+      const front2 = createFront({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: http2.transport,
+        socket: fake2.factory,
+        signal: ac.signal,
+      });
+      expect(fake2.sockets).toHaveLength(1);
+      expect(http2.requests.map((r) => r.request.path)).toEqual(['api/app']);
+      ac.abort();
+      expect(fake2.last().closedByClient).toBe(true);
+      front2.close();
+    });
+
+    it('F5: RunVariable.get() preserves Object.is reference stability across running, stopping, ended, crashed, and replaced states', async () => {
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'inst-1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        varsMsg('r1', 'ready'),
+        { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+      );
+      const run1 = rig.front.run.current()!;
+      const rv = run1.variable('Engine.speed');
+      const unsub = rv.subscribe(() => undefined);
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: 'r1',
+        sim_ms: 10,
+        paused: false,
+        peers: { Engine: { sample_ms: 10, values: { speed: 100 } } },
+      });
+
+      // 1) running
+      const vRun1 = rv.get();
+      const vRun2 = rv.get();
+      expect(Object.is(vRun1, vRun2)).toBe(true);
+      expect(vRun1.value).toBe(100);
+
+      // Control: value update changes reference.
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: 'r1',
+        sim_ms: 20,
+        paused: false,
+        peers: { Engine: { sample_ms: 20, values: { speed: 125 } } },
+      });
+      const vRun3 = rv.get();
+      expect(Object.is(vRun1, vRun3)).toBe(false);
+      expect(vRun3.value).toBe(125);
+      expect(Object.is(vRun3, rv.get())).toBe(true);
+      unsub();
+
+      // 2) stopping
+      await rig.deliver({
+        type: 'session',
+        stream_seq: 3,
+        session: summary(
+          { stop: 'requested', phase: 'running', launcher_state: stateEvent(2) },
+          'r1',
+        ),
+      });
+      expect(run1.status.get().state).toBe('stopping');
+      const vStop1 = rv.get();
+      const vStop2 = rv.get();
+      expect(Object.is(vStop1, vStop2)).toBe(true);
+      expect(vStop1.can_write).toBe(false);
+
+      // 3) ended
+      await rig.deliver({
+        type: 'session',
+        stream_seq: 4,
+        session: summary(
+          {
+            state: 'ended',
+            phase: 'ended',
+            launcher: {
+              mode: 'direct',
+              pid: 1,
+              running: false,
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              result: 'stopped',
+              ok: true,
+              end: 'stopped',
+              message: 'Stopped.',
+              scenario: null,
+            },
+          },
+          'r1',
+        ),
+      });
+      expect(run1.status.get().state).toBe('ended');
+      const vEnd1 = rv.get();
+      const vEnd2 = rv.get();
+      expect(Object.is(vEnd1, vEnd2)).toBe(true);
+      expect(vEnd1.can_write).toBe(false);
+
+      // 4) replaced
+      await rig.deliver({
+        type: 'session',
+        stream_seq: 5,
+        session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r2'),
+      });
+      expect(run1.status.get().state).toBe('replaced');
+      const vRep1 = rv.get();
+      const vRep2 = rv.get();
+      expect(Object.is(vRep1, vRep2)).toBe(true);
+      expect(vRep1.why?.code).toBe('session-changed');
+
+      // 5) crashed
+      const run2 = rig.front.run.current()!;
+      const rv2 = run2.variable('Engine.speed');
+      await rig.deliver({
+        type: 'session',
+        stream_seq: 6,
+        session: summary(
+          {
+            state: 'ended',
+            phase: 'ended',
+            launcher: {
+              mode: 'direct',
+              pid: 2,
+              running: false,
+              process_alive: false,
+              exit_code: 139,
+              signal: null,
+              silent_s: null,
+            },
+            result: null,
+          },
+          'r2',
+        ),
+      });
+      expect(run2.status.get().state).toBe('crashed');
+      const vCrash1 = rv2.get();
+      const vCrash2 = rv2.get();
+      expect(Object.is(vCrash1, vCrash2)).toBe(true);
+      expect(vCrash1.can_write).toBe(false);
+    });
+
+    it('F6: attach(A) created during hello(null) never resurrects to active: true if A reappears later', async () => {
+      const rig = await open();
+      const targetA = { instance: 'inst-1', run_id: 'rA' };
+      await rig.deliver(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'inst-1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        { type: 'synced', stream_seq: 2, run_id: 'rA', last_seq: 1 },
+      );
+      expect(rig.front.run.current()?.active).toBe(true);
+
+      // Server reports hello(null) while A was non-terminal.
+      await rig.deliver(
+        helloMsg({
+          stream_seq: 3,
+          instance: 'inst-1',
+          session: null,
+          allowed: serverAllowed(2, startOk, notRunning, notRunning),
+        }),
+        { type: 'synced', stream_seq: 4, run_id: null, last_seq: null },
+      );
+
+      // Caller attaches to A while session === null.
+      const staleHandle = rig.front.run.attach(targetA);
+      expect(staleHandle.active).toBe(false);
+
+      // A reappears on WS later: staleHandle MUST NOT resurrect!
+      await rig.deliver(
+        helloMsg({
+          stream_seq: 5,
+          instance: 'inst-1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(2) }, 'rA'),
+          allowed: serverAllowed(3, alreadyRunning, ok),
+        }),
+        { type: 'synced', stream_seq: 6, run_id: 'rA', last_seq: 2 },
+      );
+      expect(staleHandle.active).toBe(false);
+      expect(staleHandle.status.get().state).toBe('replaced');
+      await expect(staleHandle.stop()).rejects.toMatchObject({
+        code: 'session-changed',
+        outcome: 'refused',
+      });
+      await expect(staleHandle.time.pause()).rejects.toMatchObject({
+        code: 'session-changed',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/stop-session');
+      rig.http.expectNone('api/time');
+
+      // Normal control (one step beyond): current() and a fresh attach(A) after reappearance ARE active.
+      const fresh = rig.front.run.current();
+      expect(fresh?.active).toBe(true);
+      expect(rig.front.run.attach(targetA)).toBe(fresh);
+    });
+
+    it('F7: explicit target: null refuses with not-running (idle) or session-changed (active) and 0 HTTP instead of falling back', async () => {
+      // 1) Idle (currentTarget === null) -> not-running/refused, 0 HTTP.
+      const rigIdle = await open();
+      await syncIdle(rigIdle, 'inst-1');
+      await expect(rigIdle.front.run.stop({ target: null })).rejects.toMatchObject({
+        code: 'not-running',
+        outcome: 'refused',
+      });
+      await expect(rigIdle.front.run.forceStop({ target: null })).rejects.toMatchObject({
+        code: 'not-running',
+        outcome: 'refused',
+      });
+      await expect(rigIdle.front.time.pause({ target: null })).rejects.toMatchObject({
+        code: 'not-running',
+        outcome: 'refused',
+      });
+      await expect(rigIdle.front.time.step(100, { target: null })).rejects.toMatchObject({
+        code: 'not-running',
+        outcome: 'refused',
+      });
+      rigIdle.http.expectNone('api/stop-session');
+      rigIdle.http.expectNone('api/time');
+
+      // 2) Active (currentTarget !== null) -> session-changed/refused, 0 HTTP (never untargeted fallback).
+      const rigActive = await open();
+      await rigActive.deliver(
+        helloMsg({
+          stream_seq: 1,
+          instance: 'inst-1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+      );
+      await expect(rigActive.front.run.stop({ target: null })).rejects.toMatchObject({
+        code: 'session-changed',
+        outcome: 'refused',
+      });
+      await expect(rigActive.front.run.forceStop({ target: null })).rejects.toMatchObject({
+        code: 'session-changed',
+        outcome: 'refused',
+      });
+      await expect(rigActive.front.time.pause({ target: null })).rejects.toMatchObject({
+        code: 'session-changed',
+        outcome: 'refused',
+      });
+      await expect(rigActive.front.time.step(100, { target: null })).rejects.toMatchObject({
+        code: 'session-changed',
+        outcome: 'refused',
+      });
+      rigActive.http.expectNone('api/stop-session');
+      rigActive.http.expectNone('api/time');
+
+      // 3) Normal control: passing front.status.get().target succeeds when non-null.
+      const stopP = rigActive.front.run.stop({ target: rigActive.front.status.get().target });
+      const stopReq = rigActive.http.expectOne('api/stop-session');
+      expect(stopReq.request.body).toEqual({ force: false, instance: 'inst-1', run_id: 'r1' });
+      stopReq.flush({ instance: 'inst-1', run_id: 'r1' });
+      await expect(stopP).resolves.toBeUndefined();
+    });
+
+    it('OCD-2: ensurePaused joining already-paused run with 0 HTTP rejects with outcome refused on abort/timeout, and unknown after pause HTTP', async () => {
+      // 1) Already paused (0 HTTP sent), abort during catalog wait -> aborted / refused.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+        );
+        const ac = new AbortController();
+        const p = rig.front.run
+          .ensurePaused({}, { signal: ac.signal })
+          .catch((e: unknown) => e as ActionError);
+        rig.http.expectNone('api/time');
+        ac.abort();
+        expect(await p).toMatchObject({ code: 'aborted', outcome: 'refused' });
+        rig.http.expectNone('api/time');
+      }
+
+      // 2) Already paused (0 HTTP sent), timeout during catalog wait -> timeout / refused.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+        );
+        const p = rig.front.run
+          .ensurePaused({}, { timeoutMs: 200 })
+          .catch((e: unknown) => e as ActionError);
+        rig.http.expectNone('api/time');
+        await vi.advanceTimersByTimeAsync(200);
+        expect(await p).toMatchObject({ code: 'timeout', outcome: 'refused' });
+        rig.http.expectNone('api/time');
+      }
+
+      // 3) Control: running run -> pause HTTP sent (pauseSent === true) -> abort & timeout during catalog wait reject with outcome unknown.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+        );
+        const ac = new AbortController();
+        const p = rig.front.run
+          .ensurePaused({}, { signal: ac.signal })
+          .catch((e: unknown) => e as ActionError);
+        const pauseReq = rig.http.expectOne('api/time');
+        pauseReq.flush({
+          run_id: 'r1',
+          command: { command: 'pause' },
+          decision: {
+            accepted: true,
+            command: 'pause',
+            id: 1,
+            seq: 2,
+            reason: null,
+            message: null,
+            time_epoch: 1,
+          },
+        });
+        await rig.deliver(event(pausedAt(2, 50, 1), 'r1'));
+        ac.abort();
+        expect(await p).toMatchObject({ code: 'aborted', outcome: 'unknown' });
+      }
+    });
+
+    it('low-risk improvements: explicit RunHandle.time.* validation with extra JS args, connect(url, opts) baseUrl type guard, and FrontActions.once() canSend recheck', async () => {
+      // 1) 3-argument JS call must NOT bypass validateRunActionOptions.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+        );
+        const handle = rig.front.run.current()!;
+        const stepAny = handle.time.step as (...args: unknown[]) => Promise<unknown>;
+        const runUntilAny = handle.time.runUntil as (...args: unknown[]) => Promise<unknown>;
+        const setSpeedAny = handle.time.setSpeed as (...args: unknown[]) => Promise<unknown>;
+
+        await expect(stepAny(100, { bogus: 1 }, undefined)).rejects.toMatchObject({
+          code: 'unknown-field',
+          outcome: 'refused',
+        });
+        await expect(runUntilAny(200, { target: handle.target }, undefined)).rejects.toMatchObject({
+          code: 'invalid-argument',
+          outcome: 'refused',
+        });
+        await expect(setSpeedAny(2, { bogus: 1 }, undefined)).rejects.toMatchObject({
+          code: 'unknown-field',
+          outcome: 'refused',
+        });
+        rig.http.expectNone('api/time');
+
+        // Normal control: valid 2-arg call works.
+        const speedP = handle.time.setSpeed(2);
+        const req = rig.http.expectOne('api/time');
+        req.flush({
+          run_id: 'r1',
+          command: { command: 'speed', value: 2 },
+          decision: {
+            accepted: true,
+            command: 'speed',
+            id: 1,
+            seq: 2,
+            reason: null,
+            message: null,
+            time_epoch: 1,
+          },
+        });
+        await expect(speedP).resolves.toBeUndefined();
+      }
+
+      // 2) Compile-time type check: connect(serverUrl, options) rejects baseUrl even via typed variable.
+      const typeCheckConnectBaseUrlGuard = () => {
+        const optsWithBaseUrl = { baseUrl: 'http://127.0.0.1:2/', waitForSync: false };
+        // @ts-expect-error baseUrl is forbidden in connect(serverUrl, options)
+        void connect('http://127.0.0.1:1/', optsWithBaseUrl);
+      };
+      expect(typeof typeCheckConnectBaseUrlGuard).toBe('function');
+
+      // 3) FrontActions.once() canSend rechecks !session.rejected and sameRunTarget synchronously before physical send.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+        );
+        let injected = false;
+        const off = rig.front.low.run.stopping.subscribe((stopping) => {
+          if (!injected && stopping === 'stop') {
+            injected = true;
+            rig.socket.send({
+              type: 'error',
+              run_id: null,
+              code: 'unauthorized',
+              message: 'bad token',
+              detail: null,
+            });
+            vi.advanceTimersByTime(BATCH_MS);
+          }
+        });
+        const err = await rig.front.run.stop().catch((e: unknown) => e);
+        off();
+        expect(injected).toBe(true);
+        expect(err).toMatchObject({ code: 'rejected', outcome: 'refused' });
+        rig.http.expectNone('api/stop-session');
+      }
+
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
+        );
+        let injected = false;
+        const off = rig.front.low.run.stopping.subscribe((stopping) => {
+          if (!injected && stopping === 'stop') {
+            injected = true;
+            rig.socket.send(
+              helloMsg({
+                stream_seq: 3,
+                instance: 'inst-1',
+                session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r2'),
+                allowed: serverAllowed(2, alreadyRunning, ok),
+              }),
+            );
+            rig.socket.send({ type: 'synced', stream_seq: 4, run_id: 'r2', last_seq: 1 });
+            vi.advanceTimersByTime(BATCH_MS);
+          }
+        });
+        const err = await rig.front.run.stop().catch((e: unknown) => e);
+        off();
+        expect(injected).toBe(true);
+        expect(err).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        rig.http.expectNone('api/stop-session');
+      }
+    });
+  });
 });

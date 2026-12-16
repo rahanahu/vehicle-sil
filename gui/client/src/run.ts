@@ -539,7 +539,6 @@ export class RunControl implements ClientRun {
       return Promise.reject(new Error(this.feed.incompatible.get()!));
     }
     const ac = new AbortController();
-    onSend?.();
     return new Promise<RunAck>((resolve, reject) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -581,7 +580,36 @@ export class RunControl implements ClientRun {
       };
       this.activeSendCancelers.add(cancelOnDispose);
       if (signal) {
-        signal.addEventListener('abort', onCallerAbort, { once: true });
+        try {
+          signal.addEventListener('abort', onCallerAbort, { once: true });
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            detachHooks();
+            done();
+            reject(err);
+          }
+          return;
+        }
+      }
+      if (settled) return;
+      if (signal?.aborted) {
+        onCallerAbort();
+        return;
+      }
+      if (this.disposed || (canSend && !canSend())) {
+        settled = true;
+        detachHooks();
+        done();
+        reject(new Error('the client was closed before the request was sent'));
+        return;
+      }
+      if (this.feed.incompatible.get()) {
+        settled = true;
+        detachHooks();
+        done();
+        reject(new Error(this.feed.incompatible.get()!));
+        return;
       }
       if (
         enforceLocalTimeout &&
@@ -606,6 +634,8 @@ export class RunControl implements ClientRun {
         );
         (timer as { unref?: () => void }).unref?.();
       }
+      onSend?.();
+      if (settled || this.disposed) return;
       try {
         this.transport({ method: 'POST', path, body, timeoutMs, signal: ac.signal }, (outcome) => {
           if (settled || this.disposed) return;

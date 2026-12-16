@@ -1262,6 +1262,11 @@ export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
     return front;
   }
   signal?.addEventListener('abort', onAbort, { once: true });
+  if (closed) return front;
+  if (signal?.aborted) {
+    front.close();
+    return front;
+  }
   if (autoConnect) {
     const ensureAppLoaded = () => {
       if (closed || appLoading || front.low.app.get() !== null) return;
@@ -1306,7 +1311,7 @@ function pageOptions(): ConnectOptions {
 export function connect(): Promise<Front>;
 export function connect(
   serverUrl: string,
-  options?: Omit<ConnectOptions, 'baseUrl'>,
+  options?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
 ): Promise<Front>;
 export function connect(options: ConnectOptions): Promise<Front>;
 export function connect(
@@ -1314,7 +1319,7 @@ export function connect(
 ): Promise<Front>;
 export function connect(
   optionsOrUrl?: (Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string }) | string,
-  extraOptions?: Omit<ConnectOptions, 'baseUrl'>,
+  extraOptions?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
 ): Promise<Front> {
   if (typeof optionsOrUrl === 'string') {
     if (extraOptions !== undefined) {

@@ -40,7 +40,6 @@ import {
   type RunVariableWriteLatestOptions,
   type RunWriteAppliedOptions,
   type RunWriteOptions,
-  type StepWindow,
   type TimeActionOptions,
   type UntilOptions,
   type VariableSubscribeOptions,
@@ -687,54 +686,44 @@ class RunHandleImpl implements RunHandle {
         ),
     };
 
-    const makeTimeOp =
-      <Args extends unknown[], R>(fn: (...args: [...Args, TimeActionOptions]) => Promise<R>) =>
-      (...args: [...Args, RunActionOptions?]): Promise<R> => {
-        const rawOptions = args.length > fn.length - 1 ? args[args.length - 1] : undefined;
-        const checked = validateRunActionOptions(rawOptions);
-        if (checked instanceof ActionError) return Promise.reject(checked);
-        const guardErr = this.guardActiveMutation();
-        if (guardErr) return Promise.reject(guardErr);
-        const leadArgs = (args.length > fn.length - 1 ? args.slice(0, -1) : args) as Args;
-        return fn(...leadArgs, {
-          ...(checked.signal !== undefined ? { signal: checked.signal } : {}),
-          ...(checked.timeoutMs !== undefined ? { timeoutMs: checked.timeoutMs } : {}),
-          target: this.target,
-        });
-      };
-
     this.time = {
       pause: (options?: RunActionOptions) => {
-        const checked = validateRunActionOptions(options);
-        if (checked instanceof ActionError) return Promise.reject(checked);
-        const guardErr = this.guardActiveMutation();
-        if (guardErr) return Promise.reject(guardErr);
-        return this.registry.deps.actions.pause({
-          ...(checked.signal !== undefined ? { signal: checked.signal } : {}),
-          ...(checked.timeoutMs !== undefined ? { timeoutMs: checked.timeoutMs } : {}),
-          target: this.target,
-        });
+        const prepared = this.prepareTimeActionOptions(options);
+        if (prepared instanceof ActionError) return Promise.reject(prepared);
+        return this.registry.deps.actions.pause(prepared);
       },
       resume: (options?: RunActionOptions) => {
-        const checked = validateRunActionOptions(options);
-        if (checked instanceof ActionError) return Promise.reject(checked);
-        const guardErr = this.guardActiveMutation();
-        if (guardErr) return Promise.reject(guardErr);
-        return this.registry.deps.actions.resume({
-          ...(checked.signal !== undefined ? { signal: checked.signal } : {}),
-          ...(checked.timeoutMs !== undefined ? { timeoutMs: checked.timeoutMs } : {}),
-          target: this.target,
-        });
+        const prepared = this.prepareTimeActionOptions(options);
+        if (prepared instanceof ActionError) return Promise.reject(prepared);
+        return this.registry.deps.actions.resume(prepared);
       },
-      step: makeTimeOp<[number], StepWindow>((ms, opts) =>
-        this.registry.deps.actions.step(ms, opts),
-      ),
-      runUntil: makeTimeOp<[number], StepWindow>((atMs, opts) =>
-        this.registry.deps.actions.runUntil(atMs, opts),
-      ),
-      setSpeed: makeTimeOp<[number | 'max'], void>((val, opts) =>
-        this.registry.deps.actions.setSpeed(val, opts),
-      ),
+      step: (ms: number, options?: RunActionOptions) => {
+        const prepared = this.prepareTimeActionOptions(options);
+        if (prepared instanceof ActionError) return Promise.reject(prepared);
+        return this.registry.deps.actions.step(ms, prepared);
+      },
+      runUntil: (atMs: number, options?: RunActionOptions) => {
+        const prepared = this.prepareTimeActionOptions(options);
+        if (prepared instanceof ActionError) return Promise.reject(prepared);
+        return this.registry.deps.actions.runUntil(atMs, prepared);
+      },
+      setSpeed: (value: number | 'max', options?: RunActionOptions) => {
+        const prepared = this.prepareTimeActionOptions(options);
+        if (prepared instanceof ActionError) return Promise.reject(prepared);
+        return this.registry.deps.actions.setSpeed(value, prepared);
+      },
+    };
+  }
+
+  private prepareTimeActionOptions(options?: RunActionOptions): TimeActionOptions | ActionError {
+    const checked = validateRunActionOptions(options);
+    if (checked instanceof ActionError) return checked;
+    const guardErr = this.guardActiveMutation();
+    if (guardErr) return guardErr;
+    return {
+      ...(checked.signal !== undefined ? { signal: checked.signal } : {}),
+      ...(checked.timeoutMs !== undefined ? { timeoutMs: checked.timeoutMs } : {}),
+      target: this.target,
     };
   }
 
@@ -766,8 +755,16 @@ class RunHandleImpl implements RunHandle {
   get active(): boolean {
     if (this.readOnlyUnknown || this.replacedFlag || this.terminalState !== null) return false;
     if (!this.isCurrentSession()) return false;
-    const run = this.registry.deps.status.get().run;
-    return isActiveRunState(run);
+    const s = this.registry.deps.status.get();
+    const session = this.registry.deps.low.session.session.get();
+    return (
+      isActiveRunState(s.run) &&
+      sameRunTarget(s.target, this.pinnedTarget) &&
+      session !== null &&
+      session.id === this.run_id &&
+      isRunActive(session) &&
+      session.result === null
+    );
   }
 
   get timeline_url(): string | null {
@@ -862,29 +859,70 @@ class RunHandleImpl implements RunHandle {
       };
     }
     if (this.isCurrentSession()) {
-      const runState: RunState = this.terminalState ?? frontStatus.run;
-      const clock = this.registry.deps.clock.get();
-      const simMs = clock.sim_ms ?? this.frozenSimMs;
+      const session = this.registry.deps.low.session.session.get();
+      const frontMatchesThis = sameRunTarget(frontStatus.target, this.pinnedTarget);
+      const isSessionLive =
+        session !== null &&
+        session.id === this.run_id &&
+        isRunActive(session) &&
+        session.result === null;
+      const sessionSnap =
+        !frontMatchesThis && session !== null && session.id === this.run_id
+          ? extractSessionSnapshot(this.instance, session)
+          : null;
+      let runState: RunState;
+      if (this.terminalState !== null) {
+        runState = this.terminalState;
+      } else if (frontMatchesThis) {
+        runState = frontStatus.run;
+      } else if (sessionSnap !== null) {
+        runState = sessionSnap.state;
+      } else {
+        runState = 'ended';
+      }
+      if (isActiveRunState(runState) && (!frontMatchesThis || !isSessionLive)) {
+        const fallback =
+          sessionSnap ??
+          (session !== null && session.id === this.run_id
+            ? extractSessionSnapshot(this.instance, session)
+            : null);
+        runState =
+          fallback?.terminalState ??
+          (fallback && !isActiveRunState(fallback.state) ? fallback.state : 'ended');
+      }
+      const clock = frontMatchesThis ? this.registry.deps.clock.get() : null;
+      const simMs = clock?.sim_ms ?? (session ? simMsOf(session) : null) ?? this.frozenSimMs;
       if (simMs !== null) this.frozenSimMs = simMs;
-      const tlUrl = this.registry.deps.timelineUrl.get() ?? this.frozenTimelineUrl;
+      const tlUrl =
+        (frontMatchesThis
+          ? this.registry.deps.timelineUrl.get()
+          : (session?.timelineUrl ?? null)) ?? this.frozenTimelineUrl;
       if (tlUrl !== null) this.frozenTimelineUrl = tlUrl;
-      const res = this.terminalResult ?? frontStatus.result;
+      const res =
+        this.terminalResult ??
+        (frontMatchesThis ? frontStatus.result : (sessionSnap?.terminalResult ?? null));
       if (res !== null && (runState === 'ended' || runState === 'crashed')) {
         this.terminalState = runState;
         this.terminalResult = res;
       }
-      if (frontStatus.problem !== null && linkProblem(this.registry.deps.snapshot()) === null) {
+      if (
+        frontMatchesThis &&
+        frontStatus.problem !== null &&
+        linkProblem(this.registry.deps.snapshot()) === null
+      ) {
         this.frozenProblem = frontStatus.problem;
       }
       return {
         link: frontStatus.link,
         state: runState,
-        active: isActiveRunState(runState),
+        active: isActiveRunState(runState) && frontMatchesThis && isSessionLive,
         sim_ms: simMs,
         paused: runState === 'paused',
         result: res,
         timeline_url: tlUrl,
-        problem: frontStatus.problem,
+        problem: frontMatchesThis
+          ? frontStatus.problem
+          : (linkProblem(this.registry.deps.snapshot()) ?? this.frozenProblem),
       };
     }
     // Not current session yet / disconnected before switch -> terminal or replaced.
@@ -1424,17 +1462,28 @@ class RunHandleImpl implements RunHandle {
       sameRunTarget(this.registry.deps.low.session.currentTarget(), this.pinnedTarget);
 
     let lastPinnedView: VariableView | null = null;
+    let lastReturnedView: VariableView | null = null;
     let frozenReplacedView: VariableView | null = null;
+
+    const memoizeView = (next: VariableView): VariableView => {
+      if (lastReturnedView !== null && sameData(lastReturnedView, next)) {
+        return lastReturnedView;
+      }
+      lastReturnedView = next;
+      return next;
+    };
 
     const readPinnedView = (): VariableView => {
       if (frozenReplacedView !== null) return frozenReplacedView;
       if (!isReadingAllowed()) {
-        const view = makeReplacedVariableView(
-          lastPinnedView,
-          this.readOnlyUnknown || this.replacedFlag ? 'session-changed' : 'not-running',
-          this.readOnlyUnknown || this.replacedFlag
-            ? 'this run has been replaced by another run'
-            : 'this run is no longer active',
+        const view = memoizeView(
+          makeReplacedVariableView(
+            lastPinnedView,
+            this.readOnlyUnknown || this.replacedFlag ? 'session-changed' : 'not-running',
+            this.readOnlyUnknown || this.replacedFlag
+              ? 'this run has been replaced by another run'
+              : 'this run is no longer active',
+          ),
         );
         if (this.readOnlyUnknown || this.replacedFlag) {
           frozenReplacedView = view;
@@ -1443,20 +1492,23 @@ class RunHandleImpl implements RunHandle {
       }
       const varsState = this.registry.deps.low.variables.state.get();
       if (varsState.run_id !== null && varsState.run_id !== this.run_id) {
-        return makeReplacedVariableView(
-          lastPinnedView,
-          'session-changed',
-          'this run has been replaced by another run',
+        return memoizeView(
+          makeReplacedVariableView(
+            lastPinnedView,
+            'session-changed',
+            'this run has been replaced by another run',
+          ),
         );
       }
       const raw = baseVar().get();
-      const view: VariableView = this.active
+      const candidate: VariableView = this.active
         ? raw
         : {
             ...raw,
             can_write: false,
             why: raw.why ?? { code: 'not-running', message: 'this run is no longer active' },
           };
+      const view = memoizeView(candidate);
       lastPinnedView = view;
       return view;
     };
@@ -1810,8 +1862,11 @@ export class RunHandleRegistry {
         pendingNeedsUpdate = true;
       }
     } else if (transition.instance !== null && transition.session === null) {
-      // Server reported hello(session: null) — clear active handle and check pendingStart instance change.
+      // Server reported hello(session: null) — clear active handle and non-terminal lastObserved so attach() cannot resurrect.
       this.currentActiveHandle = null;
+      if (this.lastObserved !== null && this.lastObserved.terminalState === null) {
+        this.lastObserved = null;
+      }
       if (this.pendingStart && transition.instance !== this.pendingStart.baseline.instance) {
         this.pendingStart.sawDifferentInstance = true;
         pendingNeedsUpdate = true;
@@ -1833,32 +1888,36 @@ export class RunHandleRegistry {
   /** Returns the memoized RunHandle while the current run is active, or null when idle/stopping/ended/crashed. */
   current(): RunHandle | null {
     const s = this.deps.status.get();
-    if (!isActiveRunState(s.run)) {
+    const session = this.deps.low.session.session.get();
+    if (
+      !isActiveRunState(s.run) ||
+      s.target === null ||
+      session === null ||
+      session.id !== s.target.run_id ||
+      !isRunActive(session) ||
+      session.result !== null
+    ) {
       this.currentActiveHandle = null;
       return null;
     }
-    const target = this.deps.low.session.currentTarget();
-    if (!target) {
-      this.currentActiveHandle = null;
-      return null;
-    }
+    const target = s.target;
     if (
       this.currentActiveHandle !== null &&
       sameRunTarget(this.currentActiveHandle.target, target) &&
-      !this.currentActiveHandle.isReplaced()
+      !this.currentActiveHandle.isReplaced() &&
+      this.currentActiveHandle.knownTerminalState() === null
     ) {
       return this.currentActiveHandle;
     }
-    const session = this.deps.low.session.session.get();
     const handle = new RunHandleImpl(this, {
       target,
-      file: session?.file ?? s.file,
+      file: session.file ?? s.file,
       joinedExisting: true,
       readOnlyUnknown: false,
       replaced: false,
       terminalState: null,
       terminalResult: null,
-      timelineUrl: session?.timelineUrl ?? null,
+      timelineUrl: session.timelineUrl ?? null,
       simMs: simMsOf(session),
       stagedOperation: null,
     });
@@ -1874,15 +1933,23 @@ export class RunHandleRegistry {
     const currentTarget = this.deps.low.session.currentTarget();
     if (sameRunTarget(currentTarget, target)) {
       const s = this.deps.status.get();
-      if (
+      const session = this.deps.low.session.session.get();
+      const isLiveCurrent =
         isActiveRunState(s.run) &&
+        sameRunTarget(s.target, target) &&
+        session !== null &&
+        session.id === target.run_id &&
+        isRunActive(session) &&
+        session.result === null;
+      if (
+        isLiveCurrent &&
         this.currentActiveHandle !== null &&
         sameRunTarget(this.currentActiveHandle.target, target) &&
-        !this.currentActiveHandle.isReplaced()
+        !this.currentActiveHandle.isReplaced() &&
+        this.currentActiveHandle.knownTerminalState() === null
       ) {
         return this.currentActiveHandle;
       }
-      const session = this.deps.low.session.session.get();
       const snap = session ? extractSessionSnapshot(target.instance, session) : null;
       const handle = new RunHandleImpl(this, {
         target,
@@ -1897,7 +1964,7 @@ export class RunHandleRegistry {
         stagedOperation: null,
       });
       this.currentRunTarget = copyTarget(target);
-      if (isActiveRunState(s.run)) {
+      if (isLiveCurrent) {
         this.currentActiveHandle = handle;
       }
       this.registerLiveHandle(handle);
@@ -1910,7 +1977,9 @@ export class RunHandleRegistry {
         file: obs.file,
         joinedExisting: true,
         readOnlyUnknown: false,
-        replaced: currentTarget !== null && !sameRunTarget(currentTarget, target),
+        replaced:
+          obs.terminalState === null ||
+          (currentTarget !== null && !sameRunTarget(currentTarget, target)),
         terminalState: obs.terminalState,
         terminalResult: obs.terminalResult,
         timelineUrl: obs.timeline_url,
@@ -2826,7 +2895,8 @@ export class RunHandleRegistry {
         signal,
         deadline: cfg.deadline,
         sideEffectOccurred: true,
-        allowPrePausedTransition: true,
+        allowPrePausedTransition: !hasParams,
+        ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
       });
       if (cfg.requireWritable) {
         const curSession = this.deps.low.session.session.get();
@@ -3323,6 +3393,7 @@ export class RunHandleRegistry {
       readonly deadline: number | undefined;
       readonly sideEffectOccurred: boolean;
       readonly allowPrePausedTransition: boolean;
+      readonly stagedSeq?: number;
     },
   ): Promise<void> {
     const outcomeOnErr: 'refused' | 'unknown' = opts.sideEffectOccurred ? 'unknown' : 'refused';
@@ -3332,7 +3403,8 @@ export class RunHandleRegistry {
         message,
         forceOutcome ?? outcomeOnErr,
         [],
-        makeLifecycleDetail(T, 'wait-paused'),
+        makeLifecycleDetail(T, 'wait-paused', opts.stagedSeq),
+        opts.stagedSeq !== undefined ? unknownOperationView(T.run_id, opts.stagedSeq) : null,
       );
 
     return new Promise<void>((resolve, reject) => {
@@ -3341,7 +3413,7 @@ export class RunHandleRegistry {
         return;
       }
       if (opts.signal?.aborted) {
-        reject(failWith('aborted', 'ensurePaused was aborted', 'unknown'));
+        reject(failWith('aborted', 'ensurePaused was aborted'));
         return;
       }
       const budgetMs =
@@ -3349,9 +3421,7 @@ export class RunHandleRegistry {
           ? opts.deadline - Date.now()
           : Math.max(this.deps.answerTimeoutMs, 30_000);
       if (budgetMs <= 0) {
-        reject(
-          failWith('timeout', 'ensurePaused timed out waiting for paused stop point', 'unknown'),
-        );
+        reject(failWith('timeout', 'ensurePaused timed out waiting for paused stop point'));
         return;
       }
 
@@ -3384,8 +3454,7 @@ export class RunHandleRegistry {
         done();
       };
 
-      const onAbort = () =>
-        finish(() => reject(failWith('aborted', 'ensurePaused was aborted', 'unknown')));
+      const onAbort = () => finish(() => reject(failWith('aborted', 'ensurePaused was aborted')));
 
       const evaluate = () => {
         if (settled) return;
@@ -3500,7 +3569,6 @@ export class RunHandleRegistry {
                 failWith(
                   'timeout',
                   `ensurePaused timed out waiting for paused stop point and variable catalog (${budgetMs / 1000} s)`,
-                  'unknown',
                 ),
               ),
             ),

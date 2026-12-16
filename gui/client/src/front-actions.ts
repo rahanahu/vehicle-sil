@@ -344,11 +344,11 @@ function validateTimeActionOptions(rawOptions: unknown): TimeActionOptions | Act
     );
   }
   const target = candidate['target'];
-  if (target !== undefined) {
-    if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+  if (target !== undefined && target !== null) {
+    if (typeof target !== 'object' || Array.isArray(target)) {
       return new ActionError(
         'invalid-argument',
-        'options.target must be a { instance, run_id } object',
+        'options.target must be a { instance, run_id } object or null',
         'refused',
       );
     }
@@ -398,7 +398,7 @@ interface StopInFlightEntry {
 export class FrontActions {
   private readonly busyValue: Writable<ReadonlySet<OperationName>>;
   private readonly failureValue: Writable<Failure | null>;
-  private readonly stopConfirmedForValue: Writable<string | null>;
+  private readonly stopConfirmedForValue: Writable<RunTarget | null>;
   private readonly activeTimeOps = new Set<ActiveTimeOp>();
   private activeStart: { cancel: () => void } | null = null;
   private pendingStartNotify: (() => void) | null = null;
@@ -422,12 +422,16 @@ export class FrontActions {
 
   readonly busy: Readable<ReadonlySet<OperationName>>;
   readonly failure: Readable<Failure | null>;
-  readonly stopConfirmedFor: Readable<string | null>;
+  readonly stopConfirmedFor: Readable<RunTarget | null>;
 
   constructor(private readonly src: ActionSources) {
     this.busyValue = new Writable<ReadonlySet<OperationName>>(new Set(), Object.is, src.onError);
     this.failureValue = new Writable<Failure | null>(null, Object.is, src.onError);
-    this.stopConfirmedForValue = new Writable<string | null>(null, Object.is, src.onError);
+    this.stopConfirmedForValue = new Writable<RunTarget | null>(
+      null,
+      sameOptionalRunTarget,
+      src.onError,
+    );
     this.busy = this.busyValue.readonly();
     this.failure = this.failureValue.readonly();
     this.stopConfirmedFor = this.stopConfirmedForValue.readonly();
@@ -567,21 +571,57 @@ export class FrontActions {
       },
     };
 
+    const checkStartPreSend = (): ActionError | null => {
+      if (this.disposed) {
+        return new ActionError('closed', 'the client was closed before start was sent', 'refused');
+      }
+      if (signal?.aborted) {
+        return abortedActionError(signal, 'start was aborted before it was sent', 'refused');
+      }
+      const snap = this.src.snapshot();
+      const link = linkOf(snap);
+      if (link !== 'online') {
+        const why = linkProblem(snap);
+        return new ActionError(
+          link === 'connecting' ? 'offline' : link,
+          why?.message ?? link,
+          'refused',
+        );
+      }
+      if (this.src.run() === 'stopping') {
+        return new ActionError(
+          'stopping',
+          'a run is stopping: wait until it finishes before starting another',
+          'refused',
+        );
+      }
+      if (request.if_current !== undefined) {
+        if (
+          this.src.low.session.currentInstance() !== request.if_current.instance ||
+          (this.src.low.session.session.get()?.id ?? null) !== request.if_current.run_id
+        ) {
+          return new ActionError(
+            'session-changed',
+            'the registered run changed before start was sent',
+            'refused',
+          );
+        }
+      }
+      return null;
+    };
+
     try {
       signal?.addEventListener('abort', onAbort, { once: true });
     } catch (err) {
       return Promise.reject(err);
     }
     if (finished) return promise;
-    if (this.disposed) {
+    const postAttachRefusal = checkStartPreSend();
+    if (postAttachRefusal) {
       finishErr(
-        new ActionError('closed', 'the client was closed before start was sent', 'refused'),
-        false,
+        postAttachRefusal,
+        postAttachRefusal.code !== 'closed' && postAttachRefusal.code !== 'aborted',
       );
-      return promise;
-    }
-    if (signal?.aborted) {
-      onAbort();
       return promise;
     }
 
@@ -594,7 +634,11 @@ export class FrontActions {
       if (!this.disposed && !finished && this.failureValue.get() === priorFailure) {
         this.failureValue.set(null);
       }
-      if (!this.disposed && !finished && this.stopConfirmedForValue.get() === priorStopConfirmed) {
+      if (
+        !this.disposed &&
+        !finished &&
+        sameOptionalRunTarget(this.stopConfirmedForValue.get(), priorStopConfirmed)
+      ) {
         this.stopConfirmedForValue.set(null);
       }
     };
@@ -613,7 +657,15 @@ export class FrontActions {
     }
 
     const startOpts = {
-      canSend: () => !this.disposed && !finished && !signal?.aborted,
+      canSend: () => {
+        if (finished) return false;
+        const refusal = checkStartPreSend();
+        if (refusal) {
+          finishErr(refusal, refusal.code !== 'closed' && refusal.code !== 'aborted');
+          return false;
+        }
+        return true;
+      },
       onSend: () => {
         handedOff = true;
       },
@@ -641,9 +693,17 @@ export class FrontActions {
   }
 
   isStopConfirmed(): boolean {
-    const id = this.stopConfirmedForValue.get();
+    const confirmed = this.stopConfirmedForValue.get();
+    const currentTarget = this.src.low.session.currentTarget();
     const session = this.src.low.session.session.get();
-    return id !== null && session !== null && isRunActive(session) && session.id === id;
+    return (
+      confirmed !== null &&
+      currentTarget !== null &&
+      sameRunTarget(confirmed, currentTarget) &&
+      session !== null &&
+      isRunActive(session) &&
+      session.id === confirmed.run_id
+    );
   }
 
   /**
@@ -1336,6 +1396,14 @@ export class FrontActions {
         abortedActionError(signal, `${opLabel} was aborted before it was sent`, 'refused'),
       );
     }
+    if (validated.target === null) {
+      const currentTarget = this.src.low.session.currentTarget();
+      return this.fail(
+        currentTarget !== null
+          ? new ActionError('session-changed', 'the confirmed run has changed', 'refused')
+          : new ActionError('not-running', 'no run is going: there is nothing to stop', 'refused'),
+      );
+    }
     const deadline =
       validated.timeoutMs !== undefined ? Date.now() + validated.timeoutMs : undefined;
     const explicitTarget = validated.target
@@ -1691,7 +1759,41 @@ export class FrontActions {
     }
     const operation = capture.send(
       force,
-      () => !this.disposed && !finished,
+      () => {
+        if (this.disposed || finished) return false;
+        if (this.src.low.session.rejected.get()) {
+          finished = true;
+          finishEntry();
+          const why = linkProblem(this.src.snapshot());
+          rejectBase(
+            this.record(new ActionError('rejected', why?.message ?? 'rejected', 'refused')),
+          );
+          return false;
+        }
+        if (this.src.low.session.incompatible.get()) {
+          finished = true;
+          finishEntry();
+          const why = linkProblem(this.src.snapshot());
+          rejectBase(
+            this.record(new ActionError('incompatible', why?.message ?? 'incompatible', 'refused')),
+          );
+          return false;
+        }
+        if (
+          capture.target !== null &&
+          !sameRunTarget(this.src.low.session.currentTarget(), capture.target)
+        ) {
+          finished = true;
+          finishEntry();
+          rejectBase(
+            this.record(
+              new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
+            ),
+          );
+          return false;
+        }
+        return true;
+      },
       () => {
         handedOff = true;
       },
@@ -1705,7 +1807,7 @@ export class FrontActions {
       (ack) => {
         if (finished) return;
         finished = true;
-        this.stopConfirmedForValue.set(ack.run_id);
+        this.stopConfirmedForValue.set({ instance: ack.instance, run_id: ack.run_id });
         finishEntry();
         resolveBase();
       },
@@ -1804,7 +1906,7 @@ export class FrontActions {
     const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
     const currentLink = linkOf(this.src.snapshot());
 
-    if (currentLink === 'connecting') {
+    if (currentLink === 'connecting' && options.target !== null) {
       return this.waitForSync(op, true, undefined, signal, options.timeoutMs, entryTarget).then(
         (sync) => this.executeTimeReady<R>(op, baseBody, options, sync, deadline),
       );
@@ -1863,6 +1965,13 @@ export class FrontActions {
           `the previous ${op} has not been answered yet: wait for it`,
           'refused',
         ),
+      );
+    }
+    if (options.target === null) {
+      return this.fail(
+        currentTarget !== null
+          ? new ActionError('session-changed', 'the displayed run has changed', 'refused')
+          : new ActionError('not-running', 'there is no identified run', 'refused'),
       );
     }
     if (options.target !== undefined && !sameRunTarget(options.target, currentTarget)) {
