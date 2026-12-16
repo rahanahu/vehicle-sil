@@ -14,6 +14,7 @@ import {
 import type {
   BusGateState,
   CanCodecDecodeBatchResponse,
+  CanWindowResult,
   CaseOption,
   DashboardPanelProps,
   DashboardResponse,
@@ -22,8 +23,14 @@ import type {
   FrontResult,
   FrontStatus,
   FlatVariableWrites,
+  ReadSnapshotResult,
   RunHandle,
+  SnapshotReading,
+  StepAndReadOptions,
+  StepAndReadResult,
+  StepWindow,
   VariableInfo,
+  VariableRef,
   WriteStatus,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
@@ -93,6 +100,27 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   const ensuredRun: RunHandle = await front.run.ensurePaused({}, { file: 'bench.yaml' });
   const currentRun: RunHandle | null = front.run.current();
   const attachedRun: RunHandle = front.run.attach(runHandle.target);
+  const dottedRef: VariableRef = { peer: 'Engine.ecu', name: 'speed' };
+  const snapRes: ReadSnapshotResult<{ rpm: string; dotted: VariableRef }> =
+    await ensuredRun.readSnapshot({ rpm: 'Engine.e.speed', dotted: dottedRef });
+  const snapReading: SnapshotReading = snapRes.readings.rpm;
+  const stepOpts: StepAndReadOptions = {
+    writes: { 'Engine.e.throttle': 25 },
+    stepMs: 10,
+    read: { rpm: 'Engine.e.speed', dotted: dottedRef },
+  };
+  const stepRes: StepAndReadResult = await ensuredRun.stepAndRead(stepOpts);
+  const stepWin: StepWindow = stepRes.time;
+  const canFrames: CanWindowResult<'frames'> = await ensuredRun.queryCanWindow(stepWin, {
+    network: 'CAN1',
+    canId: 0x123,
+  });
+  const canJ1939: CanWindowResult<'j1939'> = await ensuredRun.queryCanWindow(stepWin, {
+    mode: 'j1939',
+    network: 'CAN1',
+    pgn: 0xff10,
+  });
+  void [snapReading, canFrames, canJ1939];
   const tlUrl: string | null = front.timeline_url.get();
   const ready: FrontStatus = await runHandle.ready();
   const done: FrontResult = await runHandle.done();

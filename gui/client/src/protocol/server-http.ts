@@ -16,6 +16,7 @@ import {
   number,
   object,
   optional,
+  record,
   string,
   uint53,
   version,
@@ -31,6 +32,12 @@ import {
   safeInteger,
 } from './server-common';
 import { CanMonitorSummary, readCanMonitorSummary } from './server-session';
+import {
+  OperationReport,
+  VariableAvailability,
+  readAvailability,
+  readOperationReport,
+} from './server-ws';
 
 /** Bounded server CAN trace buffer and WebSocket streaming limits (`limits.can` of `GET api/app`). */
 export interface CanServerLimits {
@@ -1646,5 +1653,572 @@ export const readCanMonitorResponse = (value: unknown): CanMonitorResponse => {
       'monitor',
       nullable((v, p) => readCanMonitorSummary(v, p)),
     ),
+  };
+};
+
+// --- Run Snapshot & Coordinated Step-and-Read (`GET api/runs/{run_id}/snapshot`, `POST api/runs/{run_id}/step-and-read`) ---
+
+/** Status of one participant inside `RunSnapshotResponse.peers`. */
+export type RunSnapshotPeerStatus =
+  'observed' | 'waiting' | 'not-settled' | 'disconnected' | 'missing';
+
+/** Scalar value read from an ECU variable on the wire. */
+export type ReadingScalarValue = boolean | number | null;
+
+/** Scalar value written to an ECU variable on the wire. */
+export type WriteScalarValue = boolean | number | string;
+
+/** One participant snapshot entry returned by `GET api/runs/{run_id}/snapshot`. */
+export interface RunSnapshotPeer {
+  status: RunSnapshotPeerStatus;
+  connected: boolean;
+  virtual_time: boolean | null;
+  step_ns: bigint | null;
+  sample_period_ns: bigint | null;
+  sample_ms: number | null;
+  sample_ns: bigint | null;
+  sample_seq: bigint | null;
+  values: Record<string, ReadingScalarValue>;
+  availability: Record<string, VariableAvailability>;
+}
+
+/** Answer of `GET api/runs/{run_id}/snapshot`. */
+export interface RunSnapshotResponse {
+  instance: string;
+  run_id: string;
+  run_state: 'paused' | 'ended';
+  sim_ms: number | null;
+  sim_ns: bigint | null;
+  time_epoch: number | null;
+  holding: boolean;
+  reason: string | null;
+  peers: Record<string, RunSnapshotPeer>;
+}
+
+/** Strict 6-key virtual-time interval wire shape (`StepWindowWire`). */
+export interface StepWindowWire {
+  readonly from_ms: number;
+  readonly to_ms: number;
+  readonly delta_ms: number;
+  readonly from_ns: bigint;
+  readonly to_ns: bigint;
+  readonly initial_hold: boolean;
+}
+
+/** Structured `{ peer, name }` variable reference accepted by `StepAndReadRequest.read`. */
+export interface VariableRefInput {
+  readonly peer: string;
+  readonly name: string;
+}
+
+/** Request body of `POST api/runs/{run_id}/step-and-read`. */
+export interface StepAndReadRequest {
+  instance: string;
+  step_ms?: number | null;
+  run_until_ms?: number | null;
+  writes?: Record<string, Record<string, WriteScalarValue>> | null;
+  at_ms?: number | null;
+  late?: 'reject' | 'apply';
+  read?: Record<string, string | VariableRefInput> | null;
+  staged_operation_seq?: number | null;
+  timeout_ms?: number;
+}
+
+/** Per-variable write settlement status inside `StepAndReadResponse.{writes, staged_writes}`. */
+export type StepWriteStatus = 'applied' | 'queued' | 'not-applied' | 'unknown';
+
+/** Per-variable write outcome wire entry inside `StepAndReadResponse.{writes, staged_writes}`. */
+export interface StepWriteOutcomeWire {
+  status: StepWriteStatus;
+  peer: string;
+  name: string;
+  value: WriteScalarValue | null;
+  seq: number;
+  applied_at_ms: number | null;
+  late: boolean;
+  reason: string | null;
+  peer_state: string | null;
+}
+
+/** Wire-level 5-variant variable reading inside `StepAndReadResponse.readings`. */
+export type SnapshotReadingWire =
+  | {
+      status: 'observed';
+      peer: string;
+      name: string;
+      value: ReadingScalarValue;
+      changed: boolean | null;
+      availability: VariableAvailability;
+      sample_ms: number;
+      sample_ns: bigint;
+      sample_seq: bigint | null;
+      sample_updated: boolean | null;
+      virtual_time: boolean | null;
+      step_ns: bigint | null;
+      step_ms: number | null;
+      sample_period_ns: bigint | null;
+      sample_period_ms: number | null;
+    }
+  | {
+      status: 'waiting';
+      peer: string;
+      name: string;
+      availability: VariableAvailability;
+      virtual_time: boolean | null;
+      step_ns: bigint | null;
+      step_ms: number | null;
+      sample_period_ns: bigint | null;
+      sample_period_ms: number | null;
+    }
+  | {
+      status: 'ecu-disconnected';
+      peer: string;
+      name: string;
+      availability: VariableAvailability;
+      last_value: ReadingScalarValue;
+      last_sample_ms: number | null;
+      last_sample_ns: bigint | null;
+      last_sample_seq: bigint | null;
+      virtual_time: boolean | null;
+      step_ns: bigint | null;
+      step_ms: number | null;
+      sample_period_ns: bigint | null;
+      sample_period_ms: number | null;
+    }
+  | {
+      status: 'not-settled';
+      peer: string;
+      name: string;
+      availability: VariableAvailability;
+      last_value: ReadingScalarValue;
+      last_sample_ms: number | null;
+      last_sample_ns: bigint | null;
+      last_sample_seq: bigint | null;
+      virtual_time: boolean | null;
+      step_ns: bigint | null;
+      step_ms: number | null;
+      sample_period_ns: bigint | null;
+      sample_period_ms: number | null;
+    }
+  | {
+      status: 'missing';
+      peer: string;
+      name: string;
+      reason: string | null;
+    };
+
+/** Inline post-step write error carried on `StepAndReadResponse.error` when `status === 'partial'`. */
+export interface StepAndReadInlineError {
+  code: string;
+  message: string;
+  outcome: 'unknown';
+}
+
+/** Coordinator stage identifier reported in `StepAndReadErrorDetail.phase`. */
+export type StepCoordinatorPhase =
+  'validate' | 'write' | 'step' | 'wait-command' | 'wait-pause' | 'snapshot' | 'operation';
+
+/** Structured `error.detail` payload returned by `POST api/runs/{run_id}/step-and-read` 4xx/5xx responses. */
+export interface StepAndReadErrorDetail {
+  mutated: boolean;
+  reason: string | null;
+  operation: OperationReport | null;
+  phase: StepCoordinatorPhase | null;
+  stage?: string | null;
+  instance?: string | null;
+  run_id?: string | null;
+  time_epoch?: number | null;
+  time?: StepWindowWire | null;
+}
+
+/** Answer of `POST api/runs/{run_id}/step-and-read`. */
+export interface StepAndReadResponse {
+  status: 'ok' | 'partial';
+  instance: string;
+  run_id: string;
+  time_epoch: number;
+  all_writes_applied: boolean;
+  time: StepWindowWire;
+  writes: Record<string, Record<string, StepWriteOutcomeWire>>;
+  readings: Record<string, SnapshotReadingWire>;
+  staged_writes: Record<string, Record<string, StepWriteOutcomeWire>> | null;
+  operation: OperationReport | null;
+  error: StepAndReadInlineError | null;
+}
+
+/** Query parameters for `buildRunSnapshotPath`. */
+export interface RunSnapshotQueryParams {
+  instance?: string;
+  peers?: readonly string[];
+}
+
+/** Builds the relative path for `GET api/runs/{run_id}/snapshot` with repeated `?peer=` params. */
+export function buildRunSnapshotPath(runId: string, params: RunSnapshotQueryParams = {}): string {
+  const base = `api/runs/${encodeURIComponent(runId)}/snapshot`;
+  const query = new URLSearchParams();
+  if (params.instance !== undefined) {
+    query.set('instance', params.instance);
+  }
+  if (params.peers) {
+    for (const peer of params.peers) {
+      query.append('peer', peer);
+    }
+  }
+  const qs = query.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+/** Builds the relative path for `POST api/runs/{run_id}/step-and-read`. */
+export function buildStepAndReadPath(runId: string): string {
+  return `api/runs/${encodeURIComponent(runId)}/step-and-read`;
+}
+
+const VALID_RUN_SNAPSHOT_PEER_STATUSES = new Set<string>([
+  'observed',
+  'waiting',
+  'not-settled',
+  'disconnected',
+  'missing',
+]);
+
+const VALID_STEP_WRITE_STATUSES = new Set<string>(['applied', 'queued', 'not-applied', 'unknown']);
+
+const VALID_STEP_COORDINATOR_PHASES = new Set<string>([
+  'validate',
+  'write',
+  'step',
+  'wait-command',
+  'wait-pause',
+  'snapshot',
+  'operation',
+]);
+
+const readReadingScalarValue: Reader<ReadingScalarValue> = (value, path) => {
+  if (value === null || typeof value === 'boolean') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  throw new ProtocolError(path, 'a boolean, finite number, or null');
+};
+
+const readWriteScalarValue: Reader<WriteScalarValue> = (value, path) => {
+  if (typeof value === 'boolean' || typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  throw new ProtocolError(path, 'a boolean, finite number, or string');
+};
+
+const nonNegNumber: Reader<number> = (value, path) => {
+  const n = number(value, path);
+  if (n < 0) throw new ProtocolError(path, 'a non-negative finite number');
+  return n;
+};
+
+function readNullableNonNegBigInt(
+  f: Record<string, unknown>,
+  key: string,
+  path: string,
+  optionalAbsent = false,
+): bigint | null {
+  if (optionalAbsent && (!Object.hasOwn(f, key) || f[key] === undefined)) {
+    return null;
+  }
+  const val = nullableBigIntField(f, key, path);
+  if (val !== null && val < 0n) {
+    throw new ProtocolError(path, 'a non-negative integer');
+  }
+  return val;
+}
+
+function readNullablePosBigInt(
+  f: Record<string, unknown>,
+  key: string,
+  path: string,
+  optionalAbsent = false,
+): bigint | null {
+  if (optionalAbsent && (!Object.hasOwn(f, key) || f[key] === undefined)) {
+    return null;
+  }
+  const val = nullableBigIntField(f, key, path);
+  if (val !== null && val < 1n) {
+    throw new ProtocolError(path, 'a positive integer');
+  }
+  return val;
+}
+
+function readOptionalNullableBigInt(
+  f: Record<string, unknown>,
+  key: string,
+  path: string,
+): bigint | null {
+  if (!Object.hasOwn(f, key) || f[key] === undefined) return null;
+  return nullableBigIntField(f, key, path);
+}
+
+const readRunSnapshotPeerStatus: Reader<RunSnapshotPeerStatus> = (value, path) => {
+  if (typeof value === 'string' && VALID_RUN_SNAPSHOT_PEER_STATUSES.has(value)) {
+    return value as RunSnapshotPeerStatus;
+  }
+  throw new ProtocolError(
+    path,
+    '"observed", "waiting", "not-settled", "disconnected", or "missing"',
+  );
+};
+
+const readRunSnapshotPeer: Reader<RunSnapshotPeer> = (value, path) => {
+  const f = object(value, path);
+  return {
+    status: field(f, path, 'status', readRunSnapshotPeerStatus),
+    connected: field(f, path, 'connected', boolean),
+    virtual_time: field(f, path, 'virtual_time', nullable(boolean)),
+    step_ns: readNullableNonNegBigInt(f, 'step_ns', `${path}.step_ns`),
+    sample_period_ns: readNullableNonNegBigInt(f, 'sample_period_ns', `${path}.sample_period_ns`),
+    sample_ms: field(f, path, 'sample_ms', nullable(safeInteger)),
+    sample_ns: nullableBigIntField(f, 'sample_ns', `${path}.sample_ns`),
+    sample_seq: readNullablePosBigInt(f, 'sample_seq', `${path}.sample_seq`),
+    values: field(f, path, 'values', record(readReadingScalarValue)),
+    availability: field(f, path, 'availability', record(readAvailability)),
+  };
+};
+
+/** Reads the answer of `GET api/runs/{run_id}/snapshot` preserving 64-bit `bigint` ns/seq fields. */
+export const readRunSnapshotResponse = (
+  value: unknown,
+  path = 'run_snapshot',
+): RunSnapshotResponse => {
+  const f = object(value, path);
+  const runState = field(f, path, 'run_state', string);
+  if (runState !== 'paused' && runState !== 'ended') {
+    throw new ProtocolError(`${path}.run_state`, '"paused" or "ended"');
+  }
+  return {
+    instance: field(f, path, 'instance', nonEmptyString),
+    run_id: field(f, path, 'run_id', nonEmptyString),
+    run_state: runState,
+    sim_ms: field(f, path, 'sim_ms', nullable(safeInteger)),
+    sim_ns: nullableBigIntField(f, 'sim_ns', `${path}.sim_ns`),
+    time_epoch: field(f, path, 'time_epoch', nullable(uint53)),
+    holding: field(f, path, 'holding', boolean),
+    reason: field(f, path, 'reason', nullable(string)),
+    peers: field(f, path, 'peers', record(readRunSnapshotPeer)),
+  };
+};
+
+/** Reads a strict 6-key `StepWindowWire` preserving exact 64-bit `bigint` `from_ns`/`to_ns`. */
+export const readStepWindowWire = (value: unknown, path = 'step_window'): StepWindowWire => {
+  const f = object(value, path);
+  return {
+    from_ms: field(f, path, 'from_ms', safeInteger),
+    to_ms: field(f, path, 'to_ms', safeInteger),
+    delta_ms: field(f, path, 'delta_ms', nonNegativeInteger),
+    from_ns: bigIntField(f, 'from_ns', `${path}.from_ns`),
+    to_ns: bigIntField(f, 'to_ns', `${path}.to_ns`),
+    initial_hold: field(f, path, 'initial_hold', boolean),
+  };
+};
+
+const readStepWriteStatus: Reader<StepWriteStatus> = (value, path) => {
+  if (typeof value === 'string' && VALID_STEP_WRITE_STATUSES.has(value)) {
+    return value as StepWriteStatus;
+  }
+  throw new ProtocolError(path, '"applied", "queued", "not-applied", or "unknown"');
+};
+
+/** Reads one `StepWriteOutcomeWire` entry inside `StepAndReadResponse.{writes, staged_writes}`. */
+export const readStepWriteOutcomeWire: Reader<StepWriteOutcomeWire> = (value, path) => {
+  const f = object(value, path);
+  return {
+    status: field(f, path, 'status', readStepWriteStatus),
+    peer: field(f, path, 'peer', nonEmptyString),
+    name: field(f, path, 'name', string),
+    value: field(f, path, 'value', optional(nullable(readWriteScalarValue), null)),
+    seq: field(f, path, 'seq', nonNegativeInteger),
+    applied_at_ms: field(f, path, 'applied_at_ms', optional(nullable(safeInteger), null)),
+    late: field(f, path, 'late', optional(boolean, false)),
+    reason: field(f, path, 'reason', optional(nullable(string), null)),
+    peer_state: field(f, path, 'peer_state', optional(nullable(string), null)),
+  };
+};
+
+function readPeerTimingMeta(
+  f: Record<string, unknown>,
+  path: string,
+  optionalAbsent: boolean,
+): {
+  virtual_time: boolean | null;
+  step_ns: bigint | null;
+  step_ms: number | null;
+  sample_period_ns: bigint | null;
+  sample_period_ms: number | null;
+} {
+  return {
+    virtual_time: field(
+      f,
+      path,
+      'virtual_time',
+      optionalAbsent ? optional(nullable(boolean), null) : nullable(boolean),
+    ),
+    step_ns: readNullableNonNegBigInt(f, 'step_ns', `${path}.step_ns`, optionalAbsent),
+    step_ms: field(
+      f,
+      path,
+      'step_ms',
+      optionalAbsent ? optional(nullable(nonNegNumber), null) : nullable(nonNegNumber),
+    ),
+    sample_period_ns: readNullableNonNegBigInt(
+      f,
+      'sample_period_ns',
+      `${path}.sample_period_ns`,
+      optionalAbsent,
+    ),
+    sample_period_ms: field(
+      f,
+      path,
+      'sample_period_ms',
+      optionalAbsent ? optional(nullable(nonNegNumber), null) : nullable(nonNegNumber),
+    ),
+  };
+}
+
+/** Reads one discriminated `SnapshotReadingWire` entry preserving 64-bit `bigint` timestamps/sequences. */
+export const readSnapshotReadingWire: Reader<SnapshotReadingWire> = (value, path) => {
+  const f = object(value, path);
+  const status = field(f, path, 'status', string);
+  const peer = field(f, path, 'peer', nonEmptyString);
+  const name = field(f, path, 'name', nonEmptyString);
+  if (status === 'observed') {
+    return {
+      status: 'observed',
+      peer,
+      name,
+      value: field(f, path, 'value', readReadingScalarValue),
+      changed: field(f, path, 'changed', nullable(boolean)),
+      availability: field(f, path, 'availability', readAvailability),
+      sample_ms: field(f, path, 'sample_ms', safeInteger),
+      sample_ns: bigIntField(f, 'sample_ns', `${path}.sample_ns`),
+      sample_seq: readNullablePosBigInt(f, 'sample_seq', `${path}.sample_seq`),
+      sample_updated: field(f, path, 'sample_updated', nullable(boolean)),
+      ...readPeerTimingMeta(f, path, false),
+    };
+  }
+  if (status === 'waiting') {
+    return {
+      status: 'waiting',
+      peer,
+      name,
+      availability: field(f, path, 'availability', readAvailability),
+      ...readPeerTimingMeta(f, path, true),
+    };
+  }
+  if (status === 'ecu-disconnected' || status === 'not-settled') {
+    return {
+      status,
+      peer,
+      name,
+      availability: field(f, path, 'availability', readAvailability),
+      last_value: field(f, path, 'last_value', optional(readReadingScalarValue, null)),
+      last_sample_ms: field(f, path, 'last_sample_ms', optional(nullable(safeInteger), null)),
+      last_sample_ns: readOptionalNullableBigInt(f, 'last_sample_ns', `${path}.last_sample_ns`),
+      last_sample_seq: readNullablePosBigInt(f, 'last_sample_seq', `${path}.last_sample_seq`, true),
+      ...readPeerTimingMeta(f, path, true),
+    };
+  }
+  if (status === 'missing') {
+    return {
+      status: 'missing',
+      peer,
+      name,
+      reason: field(f, path, 'reason', optional(nullable(string), null)),
+    };
+  }
+  throw new ProtocolError(
+    `${path}.status`,
+    '"observed", "waiting", "ecu-disconnected", "not-settled", or "missing"',
+  );
+};
+
+const readStepAndReadInlineError: Reader<StepAndReadInlineError> = (value, path) => {
+  const f = object(value, path);
+  const outcome = field(f, path, 'outcome', string);
+  if (outcome !== 'unknown') {
+    throw new ProtocolError(`${path}.outcome`, '"unknown"');
+  }
+  return {
+    code: field(f, path, 'code', nonEmptyString),
+    message: field(f, path, 'message', nonEmptyString),
+    outcome: 'unknown',
+  };
+};
+
+const readStepCoordinatorPhase: Reader<StepCoordinatorPhase> = (value, path) => {
+  if (typeof value === 'string' && VALID_STEP_COORDINATOR_PHASES.has(value)) {
+    return value as StepCoordinatorPhase;
+  }
+  throw new ProtocolError(path, 'a valid StepCoordinatorPhase');
+};
+
+/** Reads structured `StepAndReadErrorDetail` restoring `time.{from_ns, to_ns}` as `bigint`. */
+export const readStepAndReadErrorDetail = (
+  value: unknown,
+  path = 'error.detail',
+): StepAndReadErrorDetail => {
+  const f = object(value, path);
+  const detail: StepAndReadErrorDetail = {
+    mutated: field(f, path, 'mutated', boolean),
+    reason: field(f, path, 'reason', optional(nullable(string), null)),
+    operation: field(
+      f,
+      path,
+      'operation',
+      optional(
+        nullable((v, p) => readOperationReport(v, p)),
+        null,
+      ),
+    ),
+    phase: field(f, path, 'phase', optional(nullable(readStepCoordinatorPhase), null)),
+  };
+  if (f['stage'] !== undefined) {
+    detail.stage = field(f, path, 'stage', nullable(string));
+  }
+  if (f['instance'] !== undefined) {
+    detail.instance = field(f, path, 'instance', nullable(nonEmptyString));
+  }
+  if (f['run_id'] !== undefined) {
+    detail.run_id = field(f, path, 'run_id', nullable(nonEmptyString));
+  }
+  if (f['time_epoch'] !== undefined) {
+    detail.time_epoch = field(f, path, 'time_epoch', nullable(uint53));
+  }
+  if (f['time'] !== undefined) {
+    detail.time = field(f, path, 'time', nullable(readStepWindowWire));
+  }
+  return detail;
+};
+
+/** Reads the answer of `POST api/runs/{run_id}/step-and-read` preserving 64-bit `bigint` fields. */
+export const readStepAndReadResponse = (
+  value: unknown,
+  path = 'step_and_read',
+): StepAndReadResponse => {
+  const f = object(value, path);
+  const status = field(f, path, 'status', string);
+  if (status !== 'ok' && status !== 'partial') {
+    throw new ProtocolError(`${path}.status`, '"ok" or "partial"');
+  }
+  const nestedWrites = record(record(readStepWriteOutcomeWire));
+  return {
+    status,
+    instance: field(f, path, 'instance', nonEmptyString),
+    run_id: field(f, path, 'run_id', nonEmptyString),
+    time_epoch: field(f, path, 'time_epoch', uint53),
+    all_writes_applied: field(f, path, 'all_writes_applied', boolean),
+    time: field(f, path, 'time', readStepWindowWire),
+    writes: field(f, path, 'writes', nestedWrites),
+    readings: field(f, path, 'readings', record(readSnapshotReadingWire)),
+    staged_writes: field(f, path, 'staged_writes', nullable(nestedWrites)),
+    operation: field(
+      f,
+      path,
+      'operation',
+      nullable((v, p) => readOperationReport(v, p)),
+    ),
+    error: field(f, path, 'error', nullable(readStepAndReadInlineError)),
   };
 };

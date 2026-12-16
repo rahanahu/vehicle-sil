@@ -1,6 +1,7 @@
 // Shapes of the front door (`connect()` in front.ts). Data fields use the wire's names (snake_case: the same words as
 // the launcher's `state` event and the GUI server's `allowed`); functions use JavaScript's (`forceStop`, `runUntil`).
 import type { ClientCan } from './can';
+import type { J1939DaKind } from './can-j1939';
 import type {
   CanMonitorReadyOptions,
   CanMonitorStartOptions,
@@ -14,9 +15,14 @@ import type {
   CanCodecDecodeBatchResponse,
   CanExportCreateRequest,
   CanExportCreateResponse,
+  CanJ1939MessageItem,
+  CanJ1939MessageStatus,
+  CanJ1939Transport,
   CanMonitorResponse,
   CanMonitorStartRequest,
+  CanQueryFrameItem,
   CanRequestOptions,
+  CanRetention,
   CheckResult,
   CheckScenarioParam,
   ConfigList,
@@ -35,6 +41,7 @@ import type {
   ScenarioSaveResponse,
   ScenarioStatus,
   ScenarioStep,
+  VariableAvailability,
 } from './protocol';
 import type {
   ValueCondition,
@@ -489,9 +496,378 @@ export interface RunHandle {
     writes: FlatVariableWrites,
     options?: RunWriteAppliedOptions,
   ): Promise<OperationView>;
+  /**
+   * Reads an authoritative paused-point (or retained post-end) variable snapshot (`GET api/runs/{run_id}/snapshot`).
+   * Variable snapshots are retained only while this run remains the server's current/most-recent session
+   * (`status.get().state !== 'replaced'`). Once a subsequent run starts, `readSnapshot()` rejects with
+   * `'session-changed'` (0 HTTP), whereas `queryCanWindow()` remains available across up to 4 retained `.canlog` runs.
+   */
+  readSnapshot<const R extends VariableRefMap>(
+    read: R,
+    options?: QueryWindowOptions,
+  ): Promise<ReadSnapshotResult<R>>;
+  /**
+   * Coordinates an unsettled pre-read (only when known `read` targets exist), optional `writes`, conditional virtual-time
+   * advance (`stepMs` or `runUntilMs`), exact stop confirmation, settled post-read, and write settlement in 1 HTTP call.
+   * Uses immediate non-queued bidirectional exclusion against normal writes (already-`queued` writes awaiting ECU step
+   * application are allowed; new normal writes during execution are rejected on all keys without auto-resending).
+   */
+  stepAndRead<const O extends StepAndReadInput>(
+    options: O,
+  ): Promise<StepAndReadResult<PropOf<O, 'read'>, PropOf<O, 'writes'>>>;
+  /** Queries real CAN frames or reconstructed J1939 messages in `window` with nanosecond `bigint` precision. */
+  queryCanWindow(
+    window: CanWindowRange,
+    filter: CanJ1939WindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'j1939'>>;
+  queryCanWindow(
+    window: CanWindowRange,
+    filter?: CanFramesWindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'frames'>>;
+  queryCanWindow(
+    window: CanWindowRange,
+    filter: CanWindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'frames'> | CanWindowResult<'j1939'>>;
   /** Fetches the recorded timeline JSON document of this specific run. */
   timeline(options?: { readonly signal?: AbortSignalLike | undefined }): Promise<unknown>;
 }
+
+/** Configured timing metadata of an ECU participant attached to `SnapshotReading`. */
+export interface PeerTimingMetadata {
+  readonly virtual_time: boolean | null;
+  readonly step_ns: bigint | null;
+  readonly step_ms: number | null;
+  readonly sample_period_ns: bigint | null;
+  readonly sample_period_ms: number | null;
+}
+
+/** Authoritative paused-point reading of one variable (`readSnapshot()` / `stepAndRead()`). */
+export type SnapshotReading =
+  | (PeerTimingMetadata & {
+      readonly status: 'observed';
+      readonly peer: string;
+      readonly name: string;
+      readonly value: VariableValue;
+      /** `boolean` when compared against the unsettled pre-read of this `stepAndRead()` call, otherwise `null` (no cross-step/cross-tab history cache). */
+      readonly changed: boolean | null;
+      /** Availability state known by the Hub at the time of this read (not a proof of all-task completion). */
+      readonly availability: VariableAvailability;
+      readonly sample_ms: number;
+      readonly sample_ns: bigint | null;
+      readonly sample_seq: bigint | null;
+      /** `true` if `sample_seq` (or timestamp fallback) from the same source advanced since this `stepAndRead()` pre-read, `false` if unchanged, `null` when uncomparable. */
+      readonly sample_updated: boolean | null;
+    })
+  | (PeerTimingMetadata & {
+      readonly status: 'waiting';
+      readonly peer: string;
+      readonly name: string;
+      readonly availability: VariableAvailability;
+    })
+  | (PeerTimingMetadata & {
+      readonly status: 'ecu-disconnected';
+      readonly peer: string;
+      readonly name: string;
+      readonly last_value: VariableValue;
+      readonly last_sample_ms: number | null;
+      readonly last_sample_ns: bigint | null;
+      readonly last_sample_seq: bigint | null;
+    })
+  | (PeerTimingMetadata & {
+      readonly status: 'not-settled';
+      readonly peer: string;
+      readonly name: string;
+      readonly last_value: VariableValue;
+      readonly last_sample_ms: number | null;
+      readonly last_sample_ns: bigint | null;
+      readonly last_sample_seq: bigint | null;
+    })
+  | {
+      readonly status: 'missing';
+      readonly peer: string;
+      readonly name: string;
+    };
+
+/**
+ * Per-variable write status inside `StepAndReadResult.writes` and peer-nested `staged_writes`.
+ * Only confirmed `WAIT_FOR_QUEUED` (`TargetStatus::Queued`) settles as `'queued'`;
+ * unconfirmed `TargetStatus::Sent` (`peer_state: 'sent'`) maps to `'unknown'`.
+ */
+export type StepWriteOutcome =
+  | {
+      readonly status: 'applied';
+      readonly peer: string;
+      readonly name: string;
+      readonly value: WriteValue;
+      readonly seq: number;
+      readonly applied_at_ms: number | null;
+      readonly late: boolean;
+    }
+  | {
+      readonly status: 'queued';
+      readonly peer: string;
+      readonly name: string;
+      readonly value: WriteValue;
+      readonly seq: number;
+    }
+  | {
+      readonly status: 'not-applied';
+      readonly peer: string;
+      readonly name: string;
+      readonly value: WriteValue;
+      readonly seq: number | null;
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly status: 'unknown';
+      readonly peer: string;
+      readonly name: string;
+      readonly value: WriteValue;
+      readonly seq: number | null;
+      readonly code: string;
+      readonly message: string;
+    };
+
+/** Mutually exclusive relative (`stepMs`) vs absolute (`runUntilMs`) target for `stepAndRead()`. */
+export type StepTargetChoice =
+  | { readonly stepMs: number; readonly runUntilMs?: never }
+  | { readonly runUntilMs: number; readonly stepMs?: never };
+
+/** Input accepted by `run.stepAndRead(options)`. */
+export type StepAndReadInput = StepTargetChoice & {
+  readonly writes?: FlatVariableWrites | undefined;
+  readonly atMs?: number | undefined;
+  readonly late?: 'reject' | 'apply' | undefined;
+  readonly read?: VariableRefMap | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignalLike | undefined;
+};
+
+/** Alias for `StepAndReadInput`. */
+export type StepAndReadOptions = StepAndReadInput;
+
+/** Distributive property extractor preserving `| undefined` across conditional spreads (`...(cond ? { writes } : {})`). */
+export type PropOf<U, K extends PropertyKey> = U extends unknown
+  ? K extends keyof U
+    ? U[K]
+    : undefined
+  : never;
+
+type AllKeysOf<U> = U extends unknown ? keyof U : never;
+
+type ValueForKey<U, K extends PropertyKey, V> = U extends unknown
+  ? K extends keyof U
+    ? V
+    : undefined
+  : never;
+
+/** Exact mapped type for `StepAndReadResult.writes` preserving optionality under conditional spreads and dynamic maps. */
+export type ComputedStepWrites<W> = [W] extends [undefined]
+  ? Readonly<Record<never, StepWriteOutcome>>
+  : string extends AllKeysOf<Exclude<W, undefined>>
+    ? Readonly<Record<string, StepWriteOutcome | undefined>>
+    : undefined extends W
+      ? // eslint-disable-next-line @typescript-eslint/consistent-indexed-object-style
+        { readonly [K in AllKeysOf<Exclude<W, undefined>>]?: StepWriteOutcome | undefined }
+      : [AllKeysOf<W>] extends [never]
+        ? Readonly<Record<never, StepWriteOutcome>>
+        : {
+            readonly [K in AllKeysOf<W>]: undefined extends ValueForKey<W, K, StepWriteOutcome>
+              ? StepWriteOutcome | undefined
+              : StepWriteOutcome;
+          };
+
+/** Exact mapped type for `StepAndReadResult.readings` preserving optionality under conditional spreads and dynamic maps. */
+export type ComputedSnapshotReadings<R> = [R] extends [undefined]
+  ? Readonly<Record<never, SnapshotReading>>
+  : string extends AllKeysOf<Exclude<R, undefined>>
+    ? Readonly<Record<string, SnapshotReading | undefined>>
+    : undefined extends R
+      ? // eslint-disable-next-line @typescript-eslint/consistent-indexed-object-style
+        { readonly [K in AllKeysOf<Exclude<R, undefined>>]?: SnapshotReading | undefined }
+      : [AllKeysOf<R>] extends [never]
+        ? Readonly<Record<never, SnapshotReading>>
+        : {
+            readonly [K in AllKeysOf<R>]: undefined extends ValueForKey<R, K, SnapshotReading>
+              ? SnapshotReading | undefined
+              : SnapshotReading;
+          };
+
+/**
+ * Resolved result of `run.stepAndRead()` once virtual time reaches `time.to_ms` and pauses.
+ * Pre-advance refusals (`outcome: 'refused'`) and unconfirmed disconnects/timeouts (`outcome: 'unknown'`)
+ * reject with `ActionError` (`err.operation` attached) under the single SDK error convention.
+ */
+export interface StepAndReadResult<
+  R extends VariableRefMap | undefined = VariableRefMap | undefined,
+  W extends FlatVariableWrites | undefined = FlatVariableWrites | undefined,
+> {
+  /** `'ok'` when all requested readings are `'observed'` and writes are `'applied'`/`'queued'`; `'partial'` if any reading/post-step write degraded. */
+  readonly status: 'ok' | 'partial';
+  /** True when every entry in `writes` (and `staged_writes` if evaluated) settled as `'applied'` (false if any remained `'queued'` or failed). */
+  readonly all_writes_applied: boolean;
+  readonly target: RunTarget;
+  readonly time: StepWindow;
+  readonly writes: ComputedStepWrites<W>;
+  readonly readings: ComputedSnapshotReadings<R>;
+  /**
+   * Peer-nested Step-0 parameter write outcomes (`{ [peer]: { [variable]: StepWriteOutcome } }`) evaluated
+   * on the initial `holding` release step (`null` on subsequent steps). Matches wire `staged_writes` so dotted
+   * peer names submitted via `VariableWrite[]` and `staged_items=None` fallback (inner key `""`) never collide.
+   */
+  readonly staged_writes: Readonly<
+    Record<string, Readonly<Record<string, StepWriteOutcome>>>
+  > | null;
+  /**
+   * Non-null when `status === 'partial'` due to a post-step write failure or Step-0 parameter failure.
+   * Because virtual time has already advanced when `StepAndReadResult` resolves, `error.outcome` is always `'unknown'`
+   * (never `'refused'`, preventing unsafe automatic whole-step retries; inspect `writes[k].status` per variable).
+   */
+  readonly error: ActionError | null;
+}
+
+/** Authoritative paused-point or retained post-end variable snapshot returned by `run.readSnapshot(read)`. */
+export interface ReadSnapshotResult<R extends VariableRefMap = VariableRefMap> {
+  readonly target: RunTarget;
+  readonly run_state: 'paused' | 'ended';
+  readonly sim_ms: number;
+  readonly sim_ns: bigint;
+  readonly holding: boolean;
+  readonly readings: { readonly [K in keyof R]: SnapshotReading };
+}
+
+/** Options for `run.readSnapshot()` and `run.queryCanWindow()`. */
+export interface QueryWindowOptions {
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignalLike | undefined;
+}
+
+/**
+ * Time range accepted by `run.queryCanWindow()`.
+ * Accepts a `StepWindow` (`res.time`) directly (`initial_hold: true` -> `[from_ns, to_ns]`, else `(from_ns, to_ns]`),
+ * or an ad-hoc `{ from_ms, to_ms, from_inclusive? }` range.
+ */
+export type CanWindowRange =
+  | {
+      readonly from_ns: bigint;
+      readonly to_ns: bigint;
+      readonly initial_hold?: boolean | undefined;
+      readonly from_inclusive?: boolean | undefined;
+      readonly from_ms?: number | undefined;
+      readonly to_ms?: number | undefined;
+      readonly fromMs?: never;
+      readonly toMs?: never;
+    }
+  | {
+      readonly from_ms: number;
+      readonly to_ms: number;
+      readonly from_inclusive?: boolean | undefined;
+      readonly from_ns?: never;
+      readonly to_ns?: never;
+      readonly fromMs?: never;
+      readonly toMs?: never;
+    };
+
+/** Filter for raw CAN frame window queries (`mode?: 'frames'`). */
+export interface CanFramesWindowFilter {
+  readonly mode?: 'frames' | undefined;
+  readonly network?: string | undefined;
+  readonly networks?: readonly string[] | undefined;
+  readonly canId?: number | undefined;
+  readonly canIds?: readonly number[] | undefined;
+  readonly canIdPrefix?: string | undefined;
+  readonly extended?: boolean | undefined;
+  readonly rtr?: boolean | undefined;
+  readonly fd?: boolean | undefined;
+  readonly limit?: number | undefined;
+  /** Compile-time guard: `pgn` requires `mode: 'j1939'`. */
+  readonly pgn?: never;
+  readonly pgns?: never;
+}
+
+/** Filter for reconstructed J1939 message window queries (`mode: 'j1939'`). */
+export interface CanJ1939WindowFilter {
+  readonly mode: 'j1939';
+  readonly network?: string | undefined;
+  readonly networks?: readonly string[] | undefined;
+  readonly pgn?: number | undefined;
+  readonly pgns?: readonly number[] | undefined;
+  readonly pgnPrefix?: string | undefined;
+  readonly sa?: number | undefined;
+  readonly sas?: readonly number[] | undefined;
+  readonly da?: number | undefined;
+  readonly das?: readonly number[] | undefined;
+  readonly daKind?: J1939DaKind | undefined;
+  readonly transports?: readonly CanJ1939Transport[] | undefined;
+  readonly statuses?: readonly CanJ1939MessageStatus[] | undefined;
+  readonly limit?: number | undefined;
+  /** Compile-time guard: raw `canId` belongs to `mode: 'frames'`. */
+  readonly canId?: never;
+  readonly canIds?: never;
+}
+
+/** Union of raw CAN and J1939 window filters. */
+export type CanWindowFilter = CanFramesWindowFilter | CanJ1939WindowFilter;
+
+export type CanWindowItemOf<Mode extends 'frames' | 'j1939'> = Mode extends 'j1939'
+  ? CanJ1939MessageItem
+  : CanQueryFrameItem;
+
+export interface CanWindowObservedBase<Mode extends 'frames' | 'j1939' = 'frames' | 'j1939'> {
+  readonly mode: Mode;
+  readonly from_ns: bigint;
+  readonly to_ns: bigint;
+  readonly from_ms: number;
+  readonly to_ms: number;
+  readonly from_inclusive: boolean;
+  readonly count: number;
+  readonly items: readonly CanWindowItemOf<Mode>[];
+  /** True iff FIFO ring eviction or a bounded in-run `DropSpan` overlaps this queried window and network. */
+  readonly window_evicted: boolean;
+  /** True when the page or chunk scan limit truncated results in this window. */
+  readonly truncated: boolean;
+  /** True when the CAN log did not close cleanly (`!retention.clean_close`). */
+  readonly unclean_close: boolean;
+  readonly retention: CanRetention;
+}
+
+export interface CanWindowComplete<
+  Mode extends 'frames' | 'j1939' = 'frames' | 'j1939',
+> extends CanWindowObservedBase<Mode> {
+  /** Lossless full window observed with zero drops, eviction, or page truncation. */
+  readonly status: 'complete';
+}
+
+export interface CanWindowIncomplete<
+  Mode extends 'frames' | 'j1939' = 'frames' | 'j1939',
+> extends CanWindowObservedBase<Mode> {
+  /** `items` returned, but eviction, run drops, or page truncation was detected. */
+  readonly status: 'incomplete';
+}
+
+export type CanWindowObserved<Mode extends 'frames' | 'j1939' = 'frames' | 'j1939'> =
+  CanWindowComplete<Mode> | CanWindowIncomplete<Mode>;
+
+export interface CanWindowNotRecorded {
+  readonly status: 'not-recorded';
+  readonly reason: string;
+}
+
+export interface CanWindowUnavailable {
+  readonly status: 'unavailable';
+  readonly code: string;
+  readonly message: string;
+}
+
+/** Distributive discriminated union returned by `run.queryCanWindow()`. */
+export type CanWindowResult<Mode extends 'frames' | 'j1939' = 'frames' | 'j1939'> =
+  Mode extends unknown
+    ? CanWindowObserved<Mode> | CanWindowNotRecorded | CanWindowUnavailable
+    : never;
 
 /** One case executed by `front.sweep()`. */
 export interface SweepCase<T = unknown> {

@@ -11,6 +11,13 @@ import {
 import { Snapshot, linkOf, linkProblem, resultFor, sameData, simMsOf } from './front-compose';
 import { bindRangeControl } from './front-range';
 import {
+  runQueryCanWindow,
+  runReadSnapshot,
+  runStepAndRead,
+  type RunOpsContext,
+} from './front-run-ops';
+import type { HttpTransport } from './http';
+import {
   CheckMetadataCache,
   assertParameterMeta,
   isActiveRunState,
@@ -20,6 +27,11 @@ import {
   type AbortSignalLike,
   ActionError,
   type BindRangeOptions,
+  type CanFramesWindowFilter,
+  type CanJ1939WindowFilter,
+  type CanWindowFilter,
+  type CanWindowRange,
+  type CanWindowResult,
   type EnsurePausedOptions,
   type ExistingRunPolicy,
   type FlatVariableWrites,
@@ -31,8 +43,11 @@ import {
   type FrontStatus,
   type FrontVariable,
   type Intent,
+  type PropOf,
+  type QueryWindowOptions,
   type QueuedWrite,
   type RangeInputLike,
+  type ReadSnapshotResult,
   type Reason,
   type RunActionOptions,
   type RunHandle,
@@ -45,8 +60,11 @@ import {
   type RunVariableWriteLatestOptions,
   type RunWriteAppliedOptions,
   type RunWriteOptions,
+  type StepAndReadInput,
+  type StepAndReadResult,
   type TimeActionOptions,
   type UntilOptions,
+  type VariableRefMap,
   type VariableSubscribeOptions,
   type VariableView,
   type WriteResult,
@@ -555,6 +573,7 @@ function makeReplacedVariableView(
 
 export interface RunHandleRegistryDeps {
   readonly low: GuiClient;
+  readonly http: HttpTransport;
   readonly sessionFeed: SessionFeed;
   readonly lifecycleGate: RunLifecycleGate;
   readonly actions: FrontActions;
@@ -588,6 +607,8 @@ class RunHandleImpl implements RunHandle {
   private terminalResult: FrontResult | null;
   private replacedFlag: boolean;
   private stagedOp: FrontQueuedOperation | null;
+  private stagedOpConsumed = false;
+  private recordedCan: boolean | null = null;
 
   private statusSubCount = 0;
   private statusUpstreamUnsubs: (() => void)[] = [];
@@ -624,6 +645,7 @@ class RunHandleImpl implements RunHandle {
     this.terminalResult = init.terminalResult;
     this.replacedFlag = init.replaced;
     this.stagedOp = init.stagedOperation;
+    this.captureRecordedCanFromSession();
     this.statusCell = new Writable<RunHandleStatus | null>(null, sameData, registry.deps.onError);
 
     const getStatus = (): RunHandleStatus => {
@@ -830,6 +852,55 @@ class RunHandleImpl implements RunHandle {
   private isCurrentSession(): boolean {
     if (this.readOnlyUnknown || this.replacedFlag) return false;
     return sameRunTarget(this.registry.deps.low.session.currentTarget(), this.pinnedTarget);
+  }
+
+  private captureRecordedCanFromSession(): void {
+    const session = this.registry.deps.low.session.session.get();
+    if (!session || session.id !== this.run_id) return;
+    if (session.intent?.record_can !== undefined) {
+      this.recordedCan = Boolean(session.intent.record_can);
+    } else if (session.can && session.can.state !== 'off') {
+      this.recordedCan = true;
+    } else if (session.can?.reason === 'not-requested') {
+      this.recordedCan = false;
+    }
+  }
+
+  private makeOpsContext(): RunOpsContext {
+    return {
+      target: this.target,
+      low: this.registry.deps.low,
+      http: this.registry.deps.http,
+      actions: this.registry.deps.actions,
+      snapshot: this.registry.deps.snapshot,
+      isClosed: this.registry.deps.isClosed,
+      makeCloseHook: this.registry.deps.makeCloseHook,
+      isReplaced: () => this.replacedFlag,
+      isReadOnlyUnknown: () => this.readOnlyUnknown,
+      isCurrentSession: () => this.isCurrentSession(),
+      guardActiveMutation: () => this.guardActiveMutation(),
+      getStagedOperationSeqForInitialStep: () => {
+        if (this.stagedOp === null || this.stagedOpConsumed) return null;
+        const session = this.registry.deps.low.session.session.get();
+        if (
+          session &&
+          session.id === this.run_id &&
+          session.launcherState &&
+          session.launcherState.holding === false
+        ) {
+          this.stagedOpConsumed = true;
+          return null;
+        }
+        return this.stagedOp.seq;
+      },
+      markStagedOperationConsumed: () => {
+        this.stagedOpConsumed = true;
+      },
+      getRecordedCan: () => {
+        this.captureRecordedCanFromSession();
+        return this.recordedCan;
+      },
+    };
   }
 
   private computeStatus(): RunHandleStatus {
@@ -1710,6 +1781,42 @@ class RunHandleImpl implements RunHandle {
       ...options,
       target: this.target,
     });
+  }
+
+  readSnapshot<const R extends VariableRefMap>(
+    read: R,
+    options?: QueryWindowOptions,
+  ): Promise<ReadSnapshotResult<R>> {
+    return runReadSnapshot(this.makeOpsContext(), read, options);
+  }
+
+  stepAndRead<const O extends StepAndReadInput>(
+    options: O,
+  ): Promise<StepAndReadResult<PropOf<O, 'read'>, PropOf<O, 'writes'>>> {
+    return runStepAndRead(this.makeOpsContext(), options);
+  }
+
+  queryCanWindow(
+    window: CanWindowRange,
+    filter: CanJ1939WindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'j1939'>>;
+  queryCanWindow(
+    window: CanWindowRange,
+    filter?: CanFramesWindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'frames'>>;
+  queryCanWindow(
+    window: CanWindowRange,
+    filter: CanWindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'frames'> | CanWindowResult<'j1939'>>;
+  queryCanWindow(
+    window: CanWindowRange,
+    filter?: CanWindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'frames'> | CanWindowResult<'j1939'>> {
+    return runQueryCanWindow(this.makeOpsContext(), window, filter, options);
   }
 
   timeline(options?: { readonly signal?: AbortSignalLike | undefined }): Promise<unknown> {

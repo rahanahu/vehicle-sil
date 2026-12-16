@@ -23,12 +23,15 @@ import {
   readPrepareResponse,
   readRecording,
   readRunResponse,
+  readRunSnapshotResponse,
   readSavedConfig,
   readScenarioList,
   readScenarioSaveResponse,
   readServerMessage,
   readSessionResponse,
   readSessionTimelines,
+  readStepAndReadErrorDetail,
+  readStepAndReadResponse,
   readTimeResponse,
   readWriteResponse,
 } from './protocol';
@@ -1714,6 +1717,202 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       },
     };
     expect(validateAgainstSchema(openapi, respSchema, nestedResp)).toEqual([]);
+    // Client reader roundtrip on the OpenAPI-validated payload
+    const parsedStep = readStepAndReadResponse(nestedResp);
+    expect(parsedStep.time.to_ns).toBe(10_000_000n);
+    expect(parsedStep.writes['Engine']['engine.throttle'].status).toBe('not-applied');
+    expect(parsedStep.writes['Engine.engine']['throttle'].status).toBe('applied');
+    expect(parsedStep.staged_writes?.['Engine']?.[''].peer_state).toBe('sent');
+    expect(validateAgainstSchema(openapi, respSchema, toWireJson(parsedStep))).toEqual([]);
+
+    // Request with string & VariableRefInput read entries validates against OpenAPI
+    expect(
+      validateAgainstSchema(openapi, reqSchema, {
+        instance: 'inst-1',
+        step_ms: 10,
+        read: {
+          rpm: 'Engine.engine.speed',
+          dotted: { peer: 'Engine.engine', name: 'speed' },
+        },
+        timeout_ms: 5_000,
+      }),
+    ).toEqual([]);
+
+    // Response with all 5 SnapshotReadingWire statuses validates & roundtrips through readStepAndReadResponse
+    const allReadingsResp = {
+      ...nestedResp,
+      readings: {
+        obs: {
+          status: 'observed',
+          peer: 'Engine',
+          name: 'engine.speed',
+          value: 1500.5,
+          changed: true,
+          availability: 'active',
+          sample_ms: 10,
+          sample_ns: 10_000_000,
+          sample_seq: 2,
+          sample_updated: true,
+          virtual_time: true,
+          step_ns: 10_000_000,
+          step_ms: 10,
+          sample_period_ns: 10_000_000,
+          sample_period_ms: 10,
+        },
+        wait: {
+          status: 'waiting',
+          peer: 'Engine',
+          name: 'engine.temp',
+          availability: 'inactive',
+          virtual_time: true,
+          step_ns: 10_000_000,
+          step_ms: 10,
+          sample_period_ns: null,
+          sample_period_ms: null,
+        },
+        disc: {
+          status: 'ecu-disconnected',
+          peer: 'Offline',
+          name: 'x',
+          availability: 'unknown',
+          last_value: null,
+          last_sample_ms: null,
+          last_sample_ns: null,
+          last_sample_seq: null,
+          virtual_time: true,
+          step_ns: 10_000_000,
+          step_ms: 10,
+          sample_period_ns: 10_000_000,
+          sample_period_ms: 10,
+        },
+        unsettled: {
+          status: 'not-settled',
+          peer: 'Hung',
+          name: 'y',
+          availability: 'active',
+          last_value: 7,
+          last_sample_ms: 5,
+          last_sample_ns: 5_000_000,
+          last_sample_seq: 1,
+          virtual_time: true,
+          step_ns: 10_000_000,
+          step_ms: 10,
+          sample_period_ns: 10_000_000,
+          sample_period_ms: 10,
+        },
+        miss: {
+          status: 'missing',
+          peer: 'Ghost',
+          name: 'z',
+          reason: 'unknown-participant',
+        },
+      },
+    };
+    expect(validateAgainstSchema(openapi, respSchema, allReadingsResp)).toEqual([]);
+    const parsedReadings = readStepAndReadResponse(allReadingsResp);
+    expect(parsedReadings.readings['obs'].status).toBe('observed');
+    expect(parsedReadings.readings['unsettled'].status).toBe('not-settled');
+    if (parsedReadings.readings['unsettled'].status === 'not-settled') {
+      expect(parsedReadings.readings['unsettled'].last_sample_ns).toBe(5_000_000n);
+      expect(parsedReadings.readings['unsettled'].last_sample_seq).toBe(1n);
+    }
+    expect(validateAgainstSchema(openapi, respSchema, toWireJson(parsedReadings))).toEqual([]);
+
+    // RunSnapshotResponse roundtrip against GET /api/runs/{run_id}/snapshot OpenAPI 200 schema
+    const snapOp = paths['/api/runs/{run_id}/snapshot']['get'];
+    const snapRespSchema = (
+      snapOp['responses'] as Record<
+        string,
+        { content: { 'application/json': { schema: JsonSchema } } }
+      >
+    )['200'].content['application/json'].schema;
+    const snapWire = {
+      instance: 'inst-1',
+      run_id: 'inst-1-1',
+      run_state: 'paused',
+      sim_ms: 10,
+      sim_ns: 10_000_000,
+      time_epoch: 2,
+      holding: false,
+      reason: null,
+      peers: {
+        Engine: {
+          status: 'observed',
+          connected: true,
+          virtual_time: true,
+          step_ns: 10_000_000,
+          sample_period_ns: 10_000_000,
+          sample_ms: 10,
+          sample_ns: 10_000_000,
+          sample_seq: 2,
+          values: { 'engine.speed': 1500 },
+          availability: { 'engine.speed': 'active' },
+        },
+        Ghost: {
+          status: 'missing',
+          connected: false,
+          virtual_time: null,
+          step_ns: null,
+          sample_period_ns: null,
+          sample_ms: null,
+          sample_ns: null,
+          sample_seq: null,
+          values: {},
+          availability: {},
+        },
+      },
+    };
+    expect(validateAgainstSchema(openapi, snapRespSchema, snapWire)).toEqual([]);
+    const parsedSnap = readRunSnapshotResponse(snapWire);
+    expect(parsedSnap.sim_ns).toBe(10_000_000n);
+    expect(parsedSnap.peers['Ghost'].status).toBe('missing');
+    expect(validateAgainstSchema(openapi, snapRespSchema, toWireJson(parsedSnap))).toEqual([]);
+
+    // StepAndReadErrorDetail roundtrip against OpenAPI schema (if exposed in components)
+    const components = (
+      openapi['components'] as { schemas?: Record<string, JsonSchema> } | undefined
+    )?.schemas;
+    const errDetailSchema = components?.['StepAndReadErrorDetail'];
+    const errDetailWire = {
+      mutated: true,
+      reason: 'snapshot-failed',
+      operation: {
+        seq: 42,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 10,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      },
+      phase: 'snapshot',
+      instance: 'inst-1',
+      run_id: 'inst-1-1',
+      time_epoch: 2,
+      time: {
+        from_ms: 0,
+        to_ms: 10,
+        delta_ms: 10,
+        from_ns: 0,
+        to_ns: 10_000_000,
+        initial_hold: false,
+      },
+    };
+    const parsedErrDetail = readStepAndReadErrorDetail(errDetailWire);
+    expect(parsedErrDetail.time?.to_ns).toBe(10_000_000n);
+    if (errDetailSchema) {
+      expect(validateAgainstSchema(openapi, errDetailSchema, errDetailWire)).toEqual([]);
+      expect(validateAgainstSchema(openapi, errDetailSchema, toWireJson(parsedErrDetail))).toEqual(
+        [],
+      );
+    }
+
     expect(
       validateAgainstSchema(openapi, respSchema, {
         ...nestedResp,
