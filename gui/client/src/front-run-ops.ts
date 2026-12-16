@@ -123,7 +123,7 @@ export interface RunOpsContext {
   readonly isCurrentSession: () => boolean;
   readonly guardActiveMutation: () => ActionError | null;
   readonly getStagedOperationSeqForInitialStep: () => number | null;
-  readonly markStagedOperationConsumed: () => void;
+  readonly markStagedOperationConsumed: (seq: number) => void;
   readonly getRecordedCan: () => boolean | null;
 }
 
@@ -340,7 +340,7 @@ function parseStepWrites(rawWrites: unknown):
 
 interface SendPinnedHttpHooks {
   readonly preSendCheck?: () => ActionError | null;
-  readonly onFail?: () => void;
+  readonly onFail?: (err: ActionError, handedOff: boolean) => void;
 }
 
 function sendPinnedHttp<T>(
@@ -353,7 +353,7 @@ function sendPinnedHttp<T>(
 ): Promise<T> {
   const rejectSync = (err: ActionError): Promise<T> => {
     try {
-      hooks?.onFail?.();
+      hooks?.onFail?.(err, false);
     } finally {
       // Ensure caller always receives the rejected promise even if hook throws.
     }
@@ -406,7 +406,7 @@ function sendPinnedHttp<T>(
         // Ignore transport abort hook errors; public promise already settles cleanly.
       }
       try {
-        hooks?.onFail?.();
+        hooks?.onFail?.(err, handedOff);
       } finally {
         reject(err);
       }
@@ -824,6 +824,41 @@ function projectSnapshotReadingWire(wire: SnapshotReadingWire): SnapshotReading 
   };
 }
 
+function shouldConsumeStagedOperationOnError(err: ActionError): boolean {
+  if (err.outcome === 'refused') {
+    return false;
+  }
+  const detail = isPlainObject(err.detail) ? err.detail : null;
+  if (detail !== null) {
+    if (detail['mutated'] === false) {
+      return false;
+    }
+    const reason = typeof detail['reason'] === 'string' ? detail['reason'] : null;
+    if (reason === 'holding-not-cleared') {
+      return false;
+    }
+    if (detail['time'] != null) {
+      return true;
+    }
+    const phase = typeof detail['phase'] === 'string' ? detail['phase'] : null;
+    if (phase === 'validate' || phase === 'write') {
+      return false;
+    }
+    if (
+      phase === 'wait-command' &&
+      err.code !== 'step-timeout' &&
+      reason !== 'step-timeout' &&
+      reason !== 'epoch-mismatch'
+    ) {
+      return false;
+    }
+    if (phase === 'wait-pause' || phase === 'snapshot' || phase === 'operation') {
+      return true;
+    }
+  }
+  return err.outcome === 'unknown';
+}
+
 /** Implements `RunHandle.stepAndRead(options)`. */
 export function runStepAndRead<const O extends StepAndReadInput>(
   ctx: RunOpsContext,
@@ -1089,7 +1124,12 @@ export function runStepAndRead<const O extends StepAndReadInput>(
     'stepAndRead',
     {
       preSendCheck: checkStepPreSend,
-      onFail: releaseCompound,
+      onFail: (err, handedOff) => {
+        if (handedOff && stagedOperationSeq !== null && shouldConsumeStagedOperationOnError(err)) {
+          ctx.markStagedOperationConsumed(stagedOperationSeq);
+        }
+        releaseCompound();
+      },
     },
   )
     .then((wire) => {
@@ -1100,8 +1140,8 @@ export function runStepAndRead<const O extends StepAndReadInput>(
           'unknown',
         );
       }
-      if (stagedOperationSeq !== null && (wire.time.initial_hold || wire.staged_writes !== null)) {
-        ctx.markStagedOperationConsumed();
+      if (stagedOperationSeq !== null) {
+        ctx.markStagedOperationConsumed(stagedOperationSeq);
       }
 
       // Strict 6-key StepWindow projection.

@@ -2254,6 +2254,407 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
     });
   });
 
+  describe('EXT-4 shared staged_operation_seq consumption across RunHandles', () => {
+    async function bootStagedHoldRun(
+      rig: Awaited<ReturnType<typeof open>>,
+      runId: string,
+      opSeq: number,
+      instance = 'inst-1',
+    ) {
+      const startP = rig.front.run.start(
+        { start_paused: true },
+        { file: 'sim.yaml', parameters: { 'Engine.engine.gain': 1.5 } },
+      );
+      rig.http.expectOne('api/run').flush({ run_id: runId, instance });
+      await rig.deliver({
+        type: 'session',
+        session: summary({ state: 'running', phase: 'waiting' }, runId),
+      });
+      await rig.deliver(
+        event(pausedAt(1, 0, 1, { holding: true, phase: 'waiting' }), runId),
+        varsMsg(runId, 'ready'),
+      );
+      await rig.turn();
+      rig.http.expectOne('api/write').flush({ run_id: runId, operation: opSeq });
+      const startHandle = await startP;
+      expect(startHandle.staged_operation?.seq).toBe(opSeq);
+      return startHandle;
+    }
+
+    it('shares consumed state across start(), current(), attach(), and join-existing ensurePaused() (both directions, partial/ok) before WS holding=false arrives, while preserving staged_operation and WS-first control', async () => {
+      const rig = await open();
+      await rig.deliver(helloMsg({ instance: 'inst-1', session: null }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: 0,
+      });
+
+      // 1) startHandle completes with partial (rejected staged write) while WS still reports holding=true.
+      const startH = await bootStagedHoldRun(rig, 'run-ext4-a', 11);
+      const currentH = rig.front.run.current()!;
+      const attachedH = rig.front.run.attach(startH.target);
+      const joinedH = await rig.front.run.ensurePaused({});
+      expect(currentH.staged_operation?.seq).toBe(11);
+      expect(attachedH.staged_operation?.seq).toBe(11);
+      expect(joinedH.staged_operation?.seq).toBe(11);
+
+      const step1P = startH.stepAndRead({ stepMs: 10 });
+      const req1 = rig.http.expectOne(buildStepAndReadPath('run-ext4-a'));
+      expect(req1.request.body).toMatchObject({ staged_operation_seq: 11 });
+      req1.flush(
+        makeStepResponse({
+          run_id: 'run-ext4-a',
+          status: 'partial',
+          all_writes_applied: false,
+          time: {
+            from_ms: 0,
+            to_ms: 10,
+            delta_ms: 10,
+            from_ns: 0,
+            to_ns: 10_000_000,
+            initial_hold: true,
+          },
+          staged_writes: {
+            Engine: {
+              'engine.gain': {
+                status: 'not-applied',
+                peer: 'Engine',
+                name: 'engine.gain',
+                value: 1.5,
+                seq: 11,
+                applied_at_ms: null,
+                late: false,
+                reason: 'rejected by ECU',
+                peer_state: 'rejected',
+              },
+            },
+          },
+        }),
+      );
+      const res1 = await step1P;
+      expect(res1.status).toBe('partial');
+
+      // Without WS holding=false arriving yet, all sibling handles AND newly acquired handles must NOT resend staged_operation_seq.
+      const joinedAfterH = await rig.front.run.ensurePaused({});
+      for (const h of [currentH, attachedH, joinedH, joinedAfterH]) {
+        expect(h.staged_operation?.seq).toBe(11);
+        const p = h.stepAndRead({ stepMs: 10 });
+        const req = rig.http.expectOne(buildStepAndReadPath('run-ext4-a'));
+        expect('staged_operation_seq' in (req.request.body as Record<string, unknown>)).toBe(false);
+        req.flush(makeStepResponse({ run_id: 'run-ext4-a' }));
+        await expect(p).resolves.toMatchObject({ status: 'ok' });
+      }
+      expect(startH.staged_operation?.seq).toBe(11);
+
+      // 2) Reverse order: joined handle completes with ok/applied while WS still has holding=true -> startHandle & current() do not resend.
+      await rig.deliver(endSessionMsg('run-ext4-a'));
+      const startRev = await bootStagedHoldRun(rig, 'run-ext4-rev', 12);
+      const joinedRev = await rig.front.run.ensurePaused({});
+      const currentRev = rig.front.run.current()!;
+      const rev1P = joinedRev.stepAndRead({ stepMs: 10 });
+      const revReq1 = rig.http.expectOne(buildStepAndReadPath('run-ext4-rev'));
+      expect(revReq1.request.body).toMatchObject({ staged_operation_seq: 12 });
+      revReq1.flush(
+        makeStepResponse({
+          run_id: 'run-ext4-rev',
+          status: 'ok',
+          all_writes_applied: true,
+          time: {
+            from_ms: 0,
+            to_ms: 10,
+            delta_ms: 10,
+            from_ns: 0,
+            to_ns: 10_000_000,
+            initial_hold: true,
+          },
+          staged_writes: {
+            Engine: {
+              'engine.gain': {
+                status: 'applied',
+                peer: 'Engine',
+                name: 'engine.gain',
+                value: 1.5,
+                seq: 12,
+                applied_at_ms: 0,
+                late: false,
+                reason: null,
+                peer_state: 'applied',
+              },
+            },
+          },
+        }),
+      );
+      await expect(rev1P).resolves.toMatchObject({ status: 'ok' });
+
+      for (const h of [startRev, currentRev]) {
+        expect(h.staged_operation?.seq).toBe(12);
+        const p = h.stepAndRead({ stepMs: 10 });
+        const req = rig.http.expectOne(buildStepAndReadPath('run-ext4-rev'));
+        expect('staged_operation_seq' in (req.request.body as Record<string, unknown>)).toBe(false);
+        req.flush(makeStepResponse({ run_id: 'run-ext4-rev' }));
+        await expect(p).resolves.toMatchObject({ status: 'ok' });
+      }
+
+      // 3) Normal control: WS holding=false arrives BEFORE any stepAndRead -> no handle sends staged_operation_seq, staged_operation kept.
+      await rig.deliver(endSessionMsg('run-ext4-rev'));
+      const startWs = await bootStagedHoldRun(rig, 'run-ext4-ws', 13);
+      await rig.deliver(
+        event(pausedAt(2, 10, 2, { holding: false, phase: 'running' }), 'run-ext4-ws'),
+      );
+      const joinedWs = await rig.front.run.ensurePaused({});
+      for (const h of [startWs, joinedWs]) {
+        expect(h.staged_operation?.seq).toBe(13);
+        const p = h.stepAndRead({ stepMs: 10 });
+        const req = rig.http.expectOne(buildStepAndReadPath('run-ext4-ws'));
+        expect('staged_operation_seq' in (req.request.body as Record<string, unknown>)).toBe(false);
+        req.flush(makeStepResponse({ run_id: 'run-ext4-ws' }));
+        await expect(p).resolves.toMatchObject({ status: 'ok' });
+      }
+    });
+
+    it('keeps staged_operation_seq unconsumed on pre-progression rejections/phases and consumes on confirmed progression or post-send unknown errors across handles', async () => {
+      const rig = await open();
+      await rig.deliver(helloMsg({ instance: 'inst-1', session: null }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: 0,
+      });
+
+      const startH = await bootStagedHoldRun(rig, 'run-ext4-err1', 21);
+      const currentH = rig.front.run.current()!;
+
+      // Pre-progression errors must NOT consume staged_operation_seq:
+      const nonConsumingResponses: readonly {
+        status: number;
+        code: string;
+        outcome: 'refused' | 'unknown';
+        detail: Record<string, unknown>;
+      }[] = [
+        {
+          status: 409,
+          code: 'step-in-progress',
+          outcome: 'refused',
+          detail: {
+            mutated: false,
+            reason: 'step-in-progress',
+            operation: null,
+            phase: 'validate',
+          },
+        },
+        {
+          status: 409,
+          code: 'interrupted',
+          outcome: 'unknown',
+          detail: { mutated: true, reason: 'pause-interrupted', operation: null, phase: 'write' },
+        },
+        {
+          status: 409,
+          code: 'interrupted',
+          outcome: 'unknown',
+          detail: {
+            mutated: true,
+            reason: 'command-refused',
+            operation: null,
+            phase: 'wait-command',
+          },
+        },
+        {
+          status: 409,
+          code: 'interrupted',
+          outcome: 'unknown',
+          detail: {
+            mutated: true,
+            reason: 'holding-not-cleared',
+            operation: null,
+            phase: 'wait-pause',
+          },
+        },
+      ];
+      for (const item of nonConsumingResponses) {
+        const p = startH.stepAndRead({ stepMs: 10 });
+        const req = rig.http.expectOne(buildStepAndReadPath('run-ext4-err1'));
+        expect(req.request.body).toMatchObject({ staged_operation_seq: 21 });
+        req.flush(
+          { error: { code: item.code, message: item.code, detail: item.detail } },
+          { status: item.status, statusText: 'Error' },
+        );
+        await expect(p).rejects.toMatchObject({ code: item.code, outcome: item.outcome });
+      }
+
+      // Legitimate retry on ANOTHER handle MUST still send staged_operation_seq: 21;
+      // fail it with confirmed-progression error (phase: 'snapshot' + detail.time) -> consumes across handles!
+      const progErrP = currentH.stepAndRead({ stepMs: 10 });
+      const progReq = rig.http.expectOne(buildStepAndReadPath('run-ext4-err1'));
+      expect(progReq.request.body).toMatchObject({ staged_operation_seq: 21 });
+      progReq.flush(
+        {
+          error: {
+            code: 'snapshot-timeout',
+            message: 'snapshot timed out after step',
+            detail: {
+              mutated: true,
+              reason: 'snapshot-timeout',
+              operation: null,
+              phase: 'snapshot',
+              time: {
+                from_ms: 0,
+                to_ms: 10,
+                delta_ms: 10,
+                from_ns: 0,
+                to_ns: 10_000_000,
+                initial_hold: true,
+              },
+            },
+          },
+        },
+        { status: 504, statusText: 'Gateway Timeout' },
+      );
+      await expect(progErrP).rejects.toMatchObject({
+        code: 'snapshot-timeout',
+        outcome: 'unknown',
+      });
+
+      const afterProgP = startH.stepAndRead({ stepMs: 10 });
+      const afterProgReq = rig.http.expectOne(buildStepAndReadPath('run-ext4-err1'));
+      expect('staged_operation_seq' in (afterProgReq.request.body as Record<string, unknown>)).toBe(
+        false,
+      );
+      afterProgReq.flush(makeStepResponse({ run_id: 'run-ext4-err1' }));
+      await expect(afterProgP).resolves.toMatchObject({ status: 'ok' });
+
+      // Post-send abort -> unknown consumes synchronously so an immediate synchronous retry on another handle does not resend!
+      await rig.deliver(endSessionMsg('run-ext4-err1'));
+      const startH2 = await bootStagedHoldRun(rig, 'run-ext4-err2', 22);
+      const currentH2 = rig.front.run.current()!;
+      const ac = new AbortController();
+      const abortP = startH2.stepAndRead({ stepMs: 10, signal: ac.signal });
+      const abortReq = rig.http.expectOne(buildStepAndReadPath('run-ext4-err2'));
+      expect(abortReq.request.body).toMatchObject({ staged_operation_seq: 22 });
+      ac.abort();
+      const immediateP = currentH2.stepAndRead({ stepMs: 10 });
+      await expect(abortP).rejects.toMatchObject({ code: 'aborted', outcome: 'unknown' });
+      const immediateReq = rig.http.expectOne(buildStepAndReadPath('run-ext4-err2'));
+      expect('staged_operation_seq' in (immediateReq.request.body as Record<string, unknown>)).toBe(
+        false,
+      );
+      immediateReq.flush(makeStepResponse({ run_id: 'run-ext4-err2' }));
+      await expect(immediateP).resolves.toMatchObject({ status: 'ok' });
+
+      // 504 step-timeout in wait-command (progression unknown) consumes across handles.
+      await rig.deliver(endSessionMsg('run-ext4-err2'));
+      const startH3 = await bootStagedHoldRun(rig, 'run-ext4-err3', 23);
+      const currentH3 = rig.front.run.current()!;
+      const toP = startH3.stepAndRead({ stepMs: 10 });
+      const toReq = rig.http.expectOne(buildStepAndReadPath('run-ext4-err3'));
+      expect(toReq.request.body).toMatchObject({ staged_operation_seq: 23 });
+      toReq.flush(
+        {
+          error: {
+            code: 'step-timeout',
+            message: 'timed out waiting for command ack',
+            detail: {
+              mutated: true,
+              reason: 'step-timeout',
+              operation: null,
+              phase: 'wait-command',
+            },
+          },
+        },
+        { status: 504, statusText: 'Gateway Timeout' },
+      );
+      await expect(toP).rejects.toMatchObject({ code: 'step-timeout', outcome: 'unknown' });
+
+      const afterToP = currentH3.stepAndRead({ stepMs: 10 });
+      const afterToReq = rig.http.expectOne(buildStepAndReadPath('run-ext4-err3'));
+      expect('staged_operation_seq' in (afterToReq.request.body as Record<string, unknown>)).toBe(
+        false,
+      );
+      afterToReq.flush(makeStepResponse({ run_id: 'run-ext4-err3' }));
+      await expect(afterToP).resolves.toMatchObject({ status: 'ok' });
+    });
+
+    it('never lets a late completion or error from old Run A consume new Run B with the same seq (or same run_id on a new instance)', async () => {
+      const rig = await open();
+      await rig.deliver(helloMsg({ instance: 'inst-1', session: null }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: 0,
+      });
+
+      // 1) Old Run A (inst-1, run-ext4-old, seq=31) in-flight when Run B (inst-1, run-ext4-new, seq=31) starts.
+      const runA = await bootStagedHoldRun(rig, 'run-ext4-old', 31, 'inst-1');
+      const stepAP = runA.stepAndRead({ stepMs: 10 });
+      const reqA = rig.http.expectOne(buildStepAndReadPath('run-ext4-old'));
+      expect(reqA.request.body).toMatchObject({ staged_operation_seq: 31 });
+
+      await rig.deliver(endSessionMsg('run-ext4-old'));
+      const runB = await bootStagedHoldRun(rig, 'run-ext4-new', 31, 'inst-1');
+      expect(runA.status.get().state).toBe('replaced');
+
+      // Late HTTP 200 completion of Run A MUST NOT consume Run B's seq=31!
+      reqA.flush(
+        makeStepResponse({
+          instance: 'inst-1',
+          run_id: 'run-ext4-old',
+          time: {
+            from_ms: 0,
+            to_ms: 10,
+            delta_ms: 10,
+            from_ns: 0,
+            to_ns: 10_000_000,
+            initial_hold: true,
+          },
+        }),
+      );
+      await expect(stepAP).resolves.toMatchObject({ status: 'ok' });
+
+      const stepBP = runB.stepAndRead({ stepMs: 10 });
+      const reqB = rig.http.expectOne(buildStepAndReadPath('run-ext4-new'));
+      expect(reqB.request.body).toMatchObject({ staged_operation_seq: 31 });
+      reqB.flush(makeStepResponse({ instance: 'inst-1', run_id: 'run-ext4-new' }));
+      await expect(stepBP).resolves.toMatchObject({ status: 'ok' });
+
+      // 2) Same run_id 'run-same-id' and same seq=32 across a server restart (inst-1 -> inst-2).
+      await rig.deliver(endSessionMsg('run-ext4-new'));
+      const runOldInst = await bootStagedHoldRun(rig, 'run-same-id', 32, 'inst-1');
+      const oldInstP = runOldInst.stepAndRead({ stepMs: 10 });
+      const reqOldInst = rig.http.expectOne(buildStepAndReadPath('run-same-id'));
+      expect(reqOldInst.request.body).toMatchObject({
+        instance: 'inst-1',
+        staged_operation_seq: 32,
+      });
+
+      await rig.deliver(helloMsg({ instance: 'inst-2', session: null }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: 0,
+      });
+      const runNewInst = await bootStagedHoldRun(rig, 'run-same-id', 32, 'inst-2');
+
+      // Late 504 unknown error from inst-1 MUST NOT consume inst-2's record!
+      reqOldInst.flush(
+        {
+          error: {
+            code: 'step-timeout',
+            message: 'late timeout on old instance',
+            detail: { mutated: true, reason: 'step-timeout', operation: null, phase: 'wait-pause' },
+          },
+        },
+        { status: 504, statusText: 'Gateway Timeout' },
+      );
+      await expect(oldInstP).rejects.toMatchObject({ code: 'step-timeout', outcome: 'unknown' });
+
+      const newInstP = runNewInst.stepAndRead({ stepMs: 10 });
+      const reqNewInst = rig.http.expectOne(buildStepAndReadPath('run-same-id'));
+      expect(reqNewInst.request.body).toMatchObject({
+        instance: 'inst-2',
+        staged_operation_seq: 32,
+      });
+      reqNewInst.flush(makeStepResponse({ instance: 'inst-2', run_id: 'run-same-id' }));
+      await expect(newInstP).resolves.toMatchObject({ status: 'ok' });
+    });
+  });
+
   // Suppress unused import warning on createClient when verifying multi-front sharing
   void createClient;
 });

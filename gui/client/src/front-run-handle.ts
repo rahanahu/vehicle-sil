@@ -622,7 +622,6 @@ class RunHandleImpl implements RunHandle {
   private terminalResult: FrontResult | null;
   private replacedFlag: boolean;
   private stagedOp: FrontQueuedOperation | null;
-  private stagedOpConsumed = false;
   private recordedCan: boolean | null = null;
 
   private statusSubCount = 0;
@@ -892,22 +891,13 @@ class RunHandleImpl implements RunHandle {
       isReadOnlyUnknown: () => this.readOnlyUnknown,
       isCurrentSession: () => this.isCurrentSession(),
       guardActiveMutation: () => this.guardActiveMutation(),
-      getStagedOperationSeqForInitialStep: () => {
-        if (this.stagedOp === null || this.stagedOpConsumed) return null;
-        const session = this.registry.deps.low.session.session.get();
-        if (
-          session &&
-          session.id === this.run_id &&
-          session.launcherState &&
-          session.launcherState.holding === false
-        ) {
-          this.stagedOpConsumed = true;
-          return null;
-        }
-        return this.stagedOp.seq;
-      },
-      markStagedOperationConsumed: () => {
-        this.stagedOpConsumed = true;
+      getStagedOperationSeqForInitialStep: () =>
+        this.readOnlyUnknown || this.replacedFlag
+          ? null
+          : this.registry.getStagedOperationSeqForInitialStep(this.pinnedTarget),
+      markStagedOperationConsumed: (seq: number) => {
+        if (this.readOnlyUnknown) return;
+        this.registry.markStagedOperationConsumed(this.pinnedTarget, seq);
       },
       getRecordedCan: () => {
         this.captureRecordedCanFromSession();
@@ -1852,6 +1842,7 @@ export class RunHandleRegistry {
   private currentStagedOp: {
     readonly target: RunTarget;
     readonly operation: FrontQueuedOperation;
+    consumed: boolean;
   } | null = null;
   private lastObserved: ObservedRunSnapshot | null = null;
   private pendingStart: PendingStartObservation | null = null;
@@ -1923,12 +1914,43 @@ export class RunHandleRegistry {
     if (!sameRunTarget(this.deps.low.session.currentTarget(), target)) {
       return;
     }
-    this.currentStagedOp = { target: copyTarget(target), operation };
+    const session = this.deps.low.session.session.get();
+    const consumed =
+      session !== null && session.id === target.run_id && session.launcherState?.holding === false;
+    this.currentStagedOp = { target: copyTarget(target), operation, consumed };
     this.forEachCurrentHandle((h) => {
       if (sameRunTarget(h.target, target)) {
         h.setStagedOperation(operation);
       }
     });
+  }
+
+  getStagedOperationSeqForInitialStep(target: RunTarget): number | null {
+    const rec = this.currentStagedOp;
+    if (rec === null || !sameRunTarget(rec.target, target) || rec.consumed) {
+      return null;
+    }
+    const session = this.deps.low.session.session.get();
+    if (
+      sameRunTarget(this.deps.low.session.currentTarget(), target) &&
+      session !== null &&
+      session.id === target.run_id &&
+      session.launcherState?.holding === false
+    ) {
+      rec.consumed = true;
+      return null;
+    }
+    return rec.operation.seq;
+  }
+
+  markStagedOperationConsumed(target: RunTarget, seq: number): void {
+    if (
+      this.currentStagedOp !== null &&
+      sameRunTarget(this.currentStagedOp.target, target) &&
+      this.currentStagedOp.operation.seq === seq
+    ) {
+      this.currentStagedOp.consumed = true;
+    }
   }
 
   private bumpRevisionDeferred(): () => void {
@@ -2028,6 +2050,13 @@ export class RunHandleRegistry {
     // 3. Apply final session of this batch.
     this.currentRunTarget = nextTarget;
     if (transition.instance !== null && transition.session !== null) {
+      if (
+        this.currentStagedOp !== null &&
+        sameRunTarget(this.currentStagedOp.target, nextTarget) &&
+        transition.session.launcherState?.holding === false
+      ) {
+        this.currentStagedOp.consumed = true;
+      }
       const finalSnap = extractSessionSnapshot(transition.instance, transition.session);
       this.lastObserved = finalSnap;
       this.forEachCurrentHandle((h) => {
