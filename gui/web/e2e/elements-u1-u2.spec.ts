@@ -645,4 +645,64 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
       await server.stop();
     }
   });
+
+  test('U2 x LaunchDraft: changing <vsil-session> file attribute while holding <vsil-momentary> on Run A sends 0 unrequested OFF writes', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => {
+      if (m.type() === 'error') errors.push(m.text());
+    });
+
+    const server = new MockGuiServer({
+      instance: 'inst-sess-file',
+      initialRun: { runId: '1', paused: false, simMs: 100 },
+      routes: { '/': { contentType: 'text/html; charset=utf-8', body: U1_U2_HTML } },
+    });
+    await server.start();
+
+    try {
+      await page.goto(server.urlFor('/'));
+      await expect(page.locator('#status')).toHaveAttribute('data-link', 'online');
+      const mom = page.locator('#mom-horn');
+      const btn = mom.locator('button');
+      await expect(btn).toHaveAttribute('aria-disabled', 'false');
+
+      // Press and hold <vsil-momentary> on Run A -> ON write sent.
+      const box = (await btn.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      const onWrite = await server.waitForRecordedWrite(1);
+      expect(onWrite.body.writes).toEqual({ Engine: { 'engine.horn': true } });
+      await expect(mom).toHaveAttribute('data-pressed', 'true');
+
+      // Mutate <vsil-session> file attribute (which recreates owned LaunchDraft without replacing Front).
+      const draftFileAfter = await page.evaluate(async () => {
+        const sess = document.getElementById('session') as HTMLElement & {
+          file: string | null;
+          draft: { get: () => { file: string | null } };
+        };
+        sess.file = 'bench_alt.yaml';
+        // Flush microtasks to verify no deferred borrower teardown runs on Front-only parts.
+        await Promise.resolve();
+        await Promise.resolve();
+        return sess.draft.get().file;
+      });
+      expect(draftFileAfter).toBe('bench_alt.yaml');
+
+      // Held <vsil-momentary> MUST remain pressed with 0 unrequested OFF writes to Run A!
+      await expect(mom).toHaveAttribute('data-pressed', 'true');
+      expect(server.recordedWrites).toHaveLength(1);
+
+      // Next valid operation: releasing mouse sends the single expected OFF write cleanly.
+      await page.mouse.up();
+      const offWrite = await server.waitForRecordedWrite(2);
+      expect(offWrite.body.writes).toEqual({ Engine: { 'engine.horn': false } });
+      await expect(mom).toHaveAttribute('data-pressed', 'false');
+      expect(errors).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
 });

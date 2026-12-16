@@ -22,6 +22,7 @@ import {
   launchGuiServer,
 } from './support/gui-server';
 import { RUN_TIMEOUT } from './support/run-page';
+import { scaled } from './support/timeouts';
 import { Target, stopRun } from './support/variables-page';
 
 const BUILD_DIR = join(REPOSITORY, 'build', 'gui-client');
@@ -182,7 +183,7 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
     test(`D1 (${subscribeOrder}): selecting scenarios/modes.yaml on simulation-step10.yaml, switching to simulation.yaml + starting inside subscriber sends 0 stale scenario and respects unconfirmed gate`, async ({
       page,
     }) => {
-      test.setTimeout(90_000);
+      test.setTimeout(scaled(90_000));
       const errors = attachErrorRecorder(page);
       const runPosts = attachRunPostRecorder(page);
       const baselineSeen = readSeenServeRequests(seenRequestsDir).length;
@@ -426,10 +427,10 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
       expect(newSeen[0]!.request).not.toHaveProperty('record_after_fail_ms');
       expect(newSeen[0]!.request['start_paused']).toBe(true);
 
-      // Adjacent gate check: while scenarios list for simulation.yaml is held loading for an explicit scenario,
+      // Adjacent gate check: while scenarios list for simulation-step10.yaml is held loading for an explicit scenario,
       // Start MUST stay blocked (0 POST) until scenarios confirm, then 1 clean POST succeeds.
       await page.locator('#rc [data-action="stop"]').click();
-      await expect(page.locator('#st')).not.toHaveAttribute('data-run', 'paused', {
+      await expect(page.locator('#st')).toHaveAttribute('data-run', 'ended', {
         timeout: RUN_TIMEOUT,
       });
 
@@ -496,7 +497,7 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
   test('D2: detach, move to another parent, and 0-mounted-selector cases on file switch leak 0 file-scoped fields to HTTP or stub_launcher.py, and reattach + Start works cleanly', async ({
     page,
   }) => {
-    test.setTimeout(120_000);
+    test.setTimeout(scaled(120_000));
     const errors = attachErrorRecorder(page);
     const runPosts = attachRunPostRecorder(page);
     const baselineSeen = readSeenServeRequests(seenRequestsDir).length;
@@ -592,7 +593,7 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
 
     // Stop, REATTACH selectors into <vsil-session>, verify clean UI & Start works cleanly.
     await stopBtn.click();
-    await expect(status).not.toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    await expect(status).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
     await page.evaluate(() => {
       const sess = document.getElementById('sess')!;
       const stash = (window as unknown as Record<string, DocumentFragment>).__detached!;
@@ -619,7 +620,7 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
 
     // Stop, move selectors back into <vsil-session>, and verify reattach + Start with a newly chosen scenario works!
     await stopBtn.click();
-    await expect(status).not.toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    await expect(status).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
     await page.evaluate(() => {
       const sess = document.getElementById('sess')!;
       sess.append(
@@ -633,6 +634,7 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
     await scenSelect.selectOption('scenarios/modes.yaml');
     await expect(page.locator('#caseSel select option[value="eco"]')).toHaveCount(1);
     await page.locator('#caseSel select').selectOption('eco');
+    await expect(startBtn).toHaveAttribute('aria-disabled', 'false', { timeout: RUN_TIMEOUT });
     await startBtn.click();
     await expect(status).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
     await expect(status).toHaveAttribute('data-result', 'ok');
@@ -702,7 +704,7 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
   test('D3/D4/D6/D7 smoke: isolated sessions on shared Front, fixed-file 0 GET /api/configs, Free-Run strip & restore, and SpeedPreference outside LaunchDraft', async ({
     page,
   }) => {
-    test.setTimeout(120_000);
+    test.setTimeout(scaled(120_000));
     const errors = attachErrorRecorder(page);
     const runPosts = attachRunPostRecorder(page);
     const configGets: string[] = [];
@@ -800,7 +802,7 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
 
     // D6 restore: stop, uncheck Free-Run -> previously preserved scenario + case + params are sent cleanly!
     await fixedStop.click();
-    await expect(fixedStatus).not.toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    await expect(fixedStatus).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
     await freeRunCheckbox.uncheck();
     await expect(fixedStart).toHaveAttribute('aria-disabled', 'false');
     await fixedStart.click();
