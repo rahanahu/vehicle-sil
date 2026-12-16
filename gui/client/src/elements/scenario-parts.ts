@@ -31,28 +31,69 @@ export class VsilScenarioSelectElement extends Part {
       intentStore.update({ scenario: select.value, case: '' }),
     );
     let file: string | null | undefined;
+    let lastScenario = intentStore.get().scenario ?? '';
     let requestSeq = 0;
+    const resetDom = () => {
+      select.replaceChildren(new Option(uiText('no-scenario'), ''));
+      select.value = '';
+    };
     const refresh = () => {
+      if (!alive()) return;
       const nextFile =
         (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
       if (nextFile === file) {
-        select.value = intentStore.get().scenario ?? '';
+        const wanted = intentStore.get().scenario ?? '';
+        lastScenario = wanted;
+        select.value = wanted;
         return;
       }
+      const prevFile = file;
+      const prevScenario = lastScenario;
       file = nextFile;
       const asked = file;
       const seq = ++requestSeq;
-      const options = asked === null ? Promise.resolve([]) : client.scenarios({ file: asked });
-      options.then(
+      const switchedFromFile = prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
+      resetDom();
+      const currentScenario = intentStore.get().scenario ?? '';
+      if (switchedFromFile && currentScenario !== '' && currentScenario === prevScenario) {
+        lastScenario = '';
+        intentStore.update({ scenario: '', case: '' });
+        if (!alive() || file !== asked || seq !== requestSeq) return;
+      } else {
+        lastScenario = currentScenario;
+      }
+      if (asked === null) {
+        if (intentStore.get().scenario || intentStore.get().case) {
+          lastScenario = '';
+          intentStore.update({ scenario: '', case: '' });
+        }
+        return;
+      }
+      client.scenarios({ file: asked }).then(
         (scenarios) => {
           if (!alive() || file !== asked || seq !== requestSeq) return;
           select.replaceChildren(new Option(uiText('no-scenario'), ''));
           for (const scenario of scenarios) select.add(new Option(scenario.name, scenario.path));
-          select.value = intentStore.get().scenario ?? '';
-          if (select.value !== (intentStore.get().scenario ?? ''))
+          const wanted = intentStore.get().scenario ?? '';
+          select.value = wanted;
+          if (select.value !== wanted) {
+            lastScenario = '';
             intentStore.update({ scenario: '', case: '' });
+          } else {
+            lastScenario = wanted;
+          }
         },
-        () => undefined, // no list: the select keeps what it has
+        () => {
+          if (!alive() || file !== asked || seq !== requestSeq) return;
+          resetDom();
+          if (intentStore.get().scenario || intentStore.get().case) {
+            lastScenario = '';
+            intentStore.update({ scenario: '', case: '' });
+            if (!alive() || file !== asked || seq !== requestSeq) return;
+          }
+          // Reset `file` after clearing so a subsequent status transition can retry without looping immediately.
+          file = undefined;
+        },
       );
     };
     this.own(intentStore.subscribe(refresh));
@@ -90,6 +131,7 @@ export class VsilVariantSelectElement extends Part {
     select.addEventListener('change', () => intentStore.update({ variant: select.value }));
 
     let lastFile: string | null | undefined;
+    let lastVariant = intentStore.get().variant ?? '';
     let loaded = false;
     let controller: AbortController | null = null;
     const abort = () => {
@@ -104,9 +146,11 @@ export class VsilVariantSelectElement extends Part {
     };
     const clear = () => {
       resetDom();
+      lastVariant = '';
       if (intentStore.get().variant) intentStore.update({ variant: '' });
     };
     const refresh = () => {
+      if (!alive()) return;
       const file =
         (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
       if (file === lastFile) {
@@ -114,12 +158,18 @@ export class VsilVariantSelectElement extends Part {
         const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
         if (valid) {
           select.value = wanted;
+          lastVariant = wanted;
         } else if (loaded) {
           select.value = '';
+          lastVariant = '';
           if (wanted !== '') intentStore.update({ variant: '' });
+        } else {
+          lastVariant = wanted;
         }
         return;
       }
+      const prevFile = lastFile;
+      const prevVariant = lastVariant;
       lastFile = file;
       abort();
       if (!file) {
@@ -127,6 +177,15 @@ export class VsilVariantSelectElement extends Part {
         return;
       }
       resetDom();
+      const switchedFromFile = prevFile !== undefined && prevFile !== null && file !== prevFile;
+      const currentVariant = intentStore.get().variant ?? '';
+      if (switchedFromFile && currentVariant !== '' && currentVariant === prevVariant) {
+        lastVariant = '';
+        intentStore.update({ variant: '' });
+        if (!alive() || lastFile !== file) return;
+      } else {
+        lastVariant = currentVariant;
+      }
       const nextController = new AbortController();
       controller = nextController;
       client.check({}, { file, signal: nextController.signal }).then(
@@ -135,6 +194,7 @@ export class VsilVariantSelectElement extends Part {
           const variants = checked.variants ?? [];
           if (variants.length === 0) {
             clear();
+            if (!alive() || lastFile !== file || nextController.signal.aborted) return;
             loaded = true;
             return;
           }
@@ -146,11 +206,13 @@ export class VsilVariantSelectElement extends Part {
           const wanted = intentStore.get().variant ?? '';
           const valid = wanted === '' || variants.includes(wanted);
           select.value = valid ? wanted : '';
+          lastVariant = valid ? wanted : '';
           if (!valid) intentStore.update({ variant: '' });
         },
         () => {
           if (!alive() || lastFile !== file || nextController.signal.aborted) return;
           clear();
+          if (!alive() || lastFile !== file || nextController.signal.aborted) return;
           lastFile = undefined;
         },
       );
@@ -197,6 +259,8 @@ export class VsilCaseSelectElement extends Part {
     select.addEventListener('change', () => intentStore.update({ case: select.value }));
 
     let key: string | null = null;
+    let lastFile: string | null | undefined;
+    let lastCase = intentStore.get().case ?? '';
     let loaded = false;
     let controller: AbortController | null = null;
     const abort = () => {
@@ -211,9 +275,11 @@ export class VsilCaseSelectElement extends Part {
     };
     const clear = () => {
       resetDom();
+      lastCase = '';
       if (intentStore.get().case) intentStore.update({ case: '' });
     };
     const refresh = () => {
+      if (!alive()) return;
       const file =
         (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
       const intent = intentStore.get();
@@ -225,12 +291,19 @@ export class VsilCaseSelectElement extends Part {
         const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
         if (valid) {
           select.value = wanted;
+          lastCase = wanted;
         } else if (loaded) {
           select.value = '';
+          lastCase = '';
           if (wanted !== '') intentStore.update({ case: '' });
+        } else {
+          lastCase = wanted;
         }
         return;
       }
+      const prevFile = lastFile;
+      const prevCase = lastCase;
+      lastFile = file;
       key = nextKey;
       abort();
       if (!file || !scenario) {
@@ -238,6 +311,15 @@ export class VsilCaseSelectElement extends Part {
         return;
       }
       resetDom();
+      const switchedFromFile = prevFile !== undefined && prevFile !== null && file !== prevFile;
+      const currentCase = intent.case ?? '';
+      if (switchedFromFile && currentCase !== '' && currentCase === prevCase) {
+        lastCase = '';
+        intentStore.update({ case: '' });
+        if (!alive() || key !== nextKey) return;
+      } else {
+        lastCase = currentCase;
+      }
       const nextController = new AbortController();
       controller = nextController;
       const checkIntent = variant ? { scenario, variant } : { scenario };
@@ -248,6 +330,7 @@ export class VsilCaseSelectElement extends Part {
           const options = caseOptionsFor(checked.scenario, activeVariant);
           if (options.length === 0) {
             clear();
+            if (!alive() || key !== nextKey || nextController.signal.aborted) return;
             loaded = true;
             return;
           }
@@ -266,11 +349,13 @@ export class VsilCaseSelectElement extends Part {
           const wanted = intentStore.get().case ?? '';
           const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
           select.value = valid ? wanted : '';
+          lastCase = valid ? wanted : '';
           if (!valid && wanted !== '') intentStore.update({ case: '' });
         },
         () => {
           if (!alive() || key !== nextKey || nextController.signal.aborted) return;
           clear();
+          if (!alive() || key !== nextKey || nextController.signal.aborted) return;
           // Clear key after clear() so clearing intentStore.case does not immediately re-trigger a retry loop,
           // while allowing a subsequent status or intent transition to recover cleanly.
           key = null;

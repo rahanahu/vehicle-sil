@@ -302,6 +302,7 @@ export class VsilRunControlsElement extends Part {
     }
     if (Object.keys(initialPatch).length > 0) {
       intentStore.update(initialPatch);
+      if (!alive()) return;
     }
 
     const makeOption = (
@@ -312,6 +313,7 @@ export class VsilRunControlsElement extends Part {
       const text = document.createTextNode(uiText(attr));
       const label = h('label', { class: 'vsil-run-option' }, input, text);
       input.addEventListener('change', () => {
+        if (!alive()) return;
         const checked = input.checked;
         this.#syncingAttr = true;
         try {
@@ -335,6 +337,7 @@ export class VsilRunControlsElement extends Part {
     );
 
     const syncOptionsFromIntent = () => {
+      if (!alive()) return;
       const current = intentStore.get();
       this.#syncingAttr = true;
       try {
@@ -352,12 +355,14 @@ export class VsilRunControlsElement extends Part {
     this.#applyOptionAttr = (attr, enabled) => {
       if (!alive()) return false;
       intentStore.update({ [RUN_OPTION_KEY[attr]]: enabled ? true : undefined });
+      if (!alive()) return true;
       syncOptionsFromIntent();
       return true;
     };
     syncOptionsFromIntent();
 
     const syncLabels = () => {
+      if (!alive()) return;
       startBtn.textContent = startLabel();
       stopBtn.textContent = stopLabel();
       forceBtn.textContent = forceLabel();
