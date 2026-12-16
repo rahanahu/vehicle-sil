@@ -1,5 +1,6 @@
 import { GuiClient, clientVariableBinder } from './client';
 import {
+  ActionError,
   createFront,
   createVariableEditor,
   createWaveforms,
@@ -2940,5 +2941,40 @@ describe('client.variables.bind', () => {
     const tok = binder.beginCompoundStep();
     expect(tok).not.toBeNull();
     expect(binder.endCompoundStep(tok!)).toBe(true);
+  });
+
+  it('PR5b NB#3: publishes queued transition immediately when next waiting admission on the same key is silentView: true', async () => {
+    await deliver(hello(), synced());
+    const binder = clientVariableBinder(client)!;
+    const vDemand = front.variable('Engine.engine.demand');
+    const seenPhases: string[] = [];
+    const unsub = vDemand.subscribe((v) => seenPhases.push(v.write_phase), { immediate: true });
+
+    // 1. Start a normal writeLatest (sending) on Engine.engine.demand
+    vDemand.writeLatest(10);
+    const req1 = http.expectOne('api/write');
+    expect(vDemand.get().write_phase).toBe('sending');
+
+    // 2. Queue a silentView: true explicit write (e.g. momentary) behind req1 on the same key
+    const silentP = binder.enqueueExplicit(
+      { Engine: { 'engine.demand': 20 } },
+      {
+        pinnedTarget: front.status.get().target,
+        silentView: true,
+        checkGate: () => null,
+        toActionError: (e) => e as ActionError,
+      },
+    );
+
+    // 3. Complete req1 HTTP 200 -> silentP starts as sendingOwner (silentView: true),
+    //    AND vDemand MUST immediately publish `queued` for req1 without waiting for silentP!
+    req1.flush({ run_id: '1', operation: 1 });
+    const req2 = http.expectOne('api/write');
+    expect(vDemand.get().write_phase).toBe('queued');
+    expect(seenPhases).toContain('queued');
+
+    req2.flush({ run_id: '1', operation: 2 });
+    await expect(silentP).resolves.toMatchObject({ seq: 2 });
+    unsub();
   });
 });

@@ -8,7 +8,6 @@ import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
 import {
   RUNNING_STATE,
-  createStreamDeliver,
   makeOperationMsg,
   makeStateEventMsg,
   makeSynced,
@@ -42,6 +41,8 @@ interface LiveRig {
   http: FakeHttp;
   sockets: FakeWebSockets;
   deliver: (...messages: Record<string, unknown>[]) => Promise<void>;
+  /** Sends WS messages with proper stream_seq and flushes microtasks only (zero timer advance). */
+  deliverMicrotask: (...messages: Record<string, unknown>[]) => Promise<void>;
   pushValues: (
     values: Record<string, Record<string, number | boolean | string>>,
     simMs?: number,
@@ -100,10 +101,40 @@ async function openRig(
   openFronts.push(front);
   front.low.connect();
   sockets.last().open();
-  const deliver = createStreamDeliver(() => sockets.last());
+  let nextMicroSeq = 1;
+  const rawDeliver = async (...messages: Record<string, unknown>[]) => {
+    const sequencedTypes = new Set([
+      'hello',
+      'runtime',
+      'allowed',
+      'event',
+      'synced',
+      'session',
+      'variables',
+      'operation',
+      'availability',
+    ]);
+    for (const message of messages) {
+      if (
+        !('stream_seq' in message) &&
+        typeof message['type'] === 'string' &&
+        sequencedTypes.has(message['type'])
+      ) {
+        sockets.last().send({ ...message, stream_seq: nextMicroSeq++ });
+      } else {
+        sockets.last().send(message);
+      }
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  const deliverWithTimers = async (...messages: Record<string, unknown>[]) => {
+    await rawDeliver(...messages);
+    await vi.advanceTimersByTimeAsync(100);
+  };
 
   const deliverHello = async (runId: number, instance: string, launcherState: object) => {
-    await deliver(
+    await deliverWithTimers(
       makeVarHello(
         makeVarSession(runId, {
           launcher_state: launcherState,
@@ -141,7 +172,9 @@ async function openRig(
     for (const [peer, vars] of Object.entries(values)) {
       wrapped[peer] = { sample_ms: simMs, values: vars };
     }
-    await deliver(...[...watchIds].map((id) => makeValuesMsg(id, simMs, paused, wrapped, runId)));
+    await deliverWithTimers(
+      ...[...watchIds].map((id) => makeValuesMsg(id, simMs, paused, wrapped, runId)),
+    );
   };
 
   const switchRun = async (
@@ -154,7 +187,15 @@ async function openRig(
     await deliverHello(nextRunId, nextInstance, launcherState);
   };
 
-  return { front, http, sockets, deliver, pushValues, switchRun };
+  return {
+    front,
+    http,
+    sockets,
+    deliver: deliverWithTimers,
+    deliverMicrotask: rawDeliver,
+    pushValues,
+    switchRun,
+  };
 }
 
 async function mountPart<K extends keyof HTMLElementTagNameMap>(
@@ -779,6 +820,429 @@ describe('PR 5b U1 write elements', () => {
       'queued:vsil-number',
       'result:vsil-number',
     ]);
+  });
+
+  it('front-range: preserves pendingCommitPin across pointerup->microtask Run A->B (can_write false->true)->change, blocks standalone repeat key, and enforces linkGen across same-run reconnect', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+    const changeSlider = await mountPart('vsil-slider', rig.front, {
+      variable: 'Engine.e.throttle',
+      'commit-on': 'change',
+    });
+    await rig.pushValues({ Engine: { 'e.throttle': 10 } });
+    const input = changeSlider.querySelector('input')!;
+
+    // 1. pointerup -> microtask Run A->B (transient can_write=false -> Run B can_write=true) -> trailing change sends 0 HTTP!
+    input.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    input.value = '60';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 }));
+    // Deliver Run 1 ended (can_write=false) then Run 2 ready (can_write=true) via microtasks BEFORE setTimeout(0) fires!
+    await rig.deliverMicrotask(
+      makeVarHello(
+        makeVarSession(1, {
+          state: 'ended',
+          launcher_state: {
+            ...RUNNING_STATE,
+            seq: 10,
+            rev: 10,
+            allowed: {
+              ...RUNNING_STATE.allowed,
+              write: { ok: false, reason: 'ended', message: 'ended', caution: null },
+            },
+          },
+          result: { kind: 'stopped' },
+          variables: makeVariablesSummary(DEFAULT_PEERS, 'ended'),
+        }),
+        { instance: 'inst-a' },
+      ),
+      makeSynced(1),
+    );
+    expect(rig.front.variable('Engine.e.throttle').get().can_write).toBe(false);
+    await rig.deliverMicrotask(
+      makeVarHello(
+        makeVarSession(2, {
+          launcher_state: RUNNING_STATE,
+          result: null,
+          variables: makeVariablesSummary(DEFAULT_PEERS),
+        }),
+        { instance: 'inst-a' },
+      ),
+      makeSynced(2),
+    );
+    expect(rig.front.variable('Engine.e.throttle').get().can_write).toBe(true);
+    expect(rig.front.status.get().target).toEqual({ instance: 'inst-a', run_id: '2' });
+    // Trailing change from Run 1 drag must NOT fall back to snapshotTarget() = Run 2!
+    input.dispatchEvent(new Event('change'));
+    rig.http.expectNone('api/write');
+    await vi.runAllTimersAsync();
+    await rig.pushValues({ Engine: { 'e.throttle': 15 } }, 10, 2);
+    expect(input.value).toBe('15');
+
+    // 2. Standalone ev.repeat === true slider key (without prior non-repeat keydown) must NOT fall back to Run 2!
+    const inputSlider = await mountPart('vsil-slider', rig.front, {
+      variable: 'Engine.e.throttle',
+      'commit-on': 'input',
+    });
+    const inEl = inputSlider.querySelector('input')!;
+    expect(inEl.value).toBe('15');
+    inEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: true }));
+    inEl.value = '16';
+    inEl.dispatchEvent(new Event('input'));
+    inEl.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight' }));
+    inEl.dispatchEvent(new Event('change'));
+    rig.http.expectNone('api/write');
+    expect(inEl.value).toBe('15');
+    // Fresh non-repeat ArrowRight after release succeeds!
+    inEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: false }));
+    inEl.value = '16';
+    inEl.dispatchEvent(new Event('input'));
+    const reqKey = rig.http.expectOne('api/write');
+    expect((reqKey.request.body as { writes: unknown }).writes).toEqual({
+      Engine: { 'e.throttle': 16 },
+    });
+    reqKey.flush({ run_id: '2', operation: 1 });
+    await settle();
+    inEl.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight' }));
+    inEl.dispatchEvent(new Event('change'));
+    rig.http.expectNone('api/write');
+    inputSlider.remove();
+
+    // 3. WS disconnect -> reconnect to SAME (inst-a, run_id='2') invalidates trailing change via linkGen!
+    input.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 2, button: 0 }));
+    input.value = '70';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2 }));
+    // Drop WS & reconnect synchronously to the exact same (inst-a, run_id='2') before setTimeout(0) clears pendingCommitPin
+    rig.sockets.last().close();
+    const prevSocketCount = rig.sockets.sockets.length;
+    await Promise.resolve();
+    // Advance reconnect backoff cleanly while keeping drag gesture across disconnect->reconnect tested via active pointer
+    await vi.runAllTimersAsync();
+    if (rig.sockets.sockets.length === prevSocketCount) {
+      await vi.advanceTimersByTimeAsync(2000);
+    }
+    rig.sockets.last().open();
+    await rig.deliver(
+      makeVarHello(
+        makeVarSession(2, {
+          launcher_state: RUNNING_STATE,
+          result: null,
+          variables: makeVariablesSummary(DEFAULT_PEERS),
+        }),
+        { instance: 'inst-a' },
+      ),
+      makeSynced(2),
+    );
+    await rig.pushValues({ Engine: { 'e.throttle': 22 } }, 20, 2);
+
+    // Hold pointer across WS disconnect->reconnect to SAME (inst-a, run_id='2'): input & trailing change send 0 HTTP!
+    input.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 3, button: 0 }));
+    input.value = '80';
+    input.dispatchEvent(new Event('input'));
+    rig.sockets.last().close();
+    await vi.advanceTimersByTimeAsync(1500);
+    rig.sockets.last().open();
+    await rig.deliver(
+      makeVarHello(
+        makeVarSession(2, {
+          launcher_state: RUNNING_STATE,
+          result: null,
+          variables: makeVariablesSummary(DEFAULT_PEERS),
+        }),
+        { instance: 'inst-a' },
+      ),
+      makeSynced(2),
+    );
+    await rig.pushValues({ Engine: { 'e.throttle': 22 } }, 30, 2);
+    input.dispatchEvent(new PointerEvent('pointerup', { pointerId: 3 }));
+    input.dispatchEvent(new Event('change'));
+    rig.http.expectNone('api/write');
+    expect(input.value).toBe('22');
+
+    // Fresh drag after reconnect succeeds cleanly.
+    input.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 4, button: 0 }));
+    input.value = '44';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new PointerEvent('pointerup', { pointerId: 4 }));
+    input.dispatchEvent(new Event('change'));
+    const reqFresh = rig.http.expectOne('api/write');
+    expect((reqFresh.request.body as { writes: unknown }).writes).toEqual({
+      Engine: { 'e.throttle': 44 },
+    });
+    reqFresh.flush({ run_id: '2', operation: 2 });
+    await settle();
+  });
+
+  it('<vsil-bus-gates> stays queued indefinitely while paused (no 10s timeout), terminates unknown on WS drop, and routes dotted peer through VariableBinder (run_id pin + stepAndRead exclusion)', async () => {
+    vi.useFakeTimers();
+    const DOTTED_PEERS = [
+      {
+        name: 'ECU.1',
+        connected: true,
+        variables: [
+          makeVarDef('ecu.connected', { type: 'bool', builtin: true }),
+          makeVarDef('ecu.bus.CAN1.connected', { type: 'bool', builtin: true }),
+          makeVarDef('ecu.bus.CAN1.tx', { type: 'bool', builtin: true }),
+          makeVarDef('ecu.bus.CAN1.rx', { type: 'bool', builtin: true }),
+        ],
+      },
+    ];
+    const rig = await openRig({ launcherState: PAUSED_STATE, peers: DOTTED_PEERS });
+    const bg = await mountPart('vsil-bus-gates', rig.front, {});
+    await rig.pushValues(
+      {
+        'ECU.1': {
+          'ecu.connected': true,
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': true,
+        },
+      },
+      100,
+      1,
+      true,
+    );
+
+    const queuedEvents: WriteQueuedInfo[] = [];
+    const results: WriteOutcome[] = [];
+    bg.addEventListener('vsil-write-queued', (e) => queuedEvents.push(e.detail));
+    bg.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    const li = bg.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const rxCutBtn = li.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+
+    // 1. Paused write on dotted peer 'ECU.1': stays 'queued' past 30s (well beyond 10s WRITE_TIMEOUT_MS), then applies on WS operation!
+    rxCutBtn.click();
+    const req1 = rig.http.expectOne('api/write');
+    expect(req1.request.body as { writes: unknown; instance?: string }).toMatchObject({
+      instance: 'inst-a',
+      writes: {
+        'ECU.1': {
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': false,
+        },
+      },
+    });
+    req1.flush({ run_id: '1', operation: 21 });
+    await settle();
+    expect(bg.dataset['writeStatus']).toBe('queued');
+    expect(li.dataset['writeStatus']).toBe('queued');
+    expect(queuedEvents).toHaveLength(1);
+    expect(results).toHaveLength(0);
+
+    // Advance 30s while paused -> MUST NOT false-timeout!
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(bg.dataset['writeStatus']).toBe('queued');
+    expect(li.dataset['writeStatus']).toBe('queued');
+    expect(results).toHaveLength(0);
+
+    // Simulation advances and delivers WS operation applied -> transitions to 'applied'!
+    await rig.deliver(
+      makeOperationMsg(21, 'applied', true, { applied_at_ms: 150, late: false }, '1', 'ECU.1'),
+    );
+    expect(bg.dataset['writeStatus']).toBe('applied');
+    expect(li.dataset['writeStatus']).toBe('applied');
+    expect(results).toEqual([
+      {
+        ok: true,
+        run_id: '1',
+        seq: 21,
+        peer: 'ECU.1',
+        name: 'ecu.bus.CAN1',
+        value: 'rx-cut',
+        applied_at_ms: 150,
+        late: false,
+      },
+    ]);
+
+    // 2. Compound stepAndRead active -> dotted peer row shows step-in-progress & blocks click with 0 HTTP!
+    const run = rig.front.run.current()!;
+    const stepPromise = run.stepAndRead({ stepMs: 20 });
+    expect(li.dataset['canWrite']).toBe('false');
+    expect(li.dataset['reason']).toBe('step-in-progress');
+    const txCutBtn = li.querySelector<HTMLButtonElement>('button[data-mode="tx-cut"]')!;
+    expect(txCutBtn.getAttribute('aria-disabled')).toBe('true');
+    txCutBtn.click();
+    rig.http.expectNone('api/write');
+
+    await settle();
+    rig.http.expectOne('api/runs/1/step-and-read').flush({
+      status: 'ok',
+      instance: 'inst-a',
+      run_id: '1',
+      time_epoch: 2,
+      all_writes_applied: true,
+      time: {
+        from_ms: 100,
+        to_ms: 120,
+        delta_ms: 20,
+        from_ns: 100_000_000,
+        to_ns: 120_000_000,
+        initial_hold: false,
+      },
+      writes: {},
+      readings: {},
+      staged_writes: null,
+      operation: null,
+      error: null,
+    });
+    await stepPromise;
+    await settle();
+    expect(li.dataset['canWrite']).toBe('true');
+
+    // 3. Queued write + WS disconnect -> terminates 'unknown', reconnect + resync does NOT revert to 'applied'!
+    txCutBtn.click();
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 22 });
+    await settle();
+    expect(li.dataset['writeStatus']).toBe('queued');
+    rig.sockets.last().close();
+    await settle();
+    expect(bg.dataset['writeStatus']).toBe('unknown');
+    expect(li.dataset['writeStatus']).toBe('unknown');
+    expect(results).toHaveLength(2);
+    expect(results[1]!.ok).toBe(false);
+    if (!results[1]!.ok) {
+      expect(results[1]!.phase).toBe('unknown');
+      expect(results[1]!.seq).toBe(22);
+    }
+    await vi.advanceTimersByTimeAsync(1500);
+    rig.sockets.last().open();
+    await rig.deliver(
+      makeVarHello(
+        makeVarSession(1, {
+          launcher_state: PAUSED_STATE,
+          result: null,
+          variables: makeVariablesSummary(DOTTED_PEERS),
+        }),
+        { instance: 'inst-a' },
+      ),
+      makeSynced(1),
+    );
+    await rig.deliver(
+      makeOperationMsg(22, 'applied', true, { applied_at_ms: 200, late: false }, '1', 'ECU.1'),
+    );
+    expect(li.dataset['writeStatus']).toBe('unknown');
+    expect(results).toHaveLength(2);
+
+    // 4. Dotted peer run_id mismatch: press started on Run 1 -> switch to Run 2 -> 0 HTTP!
+    const discBtn = li.querySelector<HTMLButtonElement>('button[data-mode="disconnected"]')!;
+    discBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    await rig.switchRun(2, 'inst-a', PAUSED_STATE);
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 }));
+    discBtn.click();
+    rig.http.expectNone('api/write');
+  });
+
+  it('<vsil-select> releases boundary ArrowDown/ArrowUp and same-option click pins before Run B first keyboard choice while blocking open popup across A->B', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+    const part = await mountPart('vsil-select', rig.front, { variable: 'Engine.e.mode' });
+    await rig.pushValues({ Engine: { 'e.mode': 2 } });
+    const select = part.querySelector('select')!;
+
+    // 1. Boundary ArrowDown at last option ('2', no change fires) -> keyup -> Run 1->2 -> Run 2 first ArrowUp succeeds!
+    select.focus();
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    select.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowDown' }));
+    await rig.switchRun(2, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.mode': 2 } }, 10, 2);
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }));
+    select.value = '1';
+    select.dispatchEvent(new Event('change'));
+    select.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowUp' }));
+    const req1 = rig.http.expectOne('api/write');
+    expect(req1.request.body as { writes: unknown }).toMatchObject({
+      writes: { Engine: { 'e.mode': 1 } },
+    });
+    req1.flush({ run_id: '2', operation: 1 });
+    await settle();
+
+    // 2. Same-option mouse click (pointerdown, no change/blur) -> Run 2->3 -> Run 3 first ArrowDown succeeds!
+    select.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    await rig.switchRun(3, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.mode': 0 } }, 20, 3);
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    select.value = '1';
+    select.dispatchEvent(new Event('change'));
+    select.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowDown' }));
+    const req2 = rig.http.expectOne('api/write');
+    expect(req2.request.body as { writes: unknown }).toMatchObject({
+      writes: { Engine: { 'e.mode': 1 } },
+    });
+    req2.flush({ run_id: '3', operation: 1 });
+    await settle();
+
+    // 3. Open popup (F4 / Space) across Run 3->4 -> Enter confirmation still blocked (0 HTTP) and restores!
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'F4' }));
+    await rig.switchRun(4, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.mode': 0 } }, 30, 4);
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    select.value = '2';
+    select.dispatchEvent(new Event('change'));
+    select.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+    rig.http.expectNone('api/write');
+    expect(select.value).toBe('0');
+  });
+
+  it('<vsil-number> blocks held Enter repeat across Run A->B after invalidation or validation error', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+    const part = await mountPart('vsil-number', rig.front, { variable: 'Engine.e.rpm' });
+    await rig.pushValues({ Engine: { 'e.rpm': 1000 } });
+    const form = part.querySelector('form')!;
+    const input = part.querySelector('input')!;
+
+    // 1. Repro 1A: Edit on Run 1 -> switch to Run 2 -> held Enter (keydown + submit + repeat keydown) -> 0 HTTP!
+    input.focus();
+    input.value = '3500';
+    input.dispatchEvent(new Event('input'));
+    await rig.switchRun(2, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.rpm': 1800 } }, 10, 2);
+    const kd1 = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, repeat: false });
+    input.dispatchEvent(kd1);
+    expect(kd1.defaultPrevented).toBe(false);
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    const kdRepeat = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, repeat: true });
+    input.dispatchEvent(kdRepeat);
+    expect(kdRepeat.defaultPrevented).toBe(true);
+    // Even if a synthetic submit fires while Enter is still held, editPin remains invalidated -> 0 HTTP!
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+    rig.http.expectNone('api/write');
+
+    // 2. Repro 1B: Validation failure on Run 2 preserves editPin -> Run 2->3 invalidates it -> held Enter repeat -> 0 HTTP!
+    input.value = '9999';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(part.dataset['writeStatus']).toBe('not-applied');
+    await rig.switchRun(3, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.rpm': 2100 } }, 20, 3);
+    const kdRepeat2 = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      cancelable: true,
+      repeat: true,
+    });
+    input.dispatchEvent(kdRepeat2);
+    expect(kdRepeat2.defaultPrevented).toBe(true);
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+    rig.http.expectNone('api/write');
+
+    // 3. Fresh edit after Enter release succeeds on Run 3!
+    input.value = '2500';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+    const req = rig.http.expectOne('api/write');
+    expect(req.request.body as { writes: unknown }).toMatchObject({
+      writes: { Engine: { 'e.rpm': 2500 } },
+    });
+    req.flush({ run_id: '3', operation: 1 });
+    await settle();
   });
 });
 

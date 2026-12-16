@@ -347,4 +347,137 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
       await server.stop();
     }
   });
+
+  test('U1 real-browser CDP regressions: <vsil-number> Enter autoRepeat across A->B, <vsil-select> boundary ArrowDown/same-option click recovery, and <vsil-slider> standalone ArrowRight autoRepeat', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => {
+      if (m.type() === 'error') errors.push(m.text());
+    });
+
+    const server = new MockGuiServer({
+      instance: 'inst-cdp',
+      initialRun: { runId: '1', paused: false, simMs: 100 },
+      routes: { '/': { contentType: 'text/html; charset=utf-8', body: U1_U2_HTML } },
+    });
+    await server.start();
+
+    try {
+      await page.goto(server.urlFor('/'));
+      await expect(page.locator('#status')).toHaveAttribute('data-link', 'online');
+      const cdp = await page.context().newCDPSession(page);
+
+      const dispatchEnter = async (autoRepeat: boolean) => {
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+          text: '\r',
+          unmodifiedText: '\r',
+          autoRepeat,
+        });
+      };
+      const releaseEnter = async () => {
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+        });
+      };
+
+      // 1A. <vsil-number>: edit '3500' on Run 1 -> switch to Run 2 -> hold Enter (autoRepeat: false -> true) -> 0 writes to Run 2!
+      const rpmInput = page.locator('#num-rpm input');
+      await expect(rpmInput).toHaveValue('1000');
+      await rpmInput.click();
+      await rpmInput.fill('3500');
+      server.switchTarget({
+        runId: '2',
+        instance: 'inst-cdp',
+        values: { Engine: { 'engine.rpm_cmd': 1800 } },
+      });
+      await expect(rpmInput).toHaveValue('1800');
+      await dispatchEnter(false);
+      await dispatchEnter(true);
+      await dispatchEnter(true);
+      await releaseEnter();
+      expect(server.recordedWrites).toHaveLength(0);
+
+      // 1B. <vsil-number>: out-of-range '9999' on Run 2 -> hold Enter (validation error keeps focus) -> switch to Run 3 -> continuing Enter autoRepeat -> 0 writes!
+      await rpmInput.fill('9999');
+      await dispatchEnter(false);
+      await expect(page.locator('#num-rpm')).toHaveAttribute('data-write-status', 'not-applied');
+      server.switchTarget({
+        runId: '3',
+        instance: 'inst-cdp',
+        values: { Engine: { 'engine.rpm_cmd': 2100, 'engine.mode': 2 } },
+      });
+      await expect(rpmInput).toHaveValue('2100');
+      await dispatchEnter(true);
+      await dispatchEnter(true);
+      await releaseEnter();
+      expect(server.recordedWrites).toHaveLength(0);
+
+      // Fresh edit + Enter on Run 3 succeeds!
+      await rpmInput.fill('2500');
+      await dispatchEnter(false);
+      await releaseEnter();
+      const w1 = await server.waitForRecordedWrite(1);
+      expect(w1.runId).toBe('3');
+      expect(w1.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2500 } });
+
+      // 2. <vsil-select>: boundary ArrowDown at last option ('2') on Run 3 -> switch to Run 4 -> Run 4 first ArrowUp succeeds!
+      const selEl = page.locator('#sel-mode select');
+      await expect(selEl).toHaveValue('2');
+      await selEl.focus();
+      await page.keyboard.press('ArrowDown'); // boundary no-op (no change)
+      server.switchTarget({
+        runId: '4',
+        instance: 'inst-cdp',
+        values: { Engine: { 'engine.mode': 2, 'engine.throttle': 10 } },
+      });
+      await expect(page.locator('#slider-input input')).toHaveValue('10');
+      await page.keyboard.press('ArrowUp');
+      const w2 = await server.waitForRecordedWrite(2);
+      expect(w2.runId).toBe('4');
+      expect(w2.body.writes).toEqual({ Engine: { 'engine.mode': 1 } });
+      await expect(selEl).toHaveValue('1');
+
+      // 3. <vsil-slider commit-on="input">: standalone CDP ArrowRight autoRepeat: true (no prior autoRepeat: false) -> 0 writes!
+      const sliderInput = page.locator('#slider-input input');
+      await sliderInput.focus();
+      await expect(sliderInput).toHaveValue('10');
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key: 'ArrowRight',
+        code: 'ArrowRight',
+        windowsVirtualKeyCode: 39,
+        nativeVirtualKeyCode: 39,
+        autoRepeat: true,
+      });
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: 'ArrowRight',
+        code: 'ArrowRight',
+        windowsVirtualKeyCode: 39,
+        nativeVirtualKeyCode: 39,
+      });
+      await expect(sliderInput).toHaveValue('10');
+      expect(server.recordedWrites).toHaveLength(2);
+
+      // Legitimate non-repeat ArrowRight succeeds on Run 4!
+      await page.keyboard.press('ArrowRight');
+      const w3 = await server.waitForRecordedWrite(3);
+      expect(w3.runId).toBe('4');
+      expect(w3.body.writes).toEqual({ Engine: { 'engine.throttle': 11 } });
+      expect(errors).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
 });

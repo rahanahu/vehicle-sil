@@ -30,6 +30,8 @@ export const WRITE_INITIATOR_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-i
 export const WRITE_VIEW_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-view-meta');
 export const WRITE_STATUS_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-status-meta');
 export const BIND_RANGE_INTERNAL_SYMBOL = Symbol.for('vehicle-sil.gui-client.bind-range-internal');
+export const FRONT_ELEMENT_WRITE_SYMBOL = Symbol.for('vehicle-sil.gui-client.front-element-write');
+export const QUEUED_ON_SETTLED_SYMBOL = Symbol.for('vehicle-sil.gui-client.queued-on-settled');
 
 /** Internal initiator tag passed non-enumerably on write options by custom elements. */
 export type WriteInitiatorTag =

@@ -3,8 +3,12 @@
 // (externalized as `./index.js` by `build-elements.mjs`) without leaking internals in `src/index.ts`.
 import { ActionError, WriteError } from '../index';
 import type {
+  Front,
+  FrontQueuedOperation,
+  FrontWriteOptions,
   OperationPeer,
   OperationView,
+  QueuedOperation,
   VariableView,
   WriteOutcomePhase,
   WriteValue,
@@ -14,6 +18,37 @@ import type {
 export const WRITE_INITIATOR_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-initiator');
 export const WRITE_VIEW_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-view-meta');
 export const BIND_RANGE_INTERNAL_SYMBOL = Symbol.for('vehicle-sil.gui-client.bind-range-internal');
+export const FRONT_ELEMENT_WRITE_SYMBOL = Symbol.for('vehicle-sil.gui-client.front-element-write');
+export const QUEUED_ON_SETTLED_SYMBOL = Symbol.for('vehicle-sil.gui-client.queued-on-settled');
+
+/** Internal `Front` bridge for grouped multi-variable element writes (e.g. `<vsil-bus-gates>`). */
+export interface FrontElementWriteBridge {
+  readonly enqueueGrouped: (
+    grouped: Record<string, Record<string, WriteValue>>,
+    options?: FrontWriteOptions,
+  ) => Promise<FrontQueuedOperation>;
+  readonly isCompoundStepActive: () => boolean;
+  readonly onCompoundChange: (listener: () => void) => () => void;
+}
+
+/** Reads the internal write bridge attached to a real `Front`, or `null` on plain mocks. */
+export function readFrontElementWriteBridge(client: Front): FrontElementWriteBridge | null {
+  const raw = (client as unknown as Record<symbol, unknown>)[FRONT_ELEMENT_WRITE_SYMBOL];
+  return typeof raw === 'object' && raw !== null ? (raw as FrontElementWriteBridge) : null;
+}
+
+/** Passive settlement listener attached to real queued operations (WS/disconnect/run-boundary driven, no timeout). */
+export type QueuedSettledSubscribe = (
+  listener: (outcome: OperationView | ActionError | WriteError) => void,
+) => () => void;
+
+/** Reads the passive `ON_SETTLED` subscriber from a real queued operation, or `null` on mocks. */
+export function readQueuedOnSettled(
+  queued: FrontQueuedOperation | QueuedOperation,
+): QueuedSettledSubscribe | null {
+  const raw = (queued as unknown as Record<symbol, unknown>)[QUEUED_ON_SETTLED_SYMBOL];
+  return typeof raw === 'function' ? (raw as QueuedSettledSubscribe) : null;
+}
 
 /** Coordinator-authored write transition read from non-enumerable `VariableView` metadata. */
 export interface ElementWriteTransition {

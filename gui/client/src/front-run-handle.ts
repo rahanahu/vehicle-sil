@@ -1761,6 +1761,7 @@ class RunHandleImpl implements RunHandle {
           input,
           bindOptions,
           this.registry.deps.onError,
+          () => this.registry.deps.connectionEpoch.get(),
         );
       },
     };

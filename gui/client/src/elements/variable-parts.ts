@@ -218,7 +218,7 @@ export abstract class VsilVariablePartElement extends Part {
       if (!this.writes) return;
       const meta = readElementViewMeta(v);
       if (!meta || meta.transitionSeq <= lastSeenTransitionSeq) return;
-      for (const t of meta.transitions) {
+      for (const t of [...meta.transitions]) {
         if (t.transitionSeq <= lastSeenTransitionSeq) continue;
         lastSeenTransitionSeq = t.transitionSeq;
         if (t.callId !== null) handledCallIds.add(t.callId);
@@ -989,10 +989,14 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     let composing = false;
     let validationError: string | null = null;
     let editPin: NumberEditPin = undefined;
+    let inputEnterHeld = false;
     let submitPointerId: number | null = null;
     const submitHeldKeys = new Set<string>();
     let blurExpireTimer: ReturnType<typeof setTimeout> | undefined;
     const win = submit.ownerDocument.defaultView;
+
+    const hasHeldSubmit = (): boolean =>
+      inputEnterHeld || submitPointerId !== null || submitHeldKeys.size > 0;
 
     const clearBlurExpire = (): void => {
       clearTimeout(blurExpireTimer);
@@ -1003,7 +1007,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       clearBlurExpire();
       blurExpireTimer = setTimeout(() => {
         blurExpireTimer = undefined;
-        if (submitPointerId !== null || submitHeldKeys.size > 0) return;
+        if (hasHeldSubmit()) return;
         if (
           document.activeElement !== input &&
           document.activeElement !== submit &&
@@ -1028,7 +1032,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       if (hadEdit) {
         editPin = { kind: 'invalidated' };
         restoreInputValue(variable.get());
-        if (submitPointerId === null && submitHeldKeys.size === 0) {
+        if (!hasHeldSubmit()) {
           schedulePinExpire();
         }
       }
@@ -1055,7 +1059,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
       if (submitPointerId === null || pid !== submitPointerId) return;
       submitPointerId = null;
-      if (submitHeldKeys.size === 0) schedulePinExpire();
+      if (!hasHeldSubmit()) schedulePinExpire();
     };
     const onSubmitPointerCancel = (ev: PointerEvent): void => {
       const pid =
@@ -1063,13 +1067,14 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       if (submitPointerId === null || pid !== submitPointerId) return;
       submitPointerId = null;
       if (editPin !== undefined) editPin = { kind: 'invalidated' };
-      if (submitHeldKeys.size === 0) schedulePinExpire();
+      if (!hasHeldSubmit()) schedulePinExpire();
     };
     win?.addEventListener('pointerup', onSubmitPointerUp);
     win?.addEventListener('pointercancel', onSubmitPointerCancel);
     this.own(() => {
       clearBlurExpire();
       editPin = undefined;
+      inputEnterHeld = false;
       submitPointerId = null;
       submitHeldKeys.clear();
       win?.removeEventListener('pointerup', onSubmitPointerUp);
@@ -1121,6 +1126,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       }
     });
     input.addEventListener('blur', (event) => {
+      inputEnterHeld = false;
       if (event.relatedTarget === submit) return;
       schedulePinExpire();
     });
@@ -1144,7 +1150,14 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     submit.addEventListener('keydown', (ev) => {
       if (ev.key !== 'Enter' && ev.key !== ' ') return;
       submitHeldKeys.add(ev.key);
-      if (ev.repeat) return;
+      if (ev.repeat) {
+        ev.preventDefault();
+        if (editPin === undefined) {
+          clearBlurExpire();
+          editPin = { kind: 'invalidated' };
+        }
+        return;
+      }
       clearBlurExpire();
       if (editPin === undefined) {
         editPin = submit.disabled
@@ -1159,17 +1172,29 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     submit.addEventListener('keyup', (ev) => {
       if (ev.key !== 'Enter' && ev.key !== ' ') return;
       if (!submitHeldKeys.delete(ev.key)) return;
-      if (submitPointerId === null && submitHeldKeys.size === 0) schedulePinExpire();
+      if (!hasHeldSubmit()) schedulePinExpire();
     });
     submit.addEventListener('blur', () => {
       submitHeldKeys.clear();
-      if (submitPointerId === null) schedulePinExpire();
+      if (!hasHeldSubmit()) schedulePinExpire();
     });
     input.addEventListener('compositionstart', () => (composing = true));
     input.addEventListener('compositionend', () => (composing = false));
     input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && (event.isComposing || composing)) {
-        event.preventDefault();
+      if (event.key === 'Enter') {
+        if (event.isComposing || composing) {
+          event.preventDefault();
+          return;
+        }
+        inputEnterHeld = true;
+        if (event.repeat) {
+          event.preventDefault();
+          if (editPin === undefined) {
+            clearBlurExpire();
+            editPin = { kind: 'invalidated' };
+          }
+          return;
+        }
         return;
       }
       if (event.key === 'Escape') {
@@ -1180,6 +1205,13 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         const current = variable.get();
         restoreInputValue(current);
         syncNote(current);
+      }
+    });
+    input.addEventListener('keyup', (event) => {
+      if (event.key !== 'Enter') return;
+      inputEnterHeld = false;
+      if (!hasHeldSubmit() && editPin?.kind === 'invalidated') {
+        editPin = undefined;
       }
     });
     input.addEventListener('input', () => {
@@ -1196,7 +1228,6 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       event.preventDefault();
       clearBlurExpire();
       const pin = editPin;
-      editPin = undefined;
       if (!alive() || composing || input.disabled) return;
       const current = variable.get();
       if (!current.can_write || current.write_phase === 'sending') return;
@@ -1204,6 +1235,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       if (pin?.kind === 'invalidated') {
         editing = false;
         validationError = null;
+        editPin = hasHeldSubmit() ? { kind: 'invalidated' } : undefined;
         restoreInputValue(current);
         syncNote(current);
         return;
@@ -1216,6 +1248,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         ) {
           editing = false;
           validationError = null;
+          editPin = hasHeldSubmit() ? { kind: 'invalidated' } : undefined;
           restoreInputValue(current);
           syncNote(current);
           return;
@@ -1263,6 +1296,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       const parsed = result.value;
       editing = false;
       validationError = null;
+      editPin = hasHeldSubmit() ? { kind: 'invalidated' } : undefined;
       initiateEnqueue(parsed, submitTarget);
     });
 

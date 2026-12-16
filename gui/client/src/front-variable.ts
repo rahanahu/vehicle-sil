@@ -26,6 +26,7 @@ import type { RunTarget } from './session';
 import { isHolding, isRunActive, type SessionView } from './session-state';
 import type { BoundVariable } from './variable-binding';
 import {
+  QUEUED_ON_SETTLED_SYMBOL,
   attachVariableViewMeta,
   extractWriteInitiator,
   readVariableViewMeta,
@@ -748,6 +749,8 @@ export function toLowWriteOptions(options?: FrontWriteAppliedOptions): WriteOpti
 export interface MakeVariableOptions {
   /** Called synchronously whenever the variable drops to 0 active subscribers. */
   readonly onIdle?: () => void;
+  /** Monotonic WebSocket connection generation getter for `bindRange()`. */
+  readonly connectionEpoch?: () => number;
 }
 
 function setOwnField<T>(target: Record<string, T>, key: string, value: T): void {
@@ -904,16 +907,36 @@ export function enqueueFrontVariables(
       }) as Promise<InternalQueuedOperation>);
 
   return enqueuePromise.then(
-    (queuedOp): InternalFrontQueuedOperation => ({
-      run_id: queuedOp.run_id,
-      seq: queuedOp.seq,
-      applied: (waitOptions?: WriteAppliedWaitOptions): Promise<OperationView> =>
-        waitFrontApplied(low, queuedOp, waitOptions),
-      appliedWithDeadline: (
-        waitDeadline: number,
-        waitOptions?: WriteAppliedWaitOptions,
-      ): Promise<OperationView> => waitFrontApplied(low, queuedOp, waitOptions, waitDeadline),
-    }),
+    (queuedOp): InternalFrontQueuedOperation => {
+      const frontQueued: InternalFrontQueuedOperation = {
+        run_id: queuedOp.run_id,
+        seq: queuedOp.seq,
+        applied: (waitOptions?: WriteAppliedWaitOptions): Promise<OperationView> =>
+          waitFrontApplied(low, queuedOp, waitOptions),
+        appliedWithDeadline: (
+          waitDeadline: number,
+          waitOptions?: WriteAppliedWaitOptions,
+        ): Promise<OperationView> => waitFrontApplied(low, queuedOp, waitOptions, waitDeadline),
+      };
+      if (typeof queuedOp[ON_SETTLED] === 'function') {
+        Object.defineProperty(frontQueued, QUEUED_ON_SETTLED_SYMBOL, {
+          value: (listener: (outcome: OperationView | ActionError) => void): (() => void) =>
+            queuedOp[ON_SETTLED]!((outcome) => {
+              if (outcome instanceof WriteError) {
+                listener(writeFailure(outcome));
+              } else if (outcome.state === 'applied') {
+                listener(outcome);
+              } else {
+                listener(writeFailure(failedWriteError(outcome)));
+              }
+            }),
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
+      }
+      return frontQueued;
+    },
     (error: unknown) => {
       throw writeFailure(error);
     },
@@ -1290,7 +1313,14 @@ export function makeVariable(
     enqueue,
     write,
     bindRange: (input: RangeInputLike, bindOptions?: BindRangeOptions): (() => void) =>
-      bindRangeControl(handle, () => low.session.currentTarget(), input, bindOptions, onError),
+      bindRangeControl(
+        handle,
+        () => low.session.currentTarget(),
+        input,
+        bindOptions,
+        onError,
+        options?.connectionEpoch,
+      ),
   };
 
   return handle;

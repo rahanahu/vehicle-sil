@@ -12,7 +12,12 @@ import {
   onUiTextChange,
   uiText,
 } from '../index';
-import { failurePhaseOf, toActionError } from './write-errors';
+import {
+  failurePhaseOf,
+  readFrontElementWriteBridge,
+  readQueuedOnSettled,
+  toActionError,
+} from './write-errors';
 import type {
   BusGateNetwork,
   BusGateTargetMode,
@@ -263,6 +268,8 @@ export class VsilBusGatesElement extends Part {
 
     const tracker = createStatusPinTracker(client);
     this.own(tracker.stop);
+    const writeBridge = readFrontElementWriteBridge(client);
+    const pendingSettledUnsubs = new Set<() => void>();
 
     const varsApi = client.low?.variables;
     const sessionApi = client.low?.session;
@@ -389,6 +396,13 @@ export class VsilBusGatesElement extends Part {
           message: 'the ECU is not connected to the Control Server now',
         };
       }
+      if (writeBridge?.isCompoundStepActive()) {
+        return {
+          code: 'step-in-progress',
+          message:
+            'a step-and-read operation is in progress: wait until it finishes before writing',
+        };
+      }
       const controlWrite = client.controls.get().write;
       if (!controlWrite.ok && controlWrite.reason) {
         return controlWrite.reason;
@@ -460,52 +474,87 @@ export class VsilBusGatesElement extends Part {
       if (!alive() || gen !== boundaryGen) return;
 
       const eventName = `ecu.bus.${net.network}`;
+      const handleApplied = (operation: OperationView): void => {
+        if (!alive()) return;
+        if (gen === boundaryGen) {
+          removeQueued(rowDom, token);
+          if (rowDom.shownToken === token && !isUnknownPhase(rowDom.shownStatus)) {
+            rowDom.shownStatus = 'applied';
+            rowDom.problem = null;
+          }
+          if (shownToken === token && !isUnknownPhase(shownStatus)) {
+            shownStatus = 'applied';
+          }
+          render();
+        }
+        const peerResult = Object.hasOwn(operation.peers, net.peer)
+          ? operation.peers[net.peer]
+          : undefined;
+        const okDetail: WriteOutcome = {
+          ok: true,
+          run_id: operation.run_id,
+          seq: operation.seq,
+          peer: net.peer,
+          name: eventName,
+          value: targetMode,
+          applied_at_ms: peerResult?.applied_at_ms ?? null,
+          late: peerResult?.late ?? false,
+        };
+        this.#emitWriteEvent('vsil-write-result', okDetail, alive);
+      };
+
+      const handleFailed = (error: unknown, seq?: number): void => {
+        if (!alive()) return;
+        const actionErr = toActionError(error);
+        const phase = failurePhaseOf(actionErr);
+        if (gen === boundaryGen) {
+          removeQueued(rowDom, token);
+          if (rowDom.shownToken === token) {
+            rowDom.shownStatus = phase;
+            rowDom.problem = { code: actionErr.code, message: actionErr.message };
+          }
+          if (shownToken === token) shownStatus = phase;
+          render();
+        }
+        const resolvedSeq = seq ?? actionErr.operation?.seq;
+        const errDetail: WriteOutcome = {
+          ok: false,
+          peer: net.peer,
+          name: eventName,
+          value: targetMode,
+          error: actionErr,
+          phase,
+          ...(resolvedSeq !== undefined ? { seq: resolvedSeq } : {}),
+        };
+        this.#emitWriteEvent('vsil-write-result', errDetail, alive);
+      };
+
       void (async () => {
         let queued: FrontQueuedOperation | QueuedOperation;
-        let awaitApplied: () => Promise<OperationView>;
         try {
-          if (typeof client.enqueueVariables === 'function' && !net.peer.includes('.')) {
+          if (writeBridge) {
+            queued =
+              pinnedTarget !== null
+                ? await writeBridge.enqueueGrouped({ [net.peer]: writes }, { target: pinnedTarget })
+                : await writeBridge.enqueueGrouped({ [net.peer]: writes });
+          } else if (typeof client.enqueueVariables === 'function' && !net.peer.includes('.')) {
             const flat: Record<string, boolean> = {};
             for (const [varName, val] of Object.entries(writes)) {
               flat[`${net.peer}.${varName}`] = val;
             }
-            const frontQueued =
+            queued =
               pinnedTarget !== null
                 ? await client.enqueueVariables(flat, { target: pinnedTarget })
                 : await client.enqueueVariables(flat);
-            queued = frontQueued;
-            awaitApplied = () => frontQueued.applied({ allowPausedWait: true });
           } else {
-            const lowQueued =
+            queued =
               pinnedTarget !== null
                 ? await varsApi.enqueue({ [net.peer]: writes }, { instance: pinnedTarget.instance })
                 : await varsApi.enqueue({ [net.peer]: writes });
-            queued = lowQueued;
-            awaitApplied = () => lowQueued.applied();
           }
         } catch (error: unknown) {
           if (rowDom.sending?.token === token) rowDom.sending = null;
-          if (!alive()) return;
-          const actionErr = toActionError(error);
-          const phase = failurePhaseOf(actionErr);
-          if (gen === boundaryGen) {
-            if (rowDom.shownToken === token) {
-              rowDom.shownStatus = phase;
-              rowDom.problem = { code: actionErr.code, message: actionErr.message };
-            }
-            if (shownToken === token) shownStatus = phase;
-            render();
-          }
-          const detail: WriteOutcome = {
-            ok: false,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            error: actionErr,
-            phase,
-            ...(actionErr.operation ? { seq: actionErr.operation.seq } : {}),
-          };
-          this.#emitWriteEvent('vsil-write-result', detail, alive);
+          handleFailed(error);
           return;
         }
         if (rowDom.sending?.token === token) rowDom.sending = null;
@@ -531,57 +580,52 @@ export class VsilBusGatesElement extends Part {
         this.#emitWriteEvent('vsil-write-queued', queuedDetail, alive);
         if (!alive()) return;
 
+        // Subscribe passively to WS operations / disconnect / run-boundary settlement (no wall-clock
+        // `applied()` timeout) so writes stay `queued` indefinitely while paused and settle on progress or drop.
+        const onSettled = readQueuedOnSettled(queued);
+        if (onSettled) {
+          let unsub: (() => void) | null = null;
+          let settled = false;
+          const cleanupSub = () => {
+            settled = true;
+            if (unsub) {
+              pendingSettledUnsubs.delete(unsub);
+              unsub();
+              unsub = null;
+            }
+          };
+          unsub = onSettled((outcome) => {
+            cleanupSub();
+            if (outcome instanceof Error) {
+              handleFailed(outcome, queued.seq);
+            } else if (outcome.state === 'applied') {
+              handleApplied(outcome);
+            } else {
+              handleFailed(
+                {
+                  kind: 'failed',
+                  code: outcome.state,
+                  message: `the write (operation ${outcome.seq}) did not apply: ${outcome.state}`,
+                  operation: outcome,
+                },
+                queued.seq,
+              );
+            }
+          });
+          if (settled) {
+            unsub();
+            unsub = null;
+          } else {
+            pendingSettledUnsubs.add(unsub);
+          }
+          return;
+        }
+
         try {
-          const operation = await awaitApplied();
-          if (!alive()) return;
-          if (gen === boundaryGen) {
-            removeQueued(rowDom, token);
-            if (rowDom.shownToken === token && !isUnknownPhase(rowDom.shownStatus)) {
-              rowDom.shownStatus = 'applied';
-              rowDom.problem = null;
-            }
-            if (shownToken === token && !isUnknownPhase(shownStatus)) {
-              shownStatus = 'applied';
-            }
-            render();
-          }
-          const peerResult = Object.hasOwn(operation.peers, net.peer)
-            ? operation.peers[net.peer]
-            : undefined;
-          const okDetail: WriteOutcome = {
-            ok: true,
-            run_id: operation.run_id,
-            seq: operation.seq,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            applied_at_ms: peerResult?.applied_at_ms ?? null,
-            late: peerResult?.late ?? false,
-          };
-          this.#emitWriteEvent('vsil-write-result', okDetail, alive);
+          const operation = await queued.applied();
+          handleApplied(operation);
         } catch (error: unknown) {
-          if (!alive()) return;
-          const actionErr = toActionError(error);
-          const phase = failurePhaseOf(actionErr);
-          if (gen === boundaryGen) {
-            removeQueued(rowDom, token);
-            if (rowDom.shownToken === token) {
-              rowDom.shownStatus = phase;
-              rowDom.problem = { code: actionErr.code, message: actionErr.message };
-            }
-            if (shownToken === token) shownStatus = phase;
-            render();
-          }
-          const errDetail: WriteOutcome = {
-            ok: false,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            error: actionErr,
-            phase,
-            seq: queued.seq,
-          };
-          this.#emitWriteEvent('vsil-write-result', errDetail, alive);
+          handleFailed(error, queued.seq);
         }
       })();
     };
@@ -840,6 +884,8 @@ export class VsilBusGatesElement extends Part {
 
     this.own(() => {
       closeWatch();
+      for (const unsub of [...pendingSettledUnsubs]) unsub();
+      pendingSettledUnsubs.clear();
       for (const dom of rowMap.values()) {
         for (const stopPin of dom.unbindPins) stopPin();
         dom.unbindPins.length = 0;
@@ -855,6 +901,9 @@ export class VsilBusGatesElement extends Part {
     }
     this.own(client.status.subscribe(() => render()));
     this.own(client.controls.subscribe(() => render()));
+    if (writeBridge) {
+      this.own(writeBridge.onCompoundChange(() => render()));
+    }
     if (sessionReadable) {
       this.own(sessionReadable.subscribe(() => render()));
     }

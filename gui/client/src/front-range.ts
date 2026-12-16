@@ -104,6 +104,7 @@ export function bindRangeControl(
   input: RangeInputLike,
   rawOptions?: BindRangeOptions,
   onError: ErrorSink = rethrowLater,
+  currentLinkGen?: () => number,
 ): () => void {
   if (
     typeof input !== 'object' ||
@@ -128,35 +129,47 @@ export function bindRangeControl(
   const onInputCb = options.onInput;
   const win = input.ownerDocument?.defaultView ?? null;
 
+  interface RangePin {
+    readonly target: RunTarget | null;
+    readonly linkGen: number;
+  }
+
   let unbound = false;
-  let gestureTarget: RunTarget | null | undefined = undefined;
+  let gesturePin: RangePin | undefined = undefined;
   let knobLocked = false;
   let activePointerId: number | null = null;
   const heldSliderKeys = new Set<string>();
-  let pendingCommitTarget: RunTarget | null | undefined = undefined;
+  let pendingCommitPin: RangePin | undefined = undefined;
   let pendingCommitValue: number | undefined = undefined;
   let pendingCommitTimer: ReturnType<typeof setTimeout> | undefined = undefined;
-  let lastInputSent: { target: RunTarget | null; value: number } | null = null;
+  let lastInputSent: { pin: RangePin; value: number } | null = null;
+
+  const linkGen = (): number => currentLinkGen?.() ?? 0;
 
   const snapshotTarget = (): RunTarget | null => {
     const t = currentTarget();
     return t ? { instance: t.instance, run_id: t.run_id } : null;
   };
 
+  const snapshotPin = (): RangePin => ({ target: snapshotTarget(), linkGen: linkGen() });
+
+  const samePin = (a: RangePin, b: RangePin): boolean =>
+    a.linkGen === b.linkGen && sameOptionalRunTarget(a.target, b.target);
+
   const clearPendingCommit = (): void => {
     clearTimeout(pendingCommitTimer);
     pendingCommitTimer = undefined;
-    pendingCommitTarget = undefined;
+    pendingCommitPin = undefined;
     pendingCommitValue = undefined;
     lastInputSent = null;
   };
 
   const isDomValueLocked = (): boolean =>
     knobLocked ||
-    gestureTarget !== undefined ||
+    gesturePin !== undefined ||
     activePointerId !== null ||
     heldSliderKeys.size > 0 ||
-    pendingCommitTarget !== undefined;
+    pendingCommitPin !== undefined;
 
   const effectiveRangeOf = (
     view: VariableView,
@@ -201,9 +214,6 @@ export function bindRangeControl(
     input.disabled = !view.can_write || (internal?.requireRange === true && !ranged);
     if (!view.can_write) {
       knobLocked = false;
-      if (gestureTarget === undefined && activePointerId === null && heldSliderKeys.size === 0) {
-        clearPendingCommit();
-      }
     }
     // Never overwrite input.min/max/step/value while a pointer/key gesture or pending trailing
     // `change` window is active: mutating min/max/step runs HTML <input type="range"> value
@@ -246,8 +256,8 @@ export function bindRangeControl(
 
   const endGesture = (): void => {
     knobLocked = false;
-    gestureTarget = undefined;
-    if (pendingCommitTarget !== undefined) {
+    gesturePin = undefined;
+    if (pendingCommitPin !== undefined) {
       schedulePendingCommitExpiry();
     } else {
       syncDomFromView(variable.get());
@@ -264,7 +274,7 @@ export function bindRangeControl(
     const pid = pointerIdOf(e);
     activePointerId = pid;
     clearPendingCommit();
-    gestureTarget = snapshotTarget();
+    gesturePin = snapshotPin();
     knobLocked = true;
     try {
       input.setPointerCapture?.(pid);
@@ -295,10 +305,19 @@ export function bindRangeControl(
   const onKeyDown = (e: unknown): void => {
     if (unbound) return;
     const ev = e as { repeat?: unknown; key?: unknown } | null | undefined;
-    if (ev?.repeat || typeof ev?.key !== 'string' || !SLIDER_KEYS.has(ev.key)) return;
-    if (gestureTarget === undefined) {
+    if (typeof ev?.key !== 'string' || !SLIDER_KEYS.has(ev.key)) return;
+    if (ev.repeat) {
+      heldSliderKeys.add(ev.key);
+      knobLocked = true;
+      if (gesturePin === undefined) {
+        clearPendingCommit();
+        gesturePin = { target: null, linkGen: linkGen() };
+      }
+      return;
+    }
+    if (gesturePin === undefined) {
       clearPendingCommit();
-      gestureTarget = snapshotTarget();
+      gesturePin = snapshotPin();
     }
     heldSliderKeys.add(ev.key);
     knobLocked = true;
@@ -328,16 +347,16 @@ export function bindRangeControl(
     const view = variable.get();
     const { ranged } = effectiveRangeOf(view);
     if (internal?.requireRange && !ranged) return;
-    const t = gestureTarget !== undefined ? gestureTarget : snapshotTarget();
+    const pin = gesturePin !== undefined ? gesturePin : snapshotPin();
     clearTimeout(pendingCommitTimer);
     pendingCommitTimer = undefined;
-    pendingCommitTarget = t;
+    pendingCommitPin = pin;
     pendingCommitValue = val;
-    if (gestureTarget === undefined) {
+    if (gesturePin === undefined) {
       schedulePendingCommitExpiry();
     }
     notifySync(view, ranged);
-    if (t === null) return;
+    if (pin.target === null || pin.linkGen !== linkGen()) return;
     if (onInputCb) {
       try {
         onInputCb(val);
@@ -351,8 +370,8 @@ export function bindRangeControl(
       if (unbound) return;
     }
     if (commitOn === 'input') {
-      writeLatestWithTarget(val, t);
-      lastInputSent = { target: t, value: val };
+      writeLatestWithTarget(val, pin.target);
+      lastInputSent = { pin, value: val };
     }
   };
 
@@ -375,18 +394,18 @@ export function bindRangeControl(
       }
       return;
     }
-    if (pendingCommitTarget !== undefined) {
-      const t = pendingCommitTarget;
+    if (pendingCommitPin !== undefined) {
+      const pin = pendingCommitPin;
       const samePendingValue = Object.is(val, pendingCommitValue);
       const alreadySent =
         samePendingValue &&
         commitOn === 'input' &&
         lastInputSent !== null &&
         Object.is(lastInputSent.value, val) &&
-        sameOptionalRunTarget(lastInputSent.target, t);
+        samePin(lastInputSent.pin, pin);
       clearPendingCommit();
-      if (!alreadySent && t !== null) {
-        writeLatestWithTarget(val, t);
+      if (!alreadySent && pin.target !== null && pin.linkGen === linkGen()) {
+        writeLatestWithTarget(val, pin.target);
       }
       if (!unbound && !isDomValueLocked()) {
         syncDomFromView(variable.get());
@@ -394,9 +413,9 @@ export function bindRangeControl(
       return;
     }
     clearPendingCommit();
-    const t = gestureTarget !== undefined ? gestureTarget : snapshotTarget();
-    if (t !== null) {
-      writeLatestWithTarget(val, t);
+    const pin = gesturePin !== undefined ? gesturePin : snapshotPin();
+    if (pin.target !== null && pin.linkGen === linkGen()) {
+      writeLatestWithTarget(val, pin.target);
     }
     if (!unbound && !isDomValueLocked()) {
       syncDomFromView(variable.get());
@@ -438,7 +457,7 @@ export function bindRangeControl(
     activePointerId = null;
     heldSliderKeys.clear();
     knobLocked = false;
-    gestureTarget = undefined;
+    gesturePin = undefined;
     detachDom();
     if (signal) {
       try {

@@ -1562,10 +1562,12 @@ export class VariableBinder {
       const hasNext = entry.waitQueue.length > 0 || entry.pendingLatest !== null;
       if (hasNext) {
         this.scheduleKey(entry);
-        // If the head waiter is blocked on another key, still publish `queued` for this entry.
+        // If the head waiter is blocked on another key (or started as `silentView: true`, which does
+        // not overwrite `entry.status` or emit `changed()`), still publish `queued` for this entry.
+        const nextSending = entry.sendingOwner as WriteOwner | null;
         if (
           this.entries.get(entry.key) === entry &&
-          entry.sendingOwner === null &&
+          (nextSending === null || nextSending.silentView === true) &&
           !settledSynchronously
         ) {
           if (entry.shownOwnerId === ownerId) {
