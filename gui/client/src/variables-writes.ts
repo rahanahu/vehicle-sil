@@ -262,15 +262,16 @@ export class WriteTracker {
   }
 
   /**
-   * Internal path for `VariableBinder`: invokes `onQueued(seq)` synchronously when the HTTP 200 answer arrives so
-   * synchronous widget state (`BoundVariable.writeStatus` / held-value dispatch) transitions in the same turn, then
-   * waits on the same four-mode clock-aware watchdog (`waitForApplied`).
+   * Internal path for `VariableBinder`: invokes `onQueuedSync(seq, queued)` synchronously when the HTTP 200 answer
+   * arrives so unified binder state (`writeStatus`, per-key scheduling, and passive `ON_SETTLED` subscription) updates
+   * in the same turn without forcing a `queued.applied()` watchdog.
    */
-  enqueueForBinder(
+  enqueueWithSyncHook(
     writes: Record<string, Record<string, number | boolean | string>>,
-    onQueued: (seq: number) => void,
-  ): Promise<OperationView> {
-    return this.enqueueInternal(writes, undefined, onQueued).then((queued) => queued.applied());
+    options?: WriteOptions,
+    onQueuedSync?: (seq: number, queued: InternalQueuedOperation) => void,
+  ): Promise<InternalQueuedOperation> {
+    return this.enqueueInternal(writes, options, onQueuedSync);
   }
 
   write(
@@ -591,8 +592,8 @@ export class WriteTracker {
   private enqueueInternal(
     writes: Record<string, Record<string, number | boolean | string>>,
     options?: WriteOptions,
-    onQueuedSync?: (seq: number) => void,
-  ): Promise<QueuedOperation> {
+    onQueuedSync?: (seq: number, queued: InternalQueuedOperation) => void,
+  ): Promise<InternalQueuedOperation> {
     const bad = validateWriteOptions(options);
     if (bad) return Promise.reject(bad);
     if (options?.signal?.aborted) {
@@ -731,13 +732,6 @@ export class WriteTracker {
         if (initialSettled === null) {
           this.trackers.add(tracker);
         }
-        if (onQueuedSync) {
-          try {
-            onQueuedSync(opSeq);
-          } catch (error) {
-            this.host.onError(error);
-          }
-        }
         const queued: InternalQueuedOperation = {
           session: tracker.session,
           seq: tracker.seq,
@@ -753,6 +747,13 @@ export class WriteTracker {
             };
           },
         };
+        if (onQueuedSync) {
+          try {
+            onQueuedSync(opSeq, queued);
+          } catch (error) {
+            this.host.onError(error);
+          }
+        }
         resolve(queued);
       });
     });

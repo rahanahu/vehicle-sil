@@ -1,11 +1,12 @@
 // Momentary (press-and-hold) variable controller and optional DOM binder.
 //
 // `createMomentary` is DOM-independent (runs in Node 22+ and browsers) and owns multi-source reference counting,
-// single-slot serialized HTTP writes via `front.low.variables.enqueue()`, pause/end/run-switch cleanup, pagehide
-// `keepalive: true` bypass, and same-run reconnect compensation.
+// VariableBinder-integrated target-pinned ON/OFF ordering (`pendingOff` recorded once, refusing re-press until OFF
+// is accepted), pause/end/run-switch cleanup, target/compound-gated pagehide `keepalive: true` release, and explicit
+// `release_unconfirmed` reporting (zero automatic compensating OFF writes on reconnect or unknown ON).
 //
 // `bindMomentary` is a thin optional DOM adapter wiring Pointer, Keyboard, and page-exit events to a MomentaryControl.
-import { clientErrorSink } from './client';
+import { clientErrorSink, clientVariableBinder } from './client';
 import { sameData } from './front-compose';
 import {
   ActionError,
@@ -17,20 +18,14 @@ import {
   type VariableView,
 } from './front-types';
 import { refOf, writeFailure } from './front-variable';
+import { sameRunTarget, type RunTarget } from './session';
 import { Writable, rethrowLater, type Readable } from './values';
 import type { WriteValue } from './variable-state';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN, type VariableRef } from './variables';
 
 const DEFAULT_SOURCE = 'default';
 
-const MOMENTARY_OPTION_FIELDS = new Set([
-  'on',
-  'off',
-  'allowWhilePaused',
-  'releaseOnReconnect',
-  'periodMs',
-  'onError',
-]);
+const MOMENTARY_OPTION_FIELDS = new Set(['on', 'off', 'allowWhilePaused', 'periodMs', 'onError']);
 
 const RELEASE_OPTION_FIELDS = new Set(['keepalive']);
 
@@ -51,8 +46,6 @@ export interface MomentaryOptions {
   off?: WriteValue;
   /** Allow holding while `status.run === 'paused'` (enqueues writes without awaiting `applied()`, default: `false`). */
   allowWhilePaused?: boolean;
-  /** Send one compensating `off` write when reconnecting online to the same `(instance, run_id)` after an unconfirmed release (default: `true`). */
-  releaseOnReconnect?: boolean;
   /** Polling interval for the underlying variable subscription (`20..60_000` ms). */
   periodMs?: number;
   /** Called when an `enqueue` write fails (converted to `ActionError`). */
@@ -68,6 +61,8 @@ export interface MomentaryState {
   readonly pressed: boolean;
   readonly writing: boolean;
   readonly enabled: boolean;
+  /** True when a release could not be confirmed on the ECU (e.g. disconnect, permission loss, or uncertain write); cleared on run switch/end or next confirmed OFF. */
+  readonly release_unconfirmed: boolean;
   readonly reason: Reason | null;
   readonly problem: Reason | null;
   readonly view: VariableView;
@@ -178,7 +173,6 @@ interface NormalizedMomentaryOptions {
   readonly on: WriteValue;
   readonly off: WriteValue;
   readonly allowWhilePaused: boolean;
-  readonly releaseOnReconnect: boolean;
   readonly periodMs?: number;
   readonly onError?: (error: ActionError) => void;
 }
@@ -189,7 +183,6 @@ function validateMomentaryOptions(options: unknown): NormalizedMomentaryOptions 
       on: true,
       off: false,
       allowWhilePaused: false,
-      releaseOnReconnect: true,
     };
   }
   const candidate = assertPlainObject(options, 'createMomentary', MOMENTARY_OPTION_FIELDS);
@@ -218,14 +211,6 @@ function validateMomentaryOptions(options: unknown): NormalizedMomentaryOptions 
       'refused',
     );
   }
-  const releaseOnReconnect = candidate['releaseOnReconnect'];
-  if (releaseOnReconnect !== undefined && typeof releaseOnReconnect !== 'boolean') {
-    throw new ActionError(
-      'invalid-argument',
-      'options.releaseOnReconnect must be a boolean',
-      'refused',
-    );
-  }
   const periodMs = candidate['periodMs'];
   if (
     periodMs !== undefined &&
@@ -249,7 +234,6 @@ function validateMomentaryOptions(options: unknown): NormalizedMomentaryOptions 
     on: on ?? true,
     off: off ?? false,
     allowWhilePaused: allowWhilePaused ?? false,
-    releaseOnReconnect: releaseOnReconnect ?? true,
     ...(periodMs !== undefined ? { periodMs } : {}),
     ...(onError !== undefined ? { onError: onError as (error: ActionError) => void } : {}),
   };
@@ -461,26 +445,30 @@ export function createMomentary(
 
   const sources = new Set<string | symbol>();
   let closed = false;
-  let inFlight = false;
   let inFlightTarget: 'on' | 'off' | null = null;
-  let desired: 'on' | 'off' | null = null;
-  let lastSentValue: 'on' | 'off' | null = null;
+  let pendingOff = false;
+  let heldOnConfirmed = false;
+  let unknownOnActive = false;
+  let releaseUnconfirmed = false;
   let runGeneration = 0;
-  let needsReconnectRelease = false;
-  let reconnectReleaseRunKey: string | null = null;
-  let awaitingOffline = false;
   let problem: Reason | null = null;
 
-  const readRunKey = (): string | null => {
+  const readTarget = (): RunTarget | null => {
     const sessionApi = front.low.session;
-    const target =
-      typeof sessionApi?.currentTarget === 'function' ? sessionApi.currentTarget() : null;
-    if (target) return `${target.instance}\0${target.run_id}`;
-    const sessionId = sessionApi?.session?.get?.()?.id ?? null;
-    return sessionId !== null ? `\0${sessionId}` : null;
+    if (typeof sessionApi?.currentTarget === 'function') {
+      const target = sessionApi.currentTarget();
+      return target ? { instance: target.instance, run_id: target.run_id } : null;
+    }
+    const status = front.status.get();
+    const runId = status.run_id ?? sessionApi?.session?.get?.()?.id ?? null;
+    if (runId !== null) return { instance: '', run_id: runId };
+    return status.run === 'running' || status.run === 'paused'
+      ? { instance: '', run_id: '' }
+      : null;
   };
 
-  let activeRunKey: string | null = readRunKey();
+  let activeTarget: RunTarget | null = null;
+  let lastObservedTarget: RunTarget | null = readTarget();
 
   const availabilityOf = (
     status: FrontStatus,
@@ -539,8 +527,9 @@ export function createMomentary(
     const { enabled, reason } = availabilityOf(status, view);
     return {
       pressed: sources.size > 0 && enabled,
-      writing: inFlight || desired !== null,
+      writing: inFlightTarget !== null || pendingOff,
       enabled,
+      release_unconfirmed: releaseUnconfirmed,
       reason,
       problem,
       view,
@@ -566,140 +555,106 @@ export function createMomentary(
     }
   };
 
-  const armReconnectRelease = (runKey: string | null, currentlyCanSendOff: boolean): void => {
-    if (!opts.releaseOnReconnect || closed || runKey === null) return;
-    if (isRunTerminalOrAbsent(front.status.get().run)) return;
-    needsReconnectRelease = true;
-    reconnectReleaseRunKey = runKey;
-    awaitingOffline = currentlyCanSendOff;
-  };
-
-  const clearReconnectRelease = (): void => {
-    needsReconnectRelease = false;
-    reconnectReleaseRunKey = null;
-    awaitingOffline = false;
-  };
-
-  const pump = (): void => {
-    if (inFlight || desired === null) return;
-    const currentRunKey = readRunKey();
-    if (activeRunKey !== null && currentRunKey !== activeRunKey) {
-      desired = null;
-      lastSentValue = null;
-      clearReconnectRelease();
-      publish();
-      return;
+  const enqueueThroughBinder = (value: WriteValue, targetCopy: RunTarget): Promise<unknown> => {
+    const binder = clientVariableBinder(front.low);
+    const grouped: Record<string, Record<string, WriteValue>> = {
+      [named.peer]: { [named.name]: value },
+    };
+    const checkLinkGate = (): ActionError | null => {
+      const s = front.status.get();
+      if (s.link === 'rejected' || s.link === 'incompatible') {
+        return new ActionError(s.link, s.problem?.message ?? s.link, 'refused');
+      }
+      if (s.link !== 'online') {
+        return new ActionError('offline', s.problem?.message ?? 'offline', 'refused');
+      }
+      return null;
+    };
+    if (binder) {
+      return binder.enqueueExplicit(grouped, {
+        pinnedTarget: targetCopy,
+        checkGate: checkLinkGate,
+        toActionError: writeFailure,
+        silentView: true,
+      });
     }
-    const target = desired;
+    const gate = checkLinkGate();
+    if (gate) return Promise.reject(gate);
+    return targetCopy.instance
+      ? front.low.variables.enqueue(grouped, { instance: targetCopy.instance })
+      : front.low.variables.enqueue(grouped);
+  };
 
-    // Skip redundant sends once settled.
-    if (
-      (target === 'on' && lastSentValue === 'on') ||
-      (target === 'off' && lastSentValue !== 'on' && !needsReconnectRelease)
-    ) {
-      desired = null;
+  const sendOff = (pinned: RunTarget | null = activeTarget): void => {
+    pendingOff = false;
+    const current = readTarget();
+    if (!pinned || !sameRunTarget(pinned, current)) {
+      heldOnConfirmed = false;
+      activeTarget = null;
+      releaseUnconfirmed = false;
       publish();
       return;
     }
 
     const status = front.status.get();
     const view = variable.get();
-    const canSend =
-      target === 'on'
-        ? !closed && availabilityOf(status, view).enabled
-        : canSendOffNow(status, view);
-
-    if (!canSend) {
-      if (target === 'off' && (lastSentValue === 'on' || needsReconnectRelease)) {
-        if (opts.releaseOnReconnect) {
-          armReconnectRelease(activeRunKey, false);
-        } else {
-          lastSentValue = null;
-        }
+    if (!canSendOffNow(status, view)) {
+      heldOnConfirmed = false;
+      activeTarget = null;
+      if (!isRunTerminalOrAbsent(status.run)) {
+        releaseUnconfirmed = true;
       }
-      desired = null;
       publish();
       return;
     }
 
     const gen = runGeneration;
-    const flightRunKey = activeRunKey;
-    desired = null;
-    inFlight = true;
-    inFlightTarget = target;
-    if (target === 'off') {
-      clearReconnectRelease();
-    }
+    const targetCopy: RunTarget = { instance: pinned.instance, run_id: pinned.run_id };
+    inFlightTarget = 'off';
     if (!closed) {
       problem = null;
     }
 
-    const value = target === 'on' ? opts.on : opts.off;
     let requestPromise: Promise<unknown>;
     try {
-      requestPromise = front.low.variables.enqueue({ [named.peer]: { [named.name]: value } });
+      requestPromise = enqueueThroughBinder(opts.off, targetCopy);
     } catch (syncError) {
       requestPromise = Promise.reject(syncError);
     }
+
     void requestPromise.then(
       () => {
         if (gen !== runGeneration) return;
-        const settledRunKey = readRunKey();
-        if (flightRunKey !== null && settledRunKey !== flightRunKey) {
-          inFlight = false;
-          inFlightTarget = null;
-          desired = null;
-          lastSentValue = null;
-          clearReconnectRelease();
-          publish();
-          return;
-        }
-        inFlight = false;
         inFlightTarget = null;
-        lastSentValue = target;
+        heldOnConfirmed = false;
+        unknownOnActive = false;
+        activeTarget = null;
+        releaseUnconfirmed = false;
         if (!closed) {
           problem = null;
         }
         publish();
-        pump();
       },
       (error: unknown) => {
         if (gen !== runGeneration) return;
-        const settledRunKey = readRunKey();
-        if (flightRunKey !== null && settledRunKey !== flightRunKey) {
-          inFlight = false;
+        const settledTarget = readTarget();
+        if (!sameRunTarget(targetCopy, settledTarget)) {
           inFlightTarget = null;
-          desired = null;
-          lastSentValue = null;
-          clearReconnectRelease();
+          heldOnConfirmed = false;
+          unknownOnActive = false;
+          activeTarget = null;
+          releaseUnconfirmed = false;
           publish();
           return;
         }
         const failure = writeFailure(error);
-        inFlight = false;
         inFlightTarget = null;
-
-        if (target === 'on') {
-          if (failure.outcome === 'unknown') {
-            // The 'on' write may have been applied on the ECU.
-            lastSentValue = 'on';
-            if (sources.size === 0 && desired === null) {
-              desired = 'off';
-            }
-          }
-        } else {
-          // The 'off' write did not confirm; the ECU may still hold 'on'.
-          lastSentValue = null;
-          if (
-            !closed &&
-            sources.size === 0 &&
-            flightRunKey !== null &&
-            flightRunKey === activeRunKey
-          ) {
-            armReconnectRelease(flightRunKey, canSendOffNow());
-          }
+        heldOnConfirmed = false;
+        unknownOnActive = false;
+        activeTarget = null;
+        if (!isRunTerminalOrAbsent(front.status.get().run)) {
+          releaseUnconfirmed = true;
         }
-
         if (!closed) {
           problem = { code: failure.code, message: failure.message };
           publish();
@@ -707,102 +662,183 @@ export function createMomentary(
         } else {
           publish();
         }
-        pump();
       },
     );
     publish();
   };
 
-  const syncLifecycle = (allowReconnectRelease = true): void => {
+  const sendOn = (): void => {
+    if (inFlightTarget !== null || heldOnConfirmed || pendingOff) return;
+    const pinned = activeTarget;
+    if (!pinned || !sameRunTarget(pinned, readTarget())) {
+      activeTarget = null;
+      publish();
+      return;
+    }
+    const status = front.status.get();
+    const view = variable.get();
+    if (closed || !availabilityOf(status, view).enabled) {
+      activeTarget = null;
+      publish();
+      return;
+    }
+
+    const gen = runGeneration;
+    const targetCopy: RunTarget = { instance: pinned.instance, run_id: pinned.run_id };
+    const hadUnknownOn = unknownOnActive;
+    inFlightTarget = 'on';
+    problem = null;
+
+    let requestPromise: Promise<unknown>;
+    try {
+      requestPromise = enqueueThroughBinder(opts.on, targetCopy);
+    } catch (syncError) {
+      requestPromise = Promise.reject(syncError);
+    }
+
+    void requestPromise.then(
+      () => {
+        if (gen !== runGeneration) return;
+        const settledTarget = readTarget();
+        if (!sameRunTarget(targetCopy, settledTarget)) {
+          inFlightTarget = null;
+          pendingOff = false;
+          heldOnConfirmed = false;
+          activeTarget = null;
+          releaseUnconfirmed = false;
+          publish();
+          return;
+        }
+        inFlightTarget = null;
+        heldOnConfirmed = true;
+        unknownOnActive = false;
+        if (!closed) {
+          problem = null;
+        }
+        if (pendingOff) {
+          sendOff(targetCopy);
+          return;
+        }
+        publish();
+      },
+      (error: unknown) => {
+        if (gen !== runGeneration) return;
+        const settledTarget = readTarget();
+        if (!sameRunTarget(targetCopy, settledTarget)) {
+          inFlightTarget = null;
+          pendingOff = false;
+          heldOnConfirmed = false;
+          unknownOnActive = false;
+          activeTarget = null;
+          releaseUnconfirmed = false;
+          publish();
+          return;
+        }
+        const failure = writeFailure(error);
+        const hadPendingOff = pendingOff;
+        const wasUnknownOn = hadUnknownOn || failure.outcome === 'unknown';
+        inFlightTarget = null;
+        pendingOff = false;
+        heldOnConfirmed = false;
+        if (sources.size === 0) {
+          activeTarget = null;
+          unknownOnActive = false;
+        }
+        // Never auto-send a compensating OFF after an uncertain ON; mark release unconfirmed instead.
+        if (wasUnknownOn && !isRunTerminalOrAbsent(front.status.get().run)) {
+          if (hadPendingOff || sources.size === 0) {
+            releaseUnconfirmed = true;
+            unknownOnActive = false;
+          } else {
+            // Still held while ON outcome is unknown: defer release_unconfirmed to release/disable/unload.
+            unknownOnActive = true;
+          }
+        } else {
+          unknownOnActive = false;
+        }
+        if (!closed) {
+          problem = { code: failure.code, message: failure.message };
+          publish();
+          reportError(failure);
+        } else {
+          publish();
+        }
+      },
+    );
+    publish();
+  };
+
+  const syncLifecycle = (): void => {
     if (closed) return;
 
-    const nextKey = readRunKey();
-    if (activeRunKey !== null && nextKey !== activeRunKey) {
+    const nextTarget = readTarget();
+    const targetChanged =
+      (lastObservedTarget !== null && !sameRunTarget(lastObservedTarget, nextTarget)) ||
+      (activeTarget !== null && !sameRunTarget(activeTarget, nextTarget));
+    if (targetChanged) {
       runGeneration += 1;
-      inFlight = false;
       inFlightTarget = null;
+      pendingOff = false;
+      heldOnConfirmed = false;
+      unknownOnActive = false;
       sources.clear();
-      desired = null;
-      lastSentValue = null;
-      clearReconnectRelease();
+      activeTarget = null;
+      releaseUnconfirmed = false;
       problem = null;
     }
-    activeRunKey = nextKey;
+    lastObservedTarget = nextTarget;
 
     const status = front.status.get();
     const view = variable.get();
 
     if (isRunTerminalOrAbsent(status.run)) {
-      if (inFlight) {
+      if (inFlightTarget !== null) {
         runGeneration += 1;
-        inFlight = false;
         inFlightTarget = null;
       }
       sources.clear();
-      desired = null;
-      lastSentValue = null;
-      clearReconnectRelease();
+      pendingOff = false;
+      heldOnConfirmed = false;
+      unknownOnActive = false;
+      activeTarget = null;
+      releaseUnconfirmed = false;
       publish();
       return;
-    }
-
-    const canOff = canSendOffNow(status, view);
-    if (!canOff && awaitingOffline) {
-      awaitingOffline = false;
     }
 
     const { enabled } = availabilityOf(status, view);
     if (!enabled) {
       const hadActive =
-        sources.size > 0 || lastSentValue === 'on' || inFlightTarget === 'on' || desired === 'on';
+        sources.size > 0 || heldOnConfirmed || inFlightTarget === 'on' || unknownOnActive;
       sources.clear();
       if (hadActive) {
-        if (inFlight) {
-          if (inFlightTarget === 'on') {
-            desired = 'off';
-          } else if (desired === 'on') {
-            desired = null;
+        if (inFlightTarget === 'on') {
+          pendingOff = true;
+        } else if (inFlightTarget === null && heldOnConfirmed) {
+          if (canSendOffNow(status, view)) {
+            sendOff(activeTarget);
+            return;
           }
-        } else if (canOff) {
-          desired = 'off';
-          pump();
-          publish();
-          return;
-        } else {
-          desired = null;
-          if (lastSentValue === 'on' && status.run !== 'stopping') {
-            if (opts.releaseOnReconnect) {
-              armReconnectRelease(activeRunKey, false);
-            } else {
-              lastSentValue = null;
-            }
+          heldOnConfirmed = false;
+          activeTarget = null;
+          if (status.run !== 'stopping') {
+            releaseUnconfirmed = true;
+          }
+        } else if (inFlightTarget === null && unknownOnActive) {
+          unknownOnActive = false;
+          activeTarget = null;
+          if (status.run !== 'stopping') {
+            releaseUnconfirmed = true;
           }
         }
-      } else if (desired === 'on') {
-        desired = null;
       }
-    }
-
-    if (
-      allowReconnectRelease &&
-      needsReconnectRelease &&
-      !awaitingOffline &&
-      sources.size === 0 &&
-      canOff &&
-      reconnectReleaseRunKey !== null &&
-      reconnectReleaseRunKey === activeRunKey
-    ) {
-      desired = 'off';
-      pump();
-      publish();
-      return;
     }
 
     publish();
   };
 
   const onLifecycleEvent = (): void => {
-    syncLifecycle(true);
+    syncLifecycle();
   };
 
   const stopVariable = variable.subscribe(
@@ -813,28 +849,49 @@ export function createMomentary(
   const stopSession = front.low.session?.session?.subscribe?.(onLifecycleEvent);
 
   // Reflect any state already established by subscribing to the variable.
-  syncLifecycle(true);
+  syncLifecycle();
 
   const fireKeepaliveOff = (): void => {
-    desired = null;
-    clearReconnectRelease();
+    const pinned = activeTarget;
+    const hadActiveOn = heldOnConfirmed || inFlightTarget === 'on' || inFlightTarget === 'off';
+    const hadUnknownOn = unknownOnActive;
+    pendingOff = false;
+    unknownOnActive = false;
     const status = front.status.get();
-    if (
+    const connState = front.low.connection?.state?.get?.();
+    const sessionReady = front.low.session?.ready?.get?.();
+    const varsSession = front.low.variables.state?.get?.()?.session ?? null;
+    const binder = clientVariableBinder(front.low);
+    const sameTarget = pinned !== null && sameRunTarget(pinned, readTarget());
+    const linkOpenAndReady =
+      status.link === 'online' &&
+      (connState === undefined || connState === 'open') &&
+      (sessionReady === undefined || sessionReady === true);
+    const canKeepalive =
+      sameTarget &&
+      linkOpenAndReady &&
       (status.run === 'running' || status.run === 'paused') &&
-      status.link !== 'rejected' &&
-      status.link !== 'incompatible'
-    ) {
-      runGeneration += 1;
-      inFlight = false;
-      inFlightTarget = null;
-      lastSentValue = 'off';
+      !binder?.isCompoundStepActive() &&
+      (varsSession === null || varsSession === pinned.run_id);
+
+    runGeneration += 1;
+    inFlightTarget = null;
+    heldOnConfirmed = false;
+    activeTarget = null;
+
+    if (canKeepalive && hadActiveOn && !hadUnknownOn) {
       try {
+        const keepaliveOpts = pinned.instance
+          ? { instance: pinned.instance, keepalive: true }
+          : { keepalive: true };
         void front.low.variables
-          .enqueue({ [named.peer]: { [named.name]: opts.off } }, { keepalive: true })
+          .enqueue({ [named.peer]: { [named.name]: opts.off } }, keepaliveOpts)
           .catch(() => undefined);
       } catch {
         // Suppress synchronous transport errors during page unload.
       }
+    } else if ((hadActiveOn || hadUnknownOn) && sameTarget && !isRunTerminalOrAbsent(status.run)) {
+      releaseUnconfirmed = true;
     }
     publish();
   };
@@ -842,15 +899,23 @@ export function createMomentary(
   const press = (source?: string | symbol): void => {
     const key = validateSource(source);
     if (closed) return;
-    syncLifecycle(false);
+    syncLifecycle();
+    // U2: never overwrite a pending OFF or re-press while OFF is still pending/in-flight.
+    if (inFlightTarget === 'off' || pendingOff) return;
     const status = front.status.get();
     const view = variable.get();
     if (!availabilityOf(status, view).enabled) return;
+    const current = readTarget();
+    if (!current) return;
+    if (activeTarget === null) {
+      activeTarget = { instance: current.instance, run_id: current.run_id };
+    }
     sources.add(key);
-    clearReconnectRelease();
     problem = null;
-    desired = 'on';
-    pump();
+    if (inFlightTarget === null && !heldOnConfirmed) {
+      sendOn();
+      return;
+    }
     publish();
   };
 
@@ -860,19 +925,40 @@ export function createMomentary(
     if (closed) return;
     const removed = sources.delete(key);
     if (sources.size > 0) return;
-    const shouldRelease =
-      removed ||
-      lastSentValue === 'on' ||
-      inFlightTarget === 'on' ||
-      desired === 'on' ||
-      needsReconnectRelease;
+    const shouldRelease = removed || heldOnConfirmed || inFlightTarget === 'on' || unknownOnActive;
     if (!shouldRelease) return;
+    if (inFlightTarget === 'off' || pendingOff) {
+      if (keepalive) fireKeepaliveOff();
+      return;
+    }
     if (keepalive) {
       fireKeepaliveOff();
       return;
     }
-    desired = 'off';
-    pump();
+    if (inFlightTarget === 'on') {
+      pendingOff = true;
+      publish();
+      return;
+    }
+    if (heldOnConfirmed) {
+      sendOff(activeTarget);
+      return;
+    }
+    if (unknownOnActive) {
+      const pinned = activeTarget;
+      unknownOnActive = false;
+      activeTarget = null;
+      if (
+        pinned !== null &&
+        sameRunTarget(pinned, readTarget()) &&
+        !isRunTerminalOrAbsent(front.status.get().run)
+      ) {
+        releaseUnconfirmed = true;
+      }
+      publish();
+      return;
+    }
+    activeTarget = null;
     publish();
   };
 
@@ -882,42 +968,76 @@ export function createMomentary(
     const hadSources = sources.size > 0;
     sources.clear();
     const shouldRelease =
-      hadSources ||
-      lastSentValue === 'on' ||
-      inFlightTarget === 'on' ||
-      desired === 'on' ||
-      needsReconnectRelease;
+      hadSources || heldOnConfirmed || inFlightTarget === 'on' || unknownOnActive;
     if (!shouldRelease) {
       publish();
+      return;
+    }
+    if (inFlightTarget === 'off' || pendingOff) {
+      if (keepalive) fireKeepaliveOff();
       return;
     }
     if (keepalive) {
       fireKeepaliveOff();
       return;
     }
-    desired = 'off';
-    pump();
+    if (inFlightTarget === 'on') {
+      pendingOff = true;
+      publish();
+      return;
+    }
+    if (heldOnConfirmed) {
+      sendOff(activeTarget);
+      return;
+    }
+    if (unknownOnActive) {
+      const pinned = activeTarget;
+      unknownOnActive = false;
+      activeTarget = null;
+      if (
+        pinned !== null &&
+        sameRunTarget(pinned, readTarget()) &&
+        !isRunTerminalOrAbsent(front.status.get().run)
+      ) {
+        releaseUnconfirmed = true;
+      }
+      publish();
+      return;
+    }
+    activeTarget = null;
     publish();
   };
 
   const close = (): void => {
     if (closed) return;
-    const wasActive =
-      sources.size > 0 || lastSentValue === 'on' || inFlightTarget === 'on' || desired === 'on';
-    const canOff = canSendOffNow();
+    const hadUnknownOn = unknownOnActive;
+    const pinned = activeTarget;
+    const onSameActiveRun =
+      pinned !== null &&
+      sameRunTarget(pinned, readTarget()) &&
+      !isRunTerminalOrAbsent(front.status.get().run);
     closed = true;
+    unknownOnActive = false;
     stopVariable();
     stopStatus();
     stopSession?.();
     sources.clear();
-    clearReconnectRelease();
-    if (wasActive && canOff) {
-      desired = 'off';
-      pump();
+    if (inFlightTarget === 'on') {
+      pendingOff = onSameActiveRun;
       publish();
       return;
     }
-    desired = null;
+    if (inFlightTarget === null && heldOnConfirmed) {
+      sendOff(pinned);
+      return;
+    }
+    if (inFlightTarget === null) {
+      activeTarget = null;
+    }
+    if (hadUnknownOn && onSameActiveRun) {
+      releaseUnconfirmed = true;
+    }
+    pendingOff = false;
     publish();
   };
 

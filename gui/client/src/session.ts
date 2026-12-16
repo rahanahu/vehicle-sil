@@ -57,6 +57,11 @@ export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): 
   );
 }
 
+export function sameOptionalRunTarget(left: RunTarget | null, right: RunTarget | null): boolean {
+  if (left === null || right === null) return left === right;
+  return sameRunTarget(left, right);
+}
+
 /** Read side of the session copy (GuiClient.session). */
 export interface ClientSession {
   /** The current (or last) session. null while the server has none yet. */
@@ -170,6 +175,41 @@ function sameTimelines(
   return true;
 }
 
+const sessionSyncedTargets = new WeakMap<
+  ClientSession,
+  { readonly read: () => RunTarget | null; readonly hasSynced?: () => boolean }
+>();
+
+/** Registers the internal synced-target reader for a `GuiClient.session` facade. */
+export function registerSessionSyncedTarget(
+  facade: ClientSession,
+  read: () => RunTarget | null,
+  hasSynced?: () => boolean,
+): void {
+  sessionSyncedTargets.set(facade, { read, hasSynced });
+}
+
+/**
+ * Returns the target observed at the first `synced` message of the batch currently notifying
+ * `ready`, or `session.currentTarget()` outside that notification window.
+ */
+export function readSessionSyncedTarget(session: ClientSession): RunTarget | null {
+  const entry = sessionSyncedTargets.get(session);
+  return entry ? entry.read() : session.currentTarget();
+}
+
+/** Returns both whether `synced` has completed on the current link and the observed synced target. */
+export function readSessionSyncedPin(session: ClientSession): {
+  readonly synced: boolean;
+  readonly target: RunTarget | null;
+} {
+  const entry = sessionSyncedTargets.get(session);
+  return {
+    synced: entry?.hasSynced ? entry.hasSynced() : session.ready.get(),
+    target: entry ? entry.read() : session.currentTarget(),
+  };
+}
+
 export class SessionFeed implements ClientSession {
   private readonly rawListeners = new Set<
     (batch: readonly unknown[], current: () => boolean) => void
@@ -179,6 +219,7 @@ export class SessionFeed implements ClientSession {
   private resyncing = false;
   private syncedFlag = false;
   private stopTarget: RunTarget | null = null;
+  private syncingTarget: RunTarget | null | undefined = undefined;
   private runSwitchCounter = 0;
   private readonly current: Writable<SessionView | null>;
   private readonly readyValue: Writable<boolean>;
@@ -298,6 +339,21 @@ export class SessionFeed implements ClientSession {
 
   currentTarget(): RunTarget | null {
     return this.stopTarget ? { ...this.stopTarget } : null;
+  }
+
+  /**
+   * Target observed at the first `synced` message of the batch currently notifying `ready`,
+   * or `currentTarget()` outside that notification window.
+   */
+  syncedTarget(): RunTarget | null {
+    if (this.syncingTarget !== undefined) {
+      return this.syncingTarget ? { ...this.syncingTarget } : null;
+    }
+    return this.currentTarget();
+  }
+
+  hasSynced(): boolean {
+    return this.syncingTarget !== undefined || this.syncedFlag;
   }
 
   /** Monotonic counter incremented whenever a WS `hello` or `session` introduces a target `(instance, run_id)` change. */
@@ -438,6 +494,7 @@ export class SessionFeed implements ClientSession {
       }
       events = [];
     };
+    let firstSyncedTarget: RunTarget | null | undefined = undefined;
     for (let i = 0; i < batch.length; i++) {
       const message = batch[i];
       const rawMessage = raw[i];
@@ -502,6 +559,9 @@ export class SessionFeed implements ClientSession {
           if (message.run_id === null ? session === null : session?.id === message.run_id) {
             synced = true;
             replaying = false;
+            if (firstSyncedTarget === undefined) {
+              firstSyncedTarget = session && instance ? { instance, run_id: session.id } : null;
+            }
           } else {
             continue;
           }
@@ -683,8 +743,14 @@ export class SessionFeed implements ClientSession {
       if (!sameStream()) return false;
       // Mark synced and notify ready subscribers only after both session state and raw listeners
       // (VariablesFeed) have applied the batch, so ready=true never observes stale variable state.
-      const notifySynced = this.setSyncedDeferred(synced);
-      notifySynced();
+      const prevSyncingTarget = this.syncingTarget;
+      this.syncingTarget = firstSyncedTarget;
+      try {
+        const notifySynced = this.setSyncedDeferred(synced);
+        notifySynced();
+      } finally {
+        this.syncingTarget = prevSyncingTarget;
+      }
       return true;
     });
     if (!committed || !sameStream()) return;

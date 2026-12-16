@@ -1454,9 +1454,17 @@ export class VsilMomentaryElement extends Part {
       setData(this, 'pressed', String(s.pressed));
       setData(this, 'canWrite', String(s.enabled));
       setData(this, 'reason', !s.enabled && s.reason ? s.reason.code : null);
+      setData(this, 'releaseUnconfirmed', s.release_unconfirmed ? 'true' : null);
       setData(this, 'writeStatus', s.writing ? 'sending' : s.problem !== null ? 'failed' : 'idle');
       let text = '';
-      if (s.problem) {
+      if (s.release_unconfirmed) {
+        const unconfirmedText = reasonText({
+          code: 'release-unconfirmed',
+          message: 'release was not confirmed: check the ECU value',
+        });
+        text = s.problem ? `${unconfirmedText} (${reasonText(s.problem)})` : unconfirmedText;
+        note.hidden = text === '' || this.#isSuppressed('release-unconfirmed', false);
+      } else if (s.problem) {
         text = reasonText(s.problem);
         note.hidden = text === '' || this.#isSuppressed(s.problem.code, false);
       } else if (!s.enabled && s.reason) {
@@ -1523,6 +1531,7 @@ export class VsilMomentaryElement extends Part {
       setData(this, 'pressed', null);
       setData(this, 'canWrite', null);
       setData(this, 'reason', null);
+      setData(this, 'releaseUnconfirmed', null);
       setData(this, 'writeStatus', null);
     });
   }

@@ -9,7 +9,6 @@ import {
   type FrontQueuedOperation,
   type FrontStartOptions,
   type FrontStatus,
-  type FrontVariable,
   type Intent,
   type RunState,
   type StagedParameterInput,
@@ -125,7 +124,6 @@ export interface StagedParameterControllerDeps {
   readonly onError: ErrorSink;
   readonly makeCloseHook: (message: string, outcome: 'refused' | 'unknown') => CloseWaitHook;
   readonly refuseWriteForLink: () => ActionError | null;
-  readonly getVariable: (peer: string, name: string) => FrontVariable | undefined;
 }
 
 export interface StagedParameterController {
@@ -158,7 +156,6 @@ export function createStagedParameterController(
     onError,
     makeCloseHook,
     refuseWriteForLink,
-    getVariable,
   } = deps;
 
   const stagedEntries = new Map<string, ParsedStagedEntry>();
@@ -600,7 +597,7 @@ export function createStagedParameterController(
         peerWrites[entry.ref.name] = entry.value;
       }
 
-      const queued = await enqueueFrontVariables(low, grouped, refuseWriteForLink, getVariable, {
+      const queued = await enqueueFrontVariables(low, grouped, refuseWriteForLink, {
         ...(signal !== undefined ? { signal } : {}),
         ...(startOptions?.timeoutMs !== undefined ? { timeoutMs: startOptions.timeoutMs } : {}),
       });

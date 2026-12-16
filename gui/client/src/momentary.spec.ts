@@ -1,3 +1,4 @@
+import { clientVariableBinder } from './client';
 import {
   ActionError,
   HttpError,
@@ -294,8 +295,8 @@ describe('createMomentary', () => {
       'invalid-argument',
     );
     expectActionError(
-      () => createMomentary(front, 'Cab.cab.horn', { releaseOnReconnect: 1 as never }),
-      'invalid-argument',
+      () => createMomentary(front, 'Cab.cab.horn', { releaseOnReconnect: 1 as never } as never),
+      'unknown-field',
     );
     expectActionError(
       () => createMomentary(front, 'Cab.cab.horn', { periodMs: WATCH_PERIOD_MS_MIN - 1 }),
@@ -400,36 +401,36 @@ describe('createMomentary', () => {
     ctrl.close();
   });
 
-  it('coalesces rapid press -> release -> press while in-flight and skips redundant sends', async () => {
+  it('enforces U2 ON -> OFF ordering on rapid press -> release -> press while in-flight without skipping off', async () => {
     await deliver(hello(1), synced(1));
     const ctrl = createMomentary(front, 'Cab.cab.horn');
 
     ctrl.press();
     const onReq = http.expectOne('api/write');
     ctrl.release();
+    // U2: re-press while pendingOff is recorded is refused so OFF is never overwritten
     ctrl.press();
-    expect(ctrl.state.get().pressed).toBe(true);
+    expect(ctrl.state.get().pressed).toBe(false);
 
-    // Settling 'on' sees desired === 'on' === lastSentValue -> skips redundant send!
     onReq.flush({ run_id: '1', operation: 1 });
     await Promise.resolve();
     await Promise.resolve();
-    http.expectNone('api/write');
-    expect(ctrl.state.get()).toMatchObject({ pressed: true, writing: false });
-
-    // Now release -> press -> release while 'off' is in-flight -> skips redundant 'off'
-    ctrl.release();
     const offReq = http.expectOne('api/write');
     expect(offReq.request.body).toMatchObject({
       writes: { Cab: { 'cab.horn': false } },
     });
+    // U2: re-press while OFF is in-flight is also refused
     ctrl.press();
-    ctrl.release();
+    expect(ctrl.state.get().pressed).toBe(false);
     offReq.flush({ run_id: '1', operation: 2 });
     await Promise.resolve();
     await Promise.resolve();
     http.expectNone('api/write');
-    expect(ctrl.state.get()).toMatchObject({ pressed: false, writing: false });
+    expect(ctrl.state.get()).toMatchObject({
+      pressed: false,
+      writing: false,
+      release_unconfirmed: false,
+    });
 
     ctrl.close();
   });
@@ -690,158 +691,66 @@ describe('createMomentary', () => {
     ctrl.close();
   });
 
-  it('sends one compensating off on same-(instance, run_id) reconnect after offline release', async () => {
-    await deliver(hello(1), synced(1));
-    const ctrl = createMomentary(front, 'Cab.cab.horn');
-
-    ctrl.press();
-    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    // Disconnect WS -> release while offline
-    sockets.last().close();
-    expect(front.status.get().link).toBe('offline');
-    ctrl.release();
-    http.expectNone('api/write');
-
-    // Reconnect to exact same (instance: 'x', run_id: '1')
-    await vi.advanceTimersByTimeAsync(2000);
-    sockets.last().open();
-    deliver.reset();
-    await deliver(hello(1), synced(1));
-
-    const compOff = http.expectOne('api/write');
-    expect(compOff.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
-    compOff.flush({ run_id: '1', operation: 2 });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    // Subsequent values update does NOT re-send
-    await deliver(valuesMsg(100, { 'cab.horn': false }));
-    http.expectNone('api/write');
-    ctrl.close();
-  });
-
-  it('arms reconnect compensation when on fails with outcome unknown or off fails with network error', async () => {
+  it('sends zero compensating off on reconnect after offline release or uncertain on/off and reports release_unconfirmed (U2)', async () => {
     const errors: ActionError[] = [];
     await deliver(hello(1), synced(1));
     const ctrl = createMomentary(front, 'Cab.cab.horn', { onError: (e) => errors.push(e) });
 
-    // Case 1: 'on' fails with HTTP 0 (outcome: 'unknown') while offline
+    // 1. Offline release -> release_unconfirmed = true, 0 compensating off on reconnect
     ctrl.press();
-    const onReq = http.expectOne('api/write');
-    sockets.last().close();
-    onReq.fail(HttpError.noAnswer('POST', 'api/write', 5000));
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
     await Promise.resolve();
     await Promise.resolve();
-    expect(errors.at(-1)?.outcome).toBe('unknown');
 
-    // Reconnect same run -> compensating 'off' sent
+    sockets.last().close();
+    expect(front.status.get().link).toBe('offline');
+    ctrl.release();
+    http.expectNone('api/write');
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
     await vi.advanceTimersByTimeAsync(2000);
     sockets.last().open();
     deliver.reset();
     await deliver(hello(1), synced(1));
-    const comp1 = http.expectOne('api/write');
-    expect(comp1.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
-    comp1.flush({ run_id: '1', operation: 2 });
-    await Promise.resolve();
-    await Promise.resolve();
+    http.expectNone('api/write');
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
 
-    // Case 2: 'off' fails with HTTP 0 while WS still online -> no retry loop on values tick,
-    // then sends one compensating 'off' after disconnect + same-run reconnect
+    // Subsequent values update does NOT trigger automatic compensating off
+    await deliver(valuesMsg(100, { 'cab.horn': true }));
+    http.expectNone('api/write');
+
+    // 2. Failed 'off' with network error -> release_unconfirmed = true, 0 retries on values or reconnect
     ctrl.press();
-    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    ctrl.release();
-    http.expectOne('api/write').fail(HttpError.noAnswer('POST', 'api/write', 5000));
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(ctrl.state.get().problem).not.toBeNull();
-
-    // Values tick while still online must NOT loop retries
-    await deliver(valuesMsg(200, { 'cab.horn': true }));
-    http.expectNone('api/write');
-
-    // Disconnect + reconnect same run -> 1 compensating 'off'
-    await reconnect(hello(1), synced(1));
-    const comp2 = http.expectOne('api/write');
-    expect(comp2.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
-    comp2.flush({ run_id: '1', operation: 4 });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(ctrl.state.get().problem).toBeNull();
-
-    ctrl.close();
-  });
-
-  it('never misfires reconnect compensation when releaseOnReconnect is false, across runs/instances, or after re-press', async () => {
-    await deliver(hello(1), synced(1));
-
-    // 1. releaseOnReconnect: false
-    const noComp = createMomentary(front, 'Cab.cab.horn', { releaseOnReconnect: false });
-    noComp.press();
-    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
-    await Promise.resolve();
-    await Promise.resolve();
-    await reconnect(hello(1), synced(1));
-    http.expectNone('api/write');
-    // Also check reconnecting into paused run with releaseOnReconnect: false
-    noComp.press();
     http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
     await Promise.resolve();
     await Promise.resolve();
-    await reconnect(hello(1, pausedState), synced(1));
-    http.expectNone('api/write');
-    noComp.close();
-
-    // Return to running
-    await deliver(hello(1, runningState), synced(1));
-
-    // 2. Different run_id on reconnect -> no misfire
-    const ctrl = createMomentary(front, 'Cab.cab.horn');
-    ctrl.press();
-    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
-    await Promise.resolve();
-    await Promise.resolve();
-    await reconnect(hello(2), synced(2));
-    http.expectNone('api/write');
-
-    // 3. Different instance with same run_id on reconnect -> no misfire
-    ctrl.press();
-    http.expectOne('api/write').flush({ run_id: '2', operation: 4 });
-    await Promise.resolve();
-    await Promise.resolve();
-    await reconnect(hello(2, runningState, { instance: 'server-b' }), synced(2));
-    http.expectNone('api/write');
-
-    // 4. Re-press after failed 'off' cancels pending reconnect compensation
-    ctrl.press();
-    http.expectOne('api/write').flush({ run_id: '2', operation: 5 });
-    await Promise.resolve();
-    await Promise.resolve();
     ctrl.release();
     http.expectOne('api/write').fail(HttpError.noAnswer('POST', 'api/write', 5000));
     await Promise.resolve();
     await Promise.resolve();
-    // User presses again -> must send 'on' (not skipped) and cancel reconnect release
-    ctrl.press();
-    const rePressOn = http.expectOne('api/write');
-    expect(rePressOn.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': true } } });
-    rePressOn.flush({ run_id: '2', operation: 6 });
-    await Promise.resolve();
-    await Promise.resolve();
+    expect(ctrl.state.get()).toMatchObject({ release_unconfirmed: true });
+    expect(ctrl.state.get().problem).not.toBeNull();
+    expect(errors.at(-1)?.outcome).toBe('unknown');
 
-    // Release normally -> clean 'off'
-    ctrl.release();
-    http.expectOne('api/write').flush({ run_id: '2', operation: 7 });
+    await deliver(valuesMsg(200, { 'cab.horn': true }));
+    http.expectNone('api/write');
+    await reconnect(hello(1), synced(1));
+    http.expectNone('api/write');
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
+    // 3. Reconnect to different run clears release_unconfirmed with 0 writes
+    await reconnect(hello(2), synced(2));
+    http.expectNone('api/write');
+    expect(ctrl.state.get().release_unconfirmed).toBe(false);
+
+    // 4. Reconnect to different instance with same run_id sends 0 writes and clears release_unconfirmed
+    ctrl.press();
+    http.expectOne('api/write').flush({ run_id: '2', operation: 3 });
     await Promise.resolve();
     await Promise.resolve();
-    // Disconnect + reconnect now sends nothing
     await reconnect(hello(2, runningState, { instance: 'server-b' }), synced(2));
     http.expectNone('api/write');
+    expect(ctrl.state.get().release_unconfirmed).toBe(false);
 
     ctrl.close();
   });
@@ -999,9 +908,10 @@ describe('createMomentary', () => {
     expect(ctrlA.state.get().writing).toBe(false);
 
     // Subcase B: Run 1 'on' resolves late after Run 2 has already become active
+    const binder = clientVariableBinder(front.low)!;
     let resolveLateOn!: () => void;
-    const origEnqueue = front.low.variables.enqueue.bind(front.low.variables);
-    const enqueueSpy = vi.spyOn(front.low.variables, 'enqueue').mockImplementationOnce(
+    const origEnqueue = binder.enqueueExplicit.bind(binder);
+    const enqueueSpy = vi.spyOn(binder, 'enqueueExplicit').mockImplementationOnce(
       () =>
         new Promise((resolve) => {
           resolveLateOn = () =>
@@ -1062,13 +972,17 @@ describe('createMomentary', () => {
     deliver.reset();
     await deliver(hello(1), synced(1));
 
-    // Zero compensating 'off' writes sent; control stays pressed
-    http.expectNone('api/write');
+    // Early subscriber re-press sends 'on' (zero compensating 'off' writes); control stays pressed
+    const reconnectOn = http.expectOne('api/write');
+    expect(reconnectOn.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': true } } });
+    reconnectOn.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
     expect(ctrl.state.get().pressed).toBe(true);
 
     stopEarly();
     ctrl.close();
-    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
     await Promise.resolve();
   });
 
@@ -1127,6 +1041,170 @@ describe('createMomentary', () => {
 
     stop();
     ctrl.close();
+  });
+
+  describe('PR3a U2 momentary hardening', () => {
+    it('rejects removed releaseOnReconnect option with unknown-field', async () => {
+      await deliver(hello(1), synced(1));
+      expect(() =>
+        createMomentary(front, 'Cab.cab.horn', { releaseOnReconnect: true } as never),
+      ).toThrowError(ActionError);
+      try {
+        createMomentary(front, 'Cab.cab.horn', { releaseOnReconnect: false } as never);
+      } catch (err) {
+        expect(err).toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+      }
+    });
+
+    it('U2: records final release once, refuses re-press while OFF is pending or in flight, and guarantees ON -> OFF ordering', async () => {
+      await deliver(hello(1), synced(1));
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+      // Press -> ON in flight -> release records pendingOff once -> re-press is refused!
+      ctrl.press('p1');
+      const onReq = http.expectOne('api/write');
+      expect(onReq.request.body).toMatchObject({
+        run_id: '1',
+        instance: 'x',
+        writes: { Cab: { 'cab.horn': true } },
+      });
+      ctrl.release('p1');
+      ctrl.press('p2'); // MUST be refused while pendingOff is set!
+      expect(ctrl.state.get().pressed).toBe(false);
+
+      // ON settles -> OFF MUST be sent (never skipped!)
+      onReq.flush({ run_id: '1', operation: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const offReq = http.expectOne('api/write');
+      expect(offReq.request.body).toMatchObject({
+        run_id: '1',
+        instance: 'x',
+        writes: { Cab: { 'cab.horn': false } },
+      });
+
+      // While OFF is in flight -> re-press MUST be refused!
+      ctrl.press('p3');
+      expect(ctrl.state.get().pressed).toBe(false);
+
+      offReq.flush({ run_id: '1', operation: 2 });
+      await Promise.resolve();
+      await Promise.resolve();
+      http.expectNone('api/write');
+      expect(ctrl.state.get()).toMatchObject({
+        pressed: false,
+        writing: false,
+        release_unconfirmed: false,
+      });
+
+      // After OFF is accepted -> re-press is allowed again
+      ctrl.press('p4');
+      const onReq2 = http.expectOne('api/write');
+      expect(onReq2.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': true } } });
+      onReq2.flush({ run_id: '1', operation: 3 });
+      await Promise.resolve();
+      await Promise.resolve();
+      ctrl.close();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 4 });
+    });
+
+    it('U2: abolishes reconnect & post-unknown-ON compensating OFF auto-sends and exposes release_unconfirmed', async () => {
+      await deliver(hello(1), synced(1));
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      expect((ctrl.state.get() as { release_unconfirmed?: boolean }).release_unconfirmed).toBe(
+        false,
+      );
+
+      // 1) Disconnect while held -> release_unconfirmed = true, 0 compensating OFFs on same-run reconnect
+      ctrl.press();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      sockets.last().close();
+      ctrl.release();
+      expect((ctrl.state.get() as { release_unconfirmed?: boolean }).release_unconfirmed).toBe(
+        true,
+      );
+
+      await vi.advanceTimersByTimeAsync(2000);
+      sockets.last().open();
+      deliver.reset();
+      await deliver(hello(1), synced(1));
+      http.expectNone('api/write');
+      expect((ctrl.state.get() as { release_unconfirmed?: boolean }).release_unconfirmed).toBe(
+        true,
+      );
+
+      // Next normal press -> release OFF confirmation clears release_unconfirmed back to false
+      ctrl.press();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+      await Promise.resolve();
+      await Promise.resolve();
+      ctrl.release();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect((ctrl.state.get() as { release_unconfirmed?: boolean }).release_unconfirmed).toBe(
+        false,
+      );
+
+      // 2) ON fails with outcome 'unknown' after release -> 0 compensating OFFs, release_unconfirmed = true
+      ctrl.press();
+      const unkOn = http.expectOne('api/write');
+      ctrl.release();
+      unkOn.fail(HttpError.noAnswer('POST', 'api/write', 5000));
+      await Promise.resolve();
+      await Promise.resolve();
+      http.expectNone('api/write');
+      expect((ctrl.state.get() as { release_unconfirmed?: boolean }).release_unconfirmed).toBe(
+        true,
+      );
+
+      // Run switch clears release_unconfirmed
+      await deliver(hello(2), synced(2));
+      expect((ctrl.state.get() as { release_unconfirmed?: boolean }).release_unconfirmed).toBe(
+        false,
+      );
+      ctrl.close();
+    });
+
+    it('U2: fireKeepaliveOff enforces target match, open+ready link, and compound exclusion', async () => {
+      await deliver(hello(1), synced(1));
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+      // Press and confirm ON
+      ctrl.press();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Offline -> keepalive OFF emits 0 HTTP POSTs
+      sockets.last().close();
+      ctrl.releaseAll({ keepalive: true });
+      http.expectNone('api/write');
+
+      // Reconnect, press again, then compound step active -> keepalive OFF emits 0 HTTP POSTs
+      await vi.advanceTimersByTimeAsync(2000);
+      sockets.last().open();
+      deliver.reset();
+      await deliver(hello(1), synced(1));
+
+      ctrl.press();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const binder = clientVariableBinder(front.low);
+      expect(binder).toBeDefined();
+      const tok = binder!.beginCompoundStep();
+      expect(tok).not.toBeNull();
+      ctrl.releaseAll({ keepalive: true });
+      http.expectNone('api/write');
+      binder!.endCompoundStep(tok!);
+      ctrl.close();
+    });
   });
 });
 
@@ -1395,5 +1473,227 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
 
     unbindB();
     ctrl.close();
+  });
+
+  it('C3A-B3: sets release_unconfirmed with 0 compensating OFFs when ON fails unknown while held and user subsequently releases or disables', async () => {
+    await deliver(hello(1), synced(1));
+
+    // Case 1: release(source) after unknown ON while held
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrl.state.get().pressed).toBe(true);
+
+      ctrl.release('mouse');
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+
+    // Case 2: releaseAll() after unknown ON while held
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl.releaseAll();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+
+    // Case 3: releaseAll({ keepalive: true }) after unknown ON while held sends 0 compensating keepalive OFFs
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl.releaseAll({ keepalive: true });
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+
+    // Case 4: lifecycle disable (offline) while held after unknown ON sets release_unconfirmed with 0 OFFs
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      sockets.last().close(1006, 'drop');
+      await Promise.resolve();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+  });
+
+  it('C3A-R2-6: prevents keepalive OFF after refused ON, preserves unknownOnActive across refused retry press, and handles close() while !canOff', async () => {
+    await deliver(hello(1), synced(1));
+    const binder = clientVariableBinder(front.low)!;
+
+    // 1) Refused ON (409) while held -> releaseAll({ keepalive: true }) & release(source, { keepalive: true }) send 0 OFFs and keep release_unconfirmed: false
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'write-in-progress', message: 'busy' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrl.state.get().pressed).toBe(true);
+      expect(ctrl.state.get().release_unconfirmed).toBe(false);
+
+      ctrl.releaseAll({ keepalive: true });
+      await Promise.resolve();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(false);
+
+      // Same for release('mouse', { keepalive: true }) (and when !canKeepalive due to compound step)
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'write-in-progress', message: 'busy' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+      const tok = binder.beginCompoundStep();
+      expect(tok).not.toBeNull();
+      ctrl.release('mouse', { keepalive: true });
+      binder.endCompoundStep(tok!);
+      http.expectNone('api/write');
+      expect(ctrl.state.get().release_unconfirmed).toBe(false);
+      ctrl.close();
+    }
+
+    // 2) Unknown ON (500) while held -> multi-source press('key') OR repeat press('mouse') refused (409) -> release preserves release_unconfirmed: true (0 OFF)
+    for (const secondSource of ['key', 'mouse'] as const) {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl.press(secondSource);
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'write-in-progress', message: 'busy' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl.release('mouse');
+      if (secondSource !== 'mouse') ctrl.release(secondSource);
+      await Promise.resolve();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().pressed).toBe(false);
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+      ctrl.close();
+    }
+
+    // 3) close() while inFlightTarget === 'on' and !canOff, and close() while heldOnConfirmed && !canOff (before any syncLifecycle ran!)
+    {
+      const ctrl = createMomentary(front, 'Cab.cab.horn');
+      ctrl.press('mouse');
+      const onReq = http.expectOne('api/write');
+
+      // Block writes without firing syncLifecycle first so close() itself sees inFlightTarget === 'on' && !canSendOffNow()
+      const blockSpy = vi.spyOn(binder, 'block').mockReturnValue('step-in-progress');
+      ctrl.close();
+      onReq.flush({ run_id: '1', operation: 10 });
+      await Promise.resolve();
+      await Promise.resolve();
+      blockSpy.mockRestore();
+      http.expectNone('api/write');
+      expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
+      const ctrl2 = createMomentary(front, 'Cab.cab.horn');
+      ctrl2.press('mouse');
+      http.expectOne('api/write').flush({ run_id: '1', operation: 11 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Block writes without firing syncLifecycle first so close() itself sees heldOnConfirmed && !canSendOffNow()
+      const blockSpy2 = vi.spyOn(binder, 'block').mockReturnValue('step-in-progress');
+      ctrl2.close();
+      blockSpy2.mockRestore();
+      http.expectNone('api/write');
+      expect(ctrl2.state.get().release_unconfirmed).toBe(true);
+    }
+
+    // 4) Unknown ON (500) while held -> retry press('key') succeeds (200) -> release sends 1 confirming OFF and clears release_unconfirmed
+    {
+      const ctrl3 = createMomentary(front, 'Cab.cab.horn');
+      ctrl3.press('mouse');
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'internal', message: 'boom' } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl3.press('key');
+      http.expectOne('api/write').flush({ run_id: '1', operation: 12 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      ctrl3.release('mouse');
+      ctrl3.release('key');
+      const offReq = http.expectOne('api/write');
+      expect(offReq.request.body).toMatchObject({ writes: { Cab: { 'cab.horn': false } } });
+      offReq.flush({ run_id: '1', operation: 13 });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrl3.state.get().release_unconfirmed).toBe(false);
+      ctrl3.close();
+    }
   });
 });

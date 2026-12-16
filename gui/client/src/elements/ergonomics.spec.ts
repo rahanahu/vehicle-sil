@@ -161,6 +161,37 @@ describe('<vsil-momentary>', () => {
     });
     expect(allowed.querySelector('button')!.getAttribute('aria-disabled')).toBe('false');
   });
+
+  it('shows data-release-unconfirmed and explicit note when release cannot be confirmed while offline', async () => {
+    const front = setupRunning('bool');
+    const el = await mount('vsil-momentary', front, { variable: 'Engine.e.horn', label: 'Horn' });
+    const btn = el.querySelector('button')!;
+    const noteEl = el.querySelector<HTMLElement>('.vsil-note')!;
+
+    btn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 1 }),
+    );
+    await settle();
+    expect(el.dataset['releaseUnconfirmed']).toBeUndefined();
+
+    // Go offline while pressed -> release cannot be confirmed, zero automatic compensating off on reconnect
+    front.cells.status.patch({ link: 'offline' });
+    await settle();
+    expect(el.dataset['releaseUnconfirmed']).toBe('true');
+    expect(noteEl.hidden).toBe(false);
+    expect(noteEl.textContent).toContain('release was not confirmed');
+
+    const callsBeforeReconnect = front.enqueueBatch.mock.calls.length;
+    front.cells.status.patch({ link: 'online' });
+    await settle();
+    expect(front.enqueueBatch.mock.calls.length).toBe(callsBeforeReconnect);
+    expect(el.dataset['releaseUnconfirmed']).toBe('true');
+
+    // Run end clears release-unconfirmed
+    front.cells.status.patch({ run: 'ended' });
+    await settle();
+    expect(el.dataset['releaseUnconfirmed']).toBeUndefined();
+  });
 });
 
 describe('<vsil-time-controls> deduplication and caution separation', () => {

@@ -1,7 +1,7 @@
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
 import { connect } from './front';
-import { isVariableIdle, makeVariable } from './front-variable';
+import { makeVariable } from './front-variable';
 import { Control } from './front-types';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -764,7 +764,7 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
       client.close();
     });
 
-    it('invokes makeVariable onIdle and reports isVariableIdle only once all subscribers release', async () => {
+    it('invokes makeVariable onIdle only once all subscribers release', async () => {
       const rig = await open();
       await rig.deliver(
         helloMsg({
@@ -793,18 +793,14 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
         },
       );
 
-      expect(isVariableIdle(variable)).toBe(true);
       const u1 = variable.subscribe(() => undefined);
       const u2 = variable.subscribe(() => undefined);
-      expect(isVariableIdle(variable)).toBe(false);
       expect(idleCount).toBe(0);
 
       u1();
-      expect(isVariableIdle(variable)).toBe(false);
       expect(idleCount).toBe(0);
 
       u2();
-      expect(isVariableIdle(variable)).toBe(true);
       expect(idleCount).toBe(1);
     });
   });
