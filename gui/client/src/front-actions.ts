@@ -92,6 +92,7 @@ export interface ActionSources {
 export interface WaitSyncResult {
   readonly pinned: boolean;
   readonly target: RunTarget | null;
+  readonly instance?: string | null;
 }
 
 /** Server maximum `wait_timeout_ms` for `POST /api/time` with `wait: true`. */
@@ -1138,6 +1139,7 @@ export class FrontActions {
       return Promise.resolve({
         pinned: entryTarget !== null || link === 'online' || pin.synced,
         target: entryTarget ?? this.snapshotTarget(),
+        instance: entryTarget?.instance ?? pin.instance,
       });
     }
 
@@ -1182,10 +1184,12 @@ export class FrontActions {
       const finishReady = () => {
         const link = linkOf(this.src.snapshot());
         const currentTarget = this.snapshotTarget();
+        const currentInstance = this.src.low.session.currentInstance();
         const pin = readSessionSyncedPin(this.src.low.session);
         const syncedTarget = pin.target
           ? { instance: pin.target.instance, run_id: pin.target.run_id }
           : null;
+        const syncedInstance = pin.instance;
         const syncedNow = link === 'online' || pin.synced;
         if (
           link !== 'rejected' &&
@@ -1193,7 +1197,8 @@ export class FrontActions {
           ((entryTarget !== null && !sameOptionalRunTarget(entryTarget, currentTarget)) ||
             (entryTarget === null &&
               syncedNow &&
-              !sameOptionalRunTarget(syncedTarget, currentTarget)))
+              (!sameOptionalRunTarget(syncedTarget, currentTarget) ||
+                (syncedInstance !== null && currentInstance !== syncedInstance))))
         ) {
           const err = new ActionError(
             'session-changed',
@@ -1206,6 +1211,7 @@ export class FrontActions {
         resolve({
           pinned: entryTarget !== null || syncedNow,
           target: entryTarget ?? (syncedNow ? syncedTarget : null),
+          instance: entryTarget?.instance ?? (syncedNow ? syncedInstance : null),
         });
       };
       const check = () => {

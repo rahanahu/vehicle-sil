@@ -2,7 +2,12 @@
 // Single-source-of-truth authority: SessionFeed commits transitions atomically (including superseded
 // same-batch sessions); HTTP Ack never overwrites current; bounded O(1) memory retention.
 import type { GuiClient, RunLifecycleGate } from './client';
-import { FrontActions, actionError, validateRunActionOptions } from './front-actions';
+import {
+  FrontActions,
+  type WaitSyncResult,
+  actionError,
+  validateRunActionOptions,
+} from './front-actions';
 import { Snapshot, linkOf, linkProblem, resultFor, sameData, simMsOf } from './front-compose';
 import { bindRangeControl } from './front-range';
 import {
@@ -65,6 +70,7 @@ import {
   type CommittedRunTransition,
   type RunTarget,
   type SessionFeed,
+  sameOptionalRunTarget,
   sameRunTarget,
 } from './session';
 import {
@@ -1723,6 +1729,10 @@ class RunHandleImpl implements RunHandle {
 export class RunHandleRegistry {
   private currentRunTarget: RunTarget | null = null;
   private currentActiveHandle: RunHandleImpl | null = null;
+  private currentStagedOp: {
+    readonly target: RunTarget;
+    readonly operation: FrontQueuedOperation;
+  } | null = null;
   private lastObserved: ObservedRunSnapshot | null = null;
   private pendingStart: PendingStartObservation | null = null;
   private readonly awaitingNewRunValue: Writable<boolean>;
@@ -1773,8 +1783,32 @@ export class RunHandleRegistry {
   dispose(): void {
     this.stopTransition();
     this.currentActiveHandle = null;
+    this.currentStagedOp = null;
     this.currentRunHandles.clear();
     this.setPendingStart(null);
+  }
+
+  private stagedOperationFor(target: RunTarget): FrontQueuedOperation | null {
+    return this.currentStagedOp !== null && sameRunTarget(this.currentStagedOp.target, target)
+      ? this.currentStagedOp.operation
+      : null;
+  }
+
+  private recordStagedOperation(
+    target: RunTarget,
+    operation: FrontQueuedOperation,
+    handle: RunHandleImpl,
+  ): void {
+    handle.setStagedOperation(operation);
+    if (!sameRunTarget(this.deps.low.session.currentTarget(), target)) {
+      return;
+    }
+    this.currentStagedOp = { target: copyTarget(target), operation };
+    this.forEachCurrentHandle((h) => {
+      if (sameRunTarget(h.target, target)) {
+        h.setStagedOperation(operation);
+      }
+    });
   }
 
   private bumpRevisionDeferred(): () => void {
@@ -1863,6 +1897,12 @@ export class RunHandleRegistry {
       });
       this.currentRunHandles.clear();
       this.currentActiveHandle = null;
+      this.currentStagedOp = null;
+    } else if (
+      this.currentStagedOp !== null &&
+      !sameRunTarget(this.currentStagedOp.target, nextTarget)
+    ) {
+      this.currentStagedOp = null;
     }
 
     // 3. Apply final session of this batch.
@@ -1883,8 +1923,9 @@ export class RunHandleRegistry {
         pendingNeedsUpdate = true;
       }
     } else if (transition.instance !== null && transition.session === null) {
-      // Server reported hello(session: null) — clear active handle and non-terminal lastObserved so attach() cannot resurrect.
+      // Server reported hello(session: null) — clear active handle, staged record, and non-terminal lastObserved so attach() cannot resurrect.
       this.currentActiveHandle = null;
+      this.currentStagedOp = null;
       if (this.lastObserved !== null && this.lastObserved.terminalState === null) {
         this.lastObserved = null;
       }
@@ -1940,7 +1981,7 @@ export class RunHandleRegistry {
       terminalResult: null,
       timelineUrl: session.timelineUrl ?? null,
       simMs: simMsOf(session),
-      stagedOperation: null,
+      stagedOperation: this.stagedOperationFor(target),
     });
     this.currentRunTarget = copyTarget(target);
     this.currentActiveHandle = handle;
@@ -1982,7 +2023,7 @@ export class RunHandleRegistry {
         terminalResult: snap?.terminalResult ?? null,
         timelineUrl: snap?.timeline_url ?? null,
         simMs: snap?.sim_ms ?? null,
-        stagedOperation: null,
+        stagedOperation: this.stagedOperationFor(target),
       });
       this.currentRunTarget = copyTarget(target);
       if (isLiveCurrent) {
@@ -2005,7 +2046,7 @@ export class RunHandleRegistry {
         terminalResult: obs.terminalResult,
         timelineUrl: obs.timeline_url,
         simMs: obs.sim_ms,
-        stagedOperation: null,
+        stagedOperation: this.stagedOperationFor(target),
       });
     }
     // Unknown target: permanent read-only handle that NEVER auto-promotes even if a run with the same target appears later.
@@ -2118,9 +2159,14 @@ export class RunHandleRegistry {
       );
     }
 
+    const entryInstance = this.deps.low.session.currentInstance();
+    const entryTarget = this.deps.low.session.currentTarget();
     const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
-    const continueEnsurePaused = (): Promise<RunHandle> => {
-      const linkErr = this.checkOnlineSync('ensurePaused', options.signal, deadline);
+    const continueEnsurePaused = (verifiedPin?: {
+      readonly instance: string;
+      readonly target: RunTarget | null;
+    }): Promise<RunHandle> => {
+      const linkErr = this.checkOnlineSync('ensurePaused', options.signal, deadline, verifiedPin);
       if (linkErr) return Promise.reject(linkErr);
       const s = this.deps.status.get();
       if (s.run === 'stopping') {
@@ -2187,9 +2233,13 @@ export class RunHandleRegistry {
 
     const runPromise =
       linkOf(this.deps.snapshot()) === 'connecting'
-        ? this.ensureOnlineForLifecycle('ensurePaused', options.signal, deadline).then(
-            continueEnsurePaused,
-          )
+        ? this.ensureOnlineForLifecycle(
+            'ensurePaused',
+            options.signal,
+            deadline,
+            entryInstance,
+            entryTarget,
+          ).then((pin) => continueEnsurePaused(pin))
         : continueEnsurePaused();
 
     return runPromise.finally(() => {
@@ -2265,6 +2315,7 @@ export class RunHandleRegistry {
     opLabel: string,
     signal: AbortSignalLike | undefined,
     deadline: number | undefined,
+    verifiedPin?: { readonly instance: string; readonly target: RunTarget | null },
   ): ActionError | null {
     if (this.deps.isClosed()) {
       return new ActionError(
@@ -2283,6 +2334,26 @@ export class RunHandleRegistry {
     }
     const s1 = this.deps.snapshot();
     const link1 = linkOf(s1);
+    if (link1 === 'rejected' || link1 === 'incompatible') {
+      const why = linkProblem(s1);
+      return this.deps.actions.record(new ActionError(link1, why?.message ?? link1, 'refused'));
+    }
+    if (verifiedPin !== undefined) {
+      const curInstance = this.deps.low.session.currentInstance();
+      const curTarget = this.deps.low.session.currentTarget();
+      if (
+        curInstance !== verifiedPin.instance ||
+        !sameOptionalRunTarget(verifiedPin.target, curTarget)
+      ) {
+        return this.deps.actions.record(
+          new ActionError(
+            'session-changed',
+            `the target run changed before ${opLabel} was sent`,
+            'refused',
+          ),
+        );
+      }
+    }
     if (link1 !== 'online') {
       const why = linkProblem(s1);
       return this.deps.actions.record(
@@ -2300,7 +2371,9 @@ export class RunHandleRegistry {
     opLabel: string,
     signal: AbortSignalLike | undefined,
     deadline: number | undefined,
-  ): Promise<void> {
+    entryInstance: string | null,
+    entryTarget: RunTarget | null,
+  ): Promise<{ readonly instance: string; readonly target: RunTarget | null }> {
     if (this.deps.isClosed()) {
       throw new ActionError(
         'closed',
@@ -2317,6 +2390,9 @@ export class RunHandleRegistry {
       const why = linkProblem(s0);
       throw this.deps.actions.record(new ActionError(link0, why?.message ?? link0, 'refused'));
     }
+    const isInitialUnidentified = entryInstance === null && entryTarget === null;
+    const syncEntryTarget = isInitialUnidentified ? null : entryTarget;
+    let pin: WaitSyncResult | null = null;
     if (link0 === 'connecting') {
       const budget = this.remainingMs(deadline);
       if (budget !== undefined && budget <= 0) {
@@ -2324,8 +2400,14 @@ export class RunHandleRegistry {
           new ActionError('timeout', `${opLabel} timed out waiting for initial sync`, 'refused'),
         );
       }
-      // Target-undetermined new start may wait for initial WS sync (entryTarget = null).
-      await this.deps.actions.waitForSync(opLabel, true, undefined, signal, budget, null);
+      pin = await this.deps.actions.waitForSync(
+        opLabel,
+        true,
+        undefined,
+        signal,
+        budget,
+        syncEntryTarget,
+      );
     }
     if (this.deps.isClosed()) {
       throw new ActionError(
@@ -2344,6 +2426,31 @@ export class RunHandleRegistry {
     }
     const s1 = this.deps.snapshot();
     const link1 = linkOf(s1);
+    // Preserve rejected/incompatible precedence over session-changed.
+    if (link1 === 'rejected' || link1 === 'incompatible') {
+      const why = linkProblem(s1);
+      throw this.deps.actions.record(new ActionError(link1, why?.message ?? link1, 'refused'));
+    }
+    const expectedInstance = isInitialUnidentified
+      ? (pin?.instance ?? pin?.target?.instance ?? null)
+      : entryInstance;
+    const expectedTarget = isInitialUnidentified ? (pin?.target ?? null) : entryTarget;
+    const curInstance = this.deps.low.session.currentInstance();
+    const curTarget = this.deps.low.session.currentTarget();
+    const shouldVerifyPin = !isInitialUnidentified || (pin !== null && pin.pinned);
+    if (
+      shouldVerifyPin &&
+      ((expectedInstance !== null && curInstance !== expectedInstance) ||
+        !sameOptionalRunTarget(expectedTarget, curTarget))
+    ) {
+      throw this.deps.actions.record(
+        new ActionError(
+          'session-changed',
+          `the target run changed before ${opLabel} was sent`,
+          'refused',
+        ),
+      );
+    }
     if (link1 !== 'online') {
       const why = linkProblem(s1);
       throw this.deps.actions.record(
@@ -2354,6 +2461,107 @@ export class RunHandleRegistry {
         ),
       );
     }
+    if (curInstance === null) {
+      throw this.deps.actions.record(
+        new ActionError('offline', 'server instance is not synced yet', 'refused'),
+      );
+    }
+    return {
+      instance: curInstance,
+      target: curTarget ? copyTarget(curTarget) : null,
+    };
+  }
+
+  private assertEnsurePausedComplete(
+    T: RunTarget,
+    expectedLinkEpoch: number,
+    opts: {
+      readonly signal: AbortSignalLike | undefined;
+      readonly deadline: number | undefined;
+      readonly sideEffectOccurred: boolean;
+      readonly requireWritable: boolean;
+      readonly stagedSeq?: number;
+    },
+  ): SessionView {
+    const outcomeOnErr: 'refused' | 'unknown' = opts.sideEffectOccurred ? 'unknown' : 'refused';
+    const op = opts.stagedSeq !== undefined ? unknownOperationView(T.run_id, opts.stagedSeq) : null;
+    const failWith = (code: string, message: string, stage = 'complete', record = true) => {
+      const err = new ActionError(
+        code,
+        message,
+        outcomeOnErr,
+        [],
+        makeLifecycleDetail(T, stage, opts.stagedSeq),
+        op,
+      );
+      return record ? this.deps.actions.record(err) : err;
+    };
+
+    if (this.deps.isClosed()) {
+      throw failWith(
+        'closed',
+        'the client was closed before ensurePaused completed',
+        'complete',
+        false,
+      );
+    }
+    if (opts.signal?.aborted) {
+      throw failWith('aborted', 'ensurePaused was aborted before completion', 'complete', false);
+    }
+    if (opts.deadline !== undefined && Date.now() >= opts.deadline) {
+      throw failWith('timeout', 'ensurePaused timed out before completion');
+    }
+    const s = this.deps.status.get();
+    if (s.link === 'rejected' || s.link === 'incompatible') {
+      throw failWith(s.link, s.problem?.message ?? s.link);
+    }
+    if (this.deps.connectionEpoch.get() !== expectedLinkEpoch || s.link !== 'online') {
+      throw failWith(
+        'offline',
+        s.problem?.message ?? 'the connection dropped before ensurePaused completed',
+      );
+    }
+    if (!sameRunTarget(this.deps.low.session.currentTarget(), T)) {
+      throw failWith(
+        'session-changed',
+        'another run replaced the target run before ensurePaused completed',
+      );
+    }
+    if (s.run === 'crashed') {
+      throw failWith(
+        'launcher-crashed',
+        s.result?.message ?? s.problem?.message ?? 'launcher crashed before ensurePaused completed',
+      );
+    }
+    if (s.run === 'ended') {
+      throw failWith(
+        s.result?.ok ? 'ended' : 'run-failed',
+        s.result?.message ?? 'the run ended before ensurePaused completed',
+      );
+    }
+    if (s.run === 'stopping') {
+      throw failWith('stopping', 'the run is stopping before ensurePaused completed');
+    }
+    const curSession = this.deps.low.session.session.get();
+    if (!isRealPausedStopPoint(curSession)) {
+      throw failWith('interrupted', 'the run state changed before ensurePaused completed');
+    }
+    const vars = this.deps.low.variables.state.get();
+    const catalogReady =
+      vars.run_id === T.run_id && (vars.status === 'ready' || vars.status === 'off');
+    if (!catalogReady) {
+      throw failWith(
+        'not-ready',
+        vars.reason ?? 'the variable catalog is no longer ready before ensurePaused completed',
+      );
+    }
+    if (opts.requireWritable) {
+      const blocked = checkSessionWritable(curSession);
+      if (blocked !== null) {
+        throw failWith(blocked.code, blocked.message, 'require-writable');
+      }
+    }
+    return curSession!;
   }
 
   private async joinExistingPaused(
@@ -2451,58 +2659,16 @@ export class RunHandleRegistry {
       allowPrePausedTransition: false,
     });
 
-    // 6. Final check immediately before completion (same T, same L, real stop point, requireWritable).
-    if (this.deps.isClosed()) {
-      throw new ActionError(
-        'closed',
-        'the client was closed before ensurePaused completed',
-        pauseSent ? 'unknown' : 'refused',
-        [],
-        makeLifecycleDetail(T, 'complete'),
-      );
-    }
-    if (signal?.aborted) {
-      throw new ActionError(
-        'aborted',
-        'ensurePaused was aborted before completion',
-        pauseSent ? 'unknown' : 'refused',
-        [],
-        makeLifecycleDetail(T, 'complete'),
-      );
-    }
-    const curSession = this.deps.low.session.session.get();
-    if (
-      !sameRunTarget(this.deps.low.session.currentTarget(), T) ||
-      this.deps.connectionEpoch.get() !== L ||
-      !isRealPausedStopPoint(curSession)
-    ) {
-      throw this.deps.actions.record(
-        new ActionError(
-          'interrupted',
-          'the run state changed before ensurePaused completed',
-          pauseSent ? 'unknown' : 'refused',
-          [],
-          makeLifecycleDetail(T, 'complete'),
-        ),
-      );
-    }
-    if (options.requireWritable === true) {
-      const blocked = checkSessionWritable(curSession);
-      if (blocked !== null) {
-        throw this.deps.actions.record(
-          new ActionError(
-            blocked.code,
-            blocked.message,
-            pauseSent ? 'unknown' : 'refused',
-            [],
-            makeLifecycleDetail(T, 'require-writable'),
-          ),
-        );
-      }
-    }
+    // 6. Final check immediately before completion (same T, same L, real stop point, catalog ready, requireWritable).
+    const curSession = this.assertEnsurePausedComplete(T, L, {
+      signal,
+      deadline,
+      sideEffectOccurred: pauseSent,
+      requireWritable: options.requireWritable === true,
+    });
 
-    const snap = extractSessionSnapshot(T.instance, curSession!);
-    return this.createHandleFromObserved(snap, true, null);
+    const snap = extractSessionSnapshot(T.instance, curSession);
+    return this.createHandleFromObserved(snap, true, this.stagedOperationFor(T));
   }
 
   private executeNewStart(
@@ -2549,10 +2715,29 @@ export class RunHandleRegistry {
     }
 
     // 2. Ensure synced WS registration for if_current (synchronous when already online!).
-    const proceed = () =>
-      this.dispatchAndCompleteNewStart(intent, options, cfg, waitUntil, parsedParams, hasParams);
+    const entryInstance = this.deps.low.session.currentInstance();
+    const entryTarget = this.deps.low.session.currentTarget();
+    const proceed = (verifiedPin?: {
+      readonly instance: string;
+      readonly target: RunTarget | null;
+    }) =>
+      this.dispatchAndCompleteNewStart(
+        intent,
+        options,
+        cfg,
+        waitUntil,
+        parsedParams,
+        hasParams,
+        verifiedPin,
+      );
     if (linkOf(this.deps.snapshot()) === 'connecting') {
-      return this.ensureOnlineForLifecycle('start', signal, cfg.deadline).then(proceed);
+      return this.ensureOnlineForLifecycle(
+        'start',
+        signal,
+        cfg.deadline,
+        entryInstance,
+        entryTarget,
+      ).then((pin) => proceed(pin));
     }
     const onlineErr = this.checkOnlineSync('start', signal, cfg.deadline);
     if (onlineErr) return Promise.reject(onlineErr);
@@ -2570,8 +2755,14 @@ export class RunHandleRegistry {
     waitUntil: 'accepted' | 'ready',
     parsedParams: ReturnType<typeof parseStagedParameters>,
     hasParams: boolean,
+    verifiedPin?: { readonly instance: string; readonly target: RunTarget | null },
   ): Promise<RunHandle> {
     const signal = options.signal;
+
+    if (verifiedPin !== undefined) {
+      const postSyncErr = this.checkOnlineSync('start', signal, cfg.deadline, verifiedPin);
+      if (postSyncErr) throw postSyncErr;
+    }
 
     // 3. Reject immediately during 'stopping' (0-HTTP refused; never wait for stopping to end).
     const statusBefore = this.deps.status.get();
@@ -2750,7 +2941,70 @@ export class RunHandleRegistry {
         peerWrites[entry.ref.name] = entry.value;
       }
 
-      // Final synchronous pre-send guard before staging POST api/write (same T, same L, still holding).
+      // Step-0 dedicated gate reused across pre-send guard, waitQueue preNotifyGate, and pre-transport finalGateError.
+      const refuseStep0Stage = (): ActionError | null => {
+        const linkErr = this.deps.refuseWriteForLink();
+        if (linkErr) return linkErr;
+        if (this.deps.connectionEpoch.get() !== linkEpochAtStart) {
+          return new ActionError(
+            'offline',
+            'the WebSocket connection dropped before Step-0 parameters were sent',
+            'refused',
+          );
+        }
+        if (!sameRunTarget(this.deps.low.session.currentTarget(), ackTarget)) {
+          return new ActionError(
+            'session-changed',
+            'another run replaced the target run before Step-0 parameters were sent',
+            'refused',
+          );
+        }
+        const s = this.deps.status.get();
+        if (s.link === 'rejected' || s.link === 'incompatible') {
+          return new ActionError(s.link, s.problem?.message ?? s.link, 'refused');
+        }
+        if (s.link !== 'online') {
+          return new ActionError(
+            'offline',
+            s.problem?.message ?? 'the connection is not online for Step-0 parameter staging',
+            'refused',
+          );
+        }
+        if (s.run === 'crashed') {
+          return new ActionError(
+            'launcher-crashed',
+            s.result?.message ??
+              s.problem?.message ??
+              'launcher crashed before Step-0 parameters were sent',
+            'refused',
+          );
+        }
+        if (s.run === 'ended') {
+          return new ActionError(
+            s.result?.ok ? 'ended' : 'run-failed',
+            s.result?.message ?? 'the run ended before Step-0 parameters were sent',
+            'refused',
+          );
+        }
+        if (s.run === 'stopping') {
+          return new ActionError(
+            'stopping',
+            'the run is stopping before Step-0 parameters were sent',
+            'refused',
+          );
+        }
+        const curSession = this.deps.low.session.session.get();
+        if (s.run !== 'paused' || !isHolding(curSession)) {
+          return new ActionError(
+            'parameter',
+            'the run left initial holding before Step-0 parameters were sent',
+            'refused',
+          );
+        }
+        return null;
+      };
+
+      // Final synchronous pre-send guard before staging POST api/write (same T, same L, online, paused, still holding).
       if (this.deps.isClosed()) {
         throw new ActionError(
           'closed',
@@ -2769,19 +3023,18 @@ export class RunHandleRegistry {
           makeLifecycleDetail(ackTarget, 'stage'),
         );
       }
-      if (
-        this.deps.connectionEpoch.get() !== linkEpochAtStart ||
-        !sameRunTarget(this.deps.low.session.currentTarget(), ackTarget)
-      ) {
-        throw this.deps.actions.record(
-          new ActionError(
-            this.deps.connectionEpoch.get() !== linkEpochAtStart ? 'offline' : 'session-changed',
-            'run or connection changed before Step-0 parameters were sent',
-            'unknown',
-            [],
-            makeLifecycleDetail(ackTarget, 'stage'),
-          ),
+      const step0Err = refuseStep0Stage();
+      if (step0Err) {
+        const wrapped = new ActionError(
+          step0Err.code,
+          step0Err.message,
+          'unknown',
+          [],
+          makeLifecycleDetail(ackTarget, 'stage'),
         );
+        throw step0Err.code === 'closed' || step0Err.code === 'aborted'
+          ? wrapped
+          : this.deps.actions.record(wrapped);
       }
       const remStage = this.remainingMs(cfg.deadline);
       if (remStage !== undefined && remStage <= 0) {
@@ -2801,7 +3054,7 @@ export class RunHandleRegistry {
         queued = await enqueueFrontVariables(
           this.deps.low,
           grouped,
-          this.deps.refuseWriteForLink,
+          refuseStep0Stage,
           {
             ...(signal !== undefined ? { signal } : {}),
             ...(remStage !== undefined ? { timeoutMs: remStage } : {}),
@@ -2811,19 +3064,20 @@ export class RunHandleRegistry {
         );
       } catch (err) {
         const ae = actionError(err, ackTarget.run_id);
-        throw this.deps.actions.record(
-          new ActionError(
-            ae.code,
-            ae.message,
-            'unknown',
-            ae.findings,
-            makeLifecycleDetail(ackTarget, 'stage', ae.operation?.seq),
-            ae.operation,
-          ),
+        const wrapped = new ActionError(
+          ae.code,
+          ae.message,
+          'unknown',
+          ae.findings,
+          makeLifecycleDetail(ackTarget, 'stage', ae.operation?.seq),
+          ae.operation,
         );
+        throw ae.code === 'closed' || ae.code === 'aborted'
+          ? wrapped
+          : this.deps.actions.record(wrapped);
       }
 
-      handle.setStagedOperation(queued);
+      this.recordStagedOperation(ackTarget, queued, handle);
 
       if (!keepPaused) {
         // Check same (T, L) before resuming — NEVER auto-resume after WS disconnect!
@@ -2919,24 +3173,14 @@ export class RunHandleRegistry {
         allowPrePausedTransition: !hasParams,
         ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
       });
-      if (cfg.requireWritable) {
-        const curSession = this.deps.low.session.session.get();
-        const blocked = checkSessionWritable(curSession);
-        if (blocked !== null) {
-          throw this.deps.actions.record(
-            new ActionError(
-              blocked.code,
-              blocked.message,
-              'unknown',
-              [],
-              makeLifecycleDetail(ackTarget, 'require-writable', handle.staged_operation?.seq),
-              handle.staged_operation
-                ? unknownOperationView(ackTarget.run_id, handle.staged_operation.seq)
-                : null,
-            ),
-          );
-        }
-      }
+      const curSession = this.assertEnsurePausedComplete(ackTarget, linkEpochAtStart, {
+        signal,
+        deadline: cfg.deadline,
+        sideEffectOccurred: true,
+        requireWritable: cfg.requireWritable,
+        ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
+      });
+      handle.absorbSnapshot(extractSessionSnapshot(ackTarget.instance, curSession));
     } else if (waitUntil === 'ready') {
       const remReady = this.remainingMs(cfg.deadline);
       if (remReady !== undefined && remReady <= 0) {

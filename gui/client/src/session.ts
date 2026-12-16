@@ -191,7 +191,11 @@ function sameTimelines(
 
 const sessionSyncedTargets = new WeakMap<
   ClientSession,
-  { readonly read: () => RunTarget | null; readonly hasSynced?: () => boolean }
+  {
+    readonly read: () => RunTarget | null;
+    readonly hasSynced?: () => boolean;
+    readonly readInstance?: () => string | null;
+  }
 >();
 
 /** Registers the internal synced-target reader for a `GuiClient.session` facade. */
@@ -199,8 +203,9 @@ export function registerSessionSyncedTarget(
   facade: ClientSession,
   read: () => RunTarget | null,
   hasSynced?: () => boolean,
+  readInstance?: () => string | null,
 ): void {
-  sessionSyncedTargets.set(facade, { read, hasSynced });
+  sessionSyncedTargets.set(facade, { read, hasSynced, readInstance });
 }
 
 /**
@@ -212,15 +217,17 @@ export function readSessionSyncedTarget(session: ClientSession): RunTarget | nul
   return entry ? entry.read() : session.currentTarget();
 }
 
-/** Returns both whether `synced` has completed on the current link and the observed synced target. */
+/** Returns both whether `synced` has completed on the current link and the observed synced target/instance. */
 export function readSessionSyncedPin(session: ClientSession): {
   readonly synced: boolean;
   readonly target: RunTarget | null;
+  readonly instance: string | null;
 } {
   const entry = sessionSyncedTargets.get(session);
   return {
     synced: entry?.hasSynced ? entry.hasSynced() : session.ready.get(),
     target: entry ? entry.read() : session.currentTarget(),
+    instance: entry?.readInstance ? entry.readInstance() : session.currentInstance(),
   };
 }
 
@@ -234,6 +241,7 @@ export class SessionFeed implements ClientSession {
   private syncedFlag = false;
   private stopTarget: RunTarget | null = null;
   private syncingTarget: RunTarget | null | undefined = undefined;
+  private syncingInstance: string | null | undefined = undefined;
   private runSwitchCounter = 0;
   private readonly current: Writable<SessionView | null>;
   private readonly readyValue: Writable<boolean>;
@@ -381,6 +389,17 @@ export class SessionFeed implements ClientSession {
     return this.currentTarget();
   }
 
+  /**
+   * Server instance observed at the first `synced` message of the batch currently notifying
+   * `ready`, or `currentInstance()` outside that notification window.
+   */
+  syncedInstance(): string | null {
+    if (this.syncingInstance !== undefined) {
+      return this.syncingInstance;
+    }
+    return this.currentInstance();
+  }
+
   hasSynced(): boolean {
     return this.syncingTarget !== undefined || this.syncedFlag;
   }
@@ -525,6 +544,7 @@ export class SessionFeed implements ClientSession {
       events = [];
     };
     let firstSyncedTarget: RunTarget | null | undefined = undefined;
+    let firstSyncedInstance: string | null | undefined = undefined;
     for (let i = 0; i < batch.length; i++) {
       const message = batch[i];
       const rawMessage = raw[i];
@@ -596,6 +616,7 @@ export class SessionFeed implements ClientSession {
             replaying = false;
             if (firstSyncedTarget === undefined) {
               firstSyncedTarget = session && instance ? { instance, run_id: session.id } : null;
+              firstSyncedInstance = instance;
             }
           } else {
             continue;
@@ -808,12 +829,15 @@ export class SessionFeed implements ClientSession {
       // Mark synced and notify ready subscribers only after both session state and raw listeners
       // (VariablesFeed) have applied the batch, so ready=true never observes stale variable state.
       const prevSyncingTarget = this.syncingTarget;
+      const prevSyncingInstance = this.syncingInstance;
       this.syncingTarget = firstSyncedTarget;
+      this.syncingInstance = firstSyncedInstance;
       try {
         const notifySynced = this.setSyncedDeferred(synced);
         notifySynced();
       } finally {
         this.syncingTarget = prevSyncingTarget;
+        this.syncingInstance = prevSyncingInstance;
       }
       return true;
     });

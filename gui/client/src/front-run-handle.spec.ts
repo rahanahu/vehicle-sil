@@ -2383,4 +2383,1181 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       statusSubSpy.mockRestore();
     });
   });
+
+  describe('External review regressions (EXT-1, EXT-2A, EXT-2B, EXT-3)', () => {
+    const openRaw = async (extraOpts: { batchMs?: number } = {}) => {
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      const promise = connect({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        waitForSync: false,
+        http: http.transport,
+        socket: fake.factory,
+        answerTimeoutMs: ANSWER_MS,
+        ...extraOpts,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      http.expectOne('api/app').flush(harness.app());
+      const front = await promise;
+      let streamSeq = 0;
+      let eventSeq = 0;
+      const sendTo = (sock: ReturnType<FakeWebSockets['last']>, messages: unknown[]) => {
+        for (const message of messages) {
+          if (typeof message === 'object' && message !== null && !Array.isArray(message)) {
+            const m = message as Record<string, unknown>;
+            const type = m['type'];
+            const needsSeq =
+              type === 'hello' ||
+              type === 'runtime' ||
+              type === 'allowed' ||
+              type === 'event' ||
+              type === 'synced' ||
+              type === 'session' ||
+              type === 'variables' ||
+              type === 'operation' ||
+              type === 'availability';
+            if (needsSeq) {
+              if (type === 'event' && typeof m['event'] === 'object' && m['event'] !== null) {
+                sock.send({
+                  ...m,
+                  stream_seq: ++streamSeq,
+                  event: { ...(m['event'] as object), seq: ++eventSeq },
+                });
+                continue;
+              }
+              sock.send({ ...m, stream_seq: ++streamSeq });
+              continue;
+            }
+          }
+          sock.send(message);
+        }
+      };
+      const deliver = async (...messages: unknown[]) => {
+        sendTo(fake.last(), messages);
+        await vi.advanceTimersByTimeAsync(extraOpts.batchMs === 0 ? 0 : BATCH_MS);
+      };
+      const socket = fake.last();
+      socket.open();
+      harness.track({
+        front,
+        http,
+        socket,
+        deliver,
+        timeBody: () =>
+          http.expectOne('api/time').request.body as ReturnType<
+            Awaited<ReturnType<typeof open>>['timeBody']
+          >,
+        turn: async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        },
+      });
+      return { front, http, fake, sendTo, deliver };
+    };
+
+    const reconnectSocket = async (fake: FakeWebSockets) => {
+      const prev = fake.last();
+      prev.close(1006, 'drop');
+      await vi.advanceTimersByTimeAsync(1000);
+      const next = fake.last();
+      expect(next).not.toBe(prev);
+      next.open();
+      return next;
+    };
+
+    it('EXT-1: start() and ensurePaused() refuse with session-changed/refused and 0 HTTP across all reconnect target/instance switches, while preserving initial connect, same-T recovery, onExisting, and precedence', async () => {
+      interface ReconnectMismatchCase {
+        name: string;
+        initial: unknown[];
+        reconnect: unknown[];
+        op: 'start' | 'ensurePaused';
+        onExisting?: 'refuse' | 'join-compatible' | 'join-any';
+      }
+
+      const mismatchCases: ReconnectMismatchCase[] = [
+        // 1. A -> B
+        {
+          name: 'A -> B (start)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'rA', last_seq: 1 },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rB'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'rB', last_seq: 1 },
+          ],
+          op: 'start',
+        },
+        {
+          name: 'A -> B (ensurePaused with join-any)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'rA', last_seq: 1 },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rB'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'rB', last_seq: 1 },
+          ],
+          op: 'ensurePaused',
+          onExisting: 'join-any',
+        },
+        // 2. A -> hello(y, null)
+        {
+          name: 'A -> hello(y, null) (start)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'rA', last_seq: 1 },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-y',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          op: 'start',
+        },
+        {
+          name: 'A -> hello(y, null) (ensurePaused)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'rA', last_seq: 1 },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-y',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          op: 'ensurePaused',
+        },
+        // 3. Different instance, same run_id
+        {
+          name: 'different instance same run_id (ensurePaused)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'r1', last_seq: 1 },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-y',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'r1', last_seq: 1 },
+          ],
+          op: 'ensurePaused',
+        },
+        // 4. A -> hello(x, null)
+        {
+          name: 'A -> hello(x, null) (ensurePaused)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'rA', last_seq: 1 },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-x',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          op: 'ensurePaused',
+        },
+        // 7a. Synced-idle reconnect with different instance
+        {
+          name: 'synced-idle reconnect -> different instance (start)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-y',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          op: 'start',
+        },
+        {
+          name: 'synced-idle reconnect -> different instance (ensurePaused)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-y',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          op: 'ensurePaused',
+        },
+        // 7b. Synced-idle reconnect with new run on same instance
+        {
+          name: 'synced-idle reconnect -> new run on same instance (start)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r2'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'r2', last_seq: 1 },
+          ],
+          op: 'start',
+        },
+        {
+          name: 'synced-idle reconnect -> new run on same instance (ensurePaused)',
+          initial: [
+            helloMsg({
+              instance: 'inst-x',
+              session: null,
+              allowed: serverAllowed(1, startOk, notRunning),
+            }),
+            { type: 'synced', run_id: null, last_seq: null },
+          ],
+          reconnect: [
+            helloMsg({
+              instance: 'inst-x',
+              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r2'),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            { type: 'synced', run_id: 'r2', last_seq: 1 },
+          ],
+          op: 'ensurePaused',
+          onExisting: 'join-any',
+        },
+      ];
+
+      for (const tc of mismatchCases) {
+        const ctx = await openRaw();
+        await ctx.deliver(...tc.initial);
+        await reconnectSocket(ctx.fake);
+        expect(ctx.front.status.get().link, tc.name).toBe('connecting');
+
+        const pending = (
+          tc.op === 'start'
+            ? ctx.front.run.start({}, { file: 'sim.yaml' })
+            : ctx.front.run.ensurePaused(
+                {},
+                { file: 'sim.yaml', ...(tc.onExisting ? { onExisting: tc.onExisting } : {}) },
+              )
+        ).catch((e: unknown) => e as ActionError);
+
+        await ctx.deliver(...tc.reconnect);
+        ctx.http.expectNone('api/run');
+        ctx.http.expectNone('api/time');
+        ctx.http.expectNone('api/stop-session');
+        const err = await pending;
+        expect(err, tc.name).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+
+        // Next legitimate operation after refusal succeeds (lifecycle slot released).
+        if (ctx.front.status.get().target === null) {
+          const nextStart = ctx.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
+          const req = ctx.http.expectOne('api/run');
+          const curInst = (tc.reconnect[0] as { instance: string }).instance;
+          req.flush({ ok: true, instance: curInst, run_id: 'r-next' });
+          await ctx.deliver({
+            type: 'session',
+            session: summary({ phase: 'starting', launcher_state: stateEvent(1) }, 'r-next'),
+          });
+          const h = await nextStart;
+          expect(h.target, tc.name).toEqual({ instance: curInst, run_id: 'r-next' });
+        } else {
+          const curTarget = ctx.front.status.get().target!;
+          await ctx.deliver(
+            event(pausedAt(2, 50, 2), curTarget.run_id),
+            varsMsg(curTarget.run_id, 'ready'),
+          );
+          const h = await ctx.front.run.ensurePaused(
+            {},
+            { file: 'sim.yaml', onExisting: 'join-any' },
+          );
+          expect(h.target, tc.name).toEqual(curTarget);
+        }
+        ctx.front.close();
+      }
+
+      // 5. hello(A) received before synced (link === 'connecting'), then session(B) + synced(B) arrives.
+      for (const op of ['start', 'ensurePaused'] as const) {
+        const ctx = await openRaw();
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-x',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+        );
+        expect(ctx.front.status.get().link).toBe('connecting');
+        const pending = (
+          op === 'start'
+            ? ctx.front.run.start({}, { file: 'sim.yaml' })
+            : ctx.front.run.ensurePaused({}, { file: 'sim.yaml', onExisting: 'join-any' })
+        ).catch((e: unknown) => e as ActionError);
+
+        await ctx.deliver(
+          {
+            type: 'session',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rB'),
+          },
+          { type: 'synced', run_id: 'rB', last_seq: 1 },
+        );
+        expect(await pending).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        ctx.http.expectNone('api/run');
+        ctx.http.expectNone('api/time');
+        ctx.front.close();
+      }
+
+      // 6. synced(A) notification callback switches to B -> 0 HTTP session-changed/refused.
+      for (const op of ['start', 'ensurePaused'] as const) {
+        const ctx = await openRaw();
+        let injected = false;
+        const off = ctx.front.status.subscribe((s) => {
+          if (!injected && s.link === 'online' && s.target?.run_id === 'rA') {
+            injected = true;
+            ctx.sendTo(ctx.fake.last(), [
+              {
+                type: 'session',
+                session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rB'),
+              },
+            ]);
+          }
+        });
+        const pending = (
+          op === 'start'
+            ? ctx.front.run.start({}, { file: 'sim.yaml' })
+            : ctx.front.run.ensurePaused({}, { file: 'sim.yaml', onExisting: 'join-any' })
+        ).catch((e: unknown) => e as ActionError);
+
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-x',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', run_id: 'rA', last_seq: 1 },
+        );
+        off();
+        expect(injected).toBe(true);
+        expect(await pending).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        ctx.http.expectNone('api/run');
+        ctx.http.expectNone('api/time');
+        ctx.front.close();
+      }
+
+      // Precedence: rejected takes priority over session-changed during reconnect.
+      {
+        const ctx = await openRaw();
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-x',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', run_id: 'rA', last_seq: 1 },
+        );
+        await reconnectSocket(ctx.fake);
+        const pending = ctx.front.run
+          .ensurePaused({}, { file: 'sim.yaml' })
+          .catch((e: unknown) => e as ActionError);
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-y',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rB'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'error', run_id: null, code: 'unauthorized', message: 'bad token' },
+        );
+        expect(await pending).toMatchObject({ code: 'rejected', outcome: 'refused' });
+        ctx.http.expectNone('api/run');
+        ctx.http.expectNone('api/time');
+        ctx.front.close();
+      }
+
+      // Normal controls: (a) true initial unidentified start/ensurePaused, (b) same-T reconnect recovery & explicit onExisting.
+      {
+        // (a) Initial unidentified -> idle start succeeds.
+        const ctx = await openRaw();
+        const pStart = ctx.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: null,
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+          { type: 'synced', run_id: null, last_seq: null },
+        );
+        const req = ctx.http.expectOne('api/run');
+        expect((req.request.body as Record<string, unknown>)['if_current']).toEqual({
+          instance: 'inst-1',
+          run_id: null,
+        });
+        req.flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await ctx.deliver({
+          type: 'session',
+          session: summary({ phase: 'starting', launcher_state: stateEvent(1) }, 'r1'),
+        });
+        expect((await pStart).target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+
+        // (b) Reconnect back to same T = (inst-1, r1) preserves onExisting contract.
+        await reconnectSocket(ctx.fake);
+        const pRefuse = ctx.front.run
+          .ensurePaused({}, { file: 'sim.yaml', onExisting: 'refuse' })
+          .catch((e: unknown) => e as ActionError);
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: pausedAt(2, 0, 2) }, 'r1'),
+            allowed: serverAllowed(2, alreadyRunning, ok),
+          }),
+          varsMsg('r1', 'ready'),
+          { type: 'synced', run_id: 'r1', last_seq: 2 },
+        );
+        expect(await pRefuse).toMatchObject({ code: 'already-running', outcome: 'refused' });
+        ctx.http.expectNone('api/run');
+        ctx.http.expectNone('api/time');
+
+        // Reconnect again to same T = (inst-1, r1) with join-compatible succeeds.
+        await reconnectSocket(ctx.fake);
+        const pJoin = ctx.front.run.ensurePaused(
+          {},
+          { file: 'sim.yaml', onExisting: 'join-compatible' },
+        );
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: pausedAt(3, 0, 2) }, 'r1'),
+            allowed: serverAllowed(3, alreadyRunning, ok),
+          }),
+          varsMsg('r1', 'ready'),
+          { type: 'synced', run_id: 'r1', last_seq: 3 },
+        );
+        const joined = await pJoin;
+        expect(joined.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+        expect(joined.joined_existing).toBe(true);
+        ctx.front.close();
+      }
+    });
+
+    it('EXT-2A: blocks POST api/write with 0 transport calls when holding is released inside paused status notification or before transport (start & ensurePaused, default batching), and succeeds normally while holding=true', async () => {
+      for (const batchMode of ['default', 'zero'] as const) {
+        for (const mode of ['start', 'ensurePaused'] as const) {
+          const ctx = await openRaw(batchMode === 'zero' ? { batchMs: 0 } : {});
+          await ctx.deliver(
+            helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
+            { type: 'synced', run_id: null, last_seq: null },
+          );
+
+          let injected = false;
+          const off = ctx.front.status.subscribe((s) => {
+            if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+              injected = true;
+              ctx.sendTo(ctx.fake.last(), [
+                event(
+                  stateEvent(
+                    3,
+                    {
+                      phase: 'running',
+                      paused: false,
+                      holding: false,
+                      paused_at_ms: null,
+                      paused_at_ns: null,
+                      time_epoch: 2,
+                    },
+                    { pause: ok, resume: ok },
+                  ),
+                  'r1',
+                ),
+              ]);
+            }
+          });
+
+          const pending = (
+            mode === 'start'
+              ? ctx.front.run.start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } })
+              : ctx.front.run.ensurePaused(
+                  {},
+                  { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
+                )
+          ).catch((e: unknown) => e as ActionError);
+
+          const runReq = ctx.http.expectOne('api/run');
+          runReq.flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+          // Deliver session + ready variables first so waitHoldingForStep0 resolves right on the paused status transition.
+          await ctx.deliver(
+            {
+              type: 'session',
+              session: summary(
+                {
+                  phase: 'starting',
+                  launcher_state: stateEvent(1, {
+                    phase: 'starting',
+                    paused: true,
+                    holding: false,
+                  }),
+                },
+                'r1',
+              ),
+            },
+            varsMsg('r1', 'ready'),
+          );
+          await ctx.deliver(
+            event(
+              stateEvent(2, {
+                phase: 'waiting',
+                paused: true,
+                holding: true,
+                paused_at_ms: 0,
+                paused_at_ns: 0,
+                time_epoch: 1,
+              }),
+              'r1',
+            ),
+          );
+          off();
+
+          ctx.http.expectNone('api/write');
+          ctx.http.expectNone('api/stop-session');
+          ctx.http.expectNone('api/time');
+          const err = await pending;
+          expect(injected, `${batchMode}/${mode}`).toBe(true);
+          expect(err, `${batchMode}/${mode}`).toMatchObject({
+            code: 'parameter',
+            outcome: 'unknown',
+            detail: { instance: 'inst-1', run_id: 'r1', stage: 'stage' },
+          });
+
+          // Next legitimate operation on the running simulation still works.
+          const stopP = ctx.front.run.stop();
+          ctx.http
+            .expectOne('api/stop-session')
+            .flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+          await expect(stopP).resolves.toBeUndefined();
+          ctx.front.close();
+        }
+      }
+
+      // VariableBinder preNotifyGate / finalGateError: holding released while waiting in waitQueue behind an earlier write on the same key -> 0 Step-0 POST api/write!
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+
+        const pending = rig.front.run
+          .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 7 } })
+          .catch((e: unknown) => e as ActionError);
+        rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+
+        // Register r1 in starting/waiting with vars ready BEFORE holding=true so an external write can occupy k_p's waitQueue.
+        await rig.deliver(
+          {
+            type: 'session',
+            session: summary(
+              {
+                phase: 'starting',
+                launcher_state: stateEvent(1, { phase: 'starting', paused: true, holding: false }),
+              },
+              'r1',
+            ),
+          },
+          varsMsg('r1', 'ready'),
+        );
+        // Occupy Engine.k_p sending slot with an in-flight write.
+        const blockerWrite = rig.front
+          .variable('Engine.k_p')
+          .enqueue(1)
+          .catch(() => undefined);
+        const blockerReq = rig.http.expectOne('api/write');
+
+        // Enter holding=true: ensurePaused enters enqueueFrontVariables -> queues behind blockerWrite in waitQueue!
+        await rig.deliver(
+          event(
+            stateEvent(2, {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            }),
+            'r1',
+          ),
+        );
+        rig.http.expectNone('api/write');
+
+        // Release holding BEFORE blockerWrite finishes.
+        await rig.deliver(
+          event(
+            stateEvent(3, {
+              phase: 'running',
+              paused: false,
+              holding: false,
+              paused_at_ms: null,
+              paused_at_ns: null,
+              time_epoch: 2,
+            }),
+            'r1',
+          ),
+        );
+
+        // Complete blockerWrite -> waitQueue dequeues Step-0 admission -> preNotifyGate MUST refuse with 0 extra POST api/write!
+        blockerReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 1 });
+        await blockerWrite;
+        rig.http.expectNone('api/write');
+        rig.http.expectNone('api/stop-session');
+        const err = await pending;
+        expect(err).toMatchObject({
+          code: 'parameter',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'stage' },
+        });
+      }
+
+      // VariableBinder finalGateError: holding released synchronously inside `sending` subscriber notification -> 0 physical POST api/write!
+      {
+        const fake = new FakeWebSockets();
+        const http = new FakeHttp();
+        const low = createClient({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          http: http.transport,
+          socket: fake.factory,
+          answerTimeoutMs: ANSWER_MS,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        const front = createFrontFromClient(low);
+        low.connect();
+        const appP = low.loadApp();
+        http.expectOne('api/app').flush(harness.app());
+        await appP;
+        const sock = fake.last();
+        sock.open();
+        let seq = 0;
+        const sendBatch = async (...msgs: unknown[]) => {
+          for (const msg of msgs) {
+            sock.send({ ...(msg as object), stream_seq: ++seq });
+          }
+          await vi.advanceTimersByTimeAsync(BATCH_MS);
+        };
+        await sendBatch(
+          helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
+          { type: 'synced', run_id: null, last_seq: null },
+        );
+
+        let triggeredOnSending = false;
+        const offVar = front.variable('Engine.k_p').subscribe((v) => {
+          if (!triggeredOnSending && v.write_status.kind === 'sending') {
+            triggeredOnSending = true;
+            sock.send({
+              ...event(
+                stateEvent(3, {
+                  phase: 'running',
+                  paused: false,
+                  holding: false,
+                  paused_at_ms: null,
+                  paused_at_ns: null,
+                  time_epoch: 2,
+                }),
+                'r1',
+              ),
+              stream_seq: ++seq,
+            });
+            // Flush synchronously inside the `sending` notification before physical transport().
+            vi.advanceTimersByTime(BATCH_MS);
+          }
+        });
+
+        const p = front.run
+          .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 9.5 } })
+          .catch((e: unknown) => e as ActionError);
+        http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await sendBatch(
+          {
+            type: 'session',
+            session: summary(
+              {
+                phase: 'waiting',
+                launcher_state: stateEvent(2, {
+                  phase: 'waiting',
+                  paused: true,
+                  holding: true,
+                  paused_at_ms: 0,
+                  paused_at_ns: 0,
+                  time_epoch: 1,
+                }),
+              },
+              'r1',
+            ),
+          },
+          varsMsg('r1', 'ready'),
+        );
+        offVar();
+
+        http.expectNone('api/write');
+        http.expectNone('api/stop-session');
+        const err = await p;
+        expect(triggeredOnSending).toBe(true);
+        expect(err).toMatchObject({
+          code: 'parameter',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'stage' },
+        });
+        front.close();
+      }
+
+      // Normal control: holding stays true -> POST api/write is sent and ensurePaused completes cleanly.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        const p = rig.front.run.ensurePaused(
+          {},
+          { file: 'sim.yaml', parameters: { 'Engine.k_p': 3.5 } },
+        );
+        rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await rig.deliver(
+          {
+            type: 'session',
+            session: summary(
+              {
+                phase: 'waiting',
+                launcher_state: stateEvent(2, {
+                  phase: 'waiting',
+                  paused: true,
+                  holding: true,
+                  paused_at_ms: 0,
+                  paused_at_ns: 0,
+                  time_epoch: 1,
+                }),
+              },
+              'r1',
+            ),
+          },
+          varsMsg('r1', 'ready'),
+        );
+        const wReq = rig.http.expectOne('api/write');
+        expect(wReq.request.body).toMatchObject({ writes: { Engine: { k_p: 3.5 } } });
+        wReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 5 });
+        const handle = await p;
+        expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+        expect(handle.staged_operation?.seq).toBe(5);
+      }
+    });
+
+    it('EXT-2B: new-start ensurePaused (no parameters) rejects on resume, abort, close, or vars ready->failed during paused notification with 0 re-pause and 0 auto-stop, and succeeds on normal control', async () => {
+      const startUntilReadyVars = async (rig: Awaited<ReturnType<typeof open>>) => {
+        rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await rig.deliver(
+          {
+            type: 'session',
+            session: summary(
+              {
+                phase: 'starting',
+                launcher_state: stateEvent(1, { phase: 'starting', paused: true, holding: false }),
+              },
+              'r1',
+            ),
+          },
+          varsMsg('r1', 'ready'),
+        );
+      };
+
+      // 1. Resume during paused notification -> interrupted/unknown, 0 pause, 0 stop.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        let injected = false;
+        const off = rig.front.status.subscribe((s) => {
+          if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+            injected = true;
+            rig.socket.send(
+              event(
+                stateEvent(3, {
+                  phase: 'running',
+                  paused: false,
+                  holding: false,
+                  paused_at_ms: null,
+                  paused_at_ns: null,
+                  time_epoch: 2,
+                }),
+                'r1',
+              ),
+            );
+          }
+        });
+
+        const p = rig.front.run
+          .ensurePaused({}, { file: 'sim.yaml' })
+          .catch((e: unknown) => e as ActionError);
+        await startUntilReadyVars(rig);
+        await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+        off();
+        expect(injected).toBe(true);
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        const res = await p;
+        expect(res).toBeInstanceOf(ActionError);
+        expect(res).toMatchObject({
+          code: 'interrupted',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
+        });
+
+        // Next legitimate ensurePaused cleanly pauses and joins the running simulation.
+        const p2 = rig.front.run.ensurePaused({}, { file: 'sim.yaml' });
+        const pauseReq = rig.http.expectOne('api/time');
+        expect((pauseReq.request.body as Record<string, unknown>)['command']).toBe('pause');
+        pauseReq.flush({
+          run_id: 'r1',
+          command: { command: 'pause' },
+          decision: {
+            accepted: true,
+            command: 'pause',
+            id: 1,
+            seq: 4,
+            reason: null,
+            message: null,
+            time_epoch: 3,
+          },
+        });
+        await rig.deliver(event(pausedAt(5, 50, 3), 'r1'));
+        const h2 = await p2;
+        expect(h2.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+        expect(h2.joined_existing).toBe(true);
+      }
+
+      // 2. Abort during paused notification (AFTER waitPausedAndCatalogReady resolves) -> aborted/unknown at stage 'complete', 0 pause, 0 stop.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        const ac = new AbortController();
+        const p = rig.front.run
+          .ensurePaused({}, { file: 'sim.yaml', signal: ac.signal })
+          .catch((e: unknown) => e as ActionError);
+        await startUntilReadyVars(rig);
+        let injected = false;
+        const off = rig.front.status.subscribe((s) => {
+          if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+            injected = true;
+            ac.abort();
+          }
+        });
+        await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+        off();
+        expect(injected).toBe(true);
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        const res = await p;
+        expect(res).toBeInstanceOf(ActionError);
+        expect(res).toMatchObject({
+          code: 'aborted',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
+        });
+      }
+
+      // 3. Close during paused notification (AFTER waitPausedAndCatalogReady resolves) -> closed/unknown at stage 'complete', 0 pause, 0 stop.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        const p = rig.front.run
+          .ensurePaused({}, { file: 'sim.yaml' })
+          .catch((e: unknown) => e as ActionError);
+        await startUntilReadyVars(rig);
+        let injected = false;
+        const off = rig.front.status.subscribe((s) => {
+          if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+            injected = true;
+            rig.front.close();
+          }
+        });
+        await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+        off();
+        expect(injected).toBe(true);
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        const res = await p;
+        expect(res).toBeInstanceOf(ActionError);
+        expect(res).toMatchObject({
+          code: 'closed',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
+        });
+      }
+
+      // 4. vars: ready -> failed during paused notification -> not-ready/unknown, 0 pause, 0 stop.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        let injected = false;
+        const off = rig.front.status.subscribe((s) => {
+          if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+            injected = true;
+            rig.socket.send({ ...varsMsg('r1', 'failed'), stream_seq: 999 });
+            // Trigger immediate microtask flush alongside variables update.
+            rig.socket.send(event(pausedAt(3, 0, 1, { holding: true }), 'r1'));
+          }
+        });
+        const p = rig.front.run
+          .ensurePaused({}, { file: 'sim.yaml' })
+          .catch((e: unknown) => e as ActionError);
+        await startUntilReadyVars(rig);
+        await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+        off();
+        expect(injected).toBe(true);
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        const res = await p;
+        expect(res).toBeInstanceOf(ActionError);
+        expect(res).toMatchObject({
+          code: 'not-ready',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
+        });
+      }
+
+      // 5. Existing-join path shares assertEnsurePausedComplete: vars ready->failed during paused notification rejects not-ready/refused (0 HTTP).
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary(
+              {
+                phase: 'starting',
+                launcher_state: stateEvent(1, { phase: 'starting', paused: true, holding: false }),
+              },
+              'r1',
+            ),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          varsMsg('r1', 'ready'),
+          { type: 'synced', run_id: 'r1', last_seq: 1 },
+        );
+        let injected = false;
+        const off = rig.front.status.subscribe((s) => {
+          if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+            injected = true;
+            rig.socket.send({ ...varsMsg('r1', 'failed'), stream_seq: 999 });
+            rig.socket.send(event(pausedAt(3, 0, 1, { holding: true }), 'r1'));
+          }
+        });
+        const p = rig.front.run
+          .ensurePaused({}, { file: 'sim.yaml' })
+          .catch((e: unknown) => e as ActionError);
+        await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+        off();
+        expect(injected).toBe(true);
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        const res = await p;
+        expect(res).toBeInstanceOf(ActionError);
+        expect(res).toMatchObject({
+          code: 'not-ready',
+          outcome: 'refused',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
+        });
+      }
+
+      // 6. Normal control: no interference -> returns real paused stop-point RunHandle.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        const p = rig.front.run.ensurePaused({}, { file: 'sim.yaml' });
+        await startUntilReadyVars(rig);
+        await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+        const h = await p;
+        expect(h.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+        expect(h.joined_existing).toBe(false);
+        expect(h.status.get().state).toBe('paused');
+        expect(h.status.get().paused).toBe(true);
+      }
+    });
+
+    it('EXT-3: shares staged_operation across pre-ack current(), post-ack current(), attach(), and join-existing ensurePaused() for the same run, clears on run switch / hello(null) / different instance, and stays O(1) bounded across 1,000 switches', async () => {
+      const rig = await open();
+      await syncIdle(rig, 'inst-1');
+
+      const ensureP = rig.front.run.ensurePaused(
+        {},
+        { file: 'sim.yaml', parameters: { 'Engine.k_p': 4.2 } },
+      );
+      rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+      await rig.deliver(
+        {
+          type: 'session',
+          session: summary(
+            {
+              phase: 'waiting',
+              launcher_state: stateEvent(2, {
+                phase: 'waiting',
+                paused: true,
+                holding: true,
+                paused_at_ms: 0,
+                paused_at_ns: 0,
+                time_epoch: 1,
+              }),
+            },
+            'r1',
+          ),
+        },
+        varsMsg('r1', 'ready'),
+      );
+
+      // Capture pre-ack current() BEFORE POST api/write completes.
+      const preCurrent = rig.front.run.current()!;
+      expect(preCurrent).not.toBeNull();
+      expect(preCurrent.staged_operation).toBeNull();
+      expect(preCurrent.joined_existing).toBe(true);
+
+      const writeReq = rig.http.expectOne('api/write');
+      writeReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 9 });
+
+      const startHandle = await ensureP;
+      expect(startHandle.joined_existing).toBe(false);
+      expect(startHandle.staged_operation?.seq).toBe(9);
+
+      // Pre-ack handle, post-ack current(), attach(target), and joined ensurePaused() all share seq === 9.
+      expect(preCurrent.staged_operation?.seq).toBe(9);
+      const postCurrent = rig.front.run.current()!;
+      expect(postCurrent).toBe(preCurrent);
+      expect(postCurrent.staged_operation?.seq).toBe(9);
+      expect(postCurrent.joined_existing).toBe(true);
+
+      const attachedLive = rig.front.run.attach(startHandle.target);
+      expect(attachedLive.staged_operation?.seq).toBe(9);
+      expect(attachedLive.joined_existing).toBe(true);
+
+      const joined = await rig.front.run.ensurePaused({}, { file: 'sim.yaml' });
+      expect(joined.joined_existing).toBe(true);
+      expect(joined.staged_operation?.seq).toBe(9);
+      expect(joined).not.toBe(startHandle);
+
+      // Unknown target attach always keeps staged_operation === null.
+      expect(
+        rig.front.run.attach({ instance: 'inst-1', run_id: 'unknown-run' }).staged_operation,
+      ).toBeNull();
+
+      // After r1 ends (still currentTarget === r1, current() === null), attach(r1) still observes seq === 9.
+      await rig.deliver(endSessionMsg('r1', true));
+      expect(rig.front.run.current()).toBeNull();
+      expect(rig.front.run.attach(startHandle.target).staged_operation?.seq).toBe(9);
+
+      // Switch to a different run r2 -> staged_operation clears to null for r2 (while r1 handles keep their own seq=9).
+      await rig.deliver(
+        {
+          type: 'session',
+          session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r2'),
+        },
+        varsMsg('r2', 'ready'),
+      );
+      expect(startHandle.staged_operation?.seq).toBe(9);
+      expect(rig.front.run.current()?.staged_operation).toBeNull();
+      expect(
+        rig.front.run.attach({ instance: 'inst-1', run_id: 'r2' }).staged_operation,
+      ).toBeNull();
+      const joinedR2 = await rig.front.run.ensurePaused({}, { file: 'sim.yaml' });
+      expect(joinedR2.staged_operation).toBeNull();
+
+      // Same run_id 'r1' on a different server instance must NEVER inherit inst-1's staged_operation.
+      await rig.deliver(
+        helloMsg({
+          instance: 'inst-2',
+          session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        varsMsg('r1', 'ready'),
+        { type: 'synced', run_id: 'r1', last_seq: 1 },
+      );
+      expect(rig.front.run.current()?.staged_operation).toBeNull();
+      expect(
+        rig.front.run.attach({ instance: 'inst-2', run_id: 'r1' }).staged_operation,
+      ).toBeNull();
+
+      // hello(null) clears staged record.
+      await rig.deliver(
+        helloMsg({
+          instance: 'inst-2',
+          session: null,
+          allowed: serverAllowed(2, startOk, notRunning),
+        }),
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+      expect(rig.front.run.current()).toBeNull();
+
+      // O(1) bounded retention across 1,000 run switches.
+      for (let i = 0; i < 1000; i += 1) {
+        const id = `sw-${i}`;
+        rig.socket.send({
+          type: 'session',
+          stream_seq: 1000 + i,
+          session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, id),
+        });
+      }
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+      expect(rig.front.run.current()?.target).toEqual({ instance: 'inst-2', run_id: 'sw-999' });
+      expect(rig.front.run.current()?.staged_operation).toBeNull();
+      expect(
+        rig.front.run.attach({ instance: 'inst-2', run_id: 'sw-999' }).staged_operation,
+      ).toBeNull();
+    });
+  });
 });

@@ -1387,6 +1387,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     client.session,
     () => session.syncedTarget(),
     () => session.hasSynced(),
+    () => session.syncedInstance(),
   );
   const parts: ClientParts = {
     client,
