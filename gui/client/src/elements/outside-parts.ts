@@ -243,8 +243,9 @@ export class VsilConnectElement extends Part {
     /** The last check asked for: aborted when the intent changes, the choice goes back to none or the part leaves. */
     let asking: AbortController | null = null;
     const stopAsking = () => {
-      asking?.abort();
+      const prev = asking;
       asking = null;
+      prev?.abort();
     };
     const check = () => {
       const intent = intentStore.get();
@@ -301,7 +302,6 @@ export class VsilConnectElement extends Part {
       opened = false;
       relisted = false;
       clearTimeout(timer);
-      stopAsking();
       checks++;
       checked = null;
       select.replaceChildren(new Option(noneText(), 'none'));
@@ -319,6 +319,10 @@ export class VsilConnectElement extends Part {
       } else {
         lastChosen = currentChosen;
       }
+      show();
+      // Abort last so synchronous abort listeners that reenter `setFile()`/`reset()` never have
+      // their new file state overwritten by trailing cleanup lines here.
+      stopAsking();
     };
 
     this.own(
@@ -328,7 +332,6 @@ export class VsilConnectElement extends Part {
         if (nextFile === lastFile) return;
         const prevFile = lastFile;
         resetForFileChange(nextFile, prevFile, (value) => writeWith(value, silentUpdate));
-        show();
       }),
     );
 

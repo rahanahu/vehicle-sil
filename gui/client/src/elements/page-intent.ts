@@ -77,6 +77,7 @@ function createIntentStore(): IntentStore {
   let file: string | null = null;
   let version = 0;
   let fileEpoch = 0;
+  let invalidationSeq = 0;
   const entries = new Set<ListenerEntry>();
   const fileInvalidators = new Set<FileInvalidator>();
 
@@ -85,15 +86,19 @@ function createIntentStore(): IntentStore {
   };
 
   const runFileInvalidators = (
-    expectedEpoch: number,
+    expectedSeq: number,
     apply: (patch: IntentPatch) => void,
   ): boolean => {
+    const guardedApply = (patch: IntentPatch): void => {
+      if (invalidationSeq !== expectedSeq) return;
+      apply(patch);
+    };
     for (const hook of [...fileInvalidators]) {
-      if (fileEpoch !== expectedEpoch) return false;
+      if (invalidationSeq !== expectedSeq) return false;
       if (!fileInvalidators.has(hook)) continue;
-      hook(apply);
+      hook(guardedApply);
     }
-    return fileEpoch === expectedEpoch;
+    return invalidationSeq === expectedSeq;
   };
 
   const notify = (): void => {
@@ -111,10 +116,11 @@ function createIntentStore(): IntentStore {
     getFile: (): string | null => file,
     setFile(nextFile: string | null): void {
       const normalized = normalizeFile(nextFile);
-      const currentEpoch = ++fileEpoch;
+      fileEpoch++;
       if (normalized === file) return;
       file = normalized;
-      if (!runFileInvalidators(currentEpoch, silentUpdate)) return;
+      const currentSeq = ++invalidationSeq;
+      if (!runFileInvalidators(currentSeq, silentUpdate)) return;
       notify();
     },
     subscribe(listener: Listener, options?: SubscribeOptions): () => void {
@@ -153,8 +159,9 @@ function createIntentStore(): IntentStore {
     reset(next: Intent = {}): void {
       intent = sanitize(next);
       file = null;
-      const currentEpoch = ++fileEpoch;
-      if (!runFileInvalidators(currentEpoch, silentUpdate)) return;
+      fileEpoch++;
+      const currentSeq = ++invalidationSeq;
+      if (!runFileInvalidators(currentSeq, silentUpdate)) return;
       notify();
     },
   };
@@ -169,8 +176,8 @@ function createIntentStore(): IntentStore {
     },
     invalidateForEffectiveFileChange(): void {
       let mutated = false;
-      const currentEpoch = fileEpoch;
-      const completed = runFileInvalidators(currentEpoch, (patch) => {
+      const currentSeq = ++invalidationSeq;
+      const completed = runFileInvalidators(currentSeq, (patch) => {
         silentUpdate(patch);
         mutated = true;
       });

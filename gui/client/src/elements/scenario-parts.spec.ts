@@ -1540,12 +1540,13 @@ describe('<vsil-timeline>', () => {
       await settle();
     }
 
-    // 3. Reentrant setFile('c.yaml') triggered synchronously from abort() inside fileInvalidator produces no duplicate notify.
+    // 3. Reentrant setFile('c.yaml') triggered synchronously from abort() inside reset()/setFile() preserves c.yaml's intent and AbortController.
     {
       const front = fakeFront();
-      front.cells.status.patch({ file: 'a.yaml' });
+      front.cells.status.patch({ file: null });
       const seenFiles: (string | null)[] = [];
       let triggeredAbortSwitch = false;
+      let signalC: AbortSignal | undefined;
       front.spies.check.mockImplementation(
         (_intent: unknown, opts?: { file?: string; signal?: AbortSignal }) => {
           if (opts?.file === 'a.yaml') {
@@ -1553,27 +1554,43 @@ describe('<vsil-timeline>', () => {
               if (!triggeredAbortSwitch) {
                 triggeredAbortSwitch = true;
                 session.intent.setFile('c.yaml');
+                session.intent.update({ variant: 'vc' });
               }
             });
             return new Promise(() => undefined);
           }
-          return Promise.resolve({ result: 'usage', findings: [], variants: ['vc'] } as never);
+          if (opts?.file === 'c.yaml') {
+            signalC = opts.signal;
+            return new Promise(() => undefined);
+          }
+          return Promise.resolve({ result: 'usage', findings: [], variants: ['vd'] } as never);
         },
       );
       const session = document.createElement('vsil-session');
       session.client = front;
+      session.intent.setFile('a.yaml');
+      session.intent.update({ variant: 'va' });
       const variant = document.createElement('vsil-variant-select');
       session.append(variant);
       const off = session.intent.subscribe(() => seenFiles.push(session.intent.getFile()));
       document.body.append(session);
       await settle();
 
-      session.intent.setFile('b.yaml');
-      await settle();
+      // reset() aborts a.yaml's check -> abort listener switches to c.yaml with variant='vc'.
+      // Neither 'vc' nor signalC may be wiped by outer reset()'s stale cleanup!
+      session.intent.reset();
       expect(triggeredAbortSwitch).toBe(true);
       expect(session.intent.getFile()).toBe('c.yaml');
-      expect(seenFiles).toEqual(['c.yaml']);
-      expect([...variant.querySelector('select')!.options].map((o) => o.value)).toEqual(['', 'vc']);
+      expect(session.intent.get().variant).toBe('vc');
+      expect(seenFiles).toEqual(['c.yaml', 'c.yaml']);
+      expect(signalC).toBeDefined();
+      expect(signalC!.aborted).toBe(false);
+
+      // Next valid operation: switching c.yaml -> d.yaml MUST still abort signalC.
+      session.intent.setFile('d.yaml');
+      expect(signalC!.aborted).toBe(true);
+      await settle();
+      expect([...variant.querySelector('select')!.options].map((o) => o.value)).toEqual(['', 'vd']);
       off();
       session.remove();
       await settle();

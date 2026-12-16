@@ -170,8 +170,9 @@ export class VsilVariantSelectElement extends Part {
     const effectiveFile = () =>
       (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
     const abort = () => {
-      controller?.abort();
+      const prev = controller;
       controller = null;
+      prev?.abort();
     };
     const resetDom = () => {
       loaded = false;
@@ -192,21 +193,23 @@ export class VsilVariantSelectElement extends Part {
       const prevVariant = lastVariant;
       lastFile = nextFile;
       fetchedFile = undefined;
-      abort();
       resetDom();
       if (!nextFile) {
         lastVariant = '';
         if (intentStore.get().variant) apply({ variant: '' });
-        return;
-      }
-      const switchedFromFile = prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
-      const currentVariant = intentStore.get().variant ?? '';
-      if (switchedFromFile && currentVariant !== '' && currentVariant === prevVariant) {
-        lastVariant = '';
-        apply({ variant: '' });
       } else {
-        lastVariant = currentVariant;
+        const switchedFromFile =
+          prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
+        const currentVariant = intentStore.get().variant ?? '';
+        if (switchedFromFile && currentVariant !== '' && currentVariant === prevVariant) {
+          lastVariant = '';
+          apply({ variant: '' });
+        } else {
+          lastVariant = currentVariant;
+        }
       }
+      // Abort last so synchronous abort listeners reentering `setFile()`/`reset()` are never clobbered.
+      abort();
     };
     this.own(
       registerFileInvalidator(intentStore, (silentUpdate) => {
@@ -330,8 +333,9 @@ export class VsilCaseSelectElement extends Part {
     const effectiveFile = () =>
       (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
     const abort = () => {
-      controller?.abort();
+      const prev = controller;
       controller = null;
+      prev?.abort();
     };
     const resetDom = () => {
       loaded = false;
@@ -352,21 +356,23 @@ export class VsilCaseSelectElement extends Part {
       const prevCase = lastCase;
       lastFile = nextFile;
       key = null;
-      abort();
       resetDom();
       if (!nextFile) {
         lastCase = '';
         if (intentStore.get().case) apply({ case: '' });
-        return;
-      }
-      const switchedFromFile = prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
-      const currentCase = intentStore.get().case ?? '';
-      if (switchedFromFile && currentCase !== '' && currentCase === prevCase) {
-        lastCase = '';
-        apply({ case: '' });
       } else {
-        lastCase = currentCase;
+        const switchedFromFile =
+          prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
+        const currentCase = intentStore.get().case ?? '';
+        if (switchedFromFile && currentCase !== '' && currentCase === prevCase) {
+          lastCase = '';
+          apply({ case: '' });
+        } else {
+          lastCase = currentCase;
+        }
       }
+      // Abort last so synchronous abort listeners reentering `setFile()`/`reset()` are never clobbered.
+      abort();
     };
     this.own(
       registerFileInvalidator(intentStore, (silentUpdate) => {
@@ -569,8 +575,9 @@ export class VsilTimelineElement extends Part {
     let waitingForDefine = false;
 
     const abort = () => {
-      controller?.abort();
+      const prev = controller;
       controller = null;
+      prev?.abort();
     };
 
     const markTimelineState = () => {

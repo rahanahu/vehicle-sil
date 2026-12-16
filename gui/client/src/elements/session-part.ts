@@ -26,6 +26,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #statusStop: (() => void) | null = null;
   #statusGen = 0;
   #frontGen = 0;
+  #clientGen = 0;
   #closeGen = 0;
   readonly #borrowers = new Set<VsilPartElement>();
 
@@ -54,6 +55,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   set client(value: Front | null) {
     const next = value ?? null;
     if (next === this.#injectedClient) return;
+    const clientGen = ++this.#clientGen;
     if (next !== null) {
       this.#closeGen++;
       this.#frontGen++;
@@ -65,9 +67,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       this.#switchActiveFront(next);
       if (oldOwned !== null && oldOwned !== next) oldOwned.close();
     } else if (this.isConnected) {
-      const prevInjected = this.#injectedClient;
       const created = this.#createOwnedFront(true);
-      if (this.#injectedClient !== prevInjected) {
+      if (this.#clientGen !== clientGen) {
         created.close();
         return;
       }
@@ -617,13 +618,11 @@ export class VsilConfigSelectElement extends Part {
     this.upgrade('value');
   }
 
-  override connectedCallback(): void {
-    super.connectedCallback();
-    if (!this.isConnected) return;
+  protected override onScheduleBind(): void {
     const store = this.peekIntentStore();
     this.#connectStore = store;
     this.#connectEpoch = store !== null ? intentFileEpoch(store) : 0;
-    if (this.#pendingValueUpdate !== undefined && this.#pendingTargetStore === null) {
+    if (this.#pendingValueUpdate !== undefined && this.#pendingTargetStore !== store) {
       this.#pendingTargetStore = store;
       this.#pendingTargetEpoch = this.#connectEpoch;
     }
@@ -722,7 +721,10 @@ export class VsilConfigSelectElement extends Part {
     this.#pendingTargetEpoch = 0;
 
     const currentEpochNow = intentFileEpoch(intentStore);
-    const pendingSuperseded = pendingStore === intentStore && pendingSnapEpoch !== currentEpochNow;
+    const pendingSuperseded =
+      rawPending !== undefined &&
+      pendingStore === intentStore &&
+      pendingSnapEpoch !== currentEpochNow;
     let pendingValue = pendingSuperseded ? undefined : rawPending;
     let pendingEpoch =
       pendingValue !== undefined
@@ -749,8 +751,9 @@ export class VsilConfigSelectElement extends Part {
     let availablePaths: readonly string[] = [];
 
     const abort = () => {
-      controller?.abort();
+      const prev = controller;
       controller = null;
+      prev?.abort();
     };
 
     const syncValueAttr = (file: string | null) => {
@@ -840,7 +843,7 @@ export class VsilConfigSelectElement extends Part {
               ? pendingEpoch === currentEpoch
                 ? pendingValue
                 : null
-              : isFirstBindForStore && bindEpoch === currentEpoch
+              : !pendingSuperseded && isFirstBindForStore && bindEpoch === currentEpoch
                 ? this.#authoredValue
                 : null;
           pendingValue = undefined;

@@ -269,9 +269,17 @@ export abstract class VsilPartElement extends HTMLElement {
     if (before !== after && this.isConnected) this.#scheduleBind();
   }
 
+  /** Hook invoked synchronously whenever a connect or rebind is scheduled on a connected element. */
+  protected onScheduleBind(): void {
+    // Subclasses may snapshot target-store state before the microtask `#bind()` runs.
+  }
+
   #scheduleBind(): void {
-    if (this.#bindScheduled || !this.isConnected) return;
+    if (!this.isConnected) return;
+    const alreadyScheduled = this.#bindScheduled;
     this.#bindScheduled = true;
+    this.onScheduleBind();
+    if (alreadyScheduled) return;
     const generation = this.#bindings;
     queueMicrotask(() => {
       if (this.#bindings !== generation) return;

@@ -608,6 +608,51 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
       s.remove();
       await settle();
       expect(closed).toBe(2);
+
+      // 3. set client(null) ABA reentrancy: connecting assigns ext2 -> ext1 while staying connected -> ext1 stays active.
+      const extA = fakeFront();
+      extA.cells.status.patch({ file: 'extA.yaml' });
+      const extB = fakeFront();
+      let abaSession: (HTMLElement & { client: FakeFront | null }) | null = null;
+      vi.stubGlobal(
+        'WebSocket',
+        class {
+          constructor() {
+            opened++;
+            if (abaSession) {
+              const target = abaSession;
+              abaSession = null;
+              target.client = extB;
+              target.client = extA;
+            }
+          }
+          close() {
+            closed++;
+          }
+        },
+      );
+      const sAba = document.createElement('vsil-session');
+      sAba.url = 'http://test.invalid/';
+      sAba.token = 'tok';
+      sAba.client = extA;
+      const abaEvents: (string | null)[] = [];
+      sAba.addEventListener('vsil-status', (e) => abaEvents.push(e.detail.file));
+      document.body.append(sAba);
+      await settle();
+
+      abaSession = sAba as HTMLElement & { client: FakeFront | null };
+      sAba.client = null;
+      await settle();
+
+      expect(sAba.client).toBe(extA);
+      expect(sAba.front).toBe(extA);
+      expect(extA.close).not.toHaveBeenCalled();
+      expect(extB.close).not.toHaveBeenCalled();
+      expect(closed).toBe(opened);
+      extA.cells.status.patch({ file: 'extA-next.yaml' });
+      expect(abaEvents.slice(-2)).toEqual(['extA.yaml', 'extA-next.yaml']);
+      sAba.remove();
+      await settle();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1724,6 +1769,81 @@ describe('<vsil-config-select>', () => {
       expect(startFile()).toBe(fileA);
       session.remove();
       await settle();
+    }
+
+    // 7. Same-turn rebind (cfg.client = front2, session.client = front3, and session1 -> session2 move):
+    // later setFile(A) wins over earlier cfg.value = B / authored value / value = null, and reverse wins.
+    {
+      // 7A: cfg.client = front2; cfg.value = fileB; pageIntent.setFile(fileA);
+      const { session, config } = await mountSession();
+      const front2 = fakeFront();
+      front2.cells.status.patch({ file: fileA });
+      front2.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.client = front2;
+      config.value = fileB;
+      pageIntent.setFile(fileA);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(pageIntent.getFile()).toBe(fileA);
+      session.remove();
+      pageIntent.reset();
+      await settle();
+    }
+    {
+      // 7B: session.client = front3; cfg.value = fileB; session.intent.setFile(fileA);
+      const { session, config } = await mountSession();
+      const front3 = fakeFront();
+      front3.cells.status.patch({ file: fileA });
+      front3.spies.configs.mockResolvedValueOnce(bothConfigs);
+      session.client = front3;
+      config.value = fileB;
+      session.intent.setFile(fileA);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(session.intent.getFile()).toBe(fileA);
+
+      // Reverse order on next rebind: setFile(A) then cfg.value = B -> B wins.
+      const front4 = fakeFront();
+      front4.cells.status.patch({ file: fileA });
+      front4.spies.configs.mockResolvedValueOnce(bothConfigs);
+      session.client = front4;
+      session.intent.setFile(fileA);
+      config.value = fileB;
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileB);
+      expect(session.intent.getFile()).toBe(fileB);
+      session.remove();
+      await settle();
+    }
+    {
+      // 7C: cross-session move before microtask draw(): session1.append(cfg); cfg.value = B|null; session2.append(cfg); session2.intent.setFile(...)
+      for (const mode of ['value=B', 'value=null'] as const) {
+        const front1 = fakeFront();
+        front1.spies.configs.mockResolvedValue(bothConfigs);
+        const front2 = fakeFront();
+        front2.cells.status.patch({ file: fileA });
+        front2.spies.configs.mockResolvedValue(bothConfigs);
+        const s1 = document.createElement('vsil-session');
+        s1.client = front1;
+        const s2 = document.createElement('vsil-session');
+        s2.client = front2;
+        document.body.append(s1, s2);
+        await settle();
+
+        const cfg = document.createElement('vsil-config-select');
+        s1.append(cfg);
+        cfg.value = mode === 'value=B' ? fileB : null;
+        s2.append(cfg);
+        const target = mode === 'value=B' ? fileA : fileB;
+        s2.intent.setFile(target);
+        await settle();
+
+        expect(cfg.querySelector('select')!.value).toBe(target);
+        expect(s2.intent.getFile()).toBe(target);
+        s1.remove();
+        s2.remove();
+        await settle();
+      }
     }
   });
 });
