@@ -131,7 +131,7 @@ describe('<vsil-connect>', () => {
     expect(front.spies.connections).toHaveBeenCalledTimes(1);
     expect(front.spies.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
-      { file: 'simulation.yaml' },
+      { file: 'simulation.yaml', signal: expect.any(AbortSignal) },
     );
     expect(select.hasAttribute('aria-busy')).toBe(false);
     expect(options(select)).toEqual([
@@ -453,21 +453,23 @@ describe('<vsil-connect>', () => {
     expect(part.dataset['error']).toBeUndefined();
   });
 
-  it('takes its network out of the page intent when it leaves or its network changes', async () => {
+  it('preserves connect in pageIntent on DOM disconnect and attribute change (never wipes draft on disconnect) while stopping checks', async () => {
     const front = fakeFront();
     pageIntent.update({ connect: { ETH_A: 'eth0', CAN1: 'can0' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_A' });
     part.setAttribute('network', 'ETH_B');
     await settle();
-    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0' });
+    // Preserved across attribute change and DOM disconnect; only explicit selection or file change clears it.
+    expect(pageIntent.get().connect).toEqual({ ETH_A: 'eth0', CAN1: 'can0' });
     pageIntent.update({ connect: { CAN1: 'can0', ETH_B: 'eth1' } });
     part.remove();
-    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0' });
+    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0', ETH_B: 'eth1' });
     await settleCheck();
     expect(front.spies.check).not.toHaveBeenCalled(); // nothing is checked for a part that has left
+    expect(front.subscriptions()).toBe(0);
   });
 
-  it('lists and checks the file that its file attribute names, and drops its choice when the file changes', async () => {
+  it('lists and checks the file that its file attribute names with AbortSignal, and clears connect when pageIntent changes file', async () => {
     const front = fakeFront();
     front.spies.connections.mockResolvedValue(LIST);
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT', file: 'connect.yaml' });
@@ -476,7 +478,7 @@ describe('<vsil-connect>', () => {
     await settle();
     expect(front.spies.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
-      { file: 'connect.yaml' },
+      { file: 'connect.yaml', signal: expect.any(AbortSignal) },
     );
     select.value = 'eth0';
     select.dispatchEvent(new Event('change'));
@@ -485,7 +487,7 @@ describe('<vsil-connect>', () => {
       { connect: { ETH_EXT: 'eth0' } },
       { file: 'connect.yaml', signal: expect.any(AbortSignal) },
     );
-    part.setAttribute('file', 'other.yaml');
+    pageIntent.setFile('other.yaml');
     await settle();
     expect(pageIntent.get().connect).toBeUndefined();
     part.remove();
@@ -541,7 +543,8 @@ describe('<vsil-connect>', () => {
     const fixedSel = fixedBridge.querySelector('select')!;
     const sibSel = siblingBridge.querySelector('select')!;
 
-    // 1. Deliberate connection on file A is preserved across unrelated intent updates.
+    // 1. Deliberate connection on file A is preserved across unrelated speed preference updates,
+    // and explicit-file `fixedBridge` (`fixed.yaml`) is isolated in its own fixed-file draft (NEVER mixed into connect.yaml).
     front1.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValueOnce(LIST);
     front2.spies.connections.mockResolvedValueOnce(LIST);
     await open(ethSel);
@@ -551,34 +554,44 @@ describe('<vsil-connect>', () => {
     choose(fixedSel, 'eth1');
     choose(sibSel, 'eth0');
 
-    session1.intent.update({ speed: 2 });
-    expect(session1.intent.get().connect).toEqual({ ETH_EXT: 'eth0', CAN_FIXED: 'eth1' });
+    await session1.speedPreference.set(2);
+    expect(session1.draft.get().selection.connect).toEqual({ ETH_EXT: 'eth0' });
+    expect(fixedSel.value).toBe('eth1');
 
+    // Because ETH_EXT is connected under default realtime policy, LaunchDraft omits speed from POST /api/run while preserving preferred speed.
     run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    await settle();
     expect(front1.spies.start).toHaveBeenLastCalledWith(
-      { speed: 2, connect: { ETH_EXT: 'eth0', CAN_FIXED: 'eth1' } },
+      { connect: { ETH_EXT: 'eth0' } },
       { file: 'connect.yaml' },
     );
+    expect(session1.speedPreference.get().preferred).toBe(2);
 
-    // 2. Switching config A -> B synchronously drops ETH_EXT before Start, while keeping explicit-file CAN_FIXED and sibling session2.
+    // 2. Switching config A -> B synchronously drops ETH_EXT before Start, while keeping isolated fixedBridge and sibling session2.
     choose(cfgSel, 'simulation.yaml');
-    expect(session1.intent.get().connect).toEqual({ CAN_FIXED: 'eth1' });
-    expect(session2.intent.get().connect).toEqual({ ETH_EXT: 'eth0' });
+    expect(session1.draft.get().selection.connect).toEqual({});
+    expect(session2.draft.get().selection.connect).toEqual({ ETH_EXT: 'eth0' });
+    expect(fixedSel.value).toBe('eth1');
     expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
     run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
-    expect(front1.spies.start).toHaveBeenLastCalledWith(
-      { speed: 2, connect: { CAN_FIXED: 'eth1' } },
-      { file: 'simulation.yaml' },
-    );
+    await settle();
+    expect(front1.spies.start).toHaveBeenLastCalledWith({ speed: 2 }, { file: 'simulation.yaml' });
 
     // 3. Late connections() response from B must NOT leak into A, and A -> B -> A must not clobber new B request state.
     const lateB = deferred<ConnectEntry[]>();
-    front1.spies.connections.mockReturnValueOnce(lateB.promise);
+    let lateSignal: AbortSignal | undefined;
+    front1.spies.connections.mockImplementationOnce(
+      (_req: unknown, opts?: { file?: string; signal?: AbortSignal }) => {
+        lateSignal = opts?.signal;
+        return lateB.promise;
+      },
+    );
     ethSel.dispatchEvent(new Event('pointerdown'));
     expect(ethSel.getAttribute('aria-busy')).toBe('true');
 
-    // Switch B -> A -> B while lateB is still pending, then open on B again (freshB).
+    // Switch B -> A -> B while lateB is still pending -> lateSignal is aborted immediately.
     choose(cfgSel, 'connect.yaml');
+    expect(lateSignal?.aborted).toBe(true);
     expect(ethSel.hasAttribute('aria-busy')).toBe(false);
     choose(cfgSel, 'simulation.yaml');
 
@@ -609,7 +622,7 @@ describe('<vsil-connect>', () => {
     choose(ethSel, 'ethB0');
     run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
     expect(front1.spies.start).toHaveBeenLastCalledWith(
-      { speed: 2, connect: { CAN_FIXED: 'eth1', ETH_EXT: 'ethB0' } },
+      { connect: { ETH_EXT: 'ethB0' } },
       { file: 'simulation.yaml' },
     );
 
@@ -627,20 +640,17 @@ describe('<vsil-connect>', () => {
     retryList.resolve(LIST);
     await settle();
     await settleCheck();
-    // Only fixedBridge ('fixed.yaml') may re-check the updated intent; bridge ('connect.yaml'/'simulation.yaml') must NOT.
-    const postSwitchFiles = front1.spies.check.mock.calls
-      .slice(callsBeforeSwitch)
-      .map((call) => (call[1] as { file?: string } | undefined)?.file);
-    expect(postSwitchFiles.every((f) => f === 'fixed.yaml')).toBe(true);
+    expect(front1.spies.check.mock.calls.length).toBe(callsBeforeSwitch);
     expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
-    expect(session1.intent.get().connect).toEqual({ CAN_FIXED: 'eth1' });
+    expect(session1.draft.get().selection.connect).toEqual({});
+    expect(fixedSel.value).toBe('eth1');
   });
 
   for (const early of [false, true]) {
     it(
-      'never carries the old bridge into a synchronous Start from an IntentStore observer registered ' +
+      'never carries the old bridge into a synchronous Start from a LaunchDraft observer registered ' +
         (early ? 'before' : 'after') +
-        ' the elements, while keeping explicit-file, other-network, sibling-session, and post-switch selections',
+        ' the elements, while keeping isolated fixed-file, sibling-session, and post-switch selections',
       async () => {
         const example = (name: string) =>
           (buildProtocolExample(name) as { response: Record<string, unknown> }).response;
@@ -677,8 +687,8 @@ describe('<vsil-connect>', () => {
 
           let fired = false;
           const arm = () => {
-            const off = session.intent.subscribe(() => {
-              if (fired || session.intent.getFile() !== fileB) return;
+            const off = session.draft.subscribe((snap) => {
+              if (fired || snap.file !== fileB) return;
               fired = true;
               run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
             });
@@ -698,20 +708,17 @@ describe('<vsil-connect>', () => {
           await settle();
           expect(config.querySelector('select')!.value).toBe(fileA);
 
-          // Select ETH_EXT=fake0 on file A, plus explicit-file CAN_FIXED, unmanaged OTHER_NET, and sibling session.
+          // Select ETH_EXT=fake0 on file A, OTHER_NET=can1 on file A, and sibling session ETH_EXT=sib0.
           const ethSel = bridge.querySelector('select')!;
           ethSel.dispatchEvent(new Event('pointerdown'));
           await settle();
           http.expectOne('api/connections').flush(example('connections'));
           await settle();
           choose(ethSel, 'fake0');
-          session.intent.update({
-            connect: { ...session.intent.get().connect, CAN_FIXED: 'can0', OTHER_NET: 'can1' },
-          });
-          siblingSession.intent.update({ connect: { ETH_EXT: 'sib0' } });
-          expect(session.intent.get().connect).toEqual({
+          session.draft.setConnect('OTHER_NET', 'can1');
+          siblingSession.draft.setConnect('ETH_EXT', 'sib0');
+          expect(session.draft.get().selection.connect).toEqual({
             ETH_EXT: 'fake0',
-            CAN_FIXED: 'can0',
             OTHER_NET: 'can1',
           });
 
@@ -722,21 +729,20 @@ describe('<vsil-connect>', () => {
             file: string;
             connect?: Record<string, string>;
           };
-          expect(session.intent.get().connect).toEqual({ CAN_FIXED: 'can0', OTHER_NET: 'can1' });
-          expect(siblingSession.intent.get().connect).toEqual({ ETH_EXT: 'sib0' });
+          // Switching A -> B atomically clears ALL file-A connect mappings (even OTHER_NET with no mounted element).
+          expect(session.draft.get().selection.connect).toEqual({});
+          expect(siblingSession.draft.get().selection.connect).toEqual({ ETH_EXT: 'sib0' });
           expect(body.file).toBe(fileB);
-          expect(body.connect).toEqual({ CAN_FIXED: 'can0', OTHER_NET: 'can1' });
+          expect(body.connect).toBeUndefined();
           firstReq.flush({ run_id: '1' });
           await settle();
 
           // Explicit selection written AFTER switching back to file A inside an early observer is preserved.
           let armedPostSwitch = false;
-          const offPost = session.intent.subscribe(() => {
-            if (armedPostSwitch || session.intent.getFile() !== fileA) return;
+          const offPost = session.draft.subscribe((snap) => {
+            if (armedPostSwitch || snap.file !== fileA) return;
             armedPostSwitch = true;
-            session.intent.update({
-              connect: { ...session.intent.get().connect, ETH_EXT: 'freshA0' },
-            });
+            session.draft.setConnect('ETH_EXT', 'freshA0');
             run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
           });
           cleanups.push(offPost);
@@ -746,11 +752,7 @@ describe('<vsil-connect>', () => {
             connect?: Record<string, string>;
           };
           expect(secondBody.file).toBe(fileA);
-          expect(secondBody.connect).toEqual({
-            CAN_FIXED: 'can0',
-            OTHER_NET: 'can1',
-            ETH_EXT: 'freshA0',
-          });
+          expect(secondBody.connect).toEqual({ ETH_EXT: 'freshA0' });
         } finally {
           for (const fn of cleanups.splice(0)) fn();
         }

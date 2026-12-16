@@ -1,0 +1,820 @@
+// Comprehensive browser Vitest coverage for PR #809 LaunchDraft & SpeedPreference Web Component migration (D1–D7).
+import { settle } from '../testing/elements-harness';
+import { createLaunchDraft, createSpeedPreference } from '../index';
+import type { ConfigList, ConnectEntry, RunTarget, ScenarioList } from '../index';
+import { fakeFront, ok, refused } from './fake-front';
+import './index';
+import { pageIntent } from './index';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const TARGET_A: RunTarget = { instance: 'inst-1', run_id: 'run-A' };
+
+afterEach(() => {
+  document.body.replaceChildren();
+  pageIntent.reset();
+  vi.restoreAllMocks();
+});
+
+describe('D1: DOM mount order & subscriber registration order', () => {
+  it('enables selector mode synchronously even when <vsil-run-controls> is mounted BEFORE <vsil-config-select>', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'sim-a.yaml' });
+    const pendingConfigs = deferred<ConfigList>();
+    front.spies.configs.mockReturnValueOnce(pendingConfigs.promise);
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const run = document.createElement('vsil-run-controls');
+    const cfg = document.createElement('vsil-config-select');
+    // Intentionally mount run-controls BEFORE config-select.
+    session.append(run, cfg);
+    document.body.append(session);
+    await settle();
+
+    expect(session.draft.get().mode).toBe('selector');
+    expect(session.draft.get().fileStatus).toBe('loading');
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('configs-loading');
+    startBtn.click();
+    expect(front.spies.start).not.toHaveBeenCalled();
+
+    // One step beyond: once configs load, Start succeeds with 1 POST /api/run.
+    pendingConfigs.resolve({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    await settle();
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'sim-a.yaml' });
+  });
+
+  it('commits atomic FILE_SCOPED_FIELDS invalidation before notifying an early draft observer registered before all elements', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'sim-a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    front.spies.scenarios.mockImplementation(async (opts?: { file?: string }) =>
+      opts?.file === 'sim-a.yaml'
+        ? [{ name: 'brake.yaml', path: 'scenarios/brake.yaml', title: null }]
+        : [{ name: 'cruise.yaml', path: 'scenarios/cruise.yaml', title: null }],
+    );
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    const scen = document.createElement('vsil-scenario-select');
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, scen, run);
+
+    let earlyObservedClean = false;
+    const off = session.draft.subscribe((snap) => {
+      if (snap.file === 'sim-b.yaml' && !earlyObservedClean) {
+        earlyObservedClean =
+          snap.selection.variant === null &&
+          snap.selection.scenario === null &&
+          snap.selection.case === null &&
+          Object.keys(snap.selection.connect).length === 0 &&
+          snap.selection.disable.length === 0 &&
+          snap.selection.parameters.length === 0 &&
+          snap.selection.record_can === true;
+        run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+      }
+    });
+
+    document.body.append(session);
+    await settle();
+
+    session.draft.update({
+      variant: 'v1',
+      scenario: 'scenarios/brake.yaml',
+      case: 'nominal',
+      params: { target_kph: 80 },
+      disable: ['Dashboard'],
+      record_can: true,
+    });
+    session.draft.setConnect('CAN1', 'vcan0');
+    session.draft.stageParameters({ 'Engine.gain': 2 });
+
+    const cfgSel = cfg.querySelector('select')!;
+    cfgSel.value = 'sim-b.yaml';
+    cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
+    off();
+
+    expect(earlyObservedClean).toBe(true);
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { record_can: true },
+      { file: 'sim-b.yaml' },
+    );
+  });
+});
+
+describe('D2: detach, move, and unmounted selectors', () => {
+  it('invalidates all FILE_SCOPED_FIELDS even when 0 selector elements are mounted, and preserves connect across <vsil-connect> detach/reattach', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'sim-a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    front.spies.scenarios.mockImplementation(async (opts?: { file?: string }) =>
+      opts?.file === 'sim-a.yaml'
+        ? [{ name: 'brake.yaml', path: 'scenarios/brake.yaml', title: null }]
+        : [{ name: 'cruise.yaml', path: 'scenarios/cruise.yaml', title: null }],
+    );
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    const scen = document.createElement('vsil-scenario-select');
+    const conn = document.createElement('vsil-connect');
+    conn.network = 'CAN1';
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, scen, conn, run);
+    document.body.append(session);
+    await settle();
+
+    session.draft.update({
+      variant: 'v1',
+      scenario: 'scenarios/brake.yaml',
+      case: 'nominal',
+      params: { kph: 60 },
+      after_scenario: 'pause',
+      disable: ['Brake'],
+      manual: ['Engine'],
+      record: ['Engine.rpm'],
+      record_events: true,
+    });
+    session.draft.setConnect('CAN1', 'vcan0');
+    session.draft.stageParameters({ 'Engine.gain': 3 });
+
+    // Detach <vsil-connect> and <vsil-scenario-select> WITHOUT changing file -> connect & scenario MUST survive!
+    conn.remove();
+    scen.remove();
+    await settle();
+    expect(session.draft.get().selection.connect).toEqual({ CAN1: 'vcan0' });
+    expect(session.draft.get().selection.scenario).toBe('scenarios/brake.yaml');
+
+    // Reattach <vsil-connect> -> still displays 'vcan0' on sim-a.yaml.
+    session.append(conn);
+    await settle();
+    expect(conn.querySelector('select')!.value).toBe('vcan0');
+    expect(conn.dataset['chosen']).toBe('vcan0');
+
+    // Now detach BOTH selectors and switch config sim-a.yaml -> sim-b.yaml with 0 selectors mounted.
+    conn.remove();
+    await settle();
+    const cfgSel = cfg.querySelector('select')!;
+    cfgSel.value = 'sim-b.yaml';
+    cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
+
+    const selB = session.draft.get().selection;
+    expect(selB.variant).toBeNull();
+    expect(selB.scenario).toBeNull();
+    expect(selB.case).toBeNull();
+    expect(selB.params).toEqual({});
+    expect(selB.after_scenario).toBe('stop');
+    expect(selB.disable).toEqual([]);
+    expect(selB.manual).toEqual([]);
+    expect(selB.record).toEqual([]);
+    expect(selB.connect).toEqual({});
+    expect(selB.parameters).toEqual([]);
+    expect(selB.record_events).toBe(true); // independent field preserved
+
+    // Remounting <vsil-scenario-select> and <vsil-connect> shows clean sim-b.yaml state.
+    session.append(scen, conn);
+    await settle();
+    expect([...scen.querySelector('select')!.options].map((o) => o.value)).toEqual([
+      '',
+      'scenarios/cruise.yaml',
+    ]);
+    expect(scen.querySelector('select')!.value).toBe('');
+    expect(conn.querySelector('select')!.value).toBe('none');
+
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { record_events: true },
+      { file: 'sim-b.yaml' },
+    );
+
+    // Genuine disconnect disposes owned LaunchDraft & SpeedPreference -> 0 leaked Front subscriptions.
+    session.remove();
+    await settle();
+    expect(front.subscriptions()).toBe(0);
+  });
+});
+
+describe('D3: two <vsil-session> sharing Front, explicit .draft sharing, and child file isolation', () => {
+  it('isolates two <vsil-session> hosts on the same Front by default, and syncs when sharing explicit .draft', async () => {
+    const sharedFront = fakeFront();
+    sharedFront.cells.status.patch({ file: 'sim-a.yaml' });
+    sharedFront.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const s1 = document.createElement('vsil-session');
+    s1.client = sharedFront;
+    const cfg1 = document.createElement('vsil-config-select');
+    const run1 = document.createElement('vsil-run-controls');
+    s1.append(cfg1, run1);
+
+    const s2 = document.createElement('vsil-session');
+    s2.client = sharedFront;
+    const cfg2 = document.createElement('vsil-config-select');
+    const run2 = document.createElement('vsil-run-controls');
+    s2.append(cfg2, run2);
+
+    document.body.append(s1, s2);
+    await settle();
+
+    // Separate owned LaunchDraft & SpeedPreference per <vsil-session> element instance.
+    expect(s1.draft).not.toBe(s2.draft);
+    expect(s1.speedPreference).not.toBe(s2.speedPreference);
+
+    cfg1.querySelector('select')!.value = 'sim-b.yaml';
+    cfg1.querySelector('select')!.dispatchEvent(new Event('change', { bubbles: true }));
+    s1.draft.update({ record_can: true });
+    expect(s1.draft.get().file).toBe('sim-b.yaml');
+    expect(s2.draft.get().file).toBe('sim-a.yaml');
+    expect(s2.draft.get().selection.record_can).toBe(false);
+
+    // Explicit sharing via `.draft` on session2 OR directly on a child element wins over parent lookup.
+    const explicitDraft = createLaunchDraft(sharedFront, {
+      mode: 'selector',
+      initialFilePolicy: 'default',
+    });
+    try {
+      s1.draft = explicitDraft;
+      s2.draft = explicitDraft;
+      await settle();
+
+      cfg1.querySelector('select')!.value = 'sim-b.yaml';
+      cfg1.querySelector('select')!.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(cfg2.querySelector('select')!.value).toBe('sim-b.yaml');
+
+      // Explicit `.draft` on child overrides parent session's draft.
+      const childOnlyDraft = createLaunchDraft(sharedFront, {
+        mode: 'fixed',
+        file: 'child-fixed.yaml',
+      });
+      try {
+        run2.draft = childOnlyDraft;
+        await settle();
+        run2.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+        await settle();
+        expect(sharedFront.spies.start).toHaveBeenLastCalledWith({}, { file: 'child-fixed.yaml' });
+        run2.draft = null;
+      } finally {
+        childOnlyDraft.dispose();
+      }
+
+      // Disconnecting s1 & s2 must NOT dispose externally injected explicitDraft or close sharedFront.
+      s1.remove();
+      s2.remove();
+      await settle();
+      expect(explicitDraft.get().disposed).toBe(false);
+      expect(sharedFront.close).not.toHaveBeenCalled();
+    } finally {
+      explicitDraft.dispose();
+    }
+    expect(sharedFront.subscriptions()).toBe(0);
+  });
+
+  it('isolates child with mismatched file attribute in a ref-counted session-scoped fixed-file LaunchDraft', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'sim-a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [{ path: 'sim-a.yaml', simulation: true }],
+      truncated: false,
+    });
+    front.spies.scenarios.mockImplementation(async (opts?: { file?: string }) =>
+      opts?.file === 'sim-b.yaml'
+        ? [{ name: 'b_scen.yaml', path: 'scenarios/b_scen.yaml', title: null }]
+        : [{ name: 'a_scen.yaml', path: 'scenarios/a_scen.yaml', title: null }],
+    );
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    const scenB = document.createElement('vsil-scenario-select');
+    scenB.file = 'sim-b.yaml';
+    const runB = document.createElement('vsil-run-controls');
+    runB.file = 'sim-b.yaml';
+    session.append(cfg, scenB, runB);
+    document.body.append(session);
+    await settle();
+
+    // Only 1 GET /api/configs (from session's selector draft; fixed-file draft for sim-b.yaml makes 0).
+    expect(front.spies.configs).toHaveBeenCalledTimes(1);
+
+    // Mutate parent session draft (sim-a.yaml): MUST NOT mix into sim-b.yaml children!
+    session.draft.update({ variant: 'var_a', disable: ['ECU_A'], record_can: true });
+    session.draft.setConnect('CAN1', 'vcan0');
+
+    // scenB and runB share the session-scoped fixed-file draft for sim-b.yaml!
+    const selB = scenB.querySelector('select')!;
+    selB.value = 'scenarios/b_scen.yaml';
+    selB.dispatchEvent(new Event('change'));
+
+    runB.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/b_scen.yaml' },
+      { file: 'sim-b.yaml' },
+    );
+
+    // Removing all sim-b.yaml borrowers drops ref-count to 0 and disposes sim-b.yaml's fixed draft.
+    const subsWithB = front.subscriptions();
+    scenB.remove();
+    runB.remove();
+    await settle();
+    expect(front.subscriptions()).toBeLessThan(subsWithB);
+
+    session.remove();
+    await settle();
+    expect(front.subscriptions()).toBe(0);
+  });
+
+  it('persists file-mode="selector" and selectorMode across session.client swaps', async () => {
+    const f1 = fakeFront();
+    f1.spies.configs.mockResolvedValue({
+      files: [{ path: 'f1.yaml', simulation: true }],
+      truncated: false,
+    });
+    const f2 = fakeFront();
+    f2.spies.configs.mockResolvedValue({
+      files: [{ path: 'f2.yaml', simulation: true }],
+      truncated: false,
+    });
+
+    const session = document.createElement('vsil-session');
+    session.setAttribute('file-mode', 'selector');
+    session.client = f1;
+    const run = document.createElement('vsil-run-controls');
+    session.append(run);
+    document.body.append(session);
+    await settle();
+
+    expect(session.draft.get().mode).toBe('selector');
+    expect(session.draft.get().file).toBe('f1.yaml');
+
+    session.client = f2;
+    await settle();
+    expect(f1.subscriptions()).toBe(0);
+    expect(session.draft.get().mode).toBe('selector');
+    expect(session.draft.get().file).toBe('f2.yaml');
+  });
+});
+
+describe('D4: all 7 unconfirmed selector states + fixed-file zero-configs mode', () => {
+  it('refuses Start with 0 POST /api/run and selectedIndex = -1 across all 7 non-confirmed selector states', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'sim-a.yaml' });
+    const pending = deferred<ConfigList>();
+    front.spies.configs.mockReturnValueOnce(pending.promise);
+
+    // Use initialFilePolicy: 'none' explicitly to cover 'unselected' alongside the other 6 states.
+    const draft = createLaunchDraft(front, { mode: 'selector', initialFilePolicy: 'none' });
+    try {
+      const session = document.createElement('vsil-session');
+      session.client = front;
+      session.draft = draft;
+      const cfg = document.createElement('vsil-config-select');
+      const run = document.createElement('vsil-run-controls');
+      session.append(cfg, run);
+      document.body.append(session);
+      await settle();
+
+      const sel = cfg.querySelector('select')!;
+      const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+      const startWhy = document.getElementById(startBtn.getAttribute('aria-describedby')!)!;
+      const expectRefused = (code: string) => {
+        expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+        expect(startBtn.dataset['reason']).toBe(code);
+        expect(startWhy.hidden).toBe(false);
+        expect(startWhy.textContent).not.toBe('');
+        startBtn.click();
+        expect(front.spies.start).not.toHaveBeenCalled();
+      };
+
+      // 1. loading
+      expect(cfg.dataset['fileStatus']).toBe('loading');
+      expectRefused('configs-loading');
+
+      // 2. error
+      pending.reject(new Error('503 server error'));
+      await settle();
+      expect(cfg.dataset['fileStatus']).toBe('error');
+      expectRefused('configs-error');
+
+      // 3. empty
+      front.spies.configs.mockResolvedValueOnce({ files: [], truncated: false });
+      await draft.reloadConfigs();
+      expect(cfg.dataset['fileStatus']).toBe('empty');
+      expect(sel.disabled).toBe(true);
+      expectRefused('no-configs');
+
+      // 4. unselected (loaded non-empty list with exact 2 options, NO placeholder <option>, selectedIndex === -1)
+      front.spies.configs.mockResolvedValueOnce({
+        files: [
+          { path: 'sim-a.yaml', simulation: true },
+          { path: 'sim-b.yaml', simulation: true },
+        ],
+        truncated: false,
+      });
+      await draft.reloadConfigs();
+      expect(cfg.dataset['fileStatus']).toBe('unselected');
+      expect(sel.options).toHaveLength(2);
+      expect(sel.selectedIndex).toBe(-1);
+      expectRefused('file-unselected');
+
+      // 5. cleared
+      draft.setFile('sim-a.yaml');
+      draft.clearFile();
+      expect(cfg.dataset['fileStatus']).toBe('cleared');
+      expect(sel.options).toHaveLength(2);
+      expect(sel.selectedIndex).toBe(-1);
+      expectRefused('file-cleared');
+
+      // 6. out-of-list
+      draft.setFile('ghost.yaml');
+      expect(cfg.dataset['fileStatus']).toBe('out-of-list');
+      expect(sel.options).toHaveLength(2);
+      expect(sel.selectedIndex).toBe(-1);
+      expectRefused('file-not-listed');
+
+      // 7. unconfirmed (truncated list where selected file is absent)
+      front.spies.configs.mockResolvedValueOnce({
+        files: [{ path: 'sim-b.yaml', simulation: true }],
+        truncated: true,
+      });
+      draft.setFile('sim-a.yaml');
+      await draft.reloadConfigs();
+      expect(cfg.dataset['fileStatus']).toBe('unconfirmed');
+      expect(cfg.dataset['truncated']).toBe('true');
+      expect(sel.options).toHaveLength(1);
+      expect(sel.selectedIndex).toBe(-1);
+      expectRefused('file-unconfirmed');
+
+      // Parentless / explicit `.intent` override MUST NOT bypass unconfirmed state.
+      run.intent = { speed: 'max' };
+      expectRefused('file-unconfirmed');
+      run.intent = null;
+
+      // One step beyond: choosing a listed file confirms and lets Start send 1 POST /api/run.
+      sel.value = 'sim-b.yaml';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(cfg.dataset['fileStatus']).toBe('confirmed');
+      expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+      startBtn.click();
+      await settle();
+      expect(front.spies.start).toHaveBeenCalledTimes(1);
+      expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'sim-b.yaml' });
+    } finally {
+      draft.dispose();
+    }
+  });
+
+  it('supports fixed-file <vsil-session file="fixed.yaml"> with 0 GET /api/configs', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: null });
+
+    const session = document.createElement('vsil-session');
+    session.file = 'fixed.yaml';
+    session.client = front;
+    const run = document.createElement('vsil-run-controls');
+    session.append(run);
+    document.body.append(session);
+    await settle();
+
+    expect(front.spies.configs).not.toHaveBeenCalled();
+    expect(session.draft.get().mode).toBe('fixed');
+    expect(session.draft.get().file).toBe('fixed.yaml');
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'fixed.yaml' });
+  });
+});
+
+describe('D5: re-entry, A->B->A, and slow errors', () => {
+  it('ignores out-of-order late A#1/B#1 scenario & connection errors/responses and succeeds on A#2', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const a1Scen = deferred<ScenarioList>();
+    const b1Scen = deferred<ScenarioList>();
+    const a2Scen = deferred<ScenarioList>();
+    let scenCall = 0;
+    front.spies.lowScenarios.mockImplementation(() => {
+      scenCall += 1;
+      if (scenCall === 1) return a1Scen.promise;
+      if (scenCall === 2) return b1Scen.promise;
+      return a2Scen.promise;
+    });
+
+    const a1Conn = deferred<ConnectEntry[]>();
+    front.spies.connections.mockReturnValueOnce(a1Conn.promise);
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    const scen = document.createElement('vsil-scenario-select');
+    const conn = document.createElement('vsil-connect');
+    conn.network = 'ETH_EXT';
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, scen, conn, run);
+    document.body.append(session);
+    await settle();
+
+    // Open connections on A#1 (stays pending), then rapidly switch A -> B -> A.
+    conn.querySelector('select')!.dispatchEvent(new Event('pointerdown'));
+    const cfgSel = cfg.querySelector('select')!;
+    cfgSel.value = 'b.yaml';
+    cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
+    cfgSel.value = 'a.yaml';
+    cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
+
+    // Resolve A#2 cleanly, THEN reject late A#1 and B#1 out of order.
+    a2Scen.resolve({
+      file: 'a.yaml',
+      directory: 'scenarios',
+      found: true,
+      scenarios: [{ name: 'fresh_a.yaml', path: 'scenarios/fresh_a.yaml', title: null }],
+      truncated: false,
+    });
+    await settle();
+
+    a1Scen.reject(new Error('late A1 failure'));
+    b1Scen.resolve({
+      file: 'b.yaml',
+      directory: 'scenarios',
+      found: true,
+      scenarios: [{ name: 'stale_b.yaml', path: 'scenarios/stale_b.yaml', title: null }],
+      truncated: false,
+    });
+    a1Conn.reject(new Error('late A1 conn failure'));
+    await settle();
+
+    // A#2 state is untouched by late errors/responses.
+    const scenSel = scen.querySelector('select')!;
+    expect([...scenSel.options].map((o) => o.value)).toEqual(['', 'scenarios/fresh_a.yaml']);
+    expect(conn.dataset['error']).toBeUndefined();
+
+    // One step beyond: selecting fresh_a.yaml and clicking Start succeeds with 1 POST /api/run.
+    scenSel.value = 'scenarios/fresh_a.yaml';
+    scenSel.dispatchEvent(new Event('change'));
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/fresh_a.yaml' },
+      { file: 'a.yaml' },
+    );
+  });
+});
+
+describe('D6: Free-Run toggle & restore', () => {
+  it('preserves scenario in draft while stripping SCENARIO_SCOPED_FIELDS in Free-Run, allows start_paused & staged parameters, and validates restore on OFF', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'sim-a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    front.spies.scenarios.mockResolvedValue([
+      { name: 'brake.yaml', path: 'scenarios/brake.yaml', title: null },
+    ]);
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    const scen = document.createElement('vsil-scenario-select');
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, scen, run);
+    document.body.append(session);
+    await settle();
+
+    session.draft.update({
+      variant: 'v1',
+      scenario: 'scenarios/brake.yaml',
+      case: 'nominal',
+      params: { target_kph: 80 },
+      after_scenario: 'pause',
+      record_after_fail_ms: 500,
+      start_paused: true,
+    });
+    session.draft.stageParameters({ 'Engine.gain': 2 });
+
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    const freeRunCb = run.querySelector<HTMLInputElement>('input[data-option="free-run"]')!;
+
+    // With scenario active + staged parameters -> refused!
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('staged-parameters-with-scenario');
+
+    // Toggle Free-Run ON: preserves scenario in selection, strips SCENARIO_SCOPED_FIELDS, allows start_paused & parameters!
+    freeRunCb.checked = true;
+    freeRunCb.dispatchEvent(new Event('change'));
+    expect(run.freeRun).toBe(true);
+    expect(session.draft.get().selection.scenario).toBe('scenarios/brake.yaml');
+    expect(session.draft.get().scenario).toBeNull();
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { variant: 'v1', start_paused: true },
+      { file: 'sim-a.yaml', parameters: [{ peer: 'Engine', name: 'gain', value: 2 }] },
+    );
+
+    // Toggle Free-Run OFF: restores scenario; staged parameters again block Start until cleared.
+    freeRunCb.checked = false;
+    freeRunCb.dispatchEvent(new Event('change'));
+    expect(session.draft.get().scenario).toBe('scenarios/brake.yaml');
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('staged-parameters-with-scenario');
+
+    // Clearing staged parameters lets Start succeed with restored scenario (and omits start_paused per mutual exclusion).
+    session.draft.clearStagedParameters();
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      {
+        variant: 'v1',
+        scenario: 'scenarios/brake.yaml',
+        case: 'nominal',
+        params: { target_kph: 80 },
+        after_scenario: 'pause',
+        record_after_fail_ms: 500,
+      },
+      { file: 'sim-a.yaml' },
+    );
+
+    // Free-Run ON -> scenario list drops brake.yaml -> Free-Run OFF -> scenario is out-of-list (never revived as valid).
+    freeRunCb.checked = true;
+    freeRunCb.dispatchEvent(new Event('change'));
+    front.spies.scenarios.mockResolvedValueOnce([]);
+    await session.draft.reloadScenarios();
+    freeRunCb.checked = false;
+    freeRunCb.dispatchEvent(new Event('change'));
+    expect(session.draft.get().scenarioStatus).toBe('out-of-list');
+    expect(startBtn.dataset['reason']).toBe('scenario-not-listed');
+
+    // Free-Run ON -> config switch A -> B -> Free-Run OFF -> old A scenario stays cleared (null).
+    freeRunCb.checked = true;
+    freeRunCb.dispatchEvent(new Event('change'));
+    session.draft.setFile('sim-b.yaml');
+    freeRunCb.checked = false;
+    freeRunCb.dispatchEvent(new Event('change'));
+    expect(session.draft.get().selection.scenario).toBeNull();
+  });
+});
+
+describe('D7: running-edit deferred check & SpeedPreference isolation/locking', () => {
+  it('allows draft edits while running with 0 commands to active run, preserves preferred speed across runs/edits, and shows realTimeLock.reason', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A.run_id,
+      target: TARGET_A,
+      file: 'sim-a.yaml',
+    });
+    front.cells.clock.patch({ speed: 1 });
+    front.cells.controls.patch({
+      start: refused('already-running', 'A run is already going.'),
+      speed: { ...ok(), min: 0.1, max: 100, fastest: true },
+    });
+
+    const speedPref = createSpeedPreference(front);
+    const autoDraft = createLaunchDraft(front, {
+      mode: 'fixed',
+      file: 'sim-a.yaml',
+      checkMode: 'auto',
+      checkDelayMs: 0,
+      deferCheckWhileRunning: true,
+      preferredSpeed: speedPref.preferred,
+    });
+    const unbindIdle = speedPref.bindIdleCheck(autoDraft);
+
+    try {
+      const session = document.createElement('vsil-session');
+      session.client = front;
+      session.draft = autoDraft;
+      session.speedPreference = speedPref;
+      const run = document.createElement('vsil-run-controls');
+      const time = document.createElement('vsil-time-controls');
+      time.speeds = '0.5 1 5 max';
+      session.append(run, time);
+      document.body.append(session);
+      await settle();
+
+      // 1. Editing draft while running sends 0 commands to active run and defers check.
+      const cbCan = run.querySelector<HTMLInputElement>('input[data-option="record-can"]')!;
+      cbCan.checked = true;
+      cbCan.dispatchEvent(new Event('change'));
+      expect(autoDraft.get().check.status).toBe('deferred');
+      expect(autoDraft.get().check.reason?.code).toBe('check-deferred-while-running');
+      expect(front.spies.stop).not.toHaveBeenCalled();
+      expect(front.spies.pause).not.toHaveBeenCalled();
+      expect(front.spies.start).not.toHaveBeenCalled();
+      expect(front.spies.check).not.toHaveBeenCalled();
+
+      // 2. Active speed change calls front.time.setSpeed(..., { target }) and stores preferred = 5.
+      const speedSel = time.querySelector('select')!;
+      speedSel.value = '5';
+      speedSel.dispatchEvent(new Event('change'));
+      await settle();
+      expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
+      expect(speedPref.get().preferred).toBe(5);
+
+      // 3. Another screen's run speed on clock does NOT overwrite operator's preferred speed.
+      front.cells.clock.patch({ speed: 0.5 });
+      expect(speedSel.value).toBe('0.5');
+      expect(speedSel.dataset['preferred']).toBe('5');
+      expect(speedPref.get().preferred).toBe(5);
+
+      // 4. Transition to ended: deferred check runs automatically once (0 auto-start), and preferred speed 5 restores!
+      front.cells.status.patch({ run: 'ended', run_id: null, target: null });
+      front.cells.controls.patch({ start: ok() });
+      await new Promise((r) => setTimeout(r, 20));
+      await settle();
+      expect(front.spies.check).toHaveBeenCalledTimes(1);
+      expect(front.spies.start).not.toHaveBeenCalled();
+      expect(speedSel.value).toBe('5');
+      expect(speedPref.get().preferred).toBe(5);
+
+      // Draft edits & reset NEVER clear preferred speed!
+      autoDraft.update({ record_events: true });
+      autoDraft.reset();
+      expect(speedPref.get().preferred).toBe(5);
+      expect(speedSel.value).toBe('5');
+
+      // 5. Idle real-time lock (outside connection in draft): effective speed displays 1, preferred stays 5, reason is visible!
+      autoDraft.setConnect('ETH_EXT', 'eth0');
+      expect(speedPref.get().preferred).toBe(5);
+      expect(speedPref.get().effective).toBe(1);
+      expect(speedSel.value).toBe('1');
+      expect(speedSel.dataset['preferred']).toBe('5');
+      expect(speedSel.dataset['reason']).toBe('outside-real-time');
+      const speedWhy = document.getElementById(speedSel.getAttribute('aria-describedby')!)!;
+      expect(speedWhy.hidden).toBe(false);
+      expect(speedWhy.textContent).toContain('ETH_EXT');
+
+      // Removing outside connection restores effective speed = 5 and clears lock reason; Start sends { speed: 5 }.
+      autoDraft.setConnect('ETH_EXT', 'none');
+      expect(speedSel.value).toBe('5');
+      expect(speedSel.dataset['reason']).toBeUndefined();
+      expect(speedWhy.hidden).toBe(true);
+      run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+      await settle();
+      expect(front.spies.start).toHaveBeenLastCalledWith({ speed: 5 }, { file: 'sim-a.yaml' });
+      // Preferred speed stays 5 even after Start!
+      expect(speedPref.get().preferred).toBe(5);
+    } finally {
+      unbindIdle();
+      autoDraft.dispose();
+      speedPref.dispose();
+    }
+  });
+});

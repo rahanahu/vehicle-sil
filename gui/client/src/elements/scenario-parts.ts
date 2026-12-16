@@ -1,17 +1,35 @@
 // The parts of the scenario: choose the one of the next run, choose its variant and case, show the result and timeline.
 import { caseOptionsFor, onUiTextChange, uiText, watch } from '../index';
-import type { Front, ScenarioParamValue } from '../index';
-import { invalidateIntentForEffectiveFileChange, registerFileInvalidator } from './page-intent';
-import type { IntentPatch } from './page-intent';
+import type {
+  CheckResult,
+  Front,
+  LaunchDraft,
+  LaunchDraftSnapshot,
+  ScenarioFile,
+  ScenarioParamValue,
+} from '../index';
 import { Part, h, setData } from './part';
 
 function formatParamValue(value: ScenarioParamValue): string {
   return typeof value === 'string' ? value : String(value);
 }
 
-/** `<vsil-scenario-select>`: chooses the scenario of the next run, among the scenarios next to the run's configuration file. */
+/** `<vsil-scenario-select>`: binds to a `LaunchDraft` to choose the scenario of the next run. */
 export class VsilScenarioSelectElement extends Part {
   static override observedAttributes = ['file'];
+
+  #draft: LaunchDraft | null = null;
+
+  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
+  get draft(): LaunchDraft | null {
+    return this.#draft;
+  }
+  set draft(value: LaunchDraft | null) {
+    const next = value ?? null;
+    if (next === this.#draft) return;
+    this.#draft = next;
+    this.requestRebind();
+  }
 
   get file(): string {
     return this.getAttribute('file') ?? '';
@@ -22,126 +40,112 @@ export class VsilScenarioSelectElement extends Part {
 
   constructor() {
     super();
-    this.upgrade('file');
+    this.upgrade('draft', 'file');
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const intentStore = this.intentStore();
+    const { draft } = this.resolveDraft(client, this.#draft, {
+      explicitFile: this.getAttribute('file') || null,
+    });
     const select = h('select', {}, new Option(uiText('no-scenario'), ''));
     root.append(select);
-    select.addEventListener('change', () =>
-      intentStore.update({ scenario: select.value, case: '' }),
-    );
-    let lastFile: string | null | undefined;
-    let fetchedFile: string | null | undefined;
-    let lastScenario = intentStore.get().scenario ?? '';
-    let requestSeq = 0;
-    const effectiveFile = () =>
-      (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
-    const resetDom = () => {
-      select.replaceChildren(new Option(uiText('no-scenario'), ''));
-      select.value = '';
-    };
-    const invalidateForFileChange = (
-      nextFile: string | null,
-      prevFile: string | null | undefined,
-      apply: (patch: IntentPatch) => void,
-    ) => {
-      const prevScenario = lastScenario;
-      lastFile = nextFile;
-      fetchedFile = undefined;
-      requestSeq++;
-      const switchedFromFile = prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
-      resetDom();
-      const currentScenario = intentStore.get().scenario ?? '';
-      if (switchedFromFile && currentScenario !== '' && currentScenario === prevScenario) {
-        lastScenario = '';
-        apply({ scenario: '', case: '' });
-      } else if (nextFile === null && (intentStore.get().scenario || intentStore.get().case)) {
-        lastScenario = '';
-        apply({ scenario: '', case: '' });
+
+    select.addEventListener('change', () => {
+      if (!alive()) return;
+      draft.update({ scenario: select.value || null });
+    });
+
+    let renderedItems: readonly ScenarioFile[] = [];
+    let requestedIdleFile: string | null = null;
+
+    const sameItems = (a: readonly ScenarioFile[], b: readonly ScenarioFile[]): boolean =>
+      a.length === b.length &&
+      a.every((item, i) => item.path === b[i]!.path && item.name === b[i]!.name);
+
+    const render = (snap: LaunchDraftSnapshot) => {
+      if (!alive()) return;
+      setData(this, 'scenarioStatus', snap.scenarioStatus);
+      setData(this, 'freeRun', snap.selection.freeRun ? 'true' : null);
+
+      if (snap.file === null) {
+        requestedIdleFile = null;
+        if (renderedItems.length > 0 || select.options.length !== 1) {
+          renderedItems = [];
+          select.replaceChildren(new Option(uiText('no-scenario'), ''));
+        }
+        select.value = '';
+        return;
+      }
+
+      if (snap.scenarios.status === 'idle' && requestedIdleFile !== snap.file) {
+        requestedIdleFile = snap.file;
+        void draft.reloadScenarios().catch(() => undefined);
+      }
+
+      const items = snap.scenarios.status === 'loaded' ? snap.scenarios.items : [];
+      if (!sameItems(renderedItems, items) || select.options.length !== items.length + 1) {
+        renderedItems = items;
+        select.replaceChildren(new Option(uiText('no-scenario'), ''));
+        for (const scenario of items) {
+          select.add(new Option(scenario.name, scenario.path));
+        }
+      }
+
+      const wanted = snap.selection.scenario;
+      if (wanted === null) {
+        select.value = '';
+      } else if (items.some((item) => item.path === wanted)) {
+        select.value = wanted;
       } else {
-        lastScenario = currentScenario;
+        // Unconfirmed / loading / error / out-of-list: never auto-clear into free-run.
+        select.selectedIndex = -1;
       }
     };
+
+    this.own(draft.subscribe(render, { immediate: true }));
+
+    let prevLink = client.status.get().link;
     this.own(
-      registerFileInvalidator(intentStore, (silentUpdate) => {
-        if (!alive()) return;
-        const nextFile = effectiveFile();
-        if (nextFile === lastFile) return;
-        invalidateForFileChange(nextFile, lastFile, silentUpdate);
+      watch(client.status, (status) => {
+        const cameOnline = prevLink !== 'online' && status.link === 'online';
+        prevLink = status.link;
+        const snap = draft.get();
+        if (cameOnline && snap.file !== null && snap.scenarios.status === 'error') {
+          void draft.reloadScenarios().catch(() => undefined);
+        }
       }),
     );
-    const refresh = () => {
-      if (!alive()) return;
-      const nextFile = effectiveFile();
-      if (nextFile !== lastFile) {
-        if (lastFile !== undefined) {
-          invalidateIntentForEffectiveFileChange(intentStore);
-        } else {
-          invalidateForFileChange(nextFile, lastFile, (patch) => intentStore.update(patch));
-        }
-        if (!alive() || effectiveFile() !== nextFile) return;
-      }
-      if (nextFile === fetchedFile) {
-        const wanted = intentStore.get().scenario ?? '';
-        lastScenario = wanted;
-        select.value = wanted;
-        return;
-      }
-      fetchedFile = nextFile;
-      const asked = nextFile;
-      const seq = ++requestSeq;
-      if (asked === null) {
-        resetDom();
-        if (intentStore.get().scenario || intentStore.get().case) {
-          lastScenario = '';
-          intentStore.update({ scenario: '', case: '' });
-        }
-        return;
-      }
-      lastScenario = intentStore.get().scenario ?? '';
-      client.scenarios({ file: asked }).then(
-        (scenarios) => {
-          if (!alive() || lastFile !== asked || seq !== requestSeq) return;
-          select.replaceChildren(new Option(uiText('no-scenario'), ''));
-          for (const scenario of scenarios) select.add(new Option(scenario.name, scenario.path));
-          const wanted = intentStore.get().scenario ?? '';
-          select.value = wanted;
-          if (select.value !== wanted) {
-            lastScenario = '';
-            intentStore.update({ scenario: '', case: '' });
-          } else {
-            lastScenario = wanted;
-          }
-        },
-        () => {
-          if (!alive() || lastFile !== asked || seq !== requestSeq) return;
-          resetDom();
-          if (intentStore.get().scenario || intentStore.get().case) {
-            lastScenario = '';
-            intentStore.update({ scenario: '', case: '' });
-            if (!alive() || lastFile !== asked || seq !== requestSeq) return;
-          }
-          // Reset `fetchedFile` after clearing so a subsequent status transition can retry without looping immediately.
-          fetchedFile = undefined;
-        },
-      );
-    };
-    this.own(intentStore.subscribe(refresh));
+
     this.own(
       onUiTextChange(() => {
         const first = select.options[0];
         if (first && first.value === '') first.textContent = uiText('no-scenario');
       }),
     );
-    this.own(watch(client.status, refresh));
+
+    this.own(() => {
+      setData(this, 'scenarioStatus', null);
+      setData(this, 'freeRun', null);
+    });
   }
 }
 
-/** `<vsil-variant-select>`: chooses the variant of the configuration file for the next run. */
+/** `<vsil-variant-select>`: binds to a `LaunchDraft` to choose the variant of the confirmed configuration file. */
 export class VsilVariantSelectElement extends Part {
   static override observedAttributes = ['file'];
+
+  #draft: LaunchDraft | null = null;
+
+  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
+  get draft(): LaunchDraft | null {
+    return this.#draft;
+  }
+  set draft(value: LaunchDraft | null) {
+    const next = value ?? null;
+    if (next === this.#draft) return;
+    this.#draft = next;
+    this.requestRebind();
+  }
 
   get file(): string {
     return this.getAttribute('file') ?? '';
@@ -152,141 +156,140 @@ export class VsilVariantSelectElement extends Part {
 
   constructor() {
     super();
-    this.upgrade('file');
+    this.upgrade('draft', 'file');
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const intentStore = this.intentStore();
+    const { draft } = this.resolveDraft(client, this.#draft, {
+      explicitFile: this.getAttribute('file') || null,
+    });
     const select = h('select', { disabled: '' }, new Option(uiText('no-variants'), ''));
     root.append(select);
     setData(this, 'variants', 'none');
-    select.addEventListener('change', () => intentStore.update({ variant: select.value }));
 
-    let lastFile: string | null | undefined;
-    let fetchedFile: string | null | undefined;
-    let lastVariant = intentStore.get().variant ?? '';
-    let loaded = false;
+    select.addEventListener('change', () => {
+      if (!alive()) return;
+      draft.update({ variant: select.value || null });
+    });
+
+    let fetchedFile: string | null = null;
+    let loadedFile: string | null = null;
+    let failedFile: string | null = null;
+    let availableVariants: readonly string[] = [];
+    let fetchSeq = 0;
     let controller: AbortController | null = null;
-    const effectiveFile = () =>
-      (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
+
     const abort = () => {
       const prev = controller;
       controller = null;
       prev?.abort();
     };
+
     const resetDom = () => {
-      loaded = false;
+      loadedFile = null;
+      availableVariants = [];
       select.replaceChildren(new Option(uiText('no-variants'), ''));
       select.disabled = true;
       setData(this, 'variants', 'none');
     };
-    const clear = () => {
-      resetDom();
-      lastVariant = '';
-      if (intentStore.get().variant) intentStore.update({ variant: '' });
-    };
-    const invalidateForFileChange = (
-      nextFile: string | null,
-      prevFile: string | null | undefined,
-      apply: (patch: IntentPatch) => void,
-    ) => {
-      const prevVariant = lastVariant;
-      lastFile = nextFile;
-      fetchedFile = undefined;
-      resetDom();
-      if (!nextFile) {
-        lastVariant = '';
-        if (intentStore.get().variant) apply({ variant: '' });
+
+    const applyVariants = (file: string, variants: readonly string[]) => {
+      if (!alive() || draft.get().file !== file) return;
+      loadedFile = file;
+      availableVariants = variants;
+      if (variants.length === 0) {
+        select.replaceChildren(new Option(uiText('no-variants'), ''));
+        select.disabled = true;
+        setData(this, 'variants', 'none');
+        if (draft.get().selection.variant !== null) {
+          draft.update({ variant: null });
+        }
+        return;
+      }
+      select.replaceChildren(new Option(uiText('choose-variant'), ''));
+      for (const variant of variants) select.add(new Option(variant, variant));
+      select.disabled = false;
+      setData(this, 'variants', 'available');
+      const wanted = draft.get().selection.variant ?? '';
+      if (wanted === '' || variants.includes(wanted)) {
+        select.value = wanted;
       } else {
-        const switchedFromFile =
-          prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
-        const currentVariant = intentStore.get().variant ?? '';
-        if (switchedFromFile && currentVariant !== '' && currentVariant === prevVariant) {
-          lastVariant = '';
-          apply({ variant: '' });
-        } else {
-          lastVariant = currentVariant;
-        }
+        select.value = '';
+        draft.update({ variant: null });
       }
-      // Abort last so synchronous abort listeners reentering `setFile()`/`reset()` are never clobbered.
-      abort();
     };
-    this.own(
-      registerFileInvalidator(intentStore, (silentUpdate) => {
-        if (!alive()) return;
-        const nextFile = effectiveFile();
-        if (nextFile === lastFile) return;
-        invalidateForFileChange(nextFile, lastFile, silentUpdate);
-      }),
-    );
-    const refresh = () => {
+
+    const syncFromDraft = (snap: LaunchDraftSnapshot) => {
       if (!alive()) return;
-      const file = effectiveFile();
-      if (file !== lastFile) {
-        if (lastFile !== undefined) {
-          invalidateIntentForEffectiveFileChange(intentStore);
-        } else {
-          invalidateForFileChange(file, lastFile, (patch) => intentStore.update(patch));
-        }
-        if (!alive() || lastFile !== file) return;
+      const file = snap.file;
+      if (file === null) {
+        fetchedFile = null;
+        failedFile = null;
+        fetchSeq++;
+        abort();
+        resetDom();
+        return;
       }
+
       if (file === fetchedFile) {
-        const wanted = intentStore.get().variant ?? '';
-        const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
-        if (valid) {
-          select.value = wanted;
-          lastVariant = wanted;
-        } else if (loaded) {
-          select.value = '';
-          lastVariant = '';
-          if (wanted !== '') intentStore.update({ variant: '' });
-        } else {
-          lastVariant = wanted;
+        if (loadedFile === file) {
+          const wanted = snap.selection.variant ?? '';
+          if (wanted === '' || availableVariants.includes(wanted)) {
+            select.value = wanted;
+          } else {
+            select.value = '';
+            draft.update({ variant: null });
+          }
         }
         return;
       }
+
       fetchedFile = file;
+      failedFile = null;
+      const seq = ++fetchSeq;
       abort();
-      if (!file) {
-        clear();
+      resetDom();
+
+      // Reuse already-resolved draft check variants for this exact file when available.
+      if (snap.check.result && snap.check.matchesCurrent && snap.checkRequest?.file === file) {
+        applyVariants(file, snap.check.result.variants ?? []);
         return;
       }
-      resetDom();
-      lastVariant = intentStore.get().variant ?? '';
+
       const nextController = new AbortController();
       controller = nextController;
       client.check({}, { file, signal: nextController.signal }).then(
         (checked) => {
-          if (!alive() || lastFile !== file || nextController.signal.aborted) return;
-          const variants = checked.variants ?? [];
-          if (variants.length === 0) {
-            clear();
-            if (!alive() || lastFile !== file || nextController.signal.aborted) return;
-            loaded = true;
-            return;
-          }
-          select.replaceChildren(new Option(uiText('choose-variant'), ''));
-          for (const variant of variants) select.add(new Option(variant, variant));
-          select.disabled = false;
-          loaded = true;
-          setData(this, 'variants', 'available');
-          const wanted = intentStore.get().variant ?? '';
-          const valid = wanted === '' || variants.includes(wanted);
-          select.value = valid ? wanted : '';
-          lastVariant = valid ? wanted : '';
-          if (!valid) intentStore.update({ variant: '' });
+          if (!alive() || seq !== fetchSeq || nextController.signal.aborted) return;
+          if (draft.get().file !== file) return;
+          applyVariants(file, checked.variants ?? []);
         },
         () => {
-          if (!alive() || lastFile !== file || nextController.signal.aborted) return;
-          clear();
-          if (!alive() || lastFile !== file || nextController.signal.aborted) return;
-          fetchedFile = undefined;
+          if (!alive() || seq !== fetchSeq || nextController.signal.aborted) return;
+          if (draft.get().file !== file) return;
+          resetDom();
+          failedFile = file;
         },
       );
     };
 
-    this.own(intentStore.subscribe(refresh));
-    this.own(watch(client.status, refresh));
+    this.own(draft.subscribe(syncFromDraft, { immediate: true }));
+
+    let statusPrimed = false;
+    this.own(
+      watch(client.status, (status) => {
+        if (!statusPrimed) {
+          statusPrimed = true;
+          return;
+        }
+        if (status.link === 'online' && failedFile !== null && draft.get().file === failedFile) {
+          fetchedFile = null;
+          failedFile = null;
+          syncFromDraft(draft.get());
+        }
+      }),
+    );
+
     this.own(
       onUiTextChange(() => {
         const first = select.options[0];
@@ -295,16 +298,31 @@ export class VsilVariantSelectElement extends Part {
         }
       }),
     );
+
     this.own(() => {
+      fetchSeq++;
       abort();
       setData(this, 'variants', null);
     });
   }
 }
 
-/** `<vsil-case-select>`: chooses the named case of the selected scenario for the next run. */
+/** `<vsil-case-select>`: binds to a `LaunchDraft` to choose the named case of the selected scenario. */
 export class VsilCaseSelectElement extends Part {
   static override observedAttributes = ['file'];
+
+  #draft: LaunchDraft | null = null;
+
+  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
+  get draft(): LaunchDraft | null {
+    return this.#draft;
+  }
+  set draft(value: LaunchDraft | null) {
+    const next = value ?? null;
+    if (next === this.#draft) return;
+    this.#draft = next;
+    this.requestRebind();
+  }
 
   get file(): string {
     return this.getAttribute('file') ?? '';
@@ -315,156 +333,177 @@ export class VsilCaseSelectElement extends Part {
 
   constructor() {
     super();
-    this.upgrade('file');
+    this.upgrade('draft', 'file');
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const intentStore = this.intentStore();
+    const { draft } = this.resolveDraft(client, this.#draft, {
+      explicitFile: this.getAttribute('file') || null,
+    });
     const select = h('select', { disabled: '' }, new Option(uiText('no-cases'), ''));
     root.append(select);
     setData(this, 'cases', 'none');
-    select.addEventListener('change', () => intentStore.update({ case: select.value }));
 
-    let key: string | null = null;
-    let lastFile: string | null | undefined;
-    let lastCase = intentStore.get().case ?? '';
-    let loaded = false;
+    select.addEventListener('change', () => {
+      if (!alive()) return;
+      draft.update({ case: select.value || null });
+    });
+
+    let activeKey: string | null = null;
+    let loadedKey: string | null = null;
+    let failedKey: string | null = null;
+    let requestedScenariosFile: string | null = null;
+    let fetchSeq = 0;
     let controller: AbortController | null = null;
-    const effectiveFile = () =>
-      (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
+
     const abort = () => {
       const prev = controller;
       controller = null;
       prev?.abort();
     };
+
     const resetDom = () => {
-      loaded = false;
+      loadedKey = null;
       select.replaceChildren(new Option(uiText('no-cases'), ''));
       select.disabled = true;
       setData(this, 'cases', 'none');
     };
-    const clear = () => {
-      resetDom();
-      lastCase = '';
-      if (intentStore.get().case) intentStore.update({ case: '' });
+
+    const keyFor = (snap: LaunchDraftSnapshot): string | null => {
+      const file = snap.file;
+      const scenario = snap.scenario;
+      if (file === null || scenario === null) return null;
+      const variant = snap.selection.variant ?? '';
+      return `${file}\u0000${scenario}\u0000${variant}`;
     };
-    const invalidateForFileChange = (
-      nextFile: string | null,
-      prevFile: string | null | undefined,
-      apply: (patch: IntentPatch) => void,
-    ) => {
-      const prevCase = lastCase;
-      lastFile = nextFile;
-      key = null;
-      resetDom();
-      if (!nextFile) {
-        lastCase = '';
-        if (intentStore.get().case) apply({ case: '' });
-      } else {
-        const switchedFromFile =
-          prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
-        const currentCase = intentStore.get().case ?? '';
-        if (switchedFromFile && currentCase !== '' && currentCase === prevCase) {
-          lastCase = '';
-          apply({ case: '' });
-        } else {
-          lastCase = currentCase;
+
+    const applyCheck = (expectedKey: string, variant: string, checked: CheckResult) => {
+      if (!alive() || keyFor(draft.get()) !== expectedKey) return;
+      const activeVariant = variant || (checked.variant ?? '');
+      const options = caseOptionsFor(checked.scenario, activeVariant);
+      loadedKey = expectedKey;
+      failedKey = null;
+      if (options.length === 0) {
+        select.replaceChildren(new Option(uiText('no-cases'), ''));
+        select.disabled = true;
+        setData(this, 'cases', 'none');
+        if (draft.get().selection.case !== null) {
+          draft.update({ case: null });
         }
+        return;
       }
-      // Abort last so synchronous abort listeners reentering `setFile()`/`reset()` are never clobbered.
-      abort();
+      select.replaceChildren(new Option(uiText('choose-case'), ''));
+      for (const item of options) {
+        const option = new Option(item.name, item.name);
+        if (item.disabled && item.only) {
+          option.disabled = true;
+          option.title = `Only for variants: ${item.only.join(', ')}`;
+        }
+        select.add(option);
+      }
+      select.disabled = false;
+      setData(this, 'cases', 'available');
+      const wanted = draft.get().selection.case ?? '';
+      const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
+      select.value = valid ? wanted : '';
+      if (!valid && wanted !== '') {
+        draft.update({ case: null });
+      }
     };
-    this.own(
-      registerFileInvalidator(intentStore, (silentUpdate) => {
-        if (!alive()) return;
-        const nextFile = effectiveFile();
-        if (nextFile === lastFile) return;
-        invalidateForFileChange(nextFile, lastFile, silentUpdate);
-      }),
-    );
-    const refresh = () => {
+
+    const syncFromDraft = (snap: LaunchDraftSnapshot) => {
       if (!alive()) return;
-      const file = effectiveFile();
-      if (file !== lastFile) {
-        if (lastFile !== undefined) {
-          invalidateIntentForEffectiveFileChange(intentStore);
-        } else {
-          invalidateForFileChange(file, lastFile, (patch) => intentStore.update(patch));
-        }
-        if (!alive() || lastFile !== file) return;
+      if (
+        snap.file !== null &&
+        snap.scenarios.status === 'idle' &&
+        !snap.selection.freeRun &&
+        snap.selection.scenario !== null &&
+        requestedScenariosFile !== snap.file
+      ) {
+        requestedScenariosFile = snap.file;
+        void draft.reloadScenarios().catch(() => undefined);
+      } else if (snap.file === null) {
+        requestedScenariosFile = null;
       }
-      const intent = intentStore.get();
-      const scenario = intent.scenario ?? '';
-      const variant = intent.variant ?? '';
-      const nextKey = `${file ?? ''}\u0000${scenario}\u0000${variant}`;
-      if (nextKey === key) {
-        const wanted = intent.case ?? '';
-        const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
-        if (valid) {
-          select.value = wanted;
-          lastCase = wanted;
-        } else if (loaded) {
-          select.value = '';
-          lastCase = '';
-          if (wanted !== '') intentStore.update({ case: '' });
-        } else {
-          lastCase = wanted;
+
+      const nextKey = keyFor(snap);
+      if (nextKey === null) {
+        activeKey = null;
+        failedKey = null;
+        fetchSeq++;
+        abort();
+        resetDom();
+        return;
+      }
+
+      if (nextKey === activeKey) {
+        if (loadedKey === nextKey) {
+          const wanted = snap.selection.case ?? '';
+          const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
+          if (valid) {
+            select.value = wanted;
+          } else {
+            select.value = '';
+            if (wanted !== '') draft.update({ case: null });
+          }
         }
         return;
       }
-      key = nextKey;
+
+      activeKey = nextKey;
+      failedKey = null;
+      const seq = ++fetchSeq;
       abort();
-      if (!file || !scenario) {
-        clear();
+      resetDom();
+
+      const file = snap.file!;
+      const scenario = snap.scenario!;
+      const variant = snap.selection.variant ?? '';
+
+      if (snap.check.result && snap.check.matchesCurrent && snap.checkRequest?.file === file) {
+        applyCheck(nextKey, variant, snap.check.result);
         return;
       }
-      resetDom();
-      lastCase = intent.case ?? '';
+
       const nextController = new AbortController();
       controller = nextController;
       const checkIntent = variant ? { scenario, variant } : { scenario };
       client.check(checkIntent, { file, signal: nextController.signal }).then(
         (checked) => {
-          if (!alive() || key !== nextKey || nextController.signal.aborted) return;
-          const activeVariant = variant || (checked.variant ?? '');
-          const options = caseOptionsFor(checked.scenario, activeVariant);
-          if (options.length === 0) {
-            clear();
-            if (!alive() || key !== nextKey || nextController.signal.aborted) return;
-            loaded = true;
-            return;
-          }
-          select.replaceChildren(new Option(uiText('choose-case'), ''));
-          for (const item of options) {
-            const option = new Option(item.name, item.name);
-            if (item.disabled && item.only) {
-              option.disabled = true;
-              option.title = `Only for variants: ${item.only.join(', ')}`;
-            }
-            select.add(option);
-          }
-          select.disabled = false;
-          loaded = true;
-          setData(this, 'cases', 'available');
-          const wanted = intentStore.get().case ?? '';
-          const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
-          select.value = valid ? wanted : '';
-          lastCase = valid ? wanted : '';
-          if (!valid && wanted !== '') intentStore.update({ case: '' });
+          if (!alive() || seq !== fetchSeq || nextController.signal.aborted) return;
+          applyCheck(nextKey, variant, checked);
         },
         () => {
-          if (!alive() || key !== nextKey || nextController.signal.aborted) return;
-          clear();
-          if (!alive() || key !== nextKey || nextController.signal.aborted) return;
-          // Clear key after clear() so clearing intentStore.case does not immediately re-trigger a retry loop,
-          // while allowing a subsequent status or intent transition to recover cleanly.
-          key = null;
+          if (!alive() || seq !== fetchSeq || nextController.signal.aborted) return;
+          if (keyFor(draft.get()) !== nextKey) return;
+          resetDom();
+          if (draft.get().selection.case !== null) {
+            draft.update({ case: null });
+          }
+          if (!alive() || seq !== fetchSeq || keyFor(draft.get()) !== nextKey) return;
+          failedKey = nextKey;
         },
       );
     };
 
-    this.own(intentStore.subscribe(refresh));
-    this.own(watch(client.status, refresh));
+    this.own(draft.subscribe(syncFromDraft, { immediate: true }));
+
+    let statusPrimed = false;
+    this.own(
+      watch(client.status, (status) => {
+        if (!statusPrimed) {
+          statusPrimed = true;
+          return;
+        }
+        const snap = draft.get();
+        if (status.link === 'online' && failedKey !== null && keyFor(snap) === failedKey) {
+          activeKey = null;
+          failedKey = null;
+          syncFromDraft(snap);
+        }
+      }),
+    );
+
     this.own(
       onUiTextChange(() => {
         const first = select.options[0];
@@ -473,7 +512,9 @@ export class VsilCaseSelectElement extends Part {
         }
       }),
     );
+
     this.own(() => {
+      fetchSeq++;
       abort();
       setData(this, 'cases', null);
     });

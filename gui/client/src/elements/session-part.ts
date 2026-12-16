@@ -1,22 +1,120 @@
 // Session provider (`<vsil-session>`) and simulation configuration selector (`<vsil-config-select>`).
 // Runtime imports come strictly from `../index` (externalized by `build-elements.mjs`).
-import { createFront, onUiTextChange, uiText, watch } from '../index';
-import type { CreateFrontOptions, Front, FrontStatus } from '../index';
+import {
+  createFront,
+  createLaunchDraft,
+  createSpeedPreference,
+  onUiTextChange,
+  uiText,
+  watch,
+} from '../index';
+import type {
+  CreateFrontOptions,
+  DraftSpeed,
+  Front,
+  FrontStatus,
+  LaunchDraft,
+  LaunchDraftSnapshot,
+  Readable,
+  SpeedPreference,
+  SubscribeOptions,
+} from '../index';
 import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts';
-import { intentFileEpoch, intentFor } from './page-intent';
-import type { IntentStore } from './page-intent';
-import { Part, h, setData } from './part';
+import { Part, findSessionHost, h, setData } from './part';
 import type { SessionHost, VsilPartElement } from './part';
 
+interface FixedDraftEntry {
+  readonly draft: LaunchDraft;
+  refs: number;
+}
+
 /**
- * `<vsil-session [url="..."] [token="..."] [watch-period-ms="100"]>`:
- * Scopes a `Front` connection and an isolated `IntentStore` (`intentFor(front)`) to all descendant `<vsil-*>`
- * elements. An externally injected `.client` takes priority and is never closed by this element; otherwise an owned
- * `Front` is created with `{ autoConnect: true }` on connect and closed after a microtask re-check on disconnect
- * (protecting same-turn DOM moves and React StrictMode remounts).
+ * Forwarding `Readable<DraftSpeed | null>` backed by whichever `SpeedPreference` is currently active on
+ * `<vsil-session>`. Releases its upstream subscription whenever it has zero subscribers, preventing leaks.
+ */
+class PreferredSpeedProxy implements Readable<DraftSpeed | null> {
+  #source: SpeedPreference | null = null;
+  #upstreamStop: (() => void) | null = null;
+  readonly #listeners = new Set<(value: DraftSpeed | null) => void>();
+
+  setSource(next: SpeedPreference | null): void {
+    if (next === this.#source) return;
+    const prevVal = this.get();
+    this.#stopUpstream();
+    this.#source = next;
+    if (this.#listeners.size > 0) this.#startUpstream();
+    const nextVal = this.get();
+    if (!Object.is(prevVal, nextVal)) this.#emit(nextVal);
+  }
+
+  get = (): DraftSpeed | null => this.#source?.preferred.get() ?? null;
+
+  subscribe = (
+    listener: (value: DraftSpeed | null) => void,
+    options?: SubscribeOptions,
+  ): (() => void) => {
+    const signal = options?.signal;
+    if (signal?.aborted) return () => undefined;
+    let active = true;
+    const onAbort = () => unsub();
+    const fn = (value: DraftSpeed | null) => {
+      if (active) listener(value);
+    };
+    const unsub = (): void => {
+      if (!active) return;
+      active = false;
+      this.#listeners.delete(fn);
+      if (signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+      }
+      if (this.#listeners.size === 0) this.#stopUpstream();
+    };
+    this.#listeners.add(fn);
+    if (this.#listeners.size === 1) this.#startUpstream();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (options?.immediate) {
+      try {
+        if (active) listener(this.get());
+      } catch (error) {
+        unsub();
+        throw error;
+      }
+    }
+    return unsub;
+  };
+
+  #startUpstream(): void {
+    this.#stopUpstream();
+    if (this.#source === null) return;
+    this.#upstreamStop = this.#source.preferred.subscribe((value) => this.#emit(value));
+  }
+
+  #stopUpstream(): void {
+    const stop = this.#upstreamStop;
+    this.#upstreamStop = null;
+    stop?.();
+  }
+
+  #emit(value: DraftSpeed | null): void {
+    for (const listener of [...this.#listeners]) {
+      if (this.#listeners.has(listener)) listener(value);
+    }
+  }
+}
+
+/**
+ * `<vsil-session [url="..."] [token="..."] [watch-period-ms="100"] [file="..."] [file-mode="selector"]>`:
+ * Scopes a `Front` connection, one default element-owned `LaunchDraft`, and one default `SpeedPreference` to all
+ * descendant `<vsil-*>` elements. An externally injected `.client`, `.draft`, or `.speedPreference` takes priority
+ * and is never closed/disposed by this element; otherwise owned resources are created lazily and disposed after a
+ * microtask re-check on disconnect (protecting same-turn DOM moves and React StrictMode remounts).
  */
 export class VsilSessionElement extends HTMLElement implements SessionHost {
-  static observedAttributes = ['url', 'token', 'watch-period-ms'];
+  static observedAttributes = ['url', 'token', 'watch-period-ms', 'file', 'file-mode'];
 
   #injectedClient: Front | null = null;
   #ownedFront: Front | null = null;
@@ -28,6 +126,21 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #frontGen = 0;
   #clientGen = 0;
   #closeGen = 0;
+
+  #injectedDraft: LaunchDraft | null = null;
+  #ownedDraft: LaunchDraft | null = null;
+  #ownedDraftFront: Front | null = null;
+
+  #injectedSpeedPref: SpeedPreference | null = null;
+  #ownedSpeedPref: SpeedPreference | null = null;
+  #ownedSpeedPrefFront: Front | null = null;
+  #idleCheckUnbind: (() => void) | null = null;
+
+  /** Persists across `.client` swaps and attribute updates once enabled by `<vsil-config-select>` or `file-mode="selector"`. */
+  #selectorModeEnabled = false;
+
+  readonly #preferredSpeedProxy = new PreferredSpeedProxy();
+  readonly #fixedDrafts = new Map<string, FixedDraftEntry>();
   readonly #borrowers = new Set<VsilPartElement>();
 
   /** Active `Front` provided by this session (externally injected `.client`, or lazily created owned `Front`). */
@@ -43,9 +156,40 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     return created;
   }
 
-  /** Isolated `IntentStore` scoped to this session's `front` (`intentFor(this.front)`). */
-  get intent(): IntentStore {
-    return intentFor(this.front);
+  /**
+   * Active `LaunchDraft` for this session: returns an explicitly injected `.draft`, or lazily creates one owned
+   * `LaunchDraft` per `<vsil-session>` instance. Setting `.draft` to a shared `LaunchDraft` lets multiple
+   * `<vsil-session>` hosts share one draft explicitly (non-owned `.draft` is never disposed).
+   */
+  get draft(): LaunchDraft {
+    if (this.#injectedDraft !== null) return this.#injectedDraft;
+    return this.#ensureOwnedDraft(this.front);
+  }
+  set draft(value: LaunchDraft | null) {
+    const next = value ?? null;
+    if (next === this.#injectedDraft) return;
+    this.#injectedDraft = next;
+    this.#disposeOwnedDraft();
+    this.#syncIdleCheckBinding();
+    this.#invalidateBorrowers();
+  }
+
+  /**
+   * Active `SpeedPreference` for this session: returns an explicitly injected `.speedPreference`, or lazily creates
+   * one owned `SpeedPreference` per `<vsil-session>` instance.
+   */
+  get speedPreference(): SpeedPreference {
+    if (this.#injectedSpeedPref !== null) return this.#injectedSpeedPref;
+    return this.#ensureOwnedSpeedPref(this.front);
+  }
+  set speedPreference(value: SpeedPreference | null) {
+    const next = value ?? null;
+    if (next === this.#injectedSpeedPref) return;
+    this.#injectedSpeedPref = next;
+    this.#disposeOwnedSpeedPref();
+    this.#preferredSpeedProxy.setSource(next);
+    this.#syncIdleCheckBinding();
+    this.#invalidateBorrowers();
   }
 
   /** Externally injected non-owned `Front` (takes precedence over `url`/`token`/`watch-period-ms`, never closed). */
@@ -123,9 +267,34 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     }
   }
 
+  get file(): string {
+    return this.getAttribute('file') ?? '';
+  }
+  set file(value: string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('file');
+    else this.setAttribute('file', String(value));
+  }
+
+  get fileMode(): string {
+    return this.getAttribute('file-mode') ?? '';
+  }
+  set fileMode(value: string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('file-mode');
+    else this.setAttribute('file-mode', String(value));
+  }
+
   constructor() {
     super();
-    this.#upgrade('client', 'url', 'token', 'watchPeriodMs');
+    this.#upgrade(
+      'client',
+      'draft',
+      'speedPreference',
+      'url',
+      'token',
+      'watchPeriodMs',
+      'file',
+      'fileMode',
+    );
   }
 
   override addEventListener<K extends keyof VsilSessionEventMap>(
@@ -174,10 +343,59 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     super.removeEventListener(type, listener, options);
   }
 
-  /** @internal Returns this session's `IntentStore` without lazily creating a `Front`. */
-  _peekIntent(): IntentStore | null {
-    const existing = this.#injectedClient ?? this.#ownedFront;
-    return existing !== null ? intentFor(existing) : null;
+  /** @internal Returns the active `LaunchDraft` without lazily creating an owned `Front`. */
+  _peekDraft(): LaunchDraft | null {
+    if (this.#injectedDraft !== null) return this.#injectedDraft;
+    if (this.#ownedDraft !== null && !this.#ownedDraft.get().disposed) return this.#ownedDraft;
+    return null;
+  }
+
+  /** @internal Persistently promotes this session's default draft to `'selector'` mode synchronously. */
+  _enableSelectorMode(): void {
+    this.#selectorModeEnabled = true;
+    if (this.#injectedDraft !== null) {
+      this.#injectedDraft.enableSelectorMode({ initialFilePolicy: 'default' });
+      return;
+    }
+    if (this.#ownedDraft !== null && !this.#ownedDraft.get().disposed) {
+      this.#ownedDraft.enableSelectorMode({ initialFilePolicy: 'default' });
+    }
+  }
+
+  /**
+   * @internal Borrows a ref-counted session-scoped fixed-file `LaunchDraft` for a child element with an explicit
+   * `file` attribute differing from the session's draft. Disposed when borrowers reach 0, on `.client` swap, or on
+   * session disconnect.
+   */
+  _borrowFixedDraft(file: string): { readonly draft: LaunchDraft; readonly release: () => void } {
+    const front = this.front;
+    // Ensure SpeedPreference exists so fixed-file drafts respect the session's preferred speed.
+    this.#ensureOwnedSpeedPref(front);
+    let entry = this.#fixedDrafts.get(file);
+    if (!entry) {
+      const draft = createLaunchDraft(front, {
+        mode: 'fixed',
+        file,
+        loadScenarios: 'on-demand',
+        preferredSpeed: this.#preferredSpeedProxy,
+      });
+      entry = { draft, refs: 0 };
+      this.#fixedDrafts.set(file, entry);
+    }
+    entry.refs += 1;
+    let released = false;
+    return {
+      draft: entry.draft,
+      release: () => {
+        if (released) return;
+        released = true;
+        entry!.refs -= 1;
+        if (entry!.refs <= 0 && this.#fixedDrafts.get(file) === entry) {
+          this.#fixedDrafts.delete(file);
+          entry!.draft.dispose();
+        }
+      },
+    };
   }
 
   /** @internal Registers a descendant `VsilPartElement` borrowing this session's `Front`. */
@@ -190,6 +408,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
 
   connectedCallback(): void {
     this.#closeGen++;
+    if (this.getAttribute('file-mode') === 'selector' || this.#hasDirectConfigSelect()) {
+      this.#selectorModeEnabled = true;
+    }
     const gen = ++this.#frontGen;
     let target: Front;
     if (this.#injectedClient !== null) {
@@ -219,6 +440,13 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     const changed = target !== this.#activeFront;
     this.#activeFront = target;
     this.#bindStatus(target);
+    if (
+      this.#selectorModeEnabled &&
+      this.#ownedDraft !== null &&
+      !this.#ownedDraft.get().disposed
+    ) {
+      this.#ownedDraft.enableSelectorMode({ initialFilePolicy: 'default' });
+    }
     if (changed && this.#frontGen === gen && this.isConnected && this.#activeFront === target) {
       this.#invalidateBorrowers();
     }
@@ -228,24 +456,42 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#frontGen++;
     this.#stopStatus();
     this.#invalidateBorrowers();
-    if (this.#ownedFront !== null) {
-      const gen = ++this.#closeGen;
-      const candidate = this.#ownedFront;
-      queueMicrotask(() => {
-        if (this.#closeGen !== gen) return;
-        if (this.isConnected) return;
-        if (this.#ownedFront !== candidate) return;
+    const gen = ++this.#closeGen;
+    const candidateFront = this.#ownedFront;
+    const candidateDraft = this.#ownedDraft;
+    const candidateSpeed = this.#ownedSpeedPref;
+    queueMicrotask(() => {
+      if (this.#closeGen !== gen) return;
+      if (this.isConnected) return;
+      // Dispose owned LaunchDraft, SpeedPreference, and fixed-file drafts on genuine disconnect (0 leaked Front subs).
+      if (this.#ownedDraft === candidateDraft) this.#disposeOwnedDraft();
+      if (this.#ownedSpeedPref === candidateSpeed) this.#disposeOwnedSpeedPref();
+      this.#disposeAllFixedDrafts();
+      this.#unbindIdleCheck();
+      if (candidateFront !== null && this.#ownedFront === candidateFront) {
         this.#stopOwnedAutoConnect();
         this.#ownedFront = null;
         this.#ownedStarted = false;
-        if (this.#activeFront === candidate) this.#activeFront = null;
-        candidate.close();
-      });
-    }
+        if (this.#activeFront === candidateFront) this.#activeFront = null;
+        candidateFront.close();
+      }
+    });
   }
 
-  attributeChangedCallback(_name: string, before: string | null, after: string | null): void {
+  attributeChangedCallback(name: string, before: string | null, after: string | null): void {
     if (before === after) return;
+    if (name === 'file-mode') {
+      if (after === 'selector') this._enableSelectorMode();
+      return;
+    }
+    if (name === 'file') {
+      if (this.#injectedDraft === null) {
+        this.#disposeOwnedDraft();
+        this.#syncIdleCheckBinding();
+        this.#invalidateBorrowers();
+      }
+      return;
+    }
     if (this.#injectedClient !== null) return;
     if (!this.isConnected) {
       if (this.#ownedFront === null) return;
@@ -274,6 +520,110 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#ownedStarted = true;
     this.#switchActiveFront(nextOwned);
     oldOwned?.close();
+  }
+
+  #hasDirectConfigSelect(): boolean {
+    for (const el of this.querySelectorAll('vsil-config-select')) {
+      const part = el as HTMLElement & { client?: Front | null; draft?: LaunchDraft | null };
+      if (part.client != null || part.draft != null) continue;
+      if (findSessionHost(el as HTMLElement) === this) return true;
+    }
+    return false;
+  }
+
+  #ensureOwnedSpeedPref(front: Front): SpeedPreference {
+    if (this.#injectedSpeedPref !== null) {
+      this.#preferredSpeedProxy.setSource(this.#injectedSpeedPref);
+      return this.#injectedSpeedPref;
+    }
+    if (
+      this.#ownedSpeedPref !== null &&
+      this.#ownedSpeedPrefFront === front &&
+      !this.#ownedSpeedPref.get().disposed
+    ) {
+      return this.#ownedSpeedPref;
+    }
+    this.#disposeOwnedSpeedPref();
+    const created = createSpeedPreference(front);
+    this.#ownedSpeedPref = created;
+    this.#ownedSpeedPrefFront = front;
+    this.#preferredSpeedProxy.setSource(created);
+    this.#syncIdleCheckBinding();
+    return created;
+  }
+
+  #ensureOwnedDraft(front: Front): LaunchDraft {
+    if (this.#injectedDraft !== null) return this.#injectedDraft;
+    if (
+      this.#ownedDraft !== null &&
+      this.#ownedDraftFront === front &&
+      !this.#ownedDraft.get().disposed
+    ) {
+      if (this.#selectorModeEnabled || this.getAttribute('file-mode') === 'selector') {
+        this.#selectorModeEnabled = true;
+        this.#ownedDraft.enableSelectorMode({ initialFilePolicy: 'default' });
+      }
+      return this.#ownedDraft;
+    }
+    this.#disposeOwnedDraft();
+    this.#ensureOwnedSpeedPref(front);
+    const fixedFile = this.getAttribute('file') || null;
+    const wantsSelector =
+      this.#selectorModeEnabled ||
+      this.getAttribute('file-mode') === 'selector' ||
+      this.#hasDirectConfigSelect();
+    if (wantsSelector) this.#selectorModeEnabled = true;
+    const mode = fixedFile !== null ? 'fixed' : wantsSelector ? 'selector' : 'server-default';
+    const created = createLaunchDraft(front, {
+      mode,
+      ...(fixedFile !== null ? { file: fixedFile } : {}),
+      ...(mode === 'selector' ? { initialFilePolicy: 'default' } : {}),
+      loadScenarios: 'on-demand',
+      preferredSpeed: this.#preferredSpeedProxy,
+    });
+    this.#ownedDraft = created;
+    this.#ownedDraftFront = front;
+    this.#syncIdleCheckBinding();
+    return created;
+  }
+
+  #unbindIdleCheck(): void {
+    const unbind = this.#idleCheckUnbind;
+    this.#idleCheckUnbind = null;
+    unbind?.();
+  }
+
+  #syncIdleCheckBinding(): void {
+    this.#unbindIdleCheck();
+    const activePref = this.#injectedSpeedPref ?? this.#ownedSpeedPref;
+    const activeDraft = this.#injectedDraft ?? this.#ownedDraft;
+    if (activePref && !activePref.get().disposed && activeDraft && !activeDraft.get().disposed) {
+      this.#idleCheckUnbind = activePref.bindIdleCheck(activeDraft);
+    }
+  }
+
+  #disposeOwnedDraft(): void {
+    this.#unbindIdleCheck();
+    const prev = this.#ownedDraft;
+    this.#ownedDraft = null;
+    this.#ownedDraftFront = null;
+    prev?.dispose();
+  }
+
+  #disposeOwnedSpeedPref(): void {
+    this.#unbindIdleCheck();
+    const prev = this.#ownedSpeedPref;
+    this.#ownedSpeedPref = null;
+    this.#ownedSpeedPrefFront = null;
+    this.#preferredSpeedProxy.setSource(this.#injectedSpeedPref);
+    prev?.dispose();
+  }
+
+  #disposeAllFixedDrafts(): void {
+    if (this.#fixedDrafts.size === 0) return;
+    const entries = [...this.#fixedDrafts.values()];
+    this.#fixedDrafts.clear();
+    for (const entry of entries) entry.draft.dispose();
   }
 
   #upgrade(...names: string[]): void {
@@ -395,6 +745,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     const gen = this.#frontGen;
     this.#stopStatus();
     this.#activeFront = next;
+    this.#disposeOwnedDraft();
+    if (this.#frontGen !== gen) return;
+    this.#disposeOwnedSpeedPref();
+    if (this.#frontGen !== gen) return;
+    this.#disposeAllFixedDrafts();
+    if (this.#frontGen !== gen) return;
     // Synchronously invalidate all borrowing children before exposing the new Front or closing the old one.
     this.#invalidateBorrowers();
     if (this.#frontGen === gen && this.isConnected && next !== null && this.#activeFront === next) {
@@ -403,193 +759,55 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   }
 }
 
-interface ConfigPickerHandle {
-  readonly applyOptions: (paths: readonly string[]) => void;
-  readonly syncDisplay: () => void;
-}
-
-interface FrontConfigListState {
-  readonly client: Front;
-  readonly pickers: Set<ConfigPickerHandle>;
-  requestSeq: number;
-  appliedSeq: number;
-  loaded: boolean;
-  availablePaths: readonly string[];
-  lastValidFile: string | null;
-}
-
-/**
- * Single authoritative owner of simulation config lists and unlisted-file reconciliation per `IntentStore`.
- * Individual `<vsil-config-select>` instances render from this owner and never write back to `IntentStore`
- * inside display-sync subscribers, preventing mutual oscillation when multiple pickers share a session.
- */
-class ConfigListOwner {
-  readonly #store: IntentStore;
-  readonly #fronts = new Map<Front, FrontConfigListState>();
-  #activeFront: FrontConfigListState | null = null;
-  #unsub: (() => void) | null = null;
-
-  constructor(store: IntentStore) {
-    this.#store = store;
-    this.#unsub = store.subscribe(() => this.#reconcileIntent());
-  }
-
-  register(client: Front, picker: ConfigPickerHandle): FrontConfigListState {
-    let state = this.#fronts.get(client);
-    if (!state) {
-      state = {
-        client,
-        pickers: new Set(),
-        requestSeq: 0,
-        appliedSeq: 0,
-        loaded: false,
-        availablePaths: [],
-        lastValidFile: null,
-      };
-      this.#fronts.set(client, state);
-    }
-    state.pickers.add(picker);
-    return state;
-  }
-
-  unregister(client: Front, picker: ConfigPickerHandle): void {
-    const state = this.#fronts.get(client);
-    if (!state) return;
-    state.pickers.delete(picker);
-    let activeChanged = false;
-    if (state.pickers.size === 0) {
-      this.#fronts.delete(client);
-      if (this.#activeFront === state) {
-        this.#activeFront = null;
-        for (const candidate of this.#fronts.values()) {
-          if (candidate.loaded) {
-            this.#activeFront = candidate;
-            activeChanged = true;
-            break;
-          }
-        }
-      }
-    }
-    if (this.#fronts.size === 0) {
-      this.#unsub?.();
-      this.#unsub = null;
-      configOwnersByStore.delete(this.#store);
-      return;
-    }
-    if (activeChanged) {
-      this.#reconcileIntent();
-    }
-  }
-
-  applyResponse(
-    state: FrontConfigListState,
-    seq: number,
-    availablePaths: readonly string[],
-    explicitAttr: string | null,
-  ): void {
-    if (this.#fronts.get(state.client) !== state) return;
-    if (seq < state.appliedSeq) return;
-    state.appliedSeq = seq;
-    state.loaded = true;
-    state.availablePaths = availablePaths;
-    this.#activeFront = state;
-
-    for (const picker of [...state.pickers]) {
-      picker.applyOptions(availablePaths);
-    }
-
-    if (availablePaths.length === 0) {
-      state.lastValidFile = null;
-      if (this.#store.getFile() !== null) {
-        this.#store.setFile(null);
-      }
-      for (const picker of [...state.pickers]) {
-        picker.syncDisplay();
-      }
-      return;
-    }
-
-    const intentFile = this.#store.getFile();
-    const statusFile = state.client.status.get().file;
-    const chosen =
-      (explicitAttr !== null && availablePaths.includes(explicitAttr) ? explicitAttr : null) ??
-      (intentFile !== null && availablePaths.includes(intentFile) ? intentFile : null) ??
-      (statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null) ??
-      availablePaths[0]!;
-    state.lastValidFile = chosen;
-    if (this.#store.getFile() !== chosen) {
-      this.#store.setFile(chosen);
-    }
-    for (const picker of [...state.pickers]) {
-      picker.syncDisplay();
-    }
-  }
-
-  #reconcileIntent(): void {
-    const state = this.#activeFront;
-    if (!state || !state.loaded) return;
-    const currentFile = this.#store.getFile();
-    if (currentFile === null) return;
-    if (state.availablePaths.length === 0) {
-      state.lastValidFile = null;
-      this.#store.setFile(null);
-      return;
-    }
-    if (state.availablePaths.includes(currentFile)) {
-      state.lastValidFile = currentFile;
-      return;
-    }
-    const statusFile = state.client.status.get().file;
-    const reconciled =
-      (state.lastValidFile !== null && state.availablePaths.includes(state.lastValidFile)
-        ? state.lastValidFile
-        : null) ??
-      (statusFile !== null && state.availablePaths.includes(statusFile) ? statusFile : null) ??
-      state.availablePaths[0]!;
-    state.lastValidFile = reconciled;
-    this.#store.setFile(reconciled);
-  }
-}
-
-const configOwnersByStore = new WeakMap<IntentStore, ConfigListOwner>();
-
-function configOwnerFor(store: IntentStore): ConfigListOwner {
-  let owner = configOwnersByStore.get(store);
-  if (!owner) {
-    owner = new ConfigListOwner(store);
-    configOwnersByStore.set(store, owner);
-  }
-  return owner;
-}
-
 /**
  * `<vsil-config-select [value="..."]>`:
- * Lists simulation configuration files from `front.configs()` (`simulation: true`), updates the session's
- * `IntentStore.setFile(file)`, and dispatches `vsil-config-change` (`{ file }`) on user selection.
- * Generation guards and `AbortController` block stale responses from an earlier `Front` or superseded load.
+ * Binds to a `LaunchDraft` (`configs`, `file`, `fileStatus`), renders the server's simulation configuration files
+ * without any extra placeholder option (using `select.selectedIndex = -1` when `file === null`), and dispatches
+ * `vsil-config-change` (`{ file }`) on user selection. Never falls back silently to `status.file` or `files[0]`.
  */
 export class VsilConfigSelectElement extends Part {
   static override observedAttributes = ['value'];
 
+  #draft: LaunchDraft | null = null;
   #syncingValue = false;
   #authoredValue: string | null = null;
   #pendingValueUpdate: string | null | undefined = undefined;
-  #pendingTargetStore: IntentStore | null = null;
-  #pendingTargetEpoch = 0;
-  #connectStore: IntentStore | null = null;
-  #connectEpoch = 0;
-  readonly #seededIntents = new WeakSet<IntentStore>();
+  #pendingTargetDraft: LaunchDraft | null = null;
+  #pendingTargetRevision = 0;
+  readonly #seededDrafts = new WeakSet<LaunchDraft>();
   #applyValueAttr: ((file: string | null) => boolean) | null = null;
+
+  #peekTargetDraft(): LaunchDraft | null {
+    if (this.#draft !== null) return this.#draft;
+    if (this.client !== null) return null;
+    const host = findSessionHost(this) as
+      (SessionHost & { _peekDraft?: () => LaunchDraft | null }) | null;
+    return host?._peekDraft?.() ?? null;
+  }
 
   #recordPendingValue(next: string | null): void {
     this.#pendingValueUpdate = next;
     if (this.isConnected) {
-      const store = this.peekIntentStore();
-      this.#pendingTargetStore = store;
-      this.#pendingTargetEpoch = store !== null ? intentFileEpoch(store) : 0;
+      const target = this.#peekTargetDraft();
+      this.#pendingTargetDraft = target;
+      this.#pendingTargetRevision = target !== null ? target.get().revision : 0;
     } else {
-      this.#pendingTargetStore = null;
-      this.#pendingTargetEpoch = 0;
+      this.#pendingTargetDraft = null;
+      this.#pendingTargetRevision = 0;
+    }
+  }
+
+  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
+  get draft(): LaunchDraft | null {
+    return this.#draft;
+  }
+  set draft(value: LaunchDraft | null) {
+    const next = value ?? null;
+    if (next === this.#draft) return;
+    this.#draft = next;
+    if (this.isConnected) {
+      this.#notifySelectorModeSync();
+      this.requestRebind();
     }
   }
 
@@ -615,16 +833,26 @@ export class VsilConfigSelectElement extends Part {
 
   constructor() {
     super();
-    this.upgrade('value');
+    this.upgrade('draft', 'value');
+  }
+
+  #notifySelectorModeSync(): void {
+    if (this.#draft !== null) {
+      this.#draft.enableSelectorMode({ initialFilePolicy: 'default' });
+      return;
+    }
+    if (this.client !== null) return;
+    findSessionHost(this)?._enableSelectorMode();
   }
 
   protected override onScheduleBind(): void {
-    const store = this.peekIntentStore();
-    this.#connectStore = store;
-    this.#connectEpoch = store !== null ? intentFileEpoch(store) : 0;
-    if (this.#pendingValueUpdate !== undefined && this.#pendingTargetStore !== store) {
-      this.#pendingTargetStore = store;
-      this.#pendingTargetEpoch = this.#connectEpoch;
+    this.#notifySelectorModeSync();
+    if (this.#pendingValueUpdate !== undefined) {
+      const target = this.#peekTargetDraft();
+      if (this.#pendingTargetDraft !== target) {
+        this.#pendingTargetDraft = target;
+        this.#pendingTargetRevision = target !== null ? target.get().revision : 0;
+      }
     }
   }
 
@@ -712,31 +940,33 @@ export class VsilConfigSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const intentStore = this.intentStore();
-    const rawPending = this.#pendingValueUpdate;
-    const pendingStore = this.#pendingTargetStore;
-    const pendingSnapEpoch = this.#pendingTargetEpoch;
-    this.#pendingValueUpdate = undefined;
-    this.#pendingTargetStore = null;
-    this.#pendingTargetEpoch = 0;
+    const { draft } = this.resolveDraft(client, this.#draft, { selectorMode: true });
 
-    const currentEpochNow = intentFileEpoch(intentStore);
+    const rawPending = this.#pendingValueUpdate;
+    const pendingDraft = this.#pendingTargetDraft;
+    const pendingRevision = this.#pendingTargetRevision;
+    this.#pendingValueUpdate = undefined;
+    this.#pendingTargetDraft = null;
+    this.#pendingTargetRevision = 0;
     const pendingSuperseded =
       rawPending !== undefined &&
-      pendingStore === intentStore &&
-      pendingSnapEpoch !== currentEpochNow;
-    let pendingValue = pendingSuperseded ? undefined : rawPending;
-    let pendingEpoch =
-      pendingValue !== undefined
-        ? pendingStore === intentStore
-          ? pendingSnapEpoch
-          : currentEpochNow
-        : currentEpochNow;
-    const bindEpoch = this.#connectStore === intentStore ? this.#connectEpoch : currentEpochNow;
+      pendingDraft === draft &&
+      pendingRevision !== draft.get().revision;
+    const pending = pendingSuperseded ? undefined : rawPending;
+    const isFirstBindForDraft = !this.#seededDrafts.has(draft);
+    this.#seededDrafts.add(draft);
 
-    if (pendingValue === null) {
-      pendingEpoch = intentFileEpoch(intentStore) + 1;
-      intentStore.setFile(null);
+    if (pending !== undefined) {
+      if (pending === null) draft.clearFile();
+      else draft.setFile(pending);
+      if (!alive()) return;
+    } else if (
+      !pendingSuperseded &&
+      isFirstBindForDraft &&
+      this.#authoredValue !== null &&
+      draft.get().selection.file.kind === 'unset'
+    ) {
+      draft.setFile(this.#authoredValue);
       if (!alive()) return;
     }
 
@@ -744,17 +974,7 @@ export class VsilConfigSelectElement extends Part {
     root.append(select);
     setData(this, 'configs', 'none');
 
-    let controller: AbortController | null = null;
-    let loaded = false;
-    let loading = false;
-    let localSeq = 0;
-    let availablePaths: readonly string[] = [];
-
-    const abort = () => {
-      const prev = controller;
-      controller = null;
-      prev?.abort();
-    };
+    let renderedFiles: readonly string[] = [];
 
     const syncValueAttr = (file: string | null) => {
       this.#syncingValue = true;
@@ -765,102 +985,49 @@ export class VsilConfigSelectElement extends Part {
       }
     };
 
-    // Display-only projection: never writes back to `intentStore` so multiple pickers cannot oscillate.
-    const syncDisplay = () => {
-      if (!alive() || !loaded) return;
-      if (availablePaths.length === 0) {
-        if (select.value !== '') select.value = '';
-        if (this.hasAttribute('value')) syncValueAttr(null);
-        return;
-      }
-      const currentFile = intentStore.getFile();
-      const statusFile = client.status.get().file;
-      if (currentFile !== null) {
-        if (availablePaths.includes(currentFile)) {
-          if (select.value !== currentFile) select.value = currentFile;
-          if (this.getAttribute('value') !== currentFile) syncValueAttr(currentFile);
-          return;
-        }
-        const displayed =
-          (select.value && availablePaths.includes(select.value) ? select.value : null) ??
-          (statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null) ??
-          availablePaths[0]!;
-        if (select.value !== displayed) select.value = displayed;
-        if (this.getAttribute('value') !== displayed) syncValueAttr(displayed);
-        return;
-      }
-      const fallback =
-        statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null;
-      if (fallback !== null) {
-        if (select.value !== fallback) select.value = fallback;
-        if (this.getAttribute('value') !== fallback) syncValueAttr(fallback);
-      } else {
-        if (select.value !== '') select.value = '';
-        if (this.hasAttribute('value')) syncValueAttr(null);
-      }
-    };
+    const sameFiles = (a: readonly string[], b: readonly string[]): boolean =>
+      a.length === b.length && a.every((v, i) => v === b[i]);
 
-    const applyOptions = (paths: readonly string[]) => {
+    const render = (snap: LaunchDraftSnapshot) => {
       if (!alive()) return;
-      loaded = true;
-      availablePaths = paths;
-      if (availablePaths.length === 0) {
-        pendingValue = undefined;
-        select.replaceChildren(new Option(uiText('no-configs'), ''));
-        select.disabled = true;
-        syncValueAttr(null);
+      const files = snap.configs.files;
+      setData(this, 'fileStatus', snap.fileStatus);
+      setData(this, 'truncated', snap.configs.truncated ? 'true' : null);
+
+      if (files.length === 0) {
+        if (renderedFiles.length > 0 || select.options.length === 0 || !select.disabled) {
+          renderedFiles = [];
+          select.replaceChildren(new Option(uiText('no-configs'), ''));
+          select.disabled = true;
+        }
         setData(this, 'configs', 'none');
+        if (this.hasAttribute('value')) syncValueAttr(null);
         return;
       }
-      select.replaceChildren(...availablePaths.map((path) => new Option(path, path)));
-      select.disabled = false;
+
+      if (!sameFiles(renderedFiles, files) || select.options.length !== files.length) {
+        renderedFiles = files;
+        // Render strictly the listed simulation configs (no extra placeholder <option>).
+        select.replaceChildren(...files.map((path) => new Option(path, path)));
+      }
+      select.disabled = snap.configs.status === 'loading';
       setData(this, 'configs', 'available');
-    };
 
-    const owner = configOwnerFor(intentStore);
-    const handle: ConfigPickerHandle = { applyOptions, syncDisplay };
-    const frontState = owner.register(client, handle);
-
-    const loadConfigs = () => {
-      abort();
-      const nextController = new AbortController();
-      controller = nextController;
-      const myLocalSeq = ++localSeq;
-      const sharedSeq = ++frontState.requestSeq;
-      loading = true;
-      client.configs({ signal: nextController.signal }).then(
-        (list) => {
-          if (!alive() || myLocalSeq !== localSeq || nextController.signal.aborted) return;
-          loading = false;
-          const simPaths = list.files
-            .filter((entry) => entry.simulation)
-            .map((entry) => entry.path);
-          const isFirstBindForStore = !this.#seededIntents.has(intentStore);
-          this.#seededIntents.add(intentStore);
-          const currentEpoch = intentFileEpoch(intentStore);
-          const explicitAttr =
-            pendingValue !== undefined
-              ? pendingEpoch === currentEpoch
-                ? pendingValue
-                : null
-              : !pendingSuperseded && isFirstBindForStore && bindEpoch === currentEpoch
-                ? this.#authoredValue
-                : null;
-          pendingValue = undefined;
-          owner.applyResponse(frontState, sharedSeq, simPaths, explicitAttr);
-        },
-        () => {
-          if (!alive() || myLocalSeq !== localSeq || nextController.signal.aborted) return;
-          loading = false;
-        },
-      );
+      if (snap.file !== null && files.includes(snap.file)) {
+        if (select.value !== snap.file) select.value = snap.file;
+        if (this.getAttribute('value') !== snap.file) syncValueAttr(snap.file);
+      } else {
+        // Unconfirmed / unselected / cleared / out-of-list / loading / error: never fall back silently.
+        select.selectedIndex = -1;
+        if (this.hasAttribute('value')) syncValueAttr(null);
+      }
     };
 
     select.addEventListener('change', () => {
       if (!alive()) return;
-      const file = select.value || null;
-      syncValueAttr(file);
-      intentStore.setFile(file);
+      const file = select.selectedIndex >= 0 && select.value !== '' ? select.value : null;
+      if (file !== null) draft.setFile(file);
+      else draft.clearFile();
       if (alive() && this.isConnected) {
         this.dispatchEvent(
           new CustomEvent<{ readonly file: string | null }>('vsil-config-change', {
@@ -874,56 +1041,43 @@ export class VsilConfigSelectElement extends Part {
 
     this.#applyValueAttr = (nextFile: string | null): boolean => {
       if (!alive()) return false;
-      if (loaded) {
-        if (nextFile !== null && availablePaths.includes(nextFile)) {
-          select.value = nextFile;
-          if (this.getAttribute('value') !== nextFile) syncValueAttr(nextFile);
-          intentStore.setFile(nextFile);
-        } else if (nextFile === null) {
-          intentStore.setFile(null);
-          syncDisplay();
-        } else {
-          syncDisplay();
-        }
-      } else {
-        pendingValue = nextFile;
-        pendingEpoch = intentFileEpoch(intentStore) + 1;
-        intentStore.setFile(nextFile);
-        if (!alive()) return true;
-      }
+      if (nextFile !== null) draft.setFile(nextFile);
+      else draft.clearFile();
       return true;
     };
 
-    loadConfigs();
+    this.own(draft.subscribe(render, { immediate: true }));
 
+    let prevLink = client.status.get().link;
     this.own(
       watch(client.status, (status) => {
-        if (status.link === 'online' && !loaded && !loading) {
-          loadConfigs();
-        } else {
-          syncDisplay();
+        const cameOnline = prevLink !== 'online' && status.link === 'online';
+        prevLink = status.link;
+        if (
+          cameOnline &&
+          draft.get().mode === 'selector' &&
+          draft.get().configs.status === 'error'
+        ) {
+          void draft.reloadConfigs().catch(() => undefined);
         }
       }),
     );
 
-    this.own(intentStore.subscribe(syncDisplay));
-
     this.own(
       onUiTextChange(() => {
         const first = select.options[0];
-        if (select.disabled && first && first.value === '') {
+        if (renderedFiles.length === 0 && first && first.value === '') {
           first.textContent = uiText('no-configs');
         }
       }),
     );
 
     this.own(() => {
-      localSeq++;
-      abort();
-      owner.unregister(client, handle);
       this.#applyValueAttr = null;
       syncValueAttr(this.#authoredValue);
       setData(this, 'configs', null);
+      setData(this, 'fileStatus', null);
+      setData(this, 'truncated', null);
     });
   }
 }

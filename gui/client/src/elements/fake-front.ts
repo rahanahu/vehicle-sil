@@ -3,6 +3,7 @@
 import { ActionError, WriteError } from '../index';
 import { failedOutcome } from './write-errors';
 import type {
+  AppInfo,
   BindRangeOptions,
   CheckResult,
   Control,
@@ -22,6 +23,8 @@ import type {
   RangeInputLike,
   Readable,
   RetainedTimelineSummary,
+  ScenarioFile,
+  ScenarioList,
   SessionView,
   SubscribeOptions,
   VariableGroupSnapshot,
@@ -171,6 +174,7 @@ export interface FakeFront extends Front {
     peers: Cell<readonly VariablePeer[]>;
     session: Cell<SessionView | null>;
     outside: Cell<readonly Outside[]>;
+    app: Cell<AppInfo | null>;
     limits: Cell<{ speed_min: number; speed_max: number; speed_default: number }>;
     variablesState: Cell<VariablesState>;
     watchValues: Cell<WatchValues>;
@@ -198,11 +202,13 @@ export interface FakeFront extends Front {
     | 'runUntil'
     | 'configs'
     | 'scenarios'
+    | 'lowScenarios'
     | 'connections'
     | 'check'
     | 'timeline'
     | 'dashboard'
-    | 'synced',
+    | 'synced'
+    | 'stopCanMonitor',
     ReturnType<typeof vi.fn>
   >;
   /** How many listeners the states and the variables have now. */
@@ -243,6 +249,7 @@ export function fakeFront(): FakeFront {
   const peers = new Cell<readonly VariablePeer[]>([]);
   const session = new Cell<SessionView | null>(null);
   const outside = new Cell<readonly Outside[]>([]);
+  const app = new Cell<AppInfo | null>(null);
   const limits = new Cell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
   const variablesState = new Cell<VariablesState>({
     run_id: null,
@@ -311,12 +318,26 @@ export function fakeFront(): FakeFront {
       files: [{ path: 'simulation.yaml', simulation: true }],
       truncated: false,
     })),
-    scenarios: vi.fn(async () => [{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }]),
+    scenarios: vi.fn<
+      (options?: { file?: string; signal?: AbortSignal }) => Promise<ScenarioFile[]>
+    >(async () => [{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }]),
+    lowScenarios: vi.fn(
+      async (file: string, options?: { signal?: AbortSignal }): Promise<ScenarioList> => {
+        const result: ScenarioFile[] | ScenarioList = await spies.scenarios(
+          options?.signal ? { file, signal: options.signal } : { file },
+        );
+        if (Array.isArray(result)) {
+          return { file, directory: 'scenarios', found: true, scenarios: result, truncated: false };
+        }
+        return result;
+      },
+    ),
     connections: vi.fn(async () => []),
     check: vi.fn(async () => ({ findings: [] }) as unknown as CheckResult),
     timeline: vi.fn(async () => ({})),
     dashboard: vi.fn(async () => ({ found: false, errors: [], dashboard: null })),
     synced: vi.fn(async () => status.get()),
+    stopCanMonitor: vi.fn(async () => undefined),
   };
   const toFakeActionError = (err: unknown): ActionError => {
     if (err instanceof ActionError) return err;
@@ -369,6 +390,8 @@ export function fakeFront(): FakeFront {
   };
   const front = {
     low: {
+      app,
+      scenarios: spies.lowScenarios,
       session: { session, timelines },
       limits,
       variables: {
@@ -409,6 +432,7 @@ export function fakeFront(): FakeFront {
     peers,
     outside,
     sweep: vi.fn(async () => []),
+    stopCanMonitor: spies.stopCanMonitor,
     waitCanMonitorReady: vi.fn(async () => ({ instance: '1', monitor: null })),
     saveScenario: vi.fn(async () => ({ file: 'scenarios/saved.yaml', stamp: '0'.repeat(64) })),
     configs: spies.configs,
@@ -581,6 +605,7 @@ export function fakeFront(): FakeFront {
       peers,
       session,
       outside,
+      app,
       limits,
       variablesState,
       watchValues,
@@ -600,6 +625,7 @@ export function fakeFront(): FakeFront {
         peers,
         session,
         outside,
+        app,
         limits,
         variablesState,
         watchValues,

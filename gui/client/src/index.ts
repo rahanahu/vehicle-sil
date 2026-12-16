@@ -732,6 +732,7 @@ export const DEFAULT_UI_TEXT = {
   'start-paused': 'Start paused',
   'record-can': 'Record CAN',
   'record-events': 'Record events',
+  'free-run': 'Free run',
   pause: 'Pause',
   resume: 'Resume',
   step: 'Step',

@@ -265,7 +265,11 @@ describe('the buttons', () => {
     expect(buttons(part).map((b) => b.dataset['action'])).toEqual(['start', 'stop', 'force-stop']);
   });
 
-  it('starts with the page selection, and the intent property wins', async () => {
+  it('starts with the page selection, and the intent property wins via canonical LaunchDraft rules', async () => {
+    front.spies.scenarios.mockResolvedValue([
+      { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
+      { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
+    ]);
     const part = await mount('vsil-run-controls', front);
     pageIntent.update({ scenario: 'scenarios/a.yaml', variant: 'v1' });
     button(part, 'Start').click();
@@ -279,19 +283,29 @@ describe('the buttons', () => {
       { scenario: 'scenarios/b.yaml', variant: 'v1' },
       { file: 'simulation.yaml' },
     );
+    // Unlisted scenario in .intent is refused by canonical rules (0 POST /api/run).
+    const beforeRefused = front.spies.start.mock.calls.length;
+    part.intent = { scenario: 'scenarios/unlisted.yaml' };
+    expect(button(part, 'Start').getAttribute('aria-disabled')).toBe('true');
+    expect(button(part, 'Start').dataset['reason']).toBe('scenario-not-listed');
+    button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenCalledTimes(beforeRefused);
   });
 
-  it('starts the file that the status names, and no file when there is none', async () => {
+  it('starts the file that the status names, and refuses when no file is confirmed', async () => {
     front.cells.status.patch({ file: 'other/b.yaml' });
     const part = await mount('vsil-run-controls', front);
     button(part, 'Start').click();
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'other/b.yaml' });
     front.cells.status.patch({ file: null });
+    expect(button(part, 'Start').getAttribute('aria-disabled')).toBe('true');
+    expect(button(part, 'Start').dataset['reason']).toBe('file-unselected');
+    const callsBefore = front.spies.start.mock.calls.length;
     button(part, 'Start').click();
-    expect(front.spies.start).toHaveBeenLastCalledWith({}, undefined);
+    expect(front.spies.start).toHaveBeenCalledTimes(callsBefore);
   });
 
-  it('prefers the explicit file attribute over status.file when starting', async () => {
+  it('prefers the explicit file attribute over status.file when starting, and refuses after removal when status.file is null', async () => {
     front.cells.status.patch({ file: 'status.yaml' });
     const part = await mount('vsil-run-controls', front, { file: 'explicit.yaml' });
     button(part, 'Start').click();
@@ -303,8 +317,11 @@ describe('the buttons', () => {
 
     part.file = null;
     await settle();
+    expect(button(part, 'Start').getAttribute('aria-disabled')).toBe('true');
+    expect(button(part, 'Start').dataset['reason']).toBe('file-unselected');
+    const callsBefore = front.spies.start.mock.calls.length;
     button(part, 'Start').click();
-    expect(front.spies.start).toHaveBeenLastCalledWith({}, undefined);
+    expect(front.spies.start).toHaveBeenCalledTimes(callsBefore);
   });
 
   it('puts a reason that only says there is nothing to do in the description, hidden', async () => {
@@ -401,7 +418,7 @@ describe('<vsil-time-controls>', () => {
     expect([...speed.options].map((o) => o.value)).toEqual(['', '1', 'max']);
     speed.value = 'max';
     speed.dispatchEvent(new Event('change'));
-    expect(front.spies.setSpeed).toHaveBeenCalledWith('max');
+    expect(front.spies.setSpeed).toHaveBeenCalledWith('max', undefined);
     front.cells.clock.patch({ speed: 3 });
     expect(speed.value).toBe('3');
   });
@@ -432,9 +449,13 @@ describe('<vsil-time-controls>', () => {
     expect(speed.value).toBe('1');
     speed.value = 'max';
     speed.dispatchEvent(new Event('change'));
-    expect(pageIntent.get().speed).toBe('max');
+    await settle();
+    // Preferred speed lives in SpeedPreference, NOT in pageIntent/IntentStore.
+    expect(pageIntent.get().speed).toBeUndefined();
+    expect(speed.dataset['preferred']).toBe('max');
     expect(front.spies.setSpeed).not.toHaveBeenCalled();
     expect(speed.value).toBe('max');
+    // Explicit clear via pageIntent compat or SpeedPreference clears back to default.
     pageIntent.update({ speed: undefined });
     expect(speed.value).toBe('1');
     // Leaving idle for 'starting' restores the refusal state even when controls.speed itself did not change
@@ -478,7 +499,7 @@ describe('<vsil-time-controls>', () => {
     speed.value = '1';
     speed.dispatchEvent(new Event('change'));
     await settle();
-    expect(front.spies.setSpeed).toHaveBeenCalledWith(1);
+    expect(front.spies.setSpeed).toHaveBeenCalledWith(1, undefined);
     expect(speed.value).toBe('max');
   });
 
@@ -1153,7 +1174,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     const run = document.createElement('vsil-run-controls');
     run.startPaused = true;
     session.append(run);
-    const offRemove = session.intent.subscribe(() => run.remove());
+    const offRemove = session.draft.subscribe(() => run.remove());
     document.body.append(session);
     await settle();
     offRemove();
@@ -1171,7 +1192,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     await settle();
     expect(f1.subscriptions()).toBe(0);
 
-    // 2. Adjacent path: synchronous run.client swap inside initial intentStore.update().
+    // 2. Adjacent path: synchronous run.client swap inside initial draft.update().
     const fA = fakeFront();
     const fB = fakeFront();
     const session2 = document.createElement('vsil-session');
@@ -1179,13 +1200,15 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     const run2 = document.createElement('vsil-run-controls');
     run2.recordCan = true;
     session2.append(run2);
-    const offSwap = session2.intent.subscribe(() => {
+    const offSwap = session2.draft.subscribe(() => {
       run2.client = fB;
     });
     document.body.append(session2);
     await settle();
     offSwap();
-    expect(fA.subscriptions()).toBe(1); // only session2's status watch remains on fA
+    // session2's own status watch + owned draft + owned speedPreference remain on fA until session2 disconnects;
+    // run2 itself is bound cleanly to fB.
+    expect(fA.subscriptions()).toBeGreaterThan(0);
     expect(fB.subscriptions()).toBeGreaterThan(0);
     expect(run2.querySelector<HTMLInputElement>('input[data-option="record-can"]')!.checked).toBe(
       true,

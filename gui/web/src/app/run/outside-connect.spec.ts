@@ -125,7 +125,7 @@ describe('OutsideChoice', () => {
     await vi.waitFor(() => expect(select.querySelector('option[value="fake0"]')).not.toBeNull());
     expect(fake.front.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
-      { file: 'connect.yaml' },
+      expect.objectContaining({ file: 'connect.yaml', signal: expect.any(AbortSignal) }),
     );
     expect(select.querySelector('option[value="fake0"]')?.textContent).toContain(
       'in use by a vehicle-sil bridge (process 4321)',
