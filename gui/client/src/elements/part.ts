@@ -7,6 +7,9 @@ import { onReasonTextChange, reasonText } from './reasons';
 
 let ids = 0;
 
+/** Scope of a `<vsil-session>` resource change used to target borrower rebinding without tearing down unaffected parts. */
+export type SessionInvalidationScope = 'all' | 'draft' | 'speed';
+
 /** Internal host interface implemented by `<vsil-session>` to supply a `Front`, `LaunchDraft`, and `SpeedPreference` to descendants. */
 export interface SessionHost extends HTMLElement {
   readonly front: Front;
@@ -164,6 +167,8 @@ export abstract class VsilPartElement extends HTMLElement {
   #stops: (() => void)[] = [];
   #client: Front | null = null;
   #session: SessionHost | null = null;
+  #borrowedSessionDraft = false;
+  #borrowedSessionSpeed = false;
   #bindings = 0;
   #boundGen: number | null = null;
   #bindScheduled = false;
@@ -249,6 +254,7 @@ export abstract class VsilPartElement extends HTMLElement {
     const explicitFile = options?.explicitFile || null;
     const session = this.#session;
     if (session !== null) {
+      this.#borrowedSessionDraft = true;
       if (options?.selectorMode) {
         session._enableSelectorMode();
       }
@@ -297,7 +303,10 @@ export abstract class VsilPartElement extends HTMLElement {
     explicitPref: SpeedPreference | null,
   ): SpeedPreference {
     if (explicitPref !== null) return explicitPref;
-    if (this.#session !== null) return this.#session.speedPreference;
+    if (this.#session !== null) {
+      this.#borrowedSessionSpeed = true;
+      return this.#session.speedPreference;
+    }
     const bridged = borrowPageBridge(client);
     this.own(bridged.release);
     return bridged.speedPreference;
@@ -326,11 +335,14 @@ export abstract class VsilPartElement extends HTMLElement {
 
   /**
    * @internal Called synchronously by an ancestor `<vsil-session>` when its provided `Front`, `LaunchDraft`, or
-   * `SpeedPreference` is replaced, recreated, or disconnected. Tears down only parts currently borrowing from
-   * `session`; parts with an explicit `.client` or borrowing from a different session are unaffected.
+   * `SpeedPreference` is replaced, recreated, or disconnected. Tears down only parts currently borrowing the
+   * affected resource from `session`; `Front`-only parts are unaffected by `'draft'` or `'speed'` invalidations,
+   * and parts with an explicit `.client` or borrowing from a different session are unaffected.
    */
-  _invalidateSession(session: SessionHost): void {
+  _invalidateSession(session: SessionHost, scope: SessionInvalidationScope = 'all'): void {
     if (this.#session !== session) return;
+    if (scope === 'draft' && !this.#borrowedSessionDraft) return;
+    if (scope === 'speed' && !this.#borrowedSessionSpeed) return;
     this.#bindings++;
     this.#bindScheduled = false;
     this.#clear();
@@ -402,6 +414,8 @@ export abstract class VsilPartElement extends HTMLElement {
     this.#boundGen = null;
     this.#sentence = null;
     this.#session = null;
+    this.#borrowedSessionDraft = false;
+    this.#borrowedSessionSpeed = false;
     setData(this, 'error', null);
     if (failed.delete(this)) reconcile();
     for (const stop of this.#stops.splice(0)) stop();
