@@ -21,7 +21,7 @@ import type {
 } from '../index';
 import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts';
 import { Part, findSessionHost, h, setData } from './part';
-import type { SessionHost, VsilPartElement } from './part';
+import type { SessionHost, SessionInvalidationScope, VsilPartElement } from './part';
 
 interface FixedDraftEntry {
   readonly draft: LaunchDraft;
@@ -171,7 +171,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#injectedDraft = next;
     this.#disposeOwnedDraft();
     this.#syncIdleCheckBinding();
-    this.#invalidateBorrowers();
+    this.#invalidateBorrowers('draft');
   }
 
   /**
@@ -189,7 +189,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#disposeOwnedSpeedPref();
     this.#preferredSpeedProxy.setSource(next);
     this.#syncIdleCheckBinding();
-    this.#invalidateBorrowers();
+    this.#invalidateBorrowers('speed');
   }
 
   /** Externally injected non-owned `Front` (takes precedence over `url`/`token`/`watch-period-ms`, never closed). */
@@ -488,7 +488,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       if (this.#injectedDraft === null) {
         this.#disposeOwnedDraft();
         this.#syncIdleCheckBinding();
-        this.#invalidateBorrowers();
+        this.#invalidateBorrowers('draft');
       }
       return;
     }
@@ -736,9 +736,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#statusStop = stop;
   }
 
-  #invalidateBorrowers(): void {
+  #invalidateBorrowers(scope: SessionInvalidationScope = 'all'): void {
     for (const borrower of [...this.#borrowers]) {
-      borrower._invalidateSession(this);
+      borrower._invalidateSession(this, scope);
     }
   }
 

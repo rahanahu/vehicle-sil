@@ -1162,4 +1162,140 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     );
     expect(pageIntent.get().connect).toBeUndefined();
   });
+
+  it('CE-6: A(scenario) -> B(free) -> A(scenario) without <vsil-scenario-select> reloads scenarios on return to A', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'sim-a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    front.spies.scenarios.mockImplementation(async (opts?: { file?: string }) =>
+      opts?.file === 'sim-a.yaml'
+        ? [{ name: 'modes.yaml', path: 'scenarios/modes.yaml', title: null }]
+        : [],
+    );
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    const caseSel = document.createElement('vsil-case-select');
+    const run = document.createElement('vsil-run-controls');
+    // Intentionally omit <vsil-scenario-select> (0-mounted / detached scenario selector).
+    session.append(cfg, caseSel, run);
+    document.body.append(session);
+    await settle();
+
+    // 1. On sim-a.yaml, select scenario -> lazy reloadScenarios() runs and Start becomes enabled.
+    session.draft.update({ scenario: 'scenarios/modes.yaml' });
+    await settle();
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    expect(session.draft.get().scenarios.status).toBe('loaded');
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+
+    // 2. Switch to sim-b.yaml (free-run; scenarios status resets to 'idle' without fetching).
+    const cfgSel = cfg.querySelector('select')!;
+    cfgSel.value = 'sim-b.yaml';
+    cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    expect(session.draft.get().file).toBe('sim-b.yaml');
+    expect(session.draft.get().scenarios.status).toBe('idle');
+
+    // 3. Switch back to sim-a.yaml and select scenarios/modes.yaml again -> MUST reload scenarios (no permanent scenarios-not-loaded lockout).
+    const callsBeforeReturn = front.spies.scenarios.mock.calls.length;
+    cfgSel.value = 'sim-a.yaml';
+    cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
+    session.draft.update({ scenario: 'scenarios/modes.yaml' });
+    await settle();
+
+    expect(front.spies.scenarios.mock.calls.length).toBeGreaterThan(callsBeforeReturn);
+    expect(session.draft.get().scenarios.status).toBe('loaded');
+    expect(session.draft.get().canStart).toBe(true);
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(startBtn.dataset['reason']).toBeUndefined();
+
+    // Next valid operation: Start succeeds cleanly with scenarios/modes.yaml.
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/modes.yaml' },
+      { file: 'sim-a.yaml' },
+    );
+  });
+
+  it('CE-7: changing <vsil-session> file, .draft, or .speedPreference does not tear down Front-only descendants while rebinding draft/speed consumers', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'running', file: 'sim-a.yaml' });
+    front.cells.controls.patch({ write: ok() });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    session.file = 'sim-a.yaml';
+
+    const valueEl = document.createElement('vsil-value');
+    valueEl.setAttribute('variable', 'Engine.e.speed');
+    const sliderEl = document.createElement('vsil-slider');
+    sliderEl.setAttribute('variable', 'Engine.e.throttle');
+    const runEl = document.createElement('vsil-run-controls');
+    const timeEl = document.createElement('vsil-time-controls');
+    session.append(valueEl, sliderEl, runEl, timeEl);
+    document.body.append(session);
+    await settle();
+
+    const valueRootBefore = valueEl.querySelector('.vsil')!;
+    const sliderInputBefore = sliderEl.querySelector('input')!;
+    const timeSelectBefore = timeEl.querySelector('select')!;
+    expect(valueRootBefore).not.toBeNull();
+    expect(sliderInputBefore).not.toBeNull();
+    expect(timeSelectBefore).not.toBeNull();
+
+    // 1. Changing session.file rebinds <vsil-run-controls> to the new fixed draft, leaving Front-only parts AND <vsil-time-controls> untouched.
+    session.file = 'sim-b.yaml';
+    await settle();
+    expect(valueEl.querySelector('.vsil')).toBe(valueRootBefore);
+    expect(sliderEl.querySelector('input')).toBe(sliderInputBefore);
+    expect(timeEl.querySelector('select')).toBe(timeSelectBefore);
+    expect(session.draft.get().file).toBe('sim-b.yaml');
+
+    // 2. Replacing session.draft rebinds draft consumers, leaving Front-only parts untouched.
+    const customDraft = createLaunchDraft(front, { mode: 'fixed', file: 'sim-a.yaml' });
+    session.draft = customDraft;
+    await settle();
+    expect(valueEl.querySelector('.vsil')).toBe(valueRootBefore);
+    expect(sliderEl.querySelector('input')).toBe(sliderInputBefore);
+    expect(timeEl.querySelector('select')).toBe(timeSelectBefore);
+    runEl.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'sim-a.yaml' });
+
+    // 3. Replacing session.speedPreference rebinds <vsil-time-controls>, leaving Front-only parts untouched.
+    const customSpeed = createSpeedPreference(front, { initialPreferred: 2 });
+    session.speedPreference = customSpeed;
+    await settle();
+    expect(valueEl.querySelector('.vsil')).toBe(valueRootBefore);
+    expect(sliderEl.querySelector('input')).toBe(sliderInputBefore);
+    expect(timeEl.querySelector('select')).not.toBe(timeSelectBefore);
+
+    // 4. Adjacent path: swapping session.client DOES tear down and rebind Front-only descendants onto the new Front.
+    const front2 = fakeFront();
+    front2.cells.status.patch({ link: 'online', run: 'running', file: 'sim-b.yaml' });
+    session.client = front2;
+    await settle();
+    expect(valueEl.querySelector('.vsil')).not.toBe(valueRootBefore);
+    expect(sliderEl.querySelector('input')).not.toBe(sliderInputBefore);
+
+    customDraft.dispose();
+    customSpeed.dispose();
+  });
 });

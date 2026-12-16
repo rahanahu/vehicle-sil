@@ -424,7 +424,7 @@ export class VsilCaseSelectElement extends Part {
         requestedScenariosFile = snap.file;
         void draft.reloadScenarios().catch(() => undefined);
         if (!alive() || draft.get() !== snap) return;
-      } else if (snap.file === null) {
+      } else if (snap.file !== requestedScenariosFile) {
         requestedScenariosFile = null;
       }
 

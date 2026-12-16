@@ -359,7 +359,7 @@ export class VsilRunControlsElement extends Part {
         void draft.reloadScenarios().catch(() => undefined);
         // reloadScenarios() synchronously commits 'loading' and re-enters syncStart(); bail out if superseded.
         if (!alive() || draft.get() !== snap) return;
-      } else if (snap.file === null) {
+      } else if (snap.file !== requestedScenariosFile) {
         requestedScenariosFile = null;
       }
       const ctrl = client.controls.get().start;
