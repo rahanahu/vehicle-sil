@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { ActionError, CheckResult, Front, Readable, VariableScalar } from '@vehicle-sil/gui-client';
+import { ActionError, CheckResult, Front, Readable } from '@vehicle-sil/gui-client';
 import { GUI_FRONT } from './gui-client';
 import { RunCommands, extractTimeLock } from './run-commands';
 
@@ -18,7 +18,6 @@ class Cell<T> implements Readable<T> {
 }
 
 describe('RunCommands', () => {
-  const staged = new Cell<ReadonlyMap<string, VariableScalar>>(new Map());
   const starting = new Cell(false);
   const currentStopping = new Cell<'stop' | 'force' | null>(null);
   const controls = new Cell({
@@ -40,6 +39,7 @@ describe('RunCommands', () => {
     link: 'online' as const,
     run: 'none' as const,
     run_id: null,
+    target: null,
     file: 'sim.yaml',
     result: null,
     problem: null,
@@ -47,12 +47,10 @@ describe('RunCommands', () => {
 
   let stopMonitorSpy: ReturnType<typeof vi.fn>;
   let startSpy: ReturnType<typeof vi.fn>;
-  let stageSpy: ReturnType<typeof vi.fn>;
-  let clearStagedSpy: ReturnType<typeof vi.fn>;
+  let forceStopSpy: ReturnType<typeof vi.fn>;
   let commands: RunCommands;
 
   beforeEach(() => {
-    staged.set(new Map());
     starting.set(false);
     currentStopping.set(null);
     controls.set({
@@ -61,30 +59,19 @@ describe('RunCommands', () => {
     });
     stopMonitorSpy = vi.fn(async () => ({ monitor: null, can: null }));
     startSpy = vi.fn(async () => undefined);
-    stageSpy = vi.fn((writes: Record<string, VariableScalar>) => {
-      const next = new Map(staged.get());
-      for (const [k, v] of Object.entries(writes)) next.set(k, v);
-      staged.set(next);
-    });
-    clearStagedSpy = vi.fn((keys?: readonly string[]) => {
-      if (!keys) {
-        staged.set(new Map());
-        return;
-      }
-      const next = new Map(staged.get());
-      for (const k of keys) next.delete(k);
-      staged.set(next);
-    });
+    forceStopSpy = vi.fn(async () => undefined);
 
     const fakeFront = {
       controls,
       status,
-      stagedParameters: staged,
-      low: { run: { starting, currentStopping } },
+      low: {
+        run: { starting, currentStopping },
+        session: { session: new Cell(null) },
+      },
       run: {
         start: startSpy,
         stop: vi.fn(async () => undefined),
-        forceStop: vi.fn(async () => undefined),
+        forceStop: forceStopSpy,
       },
       check: vi.fn(async () => ({
         result: 'passed',
@@ -93,8 +80,6 @@ describe('RunCommands', () => {
         findings: [],
       })),
       stopCanMonitor: stopMonitorSpy,
-      stageParameters: stageSpy,
-      clearStagedParameters: clearStagedSpy,
     };
 
     TestBed.configureTestingModule({
@@ -258,19 +243,26 @@ describe('RunCommands', () => {
 
     expect(commands.failure()).toBeNull();
     expect(startSpy).toHaveBeenCalledTimes(1);
-    expect(startSpy).toHaveBeenCalledWith({ speed: 2 }, { file: 'forever.yaml' });
+    expect(startSpy).toHaveBeenCalledWith(
+      { speed: 2 },
+      { file: 'forever.yaml', parameters: [{ peer: 'Engine', name: 'engine.mode', value: 1 }] },
+    );
   });
 
-  it('wires stageParameters, clearStagedParameters, and stagedParameters signals', () => {
+  it('manages UI-local stagedParameters, clearStagedParameters, and forceStop({ target })', () => {
     expect(commands.stagedParameterCount()).toBe(0);
     commands.stageParameters({ 'Engine.engine.mode': 1 });
-    expect(stageSpy).toHaveBeenCalledWith({ 'Engine.engine.mode': 1 });
     expect(commands.stagedParameterCount()).toBe(1);
     expect(commands.stagedParameterEntries()).toEqual([['Engine.engine.mode', 1]]);
 
     commands.clearStagedParameters();
-    expect(clearStagedSpy).toHaveBeenCalledTimes(1);
     expect(commands.stagedParameterCount()).toBe(0);
+
+    const target = { instance: 'inst-1', run_id: 'run-1' };
+    commands.forceStop(target);
+    expect(forceStopSpy).toHaveBeenCalledWith({ target });
+    commands.forceStop();
+    expect(forceStopSpy).toHaveBeenCalledWith(undefined);
   });
 
   it('extracts time_lock metadata safely from CheckResult.raw', () => {

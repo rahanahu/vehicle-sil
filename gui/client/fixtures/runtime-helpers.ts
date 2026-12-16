@@ -257,6 +257,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     link: 'online' as const,
     run: 'running' as const,
     run_id: '1' as string | null,
+    target: { instance: 'smoke', run_id: '1' },
     file: 'simulation.yaml',
     result: null,
     problem: null,
@@ -284,7 +285,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     save: ok,
   });
   const scenario = makeCell(null);
-  const timelineUrl = makeCell<string | null>(null);
+  const timeline_url = makeCell<string | null>(null);
   const runtime = makeCell(null);
   const outside = makeCell([]);
 
@@ -413,6 +414,60 @@ export function createSmokeFront(smoke: SmokeState): Front {
   });
   const lowSession = makeCell(null);
 
+  const makeRunHandle = (instance = 'smoke', run_id = '1') => {
+    const target = { instance, run_id };
+    const handleStatus = makeCell({
+      link: 'online' as const,
+      state: 'running' as const,
+      active: true,
+      sim_ms: 100,
+      paused: false,
+      result: null,
+      timeline_url: null,
+      problem: null,
+    });
+    return {
+      instance,
+      run_id,
+      target,
+      file: 'simulation.yaml',
+      joined_existing: false,
+      active: true,
+      timeline_url: null,
+      staged_operation: null,
+      status: handleStatus,
+      time: {
+        pause: async () => undefined,
+        resume: async () => undefined,
+        step: async (ms: number) => ({
+          from_ms: 0,
+          to_ms: ms,
+          delta_ms: ms,
+          from_ns: 0n,
+          to_ns: BigInt(Math.round(ms * 1_000_000)),
+          initial_hold: false,
+        }),
+        runUntil: async (atMs: number) => ({
+          from_ms: 0,
+          to_ms: atMs,
+          delta_ms: atMs,
+          from_ns: 0n,
+          to_ns: BigInt(Math.round(atMs * 1_000_000)),
+          initial_hold: false,
+        }),
+        setSpeed: async () => undefined,
+      },
+      ready: async () => status.get(),
+      done: async () => ({ end: 'stopped', scenario: null, ok: true, message: 'done' }),
+      stop: async () => undefined,
+      forceStop: async () => undefined,
+      variable: (ref: string) => front.variable(ref),
+      enqueueVariables: async () => ({ run_id, seq: 1, applied: async () => ({}) }),
+      writeVariables: async () => ({ run_id, seq: 1, state: 'applied', done: true, peers: {} }),
+      timeline: async () => SAMPLE_TIMELINE,
+    };
+  };
+
   const front = {
     low: {
       session: { session: lowSession },
@@ -493,7 +548,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     clock,
     controls,
     scenario,
-    timelineUrl,
+    timeline_url,
     runtime,
     outside,
     synced: async () => status.get(),
@@ -503,9 +558,11 @@ export function createSmokeFront(smoke: SmokeState): Front {
     connections: async () => [],
     check: async () => ({ findings: [] }),
     run: {
-      start: async () => undefined,
-      ready: async () => status.get(),
-      done: async () => ({ end: 'stopped', scenario: null, ok: true, message: 'done' }),
+      start: async () => makeRunHandle(),
+      ensurePaused: async () => makeRunHandle(),
+      current: () => null,
+      attach: (target: { instance: string; run_id: string }) =>
+        makeRunHandle(target.instance, target.run_id),
       stop: async () => undefined,
       forceStop: async () => undefined,
     },
@@ -573,7 +630,9 @@ export function createSmokeFront(smoke: SmokeState): Front {
         subscribe: cell.subscribe,
         enqueue,
         write: (value: number | boolean | string) => enqueue(value).then((q) => q.applied()),
-        writeLatest: (value: number | boolean | string) => enqueue(value).then((q) => q.applied()),
+        writeLatest: (value: number | boolean | string) => {
+          void enqueue(value).then((q) => q.applied());
+        },
         bindRange: () => () => undefined,
       };
     },

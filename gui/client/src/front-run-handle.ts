@@ -3130,6 +3130,7 @@ export class RunHandleRegistry {
       }
 
       let settled = false;
+      let sawHolding = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let unregisterClose: (() => void) | undefined;
       const cleanups: (() => void)[] = [];
@@ -3235,8 +3236,16 @@ export class RunHandleRegistry {
           );
           return;
         }
-        // If paused at t=0 with holding explicitly false, initial hold has already been left.
-        if (session?.launcherState?.paused === true && session.launcherState.holding === false) {
+        // During 'starting' / 'waiting', --start-paused sets paused=true before hold_before_start sets holding=true.
+        // Only treat paused=true && holding=false as having left initial holding once running ('paused') or after holding=true was seen.
+        if (session?.launcherState?.holding === true) {
+          sawHolding = true;
+        }
+        if (
+          (s.run === 'paused' || sawHolding) &&
+          session?.launcherState?.paused === true &&
+          session.launcherState.holding === false
+        ) {
           finish(() =>
             reject(
               failWith(

@@ -17,8 +17,13 @@ import {
   missingVariables,
   pendingVariablePeers,
 } from '@vehicle-sil/gui-client';
-import { GUI_CLIENT, GUI_FRONT, readableSignal } from './gui-client';
-import { RunCommands } from './run-commands';
+import { GUI_CLIENT, readableSignal } from './gui-client';
+import {
+  ParsedStagedEntry,
+  RunCommands,
+  parseStagedParameterEntries,
+  validateStagedParameterCheck,
+} from './run-commands';
 import { ServerConnection } from './server-connection';
 
 /** Converts `CheckResult.participants[].variables` into `VariablePeer[]` for pre-run inspection/staging. */
@@ -78,7 +83,6 @@ export interface WatchedVariables {
  */
 @Injectable({ providedIn: 'root' })
 export class EcuVariables {
-  private readonly front = inject(GUI_FRONT);
   private readonly client = inject(GUI_CLIENT).variables;
   // 接続を始めさせる（変数の状態は WebSocket で届く）
   private readonly server = inject(ServerConnection);
@@ -155,8 +159,16 @@ export class EcuVariables {
   /** 最近の書き込みの結果（古い順）。 */
   readonly operations: Signal<readonly OperationView[]> = readableSignal(this.client.operations);
 
-  /** Step-0 parameters staged via `Front.stageParameters()`. */
-  readonly stagedParameters = readableSignal(this.front.stagedParameters);
+  private readonly fallbackStagedEntries = signal<ReadonlyMap<string, ParsedStagedEntry>>(
+    new Map(),
+  );
+  /** Step-0 parameters staged in UI-local state (delegated to `RunCommands`). */
+  readonly stagedParameters: Signal<ReadonlyMap<string, VariableScalar>> = computed(() => {
+    if (this.runCommands) return this.runCommands.stagedParameters();
+    const out = new Map<string, VariableScalar>();
+    for (const [key, entry] of this.fallbackStagedEntries()) out.set(key, entry.value);
+    return out;
+  });
   /** Number of currently staged Step-0 parameters. */
   readonly stagedParameterCount = computed(() => this.stagedParameters().size);
   /** True when pre-run Step-0 `role: parameter` staging is allowed (idle or ended, not actively running). */
@@ -216,17 +228,40 @@ export class EcuVariables {
 
   /** Stages a single `role: parameter` value for Step 0 of the next run. */
   stageParameter(ref: VariableRef, value: VariableScalar): void {
-    this.front.stageParameters([{ peer: ref.peer, name: ref.name, value }]);
+    this.stageParameters([{ peer: ref.peer, name: ref.name, value }]);
   }
 
   /** Stages one or more `role: parameter` values for Step 0 of the next run. */
   stageParameters(writes: StagedParameterInput): void {
-    this.front.stageParameters(writes);
+    const entries = parseStagedParameterEntries(writes);
+    validateStagedParameterCheck(entries, this.selectedCheck());
+    if (this.runCommands) {
+      this.runCommands.stageParameters(writes);
+      return;
+    }
+    if (entries.length === 0) return;
+    this.fallbackStagedEntries.update((prev) => {
+      const next = new Map(prev);
+      for (const entry of entries) next.set(entry.key, entry);
+      return next;
+    });
   }
 
   /** Clears all staged Step-0 parameters, or only the named `"Peer.variable"` keys. */
   clearStagedParameters(keys?: readonly string[]): void {
-    this.front.clearStagedParameters(keys);
+    if (this.runCommands) {
+      this.runCommands.clearStagedParameters(keys);
+      return;
+    }
+    this.fallbackStagedEntries.update((prev) => {
+      if (keys === undefined) return prev.size === 0 ? prev : new Map();
+      let changed = false;
+      const next = new Map(prev);
+      for (const key of keys) {
+        if (next.delete(key)) changed = true;
+      }
+      return changed ? next : prev;
+    });
   }
 
   /**

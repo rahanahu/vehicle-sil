@@ -257,15 +257,13 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         http.expectOne('api/app').flush(harness.app());
         await appP;
         fake.last().open();
-        fake
-          .last()
-          .send(
-            helloMsg({
-              stream_seq: 1,
-              instance: 'inst-1',
-              allowed: serverAllowed(1, startOk, notRunning),
-            }),
-          );
+        fake.last().send(
+          helloMsg({
+            stream_seq: 1,
+            instance: 'inst-1',
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+        );
         fake.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
         await vi.advanceTimersByTimeAsync(BATCH_MS);
 
@@ -1071,6 +1069,62 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       await stopP;
 
       front.close();
+    });
+
+    it('waits through pre-hold starting/waiting (paused=true, holding=false) until holding=true before staging Step-0 parameters', async () => {
+      const rig = await open();
+      await syncIdle(rig, 'inst-1');
+
+      const startP = rig.front.run.start(
+        { start_paused: true },
+        { file: 'forever.yaml', parameters: { 'Engine.k_p': 2.5 } },
+      );
+
+      const runReq = rig.http.expectOne('api/run');
+      expect(runReq.request.body).toMatchObject({
+        file: 'forever.yaml',
+        start_paused: true,
+        if_current: { instance: 'inst-1', run_id: null },
+      });
+      runReq.flush({ instance: 'inst-1', run_id: 'r-hold' });
+
+      // Real C++ launcher emits phase='starting' and phase='waiting' with paused=true, holding=false
+      // BEFORE hold_before_start() enters and sets holding=true.
+      await rig.deliver(
+        {
+          type: 'session',
+          stream_seq: 3,
+          session: summary({ phase: 'starting' }, 'r-hold'),
+        },
+        event(pausedAt(1, 0, 1, { phase: 'starting', holding: false }), 'r-hold'),
+        event(pausedAt(2, 0, 1, { phase: 'waiting', holding: false }), 'r-hold'),
+        varsMsg('r-hold', 'ready'),
+      );
+      // Still waiting for holding=true; must NOT have rejected or written yet.
+      rig.http.expectNone('api/write');
+
+      // Now hold_before_start() enters and emits holding=true:
+      await rig.deliver(event(pausedAt(3, 0, 1, { phase: 'waiting', holding: true }), 'r-hold'));
+
+      const writeReq = rig.http.expectOne('api/write');
+      expect(writeReq.request.body).toEqual({
+        instance: 'inst-1',
+        run_id: 'r-hold',
+        writes: { Engine: { k_p: 2.5 } },
+      });
+      writeReq.flush({ instance: 'inst-1', run_id: 'r-hold', operation: 1 });
+      await rig.deliver({
+        type: 'operation',
+        run_id: 'r-hold',
+        seq: 1,
+        state: 'queued',
+        done: false,
+        peers: { Engine: { state: 'queued', applied_at_ms: null, late: false, reason: null } },
+      });
+
+      const handle = await startP;
+      expect(handle.run_id).toBe('r-hold');
+      expect(handle.staged_operation?.seq).toBe(1);
     });
   });
 });

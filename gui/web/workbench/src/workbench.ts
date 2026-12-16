@@ -424,7 +424,7 @@ export class Workbench {
         watch(front.clock, (value) => this.clock.set(value)),
         watch(front.controls, (value) => this.controls.set(value)),
         watch(front.scenario, (value) => this.runScenario.set(value)),
-        watch(front.timelineUrl, (value) => this.timelineUrl.set(value)),
+        watch(front.timeline_url, (value) => this.timelineUrl.set(value)),
         watch(front.low.session.session, (value) => this.session.set(value)),
         watch(front.low.session.ready, (value) => this.sessionReady.set(value)),
         watch(front.low.variables.state, (value) => this.variables.set(value)),
@@ -691,22 +691,11 @@ export class Workbench {
     this.recordNext.set(record);
     this.recordingMeta.set(null);
     try {
-      // The answer identifies this start even if session notifications are delayed or another
-      // run starts before they arrive. RunControl adopts that same summary into the session feed.
       const intent = this.intent();
-      let startedId: string | null = null;
-      await front.run.start(intent, {
+      const started = await front.run.start(intent, {
         file: this.selectedFile(),
-        onStarted: (started) => {
-          startedId = started.run_id;
-        },
       });
-      if (startedId !== null) {
-        this.recordedRun.set(record ? startedId : null);
-      } else if (record) {
-        this.recordedRun.set(null);
-        this.notice.set('The run started, but its session could not be identified for recording.');
-      }
+      this.recordedRun.set(record ? started.run_id : null);
     } finally {
       this.pending.set(false);
       this.recordNext.set(false);

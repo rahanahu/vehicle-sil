@@ -193,6 +193,7 @@ describe('App', () => {
         link,
         run: 'running',
         run_id: 'r1',
+        target: null,
         file: 'sim.yaml',
         result: null,
         problem: null,
@@ -680,6 +681,7 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
       speed: 2,
       scenario: 'scenarios/a.yaml',
       case: 'c1',
+      if_current: { instance: '0123456789abcdef', run_id: null },
     });
     expect(runCommands.draftSpeed()).toBeUndefined();
     firstRun.flush(httpEx.get('run')?.response as object);
@@ -703,6 +705,7 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
       disable: [],
       variant: 'fast',
       speed: 'max',
+      if_current: { instance: '0123456789abcdef', run_id: null },
     });
     expect(runCommands.draftSpeed()).toBeUndefined();
     secondRun.flush(httpEx.get('run')?.response as object);
@@ -768,6 +771,7 @@ describe('ControlBar idle launch-intent overrides with real RunCommands off /run
       disable: [],
       variant: 'small',
       speed: 5,
+      if_current: { instance: '0123456789abcdef', run_id: 'ended-1' },
     });
     expect(runCommands.draftSpeed()).toBeUndefined();
     thirdRun.flush(httpEx.get('run')?.response as object);

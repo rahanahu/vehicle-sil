@@ -83,7 +83,7 @@
 
 ## 正面の口（`connect()`）
 
-`connect()` は `Front` を返します。リアクティブな `Readable` 状態（`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`runtime`、`outside`、`stagedParameters`）、Promise ベースの操作（`synced`、`run`、`time`、`stageParameters`、`clearStagedParameters`、`sweep`、`enqueueVariables`、`writeVariables`、`decodeCanBatch`、`exportCan`、`canMonitor`、`startCanMonitor`、`stopCanMonitor`、`waitCanMonitorReady`、`check`、`scenarios`、`saveScenario`、`connections`、`configs`、`recording`、`timeline`、`dashboard`、`prepare`、`readConfig`、`describeAgain`、`saveConfig`）、および変数ハンドル（`variable(ref)`）を提供します。土台の低水準クライアントは常に `front.low` から参照できます。
+`connect()` は `Front` を返します。リアクティブな `Readable` 状態（`status`、`clock`、`controls`、`scenario`、`timeline_url`、`runtime`、`outside`）、Promise ベースの操作（`synced`、`run`、`time`、`sweep`、`enqueueVariables`、`writeVariables`、`decodeCanBatch`、`exportCan`、`canMonitor`、`startCanMonitor`、`stopCanMonitor`、`waitCanMonitorReady`、`check`、`scenarios`、`saveScenario`、`connections`、`configs`、`recording`、`timeline`、`dashboard`、`prepare`、`readConfig`、`describeAgain`、`saveConfig`）、および変数ハンドル（`variable(ref)`）を提供します。土台の低水準クライアントは常に `front.low` から参照できます。
 
 ```ts
 import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
@@ -124,19 +124,19 @@ try {
 ### `run`、`time`、`until()`
 
 - **`synced(options?)`**: `status.link === 'online'` になるまで待ちます。`rejected`、`incompatible`、`offline`、または `close()` で即座に reject します。`timeoutMs` の既定値は `answerTimeoutMs`（または `ANSWER_TIMEOUT_MS`）です。失敗しても `status.problem` は書き換えません。
-- **`run.start(intent?, { file?, onStarted? }?)`**: 実行を開始します。`intent` は `schema/run-request.schema.json` のキー（`variant`、`params`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`disable`、`enable`、`manual`、`strict`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`connect`、`time_policy`）を取り、未指定キーは `null` ではなく省略します（`record_after_fail_ms` は `scenario` 指定時のみ有効です）。直近のセッションと同じ条件で再実行するときは、`session.intent` をそのまま渡せます: `await front.run.start(session.intent, { file: session.file })`（`session.intent.scenario` はルート相対パスのまま保持されています）。サーバーが開始を受け付けた時点で解決するため、新しい実行状態を読む前に `await front.run.ready()`（または `until()`）で待機してください。
-- **`run.ready(options?)`**: `status.run` が `'running'` または `'paused'` に到達するまで待ち（`status.link === 'connecting'` の間は初回同期を待ってから判定）、`FrontStatus` で解決します。異常終了（`launcher-crashed`）、終了（`ended` / `run-failed`）、停止中（`stopping`）、未実行（同期後の `not-running`）、接続失敗、または `close()` で即座に reject します。
-- **`run.done(options?)`**: `status.run` が `'ended'` または `'crashed'` になり非 null の `result` がそろうまで待ち（`status.link === 'connecting'` の間は初回同期を待ってから判定）、`FrontResult` で解決します。実行が無いとき（同期後の `not-running`）、接続失敗、または `close()` で即座に reject します。
-- **`run.stop()` / `run.forceStop(target?)`**: 実行を停止します。`await connect()` 直後の `link === 'connecting'` 中に `run.stop()`、`run.forceStop()`、`time.*()`、`variable().enqueue()` / `write()` を呼んだ場合、初回 WebSocket 同期の完了（上限 `answerTimeoutMs`）を自動で待ってから送出します。
+- **`run.start(intent?, { file?, parameters?, waitUntil?, signal?, timeoutMs? }?)`**: 実行を開始し、`POST api/run` と WebSocket `session` の登録が揃った時点（または `waitUntil: 'ready'` 指定時は `'running'` / `'paused'` と変数到達まで待った時点）で対象 Run に固定された `RunHandle` で解決します。`intent` は `schema/run-request.schema.json` のキー（`variant`、`params`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`disable`、`enable`、`manual`、`strict`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`connect`、`time_policy`）を取り、未指定キーは `null` ではなく省略します（`record_after_fail_ms` は `scenario` 指定時のみ有効です）。直近のセッションと同じ条件で再実行するときは、`session.intent` をそのまま渡せます: `const run = await front.run.start(session.intent, { file: session.file })`（`session.intent.scenario` はルート相対パスのまま保持されています）。
+- **`run.ensurePaused(intent?, options?)` / `run.current()` / `run.attach(target)`**: `ensurePaused()` は新規の停止実行を開始（または互換のある既存実行を一時停止して参加。`onExisting` で切替）し、一時停止と変数準備完了で `RunHandle` を返します。`current()` は現在の `RunHandle | null` を返し、`attach(target)` は既存の `RunTarget` に固定した `RunHandle` を返します。
+- **`RunHandle.ready(options?)` / `RunHandle.done(options?)`**: `run.ready()` は固定対象 Run が `'running'` または `'paused'` に到達するまで待ち（`waitForVariables` 既定 `true`）、`FrontStatus` で解決します。`run.done()` は `'ended'` または `'crashed'` になり非 null の `result` がそろうまで待ち、`FrontResult` で解決します。置換（`session-changed`）、失敗、または `close()` で即座に reject します。
+- **`run.stop(options?)` / `run.forceStop(options?)`**: 実行を停止します（`TimeActionOptions` `{ target?, signal?, timeoutMs? }` を受け取るか、`runHandle.stop()` / `runHandle.forceStop()` を直接呼びます）。`await connect()` 直後の `link === 'connecting'` 中に `run.stop()`、`run.forceStop()`、`time.*()`、`variable().enqueue()` / `write()` を呼んだ場合、初回 WebSocket 同期の完了（上限 `answerTimeoutMs`）を自動で待ってから送出します。
 - **`time.pause(options?)` / `resume(options?)` / `step(ms, options?)` / `runUntil(atMs, options?)` / `setSpeed(value, options?)`**: `TimeActionOptions`（`{ target?, signal?, timeoutMs? }`）を受け取ります（裸の `{ instance, run_id }` は実行時に `ActionError('invalid-argument', ..., 'refused')` で拒否されます）。`pause` は常に `POST /api/time` を送出し WS `state` の停止遷移完了で解決、`resume` は既に走行中なら無通信解決し停止中なら WS `state.paused === false` で解決、`step` / `runUntil` は `if_time_epoch` CAS 付きで送出し受理と厳密停止点（`paused_at_ns === BigInt(at_ms) * 1_000_000n`・`time_epoch === E + 1`・`holding === false`）の確定のみ（ライブ Watch UI の更新待ちなし）で 6 キーの `StepWindow`（`{ from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold }`）を返します。到達前に別クライアントや標準入力から別のコマンドや世代更新が入ると `ActionError('interrupted', ..., 'unknown')` で reject します。
 - **`until(source, test, { timeoutMs?, signal?, failIf? })`**: `test` を満たす最初の値で解決します（現在値も即検査）。`failIf(value)` が `ActionError`、`Reason`、`string`、または `true` を返すと `timeoutMs` を待たず即座に `ActionError` で reject します。それ以外のタイムアウトや中断では `ActionError('timeout' | 'aborted', ..., 'unknown')` で reject します（タイムアウト時は `(last observed: ...)` で最後に観測した値を含みます）。オプションは camelCase（`timeoutMs`、`signal`、`failIf`）のみで、未知キーは `unknown-field` で拒否されます。
-- **`timeline(options?)`、`timelineUrl`、`timelines` — 完了済み・`--speed max` 実行の調査**: `client.timeline({ runId?, url?, signal? })` は認証付きトランスポート経由でタイムライン JSON を取得します（`GET api/timeline/<run_id>` または相対パスの `options.url`。省略時は現在の `client.timelineUrl.get()` を使い、未生成なら `no-timeline` で reject。失敗しても `status.problem` は書き換えません）。`client.timelineUrl.get()`（および `session.timelineUrl`）はシナリオ実行と `record`・`record_events`・`record_can` 指定の手動実行の両方で `api/timeline/<run_id>` を指します。`client.timelines`（`Readable<readonly RetainedTimelineSummary[]>`、`front.low.session.timelines` のエイリアス）はサーバーが保持中のタイムライン一覧を古い順で保持し、`status` や `session` の購読者が `ended` を観測する前に原子的に更新されます。ライブ変数ポーリングでは取りこぼす完了後の実行や `--speed max` の高速実行を全ステップ精度で調べるには、このタイムライン JSON を取得してください（サーバーは `--keep-runs N` 件、既定 4 件を保持し、過去の成功 run より失敗 run を優先して残します）。
+- **`timeline(options?)`、`timeline_url`、`timelines` — 完了済み・`--speed max` 実行の調査**: `client.timeline({ runId?, url?, signal? })` は認証付きトランスポート経由でタイムライン JSON を取得します（`GET api/timeline/<run_id>` または相対パスの `options.url`。省略時は現在の `client.timeline_url.get()` を使い、未生成なら `no-timeline` で reject。失敗しても `status.problem` は書き換えません）。`client.timeline_url.get()`（および生 `SessionView` の `session.timelineUrl`）はシナリオ実行と `record`・`record_events`・`record_can` 指定の手動実行の両方で `api/timeline/<run_id>` を指します。`client.timelines`（`Readable<readonly RetainedTimelineSummary[]>`、`front.low.session.timelines` のエイリアス）はサーバーが保持中のタイムライン一覧を古い順で保持し、`status` や `session` の購読者が `ended` を観測する前に原子的に更新されます。ライブ変数ポーリングでは取りこぼす完了後の実行や `--speed max` の高速実行を全ステップ精度で調べるには、このタイムライン JSON を取得してください（サーバーは `--keep-runs N` 件、既定 4 件を保持し、過去の成功 run より失敗 run を優先して残します）。
 - **`dashboard(options?)`**: `options.file`（省略時は起動時のファイル）の隣のダッシュボードファイルを `GET api/dashboard` で読み込み、`Promise<DashboardResponse>` を返します。失敗しても `status.problem` は書き換えません。
 - **`waitCanMonitorReady(options?)` と `saveScenario(request)`**: `front.waitCanMonitorReady(options?)` は `GuiClient.waitCanMonitorReady()` へ委譲して CAN モニターの検出完了を待ち、`front.saveScenario(request)` は `GuiClient.saveScenario()` へ委譲して `POST /api/scenario` でシナリオを検証・原子的保存します（エラーは `ActionError` へ変換）。
 - **`problem` と `HttpError.detail`**: `ActionError` と `HttpError` はともに `code`（`HttpError` では `string | undefined`）および `detail`（`HttpError` では `unknown`、すなわち `this.problem?.detail` を返し、省略時または `problem === null` 時は `undefined`）を持ち、サーバーの構造化エラー詳細を参照できます。
 - **生 `SessionView` へのアクセス（`front.low.session.session.get()`）**: ログ、participant の状態/PID/終了コード、シナリオ手順詳細、`timelineUrl`、`intent`、`launcherState?.allowed` などの生データを参照するには `front.low.session.session.get()`（または `front.low.session.session.subscribe(...)`）から `SessionView | null` を読みます（サーバー単位の `allowed` は `front.low.session.allowed.get()` を参照してください）。
-- **ステップ 0 パラメーター・ステージング（`stageParameters`、`clearStagedParameters`、`stagedParameters`）**: `front.run.start(intent?)` の前に `role: "parameter"` 変数の値を予約できます。読み込み済みメタデータに対して `role === "parameter"` を検証し、`stagedParameters` が非空のときは内部で `start_paused: true` で起動して `t=0` で適用・確認し、呼び出し元が明示的に `start_paused: true` を指定していない限り自動で `resume()` します。ステージ済み Step-0 パラメーターとシナリオ実行は併用できません。`stagedParameters` が非空かつ `intent.scenario` に非空文字列が指定されている場合、`front.run.start()` および `front.sweep()` は `POST api/run` を送る前に即座に `ActionError('staged-parameters-with-scenario', ..., 'refused')` を投げます（シナリオの上書きには `intent.params` を使うか、ステージ済みパラメーターをクリアする／`sweep()` でシナリオなしの `runUntilMs` + `measure` を使ってください）。空の `parameters: {}` や `{ scenario: undefined }` による上書きは拒否されません。
-- **逐次パラメータースイープ（`front.sweep(cases, options?)`）**: ケースごとのステップ 0 パラメーター、任意の `runUntilMs` / `collect` / `measure` フック、および `AbortSignal` 中断に対応した連続実行を行い、中断・エラー時も購読リークなくケース別結果を収集します。`continueOnError: true` を指定した場合、`staged-parameters-with-scenario` の事前拒否はそのケースの `SweepCaseResult`（`ok: false`、`result: null`、`error: ActionError`）として記録されたうえで後続ケースが続行され、`finally` で元の `stagedParameters` が復元されます。
+- **ステップ 0 パラメーター・ステージング（`options.parameters`）**: `front.run.start(intent?, { parameters })` または `front.run.ensurePaused(intent?, { parameters })` の呼び出しごとに `role: "parameter"` 変数の値を指定します（新規起動時のみ許可、既存アクティブ Run への指定は `'run-mismatch'` で拒否）。読み込み済みメタデータに対して `role === "parameter"` を検証し、`parameters` が非空のときは内部で `start_paused: true` で起動して `t=0` の `holding` 中に適用・キュー（`run.staged_operation`）し、呼び出し元が明示的に `start_paused: true` を指定していない限り自動で `resume()` します。Step-0 パラメーターとシナリオ実行は併用できません（`ActionError('staged-parameters-with-scenario', ..., 'refused')`。シナリオの上書きには `intent.params` を使うか、`sweep()` でシナリオなしの `runUntilMs` + `measure` を使ってください）。
+- **逐次パラメータースイープ（`front.sweep(cases, options?)`）**: ケースごとのステップ 0 `parameters`、任意の `runUntilMs` / `collect` / `measure` フック、および `AbortSignal` 中断に対応した連続実行を行い、中断・エラー時も購読リークなく `SweepCaseResult[]`（`run_id`、`timeline_url`、`values`、`output`、`error`）を収集します。`continueOnError: true` を指定した場合、`staged-parameters-with-scenario` の事前拒否はそのケースの `SweepCaseResult`（`ok: false`、`result: null`、`error: ActionError`）として記録されたうえで後続ケースが続行されます。
 
 ### 変数 1 つを扱う（`client.variable(ref)`）
 
@@ -231,14 +231,15 @@ try {
 
 ### 2. `run.start()` 後に `starting` 状態の完了を待つ
 
-`client.run.start()` はサーバーが要求を受理した時点で解決するため、直後は `status.run === 'starting'` です。camelCase の `timeoutMs` を指定した `until()` で遷移を待ち、その後の `status.run` と `status.result` を確認します。
+`client.run.start()` は `POST api/run` の応答と WebSocket の登録が一致した時点で `RunHandle` で解決するため、直後は `status.run === 'starting'` の場合があります。`run.ready()`（または `start(..., { waitUntil: 'ready' })`）を使うか、camelCase の `timeoutMs` を指定した `until()` で遷移を待ち、その後の `status.run` と `status.result` を確認します。
 
 ```ts
 import { connect, until } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  await client.run.start({ start_paused: true });
+  const run = await client.run.start({ start_paused: true });
+  void run;
   const settled = await until(client.status, (s) => s.run !== 'starting' && s.run !== 'waiting', {
     timeoutMs: 30_000,
   });
@@ -532,7 +533,7 @@ if (runId) {
 </vsil-timeline>
 ```
 
-`<vsil-timeline>` は認証付きクライアントの `client.timeline()` でタイムライン JSON を取得し（`timeline()` を持たない独自 `Front` 実装時のみ `src` へフォールバック）、内部の `<vehicle-sil-timeline>` の `data` と `hidden` を管理します（中身が空なら既定要素を追加）。`timelineUrl` が `null` になったとき（または要素が切断されたとき）は進行中の取得を中断して `data = null`・`src` 除去でメモリを解放し、要素を隠して `data-timeline="none"` を設定します。タイムライン表示時に `<vehicle-sil-timeline>` が定義済みなら `data-timeline="shown"`、未定義なら `data-timeline="missing-element"` を付けて 1 回だけ `console.warn` を出し、後から定義された時点で自動的に `shown` へ切り替えます。タイムラインのスクリプト自体はページ側で読み込みます（`<script src="/timeline/vehicle-sil-timeline.js">` または `import '@vehicle-sil/gui-client/timeline'`）。
+`<vsil-timeline>` は認証付きクライアントの `client.timeline()` でタイムライン JSON を取得し（`timeline()` を持たない独自 `Front` 実装時のみ `src` へフォールバック）、内部の `<vehicle-sil-timeline>` の `data` と `hidden` を管理します（中身が空なら既定要素を追加）。`timeline_url` が `null` になったとき（または要素が切断されたとき）は進行中の取得を中断して `data = null`・`src` 除去でメモリを解放し、要素を隠して `data-timeline="none"` を設定します。タイムライン表示時に `<vehicle-sil-timeline>` が定義済みなら `data-timeline="shown"`、未定義なら `data-timeline="missing-element"` を付けて 1 回だけ `console.warn` を出し、後から定義された時点で自動的に `shown` へ切り替えます。タイムラインのスクリプト自体はページ側で読み込みます（`<script src="/timeline/vehicle-sil-timeline.js">` または `import '@vehicle-sil/gui-client/timeline'`）。
 
 ```ts
 import '@vehicle-sil/gui-client/elements'; // 18 個の部品を定義する
@@ -770,7 +771,7 @@ function describeSampleState(
 export function LiveAndTimelineBench() {
   const [front] = useState<Front>(() => createFront({ watchPeriodMs: 20 }));
   const status = useSyncExternalStore(front.status.subscribe, front.status.get);
-  const timelineUrl = useSyncExternalStore(front.timelineUrl.subscribe, front.timelineUrl.get);
+  const timelineUrl = useSyncExternalStore(front.timeline_url.subscribe, front.timeline_url.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
   const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
   const [runHistory, setRunHistory] = useState<string[]>([]);

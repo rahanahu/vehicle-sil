@@ -176,10 +176,27 @@ describe('RunPage', () => {
       disable: [],
       manual: [],
       speed: 1,
+      if_current: { instance: '0123456789abcdef', run_id: null },
     });
-    // 応答の要約をその場で当てる（通知を待たずに、停止が押せて、開始は押せない）
-    run.flush(response('run'));
+    // 応答の後に WS session が届くまでは開始・停止とも押せず、session 到達で停止が押せる
+    const runRes = response('run') as { run_id: string };
+    run.flush(runRes);
     await settle();
+    expect(disabled(button(fixture, 'start'))).toBe(true);
+    expect(disabled(button(fixture, 'stop'))).toBe(true);
+    const running = (server('ws-pass')[3] as { session: Record<string, unknown> }).session;
+    const runningLauncher = running['launcher'] as Record<string, unknown>;
+    await harness.sendSession(
+      {
+        ...running,
+        id: runRes.run_id,
+        file: 'bad-lines.yaml',
+        state: 'running',
+        launcher: { ...runningLauncher, running: true, exit_code: null, signal: null },
+        result: null,
+      },
+      1,
+    );
     expect(disabled(button(fixture, 'stop'))).toBe(false);
     expect(disabled(button(fixture, 'start'))).toBe(true);
   });
@@ -391,6 +408,7 @@ describe('RunPage', () => {
         manual: [],
         speed: 1,
         connect: { ETH_EXT: 'fake0' },
+        if_current: { instance: '0123456789abcdef', run_id: null },
       });
     } finally {
       pageIntent.update({ connect: undefined });
@@ -831,8 +849,21 @@ describe('RunPage', () => {
     await settle();
     await flushChecks();
 
-    // 3. Self-tab start succeeding clears local slots and strips ?timeline, ?compare, ?at
-    (await startRun(fixture)).flush(response('run'));
+    // 3. Self-tab start succeeding (Ack + WS session registration) clears local slots and strips ?timeline, ?compare, ?at
+    const runAck = response('run') as { run_id: string };
+    (await startRun(fixture)).flush(runAck);
+    harness.fake.last().send({
+      type: 'session',
+      stream_seq: 13,
+      session: {
+        ...baseEnded,
+        id: runAck.run_id,
+        state: 'running',
+        launcher: { ...baseLauncher, running: true, exit_code: null, signal: null },
+        result: null,
+      },
+    });
+    await advance(BATCH_MS);
     await settle();
     expect(store.localBefore()).toBeNull();
     expect(page.initialTimelineCursor()).toBeNull();

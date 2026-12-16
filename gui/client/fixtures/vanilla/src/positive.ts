@@ -22,6 +22,7 @@ import type {
   FrontResult,
   FrontStatus,
   FlatVariableWrites,
+  RunHandle,
   VariableInfo,
   WriteStatus,
 } from '@vehicle-sil/gui-client';
@@ -85,8 +86,18 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   ];
   const tlDoc: unknown = await front.timeline();
   const dash: DashboardResponse = await front.dashboard({ file: 'bench.yaml' });
-  const ready: FrontStatus = await front.run.ready();
-  const done: FrontResult = await front.run.done();
+  const runHandle: RunHandle = await front.run.start(
+    { start_paused: true },
+    { file: 'bench.yaml', parameters: { 'Engine.e.gain': 1 } },
+  );
+  const ensuredRun: RunHandle = await front.run.ensurePaused({}, { file: 'bench.yaml' });
+  const currentRun: RunHandle | null = front.run.current();
+  const attachedRun: RunHandle = front.run.attach(runHandle.target);
+  const tlUrl: string | null = front.timeline_url.get();
+  const ready: FrontStatus = await runHandle.ready();
+  const done: FrontResult = await runHandle.done();
+  await runHandle.stop();
+  await front.run.forceStop({ target: runHandle.target });
   const waited = await until(front.status, (s) => s.run === 'running', {
     failIf: (s) => (s.run === 'crashed' ? 'crashed' : false),
   });
@@ -110,6 +121,11 @@ export async function checkVanillaSdk(url: string): Promise<void> {
     dash,
     ready,
     done,
+    runHandle,
+    ensuredRun,
+    currentRun,
+    attachedRun,
+    tlUrl,
     waited,
     info,
     waveforms,
