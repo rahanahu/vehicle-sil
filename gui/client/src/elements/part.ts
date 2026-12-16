@@ -12,6 +12,7 @@ let ids = 0;
 export interface SessionHost extends HTMLElement {
   readonly front: Front;
   readonly intent: IntentStore;
+  _peekIntent?(): IntentStore | null;
   _registerBorrower(part: VsilPartElement): () => void;
 }
 
@@ -206,6 +207,18 @@ export abstract class VsilPartElement extends HTMLElement {
     if (this.#boundIntent !== null) return this.#boundIntent;
     if (this.#client !== null) return pageIntent;
     return findSessionHost(this)?.intent ?? pageIntent;
+  }
+
+  /**
+   * Like `intentStore()`, but reflects an upcoming rebind target and never lazily creates an owned
+   * `Front` on an enclosing `<vsil-session>`.
+   */
+  protected peekIntentStore(): IntentStore | null {
+    if (this.#boundIntent !== null && !this.#bindScheduled) return this.#boundIntent;
+    if (this.#client !== null) return pageIntent;
+    const session = findSessionHost(this);
+    if (!session) return pageIntent;
+    return typeof session._peekIntent === 'function' ? session._peekIntent() : session.intent;
   }
 
   /** Draws and subscribes. `alive()` turns false when the part has left the document or was bound again. */

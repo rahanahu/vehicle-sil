@@ -11,7 +11,7 @@ import type {
   Intent,
   Outside,
 } from '../index';
-import { registerFileInvalidator } from './page-intent';
+import { invalidateIntentForEffectiveFileChange, registerFileInvalidator } from './page-intent';
 import type { IntentPatch } from './page-intent';
 import { Part, h, setData } from './part';
 
@@ -332,13 +332,12 @@ export class VsilConnectElement extends Part {
       }),
     );
 
-    /** The page intent or effective file changed: reset on file switch, else check after settling while chosen. */
+    /** The page intent or effective file changed: reset atomically across file-scoped parts, else check after settling. */
     const changed = () => {
       if (!alive()) return;
       const nextFile = file();
       if (nextFile !== lastFile) {
-        const prevFile = lastFile;
-        resetForFileChange(nextFile, prevFile);
+        invalidateIntentForEffectiveFileChange(intentStore);
         if (!alive() || file() !== nextFile) return;
       }
       lastChosen = chosen();

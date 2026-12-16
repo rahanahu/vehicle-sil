@@ -66,13 +66,22 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       if (oldOwned !== null && oldOwned !== next) oldOwned.close();
     } else if (this.isConnected) {
       const prevInjected = this.#injectedClient;
-      const gen = ++this.#frontGen;
       const created = this.#createOwnedFront(true);
-      if (this.#frontGen !== gen || !this.isConnected || this.#injectedClient !== prevInjected) {
+      if (this.#injectedClient !== prevInjected) {
+        created.close();
+        return;
+      }
+      if (!this.isConnected) {
+        this.#closeGen++;
+        this.#frontGen++;
+        this.#stopOwnedAutoConnect();
+        this.#injectedClient = null;
+        this.#switchActiveFront(null);
         created.close();
         return;
       }
       this.#closeGen++;
+      this.#frontGen++;
       this.#stopOwnedAutoConnect();
       this.#injectedClient = null;
       this.#ownedFront = created;
@@ -162,6 +171,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     options?: boolean | EventListenerOptions,
   ): void {
     super.removeEventListener(type, listener, options);
+  }
+
+  /** @internal Returns this session's `IntentStore` without lazily creating a `Front`. */
+  _peekIntent(): IntentStore | null {
+    const existing = this.#injectedClient ?? this.#ownedFront;
+    return existing !== null ? intentFor(existing) : null;
   }
 
   /** @internal Registers a descendant `VsilPartElement` borrowing this session's `Front`. */
@@ -306,7 +321,15 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     let appLoading = false;
     let stopped = false;
     const ensureAppLoaded = () => {
-      if (stopped || appLoading || this.#ownedFront !== front || low.app?.get() !== null) return;
+      if (
+        stopped ||
+        appLoading ||
+        !this.isConnected ||
+        this.#ownedFront !== front ||
+        low.app?.get() !== null
+      ) {
+        return;
+      }
       if (typeof low.loadApp !== 'function') return;
       appLoading = true;
       void low.loadApp().then(
@@ -368,11 +391,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
 
   #switchActiveFront(next: Front | null): void {
     if (next === this.#activeFront) return;
+    const gen = this.#frontGen;
     this.#stopStatus();
     this.#activeFront = next;
     // Synchronously invalidate all borrowing children before exposing the new Front or closing the old one.
     this.#invalidateBorrowers();
-    if (this.isConnected && next !== null) {
+    if (this.#frontGen === gen && this.isConnected && next !== null && this.#activeFront === next) {
       this.#bindStatus(next);
     }
   }
@@ -431,6 +455,7 @@ class ConfigListOwner {
     const state = this.#fronts.get(client);
     if (!state) return;
     state.pickers.delete(picker);
+    let activeChanged = false;
     if (state.pickers.size === 0) {
       this.#fronts.delete(client);
       if (this.#activeFront === state) {
@@ -438,6 +463,7 @@ class ConfigListOwner {
         for (const candidate of this.#fronts.values()) {
           if (candidate.loaded) {
             this.#activeFront = candidate;
+            activeChanged = true;
             break;
           }
         }
@@ -447,6 +473,10 @@ class ConfigListOwner {
       this.#unsub?.();
       this.#unsub = null;
       configOwnersByStore.delete(this.#store);
+      return;
+    }
+    if (activeChanged) {
+      this.#reconcileIntent();
     }
   }
 
@@ -543,8 +573,24 @@ export class VsilConfigSelectElement extends Part {
   #syncingValue = false;
   #authoredValue: string | null = null;
   #pendingValueUpdate: string | null | undefined = undefined;
+  #pendingTargetStore: IntentStore | null = null;
+  #pendingTargetEpoch = 0;
+  #connectStore: IntentStore | null = null;
+  #connectEpoch = 0;
   readonly #seededIntents = new WeakSet<IntentStore>();
   #applyValueAttr: ((file: string | null) => boolean) | null = null;
+
+  #recordPendingValue(next: string | null): void {
+    this.#pendingValueUpdate = next;
+    if (this.isConnected) {
+      const store = this.peekIntentStore();
+      this.#pendingTargetStore = store;
+      this.#pendingTargetEpoch = store !== null ? intentFileEpoch(store) : 0;
+    } else {
+      this.#pendingTargetStore = null;
+      this.#pendingTargetEpoch = 0;
+    }
+  }
 
   get value(): string {
     return this.getAttribute('value') ?? '';
@@ -559,16 +605,28 @@ export class VsilConfigSelectElement extends Part {
       this.#syncingValue = false;
     }
     if (!this.isConnected) {
-      this.#pendingValueUpdate = next;
+      this.#recordPendingValue(next);
     } else {
       const applied = this.#applyValueAttr?.(next) ?? false;
-      if (!applied) this.#pendingValueUpdate = next;
+      if (!applied) this.#recordPendingValue(next);
     }
   }
 
   constructor() {
     super();
     this.upgrade('value');
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    if (!this.isConnected) return;
+    const store = this.peekIntentStore();
+    this.#connectStore = store;
+    this.#connectEpoch = store !== null ? intentFileEpoch(store) : 0;
+    if (this.#pendingValueUpdate !== undefined && this.#pendingTargetStore === null) {
+      this.#pendingTargetStore = store;
+      this.#pendingTargetEpoch = this.#connectEpoch;
+    }
   }
 
   override addEventListener<K extends keyof VsilConfigSelectEventMap>(
@@ -626,10 +684,10 @@ export class VsilConfigSelectElement extends Part {
     super.removeAttribute(qualifiedName);
     if (isValueAttr && !hadAttr) {
       if (!this.isConnected) {
-        this.#pendingValueUpdate = null;
+        this.#recordPendingValue(null);
       } else {
         const applied = this.#applyValueAttr?.(null) ?? false;
-        if (!applied) this.#pendingValueUpdate = null;
+        if (!applied) this.#recordPendingValue(null);
       }
     }
   }
@@ -644,11 +702,11 @@ export class VsilConfigSelectElement extends Part {
       this.#authoredValue = after || null;
       if (before === after) return;
       if (!this.isConnected) {
-        this.#pendingValueUpdate = this.#authoredValue;
+        this.#recordPendingValue(this.#authoredValue);
         return;
       }
       const applied = this.#applyValueAttr?.(this.#authoredValue) ?? false;
-      if (!applied) this.#pendingValueUpdate = this.#authoredValue;
+      if (!applied) this.#recordPendingValue(this.#authoredValue);
       return;
     }
     super.attributeChangedCallback(name, before, after);
@@ -656,14 +714,29 @@ export class VsilConfigSelectElement extends Part {
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
     const intentStore = this.intentStore();
-    let pendingValue = this.#pendingValueUpdate;
+    const rawPending = this.#pendingValueUpdate;
+    const pendingStore = this.#pendingTargetStore;
+    const pendingSnapEpoch = this.#pendingTargetEpoch;
     this.#pendingValueUpdate = undefined;
+    this.#pendingTargetStore = null;
+    this.#pendingTargetEpoch = 0;
+
+    const currentEpochNow = intentFileEpoch(intentStore);
+    const pendingSuperseded = pendingStore === intentStore && pendingSnapEpoch !== currentEpochNow;
+    let pendingValue = pendingSuperseded ? undefined : rawPending;
+    let pendingEpoch =
+      pendingValue !== undefined
+        ? pendingStore === intentStore
+          ? pendingSnapEpoch
+          : currentEpochNow
+        : currentEpochNow;
+    const bindEpoch = this.#connectStore === intentStore ? this.#connectEpoch : currentEpochNow;
+
     if (pendingValue === null) {
+      pendingEpoch = intentFileEpoch(intentStore) + 1;
       intentStore.setFile(null);
       if (!alive()) return;
     }
-    let pendingEpoch = intentFileEpoch(intentStore);
-    const bindEpoch = pendingEpoch;
 
     const select = h('select', { disabled: '' }, new Option(uiText('no-configs'), ''));
     root.append(select);
@@ -811,9 +884,9 @@ export class VsilConfigSelectElement extends Part {
         }
       } else {
         pendingValue = nextFile;
+        pendingEpoch = intentFileEpoch(intentStore) + 1;
         intentStore.setFile(nextFile);
         if (!alive()) return true;
-        pendingEpoch = intentFileEpoch(intentStore);
       }
       return true;
     };

@@ -481,8 +481,13 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
           expect(replacement.subscriptions()).toBe(0);
           expect(replacement.close).not.toHaveBeenCalled();
 
-          // Adjacent path: reentrant remove() inside connecting notification releases status watch and closes owned Front.
+          // Adjacent path: reentrant remove() inside connecting notification releases status watch, closes owned Front, and fires 0 GET api/app.
           if (inside) {
+            let appFetches = 0;
+            vi.stubGlobal('fetch', async () => {
+              appFetches++;
+              return Response.json(appResp);
+            });
             const s2 = document.createElement('vsil-session');
             s2.url = 'http://test.invalid/';
             s2.token = 'tok';
@@ -498,6 +503,7 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
             await settle();
             expect(s2.isConnected).toBe(false);
             expect(events2).toEqual([]);
+            expect(appFetches).toBe(0);
             expect(wsClosed).toBe(wsOpened);
             expect(owned2.low.connection.state.get()).toBe('closed');
           }
@@ -508,6 +514,104 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
       },
     );
   }
+
+  it('preserves front3 status subscription on reentrant client swap inside borrower teardown, and detaches external client on reentrant remove inside client=null', async () => {
+    // 1. #switchActiveFront reentrancy: s.client = front2 -> <vsil-connect> teardown -> intentStore subscriber sets s.client = front3.
+    const front1 = fakeFront();
+    const front2 = fakeFront();
+    const front3 = fakeFront();
+    front3.cells.status.patch({ file: 'third.yaml' });
+
+    const session = document.createElement('vsil-session');
+    session.client = front1;
+    const bridge = document.createElement('vsil-connect');
+    bridge.network = 'ETH_EXT';
+    session.append(bridge);
+    const seen: (string | null)[] = [];
+    session.addEventListener('vsil-status', (e) => seen.push(e.detail.file));
+    document.body.append(session);
+    await settle();
+
+    session.intent.update({ connect: { ETH_EXT: 'eth0' } });
+    let swappedToFront3 = false;
+    const off = intentFor(front1).subscribe(() => {
+      if (!swappedToFront3 && intentFor(front1).get().connect === undefined) {
+        swappedToFront3 = true;
+        session.client = front3;
+      }
+    });
+    session.client = front2;
+    off();
+
+    expect(swappedToFront3).toBe(true);
+    expect(session.front).toBe(front3);
+    expect(front1.subscriptions()).toBe(0);
+    expect(front2.subscriptions()).toBe(0);
+    expect(front3.subscriptions()).toBe(1);
+    front3.cells.status.patch({ file: 'third-next.yaml' });
+    expect(seen.slice(-2)).toEqual(['third.yaml', 'third-next.yaml']);
+    session.remove();
+    await settle();
+    expect(front3.subscriptions()).toBe(0);
+
+    // 2. set client(null) reentrancy: remove() inside new owned Front's connecting still clears session.client without closing ext1.
+    const real = await vi.importActual<typeof import('../index')>('../index');
+    const appResp = (buildProtocolExample('app') as { response: Record<string, unknown> }).response;
+    let opened = 0;
+    let closed = 0;
+    let activeSessionForRemove: HTMLElement | null = null;
+    vi.stubGlobal(
+      'WebSocket',
+      class {
+        constructor() {
+          opened++;
+          if (activeSessionForRemove) {
+            const target = activeSessionForRemove;
+            activeSessionForRemove = null;
+            target.remove();
+          }
+        }
+        close() {
+          closed++;
+        }
+      },
+    );
+    vi.stubGlobal('fetch', async () => Response.json(appResp));
+    created.factory = (opts) => real.createFront(opts) as unknown as FakeFront;
+
+    try {
+      const ext1 = fakeFront();
+      const s = document.createElement('vsil-session');
+      s.url = 'http://test.invalid/';
+      s.token = 'tok';
+      s.client = ext1;
+      document.body.append(s);
+      await settle();
+
+      activeSessionForRemove = s;
+      s.client = null;
+      await settle();
+
+      expect(s.isConnected).toBe(false);
+      expect(s.client).toBeNull();
+      expect(ext1.close).not.toHaveBeenCalled();
+      expect(ext1.subscriptions()).toBe(0);
+      expect(opened).toBe(1);
+      expect(closed).toBe(1);
+
+      // Next valid operation: re-appending creates a fresh owned Front instead of resurrecting ext1.
+      document.body.append(s);
+      await settle();
+      expect(s.client).toBeNull();
+      expect(s.front).not.toBe(ext1);
+      expect(opened).toBe(2);
+      s.remove();
+      await settle();
+      expect(closed).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('intentFor(front) and multi-session isolation', () => {
@@ -1388,6 +1492,39 @@ describe('<vsil-config-select>', () => {
     expect(session.intent.getFile()).toBe('d.yaml');
     run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'd.yaml' });
+    session.remove();
+    await settle();
+
+    // 3. Shared pageIntent with two pickers bound to distinct Fronts: removing p2 reconciles pageIntent back to p1's list.
+    const fA = fakeFront();
+    fA.spies.configs.mockResolvedValue({
+      files: [{ path: 'a.yaml', simulation: true }],
+      truncated: false,
+    });
+    const fB = fakeFront();
+    fB.spies.configs.mockResolvedValue({
+      files: [{ path: 'b.yaml', simulation: true }],
+      truncated: false,
+    });
+    const sharedP1 = document.createElement('vsil-config-select');
+    sharedP1.client = fA;
+    const sharedRun1 = document.createElement('vsil-run-controls');
+    sharedRun1.client = fA;
+    document.body.append(sharedP1, sharedRun1);
+    await settle();
+    expect(pageIntent.getFile()).toBe('a.yaml');
+
+    const sharedP2 = document.createElement('vsil-config-select');
+    sharedP2.client = fB;
+    document.body.append(sharedP2);
+    await settle();
+    expect(pageIntent.getFile()).toBe('b.yaml');
+
+    sharedP2.remove();
+    expect(pageIntent.getFile()).toBe('a.yaml');
+    expect(sharedP1.querySelector('select')!.value).toBe('a.yaml');
+    sharedRun1.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(fA.spies.start).toHaveBeenLastCalledWith({}, { file: 'a.yaml' });
   });
 
   it('honors later setFile(A)/reset() over earlier pending value=B during loading, reverse order, and detached value=null / removeAttribute("value") vs detached no-op', async () => {
@@ -1501,6 +1638,90 @@ describe('<vsil-config-select>', () => {
       const expected = mode === 'noop' ? fileB : fileA;
       expect(config.querySelector('select')!.value).toBe(expected);
       expect(startFile()).toBe(expected);
+      session.remove();
+      await settle();
+    }
+
+    // 5. Same-turn before microtask draw(): later setFile/reset wins over earlier config.value = B or null, and reverse wins.
+    for (const reset of [true, false]) {
+      const { front, session, config, startFile } = await mountSession();
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      session.prepend(config);
+      config.value = fileB;
+      if (reset) session.intent.reset();
+      else session.intent.setFile(fileA);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(startFile()).toBe(fileA);
+      session.remove();
+      await settle();
+    }
+    {
+      const { front, session, config, startFile } = await mountSession();
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      config.value = fileB;
+      session.prepend(config);
+      session.intent.setFile(fileA);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(startFile()).toBe(fileA);
+      session.remove();
+      await settle();
+    }
+    {
+      const { front, session, config, startFile } = await mountSession();
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      config.value = null;
+      session.prepend(config);
+      session.intent.setFile(fileB);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileB);
+      expect(startFile()).toBe(fileB);
+      session.remove();
+      await settle();
+    }
+    {
+      const { front, session, config, startFile } = await mountSession();
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      session.prepend(config);
+      session.intent.setFile(fileA);
+      config.value = fileB;
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileB);
+      expect(startFile()).toBe(fileB);
+      session.remove();
+      await settle();
+    }
+
+    // 6. Synchronous intentStore.subscribe overwrite during config.value = B while configs() is pending does not rewind to B.
+    for (const reset of [true, false]) {
+      const { front, session, config, startFile } = await mountSession();
+      const pending = deferred<ConfigList>();
+      front.spies.configs.mockReturnValueOnce(pending.promise);
+      config.remove();
+      session.prepend(config);
+      await settle();
+
+      let overrode = false;
+      const off = session.intent.subscribe(() => {
+        if (!overrode && session.intent.getFile() === fileB) {
+          overrode = true;
+          if (reset) session.intent.reset();
+          else session.intent.setFile(fileA);
+        }
+      });
+      config.value = fileB;
+      off();
+      expect(overrode).toBe(true);
+
+      pending.resolve(bothConfigs);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(startFile()).toBe(fileA);
       session.remove();
       await settle();
     }

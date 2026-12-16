@@ -30,6 +30,7 @@ type FileInvalidator = (silentUpdate: (patch: IntentPatch) => void) => void;
 interface IntentStoreInternals {
   readonly getFileEpoch: () => number;
   readonly registerFileInvalidator: (hook: FileInvalidator) => () => void;
+  readonly invalidateForEffectiveFileChange: () => void;
 }
 
 const internalsByStore = new WeakMap<IntentStore, IntentStoreInternals>();
@@ -44,11 +45,20 @@ export function intentFileEpoch(store: IntentStore): number {
 
 /**
  * @internal Registers a synchronous pre-notification file-change invalidator on `store`.
- * Runs inside `setFile()` after `file` changes and before public `subscribe()` observers are notified,
+ * Runs inside `setFile()` and `reset()` before public `subscribe()` observers are notified,
  * so public observers never see a new `file` paired with stale file-scoped choices.
  */
 export function registerFileInvalidator(store: IntentStore, hook: FileInvalidator): () => void {
   return internalsByStore.get(store)?.registerFileInvalidator(hook) ?? (() => undefined);
+}
+
+/**
+ * @internal Runs all registered file-change invalidators on `store` atomically (for example when
+ * `client.status.file` changes while `store.getFile() === null`) and emits at most one `notify()`
+ * only when at least one invalidator updated `intent`.
+ */
+export function invalidateIntentForEffectiveFileChange(store: IntentStore): void {
+  internalsByStore.get(store)?.invalidateForEffectiveFileChange();
 }
 
 function sanitize(raw: IntentPatch): Intent {
@@ -74,6 +84,18 @@ function createIntentStore(): IntentStore {
     intent = sanitize({ ...intent, ...patch });
   };
 
+  const runFileInvalidators = (
+    expectedEpoch: number,
+    apply: (patch: IntentPatch) => void,
+  ): boolean => {
+    for (const hook of [...fileInvalidators]) {
+      if (fileEpoch !== expectedEpoch) return false;
+      if (!fileInvalidators.has(hook)) continue;
+      hook(apply);
+    }
+    return fileEpoch === expectedEpoch;
+  };
+
   const notify = (): void => {
     const currentVersion = ++version;
     const snapshot = intent;
@@ -89,13 +111,10 @@ function createIntentStore(): IntentStore {
     getFile: (): string | null => file,
     setFile(nextFile: string | null): void {
       const normalized = normalizeFile(nextFile);
-      fileEpoch++;
+      const currentEpoch = ++fileEpoch;
       if (normalized === file) return;
       file = normalized;
-      for (const hook of [...fileInvalidators]) {
-        if (!fileInvalidators.has(hook)) continue;
-        hook(silentUpdate);
-      }
+      if (!runFileInvalidators(currentEpoch, silentUpdate)) return;
       notify();
     },
     subscribe(listener: Listener, options?: SubscribeOptions): () => void {
@@ -134,7 +153,8 @@ function createIntentStore(): IntentStore {
     reset(next: Intent = {}): void {
       intent = sanitize(next);
       file = null;
-      fileEpoch++;
+      const currentEpoch = ++fileEpoch;
+      if (!runFileInvalidators(currentEpoch, silentUpdate)) return;
       notify();
     },
   };
@@ -146,6 +166,16 @@ function createIntentStore(): IntentStore {
       return () => {
         fileInvalidators.delete(hook);
       };
+    },
+    invalidateForEffectiveFileChange(): void {
+      let mutated = false;
+      const currentEpoch = fileEpoch;
+      const completed = runFileInvalidators(currentEpoch, (patch) => {
+        silentUpdate(patch);
+        mutated = true;
+      });
+      if (!completed || !mutated) return;
+      notify();
     },
   });
 
