@@ -107,14 +107,29 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
         assert (body["session"]["phase"], body["session"]["time"]) == ("waiting", None)
         status, _ = await c.post("api/time", {"command": "step", "ms": 200, "run_id": session["id"], "instance": instance})
         assert status == 200
-        got = await ws.until(is_values(paused=True, sim_ms=200))
-        applied = next(m for m in ws.received if is_operation(1, "applied")(m))
+        # GetSnapshot and the operation stream can reach the socket in either order.
+        stopped = applied = None
+
+        def got_both(m: dict) -> bool:
+            nonlocal stopped, applied
+            if m.get("run_id") != session["id"]:
+                return False
+            if stopped is None and is_values(1, paused=True, sim_ms=200)(m):
+                stopped = m
+            if applied is None and m["type"] == "operation" and m["seq"] == 1:
+                if m["done"] or m["state"] == "applied":
+                    applied = m
+            return stopped is not None and applied is not None
+
+        await ws.until(got_both)
+        assert applied["state"] == "applied"
         assert applied["done"] is True and applied["peers"] == {
             "Engine": {"state": "applied", "applied_at_ms": 0, "late": False, "reason": None, "applied_writes": 2,
                        "failed_write": None}}
         # Standing still at 200: every step that began before it is in (and the one that begins there has
         # run too), for every peer.
-        assert got[-1]["peers"] == {
+        assert stopped["sim_ns"] == 200_000_000
+        assert stopped["peers"] == {
             "Engine": {
                 "sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2,
                 "values": {"ecu.connected": True, "engine.demand": 40.0, "engine.speed": 600, "engine.mode": 1},
