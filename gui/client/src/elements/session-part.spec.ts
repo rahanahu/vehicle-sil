@@ -838,4 +838,214 @@ describe('<vsil-config-select>', () => {
     expect(intentFor(f1).getFile()).toBe('b.yaml');
     expect(cfgC.value).toBe('b.yaml');
   });
+
+  it('keeps displayed config aligned with POST api/run after reset, setFile(null), and value=null without waiting for status', async () => {
+    for (const mode of ['reset', 'setFile(null)', 'value=null'] as const) {
+      const front = fakeFront();
+      front.cells.status.patch({ file: 'connect.yaml' });
+      front.spies.configs.mockResolvedValue({
+        files: [
+          { path: 'connect.yaml', simulation: true },
+          { path: 'simulation.yaml', simulation: true },
+        ],
+        truncated: false,
+      });
+
+      const session = document.createElement('vsil-session');
+      session.client = front;
+      const cfg = document.createElement('vsil-config-select');
+      const run = document.createElement('vsil-run-controls');
+      session.append(cfg, run);
+      document.body.append(session);
+      await settle();
+
+      const sel = cfg.querySelector('select')!;
+      expect(sel.value).toBe('connect.yaml');
+
+      // User selects B directly: Start sends B.
+      sel.value = 'simulation.yaml';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(sel.value).toBe('simulation.yaml');
+      session.intent.update({ speed: 2 });
+
+      if (mode === 'reset') session.intent.reset();
+      else if (mode === 'setFile(null)') session.intent.setFile(null);
+      else cfg.value = null;
+      await settle();
+
+      // Display must align immediately with fallback A without waiting for a status update.
+      expect(session.intent.getFile()).toBeNull();
+      if (mode === 'reset') expect(session.intent.get().speed).toBeUndefined();
+      const shownBeforeClick = sel.value;
+      run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+      expect(front.spies.start).toHaveBeenLastCalledWith(mode === 'reset' ? {} : { speed: 2 }, {
+        file: 'connect.yaml',
+      });
+      expect(shownBeforeClick).toBe('connect.yaml');
+      expect(cfg.value).toBe('connect.yaml');
+
+      // Next valid operation: user selects B again -> Start sends B.
+      sel.value = 'simulation.yaml';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+      expect(front.spies.start).toHaveBeenLastCalledWith(mode === 'reset' ? {} : { speed: 2 }, {
+        file: 'simulation.yaml',
+      });
+
+      // Explicit file attribute on run-controls keeps precedence over both intent and status.file.
+      run.file = 'explicit.yaml';
+      await settle();
+      run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+      expect(front.spies.start).toHaveBeenLastCalledWith(mode === 'reset' ? {} : { speed: 2 }, {
+        file: 'explicit.yaml',
+      });
+
+      session.remove();
+      await settle();
+    }
+  });
+
+  it('drops old intent file when configs() succeeds with an empty list, but preserves it on fetch failure', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'connect.yaml' });
+    front.spies.configs.mockResolvedValueOnce({
+      files: [
+        { path: 'connect.yaml', simulation: true },
+        { path: 'simulation.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, run);
+    document.body.append(session);
+    await settle();
+
+    const sel = cfg.querySelector('select')!;
+    sel.value = 'simulation.yaml';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(session.intent.getFile()).toBe('simulation.yaml');
+
+    // Fetch failure on remount must NOT wipe the previous selection, and retries when online.
+    front.spies.configs.mockRejectedValueOnce(new Error('503 temporary'));
+    cfg.remove();
+    session.prepend(cfg);
+    await settle();
+    expect(session.intent.getFile()).toBe('simulation.yaml');
+
+    // Successful empty list clears the old choice, disables select, and lets Start fall back to status.file.
+    front.spies.configs.mockResolvedValueOnce({ files: [], truncated: false });
+    front.cells.status.patch({ link: 'online' });
+    await settle();
+    expect(cfg.querySelector('select')!.disabled).toBe(true);
+    expect(session.intent.getFile()).toBeNull();
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'connect.yaml' });
+
+    // Explicit file attribute still wins over empty config list.
+    run.file = 'override.yaml';
+    await settle();
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'override.yaml' });
+
+    // Next valid operation: remounting with a non-empty list restores selection cleanly.
+    front.spies.configs.mockResolvedValueOnce({
+      files: [{ path: 'simulation.yaml', simulation: true }],
+      truncated: false,
+    });
+    cfg.remove();
+    session.prepend(cfg);
+    await settle();
+    expect(cfg.querySelector('select')!.disabled).toBe(false);
+    expect(session.intent.getFile()).toBe('simulation.yaml');
+  });
+
+  it('does not open WebSocket or GET api/app when reading front/intent detached, connects on mount/remount, and keeps active instance open on session.client = session.front', async () => {
+    const real = await vi.importActual<typeof import('../index')>('../index');
+    created.factory = (opts) => real.createFront(opts) as unknown as FakeFront;
+
+    let opened = 0;
+    let closed = 0;
+    let appFetches = 0;
+    vi.stubGlobal(
+      'WebSocket',
+      class {
+        constructor() {
+          opened++;
+        }
+        close() {
+          closed++;
+        }
+      },
+    );
+    vi.stubGlobal('fetch', async () => {
+      appFetches++;
+      return Response.json({
+        app: 'vehicle-sil',
+        version: '0.0.0',
+        initial_file: 'connect.yaml',
+        features: [],
+        limits: { speed_min: 0.1, speed_max: 10, speed_default: 1 },
+      });
+    });
+
+    try {
+      // 1. Pre-connect read + draft config must not open WebSocket or fetch api/app until mounted.
+      const pre = document.createElement('vsil-session');
+      pre.url = 'http://test.invalid/';
+      pre.token = 'tok';
+      pre.intent.setFile('simulation.yaml');
+      await settle();
+      expect([opened, closed, appFetches]).toEqual([0, 0, 0]);
+
+      document.body.append(pre);
+      await settle();
+      expect([opened, closed, appFetches]).toEqual([1, 0, 1]);
+      expect(pre.intent.getFile()).toBe('simulation.yaml');
+
+      // 2. Teardown closes owned Front; reading intent/front while detached opens 0 WebSockets / 0 fetches.
+      pre.remove();
+      await settle();
+      expect([opened, closed, appFetches]).toEqual([1, 1, 1]);
+
+      void pre.intent;
+      void pre.front;
+      await settle();
+      expect([opened, closed, appFetches]).toEqual([1, 1, 1]);
+
+      // 3. Remount after detached read connects cleanly and closes on next teardown.
+      document.body.append(pre);
+      await settle();
+      expect([opened, closed, appFetches]).toEqual([2, 1, 2]);
+      pre.remove();
+      await settle();
+      expect([opened, closed, appFetches]).toEqual([2, 2, 2]);
+
+      // 4. Transferring active owned Front via `session.client = session.front` must NOT close it.
+      const handoff = document.createElement('vsil-session');
+      handoff.url = 'http://test.invalid/';
+      handoff.token = 'tok';
+      document.body.append(handoff);
+      await settle();
+      expect([opened, closed]).toEqual([3, 2]);
+
+      const active = handoff.front;
+      handoff.client = active;
+      await settle();
+      expect([opened, closed]).toEqual([3, 2]);
+      expect(handoff.front).toBe(active);
+
+      // Disconnecting after handoff must never close the now-external Front.
+      handoff.remove();
+      await settle();
+      expect([opened, closed]).toEqual([3, 2]);
+      active.close();
+      expect([opened, closed]).toEqual([3, 3]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

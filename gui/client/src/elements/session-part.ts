@@ -20,6 +20,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
 
   #injectedClient: Front | null = null;
   #ownedFront: Front | null = null;
+  #ownedStarted = false;
+  #ownedAutoConnectStop: (() => void) | null = null;
   #activeFront: Front | null = null;
   #statusStop: (() => void) | null = null;
   #statusGen = 0;
@@ -30,10 +32,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   get front(): Front {
     if (this.#injectedClient !== null) return this.#injectedClient;
     if (this.#ownedFront !== null) return this.#ownedFront;
-    const created = this.#createOwnedFront();
+    const autoConnect = this.isConnected;
+    const created = this.#createOwnedFront(autoConnect);
     this.#ownedFront = created;
+    this.#ownedStarted = autoConnect;
     this.#activeFront = created;
-    if (this.isConnected) this.#bindStatus(created);
+    if (autoConnect) this.#bindStatus(created);
     return created;
   }
 
@@ -51,16 +55,20 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (next === this.#injectedClient) return;
     if (next !== null) {
       this.#closeGen++;
+      this.#stopOwnedAutoConnect();
       this.#injectedClient = next;
       const oldOwned = this.#ownedFront;
       this.#ownedFront = null;
+      this.#ownedStarted = false;
       this.#switchActiveFront(next);
-      oldOwned?.close();
+      if (oldOwned !== null && oldOwned !== next) oldOwned.close();
     } else if (this.isConnected) {
-      const created = this.#createOwnedFront();
+      const created = this.#createOwnedFront(true);
       this.#closeGen++;
+      this.#stopOwnedAutoConnect();
       this.#injectedClient = null;
       this.#ownedFront = created;
+      this.#ownedStarted = true;
       this.#switchActiveFront(created);
     } else {
       this.#closeGen++;
@@ -162,9 +170,13 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       target = this.#injectedClient;
     } else if (this.#ownedFront !== null) {
       target = this.#ownedFront;
+      if (!this.#ownedStarted) {
+        this.#startOwnedFront(target);
+      }
     } else {
-      target = this.#createOwnedFront();
+      target = this.#createOwnedFront(true);
       this.#ownedFront = target;
+      this.#ownedStarted = true;
     }
     const changed = target !== this.#activeFront;
     this.#activeFront = target;
@@ -184,7 +196,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         if (this.#closeGen !== gen) return;
         if (this.isConnected) return;
         if (this.#ownedFront !== candidate) return;
+        this.#stopOwnedAutoConnect();
         this.#ownedFront = null;
+        this.#ownedStarted = false;
         if (this.#activeFront === candidate) this.#activeFront = null;
         candidate.close();
       });
@@ -197,18 +211,22 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (!this.isConnected) {
       if (this.#ownedFront === null) return;
       this.#closeGen++;
+      this.#stopOwnedAutoConnect();
       const oldOwned = this.#ownedFront;
       this.#ownedFront = null;
+      this.#ownedStarted = false;
       this.#switchActiveFront(null);
       oldOwned.close();
       return;
     }
     // Validate and construct the replacement before mutating `#ownedFront` so an invalid attribute
     // never orphans the previous owned Front or wedges subsequent valid attribute updates.
-    const nextOwned = this.#createOwnedFront();
+    const nextOwned = this.#createOwnedFront(true);
     this.#closeGen++;
+    this.#stopOwnedAutoConnect();
     const oldOwned = this.#ownedFront;
     this.#ownedFront = nextOwned;
+    this.#ownedStarted = true;
     this.#switchActiveFront(nextOwned);
     oldOwned?.close();
   }
@@ -222,20 +240,67 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     }
   }
 
-  #buildFrontOptions(): CreateFrontOptions {
+  #buildFrontOptions(autoConnect: boolean): CreateFrontOptions {
     const rawUrl = this.getAttribute('url');
     const rawToken = this.getAttribute('token');
     const rawPeriod = this.getAttribute('watch-period-ms');
     return {
-      autoConnect: true,
+      autoConnect,
       ...(rawUrl !== null && rawUrl !== '' ? { baseUrl: rawUrl } : {}),
       ...(rawToken !== null && rawToken !== '' ? { token: rawToken } : {}),
       ...(rawPeriod !== null && rawPeriod !== '' ? { watchPeriodMs: Number(rawPeriod) } : {}),
     };
   }
 
-  #createOwnedFront(): Front {
-    return createFront(this.#buildFrontOptions());
+  #createOwnedFront(autoConnect: boolean): Front {
+    return createFront(this.#buildFrontOptions(autoConnect));
+  }
+
+  #stopOwnedAutoConnect(): void {
+    const stop = this.#ownedAutoConnectStop;
+    this.#ownedAutoConnectStop = null;
+    stop?.();
+  }
+
+  #startOwnedFront(front: Front): void {
+    this.#stopOwnedAutoConnect();
+    this.#ownedStarted = true;
+    const low = front.low as
+      | {
+          connect?: () => void;
+          loadApp?: () => Promise<unknown>;
+          app?: { get: () => unknown };
+          connection?: { state: { subscribe: (fn: (s: string) => void) => () => void } };
+        }
+      | undefined;
+    if (typeof low?.connect !== 'function') return;
+    let appLoading = false;
+    let stopped = false;
+    const ensureAppLoaded = () => {
+      if (stopped || appLoading || low.app?.get() !== null) return;
+      if (typeof low.loadApp !== 'function') return;
+      appLoading = true;
+      void low.loadApp().then(
+        () => {
+          appLoading = false;
+        },
+        () => {
+          appLoading = false;
+        },
+      );
+    };
+    const unsub =
+      typeof low.connection?.state?.subscribe === 'function'
+        ? low.connection.state.subscribe((connState) => {
+            if (connState === 'open') ensureAppLoaded();
+          })
+        : undefined;
+    this.#ownedAutoConnectStop = () => {
+      stopped = true;
+      unsub?.();
+    };
+    low.connect();
+    ensureAppLoaded();
   }
 
   #stopStatus(): void {
@@ -409,6 +474,28 @@ export class VsilConfigSelectElement extends Part {
       }
     };
 
+    const syncDisplay = () => {
+      if (!alive() || !loaded || availablePaths.length === 0) return;
+      const currentFile = intentStore.getFile();
+      if (currentFile !== null) {
+        if (availablePaths.includes(currentFile)) {
+          if (select.value !== currentFile) select.value = currentFile;
+          if (this.getAttribute('value') !== currentFile) syncValueAttr(currentFile);
+        }
+        return;
+      }
+      const statusFile = client.status.get().file;
+      const fallback =
+        statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null;
+      if (fallback !== null) {
+        if (select.value !== fallback) select.value = fallback;
+        if (this.getAttribute('value') !== fallback) syncValueAttr(fallback);
+      } else {
+        if (select.value !== '') select.value = '';
+        if (this.hasAttribute('value')) syncValueAttr(null);
+      }
+    };
+
     const loadConfigs = () => {
       abort();
       const nextController = new AbortController();
@@ -423,10 +510,12 @@ export class VsilConfigSelectElement extends Part {
           const simFiles = list.files.filter((entry) => entry.simulation);
           availablePaths = simFiles.map((entry) => entry.path);
           if (availablePaths.length === 0) {
+            pendingValue = undefined;
             select.replaceChildren(new Option(uiText('no-configs'), ''));
             select.disabled = true;
             syncValueAttr(null);
             setData(this, 'configs', 'none');
+            intentStore.setFile(null);
             return;
           }
           select.replaceChildren(...availablePaths.map((path) => new Option(path, path)));
@@ -486,6 +575,7 @@ export class VsilConfigSelectElement extends Part {
           intentStore.setFile(nextFile);
         } else if (nextFile === null) {
           intentStore.setFile(null);
+          syncDisplay();
         }
       } else {
         intentStore.setFile(nextFile);
@@ -499,28 +589,13 @@ export class VsilConfigSelectElement extends Part {
       watch(client.status, (status) => {
         if (status.link === 'online' && !loaded && !loading) {
           loadConfigs();
-        } else if (
-          loaded &&
-          intentStore.getFile() === null &&
-          status.file !== null &&
-          availablePaths.includes(status.file)
-        ) {
-          select.value = status.file;
-          syncValueAttr(status.file);
+        } else {
+          syncDisplay();
         }
       }),
     );
 
-    this.own(
-      intentStore.subscribe(() => {
-        if (!alive() || !loaded) return;
-        const currentFile = intentStore.getFile();
-        if (currentFile !== null && availablePaths.includes(currentFile)) {
-          if (select.value !== currentFile) select.value = currentFile;
-          if (this.getAttribute('value') !== currentFile) syncValueAttr(currentFile);
-        }
-      }),
-    );
+    this.own(intentStore.subscribe(syncDisplay));
 
     this.own(
       onUiTextChange(() => {

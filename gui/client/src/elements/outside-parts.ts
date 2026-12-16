@@ -165,30 +165,36 @@ export class VsilConnectElement extends Part {
     /** The user has opened the choice: a refused check may list the network again (once). */
     let opened = false;
     let relisted = false;
+    let listSeq = 0;
     let listing: Promise<void> | null = null;
     const list = (): Promise<void> => {
       if (listing) return listing; // one list at a time: a press and the keys that follow ask once
+      const seq = ++listSeq;
+      const requestedFile = file();
       select.setAttribute('aria-busy', 'true');
-      listing = client
-        .connections({ network }, { file: file() })
+      const current = client
+        .connections({ network }, { file: requestedFile })
         .then(
           (entries) => {
-            if (!alive()) return;
+            if (!alive() || seq !== listSeq || file() !== requestedFile) return;
             setData(this, 'error', null);
             fill(entries);
           },
           (error: unknown) => {
-            if (!alive()) return;
+            if (!alive() || seq !== listSeq || file() !== requestedFile) return;
             setData(this, 'error', codeOf(error));
             listNotes = [messageOf(error)];
             sayNotes();
           },
         )
         .finally(() => {
-          listing = null;
-          select.removeAttribute('aria-busy');
+          if (seq === listSeq && listing === current) {
+            listing = null;
+            select.removeAttribute('aria-busy');
+          }
         });
-      return listing;
+      listing = current;
+      return current;
     };
 
     /** The targets in the answer's order, under the name of their backend; a backend that has no list is a note. */
@@ -275,8 +281,49 @@ export class VsilConnectElement extends Part {
       );
     };
 
-    /** The page intent changed: check it again after it settles, while this network has a choice. */
+    let lastFile: string | undefined = file();
+    let lastChosen: string = chosen();
+
+    /** Invalidates file-scoped connection options, notes, checks, and (when switching from a known file) stale choice. */
+    const resetForFileChange = (nextFile: string | undefined, prevFile: string | undefined) => {
+      const prevChosen = lastChosen;
+      lastFile = nextFile;
+      listSeq++;
+      listing = null;
+      select.removeAttribute('aria-busy');
+      opened = false;
+      relisted = false;
+      clearTimeout(timer);
+      stopAsking();
+      checks++;
+      checked = null;
+      select.replaceChildren(new Option(noneText(), 'none'));
+      written = null;
+      listNotes = [];
+      reverted = null;
+      setData(this, 'reverted', null);
+      setData(this, 'error', null);
+      sayNotes();
+      findings.replaceChildren();
+      const currentChosen = chosen();
+      if (prevFile !== undefined && currentChosen !== 'none' && currentChosen === prevChosen) {
+        lastChosen = 'none';
+        write('none');
+      } else {
+        lastChosen = currentChosen;
+      }
+    };
+
+    /** The page intent or effective file changed: reset on file switch, else check after settling while chosen. */
     const changed = () => {
+      if (!alive()) return;
+      const nextFile = file();
+      if (nextFile !== lastFile) {
+        const prevFile = lastFile;
+        resetForFileChange(nextFile, prevFile);
+        if (!alive() || file() !== nextFile) return;
+      }
+      lastChosen = chosen();
       show();
       clearTimeout(timer);
       if (chosen() === 'none') {
@@ -286,7 +333,7 @@ export class VsilConnectElement extends Part {
         findings.replaceChildren();
         return;
       }
-      if (keyOf(intentStore.get(), file()) === checked) return;
+      if (keyOf(intentStore.get(), nextFile) === checked) return;
       stopAsking(); // the check of the intent before is not wanted any more
       timer = setTimeout(check, CHECK_DELAY_MS);
     };
@@ -300,6 +347,7 @@ export class VsilConnectElement extends Part {
       if (!PASSING_KEYS.has(event.key)) open();
     });
     select.addEventListener('change', () => {
+      if (!alive()) return;
       reverted = null;
       setData(this, 'reverted', null);
       relisted = false;
@@ -307,6 +355,11 @@ export class VsilConnectElement extends Part {
       write(select.value);
     });
     this.own(intentStore.subscribe(changed));
+    this.own(
+      watch(client.status, () => {
+        if (file() !== lastFile) changed();
+      }),
+    );
     this.own(
       onUiTextChange(() => {
         const noneOption = [...select.options].find((o) => o.value === 'none');
@@ -317,9 +370,13 @@ export class VsilConnectElement extends Part {
       clearTimeout(timer);
       stopAsking();
       checks++;
+      listSeq++;
+      listing = null;
+      select.removeAttribute('aria-busy');
       setData(this, 'network', null);
       setData(this, 'chosen', null);
       setData(this, 'reverted', null);
+      setData(this, 'error', null);
       if (chosen() !== 'none') write('none'); // a choice that is not on the page connects nothing
     });
     changed();

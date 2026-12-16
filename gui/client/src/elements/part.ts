@@ -152,6 +152,7 @@ export abstract class VsilPartElement extends HTMLElement {
   #session: SessionHost | null = null;
   #boundIntent: IntentStore | null = null;
   #bindings = 0;
+  #boundGen: number | null = null;
   #bindScheduled = false;
   #root: HTMLElement | null = null;
   #sentence: string | null = null;
@@ -214,8 +215,12 @@ export abstract class VsilPartElement extends HTMLElement {
     alive: () => boolean,
   ): void | Promise<void>;
 
-  /** Stops `stop` when the part is unbound. */
+  /** Stops `stop` when the part is unbound, or immediately if the current binding was already invalidated. */
   protected own(stop: () => void): void {
+    if (this.#boundGen !== this.#bindings || this.#bindScheduled || !this.isConnected) {
+      stop();
+      return;
+    }
     this.#stops.push(stop);
   }
 
@@ -291,6 +296,7 @@ export abstract class VsilPartElement extends HTMLElement {
   }
 
   #clear(): void {
+    this.#boundGen = null;
     this.#sentence = null;
     this.#session = null;
     this.#boundIntent = null;
@@ -304,6 +310,7 @@ export abstract class VsilPartElement extends HTMLElement {
   async #bind(): Promise<void> {
     this.#clear();
     const binding = ++this.#bindings;
+    this.#boundGen = binding;
     const alive = () => binding === this.#bindings && !this.#bindScheduled && this.isConnected;
     let shared = false;
     try {

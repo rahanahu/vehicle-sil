@@ -498,6 +498,139 @@ describe('<vsil-connect>', () => {
     expect(front.subscriptions()).toBe(0);
     expect(part.dataset['network']).toBeUndefined();
   });
+
+  it('drops bridge choice, invalidates late A/A->B->A lists and retries on session file change while keeping explicit-file, other-network, unrelated-intent, and sibling-session state', async () => {
+    const front1 = fakeFront();
+    front1.cells.status.patch({ file: 'connect.yaml' });
+    front1.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'connect.yaml', simulation: true },
+        { path: 'simulation.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    const front2 = fakeFront();
+    front2.cells.status.patch({ file: 'connect.yaml' });
+
+    const session1 = document.createElement('vsil-session');
+    session1.client = front1;
+    const cfg = document.createElement('vsil-config-select');
+    const run = document.createElement('vsil-run-controls');
+    const bridge = document.createElement('vsil-connect');
+    bridge.network = 'ETH_EXT';
+    const fixedBridge = document.createElement('vsil-connect');
+    fixedBridge.network = 'CAN_FIXED';
+    fixedBridge.file = 'fixed.yaml';
+    session1.append(cfg, run, bridge, fixedBridge);
+
+    const session2 = document.createElement('vsil-session');
+    session2.client = front2;
+    const siblingBridge = document.createElement('vsil-connect');
+    siblingBridge.network = 'ETH_EXT';
+    session2.append(siblingBridge);
+
+    document.body.append(session1, session2);
+    await settle();
+
+    const cfgSel = cfg.querySelector('select')!;
+    const ethSel = bridge.querySelector('select')!;
+    const fixedSel = fixedBridge.querySelector('select')!;
+    const sibSel = siblingBridge.querySelector('select')!;
+
+    // 1. Deliberate connection on file A is preserved across unrelated intent updates.
+    front1.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValueOnce(LIST);
+    front2.spies.connections.mockResolvedValueOnce(LIST);
+    await open(ethSel);
+    await open(fixedSel);
+    await open(sibSel);
+    choose(ethSel, 'eth0');
+    choose(fixedSel, 'eth1');
+    choose(sibSel, 'eth0');
+
+    session1.intent.update({ speed: 2 });
+    expect(session1.intent.get().connect).toEqual({ ETH_EXT: 'eth0', CAN_FIXED: 'eth1' });
+
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front1.spies.start).toHaveBeenLastCalledWith(
+      { speed: 2, connect: { ETH_EXT: 'eth0', CAN_FIXED: 'eth1' } },
+      { file: 'connect.yaml' },
+    );
+
+    // 2. Switching config A -> B synchronously drops ETH_EXT before Start, while keeping explicit-file CAN_FIXED and sibling session2.
+    choose(cfgSel, 'simulation.yaml');
+    expect(session1.intent.get().connect).toEqual({ CAN_FIXED: 'eth1' });
+    expect(session2.intent.get().connect).toEqual({ ETH_EXT: 'eth0' });
+    expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front1.spies.start).toHaveBeenLastCalledWith(
+      { speed: 2, connect: { CAN_FIXED: 'eth1' } },
+      { file: 'simulation.yaml' },
+    );
+
+    // 3. Late connections() response from B must NOT leak into A, and A -> B -> A must not clobber new B request state.
+    const lateB = deferred<ConnectEntry[]>();
+    front1.spies.connections.mockReturnValueOnce(lateB.promise);
+    ethSel.dispatchEvent(new Event('pointerdown'));
+    expect(ethSel.getAttribute('aria-busy')).toBe('true');
+
+    // Switch B -> A -> B while lateB is still pending, then open on B again (freshB).
+    choose(cfgSel, 'connect.yaml');
+    expect(ethSel.hasAttribute('aria-busy')).toBe(false);
+    choose(cfgSel, 'simulation.yaml');
+
+    const freshB = deferred<ConnectEntry[]>();
+    front1.spies.connections.mockReturnValueOnce(freshB.promise);
+    ethSel.dispatchEvent(new Event('pointerdown'));
+    expect(ethSel.getAttribute('aria-busy')).toBe('true');
+
+    // Late resolution from the earlier B request must be ignored and must NOT clear freshB's aria-busy.
+    lateB.resolve(LIST);
+    await settle();
+    expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
+    expect(ethSel.getAttribute('aria-busy')).toBe('true');
+
+    // Fresh B list resolves cleanly and lets user select a new target on B.
+    freshB.resolve([
+      {
+        backend: 'packet',
+        value: 'ethB0',
+        label: 'ethB0',
+        detail: 'up',
+        usable: true,
+        reason: null,
+      },
+    ]);
+    await settle();
+    expect(ethSel.hasAttribute('aria-busy')).toBe(false);
+    choose(ethSel, 'ethB0');
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front1.spies.start).toHaveBeenLastCalledWith(
+      { speed: 2, connect: { CAN_FIXED: 'eth1', ETH_EXT: 'ethB0' } },
+      { file: 'simulation.yaml' },
+    );
+
+    // 4. In-flight target-not-listed retry on B is invalidated when switching back to A.
+    const retryList = deferred<ConnectEntry[]>();
+    front1.spies.check.mockImplementationOnce((_intent: unknown, opts?: { file?: string }) =>
+      opts?.file === 'simulation.yaml'
+        ? Promise.reject(new ActionError('target-not-listed', 'list again', 'refused'))
+        : Promise.resolve(checked([])),
+    );
+    front1.spies.connections.mockReturnValueOnce(retryList.promise);
+    await settleCheck();
+    const callsBeforeSwitch = front1.spies.check.mock.calls.length;
+    choose(cfgSel, 'connect.yaml');
+    retryList.resolve(LIST);
+    await settle();
+    await settleCheck();
+    // Only fixedBridge ('fixed.yaml') may re-check the updated intent; bridge ('connect.yaml'/'simulation.yaml') must NOT.
+    const postSwitchFiles = front1.spies.check.mock.calls
+      .slice(callsBeforeSwitch)
+      .map((call) => (call[1] as { file?: string } | undefined)?.file);
+    expect(postSwitchFiles.every((f) => f === 'fixed.yaml')).toBe(true);
+    expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
+    expect(session1.intent.get().connect).toEqual({ CAN_FIXED: 'eth1' });
+  });
 });
 
 const outside = (fields: Partial<Outside> = {}): Outside => ({
