@@ -430,6 +430,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
 
   const runRegistryInst = new RunHandleRegistry({
     low,
+    http,
     sessionFeed,
     lifecycleGate,
     actions,

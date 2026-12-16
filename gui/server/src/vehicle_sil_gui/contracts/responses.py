@@ -287,7 +287,7 @@ class WriteResponse(ContractModel):
     operation: NonNegInt
 
 
-RunSnapshotPeerStatus = Literal["observed", "waiting", "not-settled", "disconnected"]
+RunSnapshotPeerStatus = Literal["observed", "waiting", "not-settled", "disconnected", "missing"]
 VariableAvailabilityState = Literal["active", "inactive", "unknown"]
 
 

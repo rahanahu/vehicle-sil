@@ -11,6 +11,13 @@ import {
 import { Snapshot, linkOf, linkProblem, resultFor, sameData, simMsOf } from './front-compose';
 import { bindRangeControl } from './front-range';
 import {
+  runQueryCanWindow,
+  runReadSnapshot,
+  runStepAndRead,
+  type RunOpsContext,
+} from './front-run-ops';
+import type { HttpTransport } from './http';
+import {
   CheckMetadataCache,
   assertParameterMeta,
   isActiveRunState,
@@ -20,6 +27,11 @@ import {
   type AbortSignalLike,
   ActionError,
   type BindRangeOptions,
+  type CanFramesWindowFilter,
+  type CanJ1939WindowFilter,
+  type CanWindowFilter,
+  type CanWindowRange,
+  type CanWindowResult,
   type EnsurePausedOptions,
   type ExistingRunPolicy,
   type FlatVariableWrites,
@@ -31,8 +43,11 @@ import {
   type FrontStatus,
   type FrontVariable,
   type Intent,
+  type PropOf,
+  type QueryWindowOptions,
   type QueuedWrite,
   type RangeInputLike,
+  type ReadSnapshotResult,
   type Reason,
   type RunActionOptions,
   type RunHandle,
@@ -45,8 +60,11 @@ import {
   type RunVariableWriteLatestOptions,
   type RunWriteAppliedOptions,
   type RunWriteOptions,
+  type StepAndReadInput,
+  type StepAndReadResult,
   type TimeActionOptions,
   type UntilOptions,
+  type VariableRefMap,
   type VariableSubscribeOptions,
   type VariableView,
   type WriteResult,
@@ -115,6 +133,7 @@ interface ObservedRunSnapshot {
   timeline_url: string | null;
   sim_ms: number | null;
   paused: boolean;
+  recordedCan: boolean | null;
 }
 
 interface PendingStartObservation {
@@ -157,6 +176,19 @@ function unknownOperationView(runId: string, seq: number): OperationView {
     done: false,
     peers: {},
   };
+}
+
+function extractRecordedCan(session: SessionView): boolean | null {
+  if (session.intent?.record_can !== undefined) {
+    return Boolean(session.intent.record_can);
+  }
+  if (session.can && session.can.state !== 'off') {
+    return true;
+  }
+  if (session.can?.reason === 'not-requested') {
+    return false;
+  }
+  return null;
 }
 
 function extractSessionSnapshot(instance: string, session: SessionView): ObservedRunSnapshot {
@@ -208,6 +240,7 @@ function extractSessionSnapshot(instance: string, session: SessionView): Observe
     timeline_url: session.timelineUrl ?? null,
     sim_ms: simMsOf(session),
     paused: state === 'paused',
+    recordedCan: extractRecordedCan(session),
   };
 }
 
@@ -555,6 +588,7 @@ function makeReplacedVariableView(
 
 export interface RunHandleRegistryDeps {
   readonly low: GuiClient;
+  readonly http: HttpTransport;
   readonly sessionFeed: SessionFeed;
   readonly lifecycleGate: RunLifecycleGate;
   readonly actions: FrontActions;
@@ -588,6 +622,7 @@ class RunHandleImpl implements RunHandle {
   private terminalResult: FrontResult | null;
   private replacedFlag: boolean;
   private stagedOp: FrontQueuedOperation | null;
+  private recordedCan: boolean | null = null;
 
   private statusSubCount = 0;
   private statusUpstreamUnsubs: (() => void)[] = [];
@@ -610,6 +645,7 @@ class RunHandleImpl implements RunHandle {
       readonly timelineUrl: string | null;
       readonly simMs: number | null;
       readonly stagedOperation: FrontQueuedOperation | null;
+      readonly recordedCan?: boolean | null;
     },
   ) {
     this.pinnedTarget = copyTarget(init.target);
@@ -624,6 +660,8 @@ class RunHandleImpl implements RunHandle {
     this.terminalResult = init.terminalResult;
     this.replacedFlag = init.replaced;
     this.stagedOp = init.stagedOperation;
+    this.recordedCan = init.recordedCan ?? null;
+    this.captureRecordedCanFromSession();
     this.statusCell = new Writable<RunHandleStatus | null>(null, sameData, registry.deps.onError);
 
     const getStatus = (): RunHandleStatus => {
@@ -813,6 +851,7 @@ class RunHandleImpl implements RunHandle {
     if (snap.file !== null) this.frozenFile = snap.file;
     if (snap.timeline_url !== null) this.frozenTimelineUrl = snap.timeline_url;
     if (snap.sim_ms !== null) this.frozenSimMs = snap.sim_ms;
+    if (snap.recordedCan !== null) this.recordedCan = snap.recordedCan;
     if (snap.terminalState !== null) {
       this.terminalState = snap.terminalState;
       if (snap.terminalResult !== null) {
@@ -830,6 +869,41 @@ class RunHandleImpl implements RunHandle {
   private isCurrentSession(): boolean {
     if (this.readOnlyUnknown || this.replacedFlag) return false;
     return sameRunTarget(this.registry.deps.low.session.currentTarget(), this.pinnedTarget);
+  }
+
+  private captureRecordedCanFromSession(): void {
+    const session = this.registry.deps.low.session.session.get();
+    if (!session || session.id !== this.run_id) return;
+    const rc = extractRecordedCan(session);
+    if (rc !== null) this.recordedCan = rc;
+  }
+
+  private makeOpsContext(): RunOpsContext {
+    return {
+      target: this.target,
+      low: this.registry.deps.low,
+      http: this.registry.deps.http,
+      actions: this.registry.deps.actions,
+      snapshot: this.registry.deps.snapshot,
+      isClosed: this.registry.deps.isClosed,
+      makeCloseHook: this.registry.deps.makeCloseHook,
+      isReplaced: () => this.replacedFlag,
+      isReadOnlyUnknown: () => this.readOnlyUnknown,
+      isCurrentSession: () => this.isCurrentSession(),
+      guardActiveMutation: () => this.guardActiveMutation(),
+      getStagedOperationSeqForInitialStep: () =>
+        this.readOnlyUnknown || this.replacedFlag
+          ? null
+          : this.registry.getStagedOperationSeqForInitialStep(this.pinnedTarget),
+      markStagedOperationConsumed: (seq: number) => {
+        if (this.readOnlyUnknown) return;
+        this.registry.markStagedOperationConsumed(this.pinnedTarget, seq);
+      },
+      getRecordedCan: () => {
+        this.captureRecordedCanFromSession();
+        return this.recordedCan;
+      },
+    };
   }
 
   private computeStatus(): RunHandleStatus {
@@ -1712,6 +1786,42 @@ class RunHandleImpl implements RunHandle {
     });
   }
 
+  readSnapshot<const R extends VariableRefMap>(
+    read: R,
+    options?: QueryWindowOptions,
+  ): Promise<ReadSnapshotResult<R>> {
+    return runReadSnapshot(this.makeOpsContext(), read, options);
+  }
+
+  stepAndRead<const O extends StepAndReadInput>(
+    options: O,
+  ): Promise<StepAndReadResult<PropOf<O, 'read'>, PropOf<O, 'writes'>>> {
+    return runStepAndRead(this.makeOpsContext(), options);
+  }
+
+  queryCanWindow(
+    window: CanWindowRange,
+    filter: CanJ1939WindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'j1939'>>;
+  queryCanWindow(
+    window: CanWindowRange,
+    filter?: CanFramesWindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'frames'>>;
+  queryCanWindow(
+    window: CanWindowRange,
+    filter: CanWindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'frames'> | CanWindowResult<'j1939'>>;
+  queryCanWindow(
+    window: CanWindowRange,
+    filter?: CanWindowFilter,
+    options?: QueryWindowOptions,
+  ): Promise<CanWindowResult<'frames'> | CanWindowResult<'j1939'>> {
+    return runQueryCanWindow(this.makeOpsContext(), window, filter, options);
+  }
+
   timeline(options?: { readonly signal?: AbortSignalLike | undefined }): Promise<unknown> {
     let validated: { signal?: AbortSignalLike };
     try {
@@ -1732,6 +1842,7 @@ export class RunHandleRegistry {
   private currentStagedOp: {
     readonly target: RunTarget;
     readonly operation: FrontQueuedOperation;
+    consumed: boolean;
   } | null = null;
   private lastObserved: ObservedRunSnapshot | null = null;
   private pendingStart: PendingStartObservation | null = null;
@@ -1803,12 +1914,43 @@ export class RunHandleRegistry {
     if (!sameRunTarget(this.deps.low.session.currentTarget(), target)) {
       return;
     }
-    this.currentStagedOp = { target: copyTarget(target), operation };
+    const session = this.deps.low.session.session.get();
+    const consumed =
+      session !== null && session.id === target.run_id && session.launcherState?.holding === false;
+    this.currentStagedOp = { target: copyTarget(target), operation, consumed };
     this.forEachCurrentHandle((h) => {
       if (sameRunTarget(h.target, target)) {
         h.setStagedOperation(operation);
       }
     });
+  }
+
+  getStagedOperationSeqForInitialStep(target: RunTarget): number | null {
+    const rec = this.currentStagedOp;
+    if (rec === null || !sameRunTarget(rec.target, target) || rec.consumed) {
+      return null;
+    }
+    const session = this.deps.low.session.session.get();
+    if (
+      sameRunTarget(this.deps.low.session.currentTarget(), target) &&
+      session !== null &&
+      session.id === target.run_id &&
+      session.launcherState?.holding === false
+    ) {
+      rec.consumed = true;
+      return null;
+    }
+    return rec.operation.seq;
+  }
+
+  markStagedOperationConsumed(target: RunTarget, seq: number): void {
+    if (
+      this.currentStagedOp !== null &&
+      sameRunTarget(this.currentStagedOp.target, target) &&
+      this.currentStagedOp.operation.seq === seq
+    ) {
+      this.currentStagedOp.consumed = true;
+    }
   }
 
   private bumpRevisionDeferred(): () => void {
@@ -1908,6 +2050,13 @@ export class RunHandleRegistry {
     // 3. Apply final session of this batch.
     this.currentRunTarget = nextTarget;
     if (transition.instance !== null && transition.session !== null) {
+      if (
+        this.currentStagedOp !== null &&
+        sameRunTarget(this.currentStagedOp.target, nextTarget) &&
+        transition.session.launcherState?.holding === false
+      ) {
+        this.currentStagedOp.consumed = true;
+      }
       const finalSnap = extractSessionSnapshot(transition.instance, transition.session);
       this.lastObserved = finalSnap;
       this.forEachCurrentHandle((h) => {
@@ -1982,6 +2131,7 @@ export class RunHandleRegistry {
       timelineUrl: session.timelineUrl ?? null,
       simMs: simMsOf(session),
       stagedOperation: this.stagedOperationFor(target),
+      recordedCan: extractRecordedCan(session),
     });
     this.currentRunTarget = copyTarget(target);
     this.currentActiveHandle = handle;
@@ -2024,6 +2174,7 @@ export class RunHandleRegistry {
         timelineUrl: snap?.timeline_url ?? null,
         simMs: snap?.sim_ms ?? null,
         stagedOperation: this.stagedOperationFor(target),
+        recordedCan: snap?.recordedCan ?? null,
       });
       this.currentRunTarget = copyTarget(target);
       if (isLiveCurrent) {
@@ -2047,6 +2198,7 @@ export class RunHandleRegistry {
         timelineUrl: obs.timeline_url,
         simMs: obs.sim_ms,
         stagedOperation: this.stagedOperationFor(target),
+        recordedCan: obs.recordedCan,
       });
     }
     // Unknown target: permanent read-only handle that NEVER auto-promotes even if a run with the same target appears later.
@@ -2082,6 +2234,7 @@ export class RunHandleRegistry {
       timelineUrl: snap.timeline_url,
       simMs: snap.sim_ms,
       stagedOperation: stagedOp,
+      recordedCan: snap.recordedCan,
     });
     if (isCurrent) {
       this.registerLiveHandle(handle);

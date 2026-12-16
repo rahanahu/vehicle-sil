@@ -533,10 +533,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       expect(cur1).toBe(cur2);
       expect(cur1.active).toBe(true);
       expect(cur1.joined_existing).toBe(true);
-      // Verify PR4b methods are NOT present in PR4a.
-      expect('readSnapshot' in cur1).toBe(false);
-      expect('stepAndRead' in cur1).toBe(false);
-      expect('queryCanWindow' in cur1).toBe(false);
+      // Verify PR4b run operations are exposed on RunHandle.
+      expect(typeof cur1.readSnapshot).toBe('function');
+      expect(typeof cur1.stepAndRead).toBe('function');
+      expect(typeof cur1.queryCanWindow).toBe('function');
       // Verify Front.peers reflects catalog reactively.
       expect(rig.front.peers.get().map((p) => p.name)).toEqual(['Engine']);
 

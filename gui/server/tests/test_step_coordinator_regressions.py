@@ -15,9 +15,10 @@ from conftest import CONFIGS, Client, Gui
 from fake_runtime import DEFAULT_FEATURES, FakeLauncher, FakeRun, FakeRuntime, default_check_result
 
 from vehicle_sil_gui import step_coordinator as step_coord_mod
-from vehicle_sil_gui.contracts import StepAndReadErrorDetail, StepAndReadResponse
+from vehicle_sil_gui.contracts import StepAndReadErrorDetail, StepAndReadResponse, VariableRefInput
+from vehicle_sil_gui.refusal import Refused
 from vehicle_sil_gui.server import GuiServer, Options
-from vehicle_sil_gui.step_coordinator_payload import build_write_outcomes
+from vehicle_sil_gui.step_coordinator_payload import build_write_outcomes, parse_read_refs
 from vehicle_sil_gui.source import (
     ListSample,
     OperationInfo,
@@ -3642,6 +3643,107 @@ def test_stage3_pre_dispatch_interrupt_recovery_and_bidirectional_write_exclusio
                 assert await _recording_write_count(env) == 2
 
                 await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_parse_read_refs_dual_format_and_known_dotted_peer_omission_not_missing() -> None:
+    """parse_read_refs preserves dotted peers in {peer, name}; Stage 7 RPC omission of known dotted peer is 409 snapshot-inconsistent."""
+    import pytest
+
+    parsed = parse_read_refs({
+        "a": "Engine.engine.speed",
+        "b": {"peer": "ecu.left", "name": "rpm"},
+        "c": VariableRefInput(peer="ecu.right", name="eng.temp"),
+    })
+    assert parsed == {
+        "a": ("Engine", "engine.speed"),
+        "b": ("ecu.left", "rpm"),
+        "c": ("ecu.right", "eng.temp"),
+    }
+    for bad in (
+        {"": "Engine.rpm"},
+        {"x": "NoDot"},
+        {"x": {"peer": "", "name": "rpm"}},
+        {"x": {"peer": "ecu.left", "name": ""}},
+        {"x": {"peer": "ecu.left", "name": "rpm", "extra": 1}},
+        {"x": 123},
+    ):
+        with pytest.raises(Refused) as exc_info:
+            parse_read_refs(bad)
+        assert exc_info.value.status == 400
+        assert exc_info.value.code == "invalid-field"
+        assert exc_info.value.detail["mutated"] is False
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            assert src.sink is not None
+            src.sink.on_peers([
+                PeerInfo("ecu.left", "l1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+            ], [])
+            src.samples["ecu.left"] = ListSample("l1", 0, 1, [800])
+
+            # Omit known dotted peer "ecu.left" only in Stage 7 (post-step) snapshot reply -> 409 snapshot-inconsistent
+            orig_on_snapshot = src.on_snapshot
+
+            def omit_dotted_on_settle(_src: _RegressionSource, _peers: list[str], settle: bool) -> None:
+                if settle:
+                    _src.samples.pop("ecu.left", None)
+
+            src.on_snapshot = omit_dotted_on_settle
+
+            async def _read_snapshot_omitted(peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+                src.read_snapshot_calls.append((list(peers), settle, timeout_s))
+                returned = [p for p in peers if not (settle and p == "ecu.left")]
+                return SnapshotInfo(
+                    time=src.time,
+                    samples={p: src.samples.get(p) for p in returned},
+                    consistent=True,
+                    settled=True,
+                    peer_settled={p: True for p in returned},
+                    peer_availability={p: dict(src.peer_availability[p]) for p in returned if p in src.peer_availability},
+                    peer_connected={p: True for p in returned},
+                    peer_virtual_time={p: True for p in returned},
+                )
+
+            src.read_snapshot = _read_snapshot_omitted  # type: ignore[method-assign]
+
+            fake_run.time_commands.clear()
+            t_req = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "read": {
+                            "left_rpm": {"peer": "ecu.left", "name": "rpm"},
+                            "ghost": {"peer": "ghost.ecu", "name": "rpm"},
+                        },
+                    },
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            _emit_command(
+                fake_run,
+                command="step",
+                cmd_id=fake_run.time_commands[0]["id"],
+                accepted=True,
+                ms=10,
+                at_ms=10,
+                time_epoch=2,
+            )
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=2)
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+            code, err = await t_req
+            assert code == 409 and err["error"]["code"] == "snapshot-inconsistent", (code, err)
+            assert err["error"]["detail"]["mutated"] is True
+            assert err["error"]["detail"]["phase"] == "snapshot"
+            src.on_snapshot = orig_on_snapshot
+            await fake_run.finish()
 
     asyncio.run(scenario())
 

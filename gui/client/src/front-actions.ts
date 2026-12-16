@@ -3,7 +3,7 @@
 // allocates a non-colliding wire ID and returns the authoritative `decision: TimeCommandDecision`,
 // while `pause`, `resume`, `step`, and `runUntil` confirm completion strictly via WS `state` on the
 // same target `T = (instance, run_id)` and WebSocket connection epoch `L`.
-import type { GuiClient } from './client';
+import { clientVariableBinder, type GuiClient } from './client';
 import { HttpError, HttpTransport, errorMessage } from './http';
 import type {
   AbortSignalLike,
@@ -27,6 +27,7 @@ import {
 import { isRunActive } from './session-state';
 import { linkOf, linkProblem, runOf } from './front-compose';
 import {
+  readStepWindowWire,
   readTimeResponse,
   type CheckResult,
   type CheckTextRequest,
@@ -128,11 +129,32 @@ function abortedActionError(
   return new ActionError('aborted', message, outcome);
 }
 
+function normalizeActionErrorDetail(detail: unknown): {
+  readonly detail: unknown;
+  readonly hasNormalizedTime: boolean;
+} {
+  if (typeof detail !== 'object' || detail === null || Array.isArray(detail)) {
+    return { detail, hasNormalizedTime: false };
+  }
+  const rec = detail as Record<string, unknown>;
+  const rawTime = rec['time'];
+  if (typeof rawTime === 'object' && rawTime !== null && !Array.isArray(rawTime)) {
+    try {
+      const normalizedTime = readStepWindowWire(rawTime, 'error.detail.time');
+      return { detail: { ...rec, time: normalizedTime }, hasNormalizedTime: true };
+    } catch {
+      return { detail, hasNormalizedTime: false };
+    }
+  }
+  return { detail, hasNormalizedTime: false };
+}
+
 /**
  * Turns what went wrong on the way to the server into an ActionError following §6 outcome precedence:
- * 1. `detail.mutated === true` -> `'unknown'` (even on HTTP 409; preserves `detail` and `operation`).
+ * 1. `detail.mutated === true` (or `detail.mutated !== false` with known side effects `operation` /
+ *    normalized `detail.time`) -> `'unknown'` (even on HTTP 409; preserves `normalizedDetail` and `operation`).
  * 2. `detail.mutated === false` + HTTP 4xx (or pre-send allowlisted 503) -> `'refused'` (never downgrades unconfirmed 5xx).
- * 3. Standard HTTP 4xx (without `mutated: true`) or pre-send allowlisted 503 -> `'refused'`.
+ * 3. Standard HTTP 4xx (without `mutated: true` or known side effects) or pre-send allowlisted 503 -> `'refused'`.
  * 4. Network drop, abort, timeout, or 5xx -> `'unknown'`.
  */
 export function actionError(error: unknown, fallbackRunId = ''): ActionError {
@@ -143,15 +165,16 @@ export function actionError(error: unknown, fallbackRunId = ''): ActionError {
     return new ActionError('aborted', msg, 'unknown');
   }
   if (error instanceof HttpError) {
-    const detail = error.problem?.detail;
+    const rawDetail = error.problem?.detail;
+    const { detail: normalizedDetail, hasNormalizedTime } = normalizeActionErrorDetail(rawDetail);
     const mutated =
       error.problem?.mutated !== undefined
         ? error.problem.mutated
-        : typeof detail === 'object' && detail !== null
-          ? (detail as Record<string, unknown>)['mutated']
+        : typeof rawDetail === 'object' && rawDetail !== null
+          ? (rawDetail as Record<string, unknown>)['mutated']
           : undefined;
     const operation =
-      extractOperationFromDetail(detail, fallbackRunId, error.problem?.state) ??
+      extractOperationFromDetail(rawDetail, fallbackRunId, error.problem?.state) ??
       (error.problem?.operation !== undefined
         ? normalizeOperationDetail(error.problem.operation, fallbackRunId, error.problem.state)
         : null);
@@ -162,7 +185,7 @@ export function actionError(error: unknown, fallbackRunId = ''): ActionError {
           `${error.message}: the server may have done it; look at status and clock before you send it again`,
           'unknown',
           [],
-          detail,
+          normalizedDetail,
           operation,
         );
       }
@@ -172,7 +195,7 @@ export function actionError(error: unknown, fallbackRunId = ''): ActionError {
           'the request was aborted',
           'unknown',
           [],
-          detail,
+          normalizedDetail,
           operation,
         );
       }
@@ -181,14 +204,15 @@ export function actionError(error: unknown, fallbackRunId = ''): ActionError {
         `${error.message}: the request did not reach the server`,
         'unknown',
         [],
-        detail,
+        normalizedDetail,
         operation,
       );
     }
     const code = error.problem?.code ?? `http-${error.status}`;
     const findings = error.problem?.findings ?? [];
+    const hasKnownSideEffect = operation !== null || hasNormalizedTime;
     let outcome: 'refused' | 'unknown';
-    if (mutated === true) {
+    if (mutated === true || (mutated !== false && hasKnownSideEffect)) {
       outcome = 'unknown';
     } else if (error.status >= 400 && error.status < 500) {
       outcome = 'refused';
@@ -203,7 +227,7 @@ export function actionError(error: unknown, fallbackRunId = ''): ActionError {
     } else {
       outcome = 'unknown';
     }
-    return new ActionError(code, error.message, outcome, findings, detail, operation);
+    return new ActionError(code, error.message, outcome, findings, normalizedDetail, operation);
   }
   return new ActionError('failed', errorMessage(error), 'unknown');
 }
@@ -1570,6 +1594,15 @@ export class FrontActions {
     return this.once(opLabel, force, target, signal, remainingMs);
   }
 
+  /** Whether a standalone time-advance command (`step`, `run_until`, or `resume`) is currently in flight. */
+  hasActiveTimeAdvance(): boolean {
+    return (
+      this.hasActiveTimeOp('step') ||
+      this.hasActiveTimeOp('run_until') ||
+      this.hasActiveTimeOp('resume')
+    );
+  }
+
   /** Pending stop only affects controls of the run it was sent for. */
   busyForCurrent(): ReadonlySet<OperationName> {
     const busy = new Set(this.busyValue.get());
@@ -1969,6 +2002,20 @@ export class FrontActions {
         new ActionError(
           'busy',
           `the previous ${op} has not been answered yet: wait for it`,
+          'refused',
+        ),
+      );
+    }
+    if (
+      (op === 'step' || op === 'run_until' || op === 'resume') &&
+      clientVariableBinder(this.src.low)?.isCompoundStepActive(
+        options.target !== undefined ? options.target : currentTarget,
+      )
+    ) {
+      return this.fail(
+        new ActionError(
+          'busy',
+          'a step-and-read operation is in progress: wait until it finishes before advancing time',
           'refused',
         ),
       );
@@ -2617,6 +2664,16 @@ export class FrontActions {
       return new ActionError(
         'busy',
         `the previous ${op} has not been answered yet: wait for it`,
+        'refused',
+      );
+    }
+    if (
+      (op === 'step' || op === 'run_until' || op === 'resume') &&
+      clientVariableBinder(this.src.low)?.isCompoundStepActive(target)
+    ) {
+      return new ActionError(
+        'busy',
+        'a step-and-read operation is in progress: wait until it finishes before advancing time',
         'refused',
       );
     }

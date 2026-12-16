@@ -849,4 +849,242 @@ try {
     assert gui.stderr_text() == ""
 
 
+def test_pr4b_run_ops_and_cross_client_conflict_against_real_server(
+    tmp_path: Path,
+    bundle: Path,
+    control_env: dict,
+) -> None:
+    """Exercises PR4b readSnapshot, stepAndRead, queryCanWindow, and cross-client 409 step-in-progress over real HTTP/WS."""
+    import json
+
+    code = r"""
+const { ActionError, connect } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
+const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
+u.hash = '';
+const f1 = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 20_000 });
+const f2 = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 20_000 });
+try {
+  const run = await f1.run.ensurePaused({ start_paused: true }, { file: 'simulation.yaml', timeoutMs: 20_000 });
+  const run2 = f2.run.current();
+  if (!run2 || run2.run_id !== run.run_id) {
+    throw new Error(`f2 did not observe active run ${run.run_id}`);
+  }
+
+  // 1. readSnapshot on holding paused run: known var + unknown peer ('missing') + unknown var ('missing').
+  const snap0 = await run.readSnapshot({
+    speed: 'Engine.engine.speed',
+    dottedRef: { peer: 'Engine', name: 'engine.demand' },
+    unknownPeer: 'GhostEcu.any',
+    unknownVar: 'Engine.does_not_exist',
+  });
+  if (snap0.run_state !== 'paused' || typeof snap0.sim_ns !== 'bigint') {
+    throw new Error(`unexpected snap0: ${JSON.stringify(snap0, (_k, v) => typeof v === 'bigint' ? v.toString() : v)}`);
+  }
+  if (snap0.readings.unknownPeer.status !== 'missing' || snap0.readings.unknownVar.status !== 'missing') {
+    throw new Error(`expected missing statuses, got ${JSON.stringify(snap0.readings)}`);
+  }
+
+  // Advance past initial stub holding gate (stub control server does not mirror launcher holding=true) so stepAndRead pre-read matches P.
+  await run.time.step(10);
+
+  // 2. stepAndRead 1-HTTP with write + stepMs + string & VariableRef read.
+  const step1 = await run.stepAndRead({
+    writes: { 'Engine.engine.demand': 42 },
+    stepMs: 10,
+    read: {
+      demand: { peer: 'Engine', name: 'engine.demand' },
+      speed: 'Engine.engine.speed',
+      ghost: 'GhostEcu.any',
+    },
+  });
+  if (step1.time.delta_ms !== 10 || step1.time.to_ms !== 20 || typeof step1.time.to_ns !== 'bigint') {
+    throw new Error(`unexpected step1.time`);
+  }
+  if (step1.writes['Engine.engine.demand'].status !== 'applied' || !step1.all_writes_applied) {
+    throw new Error(`expected applied write, got ${JSON.stringify(step1.writes)}`);
+  }
+  if (step1.readings.demand.status !== 'observed' || step1.readings.demand.value !== 42) {
+    throw new Error(`expected demand=42, got ${JSON.stringify(step1.readings.demand)}`);
+  }
+  if (step1.readings.ghost.status !== 'missing' || step1.status !== 'partial' || step1.error !== null) {
+    throw new Error(`expected reading-only partial with error:null, got status=${step1.status} error=${step1.error}`);
+  }
+
+  // 3. Cross-client conflict: f1 runs a larger stepAndRead while f2 races a second stepAndRead -> 409 step-in-progress ('refused').
+  const [r1, r2] = await Promise.allSettled([
+    run.stepAndRead({ stepMs: 200, read: { demand: 'Engine.engine.demand' } }),
+    run2.stepAndRead({ stepMs: 10, read: { demand: 'Engine.engine.demand' } }),
+  ]);
+  const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+  const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+  let conflictCode = null;
+  if (rejected.length === 1) {
+    const err = rejected[0].reason;
+    if (!(err instanceof ActionError) || err.code !== 'step-in-progress' || err.outcome !== 'refused') {
+      throw new Error(`expected 409 step-in-progress refused, got ${err}`);
+    }
+    conflictCode = err.code;
+  } else if (fulfilled.length !== 2) {
+    throw new Error(`unexpected race outcome: fulfilled=${fulfilled.length} rejected=${rejected.length}`);
+  }
+
+  // 4. queryCanWindow on a run without record_can resolves non-reject 'not-recorded'.
+  const canRes = await run.queryCanWindow(step1.time);
+  if (canRes.status !== 'not-recorded') {
+    throw new Error(`expected not-recorded CAN window, got ${JSON.stringify(canRes)}`);
+  }
+
+  // 5. Stop run: stub control server may freeze ended snapshot OR explicitly refuse 'snapshot-unavailable' (never stale Watch values).
+  await run.stop();
+  await run.done({ timeoutMs: 20_000 });
+  let endedOutcome = null;
+  try {
+    const snapEnded = await run.readSnapshot({ demand: 'Engine.engine.demand' });
+    if (snapEnded.run_state !== 'ended' || snapEnded.readings.demand.status !== 'observed') {
+      throw new Error(`unexpected snapEnded: ${JSON.stringify(snapEnded, (_k, v) => typeof v === 'bigint' ? v.toString() : v)}`);
+    }
+    endedOutcome = 'ended';
+  } catch (err) {
+    if (!(err instanceof ActionError) || err.code !== 'snapshot-unavailable' || err.outcome !== 'refused') {
+      throw new Error(`expected ended snapshot or snapshot-unavailable refused, got ${err}`);
+    }
+    endedOutcome = err.code;
+  }
+
+  // 6. Start a second run -> replaced handle refuses readSnapshot with 0-HTTP session-changed.
+  const runB = await f1.run.ensurePaused({ start_paused: true }, { file: 'simulation.yaml', timeoutMs: 20_000 });
+  let replacedCode = null;
+  try {
+    await run.readSnapshot({ demand: 'Engine.engine.demand' });
+    throw new Error('expected session-changed on replaced run');
+  } catch (err) {
+    if (!(err instanceof ActionError) || err.code !== 'session-changed' || err.outcome !== 'refused') {
+      throw new Error(`expected session-changed refused on replaced run, got ${err}`);
+    }
+    replacedCode = err.code;
+  }
+  await runB.stop();
+  await runB.done({ timeoutMs: 20_000 });
+
+  console.log(JSON.stringify({
+    runId: run.run_id,
+    step1ToMs: step1.time.to_ms,
+    conflictCode,
+    canStatus: canRes.status,
+    endedOutcome,
+    replacedCode,
+  }));
+} finally {
+  f1.close();
+  f2.close();
+}
+"""
+    with gui_server(tmp_path, env=control_env) as gui:
+        out = _run_node_module(bundle, gui.url, code)
+    assert out.returncode == 0, out.stdout + out.stderr
+    payload = json.loads(out.stdout.strip().splitlines()[-1])
+    assert payload["step1ToMs"] == 20, payload
+    assert payload["canStatus"] == "not-recorded", payload
+    assert payload["endedOutcome"] in {"ended", "snapshot-unavailable"}, payload
+    assert payload["replacedCode"] == "session-changed", payload
+    assert gui.stderr_text() == ""
+
+
+@pytest.mark.skipif(
+    not REAL or not real_configs.usable(real_configs.examples_dir(REAL)),
+    reason="no real launcher with the ecu_main example next to it (scripts/verify-gui.py --launcher)",
+)
+def test_pr4b_run_ops_with_real_launcher(tmp_path: Path, bundle: Path) -> None:
+    """Real C++ launcher + ecu_main over HTTP/WS: readSnapshot, stepAndRead, queryCanWindow, and post-end retention."""
+    import json
+
+    configs = tmp_path / "configs"
+    real_configs.write(configs, real_configs.examples_dir(REAL))
+    code = r"""
+const { ActionError, connect } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
+const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
+u.hash = '';
+const f1 = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 30_000 });
+const f2 = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 30_000 });
+try {
+  const run = await f1.run.ensurePaused(
+    { start_paused: true, record_can: true },
+    { file: 'forever.yaml', timeoutMs: 30_000 },
+  );
+  const run2 = f2.run.current();
+  if (!run2 || run2.run_id !== run.run_id) {
+    throw new Error(`f2 did not see active run ${run.run_id}`);
+  }
+
+  // 1. readSnapshot at initial hold
+  const snap0 = await run.readSnapshot({
+    rpm: 'Engine.engine.speed',
+    throttle: { peer: 'Engine', name: 'engine.throttle' },
+    ghost: 'UnknownPeer.missing',
+  });
+  if (snap0.run_state !== 'paused' || snap0.holding !== true || snap0.readings.ghost.status !== 'missing') {
+    throw new Error(`unexpected snap0: ${JSON.stringify(snap0, (_k, v) => typeof v === 'bigint' ? v.toString() : v)}`);
+  }
+
+  // 2. stepAndRead with write + stepMs + string & VariableRef read
+  const step1 = await run.stepAndRead({
+    writes: { 'Engine.engine.throttle': 60 },
+    stepMs: 50,
+    read: {
+      rpm: 'Engine.engine.speed',
+      throttle: { peer: 'Engine', name: 'engine.throttle' },
+    },
+  });
+  if (step1.status !== 'ok' || !step1.all_writes_applied || !step1.time.initial_hold) {
+    throw new Error(`unexpected step1: ${JSON.stringify(step1, (_k, v) => typeof v === 'bigint' ? v.toString() : v)}`);
+  }
+  if (step1.readings.rpm.status !== 'observed' || typeof step1.readings.rpm.sample_ns !== 'bigint') {
+    throw new Error(`expected observed rpm with bigint sample_ns`);
+  }
+
+  // 3. queryCanWindow on the completed StepWindow (frames & j1939)
+  const canFrames = await run.queryCanWindow(step1.time);
+  const canJ1939 = await run.queryCanWindow(step1.time, { mode: 'j1939' });
+  if (canFrames.status !== 'complete' || canFrames.count < 1) {
+    throw new Error(`expected complete CAN frames, got ${JSON.stringify(canFrames, (_k, v) => typeof v === 'bigint' ? v.toString() : v)}`);
+  }
+  if (canJ1939.status !== 'complete') {
+    throw new Error(`expected complete J1939 window, got ${JSON.stringify(canJ1939, (_k, v) => typeof v === 'bigint' ? v.toString() : v)}`);
+  }
+
+  // 4. Stop run -> readSnapshot still works on ended run, and queryCanWindow stays available!
+  await run.stop();
+  await run.done({ timeoutMs: 30_000 });
+  const snapEnded = await run.readSnapshot({ rpm: 'Engine.engine.speed' });
+  const canAfterEnd = await run.queryCanWindow(step1.time);
+  if (snapEnded.run_state !== 'ended' || canAfterEnd.status !== 'complete') {
+    throw new Error(`post-end queries failed: snap=${snapEnded.run_state} can=${canAfterEnd.status}`);
+  }
+
+  console.log(JSON.stringify({
+    toMs: step1.time.to_ms,
+    rpm: step1.readings.rpm.value,
+    frameCount: canFrames.count,
+    j1939Count: canJ1939.count,
+    endedState: snapEnded.run_state,
+  }));
+} finally {
+  f1.close();
+  f2.close();
+}
+"""
+    with gui_server(tmp_path, root=configs, launcher=Path(REAL)) as gui:
+        out = _run_node_module(bundle, gui.url, code)
+    assert out.returncode == 0, out.stdout + out.stderr
+    payload = json.loads(out.stdout.strip().splitlines()[-1])
+    assert payload["toMs"] == 50, payload
+    assert payload["frameCount"] >= 1, payload
+    assert payload["endedState"] == "ended", payload
+    assert gui.stderr_text() == ""
+
+
+
+
 

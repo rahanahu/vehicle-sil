@@ -1087,6 +1087,11 @@ def test_step_and_read_validation_errors_always_include_mutated_false_and_stale_
                 (run_id, {"instance": inst, "step_ms": 10, "run_until_ms": 20}, 400, "invalid-field"),
                 (run_id, {"instance": inst, "step_ms": 10, "at_ms": 5}, 400, "invalid-field"),
                 (run_id, {"instance": inst, "step_ms": 10, "read": {"x": "BadRef"}}, 400, "invalid-field"),
+                (run_id, {"instance": inst, "step_ms": 10, "read": {"x": {"peer": "", "name": "rpm"}}}, 400, "invalid-field"),
+                (run_id, {"instance": inst, "step_ms": 10, "read": {"x": {"peer": "Engine", "name": ""}}}, 400, "invalid-field"),
+                (run_id, {"instance": inst, "step_ms": 10, "read": {"x": {"peer": "Engine"}}}, 400, "invalid-field"),
+                (run_id, {"instance": inst, "step_ms": 10, "read": {"x": {"peer": "Engine", "name": "rpm", "extra": 1}}}, 400, "invalid-field"),
+                (run_id, {"instance": inst, "step_ms": 10, "read": {"": {"peer": "Engine", "name": "rpm"}}}, 400, "invalid-field"),
                 (run_id, {"instance": inst, "step_ms": 10, "extra": 1}, 400, "invalid-field"),
                 (run_id, {"instance": "wrong-inst", "step_ms": 10}, 409, "session-changed"),
                 ("no-such-run", {"instance": inst, "step_ms": 10}, 404, "not-found"),
@@ -2257,6 +2262,129 @@ def test_step_and_read_empty_read_zero_get_snapshot_and_same_incarnation_reconne
             assert bw["status"] == "partial"
             assert bw["readings"]["rpm"]["status"] == "waiting"
             assert "value" not in bw["readings"]["rpm"]
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+def test_step_and_read_variable_ref_dual_format_dotted_peer_and_all_unknown_zero_rpc() -> None:
+    """Tests mixed string + {peer, name} reads, dotted peer preservation, missing outcomes, and 0-RPC all-unknown."""
+
+    async def scenario() -> None:
+        sources: list[_StepSource] = []
+
+        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+            run_id, inst, fake_run, src = await _setup_paused_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            assert src.sink is not None
+            dotted_schema = [
+                {"name": "rpm", "type": "integer", "role": "output", "availability": "active"},
+                {"name": "eng.temp", "type": "real", "role": "input", "min": -50.0, "max": 200.0},
+            ]
+            src.sink.on_peers([
+                PeerInfo("ecu.left", "l1", True, dotted_schema, virtual_time=True, step_ns=10 * MS, sample_period_ns=10 * MS),
+            ], [])
+            src.samples["ecu.left"] = ListSample("l1", 0, 1, [900, 20.0])
+            src.peer_availability["ecu.left"] = {"rpm": "active"}
+            src.peer_settled["ecu.left"] = True
+
+            # 1. Mixed string + VariableRefInput with dotted peer & dotted variable name + write to dotted peer
+            src.read_snapshot_calls.clear()
+            fake_run.time_commands.clear()
+            t_mix = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"ecu.left": {"eng.temp": 42.5}},
+                        "read": {
+                            "eng_rpm": "Engine.engine.speed",
+                            "left_rpm": {"peer": "ecu.left", "name": "rpm"},
+                            "left_temp": {"peer": "ecu.left", "name": "eng.temp"},
+                            "miss_peer": {"peer": "ghost.ecu", "name": "sig"},
+                            "miss_var": {"peer": "ecu.left", "name": "no_such"},
+                        },
+                    },
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            cmd = fake_run.time_commands[0]
+            _emit_command(fake_run, command="step", cmd_id=cmd["id"], accepted=True, time_epoch=2, ms=10)
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=2)
+            src.samples["Engine"] = ListSample("e1", 10 * MS, 2, [25.0, 1400.0])
+            src.samples["ecu.left"] = ListSample("l1", 10 * MS, 2, [1100, 42.5])
+            src.operations[1] = OperationInfo(
+                seq=1,
+                done=True,
+                targets=[TargetInfo(peer="ecu.left", status="applied", applied_at_ns=0, applied_writes=1)],
+            )
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+
+            code, body = await t_mix
+            assert code == 200, body
+            StepAndReadResponse.model_validate(body)
+            assert body["status"] == "partial"
+            assert body["all_writes_applied"] is True
+            assert body["writes"]["ecu.left"]["eng.temp"]["status"] == "applied"
+            assert body["readings"]["eng_rpm"]["status"] == "observed"
+            assert body["readings"]["eng_rpm"]["value"] == 1400.0
+            assert body["readings"]["left_rpm"]["status"] == "observed"
+            assert body["readings"]["left_rpm"]["peer"] == "ecu.left"
+            assert body["readings"]["left_rpm"]["name"] == "rpm"
+            assert body["readings"]["left_rpm"]["value"] == 1100
+            assert body["readings"]["left_rpm"]["changed"] is True
+            assert body["readings"]["left_temp"]["status"] == "observed"
+            assert body["readings"]["left_temp"]["peer"] == "ecu.left"
+            assert body["readings"]["left_temp"]["name"] == "eng.temp"
+            assert body["readings"]["left_temp"]["value"] == 42.5
+            assert body["readings"]["miss_peer"] == {
+                "status": "missing",
+                "peer": "ghost.ecu",
+                "name": "sig",
+                "reason": "unknown-participant",
+            }
+            assert body["readings"]["miss_var"] == {
+                "status": "missing",
+                "peer": "ecu.left",
+                "name": "no_such",
+                "reason": "unknown-variable",
+            }
+            assert src.read_snapshot_calls == [
+                (["Engine", "ecu.left"], False),
+                (["Engine", "ecu.left"], True),
+            ]
+
+            # 2. All-unknown VariableRefInput reads (unknown peer + unknown var on dotted peer) issue ZERO GetSnapshot RPCs
+            src.read_snapshot_calls.clear()
+            fake_run.time_commands.clear()
+            t_zero = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "read": {
+                            "u_peer": {"peer": "ghost.ecu", "name": "rpm"},
+                            "u_var": {"peer": "ecu.left", "name": "no_such"},
+                        },
+                    },
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            cmd2 = fake_run.time_commands[0]
+            _emit_command(fake_run, command="step", cmd_id=cmd2["id"], accepted=True, time_epoch=3, ms=10)
+            src.time = TimeInfo(20 * MS, True, True, False, holding=False, time_epoch=3)
+            _emit_state(fake_run, rev=3, paused=True, paused_at_ms=20, holding=False, time_epoch=3)
+            c0, b0 = await t_zero
+            assert c0 == 200, b0
+            StepAndReadResponse.model_validate(b0)
+            assert b0["status"] == "partial"
+            assert b0["readings"]["u_peer"]["status"] == "missing"
+            assert b0["readings"]["u_var"]["status"] == "missing"
+            assert src.read_snapshot_calls == []
 
             await fake_run.finish()
 

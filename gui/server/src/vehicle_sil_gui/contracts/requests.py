@@ -318,6 +318,11 @@ STEP_AND_READ_TIMEOUT_MS_MAX: int = 60_000
 StepTimeoutMs = Annotated[StrictInt, Field(ge=1, le=STEP_AND_READ_TIMEOUT_MS_MAX)]
 
 
+class VariableRefInput(ContractModel):
+    peer: NonEmptyStr
+    name: NonEmptyStr
+
+
 class StepAndReadRequest(ContractModel):
     instance: NonEmptyStr
     step_ms: StepMs | None = None
@@ -325,7 +330,7 @@ class StepAndReadRequest(ContractModel):
     writes: dict[StrictStr, dict[StrictStr, Any]] | None = None
     at_ms: AtMs | None = None
     late: Annotated[LatePolicy, OmitOnly] = "reject"
-    read: dict[NonEmptyStr, NonEmptyStr] | None = None
+    read: dict[NonEmptyStr, NonEmptyStr | VariableRefInput] | None = None
     staged_operation_seq: OperationSeq | None = None
     timeout_ms: Annotated[StepTimeoutMs, OmitOnly] = STEP_AND_READ_TIMEOUT_MS_DEFAULT
 
@@ -354,13 +359,20 @@ class StepAndReadRequest(ContractModel):
 
     @field_validator("read")
     @classmethod
-    def _check_read_refs(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+    def _check_read_refs(
+        cls,
+        value: dict[str, str | VariableRefInput] | None,
+    ) -> dict[str, str | VariableRefInput] | None:
         if not value:
             return value
         for alias, ref in value.items():
+            if isinstance(ref, VariableRefInput):
+                continue
             peer, sep, var = ref.partition(".")
             if not (peer and sep and var):
-                raise ValueError(f"read[{alias!r}] must be '<peer>.<variable>', got {ref!r}")
+                raise ValueError(
+                    f"read[{alias!r}] must be '<peer>.<variable>' or {{peer, name}}, got {ref!r}"
+                )
         return value
 
     @model_validator(mode="after")

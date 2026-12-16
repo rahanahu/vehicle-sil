@@ -89,7 +89,7 @@ from .session import SILENT_AFTER_S, Limits, Session, _Staging
 from .source import Source, SourceError
 from .step_coordinator import StepCoordinator
 from .time_command_waiters import ADVANCING_TIME_COMMANDS, TimeCommandWaiters, build_time_command_decision
-from .variables_state import SnapshotProjectionError
+from .variables_state import SnapshotProjectionError, _time_is_holding
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, Rejected, Variables
 
@@ -384,17 +384,65 @@ class RunManager:
             )
 
     @staticmethod
-    def _require_snapshot_peers(run: Run, run_id: str, req_peers: list[str] | None) -> None:
-        if req_peers is None:
-            return
-        for name in req_peers:
-            if name not in run.variables.peers:
-                raise Refused(
-                    400,
-                    "unknown-participant",
-                    f"no participant named {name!r} has variables in run {run_id!r}",
-                    {"peer": name},
-                )
+    def _is_locally_ended(run: Run) -> bool:
+        ls = run.session.launcher_state if isinstance(run.session.launcher_state, dict) else None
+        wt = run.variables.time
+        return (
+            run.session.state == "ended"
+            or run.variables.state == "ended"
+            or run.variables.final_snapshot is not None
+            or run.variables.closed
+            or run.variables._closing
+            or run.session.phase == "ended"
+            or run.session.result is not None
+            or not run.session.launcher_running
+            or (wt is not None and wt.ended)
+            or (ls is not None and ls.get("phase") == "ended")
+        )
+
+    @staticmethod
+    def _resolve_local_pause_point(run: Run) -> tuple[int | None, int | None, bool] | None:
+        if RunManager._is_locally_ended(run):
+            return None
+        ls = run.session.launcher_state if isinstance(run.session.launcher_state, dict) else None
+        wt = run.variables.time
+        ls_epoch = (
+            ls["time_epoch"]
+            if ls is not None and type(ls.get("time_epoch")) is int and ls["time_epoch"] >= 0
+            else None
+        )
+        ls_paused = (
+            ls is not None
+            and ls.get("paused") is True
+            and not (ls.get("phase") == "starting" and not bool(ls.get("holding")))
+        )
+        ls_ns = StepCoordinator._event_paused_ns(ls) if ls is not None else None
+        wt_paused = wt is not None and wt.paused and not wt.ended
+
+        if ls is not None and ls_epoch is None and ls.get("paused") is False:
+            return None
+        if wt is not None and (ls_epoch is None or wt.time_epoch > ls_epoch):
+            if not wt_paused:
+                return None
+            if (
+                ls is not None
+                and ls_epoch is None
+                and ls_paused
+                and ls_ns is not None
+                and (ls_ns, not bool(ls.get("holding"))) > (wt.now_ns, not _time_is_holding(wt))
+            ):
+                return ls_ns, None, bool(ls.get("holding"))
+            return wt.now_ns, wt.time_epoch, _time_is_holding(wt)
+        if ls_epoch is not None and (wt is None or ls_epoch > wt.time_epoch):
+            if ls_paused and ls_ns is not None:
+                return ls_ns, ls_epoch, bool(ls.get("holding"))
+            return None
+        if wt_paused:
+            assert wt is not None
+            return wt.now_ns, wt.time_epoch, _time_is_holding(wt)
+        if ls_paused and ls_ns is not None:
+            return ls_ns, ls_epoch, bool(ls.get("holding"))
+        return None
 
     def _project_run_snapshot(
         self,
@@ -403,6 +451,7 @@ class RunManager:
         run_state: str,
         peer_names: list[str] | None,
         snapshot: Any = None,
+        local_pause: tuple[int | None, int | None, bool] | None = None,
     ) -> dict[str, Any]:
         try:
             return run.variables.snapshot_payload(
@@ -411,6 +460,7 @@ class RunManager:
                 peer_names=peer_names,
                 ended_sim_ms=run.session.ended_sim_ms,
                 snapshot=snapshot,
+                local_pause=local_pause,
             )
         except SnapshotProjectionError as exc:
             raise Refused(exc.http_status, exc.code, str(exc)) from None
@@ -429,19 +479,41 @@ class RunManager:
         if run is None:
             raise Refused(404, "not-found", f"no run named {run_id!r} is available")
         self._require_variables_ready(run, run_id)
-        self._require_snapshot_peers(run, run_id, req_peers)
         if run.session.state == "ended" or run.variables.state == "ended":
             return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
+        known_peers: list[str] | None = (
+            None if req_peers is None else [name for name in req_peers if name in run.variables.peers]
+        )
+        if known_peers is not None and not known_peers:
+            if self._is_locally_ended(run):
+                if run.variables.final_snapshot is not None:
+                    return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
+                raise Refused(
+                    409,
+                    "snapshot-inconsistent",
+                    f"run {run_id!r} ended before its final snapshot was frozen: retry to read the final snapshot",
+                )
+            local_pause = self._resolve_local_pause_point(run)
+            if local_pause is None:
+                raise Refused(
+                    409,
+                    "not-paused",
+                    f"run {run_id!r} is running: pause it before reading a snapshot",
+                )
+            return self._project_run_snapshot(
+                run,
+                run_state="paused",
+                peer_names=req_peers,
+                local_pause=local_pause,
+            )
         try:
-            snapshot = await run.variables.read_snapshot_for_api(req_peers, settle=True)
+            snapshot = await run.variables.read_snapshot_for_api(known_peers, settle=True)
         except SourceError as exc:
             self.not_closing()
             if run.session.state == "ended" or run.variables.state == "ended":
                 self._require_variables_ready(run, run_id)
-                self._require_snapshot_peers(run, run_id, req_peers)
                 return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
             self._require_variables_ready(run, run_id)
-            self._require_snapshot_peers(run, run_id, req_peers)
             detail_msg = run.variables._clean(str(exc))
             if exc.kind == "timeout":
                 raise Refused(
@@ -457,7 +529,6 @@ class RunManager:
         assert snapshot is not None
         self.not_closing()
         self._require_variables_ready(run, run_id)
-        self._require_snapshot_peers(run, run_id, req_peers)
         latest = snapshot.latest_time or snapshot.time
         all_ended = snapshot.all_ended if snapshot.latest_time is not None else snapshot.time.ended
         if run.session.state == "ended" or run.variables.state == "ended":
