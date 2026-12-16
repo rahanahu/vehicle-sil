@@ -298,10 +298,11 @@ export class ExplicitAdmissionCoordinator {
           entry.pendingLatest = null;
           if (entry.sendingOwner === null) {
             entry.pending = null;
-            entry.shownOwnerId = null;
+            entry.shownOwnerId = clearedSeq;
             entry.status = { kind: 'dropped', message: DROPPED_MESSAGE, value: clearedValue };
             entry.phase = 'not-applied';
             entry.invalidInfo = undefined;
+            entry.problem = null;
             affected.add(entry);
           } else if (entry.lastOwnerId === clearedSeq) {
             entry.pending = null;

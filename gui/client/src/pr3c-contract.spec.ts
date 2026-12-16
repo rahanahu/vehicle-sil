@@ -2974,4 +2974,583 @@ describe('PR3c contract reproducers and regressions', () => {
       }
     });
   });
+
+  describe('PR3c External Review Item #4 regressions (EXT-4: Q -> W -> H queued writeLatest preservation)', () => {
+    type DeliveryOrder = 'H->Q->W' | 'Q->H->W' | 'Q->W->H' | 'W->H';
+    type CategoryBOutcome = 'late' | 'rejected0' | 'applied';
+    type WriteApiKind = 'writeLatest' | 'binding.write';
+
+    function makeOutcomeMsg(seq: number, kind: CategoryBOutcome | 'rejectedNull') {
+      if (kind === 'applied') {
+        return makeOperationMsg(seq, 'applied', true, { applied_at_ms: 520 });
+      }
+      if (kind === 'late') {
+        return makeOperationMsg(seq, 'late', true, {
+          late: true,
+          applied_writes: 0,
+          reason: 'missed at_ms 500',
+        });
+      }
+      if (kind === 'rejected0') {
+        return makeOperationMsg(seq, 'rejected', true, {
+          applied_writes: 0,
+          reason: 'rejected by ECU',
+        });
+      }
+      return makeOperationMsg(seq, 'rejected', true, {
+        applied_writes: null,
+        reason: 'ambiguous ECU rejection',
+      });
+    }
+
+    async function flushMicrotasks(): Promise<void> {
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    async function deliverOrder(
+      rig: Awaited<ReturnType<typeof running>>,
+      post10: ReturnType<FakeHttp['expectOne']>,
+      order: DeliveryOrder,
+      outcome: CategoryBOutcome | 'rejectedNull',
+    ): Promise<void> {
+      const steps: readonly ('H' | 'Q' | 'W')[] =
+        order === 'H->Q->W'
+          ? ['H', 'Q', 'W']
+          : order === 'Q->H->W'
+            ? ['Q', 'H', 'W']
+            : order === 'Q->W->H'
+              ? ['Q', 'W', 'H']
+              : ['W', 'H'];
+      for (const step of steps) {
+        if (step === 'H') {
+          post10.flush({ run_id: '1', operation: 1 });
+        } else if (step === 'Q') {
+          await rig.deliver(makeOperationMsg(1, 'queued', false));
+        } else {
+          await rig.deliver(makeOutcomeMsg(1, outcome));
+        }
+        await flushMicrotasks();
+      }
+    }
+
+    const orderInvarianceCases: readonly {
+      api: WriteApiKind;
+      outcome: CategoryBOutcome;
+      order: DeliveryOrder;
+    }[] = (['writeLatest', 'binding.write'] as const).flatMap((api) =>
+      (['late', 'rejected0', 'applied'] as const).flatMap((outcome) =>
+        (['H->Q->W', 'Q->H->W', 'Q->W->H', 'W->H'] as const).map((order) => ({
+          api,
+          outcome,
+          order,
+        })),
+      ),
+    );
+
+    it.each(orderInvarianceCases)(
+      'EXT-4: $api preserves queued follow-up 30 across $order when op 1 settles $outcome',
+      async ({ api, outcome, order }) => {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const observedStatuses: { kind: string; value?: unknown }[] = [];
+        const stop = throttle.subscribe((v) => {
+          observedStatuses.push({
+            kind: v.write_status.kind,
+            value: 'value' in v.write_status ? v.write_status.value : undefined,
+          });
+        });
+
+        try {
+          const sentValues: unknown[] = [];
+          if (api === 'writeLatest') {
+            throttle.writeLatest(10, { atMs: 500, late: 'reject' });
+          } else {
+            lowBind.write(10);
+          }
+          const post10 = rig.http.expectOne('api/write');
+          sentValues.push((post10.request.body as WriteBody).writes?.['Engine']?.['throttle']);
+
+          if (api === 'writeLatest') {
+            throttle.writeLatest(30);
+          } else {
+            lowBind.write(30);
+          }
+          expect(throttle.get().pending_value).toBe(30);
+          expect(lowBind.state.get().pending).toBe(30);
+          rig.http.expectNone('api/write');
+
+          await deliverOrder(rig, post10, order, outcome);
+
+          // Op 10 failure must NEVER be turned into success
+          if (outcome !== 'applied') {
+            expect(observedStatuses.some((s) => s.kind === 'applied' && s.value === 10)).toBe(
+              false,
+            );
+          }
+
+          // Follow-up 30 must be dispatched exactly once (no auto-resend of 10)
+          const post30 = rig.http.expectOne('api/write');
+          sentValues.push((post30.request.body as WriteBody).writes?.['Engine']?.['throttle']);
+          expect(sentValues).toEqual([10, 30]);
+          rig.http.expectNone('api/write');
+
+          // Settle 30 as applied + new measured sample 30
+          post30.flush({ run_id: '1', operation: 2 });
+          await flushMicrotasks();
+          await rig.deliver(makeOperationMsg(2, 'applied', true, { applied_at_ms: 600 }));
+          await rig.deliver(
+            makeValuesMsg(1, 600, false, {
+              Engine: { sample_ms: 600, values: { throttle: 30 } },
+            }),
+          );
+
+          rig.http.expectNone('api/write');
+          expect(throttle.get()).toMatchObject({
+            value: 30,
+            display_value: 30,
+            writing: false,
+            pending_value: null,
+            can_write: true,
+            write_phase: 'applied',
+            write_status: { kind: 'applied', seq: 2, value: 30 },
+            problem: null,
+          });
+          expect(lowBind.state.get().pending).toBeNull();
+        } finally {
+          stop();
+          lowBind.close();
+        }
+      },
+    );
+
+    it.each([
+      {
+        name: 'HTTP 400 invalid-field',
+        status: 400,
+        statusText: 'Bad Request',
+        body: { code: 'invalid-field', message: 'invalid value', detail: { mutated: false } },
+      },
+      {
+        name: 'HTTP 409 write-in-progress',
+        status: 409,
+        statusText: 'Conflict',
+        body: { code: 'write-in-progress', message: 'busy', detail: { mutated: false } },
+      },
+    ])(
+      'EXT-4 Category A negative guard: pre-queue $name still drops buffered 30',
+      async ({ status, statusText, body }) => {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        try {
+          throttle.writeLatest(10);
+          const post10 = rig.http.expectOne('api/write');
+          throttle.writeLatest(30);
+          post10.flush(body, { status, statusText });
+          await flushMicrotasks();
+
+          rig.http.expectNone('api/write');
+          expect(throttle.get()).toMatchObject({
+            writing: false,
+            pending_value: null,
+            write_phase: 'not-applied',
+            write_status: { kind: 'refused', value: 10 },
+          });
+          expect(lowBind.state.get().pending).toBeNull();
+        } finally {
+          lowBind.close();
+        }
+      },
+    );
+
+    it.each([
+      { name: 'W=rejected(applied_writes:null) Q->W->H', kind: 'rejectedNull-QWH' as const },
+      { name: 'W=rejected(applied_writes:null) W->H', kind: 'rejectedNull-WH' as const },
+      { name: 'HTTP 504 with detail.operation:1', kind: 'http-504' as const },
+      { name: 'WS disconnect before H', kind: 'ws-disconnect' as const },
+      { name: 'Run A->B switch before H', kind: 'run-switch' as const },
+      { name: 'front.close() before H', kind: 'front-close' as const },
+      { name: 'AbortController.abort() on 30 before H', kind: 'abort-30' as const },
+    ])(
+      'EXT-4 Category C safety guard: $name sends 0 HTTP requests for buffered 30',
+      async ({ kind }) => {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        try {
+          throttle.writeLatest(10, { atMs: 500, late: 'reject' });
+          const post10 = rig.http.expectOne('api/write');
+          const ac30 = new AbortController();
+          throttle.writeLatest(30, { signal: ac30.signal });
+
+          if (kind === 'rejectedNull-QWH' || kind === 'rejectedNull-WH') {
+            await deliverOrder(
+              rig,
+              post10,
+              kind === 'rejectedNull-QWH' ? 'Q->W->H' : 'W->H',
+              'rejectedNull',
+            );
+            expect(throttle.get().write_phase).toBe('unknown');
+          } else if (kind === 'http-504') {
+            post10.flush(
+              {
+                code: 'write-timeout',
+                message: 'timed out waiting for ECU',
+                detail: { operation: 1, state: 'sent' },
+              },
+              { status: 504, statusText: 'Gateway Timeout' },
+            );
+            await flushMicrotasks();
+            expect(throttle.get().write_phase).toBe('unknown');
+          } else if (kind === 'ws-disconnect') {
+            await rig.deliver(makeOperationMsg(1, 'queued', false));
+            await rig.deliver(makeOutcomeMsg(1, 'late'));
+            rig.socket.fail();
+            post10.flush({ run_id: '1', operation: 1 });
+            await flushMicrotasks();
+          } else if (kind === 'run-switch') {
+            await rig.deliver(makeOperationMsg(1, 'queued', false));
+            await rig.deliver(makeOutcomeMsg(1, 'late'));
+            await rig.deliver(
+              { type: 'session', session: summary({ id: '2' }) },
+              { type: 'event', run_id: '2', event: stateEvent(1, { seq: 1, time_epoch: 1 }) },
+              makeReadyVarsMsg('2'),
+            );
+            post10.flush({ run_id: '1', operation: 1 });
+            await flushMicrotasks();
+          } else if (kind === 'front-close') {
+            await rig.deliver(makeOperationMsg(1, 'queued', false));
+            await rig.deliver(makeOutcomeMsg(1, 'late'));
+            rig.front.close();
+            post10.flush({ run_id: '1', operation: 1 });
+            await flushMicrotasks();
+          } else {
+            await rig.deliver(makeOperationMsg(1, 'queued', false));
+            await rig.deliver(makeOutcomeMsg(1, 'late'));
+            ac30.abort();
+            post10.flush({ run_id: '1', operation: 1 });
+            await flushMicrotasks();
+          }
+
+          rig.http.expectNone('api/write');
+          expect(throttle.get()).toMatchObject({
+            writing: false,
+            pending_value: null,
+          });
+          expect(lowBind.state.get().pending).toBeNull();
+        } finally {
+          lowBind.close();
+        }
+      },
+    );
+
+    it.each(['H->Q->W', 'Q->W->H'] as const)(
+      'EXT-4 unwritable drop consistency: peer disconnect before H under %s drops 30 with problem.code "dropped"',
+      async (order) => {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        try {
+          throttle.writeLatest(10, { atMs: 500, late: 'reject' });
+          const post10 = rig.http.expectOne('api/write');
+          throttle.writeLatest(30);
+
+          // Disconnect Engine peer before H arrives so scheduleKey drops 30
+          await rig.deliver({
+            type: 'variables',
+            run_id: '1',
+            variables: makeVariablesSummary([
+              {
+                name: 'Engine',
+                connected: false,
+                variables: [makeVarDef('throttle', { unit: '%', min: 0, max: 100, step: 5 })],
+              },
+            ]),
+          });
+
+          await deliverOrder(rig, post10, order, 'late');
+
+          rig.http.expectNone('api/write');
+          expect(throttle.get()).toMatchObject({
+            writing: false,
+            pending_value: null,
+            write_phase: 'not-applied',
+            write_status: { kind: 'dropped', value: 30 },
+            problem: { code: 'dropped' },
+          });
+          expect(lowBind.state.get().pending).toBeNull();
+        } finally {
+          lowBind.close();
+        }
+      },
+    );
+
+    it('EXT-4 preserves waitQueue ordering (10 -> 20 -> 30), compound exclusion across handoff, and standalone enqueue immediate late rejection', async () => {
+      const rig = await running();
+      await rig.deliver(makeReadyVarsMsg('1'));
+      const throttle = rig.front.variable('Engine.throttle');
+      const binder = clientVariableBinder(rig.front.low)!;
+
+      // 1. writeLatest(10) -> enqueue(20) -> writeLatest(30) under Q -> W(late) -> H sends [10, 20, 30]
+      throttle.writeLatest(10, { atMs: 500, late: 'reject' });
+      const post10 = rig.http.expectOne('api/write');
+      const enq20 = throttle.enqueue(20);
+      throttle.writeLatest(30);
+      expect(binder.beginCompoundStep()).toBeNull();
+
+      await deliverOrder(rig, post10, 'Q->W->H', 'late');
+
+      const post20 = rig.http.expectOne('api/write');
+      expect((post20.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 20 } });
+      expect(binder.beginCompoundStep()).toBeNull();
+      post20.flush({ run_id: '1', operation: 2 });
+      const q20 = await enq20;
+      expect(q20.seq).toBe(2);
+      await flushMicrotasks();
+
+      const post30 = rig.http.expectOne('api/write');
+      expect((post30.request.body as WriteBody).writes).toEqual({ Engine: { throttle: 30 } });
+      expect(binder.beginCompoundStep()).toBeNull();
+      post30.flush({ run_id: '1', operation: 3 });
+      await flushMicrotasks();
+
+      // Once 30 is queued (no active normal write admission), compound exclusion may acquire & release
+      const token = binder.beginCompoundStep();
+      expect(token).not.toBeNull();
+      binder.endCompoundStep(token!);
+
+      await rig.deliver(
+        makeOperationMsg(2, 'applied', true, { applied_at_ms: 550 }),
+        makeOperationMsg(3, 'applied', true, { applied_at_ms: 560 }),
+      );
+      expect(throttle.get()).toMatchObject({ writing: false, pending_value: null });
+
+      // 2. Standalone front variable.enqueue() & low.variables.enqueue() under Q -> W(late) -> H
+      //    still reject immediately with code 'late' and operation.seq
+      const highP = throttle.enqueue(40, { atMs: 500, late: 'reject' });
+      const post40 = rig.http.expectOne('api/write');
+      await rig.deliver(makeOperationMsg(4, 'queued', false));
+      await rig.deliver(makeOutcomeMsg(4, 'late'));
+      post40.flush({ run_id: '1', operation: 4 });
+      await expect(highP).rejects.toMatchObject({
+        code: 'late',
+        outcome: 'refused',
+        operation: { seq: 4, state: 'late' },
+      });
+
+      const lowP = rig.front.low.variables.enqueue(
+        { Engine: { throttle: 45 } },
+        { atMs: 500, late: 'reject' },
+      );
+      const post45 = rig.http.expectOne('api/write');
+      await rig.deliver(makeOperationMsg(5, 'queued', false));
+      await rig.deliver(makeOutcomeMsg(5, 'late'));
+      post45.flush({ run_id: '1', operation: 5 });
+      await expect(lowP).rejects.toMatchObject({
+        kind: 'failed',
+        code: 'late',
+        operation: { seq: 5, state: 'late' },
+      });
+    });
+
+    it.each([
+      'abort-30',
+      'writeLatest-40',
+      'enqueue-40',
+      'ws-fail',
+      'front-close',
+      'compound-check',
+    ] as const)(
+      'EXT-4 reentrant subscriber action during finishSettled(10) under Q->W(late)->H: %s',
+      async (action) => {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const binder = clientVariableBinder(rig.front.low)!;
+        const ac30 = new AbortController();
+        let triggered = false;
+        let compoundDuringCallback: symbol | null = Symbol('unset');
+        let reentrantEnqueue: Promise<unknown> | null = null;
+
+        const stop = throttle.subscribe((v) => {
+          if (!triggered && v.write_status.kind === 'failed' && v.write_status.value === 10) {
+            triggered = true;
+            if (action === 'abort-30') {
+              ac30.abort();
+            } else if (action === 'writeLatest-40') {
+              throttle.writeLatest(40);
+            } else if (action === 'enqueue-40') {
+              reentrantEnqueue = throttle.enqueue(40);
+            } else if (action === 'ws-fail') {
+              rig.socket.fail();
+            } else if (action === 'front-close') {
+              rig.front.close();
+            } else {
+              compoundDuringCallback = binder.beginCompoundStep();
+            }
+          }
+        });
+
+        try {
+          throttle.writeLatest(10, { atMs: 500, late: 'reject' });
+          const post10 = rig.http.expectOne('api/write');
+          throttle.writeLatest(30, { signal: ac30.signal });
+
+          await deliverOrder(rig, post10, 'Q->W->H', 'late');
+          expect(triggered).toBe(true);
+
+          if (action === 'abort-30' || action === 'ws-fail' || action === 'front-close') {
+            rig.http.expectNone('api/write');
+            expect(throttle.get()).toMatchObject({ writing: false, pending_value: null });
+          } else if (action === 'writeLatest-40' || action === 'enqueue-40') {
+            const post40 = rig.http.expectOne('api/write');
+            expect((post40.request.body as WriteBody).writes).toEqual({
+              Engine: { throttle: 40 },
+            });
+            rig.http.expectNone('api/write');
+            post40.flush({ run_id: '1', operation: 2 });
+            if (reentrantEnqueue) await reentrantEnqueue;
+            await flushMicrotasks();
+            await rig.deliver(makeOperationMsg(2, 'applied', true, { applied_at_ms: 610 }));
+            expect(throttle.get()).toMatchObject({ writing: false, pending_value: null });
+          } else {
+            // Compound must be blocked during callback while pendingLatest(30) is preserved
+            expect(compoundDuringCallback).toBeNull();
+            const post30 = rig.http.expectOne('api/write');
+            expect((post30.request.body as WriteBody).writes).toEqual({
+              Engine: { throttle: 30 },
+            });
+            rig.http.expectNone('api/write');
+            post30.flush({ run_id: '1', operation: 2 });
+            await flushMicrotasks();
+            await rig.deliver(makeOperationMsg(2, 'applied', true, { applied_at_ms: 620 }));
+            expect(throttle.get()).toMatchObject({ writing: false, pending_value: null });
+          }
+        } finally {
+          stop();
+        }
+      },
+    );
+
+    it.each(['late', 'rejected0', 'applied'] as const)(
+      'EXT4-B1: reentrant socket.fail() during finishSettled(10) with older unsettled op 0 sends 0 HTTP and drops 30 cleanly under Q->W(%s)->H',
+      async (outcome) => {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const binder = clientVariableBinder(rig.front.low)!;
+        let triggered = false;
+        const expectedKind = outcome === 'applied' ? 'applied' : 'failed';
+
+        const stop = throttle.subscribe((v) => {
+          if (!triggered && v.write_status.kind === expectedKind && v.write_status.value === 10) {
+            triggered = true;
+            rig.socket.fail();
+          }
+        });
+
+        try {
+          // op 0: accepted on HTTP 200 and left unsettled
+          throttle.writeLatest(5);
+          const post5 = rig.http.expectOne('api/write');
+          post5.flush({ run_id: '1', operation: 99 });
+          await flushMicrotasks();
+
+          // op 1 in-flight + op 2 buffered in pendingLatest
+          throttle.writeLatest(10, { atMs: 500, late: 'reject' });
+          const post10 = rig.http.expectOne('api/write');
+          throttle.writeLatest(30);
+          rig.http.expectNone('api/write');
+
+          await deliverOrder(rig, post10, 'Q->W->H', outcome);
+          expect(triggered).toBe(true);
+
+          // 0 HTTP POST /api/write requests after socket.fail()
+          rig.http.expectNone('api/write');
+          expect(throttle.get()).toMatchObject({
+            writing: false,
+            write_status: { kind: 'dropped', value: 30 },
+            write_phase: 'not-applied',
+            problem: { code: 'dropped' },
+            pending_value: null,
+          });
+          expect(lowBind.state.get().pending).toBeNull();
+          expect(binder.hasActiveNormalWriteAdmission()).toBe(false);
+          const token = binder.beginCompoundStep();
+          expect(token).not.toBeNull();
+          binder.endCompoundStep(token!);
+        } finally {
+          stop();
+          lowBind.close();
+        }
+      },
+    );
+
+    const ext4B2Cases = (['ws-fail', 'front-close', 'low-close'] as const).flatMap((action) =>
+      ([false, true] as const).map((withUnsettledOp0) => ({ action, withUnsettledOp0 })),
+    );
+
+    it.each(ext4B2Cases)(
+      'EXT4-B2: reentrant $action during finishSettled(10) under Q->W(late)->H (withUnsettledOp0=$withUnsettledOp0) drops 30 with problem.code "dropped"',
+      async ({ action, withUnsettledOp0 }) => {
+        const rig = await running();
+        await rig.deliver(makeReadyVarsMsg('1'));
+        const throttle = rig.front.variable('Engine.throttle');
+        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const binder = clientVariableBinder(rig.front.low)!;
+        let triggered = false;
+
+        const stop = throttle.subscribe((v) => {
+          if (!triggered && v.write_status.kind === 'failed' && v.write_status.value === 10) {
+            triggered = true;
+            if (action === 'ws-fail') {
+              rig.socket.fail();
+            } else if (action === 'front-close') {
+              rig.front.close();
+            } else {
+              rig.front.low.close();
+            }
+          }
+        });
+
+        try {
+          if (withUnsettledOp0) {
+            throttle.writeLatest(5);
+            const post5 = rig.http.expectOne('api/write');
+            post5.flush({ run_id: '1', operation: 99 });
+            await flushMicrotasks();
+          }
+
+          throttle.writeLatest(10, { atMs: 500, late: 'reject' });
+          const post10 = rig.http.expectOne('api/write');
+          throttle.writeLatest(30);
+          rig.http.expectNone('api/write');
+
+          await deliverOrder(rig, post10, 'Q->W->H', 'late');
+          expect(triggered).toBe(true);
+
+          rig.http.expectNone('api/write');
+          expect(throttle.get()).toMatchObject({
+            writing: false,
+            pending_value: null,
+            write_status: { kind: 'dropped', value: 30 },
+            write_phase: 'not-applied',
+            problem: { code: 'dropped' },
+          });
+          expect(lowBind.state.get().pending).toBeNull();
+          expect(binder.hasActiveNormalWriteAdmission()).toBe(false);
+        } finally {
+          stop();
+          lowBind.close();
+        }
+      },
+    );
+  });
 });

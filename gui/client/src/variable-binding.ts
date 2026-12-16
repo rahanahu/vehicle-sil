@@ -575,10 +575,11 @@ export class VariableBinder {
         return;
       }
       entry.pending = null;
-      entry.shownOwnerId = null;
+      entry.shownOwnerId = nextLatest.entrySeq;
       entry.status = { kind: 'dropped', message: DROPPED_MESSAGE, value: nextLatest.value };
       entry.phase = 'not-applied';
       entry.invalidInfo = undefined;
+      entry.problem = null;
       this.changed(entry);
       // If an explicit waiter is still queued behind the dropped latest, try starting it.
       if (entry.waitQueue[0]) {
@@ -964,12 +965,15 @@ export class VariableBinder {
       clearProblem: boolean,
       problem: Reason | null,
       restoredOwnerId: number = ownerId,
+      preservePendingLatest = false,
     ) => {
       entry.unsettledOwners.delete(ownerId);
       let clearedPendingSeq: number | null = null;
-      if (entry.sendingOwner === owner) {
+      const releasedSending = entry.sendingOwner === owner;
+      if (releasedSending) {
         entry.sendingOwner = null;
         if (
+          !preservePendingLatest &&
           entry.pendingLatest !== null &&
           (entry.waitQueue.length === 0 ||
             entry.pendingLatest.entrySeq < entry.waitQueue[0].ownerId)
@@ -996,7 +1000,11 @@ export class VariableBinder {
           restoredOwnerId,
         );
         this.changed(entry);
-        this.scheduleKey(entry);
+        if (releasedSending) {
+          this.scheduleKey(entry);
+        } else {
+          this.pruneIfIdle(entry);
+        }
       }
     };
 
@@ -1065,6 +1073,8 @@ export class VariableBinder {
               'applied',
               true,
               null,
+              ownerId,
+              outcome.operation.done,
             );
             return;
           }
@@ -1079,6 +1089,8 @@ export class VariableBinder {
             itemPhase,
             false,
             { code: outcome.code ?? outcome.kind, message: outcome.message },
+            ownerId,
+            outcome.operation.done && itemPhase !== 'unknown',
           );
           return;
         }
