@@ -12,6 +12,7 @@ Ask the owner first (or stop) before any step that would:
 ## Documentation split
 
 - Put settled specifications and public contracts in `docs/` (concise, self-contained without local notes; see `docs/code-map.md` for area maps).
+- For changes to GUI run targeting, write order, time command responses or step completion, consult the relevant [GUI operation contract](docs/internals/gui-contracts.md).
 - Put research, deliberation, plans, reviews, and experiment logs in `.local/` (never committed; edit shared files with `tools/knowledge/shared_edit.py` per `tools/knowledge/README.md`).
 
 ## Architecture and PR boundaries

@@ -4,6 +4,8 @@ This is the map for changes in this area. Start at [code-map.md](code-map.md); c
 
 Related specifications and change areas: [gui.md](gui.md) / [gui-screens.md](gui-screens.md) / [gui-custom-screen.md](gui-custom-screen.md) / [howto/gui-screen.md](howto/gui-screen.md) / [Control API, gRPC and launcher Control Server](code-map-control.md) / [Launcher, process, configuration and run](code-map-launcher.md)
 
+For behavior and regression tests, see [stop during reconnect](internals/gui-contracts.md#stop-during-reconnect), [writes to one variable](internals/gui-contracts.md#writes-to-one-variable) and [time commands and readings](internals/gui-contracts.md#time-commands-and-readings).
+
 ## Code and tests by directory
 
 ### `gui/server`, `gui/protocol`, `gui/client`, `gui/web`
