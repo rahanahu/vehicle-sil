@@ -205,19 +205,23 @@ def test_the_checks_that_aiohttp_makes(tmp_path: Path) -> None:
 
 def test_a_field_that_the_request_does_not_take_is_refused_not_ignored(tmp_path: Path) -> None:
     """A field that is ignored would leave its sender believing it had an effect: api/check and api/run answer 400
-    invalid-field and name every unknown field and the fields they take (the same ones, and api/check text). The
-    keys of the launcher's side of a run (control, timeline, log_dir) are among the unknown ones."""
+    invalid-field and name every unknown field and the fields they take (shared intent fields, plus text on api/check
+    and if_current on api/run). The keys of the launcher's side of a run (control, timeline, log_dir) are among the
+    unknown ones."""
     takes_all = ("file, $schema, vehicle_sil_run_request, scenario, case, after_scenario, variant, params, disable, enable, "
                  "manual, record, record_after_fail_ms, record_events, record_can, can_max_bytes, strict, connect, time_policy, speed, start_paused, stop_at_ms, late_tolerance_ms")
 
     async def main(c: Client) -> None:
-        for path, takes in (("api/check", takes_all + ", text"), ("api/run", takes_all)):
+        for path, takes in (("api/check", takes_all + ", text"), ("api/run", takes_all + ", if_current")):
             status, body = await c.post(path, {"file": "simulation.yaml", "varient": "b"})
             assert (status, body["error"]["code"]) == (400, "invalid-field"), body
             assert body["error"]["message"] == f"{path} takes no 'varient': the fields it takes are {takes}"
             status, body = await c.post(path, {"file": "simulation.yaml", "zeta": 1, "alpha": 2})
             assert (status, body["error"]["code"]) == (400, "invalid-field"), body
             assert "no 'alpha', 'zeta':" in body["error"]["message"]
+        status, body = await c.post("api/check", {"file": "simulation.yaml", "if_current": {"instance": "i", "run_id": None}})
+        assert (status, body["error"]["code"]) == (400, "invalid-field"), body
+        assert body["error"]["message"] == f"api/check takes no 'if_current': the fields it takes are {takes_all}, text"
         for key, value in (("control", 0), ("timeline", "x.json"), ("log_dir", "logs"), ("events", True),
                            ("timeout_ms", 5), ("-x", 1)):  # the launcher's side: this server decides them
             for path in ("api/check", "api/run"):

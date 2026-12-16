@@ -215,7 +215,7 @@ class PrepareRequest(ContractModel):
         return _check_unique_names(info.field_name or "list", value)
 
 
-class RunRequest(PrepareRequest):
+class CheckFileRequest(PrepareRequest):
     schema_uri: OmitStr = Field(default=None, alias="$schema")
     vehicle_sil_run_request: Annotated[ExactLiteral1 | None, OmitOnly] = None
     scenario: OmitStr = None
@@ -236,13 +236,19 @@ class RunRequest(PrepareRequest):
     late_tolerance_ms: OmitAtMs = None
 
     @model_validator(mode="after")
-    def _check_can_max_bytes_requires_record_can(self) -> RunRequest:
+    def _check_can_max_bytes_requires_record_can(self) -> CheckFileRequest:
         if self.can_max_bytes is not None and not self.record_can:
             raise ValueError("can_max_bytes requires record_can: true")
         return self
 
 
-CheckFileRequest = RunRequest
+class RunStartCondition(ContractModel):
+    instance: NonEmptyStr
+    run_id: NonEmptyStr | None
+
+
+class RunRequest(CheckFileRequest):
+    if_current: Annotated[RunStartCondition | None, OmitOnly] = None
 
 
 class CheckTextRequest(ContractModel):

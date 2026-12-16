@@ -234,7 +234,7 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
             "CheckRequest",
             CheckRequest,
             "Request body for `POST /api/check`: either unsaved configuration text (`CheckTextRequest`) or "
-            "a saved configuration file with optional run-request overrides (`RunRequest`).",
+            "a saved configuration file with optional run-request overrides (`CheckFileRequest`).",
         ),
         (
             "CanCodecRegisterRequest",
