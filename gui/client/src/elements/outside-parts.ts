@@ -131,7 +131,6 @@ export class VsilConnectElement extends Part {
       loadScenarios: 'on-demand',
     });
     const draft = resolved?.draft ?? null;
-    const usePageIntentForCheck = resolved === null || resolved.isPageBridge;
 
     const network = this.getAttribute('network');
     if (!network) {
@@ -159,7 +158,7 @@ export class VsilConnectElement extends Part {
     const currentCheckTarget = (): { readonly file: string; readonly intent: Intent } | null => {
       const f = activeFile();
       if (f === null) return null;
-      if (usePageIntentForCheck) {
+      if (resolved === null || resolved.isPageBridge()) {
         return { file: f, intent: pageIntent.get() };
       }
       const req = draft!.get().checkRequest;
@@ -422,7 +421,7 @@ export class VsilConnectElement extends Part {
     if (draft !== null) {
       this.own(draft.subscribe(sync));
     }
-    if (usePageIntentForCheck) {
+    if (resolved === null || resolved.fromPageBridge) {
       this.own(pageIntent.subscribe(sync));
     }
     if (draft === null) {

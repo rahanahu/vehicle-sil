@@ -23,8 +23,10 @@ export interface SessionHost extends HTMLElement {
 /** Resolved `LaunchDraft` handle for a part's current binding. */
 export interface ResolvedDraft {
   readonly draft: LaunchDraft;
-  /** True when backed by the parentless `pageIntent` compatibility bridge (not `<vsil-session>` or explicit `.draft`). */
-  readonly isPageBridge: boolean;
+  /** True when backed by a parentless `pageIntent` compatibility bridge (not `<vsil-session>` or explicit `.draft`). */
+  readonly fromPageBridge: boolean;
+  /** Live check: true when this draft is currently aligned with `pageIntent`. */
+  readonly isPageBridge: () => boolean;
 }
 
 /** Finds the nearest enclosing `<vsil-session>`, traversing across Shadow DOM boundaries if present. */
@@ -241,7 +243,7 @@ export abstract class VsilPartElement extends HTMLElement {
       if (options?.selectorMode) {
         explicitDraft.enableSelectorMode({ initialFilePolicy: 'default' });
       }
-      return { draft: explicitDraft, isPageBridge: false };
+      return { draft: explicitDraft, fromPageBridge: false, isPageBridge: () => false };
     }
 
     const explicitFile = options?.explicitFile || null;
@@ -254,13 +256,13 @@ export abstract class VsilPartElement extends HTMLElement {
       if (explicitFile !== null) {
         const snap = parentDraft.get();
         if (snap.mode === 'fixed' && snap.file === explicitFile) {
-          return { draft: parentDraft, isPageBridge: false };
+          return { draft: parentDraft, fromPageBridge: false, isPageBridge: () => false };
         }
         const borrowed = session._borrowFixedDraft(explicitFile);
         this.own(borrowed.release);
-        return { draft: borrowed.draft, isPageBridge: false };
+        return { draft: borrowed.draft, fromPageBridge: false, isPageBridge: () => false };
       }
-      return { draft: parentDraft, isPageBridge: false };
+      return { draft: parentDraft, fromPageBridge: false, isPageBridge: () => false };
     }
 
     if (!isDraftCapableFront(client)) return null;
@@ -270,7 +272,7 @@ export abstract class VsilPartElement extends HTMLElement {
       ...(options?.loadScenarios !== undefined ? { loadScenarios: options.loadScenarios } : {}),
     });
     this.own(bridged.release);
-    return { draft: bridged.draft, isPageBridge: bridged.isPageBridge };
+    return { draft: bridged.draft, fromPageBridge: true, isPageBridge: bridged.isPageBridge };
   }
 
   /** Resolves the `LaunchDraft` for this part (assumes a draft-capable `Front`). */

@@ -1070,4 +1070,96 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     // Zero leaked Front subscriptions after caller disposes both external stores.
     expect(front.subscriptions()).toBe(0);
   });
+
+  it('CE-2b: parentless <vsil-connect file="B.yaml"> uses live bridge alignment for check across unset->A.yaml, setFile(null), and re-attach to B.yaml', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'A.yaml' });
+    const pendingConfigs = deferred<ConfigList>();
+    front.spies.configs.mockReturnValueOnce(pendingConfigs.promise);
+    front.spies.connections.mockResolvedValue([
+      {
+        value: 'ethB',
+        label: 'ethB',
+        detail: 'up',
+        usable: true,
+        reason: null,
+        backend: 'packet',
+      },
+    ]);
+
+    // 1. Mount <vsil-config-select> (configs pending -> pageIntent unset) + <vsil-connect file="B.yaml">.
+    const cfg = document.createElement('vsil-config-select');
+    cfg.client = front;
+    const connB = document.createElement('vsil-connect');
+    connB.setAttribute('network', 'ETH_EXT');
+    connB.setAttribute('file', 'B.yaml');
+    connB.client = front;
+    document.body.append(cfg, connB);
+    await settle();
+
+    // Configs resolve -> pageIntent selects A.yaml and updates A.yaml fields.
+    pendingConfigs.resolve({
+      files: [
+        { path: 'A.yaml', simulation: true },
+        { path: 'B.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    await settle();
+    expect(pageIntent.getFile()).toBe('A.yaml');
+
+    pageIntent.update({
+      scenario: 'scenarios/a.yaml',
+      variant: 'vA',
+      connect: { ETH_EXT: 'ethA' },
+    });
+    await settle();
+
+    // Open and choose ethB on connB: check MUST use B.yaml's isolated draft (0 A.yaml fields) and NOT touch pageIntent.
+    const selB = connB.querySelector('select')!;
+    selB.dispatchEvent(new Event('pointerdown'));
+    await vi.waitFor(() => expect(selB.querySelector('option[value="ethB"]')).not.toBeNull());
+    selB.value = 'ethB';
+    selB.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(front.spies.check).toHaveBeenCalledTimes(1));
+    expect(front.spies.check).toHaveBeenLastCalledWith(
+      { connect: { ETH_EXT: 'ethB' } },
+      expect.objectContaining({ file: 'B.yaml' }),
+    );
+    expect(pageIntent.get().connect).toEqual({ ETH_EXT: 'ethA' });
+
+    // Adjacent path: re-attaching pageIntent to B.yaml re-aligns connB and checks pageIntent on B.yaml.
+    pageIntent.setFile('B.yaml');
+    pageIntent.update({ variant: 'vB', connect: { ETH_EXT: 'ethB' } });
+    await vi.waitFor(() => expect(front.spies.check).toHaveBeenCalledTimes(2));
+    expect(front.spies.check).toHaveBeenLastCalledWith(
+      { variant: 'vB', connect: { ETH_EXT: 'ethB' } },
+      expect.objectContaining({ file: 'B.yaml' }),
+    );
+
+    // 2. Fresh mount after pageIntent.setFile(null) ('cleared'): starts detached and checks its own isolated draft.
+    cfg.remove();
+    connB.remove();
+    front.spies.check.mockClear();
+    pageIntent.setFile(null);
+
+    const connCleared = document.createElement('vsil-connect');
+    connCleared.setAttribute('network', 'ETH_EXT');
+    connCleared.setAttribute('file', 'B.yaml');
+    connCleared.client = front;
+    document.body.append(connCleared);
+    await settle();
+
+    const selCleared = connCleared.querySelector('select')!;
+    selCleared.dispatchEvent(new Event('pointerdown'));
+    await vi.waitFor(() => expect(selCleared.querySelector('option[value="ethB"]')).not.toBeNull());
+    selCleared.value = 'ethB';
+    selCleared.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(front.spies.check).toHaveBeenCalledTimes(1));
+    expect(front.spies.check).toHaveBeenLastCalledWith(
+      { connect: { ETH_EXT: 'ethB' } },
+      expect.objectContaining({ file: 'B.yaml' }),
+    );
+    expect(pageIntent.get().connect).toBeUndefined();
+  });
 });

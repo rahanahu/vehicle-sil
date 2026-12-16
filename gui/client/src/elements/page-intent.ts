@@ -353,6 +353,7 @@ export function applyPageIntentAction(action: LaunchDraftAction): boolean {
 interface ActivePageBridge {
   readonly draft: LaunchDraft;
   readonly speedPreference: SpeedPreference;
+  readonly isPageBridge: () => boolean;
   refs: number;
   readonly dispose: () => void;
 }
@@ -571,7 +572,10 @@ function createBridge(
     speedPreference.dispose();
   };
 
-  return { draft, speedPreference, refs: 0, dispose };
+  const isPageBridge = (): boolean =>
+    fixedFile === null || (!detachedFromPage && pageMatchesFixed());
+
+  return { draft, speedPreference, isPageBridge, refs: 0, dispose };
 }
 
 /**
@@ -588,7 +592,7 @@ export function borrowPageBridge(
 ): {
   readonly draft: LaunchDraft;
   readonly speedPreference: SpeedPreference;
-  readonly isPageBridge: boolean;
+  readonly isPageBridge: () => boolean;
   readonly release: () => void;
 } {
   const explicitFile = options?.explicitFile || null;
@@ -596,8 +600,6 @@ export function borrowPageBridge(
   const loadScenarios = options?.loadScenarios ?? 'auto';
 
   if (explicitFile !== null) {
-    const pageFile = pageIntent.getFile();
-    const alignedWithPage = pageFile === null || pageFile === explicitFile;
     let byFile = activeFixedBridges.get(front);
     if (!byFile) {
       byFile = new Map();
@@ -622,7 +624,7 @@ export function borrowPageBridge(
     return {
       draft: entry.draft,
       speedPreference: entry.speedPreference,
-      isPageBridge: alignedWithPage,
+      isPageBridge: entry.isPageBridge,
       release: () => {
         if (released) return;
         released = true;
@@ -660,7 +662,7 @@ export function borrowPageBridge(
   return {
     draft: entry.draft,
     speedPreference: entry.speedPreference,
-    isPageBridge: true,
+    isPageBridge: entry.isPageBridge,
     release: () => {
       if (released) return;
       released = true;
