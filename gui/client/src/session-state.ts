@@ -208,6 +208,8 @@ export interface CommandView {
   atMs: number | null;
   /** Correlation id echoed by the launcher (null if the command had none). */
   id: number | null;
+  /** Monotonic time_epoch reported by the launcher for this command (omitted when absent). */
+  timeEpoch?: number;
   /** seq of that event. Tells a new answer from the same answer arriving again in a summary. */
   seq: number;
 }
@@ -233,6 +235,7 @@ function commandView(command: CommandReport, seq: number): CommandView {
     ms: command.ms,
     atMs: command.at_ms,
     id: command.id,
+    ...(command.time_epoch !== undefined ? { timeEpoch: command.time_epoch } : {}),
     seq,
   };
 }

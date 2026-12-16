@@ -480,7 +480,9 @@ export async function runFrontSweep<T = unknown>(
           });
           startedThisCase = true;
           const ownedRun = caseRunAck as RunAck | null;
-          const stagedAppliedPromise = pendingStagedOp ? pendingStagedOp.applied(waitOpts) : null;
+          const stagedAppliedPromise = pendingStagedOp
+            ? pendingStagedOp.applied({ ...waitOpts, allowPausedWait: true })
+            : null;
           stagedAppliedPromise?.catch(() => undefined);
           await front.run.ready(waitOpts);
           const minFrameGen = currentValuesFrameGen(low.variables);
@@ -537,7 +539,9 @@ export async function runFrontSweep<T = unknown>(
             },
           });
           startedThisCase = true;
-          const stagedAppliedPromise = pendingStagedOp ? pendingStagedOp.applied(waitOpts) : null;
+          const stagedAppliedPromise = pendingStagedOp
+            ? pendingStagedOp.applied({ ...waitOpts, allowPausedWait: true })
+            : null;
           stagedAppliedPromise?.catch(() => undefined);
           if (stagedAppliedPromise) {
             const [doneResult] = await Promise.all([

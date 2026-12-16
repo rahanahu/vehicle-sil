@@ -37,8 +37,13 @@ import {
   type StateReport,
   type TimeCommandDecision,
 } from './protocol';
-import { isAbortSignalLike, type OperationView } from './variables';
+import { isAbortSignalLike } from './variables';
 import { ErrorSink, Readable, Writable } from './values';
+import {
+  PRE_SEND_503_CODES,
+  extractOperationFromDetail,
+  normalizeOperationDetail,
+} from './write-outcome';
 
 /** The time operations. */
 type TimeOperation = 'pause' | 'resume' | 'step' | 'speed' | 'run_until';
@@ -82,15 +87,6 @@ export interface WaitSyncResult {
   readonly target: RunTarget | null;
 }
 
-/** Server 503 error codes guaranteed to be pre-send refusals (zero side effects). */
-const PRE_SEND_503_CODES = new Set([
-  'check-busy',
-  'write-busy',
-  'launcher-unusable',
-  'too-many-connections',
-  'codec-unavailable',
-]);
-
 /** Server maximum `wait_timeout_ms` for `POST /api/time` with `wait: true`. */
 const SERVER_TIME_WAIT_TIMEOUT_MAX_MS = 60_000;
 
@@ -121,60 +117,6 @@ function abortedActionError(
   return new ActionError('aborted', message, outcome);
 }
 
-function extractNormalizedOperation(detail: unknown): OperationView | null {
-  if (typeof detail !== 'object' || detail === null) return null;
-  const rawOp = (detail as Record<string, unknown>)['operation'];
-  if (typeof rawOp !== 'object' || rawOp === null) return null;
-  const op = rawOp as Record<string, unknown>;
-  if (typeof op['seq'] !== 'number' || typeof op['state'] !== 'string') return null;
-  const rawPeers =
-    typeof op['peers'] === 'object' && op['peers'] !== null
-      ? (op['peers'] as Record<string, Record<string, unknown>>)
-      : {};
-  const peers: OperationView['peers'] = {};
-  for (const [peerName, p] of Object.entries(rawPeers)) {
-    if (typeof p !== 'object' || p === null) continue;
-    peers[peerName] = {
-      state: typeof p['state'] === 'string' ? p['state'] : 'unknown',
-      appliedAtMs:
-        typeof p['appliedAtMs'] === 'number'
-          ? p['appliedAtMs']
-          : typeof p['applied_at_ms'] === 'number'
-            ? p['applied_at_ms']
-            : null,
-      late: Boolean(p['late']),
-      reason: typeof p['reason'] === 'string' ? p['reason'] : null,
-      appliedWrites:
-        typeof p['appliedWrites'] === 'number'
-          ? p['appliedWrites']
-          : typeof p['applied_writes'] === 'number'
-            ? p['applied_writes']
-            : null,
-      failedWrite:
-        typeof p['failedWrite'] === 'number'
-          ? p['failedWrite']
-          : typeof p['failed_write'] === 'number'
-            ? p['failed_write']
-            : null,
-    };
-  }
-  const session =
-    typeof op['session'] === 'string'
-      ? op['session']
-      : typeof op['run_id'] === 'string'
-        ? op['run_id']
-        : typeof (detail as Record<string, unknown>)['run_id'] === 'string'
-          ? ((detail as Record<string, unknown>)['run_id'] as string)
-          : '';
-  return {
-    session,
-    seq: op['seq'],
-    state: op['state'],
-    done: Boolean(op['done']),
-    peers,
-  };
-}
-
 /**
  * Turns what went wrong on the way to the server into an ActionError following §6 outcome precedence:
  * 1. `detail.mutated === true` -> `'unknown'` (even on HTTP 409; preserves `detail` and `operation`).
@@ -182,7 +124,7 @@ function extractNormalizedOperation(detail: unknown): OperationView | null {
  * 3. Standard HTTP 4xx (without `mutated: true`) or pre-send allowlisted 503 -> `'refused'`.
  * 4. Network drop, abort, timeout, or 5xx -> `'unknown'`.
  */
-export function actionError(error: unknown): ActionError {
+export function actionError(error: unknown, fallbackRunId = ''): ActionError {
   if (error instanceof ActionError) return error;
   if (isAbortDomError(error)) {
     const msg =
@@ -192,10 +134,16 @@ export function actionError(error: unknown): ActionError {
   if (error instanceof HttpError) {
     const detail = error.problem?.detail;
     const mutated =
-      typeof detail === 'object' && detail !== null
-        ? (detail as Record<string, unknown>)['mutated']
-        : undefined;
-    const operation = extractNormalizedOperation(detail);
+      error.problem?.mutated !== undefined
+        ? error.problem.mutated
+        : typeof detail === 'object' && detail !== null
+          ? (detail as Record<string, unknown>)['mutated']
+          : undefined;
+    const operation =
+      extractOperationFromDetail(detail, fallbackRunId, error.problem?.state) ??
+      (error.problem?.operation !== undefined
+        ? normalizeOperationDetail(error.problem.operation, fallbackRunId, error.problem.state)
+        : null);
     if (error.status === 0) {
       if (error.timedOut) {
         return new ActionError(
@@ -234,9 +182,9 @@ export function actionError(error: unknown): ActionError {
     } else if (error.status >= 400 && error.status < 500) {
       outcome = 'refused';
     } else if (error.status === 503) {
-      if (mutated === false && (PRE_SEND_503_CODES.has(code) || code === 'shutting-down')) {
-        outcome = 'refused';
-      } else if (mutated === undefined && PRE_SEND_503_CODES.has(code)) {
+      if (code === 'shutting-down') {
+        outcome = mutated === false ? 'refused' : 'unknown';
+      } else if (PRE_SEND_503_CODES.has(code)) {
         outcome = 'refused';
       } else {
         outcome = 'unknown';

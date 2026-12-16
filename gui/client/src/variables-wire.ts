@@ -20,7 +20,7 @@ const WRITE_OPTION_FIELDS = new Set([
   'keepalive',
   'signal',
 ]);
-const WRITE_WAIT_OPTION_FIELDS = new Set(['timeoutMs', 'signal']);
+const WRITE_WAIT_OPTION_FIELDS = new Set(['timeoutMs', 'allowPausedWait', 'signal']);
 
 export function isAbortSignalLike(value: unknown): value is AbortSignal {
   return (
@@ -108,6 +108,14 @@ export function validateWriteWaitOptions(options: unknown): WriteError | null {
     return new WriteError(
       'refused',
       'options.timeoutMs must be a finite number of milliseconds greater than 0',
+      'invalid-argument',
+    );
+  }
+  const allowPausedWait = options['allowPausedWait'];
+  if (allowPausedWait !== undefined && typeof allowPausedWait !== 'boolean') {
+    return new WriteError(
+      'refused',
+      'options.allowPausedWait must be true or false',
       'invalid-argument',
     );
   }

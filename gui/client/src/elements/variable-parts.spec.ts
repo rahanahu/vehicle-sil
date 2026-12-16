@@ -2044,4 +2044,54 @@ describe('<vsil-write>', () => {
     await settle();
     expect(btn.getAttribute('aria-disabled')).toBe('false');
   });
+
+  it('C3B-N: preserves operation and delegates kind=failed on plain-object rejection in variable-parts toActionError', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-switch', front, { variable: 'E.e.flag' });
+    const v = front.variables.get('E.e.flag')!;
+    v.cell.set(viewOf({ value: false, text: 'false' }));
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-result', (e) => {
+      results.push((e as CustomEvent<WriteOutcome>).detail);
+    });
+    const app = deferred<WriteResult>();
+    v.enqueue.mockResolvedValueOnce({
+      session: 'r1',
+      seq: 55,
+      peer: 'E',
+      name: 'e.flag',
+      value: true,
+      applied: () => app.promise,
+    });
+    part.querySelector('button')!.click();
+    await settle();
+    app.reject({
+      kind: 'failed',
+      code: 'rejected',
+      message: 'rejected',
+      operation: {
+        session: 'r1',
+        seq: 55,
+        state: 'rejected',
+        done: true,
+        peers: {
+          E: {
+            state: 'rejected',
+            appliedWrites: null,
+            failedWrite: 1,
+          },
+        },
+      },
+    });
+    await settle();
+
+    expect(results).toHaveLength(1);
+    const r = results[0]!;
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBeInstanceOf(ActionError);
+      expect(r.error.outcome).toBe('unknown');
+      expect(r.error.operation).toMatchObject({ session: 'r1', seq: 55 });
+    }
+  });
 });

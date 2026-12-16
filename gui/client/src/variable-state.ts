@@ -230,6 +230,10 @@ export function writeBlock(input: WriteBlockInput): WriteBlock | null {
 /** Value to write: a boolean for bool, a number for numbers, an item's value (number) or name for enums. */
 export type WriteValue = number | boolean | string;
 
+/** Lossless per-variable write lifecycle phase (`idle`, `sending`, `queued`, `applied`, `not-applied`, `unknown`). */
+export type WriteOutcomePhase =
+  'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown';
+
 /**
  * Write status (per variable and per run; that of the last write sent).
  * - idle: nothing written.

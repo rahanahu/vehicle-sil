@@ -7,6 +7,7 @@ import { ErrorSink, Readable, Writable, callEach } from './values';
 import {
   ValueCondition,
   WriteBlock,
+  WriteOutcomePhase,
   WriteStatus,
   WriteValue,
   hasRange,
@@ -17,6 +18,8 @@ import {
   writeBlock,
 } from './variable-state';
 import { failedWriteError } from './variables-wire';
+import { TIMER_MAX_MS } from './variables-types';
+import { settleItemPhase } from './write-outcome';
 import {
   HistoryPoint,
   InternalQueuedOperation,
@@ -159,6 +162,7 @@ export interface BindingSources {
       writes: Record<string, Record<string, number | boolean | string>>,
       options?: WriteOptions,
       onQueuedSync?: (seq: number, queued: InternalQueuedOperation) => void,
+      httpTimeoutMs?: number,
     ): Promise<InternalQueuedOperation>;
     isStale(ref: VariableRef): boolean;
     runEpoch(): number;
@@ -179,6 +183,8 @@ export interface BindingSources {
 export interface BinderEnqueueOptions {
   readonly pinnedTarget: RunTarget | null;
   readonly writeOptions?: WriteOptions;
+  /** Optional monotonic deadline (`Date.now()` ms) checked in the final pre-transport gate and forwarded to HTTP. */
+  readonly deadline?: number;
   readonly signal?: AbortSignal;
   /** Caller-provided synchronous gate check (`closed`, `rejected`, `incompatible`, `offline`, etc.). */
   readonly checkGate: () => ActionError | null;
@@ -207,10 +213,13 @@ interface ExplicitAdmission {
   readonly refsByKey: ReadonlyMap<string, VariableRef>;
   readonly valuesByKey: ReadonlyMap<string, WriteValue>;
   readonly grouped: Record<string, Record<string, WriteValue>>;
+  /** Exact wire key order per peer (`Object.keys(grouped[peer])`), matching JSON serialization order. */
+  readonly wirePeerKeys: ReadonlyMap<string, readonly string[]>;
   readonly session: string;
   readonly runEpoch: number;
   readonly pinnedTarget: RunTarget | null;
   readonly writeOptions: WriteOptions | undefined;
+  readonly deadline: number | undefined;
   readonly signal: AbortSignal | undefined;
   readonly checkGate: () => ActionError | null;
   readonly toActionError: ((error: unknown) => ActionError) | undefined;
@@ -218,12 +227,14 @@ interface ExplicitAdmission {
   readonly resolve: (queued: InternalQueuedOperation) => void;
   readonly reject: (error: unknown) => void;
   onAbort: (() => void) | null;
+  waitTimer: ReturnType<typeof setTimeout> | undefined;
   state: 'waiting' | 'sending' | 'done';
 }
 
 interface EntrySnapshot {
   readonly entry: Entry;
   readonly status: WriteStatus;
+  readonly phase: WriteOutcomePhase;
   readonly invalidInfo: VariableInfo | undefined;
   readonly pending: WriteValue | null;
   readonly lastOwnerId: number;
@@ -237,6 +248,8 @@ interface Entry {
   readonly key: string;
   readonly ref: VariableRef;
   status: WriteStatus;
+  /** Lossless per-variable write phase (`idle`, `sending`, `queued`, `applied`, `not-applied`, `unknown`). */
+  phase: WriteOutcomePhase;
   /** Variable schema snapshot when `status` became `invalid`, used to clear stale errors on schema changes. */
   invalidInfo: VariableInfo | undefined;
   pending: WriteValue | null;
@@ -456,6 +469,11 @@ export class VariableBinder {
     return this.existingEntry(ref)?.status ?? IDLE;
   }
 
+  /** Lossless per-variable write phase in the current run (`idle` when none). */
+  phase(ref: VariableRef): WriteOutcomePhase {
+    return this.existingEntry(ref)?.phase ?? 'idle';
+  }
+
   /** The value sent whose result has not arrived yet (null if none). */
   pending(ref: VariableRef): WriteValue | null {
     return this.existingEntry(ref)?.pending ?? null;
@@ -558,6 +576,7 @@ export class VariableBinder {
       if (entry.sendingOwner?.kind === 'latest') {
         entry.shownOwnerId = entry.sendingOwner.ownerId;
         entry.status = { kind: 'sending' };
+        entry.phase = 'sending';
       }
       this.changed(entry);
       return;
@@ -628,8 +647,12 @@ export class VariableBinder {
 
     const refsByKey = new Map<string, VariableRef>();
     const valuesByKey = new Map<string, WriteValue>();
+    const wirePeerKeys = new Map<string, readonly string[]>();
     for (const [peer, peerWrites] of Object.entries(grouped)) {
-      for (const [name, value] of Object.entries(peerWrites)) {
+      const peerWireNames = Object.keys(peerWrites);
+      wirePeerKeys.set(peer, peerWireNames);
+      for (const name of peerWireNames) {
+        const value = peerWrites[name]!;
         const ref: VariableRef = { peer, name };
         const key = keyOf(ref);
         refsByKey.set(key, ref);
@@ -647,10 +670,12 @@ export class VariableBinder {
         refsByKey,
         valuesByKey,
         grouped,
+        wirePeerKeys,
         session,
         runEpoch,
         pinnedTarget,
         writeOptions: options.writeOptions,
+        deadline: options.deadline,
         signal: options.signal,
         checkGate: options.checkGate,
         toActionError: options.toActionError,
@@ -658,6 +683,7 @@ export class VariableBinder {
         resolve,
         reject,
         onAbort: null,
+        waitTimer: undefined,
         state: 'waiting',
       };
 
@@ -695,6 +721,16 @@ export class VariableBinder {
 
       const started = this.tryStartAdmission(admission);
       if (!started) {
+        if (admission.state === 'waiting' && admission.deadline !== undefined) {
+          const delayMs = Math.min(TIMER_MAX_MS, Math.max(1, admission.deadline - Date.now()));
+          admission.waitTimer = setTimeout(() => {
+            this.cancelWaitingAdmission(
+              admission,
+              new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
+            );
+          }, delayMs);
+          (admission.waitTimer as { unref?: () => void }).unref?.();
+        }
         const toNotify = admission.silentView ? reconciledEntries : entries;
         for (const entry of toNotify) {
           this.changed(entry);
@@ -704,6 +740,10 @@ export class VariableBinder {
   }
 
   private detachAdmissionAbort(admission: ExplicitAdmission): void {
+    if (admission.waitTimer !== undefined) {
+      clearTimeout(admission.waitTimer);
+      admission.waitTimer = undefined;
+    }
     if (admission.onAbort && admission.signal) {
       try {
         admission.signal.removeEventListener('abort', admission.onAbort);
@@ -778,6 +818,7 @@ export class VariableBinder {
             entry.pending = null;
             entry.shownOwnerId = null;
             entry.status = { kind: 'dropped', message: DROPPED_MESSAGE };
+            entry.phase = 'not-applied';
             entry.invalidInfo = undefined;
             affected.add(entry);
           } else if (entry.lastOwnerId === clearedSeq) {
@@ -844,6 +885,7 @@ export class VariableBinder {
       entry.pending = null;
       entry.shownOwnerId = null;
       entry.status = { kind: 'dropped', message: DROPPED_MESSAGE };
+      entry.phase = 'not-applied';
       entry.invalidInfo = undefined;
       this.changed(entry);
       // If an explicit waiter is still queued behind the dropped latest, try starting it.
@@ -867,9 +909,13 @@ export class VariableBinder {
     expectedSession: string,
     expectedRunEpoch: number,
     expectedLinkEpoch: number,
+    deadline?: number,
   ): ActionError | null {
     if (signal?.aborted) {
       return new ActionError('aborted', 'the write was aborted before it was sent', 'refused');
+    }
+    if (deadline !== undefined && Date.now() >= deadline) {
+      return new ActionError('timeout', 'the write timed out before it was sent', 'refused');
     }
     const callerErr = checkGate();
     if (
@@ -953,6 +999,7 @@ export class VariableBinder {
       admission.session,
       admission.runEpoch,
       this.sources.connectionEpoch(),
+      admission.deadline,
     );
     if (preNotifyGate) {
       this.cancelWaitingAdmission(admission, preNotifyGate);
@@ -994,6 +1041,7 @@ export class VariableBinder {
     const snapshots: EntrySnapshot[] = entries.map((entry) => ({
       entry,
       status: entry.status,
+      phase: entry.phase,
       invalidInfo: entry.invalidInfo,
       pending: entry.pending,
       lastOwnerId: entry.lastOwnerId,
@@ -1007,6 +1055,7 @@ export class VariableBinder {
       entry.sendingOwner = owner;
       if (!admission.silentView) {
         entry.status = { kind: 'sending' };
+        entry.phase = 'sending';
         entry.invalidInfo = undefined;
         entry.pending = admission.valuesByKey.get(entry.key)!;
         entry.lastOwnerId = owner.ownerId;
@@ -1030,6 +1079,7 @@ export class VariableBinder {
       admission.session,
       admission.runEpoch,
       sendLinkEpoch,
+      admission.deadline,
     );
     if (finalGateError) {
       this.detachAdmissionAbort(admission);
@@ -1041,6 +1091,7 @@ export class VariableBinder {
         if (entry.sendingOwner === owner) entry.sendingOwner = null;
         if (entry.shownOwnerId === owner.ownerId) {
           entry.status = snap.status;
+          entry.phase = snap.phase;
           entry.invalidInfo = snap.invalidInfo;
           entry.problem = snap.problem;
           entry.shownOwnerId = snap.shownOwnerId;
@@ -1074,6 +1125,38 @@ export class VariableBinder {
       ...(admission.writeOptions ?? {}),
       ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
     };
+    const httpTimeoutMs =
+      admission.deadline !== undefined ? Math.max(1, admission.deadline - Date.now()) : undefined;
+
+    const applyOperationToEntry = (entry: Entry, operation: OperationView) => {
+      const peerResult = Object.hasOwn(operation.peers, entry.ref.peer)
+        ? operation.peers[entry.ref.peer]
+        : undefined;
+      const itemPhase = settleItemPhase(
+        operation,
+        entry.ref.peer,
+        entry.ref.name,
+        admission.wirePeerKeys,
+      );
+      if (itemPhase === 'applied') {
+        if (entry.shownOwnerId === owner.ownerId) {
+          entry.problem = null;
+          entry.status = { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null };
+          entry.phase = 'applied';
+        }
+        return;
+      }
+      const code =
+        peerResult && peerResult.state !== 'applied' ? peerResult.state : operation.state;
+      const message = peerResult?.reason ?? 'write operation did not apply';
+      if (this.canWriteFailureProblem(entry, owner.ownerId)) {
+        entry.problem = { code, message };
+      }
+      if (entry.shownOwnerId === owner.ownerId) {
+        entry.status = { kind: 'failed', message, code };
+        entry.phase = itemPhase;
+      }
+    };
 
     const handleSettled = (outcome: OperationView | WriteError) => {
       const failure =
@@ -1087,47 +1170,30 @@ export class VariableBinder {
         if (outcome instanceof WriteError) {
           if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
           if (sameRun) {
-            if (this.canWriteFailureProblem(entry, owner.ownerId)) {
-              entry.problem = failure
-                ? { code: failure.code, message: failure.message }
-                : { code: outcome.code ?? outcome.kind, message: outcome.message };
-            }
-            if (entry.shownOwnerId === owner.ownerId) {
-              entry.status = {
-                kind: outcome.kind,
-                message: outcome.message,
-                code: outcome.code,
-              };
+            if (outcome.kind === 'failed' && outcome.operation !== null) {
+              applyOperationToEntry(entry, outcome.operation);
+            } else {
+              if (this.canWriteFailureProblem(entry, owner.ownerId)) {
+                entry.problem = failure
+                  ? { code: failure.code, message: failure.message }
+                  : { code: outcome.code ?? outcome.kind, message: outcome.message };
+              }
+              if (entry.shownOwnerId === owner.ownerId) {
+                entry.status = {
+                  kind: outcome.kind,
+                  message: outcome.message,
+                  code: outcome.code,
+                };
+                entry.phase = outcome.kind === 'refused' ? 'not-applied' : 'unknown';
+              }
             }
             toNotify.push(entry);
           }
         } else {
-          const peerResult = Object.hasOwn(outcome.peers, entry.ref.peer)
-            ? outcome.peers[entry.ref.peer]
-            : undefined;
-          if (outcome.state === 'applied' || peerResult?.state === 'applied') {
-            if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
-            if (sameRun) {
-              if (entry.shownOwnerId === owner.ownerId) {
-                entry.problem = null;
-                entry.status = { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null };
-              }
-              toNotify.push(entry);
-            }
-          } else {
-            if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
-            if (sameRun) {
-              const code =
-                peerResult && peerResult.state !== 'applied' ? peerResult.state : outcome.state;
-              const message = peerResult?.reason ?? 'write operation did not apply';
-              if (this.canWriteFailureProblem(entry, owner.ownerId)) {
-                entry.problem = { code, message };
-              }
-              if (entry.shownOwnerId === owner.ownerId) {
-                entry.status = { kind: 'failed', message, code };
-              }
-              toNotify.push(entry);
-            }
+          if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
+          if (sameRun) {
+            applyOperationToEntry(entry, outcome);
+            toNotify.push(entry);
           }
         }
       }
@@ -1163,6 +1229,7 @@ export class VariableBinder {
               seq,
               value: admission.valuesByKey.get(entry.key)!,
             };
+            entry.phase = 'queued';
             queuedNotify.push(entry);
           }
         }
@@ -1180,7 +1247,12 @@ export class VariableBinder {
 
     const requestPromise: Promise<InternalQueuedOperation> = this.sources.variables
       .enqueueWithSyncHook
-      ? this.sources.variables.enqueueWithSyncHook(admission.grouped, lowOpts, onQueuedSync)
+      ? this.sources.variables.enqueueWithSyncHook(
+          admission.grouped,
+          lowOpts,
+          onQueuedSync,
+          httpTimeoutMs,
+        )
       : (this.sources.variables.enqueue(
           admission.grouped,
           lowOpts,
@@ -1201,21 +1273,33 @@ export class VariableBinder {
           if (!admission.silentView && entry.lastOwnerId === owner.ownerId) entry.pending = null;
           if (this.entries.get(entry.key) === entry) {
             if (!admission.silentView) {
-              if (error instanceof WriteError) {
-                entry.problem = failure
-                  ? { code: failure.code, message: failure.message }
-                  : { code: error.code ?? error.kind, message: error.message };
+              if (
+                error instanceof WriteError &&
+                error.kind === 'failed' &&
+                error.operation !== null
+              ) {
+                applyOperationToEntry(entry, error.operation);
+              } else if (error instanceof WriteError) {
+                if (this.canWriteFailureProblem(entry, owner.ownerId)) {
+                  entry.problem = failure
+                    ? { code: failure.code, message: failure.message }
+                    : { code: error.code ?? error.kind, message: error.message };
+                }
                 if (entry.shownOwnerId === owner.ownerId) {
                   entry.status = { kind: error.kind, message: error.message, code: error.code };
+                  entry.phase = error.kind === 'refused' ? 'not-applied' : 'unknown';
                 }
               } else if (failure) {
-                entry.problem = { code: failure.code, message: failure.message };
+                if (this.canWriteFailureProblem(entry, owner.ownerId)) {
+                  entry.problem = { code: failure.code, message: failure.message };
+                }
                 if (entry.shownOwnerId === owner.ownerId) {
                   entry.status = {
                     kind: failure.outcome === 'unknown' ? 'no-answer' : 'refused',
                     message: failure.message,
                     code: failure.code,
                   };
+                  entry.phase = failure.outcome === 'unknown' ? 'unknown' : 'not-applied';
                 }
               }
             }
@@ -1249,6 +1333,7 @@ export class VariableBinder {
     if (!entry) return;
     entry.shownOwnerId = null;
     entry.status = { kind: 'invalid', message };
+    entry.phase = 'not-applied';
     entry.invalidInfo = this.find(ref);
     this.changed(entry);
   }
@@ -1261,6 +1346,7 @@ export class VariableBinder {
     const entry = this.existingEntry(ref);
     if (!entry || entry.status.kind !== 'invalid') return;
     entry.status = IDLE;
+    entry.phase = 'idle';
     entry.invalidInfo = undefined;
     this.pruneIfIdle(entry);
     this.changed(entry);
@@ -1321,6 +1407,7 @@ export class VariableBinder {
         !sameEditableSchema(entry.invalidInfo, this.find(entry.ref))
       ) {
         entry.status = IDLE;
+        entry.phase = 'idle';
         entry.invalidInfo = undefined;
         this.pruneIfIdle(entry);
         cleared.push(entry);
@@ -1337,6 +1424,7 @@ export class VariableBinder {
   private pruneIfIdle(entry: Entry): void {
     if (
       entry.status === IDLE &&
+      entry.phase === 'idle' &&
       entry.pending === null &&
       entry.sendingOwner === null &&
       entry.pendingLatest === null &&
@@ -1366,6 +1454,7 @@ export class VariableBinder {
         key,
         ref: { peer: ref.peer, name: ref.name },
         status: IDLE,
+        phase: 'idle',
         invalidInfo: undefined,
         pending: null,
         sendingOwner: null,
@@ -1395,15 +1484,22 @@ export class VariableBinder {
       runEpoch: entry.epoch,
     };
     const { peer, name } = entry.ref;
+    const singleWirePeerKeys = new Map<string, readonly string[]>([[peer, [name]]]);
     entry.sendingOwner = owner;
     entry.lastOwnerId = ownerId;
     entry.shownOwnerId = ownerId;
     entry.status = { kind: 'sending' };
+    entry.phase = 'sending';
     entry.invalidInfo = undefined;
     entry.problem = null;
     entry.pending = value;
 
-    const finishSettled = (status: WriteStatus, clearProblem: boolean, problem: Reason | null) => {
+    const finishSettled = (
+      status: WriteStatus,
+      phase: WriteOutcomePhase,
+      clearProblem: boolean,
+      problem: Reason | null,
+    ) => {
       entry.unsettledOwners.delete(ownerId);
       let clearedPendingSeq: number | null = null;
       if (entry.sendingOwner === owner) {
@@ -1429,7 +1525,10 @@ export class VariableBinder {
         } else if (problem && this.canWriteFailureProblem(entry, ownerId)) {
           entry.problem = problem;
         }
-        if (entry.shownOwnerId === ownerId) entry.status = status;
+        if (entry.shownOwnerId === ownerId) {
+          entry.status = status;
+          entry.phase = phase;
+        }
         this.changed(entry);
         this.scheduleKey(entry);
       }
@@ -1442,6 +1541,8 @@ export class VariableBinder {
       (this.sources.connectionState !== undefined &&
         this.sources.connectionState.get() !== 'open') ||
       !this.sources.ready.get() ||
+      this.sources.rejected?.get() ||
+      (this.sources.incompatible?.get() ?? null) !== null ||
       (targetCopy !== null &&
         this.sources.currentTarget &&
         !sameRunTarget(targetCopy, this.sources.currentTarget())) ||
@@ -1451,26 +1552,58 @@ export class VariableBinder {
       this.compoundOwner !== null ||
       this.block(entry.ref) !== null
     ) {
-      finishSettled({ kind: 'dropped', message: DROPPED_MESSAGE }, false, null);
+      finishSettled({ kind: 'dropped', message: DROPPED_MESSAGE }, 'not-applied', false, null);
       return;
     }
 
     const onSettledOutcome = (outcome: OperationView | WriteError) => {
       if (outcome instanceof WriteError) {
-        finishSettled({ kind: outcome.kind, message: outcome.message, code: outcome.code }, false, {
-          code: outcome.code ?? outcome.kind,
-          message: outcome.message,
-        });
+        if (outcome.kind === 'failed' && outcome.operation !== null) {
+          const itemPhase = settleItemPhase(outcome.operation, peer, name, singleWirePeerKeys);
+          const peerResult = Object.hasOwn(outcome.operation.peers, peer)
+            ? outcome.operation.peers[peer]
+            : undefined;
+          if (itemPhase === 'applied') {
+            finishSettled(
+              { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null },
+              'applied',
+              true,
+              null,
+            );
+            return;
+          }
+          finishSettled(
+            { kind: outcome.kind, message: outcome.message, code: outcome.code },
+            itemPhase,
+            false,
+            { code: outcome.code ?? outcome.kind, message: outcome.message },
+          );
+          return;
+        }
+        finishSettled(
+          { kind: outcome.kind, message: outcome.message, code: outcome.code },
+          outcome.kind === 'refused' ? 'not-applied' : 'unknown',
+          false,
+          { code: outcome.code ?? outcome.kind, message: outcome.message },
+        );
       } else {
         const peerResult = Object.hasOwn(outcome.peers, peer) ? outcome.peers[peer] : undefined;
-        if (outcome.state === 'applied' || peerResult?.state === 'applied') {
-          finishSettled({ kind: 'applied', atMs: peerResult?.appliedAtMs ?? null }, true, null);
+        const itemPhase = settleItemPhase(outcome, peer, name, singleWirePeerKeys);
+        if (itemPhase === 'applied') {
+          finishSettled(
+            { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null },
+            'applied',
+            true,
+            null,
+          );
         } else {
           const failed = failedWriteError(outcome);
-          finishSettled({ kind: failed.kind, message: failed.message, code: failed.code }, false, {
-            code: failed.code ?? failed.kind,
-            message: failed.message,
-          });
+          finishSettled(
+            { kind: failed.kind, message: failed.message, code: failed.code },
+            itemPhase,
+            false,
+            { code: failed.code ?? failed.kind, message: failed.message },
+          );
         }
       }
     };
@@ -1497,6 +1630,7 @@ export class VariableBinder {
       if (!hasNext) {
         if (!settledSynchronously && entry.shownOwnerId === ownerId) {
           entry.status = { kind: 'queued', seq, value };
+          entry.phase = 'queued';
           this.changed(entry);
         }
         return;
@@ -1525,13 +1659,10 @@ export class VariableBinder {
       },
       (error: unknown) => {
         if (error instanceof WriteError) {
-          finishSettled({ kind: error.kind, message: error.message, code: error.code }, false, {
-            code: error.code ?? error.kind,
-            message: error.message,
-          });
+          onSettledOutcome(error);
         } else {
           const message = String(error);
-          finishSettled({ kind: 'no-answer', message, code: null }, false, {
+          finishSettled({ kind: 'no-answer', message, code: null }, 'unknown', false, {
             code: 'no-answer',
             message,
           });

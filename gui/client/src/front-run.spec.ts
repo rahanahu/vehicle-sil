@@ -532,8 +532,8 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       expect(rig.front.controls.get().stop.ok).toBe(true);
       expect(variable.get()).toMatchObject({ can_write: true, why: null, block: null });
 
-      // Manual write + step succeed on the same run
-      const writePromise = variable.write(25);
+      // Manual write (with allowPausedWait while handed over paused) + step succeed on the same run
+      const writePromise = variable.write(25, { allowPausedWait: true });
       const writeReq = rig.http.expectOne('api/write');
       expect(writeReq.request.body).toEqual({
         run_id: '1',

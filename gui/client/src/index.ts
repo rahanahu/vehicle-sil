@@ -53,6 +53,7 @@ export type {
   FrontTime,
   FrontVariable,
   FrontVariableWrites,
+  FrontWriteAppliedOptions,
   FrontWriteOptions,
   Intent,
   Link,
@@ -105,6 +106,7 @@ export type {
   WatchOptions,
   WatchProblem,
   WatchValues,
+  WriteAppliedWaitOptions,
   WriteOptions,
   WriteWaitOptions,
 } from './variables';
@@ -132,6 +134,7 @@ export type {
   ValueCondition,
   WriteBlock,
   WriteBlockInput,
+  WriteOutcomePhase,
   WriteStatus,
   WriteValue,
 } from './variable-state';

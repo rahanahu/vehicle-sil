@@ -609,13 +609,13 @@ export function createStagedParameterController(
       };
       if (keepPaused) {
         if (!holding) {
-          await queued.applied(waitOpts);
+          await queued.applied({ ...waitOpts, allowPausedWait: true });
           return null;
         }
         return queued;
       }
 
-      const appliedPromise = queued.applied(waitOpts);
+      const appliedPromise = queued.applied({ ...waitOpts, allowPausedWait: true });
       appliedPromise.catch(() => undefined);
       const target = started ?? low.session.currentTarget();
       await withAbortSignal(actions.resume(target !== null ? { target } : undefined), signal);

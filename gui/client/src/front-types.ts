@@ -481,8 +481,13 @@ export interface FrontWriteOptions {
   atMs?: number;
   /** If `atMs` cannot be met: `'reject'` (default; not applied) or `'apply'` (applied in the next step). */
   late?: 'reject' | 'apply';
-  /** Watchdog timeout budget (ms; default `WRITE_TIMEOUT_MS`). Must be a finite number greater than 0. */
+  /** Real-time timeout budget (ms; default `WRITE_TIMEOUT_MS`). Must be a finite number greater than 0. */
   timeoutMs?: number;
+  /**
+   * When `true`, allows `write()` / `writeVariables()` to wait while the run is stationary paused
+   * (still bounded by real-time `timeoutMs` and immediate WS-disconnect `'unknown'`). Default `false`.
+   */
+  allowPausedWait?: boolean;
   /** Forwarded to `fetch(..., { keepalive })` so a release write sent on `pagehide` can outlive the page. */
   keepalive?: boolean;
   /** Aborts the write or wait (`ActionError('aborted', ...)`). */
@@ -490,6 +495,19 @@ export interface FrontWriteOptions {
   /** Compile-time guard rejecting bare `RunTarget` fields on write options. */
   readonly instance?: never;
   readonly run_id?: never;
+}
+
+/** Options of waiting for a queued high-level write (`queued.applied(options)`). */
+export interface FrontWriteAppliedOptions extends WriteWaitOptions {
+  /** Real-time timeout budget (ms; default `WRITE_TIMEOUT_MS`). Must be a finite number greater than 0. */
+  timeoutMs?: number;
+  /**
+   * When `true`, allows `applied()` to wait while the run is stationary paused instead of immediately
+   * rejecting with `ActionError('run-paused', ..., 'refused')` (still bounded by real-time `timeoutMs` and WS disconnect).
+   */
+  allowPausedWait?: boolean;
+  /** Aborts the wait (`ActionError('aborted', ..., 'unknown', [], undefined, lastKnownOperation)`). */
+  signal?: AbortSignal;
 }
 
 /** Confirmed application of a variable write (`queued.applied()` / `variable.write()`). */
@@ -511,7 +529,7 @@ export interface QueuedWrite {
   readonly name: string;
   readonly value: number | boolean | string;
   /** Resolves with `WriteResult` once the ECU applies the write in a step; rejects with `ActionError` otherwise. */
-  applied(options?: WriteWaitOptions): Promise<WriteResult>;
+  applied(options?: FrontWriteAppliedOptions): Promise<WriteResult>;
 }
 
 /**
@@ -528,7 +546,7 @@ export interface FrontQueuedOperation {
   readonly session: string;
   readonly seq: number;
   /** Resolves with `OperationView` once all target ECUs apply the batch; rejects with `ActionError` otherwise. */
-  applied(options?: WriteWaitOptions): Promise<OperationView>;
+  applied(options?: FrontWriteAppliedOptions): Promise<OperationView>;
 }
 
 /**

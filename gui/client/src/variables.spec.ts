@@ -28,6 +28,8 @@ import {
 } from './variables';
 import { HistoryStore } from './variables-history';
 import { WatchRegistry } from './variables-watches';
+import { WriteTracker } from './variables-writes';
+import { NO_VARIABLES } from './variables-types';
 
 const ENGINE = { peer: 'Engine', name: 'engine.demand' };
 const SPEED = { peer: 'Engine', name: 'engine.speed' };
@@ -693,19 +695,25 @@ describe('variables', () => {
     http.verify();
   });
 
-  it('learns the result of a write from the summary after a reconnection', async () => {
+  it('immediately settles open write to disconnected/unknown on WS drop and never resurrects from reconnect summary (S-2)', async () => {
     const { client, http, socket, deliver } = setup();
     await deliver(hello(1, ready()));
-    const write = client.variables.write({ Engine: { 'engine.demand': 40 } });
+    const write = client.variables
+      .write({ Engine: { 'engine.demand': 40 } })
+      .catch((e: unknown) => e);
     http.expectOne('api/write').flush({ run_id: '1', operation: 9 });
-    socket().fail(); // The result notification was missed
+    socket().fail();
+    expect(await write).toMatchObject({
+      kind: 'no-answer',
+      code: 'disconnected',
+      operation: { session: '1', seq: 9 },
+    });
     await vi.advanceTimersByTimeAsync(500);
     socket().open();
-    // operations of the summary are operation notifications without type and session
     const sent = operation(9, 'applied', true, { applied_at_ms: 0 });
     const kept = { seq: sent.seq, state: sent.state, done: sent.done, peers: sent.peers };
     await deliver(hello(1, ready([kept])));
-    await expect(write).resolves.toMatchObject({ seq: 9, state: 'applied' });
+    expect(client.variables.operations.get().find((o) => o.seq === 9)?.state).toBe('applied');
   });
 
   it('writes to the run it sees, and gives up a write whose answer comes after the run changed', async () => {
@@ -735,82 +743,30 @@ describe('variables', () => {
     await next;
   });
 
-  it('gives up a write whose result left the summary while the connection was down, not a newer one', async () => {
+  it('settles all pre-disconnect writes on WS drop regardless of post-reconnect summary boundary (S-2)', async () => {
     const { client, http, socket, deliver } = setup();
     await deliver(hello(1, ready()));
-    const lost = client.variables
+    const openBeforeDrop = client.variables
       .write({ Engine: { 'engine.demand': 40 } })
       .catch((e: unknown) => e);
     http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
     await deliver(operation(3, 'queued', false));
     socket().fail();
+    expect(await openBeforeDrop).toMatchObject({
+      kind: 'no-answer',
+      code: 'disconnected',
+      operation: { session: '1', seq: 3 },
+    });
     await vi.advanceTimersByTimeAsync(500);
-    // A write sent before the reconnect has a higher number than the operations in the summary
-    const newer = client.variables.write({ Engine: { 'engine.demand': 41 } });
-    http.expectOne('api/write').flush({ run_id: '1', operation: 80 });
     socket().open();
-    // Meanwhile 3 settled and more operations followed than the server puts in a summary: 3 is not in the summary and
-    // is older than the boundary (40)
-    const kept = [];
+    const kept = [listed(3, 'queued', false)];
     for (let seq = 40; seq < 72; seq++) kept.push(listed(seq, 'applied', true));
     await deliver(hello(1, ready(kept, { operations_from_seq: 40, operations_open_omitted: 0 })));
-    const error = (await lost) as WriteError;
-    expect(error).toMatchObject({ kind: 'no-answer' });
-    expect(error.message).toContain('was lost while the connection was down');
+    // A write sent AFTER reconnect on the new generation L' resolves normally
+    const afterReconnect = client.variables.write({ Engine: { 'engine.demand': 41 } });
+    http.expectOne('api/write').flush({ run_id: '1', operation: 80 });
     await deliver(operation(80, 'applied', true));
-    await expect(newer).resolves.toMatchObject({ seq: 80 });
-  });
-
-  it('keeps waiting for a write that is still open after a reconnection, however many came after it', async () => {
-    const { client, http, socket, deliver } = setup();
-    await deliver(hello(1, ready()));
-    // A write while paused: does not settle until time advances
-    let outcome: unknown = 'waiting';
-    const write = client.variables.write({ Engine: { 'engine.demand': 40 } });
-    write.then(
-      (o) => (outcome = o),
-      (e: unknown) => (outcome = e),
-    );
-    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
-    await deliver(operation(1, 'queued', false));
-    socket().fail();
-    await vi.advanceTimersByTimeAsync(500);
-    socket().open();
-    // 39 operations followed meanwhile. The summary has the unsettled 1 and the last 32 (9 to 40). The boundary is 9
-    const kept = [listed(1, 'queued', false)];
-    for (let seq = 9; seq <= 40; seq++) kept.push(listed(seq, 'applied', true));
-    const again = ready(kept, { operations_from_seq: 9, operations_open_omitted: 0 });
-    await deliver(hello(1, again));
-    expect(outcome).toBe('waiting');
-    await deliver(operation(1, 'applied', true));
-    await expect(write).resolves.toMatchObject({ seq: 1, state: 'applied' });
-  });
-
-  it('does not guess from a summary without the boundary, and takes a result out of a long summary', async () => {
-    const { client, http, socket, deliver } = setup();
-    await deliver(hello(1, ready()));
-    let first: unknown = 'waiting';
-    client.variables.write({ Engine: { 'engine.demand': 1 } }).then(
-      (o) => (first = o),
-      (e: unknown) => (first = e),
-    );
-    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
-    const second = client.variables.write({ Engine: { 'engine.demand': 2 } });
-    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
-    socket().fail();
-    await vi.advanceTimersByTimeAsync(500);
-    socket().open();
-    // A summary without the boundary: 2 is not in the list, but whether it settled is unknown, so keep waiting. 3
-    // settled and heads the list, followed by more than OPERATIONS_KEPT unsettled operations (cut from the local list)
-    const kept = [listed(3, 'applied', true)];
-    for (let seq = 4; seq < 4 + OPERATIONS_KEPT + 5; seq++) kept.push(listed(seq, 'queued', false));
-    await deliver(hello(1, ready(kept)));
-    await expect(second).resolves.toMatchObject({ seq: 3, state: 'applied' });
-    expect(client.variables.operations.get().some((o) => o.seq === 3)).toBe(false);
-    expect(first).toBe('waiting');
-    client.close();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(first).toMatchObject({ kind: 'closed' });
+    await expect(afterReconnect).resolves.toMatchObject({ seq: 80, state: 'applied' });
   });
 
   it('says so when the server does not keep track of an open write any more', async () => {
@@ -827,36 +783,28 @@ describe('variables', () => {
     expect(error.message).toContain('does not keep track of the write (operation 1)');
   });
 
-  it('checks a write against the summary that came while its answer was on the way', async () => {
+  it('immediately settles in-flight HTTP writes on WS drop and ignores late HTTP answers after reconnect (S-2)', async () => {
     const { client, http, socket, deliver } = setup();
     await deliver(hello(1, ready()));
-    const accepted: number[] = [];
     const write = (value: number) =>
-      client.variables
-        .enqueue({ Engine: { 'engine.demand': value } })
-        .then((q) => {
-          accepted.push(q.seq);
-          return q.applied();
-        })
-        .catch((e: unknown) => e);
-    const gone = write(1);
-    const done = write(2);
-    const open = write(3);
+      client.variables.enqueue({ Engine: { 'engine.demand': value } }).catch((e: unknown) => e);
+    const w1 = write(1);
+    const w2 = write(2);
+    const w3 = write(3);
     const requests = http.requests.splice(0);
     socket().fail();
+    expect(await w1).toMatchObject({ kind: 'no-answer', code: 'disconnected' });
+    expect(await w2).toMatchObject({ kind: 'no-answer', code: 'disconnected' });
+    expect(await w3).toMatchObject({ kind: 'no-answer', code: 'disconnected' });
     await vi.advanceTimersByTimeAsync(500);
     socket().open();
-    // Reconnected before the answer: 3 settled and left the summary, 4 settled and is in the summary, 5 is unsettled
     const kept = [listed(4, 'applied', true), listed(5, 'queued', false)];
     await deliver(hello(1, ready(kept, { operations_from_seq: 4, operations_open_omitted: 0 })));
+    // Late HTTP answers from pre-disconnect generation L are ignored and never resurrect settled Promises
     requests[0].flush({ run_id: '1', operation: 3 });
     requests[1].flush({ run_id: '1', operation: 4 });
     requests[2].flush({ run_id: '1', operation: 5 });
-    expect(await gone).toMatchObject({ kind: 'no-answer' });
-    expect(await done).toMatchObject({ seq: 4, state: 'applied' });
-    expect(accepted).toEqual([3, 4, 5]);
-    await deliver(operation(5, 'applied', true));
-    expect(await open).toMatchObject({ seq: 5, state: 'applied' });
+    await vi.advanceTimersByTimeAsync(0);
   });
 
   it('keeps a bounded list of operations', async () => {
@@ -1930,12 +1878,19 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await vi.advanceTimersByTimeAsync(30_000); // suspended while healthy
     expect(out2).toBe('pending');
 
-    // Flap 2: another 4_000 ms unhealthy via socket drop (cumulative ~8_000 ms)
-    socket().fail();
-    await vi.advanceTimersByTimeAsync(4_000);
+    // Flap 2: another 4_000 ms unhealthy via ECU disconnect (cumulative ~8_000 ms; socket drop is tested separately under S-2)
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: multiPeersVariables(false, true),
+    });
+    await vi.advanceTimersByTimeAsync(4_000 - BATCH_MS);
     expect(out2).toBe('pending');
-    socket().open();
-    await deliver(...syncedRunHello('1', makeState(3, { paused: true, paused_at_ms: 0 }), 0));
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: multiPeersVariables(true, true),
+    });
     await vi.advanceTimersByTimeAsync(30_000);
     expect(out2).toBe('pending');
 
@@ -1944,6 +1899,19 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await vi.advanceTimersByTimeAsync(2_100);
     await p2;
     expect(out2).toMatchObject({ kind: 'no-answer' });
+
+    // S-2: socket().fail() immediately settles queued writes with disconnected/no-answer instead of waiting in armed-unhealthy
+    await deliver(...syncedRunHello('1', makeState(3, { paused: true, paused_at_ms: 0 }), 0));
+    const q3Promise = client.variables.enqueue({ Engine: { 'engine.demand': 30 } });
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    const q3 = await q3Promise;
+    const p3 = q3.applied({ timeoutMs: 10_000 }).catch((e: unknown) => e);
+    socket().fail();
+    expect(await p3).toMatchObject({
+      kind: 'no-answer',
+      code: 'disconnected',
+      operation: { session: '1', seq: 3 },
+    });
   });
 
   it('supports AbortSignal before dispatch, during HTTP dispatch, and during applied()', async () => {
@@ -2350,5 +2318,389 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     cw.close();
     w1.close();
     w2.close();
+  });
+
+  describe('PR3b X3: generation-L correlation, 6 H/W/R permutations, 64-op eviction immunity, and RC-05 error normalization', () => {
+    it('enforces all 6 H/W/R permutations with immediate WS-disconnect unknown and zero reconnect resurrection', async () => {
+      // 1. H -> W -> R: settles applied before R; R is no-op and never reverts
+      {
+        const { client, http, socket, deliver } = setup();
+        await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+        const enqP = client.variables.enqueue({ Engine: { 'engine.demand': 10 } });
+        http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+        const q = await enqP;
+        const appP = q.applied();
+        await deliver(operation(1, 'applied', true, { applied_at_ms: 15 }));
+        await expect(appP).resolves.toMatchObject({ seq: 1, state: 'applied' });
+        socket().fail();
+        await vi.advanceTimersByTimeAsync(500);
+        socket().open();
+        await deliver(hello(1, ready([listed(1, 'applied', true)])));
+        await expect(q.applied()).resolves.toMatchObject({ seq: 1, state: 'applied' });
+        client.close();
+      }
+
+      // 2. H -> R -> W: R immediately settles disconnected/unknown with seq=1; L' W updates operations list only
+      {
+        const { client, http, socket, deliver } = setup();
+        await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+        const enqP = client.variables.enqueue({ Engine: { 'engine.demand': 10 } });
+        http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+        const q = await enqP;
+        const appResult = q.applied().catch((e: unknown) => e);
+        socket().fail();
+        const err = (await appResult) as WriteError;
+        expect(err).toBeInstanceOf(WriteError);
+        expect(err).toMatchObject({
+          kind: 'no-answer',
+          code: 'disconnected',
+          operation: { session: '1', seq: 1 },
+        });
+        await vi.advanceTimersByTimeAsync(500);
+        socket().open();
+        await deliver(hello(1, ready([listed(1, 'applied', true)])));
+        await deliver(operation(1, 'applied', true, { applied_at_ms: 20 }));
+        expect(client.variables.operations.get().find((o) => o.seq === 1)?.state).toBe('applied');
+        // Never resurrects already-settled tracker
+        await expect(q.applied()).rejects.toMatchObject({
+          kind: 'no-answer',
+          code: 'disconnected',
+          operation: { session: '1', seq: 1 },
+        });
+        client.close();
+      }
+
+      // 3. W -> H -> R: same-L pre-arrived done settles directly on H; R is no-op
+      {
+        const { client, http, socket, deliver } = setup();
+        await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+        const enqP = client.variables.enqueue({ Engine: { 'engine.demand': 10 } });
+        const req = http.expectOne('api/write');
+        await deliver(operation(2, 'applied', true, { applied_at_ms: 25 }));
+        req.flush({ run_id: '1', operation: 2 });
+        const q = await enqP;
+        await expect(q.applied()).resolves.toMatchObject({ seq: 2, state: 'applied' });
+        socket().fail();
+        await vi.advanceTimersByTimeAsync(500);
+        await expect(q.applied()).resolves.toMatchObject({ seq: 2, state: 'applied' });
+        client.close();
+      }
+
+      // 4. W -> R -> H: R clears preArrivedOps and settles flight disconnected; late H never joins old W
+      {
+        const { client, http, socket, deliver } = setup();
+        await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+        const enqResult = client.variables
+          .enqueue({ Engine: { 'engine.demand': 10 } })
+          .catch((e: unknown) => e);
+        const req = http.expectOne('api/write');
+        await deliver(operation(3, 'applied', true, { applied_at_ms: 30 }));
+        socket().fail();
+        expect(await enqResult).toMatchObject({ kind: 'no-answer', code: 'disconnected' });
+        await vi.advanceTimersByTimeAsync(500);
+        socket().open();
+        await deliver(hello(1, ready([listed(3, 'applied', true)])));
+        req.flush({ run_id: '1', operation: 3 });
+        await vi.advanceTimersByTimeAsync(0);
+        client.close();
+      }
+
+      // 5. R -> H -> W: R immediately settles flight disconnected; late H and L' W never join
+      {
+        const { client, http, socket, deliver } = setup();
+        await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+        const enqResult = client.variables
+          .enqueue({ Engine: { 'engine.demand': 10 } })
+          .catch((e: unknown) => e);
+        const req = http.expectOne('api/write');
+        socket().fail();
+        expect(await enqResult).toMatchObject({ kind: 'no-answer', code: 'disconnected' });
+        await vi.advanceTimersByTimeAsync(500);
+        socket().open();
+        await deliver(hello(1, ready()));
+        req.flush({ run_id: '1', operation: 4 });
+        await deliver(operation(4, 'applied', true, { applied_at_ms: 40 }));
+        client.close();
+      }
+
+      // 6. R -> W -> H: R settles flight disconnected; L' W and late H never join
+      {
+        const { client, http, socket, deliver } = setup();
+        await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+        const enqResult = client.variables
+          .enqueue({ Engine: { 'engine.demand': 10 } })
+          .catch((e: unknown) => e);
+        const req = http.expectOne('api/write');
+        socket().fail();
+        expect(await enqResult).toMatchObject({ kind: 'no-answer', code: 'disconnected' });
+        await vi.advanceTimersByTimeAsync(500);
+        socket().open();
+        await deliver(hello(1, ready()));
+        await deliver(operation(5, 'applied', true, { applied_at_ms: 50 }));
+        req.flush({ run_id: '1', operation: 5 });
+        await vi.advanceTimersByTimeAsync(0);
+        client.close();
+      }
+    });
+
+    it('rejects HTTP 200 on linkEpoch L mismatch in WriteTracker even without link-epoch subscription callback (Mutant 3b-1 target)', async () => {
+      const http = new FakeHttp();
+      let linkEpoch = 1;
+      const ops: import('./variables').OperationView[] = [];
+      const tracker = new WriteTracker({
+        http: http.transport,
+        onError: (err) => {
+          throw err;
+        },
+        clock: undefined,
+        getState: () => ({ ...NO_VARIABLES, session: '1', status: 'ready' }),
+        getOperations: () => ops,
+        getInstanceId: () => 'inst-1',
+        getEpoch: () => 1,
+        getLastValuesSimMs: () => 0,
+        getLinkEpoch: () => linkEpoch,
+      });
+
+      const enqP = tracker.enqueue({ Engine: { 'engine.demand': 10 } }).catch((e: unknown) => e);
+      const req = http.expectOne('api/write');
+      // Link epoch advances to L'=2 and W arrives on L' before late HTTP 200 from L=1 returns
+      linkEpoch = 2;
+      ops.push({
+        session: '1',
+        seq: 11,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            appliedAtMs: 10,
+            late: false,
+            reason: null,
+            appliedWrites: 1,
+            failedWrite: null,
+          },
+        },
+      });
+      req.flush({ run_id: '1', operation: 11 });
+      const err = (await enqP) as WriteError;
+      expect(err).toBeInstanceOf(WriteError);
+      expect(err).toMatchObject({
+        kind: 'no-answer',
+        code: 'disconnected',
+        operation: { session: '1', seq: 11 },
+      });
+      tracker.dispose();
+    });
+
+    it('protects same-L pre-arrived operations from 64-entry ring eviction while inFlight > 0', async () => {
+      const { client, http, deliver } = setup();
+      await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+      const enqP = client.variables.enqueue({ Engine: { 'engine.demand': 55 } });
+      const req = http.expectOne('api/write');
+
+      // Operation 100 completes before HTTP 200, then 65 newer operations evict seq=100 from OPERATIONS_KEPT=64 ring
+      await deliver(operation(100, 'applied', true, { applied_at_ms: 100 }));
+      const flood = [];
+      for (let s = 101; s <= 101 + OPERATIONS_KEPT; s++) {
+        flood.push(operation(s, 'applied', true, { applied_at_ms: s }));
+      }
+      await deliver(...flood);
+      expect(client.variables.operations.get().some((o) => o.seq === 100)).toBe(false);
+
+      req.flush({ run_id: '1', operation: 100 });
+      const q = await enqP;
+      await expect(q.applied()).resolves.toMatchObject({ seq: 100, state: 'applied' });
+      client.close();
+    });
+
+    it('normalizes numeric/object HTTP detail.operation, prioritizes mutated:true and 503 allowlist, preserves run-switch seq and close() op', async () => {
+      const { client, http, deliver } = setup();
+      await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+
+      // 1. 504 with numeric detail.operation: 42
+      const p504 = client.variables
+        .enqueue({ Engine: { 'engine.demand': 1 } })
+        .catch((e: unknown) => e);
+      http.expectOne('api/write').flush(
+        {
+          error: {
+            code: 'write-timeout',
+            message: 'timed out',
+            detail: { operation: 42, state: 'sent' },
+          },
+        },
+        { status: 504, statusText: 'Gateway Timeout' },
+      );
+      expect(await p504).toMatchObject({
+        kind: 'no-answer',
+        code: 'write-timeout',
+        operation: { session: '1', seq: 42, state: 'sent', done: false, peers: {} },
+      });
+
+      // 2. 409 with object detail.operation missing session/run_id -> filled from request run_id '1'
+      const p409Obj = client.variables
+        .enqueue({ Engine: { 'engine.demand': 2 } })
+        .catch((e: unknown) => e);
+      http.expectOne('api/write').flush(
+        {
+          error: {
+            code: 'write-rejected',
+            message: 'rejected',
+            detail: {
+              mutated: true,
+              operation: {
+                seq: 43,
+                state: 'rejected',
+                done: true,
+                peers: {
+                  Engine: { state: 'rejected', applied_writes: 1, failed_write: 1 },
+                },
+              },
+            },
+          },
+        },
+        { status: 409, statusText: 'Conflict' },
+      );
+      expect(await p409Obj).toMatchObject({
+        kind: 'no-answer',
+        code: 'write-rejected',
+        operation: {
+          session: '1',
+          seq: 43,
+          state: 'rejected',
+          peers: { Engine: { state: 'rejected', appliedWrites: 1, failedWrite: 1 } },
+        },
+      });
+
+      // 3. 503 non-allowlisted & 501 -> no-answer (not refused!)
+      for (const [status, code] of [
+        [503, 'service-unavailable'],
+        [501, 'not-implemented'],
+      ] as const) {
+        const p = client.variables
+          .enqueue({ Engine: { 'engine.demand': 3 } })
+          .catch((e: unknown) => e);
+        http
+          .expectOne('api/write')
+          .flush({ error: { code, message: 'err', detail: null } }, { status, statusText: '' });
+        expect(await p).toMatchObject({ kind: 'no-answer', code });
+      }
+
+      // 4. HTTP 200 answered with mismatched run_id preserves seq: 77
+      const pSwitch = client.variables
+        .enqueue({ Engine: { 'engine.demand': 4 } })
+        .catch((e: unknown) => e);
+      http.expectOne('api/write').flush({ run_id: '2', operation: 77 });
+      expect(await pSwitch).toMatchObject({
+        kind: 'no-answer',
+        operation: { session: '2', seq: 77, state: 'unknown', done: false, peers: {} },
+      });
+
+      // 5. client.close() preserves kind: 'closed' (not 'disconnected') AND known operation seq: 88
+      const enqClose = client.variables.enqueue({ Engine: { 'engine.demand': 5 } });
+      http.expectOne('api/write').flush({ run_id: '1', operation: 88 });
+      const qClose = await enqClose;
+      const appClose = qClose.applied().catch((e: unknown) => e);
+      client.close();
+      expect(await appClose).toMatchObject({
+        kind: 'closed',
+        operation: { session: '1', seq: 88 },
+      });
+    });
+
+    it('C3B-B6: bounds preArrivedOps at 512 while inFlight > 0 while preserving >64-op correlation', async () => {
+      const { client, http, deliver } = setup();
+      await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+
+      // Two HTTP writes in-flight simultaneously
+      const pOld = client.variables.enqueue({ Engine: { 'engine.demand': 1 } });
+      const reqOld = http.expectOne('api/write');
+      const pMid = client.variables.enqueue({ Engine: { 'engine.demand': 2 } });
+      const reqMid = http.expectOne('api/write');
+
+      // Deliver 600 operations while both HTTP requests remain in flight (>64 ring buffer AND >512 cap)
+      const ops = [];
+      for (let seq = 1; seq <= 600; seq++) {
+        ops.push(operation(seq, 'applied', true, { applied_at_ms: seq }));
+      }
+      await deliver(...ops);
+
+      // seq: 100 is 500 ops behind head (> OPERATIONS_KEPT=64, within MAX_PRE_ARRIVED_OPS=512) -> settles immediately
+      reqMid.flush({ run_id: '1', operation: 100 });
+      const qMid = await pMid;
+      await expect(qMid.applied({ timeoutMs: 50 })).resolves.toMatchObject({
+        seq: 100,
+        state: 'applied',
+      });
+
+      // seq: 1 is 599 ops behind head (> MAX_PRE_ARRIVED_OPS=512) -> evicted from preArrivedOps (does NOT settle instantaneously)
+      reqOld.flush({ run_id: '1', operation: 1 });
+      const qOld = await pOld;
+      let oldSettled = false;
+      const pOldApp = qOld.applied({ timeoutMs: 500 }).then(
+        () => {
+          oldSettled = true;
+        },
+        () => {
+          oldSettled = true;
+        },
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(oldSettled).toBe(false);
+
+      client.close();
+      await pOldApp;
+    });
+
+    it('C3B-OCD1 & C3B-N: WriteTracker classifies 503 shutting-down without detail as refused and non-HttpError post-send fallback as no-answer', async () => {
+      const { client, http, deliver } = setup();
+      await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+
+      // 503 shutting-down with no detail (real GUI server not_closing()) -> refused
+      const pShuttingDown = client.variables
+        .enqueue({ Engine: { 'engine.demand': 1 } })
+        .catch((e: unknown) => e);
+      http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'shutting-down', message: 'the GUI server is stopping' } },
+          { status: 503, statusText: 'Service Unavailable' },
+        );
+      expect(await pShuttingDown).toMatchObject({
+        kind: 'refused',
+        code: 'shutting-down',
+      });
+
+      // 503 shutting-down with mutated: true -> no-answer
+      const pMutated = client.variables
+        .enqueue({ Engine: { 'engine.demand': 2 } })
+        .catch((e: unknown) => e);
+      http.expectOne('api/write').flush(
+        {
+          error: {
+            code: 'shutting-down',
+            message: 'the GUI server is stopping',
+            detail: { mutated: true },
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      expect(await pMutated).toMatchObject({
+        kind: 'no-answer',
+        code: 'shutting-down',
+      });
+
+      // Non-HttpError transport callback after dispatch -> no-answer (not refused)
+      const pNonHttp = client.variables
+        .enqueue({ Engine: { 'engine.demand': 3 } })
+        .catch((e: unknown) => e);
+      http
+        .expectOne('api/write')
+        .fail(new Error('unexpected transport error') as unknown as HttpError);
+      expect(await pNonHttp).toMatchObject({
+        kind: 'no-answer',
+      });
+    });
   });
 });

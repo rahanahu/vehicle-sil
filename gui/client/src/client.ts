@@ -650,6 +650,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     () => limits.get(),
     {
       connection: connection.state,
+      epoch: connection.epoch,
       ready: session.ready,
       rejected: session.rejected,
       incompatible: session.incompatible,
@@ -787,10 +788,10 @@ export function buildClient(options: ClientOptions): ClientParts {
       pendingMonitorWaits.clear();
       canConcurrencyGate.abortAll(new ActionError('closed', 'the client was closed', 'unknown'));
       binder.dispose();
+      variables.dispose();
       connection.close();
       run.dispose();
       time.dispose();
-      variables.dispose();
       can.dispose();
     },
     loadApp: () => call({ method: 'GET', path: 'api/app' }, readAppInfo, (info) => app.set(info)),

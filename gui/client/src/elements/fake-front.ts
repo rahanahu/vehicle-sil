@@ -1,6 +1,7 @@
 // A small stand-in for the front door, for the tests of the parts: each state is a cell that the test sets, and each
 // operation is a spy. The count of subscriptions shows whether a part cleaned up.
 import { ActionError, WriteError } from '../index';
+import { failedOutcome } from './write-errors';
 import type {
   CheckResult,
   Control,
@@ -246,8 +247,20 @@ export function fakeFront(): FakeFront {
   const toFakeActionError = (err: unknown): ActionError => {
     if (err instanceof ActionError) return err;
     if (err instanceof WriteError) {
-      const outcome = err.kind === 'no-answer' || err.kind === 'closed' ? 'unknown' : 'refused';
-      return new ActionError(err.code ?? err.kind, err.message, outcome);
+      const outcome =
+        err.kind === 'no-answer' || err.kind === 'closed'
+          ? 'unknown'
+          : err.kind === 'failed'
+            ? failedOutcome(err.operation)
+            : 'refused';
+      return new ActionError(
+        err.code ?? err.kind,
+        err.message,
+        outcome,
+        [],
+        undefined,
+        err.operation,
+      );
     }
     return new ActionError('failed', err instanceof Error ? err.message : String(err), 'unknown');
   };

@@ -29,10 +29,15 @@ import { readOperation, readVariables } from './variables-wire';
 import { WriteTracker } from './variables-writes';
 
 export {
+  DEFAULT_TIMEOUT_MS,
+  ENQUEUE_CLOCK,
+  GET_LAST_OPERATION,
+  GET_SETTLED,
   HISTORY_MAX,
   HISTORY_TOTAL_MAX,
   ON_SETTLED,
   OPERATIONS_KEPT,
+  REQUESTED_AT_MS,
   RUN_EPOCH,
   WATCH_PERIODS_MS,
   WATCH_PERIOD_MS,
@@ -43,6 +48,7 @@ export {
 } from './variables-types';
 export type {
   ClientVariables,
+  EnqueueClock,
   HistoryPoint,
   InternalClientVariables,
   InternalQueuedOperation,
@@ -61,6 +67,7 @@ export type {
   WatchOptions,
   WatchProblem,
   WatchValues,
+  WriteAppliedWaitOptions,
   WriteClockSource,
   WriteOptions,
   WriteWaitOptions,
@@ -138,6 +145,10 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
       getInstanceId: () => this.instanceId,
       getEpoch: () => this.epoch,
       getLastValuesSimMs: () => this.lastValuesSimMs,
+      getLinkEpoch: () => clock?.epoch?.get() ?? 0,
+      ...(clock?.epoch
+        ? { subscribeLinkEpoch: (listener: () => void) => clock.epoch!.subscribe(listener) }
+        : {}),
     });
     link.onBatch((batch, current) => this.receive(batch, current));
     if (clock) {
@@ -565,8 +576,9 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     writes: Record<string, Record<string, number | boolean | string>>,
     options?: WriteOptions,
     onQueuedSync?: (seq: number, queued: InternalQueuedOperation) => void,
+    httpTimeoutMs?: number,
   ): Promise<InternalQueuedOperation> {
-    return this.writes.enqueueWithSyncHook(writes, options, onQueuedSync);
+    return this.writes.enqueueWithSyncHook(writes, options, onQueuedSync, httpTimeoutMs);
   }
 
   defaultWatchPeriodMs(): number {
