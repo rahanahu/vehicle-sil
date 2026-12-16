@@ -114,6 +114,23 @@ bg.network = 'CAN1';
 bg.addEventListener('vsil-write-queued', (e) => recordQueued(smoke, 'bg', e.detail));
 bg.addEventListener('vsil-write-result', (e) => recordResult(smoke, 'bg', e.detail));
 
+const meter = document.createElement('vsil-meter');
+meter.id = 'mtr';
+meter.client = front;
+meter.variable = 'E.e.speed';
+meter.min = 0;
+meter.max = 200;
+
+const cfg = document.createElement('vsil-config-select');
+cfg.id = 'cfg';
+cfg.client = front;
+
+const mom = document.createElement('vsil-momentary');
+mom.id = 'mom';
+mom.client = front;
+mom.variable = 'E.e.horn';
+mom.label = 'Horn';
+
 const tl = document.createElement('vehicle-sil-timeline');
 tl.id = 'tl';
 tl.style.display = 'block';
@@ -142,6 +159,9 @@ app.append(
   clearClient,
   tc,
   bg,
+  meter,
+  cfg,
+  mom,
   tl,
 );
 smoke.ready = true;

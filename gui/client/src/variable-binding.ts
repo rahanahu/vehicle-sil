@@ -34,12 +34,16 @@ import {
   BoundVariable,
   COMPOUND_BLOCK_MESSAGE,
   DROPPED_MESSAGE,
+  EMPTY_WRITE_TRANSITIONS,
   Entry,
   EntrySnapshot,
+  MAX_ENTRY_TRANSITIONS,
   PendingLatestSlot,
   SettledViewSnapshot,
   VariableBinding,
   WriteOwner,
+  WriteTransitionRecord,
+  attachWriteStatusMeta,
   detachPendingLatestAbort,
   keyOf,
 } from './variable-binding-types';
@@ -74,6 +78,7 @@ export class VariableBinder {
   private entries = new Map<string, Entry>();
   private entriesKey: string | null = null;
   private nextSeq = 0;
+  private nextTransitionSeq = 0;
   private compoundOwner: CompoundOwner | null = null;
   private disposing = false;
   /** Per variable, the functions to call when the write status or compound block changes. */
@@ -98,6 +103,7 @@ export class VariableBinder {
       pruneIfIdle: (entry) => this.pruneIfIdle(entry),
       changed: (entry) => this.changed(entry),
       scheduleKey: (entry) => this.scheduleKey(entry),
+      recordTransition: (entry, record) => this.recordTransition(entry, record),
       restorePendingOwner: (entry) => this.restorePendingOwner(entry),
       restoreRolledBackView: (snap, settledBehind) =>
         this.restoreRolledBackView(snap, settledBehind),
@@ -356,6 +362,35 @@ export class VariableBinder {
     return this.existingEntry(ref)?.phase ?? 'idle';
   }
 
+  /** Monotonic coordinator transition sequence for that variable (`0` when no write transitions occurred in the current run). */
+  transitionSeq(ref: VariableRef): number {
+    return this.existingEntry(ref)?.transitionSeq ?? 0;
+  }
+
+  /** Recent coordinator-authored write transitions for that variable in the current run. */
+  transitions(ref: VariableRef): readonly WriteTransitionRecord[] {
+    return this.existingEntry(ref)?.transitions ?? EMPTY_WRITE_TRANSITIONS;
+  }
+
+  /** Active run identifier observed by this binder (`null` when no run). */
+  currentRunId(): string | null {
+    return this.syncEntries();
+  }
+
+  private recordTransition(
+    entry: Entry,
+    record: Omit<WriteTransitionRecord, 'transitionSeq'>,
+  ): number {
+    const seq = ++this.nextTransitionSeq;
+    const full: WriteTransitionRecord = { transitionSeq: seq, ...record };
+    entry.transitionSeq = seq;
+    entry.transitions.push(full);
+    if (entry.transitions.length > MAX_ENTRY_TRANSITIONS) {
+      entry.transitions.splice(0, entry.transitions.length - MAX_ENTRY_TRANSITIONS);
+    }
+    return seq;
+  }
+
   /** The value sent whose result has not arrived yet (null if none). */
   pending(ref: VariableRef): WriteValue | null {
     return this.existingEntry(ref)?.pending ?? null;
@@ -479,6 +514,8 @@ export class VariableBinder {
         atMs: options?.atMs,
         late: options?.late,
         signal: options?.signal,
+        initiator: options?.initiator ?? null,
+        callId: options?.callId ?? null,
         onAbort: null,
       };
       if (slot.signal) {
@@ -520,6 +557,8 @@ export class VariableBinder {
       options?.atMs,
       options?.late,
       options?.signal,
+      options?.initiator ?? null,
+      options?.callId ?? null,
     );
   }
 
@@ -541,12 +580,45 @@ export class VariableBinder {
    * Shows an error the widget found before sending (not a number, out of range and so on) as the write status. Leaves
    * alone the write being sent, the write waiting for its result and the next value held. Ignored when write-blocked.
    */
-  reject(ref: VariableRef, message: string): void {
+  reject(
+    ref: VariableRef,
+    message: string,
+    initiator: symbol | null = null,
+    value: WriteValue = '',
+  ): void {
     if (this.block(ref) !== null) return;
     const entry = this.entry(ref);
     if (!entry) return;
+    const tSeq =
+      initiator !== null
+        ? this.recordTransition(entry, {
+            kind: 'not-applied',
+            initiator,
+            callId: null,
+            run_id: entry.session,
+            seq: null,
+            peer: entry.ref.peer,
+            name: entry.ref.name,
+            value,
+            at_ms: null,
+            late: false,
+            code: 'invalid-argument',
+            message,
+            operation: null,
+            error: new ActionError('invalid-argument', message, 'refused'),
+          })
+        : entry.transitionSeq;
     entry.shownOwnerId = null;
-    entry.status = { kind: 'invalid', message };
+    entry.status = attachWriteStatusMeta(
+      { kind: 'invalid', message },
+      {
+        transitionSeq: tSeq,
+        run_id: entry.session,
+        late: false,
+        operation: null,
+        initiator,
+      },
+    );
     entry.phase = 'not-applied';
     entry.invalidInfo = this.find(ref);
     this.changed(entry);
@@ -605,12 +677,49 @@ export class VariableBinder {
           nextLatest.atMs,
           nextLatest.late,
           nextLatest.signal,
+          nextLatest.initiator,
+          nextLatest.callId,
         );
         return;
       }
+      let tSeq = entry.transitionSeq;
+      if (sameRun && targetOk && !nextLatest.signal?.aborted && !this.disposing) {
+        const blk = this.block(entry.ref);
+        const code =
+          blk === 'launcher' ? (this.launcherReason()?.code ?? 'dropped') : (blk ?? 'dropped');
+        const msg =
+          blk === 'launcher'
+            ? (this.launcherReason()?.message ?? DROPPED_MESSAGE)
+            : DROPPED_MESSAGE;
+        tSeq = this.recordTransition(entry, {
+          kind: 'not-applied',
+          initiator: nextLatest.initiator,
+          callId: nextLatest.callId,
+          run_id: entry.session,
+          seq: null,
+          peer: entry.ref.peer,
+          name: entry.ref.name,
+          value: nextLatest.value,
+          at_ms: null,
+          late: false,
+          code,
+          message: msg,
+          operation: null,
+          error: new ActionError(code, msg, 'refused'),
+        });
+      }
       entry.pending = null;
       entry.shownOwnerId = nextLatest.entrySeq;
-      entry.status = { kind: 'dropped', message: DROPPED_MESSAGE, value: nextLatest.value };
+      entry.status = attachWriteStatusMeta(
+        { kind: 'dropped', message: DROPPED_MESSAGE, value: nextLatest.value },
+        {
+          transitionSeq: tSeq,
+          run_id: entry.session,
+          late: false,
+          operation: null,
+          initiator: nextLatest.initiator,
+        },
+      );
       entry.phase = 'not-applied';
       entry.invalidInfo = undefined;
       entry.problem = null;
@@ -962,6 +1071,8 @@ export class VariableBinder {
         shownOwnerId: null,
         problem: null,
         settledBehind: null,
+        transitionSeq: 0,
+        transitions: [],
       };
       this.entries.set(key, entry);
     }
@@ -976,6 +1087,8 @@ export class VariableBinder {
     atMs?: number,
     late?: 'reject' | 'apply',
     signal?: AbortSignalLike,
+    initiator: symbol | null = null,
+    callId: symbol | null = null,
   ): void {
     const linkEpoch = this.sources.connectionEpoch();
     const pinnedTarget =
@@ -990,6 +1103,8 @@ export class VariableBinder {
       session: entry.session,
       runEpoch: entry.epoch,
       value,
+      initiator,
+      callId,
     };
     const { peer, name } = entry.ref;
     const singleWirePeerKeys = new Map<string, readonly string[]>([[peer, [name]]]);
@@ -1098,8 +1213,52 @@ export class VariableBinder {
         );
         return;
       }
+      const sameRunDrop =
+        !signal?.aborted &&
+        !this.disposing &&
+        this.entries.get(entry.key) === entry &&
+        this.sources.variables.state.get().run_id === entry.session &&
+        this.sources.variables.runEpoch() === entry.epoch &&
+        (targetCopy === null ||
+          !this.sources.currentTarget ||
+          sameRunTarget(targetCopy, this.sources.currentTarget()));
+      let dropSeq = entry.transitionSeq;
+      if (sameRunDrop) {
+        const blk = this.block(entry.ref);
+        const code =
+          blk === 'launcher' ? (this.launcherReason()?.code ?? 'dropped') : (blk ?? 'dropped');
+        const msg =
+          blk === 'launcher'
+            ? (this.launcherReason()?.message ?? DROPPED_MESSAGE)
+            : DROPPED_MESSAGE;
+        dropSeq = this.recordTransition(entry, {
+          kind: 'not-applied',
+          initiator,
+          callId,
+          run_id: entry.session,
+          seq: null,
+          peer,
+          name,
+          value,
+          at_ms: null,
+          late: false,
+          code,
+          message: msg,
+          operation: null,
+          error: new ActionError(code, msg, 'refused'),
+        });
+      }
       finishSettled(
-        { kind: 'dropped', message: DROPPED_MESSAGE, value },
+        attachWriteStatusMeta(
+          { kind: 'dropped', message: DROPPED_MESSAGE, value },
+          {
+            transitionSeq: dropSeq,
+            run_id: entry.session,
+            late: false,
+            operation: null,
+            initiator,
+          },
+        ),
         'not-applied',
         false,
         null,
@@ -1108,20 +1267,51 @@ export class VariableBinder {
     }
 
     const onSettledOutcome = (outcome: OperationView | WriteError) => {
+      const sameRun = this.entries.get(entry.key) === entry;
       if (outcome instanceof WriteError) {
         if (outcome.kind === 'failed' && outcome.operation !== null) {
           const itemPhase = settleItemPhase(outcome.operation, peer, name, singleWirePeerKeys);
           const peerResult = Object.hasOwn(outcome.operation.peers, peer)
             ? outcome.operation.peers[peer]
             : undefined;
+          const runId = outcome.operation.run_id || entry.session;
+          const isLate = peerResult?.late ?? false;
           if (itemPhase === 'applied') {
+            const atMs = peerResult?.applied_at_ms ?? null;
+            const tSeq = sameRun
+              ? this.recordTransition(entry, {
+                  kind: 'applied',
+                  initiator,
+                  callId,
+                  run_id: runId,
+                  seq: outcome.operation.seq,
+                  peer,
+                  name,
+                  value,
+                  at_ms: atMs,
+                  late: isLate,
+                  code: null,
+                  message: null,
+                  operation: outcome.operation,
+                  error: null,
+                })
+              : entry.transitionSeq;
             finishSettled(
-              {
-                kind: 'applied',
-                at_ms: peerResult?.applied_at_ms ?? null,
-                seq: outcome.operation.seq,
-                value,
-              },
+              attachWriteStatusMeta(
+                {
+                  kind: 'applied',
+                  at_ms: atMs,
+                  seq: outcome.operation.seq,
+                  value,
+                },
+                {
+                  transitionSeq: tSeq,
+                  run_id: runId,
+                  late: isLate,
+                  operation: outcome.operation,
+                  initiator,
+                },
+              ),
               'applied',
               true,
               null,
@@ -1130,62 +1320,202 @@ export class VariableBinder {
             );
             return;
           }
+          const code = outcome.code ?? outcome.kind;
+          const actionErr = new ActionError(
+            code,
+            outcome.message,
+            itemPhase === 'unknown' ? 'unknown' : 'refused',
+            [],
+            undefined,
+            outcome.operation,
+          );
+          const tSeq = sameRun
+            ? this.recordTransition(entry, {
+                kind: itemPhase,
+                initiator,
+                callId,
+                run_id: runId,
+                seq: outcome.operation.seq,
+                peer,
+                name,
+                value,
+                at_ms: null,
+                late: isLate,
+                code,
+                message: outcome.message,
+                operation: outcome.operation,
+                error: actionErr,
+              })
+            : entry.transitionSeq;
           finishSettled(
-            {
-              kind: outcome.kind,
-              message: outcome.message,
-              code: outcome.code,
-              seq: outcome.operation.seq,
-              value,
-            },
+            attachWriteStatusMeta(
+              {
+                kind: outcome.kind,
+                message: outcome.message,
+                code: outcome.code,
+                seq: outcome.operation.seq,
+                value,
+              },
+              {
+                transitionSeq: tSeq,
+                run_id: runId,
+                late: isLate,
+                operation: outcome.operation,
+                initiator,
+              },
+            ),
             itemPhase,
             false,
-            { code: outcome.code ?? outcome.kind, message: outcome.message },
+            { code, message: outcome.message },
             ownerId,
             outcome.operation.done && itemPhase !== 'unknown',
           );
           return;
         }
+        const phase = outcome.kind === 'refused' ? 'not-applied' : 'unknown';
+        const code = outcome.code ?? outcome.kind;
+        const runId = outcome.operation?.run_id || entry.session;
+        const actionErr = new ActionError(
+          code,
+          outcome.message,
+          phase === 'unknown' ? 'unknown' : 'refused',
+          [],
+          undefined,
+          outcome.operation,
+        );
+        const tSeq = sameRun
+          ? this.recordTransition(entry, {
+              kind: phase,
+              initiator,
+              callId,
+              run_id: runId,
+              seq: outcome.operation?.seq ?? null,
+              peer,
+              name,
+              value,
+              at_ms: null,
+              late: false,
+              code,
+              message: outcome.message,
+              operation: outcome.operation,
+              error: actionErr,
+            })
+          : entry.transitionSeq;
         finishSettled(
-          {
-            kind: outcome.kind,
-            message: outcome.message,
-            code: outcome.code,
-            seq: outcome.operation?.seq ?? null,
-            value,
-          },
-          outcome.kind === 'refused' ? 'not-applied' : 'unknown',
+          attachWriteStatusMeta(
+            {
+              kind: outcome.kind,
+              message: outcome.message,
+              code: outcome.code,
+              seq: outcome.operation?.seq ?? null,
+              value,
+            },
+            {
+              transitionSeq: tSeq,
+              run_id: runId,
+              late: false,
+              operation: outcome.operation,
+              initiator,
+            },
+          ),
+          phase,
           false,
-          { code: outcome.code ?? outcome.kind, message: outcome.message },
+          { code, message: outcome.message },
         );
       } else {
         const peerResult = Object.hasOwn(outcome.peers, peer) ? outcome.peers[peer] : undefined;
         const itemPhase = settleItemPhase(outcome, peer, name, singleWirePeerKeys);
+        const runId = outcome.run_id || entry.session;
+        const isLate = peerResult?.late ?? false;
         if (itemPhase === 'applied') {
+          const atMs = peerResult?.applied_at_ms ?? null;
+          const tSeq = sameRun
+            ? this.recordTransition(entry, {
+                kind: 'applied',
+                initiator,
+                callId,
+                run_id: runId,
+                seq: outcome.seq,
+                peer,
+                name,
+                value,
+                at_ms: atMs,
+                late: isLate,
+                code: null,
+                message: null,
+                operation: outcome,
+                error: null,
+              })
+            : entry.transitionSeq;
           finishSettled(
-            {
-              kind: 'applied',
-              at_ms: peerResult?.applied_at_ms ?? null,
-              seq: outcome.seq,
-              value,
-            },
+            attachWriteStatusMeta(
+              {
+                kind: 'applied',
+                at_ms: atMs,
+                seq: outcome.seq,
+                value,
+              },
+              {
+                transitionSeq: tSeq,
+                run_id: runId,
+                late: isLate,
+                operation: outcome,
+                initiator,
+              },
+            ),
             'applied',
             true,
             null,
           );
         } else {
           const failed = failedWriteError(outcome);
+          const code = failed.code ?? failed.kind;
+          const actionErr = new ActionError(
+            code,
+            failed.message,
+            itemPhase === 'unknown' ? 'unknown' : 'refused',
+            [],
+            undefined,
+            outcome,
+          );
+          const tSeq = sameRun
+            ? this.recordTransition(entry, {
+                kind: itemPhase,
+                initiator,
+                callId,
+                run_id: runId,
+                seq: outcome.seq,
+                peer,
+                name,
+                value,
+                at_ms: null,
+                late: isLate,
+                code,
+                message: failed.message,
+                operation: outcome,
+                error: actionErr,
+              })
+            : entry.transitionSeq;
           finishSettled(
-            {
-              kind: failed.kind,
-              message: failed.message,
-              code: failed.code,
-              seq: outcome.seq,
-              value,
-            },
+            attachWriteStatusMeta(
+              {
+                kind: failed.kind,
+                message: failed.message,
+                code: failed.code,
+                seq: outcome.seq,
+                value,
+              },
+              {
+                transitionSeq: tSeq,
+                run_id: runId,
+                late: isLate,
+                operation: outcome,
+                initiator,
+              },
+            ),
             itemPhase,
             false,
-            { code: failed.code ?? failed.kind, message: failed.message },
+            { code, message: failed.message },
           );
         }
       }
@@ -1198,6 +1528,26 @@ export class VariableBinder {
       if (entry.sendingOwner !== owner) return;
       entry.sendingOwner = null;
       entry.unsettledOwners.set(ownerId, value);
+      const queuedRunId = queued.run_id || entry.session;
+      const queuedTSeq =
+        this.entries.get(entry.key) === entry
+          ? this.recordTransition(entry, {
+              kind: 'queued',
+              initiator,
+              callId,
+              run_id: queuedRunId,
+              seq,
+              peer,
+              name,
+              value,
+              at_ms: null,
+              late: false,
+              code: null,
+              message: null,
+              operation: null,
+              error: null,
+            })
+          : entry.transitionSeq;
 
       let settledSynchronously = false;
       if (typeof queued[ON_SETTLED] === 'function') {
@@ -1210,15 +1560,47 @@ export class VariableBinder {
       if (this.entries.get(entry.key) !== entry) return;
 
       const hasNext = entry.waitQueue.length > 0 || entry.pendingLatest !== null;
-      if (!hasNext) {
-        if (!settledSynchronously && entry.shownOwnerId === ownerId) {
-          entry.status = { kind: 'queued', seq, value };
-          entry.phase = 'queued';
+      if (hasNext) {
+        this.scheduleKey(entry);
+        // If the head waiter is blocked on another key, still publish `queued` for this entry.
+        if (
+          this.entries.get(entry.key) === entry &&
+          entry.sendingOwner === null &&
+          !settledSynchronously
+        ) {
+          if (entry.shownOwnerId === ownerId) {
+            entry.status = attachWriteStatusMeta(
+              { kind: 'queued', seq, value },
+              {
+                transitionSeq: queuedTSeq,
+                run_id: queuedRunId,
+                late: false,
+                operation: null,
+                initiator,
+              },
+            );
+            entry.phase = 'queued';
+          }
           this.changed(entry);
         }
         return;
       }
-      this.scheduleKey(entry);
+      if (!settledSynchronously) {
+        if (entry.shownOwnerId === ownerId) {
+          entry.status = attachWriteStatusMeta(
+            { kind: 'queued', seq, value },
+            {
+              transitionSeq: queuedTSeq,
+              run_id: queuedRunId,
+              late: false,
+              operation: null,
+              initiator,
+            },
+          );
+          entry.phase = 'queued';
+        }
+        this.changed(entry);
+      }
     };
 
     const lowOpts: WriteOptions = {};
@@ -1260,10 +1642,44 @@ export class VariableBinder {
           onSettledOutcome(error);
         } else {
           const message = String(error);
-          finishSettled({ kind: 'no-answer', message, code: null, value }, 'unknown', false, {
-            code: 'no-answer',
-            message,
-          });
+          const actionErr = new ActionError('no-answer', message, 'unknown');
+          const tSeq =
+            this.entries.get(entry.key) === entry
+              ? this.recordTransition(entry, {
+                  kind: 'unknown',
+                  initiator,
+                  callId,
+                  run_id: entry.session,
+                  seq: null,
+                  peer,
+                  name,
+                  value,
+                  at_ms: null,
+                  late: false,
+                  code: 'no-answer',
+                  message,
+                  operation: null,
+                  error: actionErr,
+                })
+              : entry.transitionSeq;
+          finishSettled(
+            attachWriteStatusMeta(
+              { kind: 'no-answer', message, code: null, value },
+              {
+                transitionSeq: tSeq,
+                run_id: entry.session,
+                late: false,
+                operation: null,
+                initiator,
+              },
+            ),
+            'unknown',
+            false,
+            {
+              code: 'no-answer',
+              message,
+            },
+          );
         }
       },
     );

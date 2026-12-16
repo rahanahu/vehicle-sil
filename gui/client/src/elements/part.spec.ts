@@ -283,11 +283,18 @@ describe('the life of a part', () => {
     expect(writeFalse.getAttribute('value')).toBe('false');
     expect(writeFalse.querySelector('button')!.textContent).toBe('Disconnect');
     writeFalse.querySelector('button')!.click();
-    expect(front.variableMap.get('E.e.connected')!.enqueue).toHaveBeenCalledWith(false);
+    // Migrated (PR 5b U1): previous guarantee (value forwarded to enqueue) maintained; options object now carries initiator/target attribution.
+    expect(front.variableMap.get('E.e.connected')!.enqueue).toHaveBeenCalledWith(
+      false,
+      expect.any(Object),
+    );
 
     expect(writeZero.getAttribute('value')).toBe('0');
     writeZero.querySelector('button')!.click();
-    expect(front.variableMap.get('E.e.throttle')!.enqueue).toHaveBeenCalledWith(0);
+    expect(front.variableMap.get('E.e.throttle')!.enqueue).toHaveBeenCalledWith(
+      0,
+      expect.any(Object),
+    );
 
     expect(valueEl.hasAttribute('no-unit')).toBe(true);
     expect(valueEl.getAttribute('on')).toBe('HI');

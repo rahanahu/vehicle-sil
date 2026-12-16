@@ -24,6 +24,7 @@ export interface SmokeQueuedEvent {
 export interface SmokeResultEvent {
   source: string;
   ok: boolean;
+  phase?: 'not-applied' | 'unknown';
   peer: string;
   name: string;
   value: unknown;
@@ -100,6 +101,7 @@ export function recordResult(smoke: SmokeState, source: string, detail: WriteOut
     smoke.resultEvents.push({
       source,
       ok: false,
+      phase: detail.phase,
       peer: detail.peer,
       name: detail.name,
       value: detail.value,
@@ -292,8 +294,25 @@ export function createSmokeFront(smoke: SmokeState): Front {
   const initialViews: Record<string, Partial<VariableView>> = {
     'E.e.flag': { value: true, text: 'true' },
     'E.e.throttle': { value: 50, text: '50', unit: '%', min: 0, max: 100, step: 1 },
-    'E.e.speed': { value: 42, text: '42', unit: 'km/h' },
+    'E.e.speed': { value: 42, text: '42', unit: 'km/h', min: 0, max: 200 },
     'E.e.fault': { value: false, text: 'false' },
+    'E.e.horn': {
+      value: false,
+      text: 'false',
+      info: {
+        name: 'e.horn',
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: false,
+        unit: '',
+        min: null,
+        max: null,
+        step: null,
+        description: '',
+        enum: null,
+      },
+    },
     'E.e.enabled': {
       value: false,
       text: 'false',
@@ -355,6 +374,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     },
   };
   const variables = new Map<string, ReturnType<typeof makeCell<VariableView>>>();
+  const variableHandles = new Map<string, unknown>();
   let nextSeq = 0;
   let sliderGate: Promise<void> | null = null;
   let releaseGate: (() => void) | null = null;
@@ -552,6 +572,24 @@ export function createSmokeFront(smoke: SmokeState): Front {
     runtime,
     outside,
     synced: async () => status.get(),
+    configs: async () => ({
+      root: '/smoke',
+      files: [
+        {
+          path: 'simulation.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 128,
+          simulation: true,
+        },
+        {
+          path: 'bench.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 256,
+          simulation: true,
+        },
+      ],
+      truncated: false,
+    }),
     timeline: async () => SAMPLE_TIMELINE,
     dashboard: async () => ({ file: null, sections: [], panels: [], errors: [] }),
     scenarios: async () => [],
@@ -588,19 +626,136 @@ export function createSmokeFront(smoke: SmokeState): Front {
       }),
     },
     variable: (ref: string) => {
+      const cached = variableHandles.get(ref);
+      if (cached) return cached;
+      const WRITE_INITIATOR_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-initiator');
+      const WRITE_VIEW_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-view-meta');
+      const BIND_RANGE_INTERNAL_SYMBOL = Symbol.for('vehicle-sil.gui-client.bind-range-internal');
+      const extractInitiator = (
+        options: unknown,
+      ): { initiator: symbol | null; callId: symbol | null } => {
+        if (typeof options !== 'object' || options === null)
+          return { initiator: null, callId: null };
+        const raw = (options as Record<symbol, unknown>)[WRITE_INITIATOR_SYMBOL];
+        if (typeof raw === 'symbol') return { initiator: raw, callId: null };
+        if (typeof raw === 'object' && raw !== null) {
+          const tag = raw as { element?: unknown; callId?: unknown };
+          return {
+            initiator: typeof tag.element === 'symbol' ? tag.element : null,
+            callId: typeof tag.callId === 'symbol' ? tag.callId : null,
+          };
+        }
+        return { initiator: null, callId: null };
+      };
       let cell = variables.get(ref);
+      const transitions: Record<string, unknown>[] = [];
+      let transitionSeq = 0;
+      const attachMeta = (view: VariableView): VariableView => {
+        Object.defineProperty(view, WRITE_VIEW_META_SYMBOL, {
+          value: {
+            run_id: 's1',
+            transitionSeq,
+            transitions,
+            reject: (message: string, initiator: symbol | null = null, value: unknown = '') => {
+              const tSeq = ++transitionSeq;
+              transitions.push({
+                transitionSeq: tSeq,
+                kind: 'not-applied',
+                initiator,
+                callId: null,
+                run_id: 's1',
+                seq: null,
+                peer,
+                name,
+                value,
+                at_ms: null,
+                late: false,
+                code: 'invalid-argument',
+                message,
+                operation: null,
+                error: new ActionError('invalid-argument', message, 'refused'),
+              });
+              cell!.set(
+                attachMeta({
+                  ...cell!.get(),
+                  write_phase: 'not-applied',
+                  write_status: { kind: 'invalid', message },
+                }),
+              );
+            },
+            clearInvalid: () => {
+              if (cell!.get().write_status.kind === 'invalid') {
+                cell!.set(
+                  attachMeta({
+                    ...cell!.get(),
+                    write_phase: 'idle',
+                    write_status: { kind: 'idle' },
+                  }),
+                );
+              }
+            },
+          },
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
+        return view;
+      };
       if (!cell) {
-        cell = makeCell(makeView(initialViews[ref] ?? {}));
+        cell = makeCell(attachMeta(makeView(initialViews[ref] ?? {})));
         variables.set(ref, cell);
       }
       const dot = ref.indexOf('.');
       const peer = dot > 0 ? ref.slice(0, dot) : ref;
       const name = dot > 0 ? ref.slice(dot + 1) : ref;
-      const enqueue = async (value: number | boolean | string): Promise<QueuedWrite> => {
+
+      let latestInFlight = false;
+      let latestPending: { value: number | boolean | string; options?: unknown } | null = null;
+
+      const enqueue = async (
+        value: number | boolean | string,
+        options?: unknown,
+      ): Promise<QueuedWrite> => {
+        const { initiator, callId } = extractInitiator(options);
         smoke.writes.push({ ref, value });
         if (ref === 'E.e.fault') {
-          throw new ActionError('write-busy', 'too many writes', 'refused');
+          const err = new ActionError('write-busy', 'too many writes', 'refused');
+          const tSeq = ++transitionSeq;
+          transitions.push({
+            transitionSeq: tSeq,
+            kind: 'not-applied',
+            initiator,
+            callId,
+            run_id: 's1',
+            seq: null,
+            peer,
+            name,
+            value,
+            at_ms: null,
+            late: false,
+            code: err.code,
+            message: err.message,
+            operation: null,
+            error: err,
+          });
+          cell!.set(
+            attachMeta({
+              ...cell!.get(),
+              writing: false,
+              write_phase: 'not-applied',
+              problem: { code: err.code, message: err.message },
+            }),
+          );
+          throw err;
         }
+        cell!.set(
+          attachMeta({
+            ...cell!.get(),
+            writing: true,
+            write_phase: 'sending',
+            display_value: typeof value === 'string' ? cell!.get().display_value : value,
+          }),
+        );
         if (ref === 'E.e.throttle' && sliderGate !== null) {
           const gate = sliderGate;
           sliderGate = null;
@@ -616,6 +771,64 @@ export function createSmokeFront(smoke: SmokeState): Front {
           applied_at_ms: 100 + seq * 10,
           late: false,
         };
+        const qSeq = ++transitionSeq;
+        transitions.push({
+          transitionSeq: qSeq,
+          kind: 'queued',
+          initiator,
+          callId,
+          run_id: 's1',
+          seq,
+          peer,
+          name,
+          value,
+          at_ms: null,
+          late: false,
+          code: null,
+          message: null,
+          operation: null,
+          error: null,
+        });
+        cell!.set(
+          attachMeta({
+            ...cell!.get(),
+            writing: true,
+            write_phase: 'queued',
+            write_status: { kind: 'queued', seq, value },
+          }),
+        );
+        queueMicrotask(() => {
+          const aSeq = ++transitionSeq;
+          transitions.push({
+            transitionSeq: aSeq,
+            kind: 'applied',
+            initiator,
+            callId,
+            run_id: 's1',
+            seq,
+            peer,
+            name,
+            value,
+            at_ms: result.applied_at_ms,
+            late: result.late,
+            code: null,
+            message: null,
+            operation: null,
+            error: null,
+          });
+          const cur = cell!.get();
+          cell!.set(
+            attachMeta({
+              ...cur,
+              value: typeof value === 'string' ? cur.value : value,
+              display_value: typeof value === 'string' ? cur.display_value : value,
+              text: String(value),
+              writing: false,
+              write_phase: 'applied',
+              write_status: { kind: 'applied', at_ms: result.applied_at_ms, seq, value },
+            }),
+          );
+        });
         return {
           run_id: 's1',
           seq,
@@ -625,16 +838,91 @@ export function createSmokeFront(smoke: SmokeState): Front {
           applied: async () => result,
         };
       };
-      return {
+
+      const writeLatest = (value: number | boolean | string, options?: unknown): void => {
+        if (latestInFlight) {
+          latestPending = { value, options };
+          return;
+        }
+        latestInFlight = true;
+        void enqueue(value, options)
+          .catch(() => undefined)
+          .finally(() => {
+            latestInFlight = false;
+            const next = latestPending;
+            latestPending = null;
+            if (next) writeLatest(next.value, next.options);
+          });
+      };
+
+      const handle = {
         get: cell.get,
         subscribe: cell.subscribe,
         enqueue,
-        write: (value: number | boolean | string) => enqueue(value).then((q) => q.applied()),
-        writeLatest: (value: number | boolean | string) => {
-          void enqueue(value).then((q) => q.applied());
+        write: (value: number | boolean | string, options?: unknown) =>
+          enqueue(value, options).then((q) => q.applied()),
+        writeLatest,
+        bindRange: (input: HTMLInputElement, bindOptions?: { commitOn?: 'input' | 'change' }) => {
+          const internal =
+            bindOptions && typeof bindOptions === 'object'
+              ? ((bindOptions as Record<symbol, unknown>)[BIND_RANGE_INTERNAL_SYMBOL] as
+                  | {
+                      initiator?: symbol | null;
+                      attrMin?: number | null;
+                      attrMax?: number | null;
+                      attrStep?: string | null;
+                      onSync?: (v: VariableView, locked: boolean, ranged: boolean) => void;
+                    }
+                  | undefined)
+              : undefined;
+          const sync = (v: VariableView) => {
+            const min = internal?.attrMin ?? v.min;
+            const max = internal?.attrMax ?? v.max;
+            const ranged = min !== null && max !== null && min < max;
+            input.disabled = !v.can_write || !ranged;
+            if (ranged) {
+              input.min = String(min);
+              input.max = String(max);
+              input.step = internal?.attrStep ?? (v.step === null ? 'any' : String(v.step));
+            }
+            if (typeof v.display_value === 'number' && Number.isFinite(v.display_value)) {
+              input.value = String(v.display_value);
+            }
+            internal?.onSync?.(v, false, ranged);
+          };
+          const commit = () => {
+            const val = input.valueAsNumber;
+            if (!Number.isFinite(val)) return;
+            const opts: Record<symbol, unknown> = {};
+            if (internal?.initiator) {
+              Object.defineProperty(opts, WRITE_INITIATOR_SYMBOL, {
+                value: internal.initiator,
+                enumerable: false,
+                configurable: true,
+                writable: false,
+              });
+            }
+            writeLatest(val, opts);
+          };
+          const onInput = () => {
+            if (bindOptions?.commitOn === 'input') commit();
+          };
+          const onChange = () => {
+            if (bindOptions?.commitOn !== 'input') commit();
+          };
+          input.addEventListener('input', onInput);
+          input.addEventListener('change', onChange);
+          const unsub = cell!.subscribe(sync);
+          sync(cell!.get());
+          return () => {
+            input.removeEventListener('input', onInput);
+            input.removeEventListener('change', onChange);
+            unsub();
+          };
         },
-        bindRange: () => () => undefined,
       };
+      variableHandles.set(ref, handle);
+      return handle;
     },
     close: () => undefined,
   };

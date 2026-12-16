@@ -7,3 +7,4 @@ coverage/
 package-lock.json
 ../timeline/src/styles.ts
 ../timeline/vehicle-sil-timeline.js
+e2e/elements-screen-a/

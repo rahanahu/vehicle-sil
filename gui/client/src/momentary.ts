@@ -880,15 +880,33 @@ export function createMomentary(
     activeTarget = null;
 
     if (canKeepalive && hadActiveOn && !hadUnknownOn) {
+      const keepaliveGen = runGeneration;
+      // U2: keepalive fetch is best-effort and never treated as a delivery guarantee until accepted.
+      releaseUnconfirmed = true;
       try {
         const keepaliveOpts = pinned.instance
           ? { instance: pinned.instance, keepalive: true }
           : { keepalive: true };
         void front.low.variables
           .enqueue({ [named.peer]: { [named.name]: opts.off } }, keepaliveOpts)
-          .catch(() => undefined);
+          .then(
+            () => {
+              if (
+                !closed &&
+                keepaliveGen === runGeneration &&
+                inFlightTarget === null &&
+                !heldOnConfirmed &&
+                sources.size === 0 &&
+                sameRunTarget(pinned, readTarget())
+              ) {
+                releaseUnconfirmed = false;
+                publish();
+              }
+            },
+            () => undefined,
+          );
       } catch {
-        // Suppress synchronous transport errors during page unload.
+        // Suppress synchronous transport errors during page unload; releaseUnconfirmed remains true.
       }
     } else if ((hadActiveOn || hadUnknownOn) && sameTarget && !isRunTerminalOrAbsent(status.run)) {
       releaseUnconfirmed = true;

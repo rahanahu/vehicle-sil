@@ -317,11 +317,13 @@ describe('<vsil-bus-gates>', () => {
       expect(results[0]!.error).toBeInstanceOf(ActionError);
       expect(results[0]!.error.code).toBe('write-busy');
       expect(results[0]!.error.outcome).toBe('refused');
+      expect(results[0]!.phase).toBe('not-applied');
       expect(results[0]!.peer).toBe('Engine');
       expect(results[0]!.name).toBe('ecu.bus.CAN1');
       expect(results[0]!.value).toBe('disconnected');
     }
-    expect(part.dataset['writeStatus']).toBe('failed');
+    // Migrated (PR 5b 6-phase writeStatus): previous guarantee ('failed' on refused WriteError) replaced by 'not-applied' | 'unknown'.
+    expect(part.dataset['writeStatus']).toBe('not-applied');
     expect(part.querySelector<HTMLElement>('.vsil-note')!.textContent).toBe('server busy');
   });
 
@@ -574,9 +576,10 @@ describe('<vsil-bus-gates>', () => {
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('false');
 
     // Failure clears pendingMode so aria-pressed reverts to observed mode.
+    // Migrated (PR 5b 6-phase writeStatus): WriteError('failed') with null operation is conservatively 'unknown' per C3B-N.
     app.reject(new WriteError('failed', 'step rejected', 'invalid'));
     await settle();
-    expect(row.dataset['writeStatus']).toBe('failed');
+    expect(row.dataset['writeStatus']).toBe('unknown');
     expect(rxCutBtn.getAttribute('aria-pressed')).toBe('false');
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
   });
@@ -664,7 +667,8 @@ describe('<vsil-bus-gates>', () => {
     expect(discBtn.getAttribute('aria-pressed')).toBe('true');
     enq3.reject(new WriteError('refused', 'busy', 'write-busy'));
     await settle();
-    expect(row.dataset['writeStatus']).toBe('failed');
+    // Migrated (PR 5b 6-phase writeStatus): refused WriteError maps to 'not-applied'.
+    expect(row.dataset['writeStatus']).toBe('not-applied');
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
     expect(discBtn.getAttribute('aria-pressed')).toBe('false');
 

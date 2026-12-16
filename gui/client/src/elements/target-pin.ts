@@ -581,3 +581,303 @@ export function bindPinnedSpeedSelect(options: {
     select.removeEventListener('change', onChange);
   };
 }
+
+type WriteButtonPin =
+  | undefined
+  | { readonly kind: 'invalidated' }
+  | { readonly kind: 'pinned'; readonly target: RunTarget | null; readonly linkGen: number };
+
+/**
+ * Pins a variable/bus-gate write button (`<vsil-switch>`, `<vsil-write>`, `<vsil-bus-gates>`) from press start
+ * (`pointerdown` or non-repeat `Enter`/`Space` `keydown`) through `click` to the active `(instance, run_id)` and
+ * connection generation, while permitting idle standalone assistive/programmatic clicks.
+ */
+export function bindPinnedWriteButton(options: {
+  readonly client: Front;
+  readonly button: HTMLButtonElement;
+  readonly tracker: StatusPinTracker;
+  readonly alive: () => boolean;
+  readonly onInvoke: (target: RunTarget | null) => void;
+}): () => void {
+  const { client, button, tracker, alive, onInvoke } = options;
+  const win = button.ownerDocument.defaultView;
+
+  let pin: WriteButtonPin = undefined;
+  let activePointerId: number | null = null;
+  const heldKeys = new Set<string>();
+  let expireTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearExpire = () => {
+    clearTimeout(expireTimer);
+    expireTimer = undefined;
+  };
+
+  const scheduleExpire = () => {
+    clearExpire();
+    expireTimer = setTimeout(() => {
+      expireTimer = undefined;
+      if (activePointerId === null && heldKeys.size === 0) pin = undefined;
+    }, 0);
+  };
+
+  const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
+
+  const capturePress = () => {
+    clearExpire();
+    if (isDisabled()) {
+      pin = { kind: 'invalidated' };
+      return;
+    }
+    pin = { kind: 'pinned', target: snapshotRunTarget(client), linkGen: tracker.linkGen() };
+  };
+
+  const unsubStatus = tracker.onChange(() => {
+    if (pin?.kind !== 'pinned') return;
+    if (
+      !sameRunTarget(pin.target, snapshotRunTarget(client)) ||
+      tracker.linkGen() !== pin.linkGen
+    ) {
+      pin = { kind: 'invalidated' };
+    }
+  });
+
+  const onPointerDown = (ev: PointerEvent) => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (activePointerId !== null) return;
+    const wasIdle = heldKeys.size === 0;
+    activePointerId = pointerIdOf(ev);
+    if (wasIdle) capturePress();
+  };
+
+  const onPointerUp = (ev: PointerEvent) => {
+    if (activePointerId === null || pointerIdOf(ev) !== activePointerId) return;
+    activePointerId = null;
+    if (heldKeys.size === 0) scheduleExpire();
+  };
+
+  const onPointerCancel = (ev: PointerEvent) => {
+    if (activePointerId === null || pointerIdOf(ev) !== activePointerId) return;
+    activePointerId = null;
+    pin = { kind: 'invalidated' };
+    if (heldKeys.size === 0) scheduleExpire();
+  };
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (!isActivationKey(ev.key)) return;
+    if (ev.repeat) {
+      heldKeys.add(ev.key);
+      if (pin === undefined) {
+        clearExpire();
+        pin = { kind: 'invalidated' };
+      }
+      return;
+    }
+    const wasIdle = activePointerId === null && heldKeys.size === 0;
+    heldKeys.add(ev.key);
+    if (wasIdle) capturePress();
+  };
+
+  const onKeyUp = (ev: KeyboardEvent) => {
+    if (!isActivationKey(ev.key)) return;
+    if (!heldKeys.delete(ev.key)) return;
+    if (activePointerId === null && heldKeys.size === 0) scheduleExpire();
+  };
+
+  const onBlur = () => {
+    if (heldKeys.size > 0) {
+      heldKeys.clear();
+      if (activePointerId === null && pin !== undefined) {
+        pin = { kind: 'invalidated' };
+        scheduleExpire();
+      }
+    } else if (activePointerId === null && pin !== undefined) {
+      scheduleExpire();
+    }
+  };
+
+  const onClick = () => {
+    clearExpire();
+    const currentPin = pin;
+    pin = activePointerId === null && heldKeys.size === 0 ? undefined : { kind: 'invalidated' };
+    if (!alive() || isDisabled()) return;
+    if (currentPin?.kind === 'invalidated') return;
+    if (currentPin?.kind === 'pinned') {
+      if (
+        !sameRunTarget(currentPin.target, snapshotRunTarget(client)) ||
+        tracker.linkGen() !== currentPin.linkGen
+      ) {
+        return;
+      }
+      onInvoke(currentPin.target);
+      return;
+    }
+    // Idle standalone click (assistive technology or programmatic `.click()`).
+    onInvoke(snapshotRunTarget(client));
+  };
+
+  button.addEventListener('pointerdown', onPointerDown);
+  button.addEventListener('pointercancel', onPointerCancel);
+  button.addEventListener('keydown', onKeyDown);
+  button.addEventListener('keyup', onKeyUp);
+  button.addEventListener('blur', onBlur);
+  button.addEventListener('click', onClick);
+  win?.addEventListener('pointerup', onPointerUp);
+  win?.addEventListener('pointercancel', onPointerCancel);
+
+  return () => {
+    clearExpire();
+    pin = undefined;
+    activePointerId = null;
+    heldKeys.clear();
+    unsubStatus();
+    button.removeEventListener('pointerdown', onPointerDown);
+    button.removeEventListener('pointercancel', onPointerCancel);
+    button.removeEventListener('keydown', onKeyDown);
+    button.removeEventListener('keyup', onKeyUp);
+    button.removeEventListener('blur', onBlur);
+    button.removeEventListener('click', onClick);
+    win?.removeEventListener('pointerup', onPointerUp);
+    win?.removeEventListener('pointercancel', onPointerCancel);
+  };
+}
+
+/**
+ * Pins `<vsil-select>` across native popup open (`pointerdown` / non-repeat `keydown`) -> `change`
+ * without relying on `pointerup` (native select popups do not emit `pointerup`), handles `Escape`/`Enter`
+ * dismiss and held auto-repeat arrow keys, while permitting idle standalone assistive/programmatic `change`.
+ */
+export function bindPinnedWriteSelect(options: {
+  readonly client: Front;
+  readonly select: HTMLSelectElement;
+  readonly tracker: StatusPinTracker;
+  readonly alive: () => boolean;
+  readonly onSelect: (target: RunTarget | null) => void;
+  readonly onRestore: () => void;
+}): () => void {
+  const { client, select, tracker, alive, onSelect, onRestore } = options;
+
+  let pin: WriteButtonPin = undefined;
+  const heldKeys = new Set<string>();
+  let changedWhileHeld = false;
+
+  const captureOpen = () => {
+    if (select.disabled) {
+      pin = { kind: 'invalidated' };
+      return;
+    }
+    pin = { kind: 'pinned', target: snapshotRunTarget(client), linkGen: tracker.linkGen() };
+  };
+
+  const unsubStatus = tracker.onChange(() => {
+    if (pin?.kind !== 'pinned') return;
+    if (
+      !sameRunTarget(pin.target, snapshotRunTarget(client)) ||
+      tracker.linkGen() !== pin.linkGen
+    ) {
+      pin = { kind: 'invalidated' };
+    }
+  });
+
+  const onPointerDown = (ev: PointerEvent) => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    heldKeys.clear();
+    changedWhileHeld = false;
+    captureOpen();
+  };
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape') {
+      pin = undefined;
+      heldKeys.clear();
+      changedWhileHeld = false;
+      return;
+    }
+    if (SELECT_PASSING_KEYS.has(ev.key)) return;
+    const isPopupOpenKey =
+      ev.key === ' ' || (ev.altKey && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp'));
+    if (ev.repeat) {
+      if (!isPopupOpenKey) heldKeys.add(ev.key);
+      if (pin === undefined) {
+        pin = { kind: 'invalidated' };
+        changedWhileHeld = true;
+      }
+      return;
+    }
+    if (!isPopupOpenKey) heldKeys.add(ev.key);
+    if (pin === undefined) {
+      changedWhileHeld = false;
+      captureOpen();
+    }
+  };
+
+  const onKeyUp = (ev: KeyboardEvent) => {
+    heldKeys.delete(ev.key);
+    if (ev.key === 'Escape' || ev.key === 'Enter') {
+      pin = undefined;
+      heldKeys.clear();
+      changedWhileHeld = false;
+      return;
+    }
+    if (heldKeys.size === 0 && changedWhileHeld) {
+      pin = undefined;
+      changedWhileHeld = false;
+    }
+  };
+
+  const onBlur = () => {
+    pin = undefined;
+    heldKeys.clear();
+    changedWhileHeld = false;
+  };
+
+  const onChange = () => {
+    const currentPin = pin;
+    if (heldKeys.size > 0) {
+      changedWhileHeld = true;
+    } else {
+      pin = undefined;
+      changedWhileHeld = false;
+    }
+    if (!alive()) return;
+    if (currentPin?.kind === 'invalidated') {
+      onRestore();
+      return;
+    }
+    if (currentPin?.kind === 'pinned') {
+      if (
+        select.disabled ||
+        !sameRunTarget(currentPin.target, snapshotRunTarget(client)) ||
+        tracker.linkGen() !== currentPin.linkGen
+      ) {
+        onRestore();
+        return;
+      }
+      onSelect(currentPin.target);
+      return;
+    }
+    // Idle standalone `change` (assistive technology or programmatic dispatch).
+    if (select.disabled) {
+      onRestore();
+      return;
+    }
+    onSelect(snapshotRunTarget(client));
+  };
+
+  select.addEventListener('pointerdown', onPointerDown);
+  select.addEventListener('keydown', onKeyDown);
+  select.addEventListener('keyup', onKeyUp);
+  select.addEventListener('blur', onBlur);
+  select.addEventListener('change', onChange);
+
+  return () => {
+    pin = undefined;
+    heldKeys.clear();
+    changedWhileHeld = false;
+    unsubStatus();
+    select.removeEventListener('pointerdown', onPointerDown);
+    select.removeEventListener('keydown', onKeyDown);
+    select.removeEventListener('keyup', onKeyUp);
+    select.removeEventListener('blur', onBlur);
+    select.removeEventListener('change', onChange);
+  };
+}

@@ -1,0 +1,350 @@
+// Real-browser Playwright Chromium E2E for PR 5b U1 (all 6 write elements + <vsil-bus-gates> + <vsil-session>)
+// and U2 (<vsil-momentary> release guarantee & release_unconfirmed) using real mouse/keyboard/blur/DOM-move/session-swap.
+import { expect, test } from '@playwright/test';
+import { MockGuiServer } from './support/mock-gui-server';
+
+const U1_U2_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>PR 5b U1/U2 Real-Browser Harness</title>
+    <link rel="stylesheet" href="/vsil/vehicle-sil-elements.css" />
+    <style>
+      vsil-slider input[type="range"] { width: 320px; }
+    </style>
+  </head>
+  <body>
+    <vsil-session id="session">
+      <vsil-status id="status"></vsil-status>
+      <div id="shared-box">
+        <vsil-slider id="slider-change" variable="Engine.engine.throttle" min="0" max="100" step="1" commit-on="change"></vsil-slider>
+        <vsil-slider id="slider-input" variable="Engine.engine.throttle" min="0" max="100" step="1" commit-on="input"></vsil-slider>
+        <vsil-number id="num-throttle" variable="Engine.engine.throttle" min="0" max="100"></vsil-number>
+      </div>
+      <vsil-number id="num-rpm" variable="Engine.engine.rpm_cmd" min="0" max="6000"></vsil-number>
+      <vsil-select id="sel-mode" variable="Engine.engine.mode"></vsil-select>
+      <vsil-switch id="sw-enable" variable="Engine.engine.enable" on="ON" off="OFF"></vsil-switch>
+      <vsil-write id="wr-enable" variable="Engine.engine.enable" value="true" label="Force ON" quiet="already"></vsil-write>
+      <vsil-momentary id="mom-horn" variable="Engine.engine.horn" label="Horn"></vsil-momentary>
+      <vsil-bus-gates id="bus-gates"></vsil-bus-gates>
+      <div id="relocate-target"></div>
+    </vsil-session>
+    <script type="module">
+      import '/vsil/vehicle-sil-gui-elements.mjs';
+      window.__events = [];
+      const box = document.getElementById('shared-box');
+      for (const type of ['vsil-write-queued', 'vsil-write-result']) {
+        box.addEventListener(type, (ev) => {
+          window.__events.push({
+            type,
+            targetId: ev.target && ev.target.id,
+            detail: ev.detail,
+          });
+        });
+      }
+      window.__perElEvents = { 'slider-change': [], 'num-throttle': [] };
+      for (const id of ['slider-change', 'num-throttle']) {
+        const el = document.getElementById(id);
+        for (const type of ['vsil-write-queued', 'vsil-write-result']) {
+          el.addEventListener(type, (ev) => {
+            window.__perElEvents[id].push({ type, ok: ev.detail.ok, seq: ev.detail.seq });
+          });
+        }
+      }
+    </script>
+  </body>
+</html>`;
+
+test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> + <vsil-session>)', () => {
+  test.beforeAll(() => {
+    test.skip(test.info().project.name !== 'static', 'only once');
+  });
+
+  test('U1: real mouse/keyboard interactions pin across A->B run switch and same-run_id instance switch, sync multi-element status with single initiator event, and survive DOM move & <vsil-session> swap', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => {
+      if (m.type() === 'error') errors.push(m.text());
+    });
+
+    const serverA = new MockGuiServer({
+      instance: 'inst-a',
+      initialRun: { runId: '1', paused: false, simMs: 100 },
+      routes: { '/': { contentType: 'text/html; charset=utf-8', body: U1_U2_HTML } },
+    });
+    const serverB = new MockGuiServer({
+      instance: 'inst-z',
+      initialRun: { runId: '99', paused: false, simMs: 500 },
+      initialValues: {
+        Engine: {
+          'engine.throttle': 77,
+          'engine.speed': 2000,
+          'engine.rpm_cmd': 3300,
+          'engine.mode': 2,
+          'engine.enable': true,
+          'engine.horn': false,
+          'ecu.connected': true,
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': true,
+        },
+      },
+    });
+    await serverA.start();
+    await serverB.start();
+
+    try {
+      await page.goto(serverA.urlFor('/'));
+      await expect(page.locator('#status')).toHaveAttribute('data-link', 'online');
+      await expect(page.locator('#slider-change input')).toHaveValue('20');
+      await expect(page.locator('#num-rpm input')).toHaveValue('1000');
+
+      // 1. <vsil-slider commit-on="change">: real mouse drag start on Run 1 -> switch to Run 2 mid-drag -> out-of-bounds release sends 0 writes to Run 2!
+      const scInput = page.locator('#slider-change input');
+      const scBox = (await scInput.boundingBox())!;
+      const scY = scBox.y + scBox.height / 2;
+      await page.mouse.move(scBox.x + scBox.width * 0.2, scY);
+      await page.mouse.down();
+      await page.mouse.move(scBox.x + scBox.width * 0.75, scY);
+      serverA.switchTarget({
+        runId: '2',
+        instance: 'inst-a',
+        values: { Engine: { 'engine.throttle': 15 } },
+      });
+      // Release outside slider bounding box -> must NOT send Run 1's value to Run 2!
+      await page.mouse.move(scBox.x + scBox.width + 60, scY + 60);
+      await page.mouse.up();
+      await expect(scInput).toHaveValue('15');
+      expect(serverA.recordedWrites).toHaveLength(0);
+
+      // 2. Legitimate single drag on Run 2 -> commits ONCE (vs continuous input coalescing), syncs data-write-status on BOTH slider & sibling number, emits events ONLY from initiator!
+      await page.mouse.move(scBox.x + scBox.width * 0.15, scY);
+      await page.mouse.down();
+      await page.mouse.move(scBox.x + scBox.width * 0.6, scY);
+      await page.mouse.up();
+      await serverA.waitForRecordedWrite(1);
+      expect(serverA.recordedWrites).toHaveLength(1);
+      await expect(page.locator('#slider-change')).toHaveAttribute('data-write-status', 'applied');
+      await expect(page.locator('#num-throttle')).toHaveAttribute('data-write-status', 'applied');
+
+      const dedup = await page.evaluate(() => ({
+        box: (window as unknown as { __events: { type: string; targetId: string }[] }).__events,
+        perEl: (
+          window as unknown as {
+            __perElEvents: Record<string, { type: string }[]>;
+          }
+        ).__perElEvents,
+      }));
+      expect(dedup.box.map((e) => `${e.type}:${e.targetId}`)).toEqual([
+        'vsil-write-queued:slider-change',
+        'vsil-write-result:slider-change',
+      ]);
+      expect(dedup.perEl['slider-change']!.map((e) => e.type)).toEqual([
+        'vsil-write-queued',
+        'vsil-write-result',
+      ]);
+      expect(dedup.perEl['num-throttle']).toEqual([]);
+
+      // 3. <vsil-number>: real typing mid-edit -> switch to same run_id='2' DIFFERENT instance 'inst-b' -> Enter sends 0 writes & restores inst-b value; fresh edit succeeds!
+      const rpmInput = page.locator('#num-rpm input');
+      await rpmInput.click();
+      await rpmInput.fill('4500');
+      serverA.switchTarget({
+        runId: '2',
+        instance: 'inst-b',
+        values: { Engine: { 'engine.rpm_cmd': 1800 } },
+      });
+      await expect(rpmInput).toHaveValue('1800');
+      await rpmInput.press('Enter');
+      expect(serverA.recordedWrites).toHaveLength(1); // still only the slider write!
+
+      await rpmInput.fill('2400');
+      await rpmInput.press('Enter');
+      const rpmWrite = await serverA.waitForRecordedWrite(2);
+      expect(rpmWrite.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2400 } });
+      expect(rpmWrite.instance).toBe('inst-b');
+      await expect(page.locator('#num-rpm')).toHaveAttribute('data-write-status', 'applied');
+
+      // 4. <vsil-switch>, <vsil-write>, <vsil-bus-gates>: real mouse press on inst-b -> switch to Run 3 before mouseup -> 0 writes; then legitimate Space/click on Run 3 succeeds!
+      const swBtn = page.locator('#sw-enable button');
+      const swBox = (await swBtn.boundingBox())!;
+      await page.mouse.move(swBox.x + swBox.width / 2, swBox.y + swBox.height / 2);
+      await page.mouse.down();
+      serverA.switchTarget({
+        runId: '3',
+        instance: 'inst-b',
+        values: { Engine: { 'engine.enable': false, 'engine.rpm_cmd': 3100 } },
+      });
+      // Wait deterministically for the browser to observe Run 3 before releasing mouse.
+      await expect(rpmInput).toHaveValue('3100');
+      await page.mouse.up();
+      expect(serverA.recordedWrites).toHaveLength(2); // 0 writes from stale switch press!
+
+      // Keyboard Space activation on <vsil-switch> on Run 3 succeeds cleanly.
+      await swBtn.focus();
+      await page.keyboard.press('Space');
+      const swWrite = await serverA.waitForRecordedWrite(3);
+      expect(swWrite.body.writes).toEqual({ Engine: { 'engine.enable': true } });
+      await expect(page.locator('#sw-enable')).toHaveAttribute('data-on', 'true');
+      // <vsil-write quiet="already"> is now disabled with hidden accessible note.
+      await expect(page.locator('#wr-enable button')).toHaveAttribute('aria-disabled', 'true');
+      await expect(page.locator('#wr-enable .vsil-note')).toBeHidden();
+
+      // <vsil-bus-gates>: press mouse.down -> switch to Run 4 before mouse.up -> 0 writes; fresh click on Run 4 succeeds.
+      const rxCutBtn = page.locator('#bus-gates button[data-mode="rx-cut"]');
+      const bgBox = (await rxCutBtn.boundingBox())!;
+      await page.mouse.move(bgBox.x + bgBox.width / 2, bgBox.y + bgBox.height / 2);
+      await page.mouse.down();
+      serverA.switchTarget({
+        runId: '4',
+        instance: 'inst-b',
+        values: { Engine: { 'engine.rpm_cmd': 3200 } },
+      });
+      await expect(rpmInput).toHaveValue('3200');
+      await page.mouse.up();
+      expect(serverA.recordedWrites).toHaveLength(3);
+
+      await rxCutBtn.click();
+      const bgWrite = await serverA.waitForRecordedWrite(4);
+      expect(bgWrite.body.writes).toEqual({
+        Engine: {
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': false,
+        },
+      });
+      await expect(page.locator('#bus-gates li.vsil-bus-row')).toHaveAttribute(
+        'data-mode',
+        'rx-cut',
+      );
+
+      // 5. <vsil-select> real selection + DOM move/reinsert into #relocate-target continues working without closing parent session.
+      await page.evaluate(() => {
+        const sel = document.getElementById('sel-mode')!;
+        document.getElementById('relocate-target')!.append(sel);
+      });
+      const selEl = page.locator('#relocate-target #sel-mode select');
+      await expect(selEl).toBeEnabled();
+      await selEl.selectOption('2');
+      const selWrite = await serverA.waitForRecordedWrite(5);
+      expect(selWrite.body.writes).toEqual({ Engine: { 'engine.mode': 2 } });
+
+      // 6. Parent <vsil-session> swap to serverB: serverA socket closes, children rebind to serverB's live values!
+      const serverBUrl = serverB.urlFor('/');
+      await page.evaluate((nextUrl) => {
+        const session = document.getElementById('session') as HTMLElement & { url: string };
+        session.url = nextUrl;
+      }, serverBUrl);
+      await serverA.waitForZeroSockets();
+      await expect(page.locator('#slider-change input')).toHaveValue('77');
+      await expect(page.locator('#num-rpm input')).toHaveValue('3300');
+      expect(errors).toEqual([]);
+    } finally {
+      await serverA.stop();
+      await serverB.stop();
+    }
+  });
+
+  test('U2: <vsil-momentary> real mouse+Space multi-source refcount, early release before ON ack, WS drop release_unconfirmed with 0 compensating OFF, and pagehide keepalive', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => {
+      if (m.type() === 'error') errors.push(m.text());
+    });
+
+    const server = new MockGuiServer({
+      instance: 'inst-m',
+      initialRun: { runId: '1', paused: false, simMs: 100 },
+      routes: { '/': { contentType: 'text/html; charset=utf-8', body: U1_U2_HTML } },
+    });
+    await server.start();
+
+    try {
+      await page.goto(server.urlFor('/'));
+      await expect(page.locator('#status')).toHaveAttribute('data-link', 'online');
+      const mom = page.locator('#mom-horn');
+      const btn = mom.locator('button');
+      await expect(btn).toHaveAttribute('aria-disabled', 'false');
+
+      // 1. Real mouse press + Space key multi-source refcount -> mouse.up sends 0 OFF -> Space keyup sends 1 OFF.
+      const box = (await btn.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      const on1 = await server.waitForRecordedWrite(1);
+      expect(on1.body.writes).toEqual({ Engine: { 'engine.horn': true } });
+      await expect(mom).toHaveAttribute('data-pressed', 'true');
+
+      await btn.focus();
+      await page.keyboard.down('Space');
+      await page.mouse.up();
+      // Space is still holding it -> must stay pressed and NOT send OFF yet.
+      await expect(mom).toHaveAttribute('data-pressed', 'true');
+      expect(server.recordedWrites).toHaveLength(1);
+
+      await page.keyboard.up('Space');
+      const off1 = await server.waitForRecordedWrite(2);
+      expect(off1.body.writes).toEqual({ Engine: { 'engine.horn': false } });
+      await expect(mom).toHaveAttribute('data-pressed', 'false');
+
+      // 2. Early release BEFORE ON HTTP ack -> sends single OFF after ON ack; re-press refused until OFF ack!
+      server.holdWrites = true;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      const heldOn = await server.waitForHeldWrite();
+      await page.mouse.up();
+      // Still waiting for ON ack -> no OFF sent yet.
+      expect(server.recordedWrites).toHaveLength(3);
+      heldOn.accept();
+      const heldOff = await server.waitForHeldWrite();
+      expect(heldOff.record.body.writes).toEqual({ Engine: { 'engine.horn': false } });
+      // Re-press while OFF is unacknowledged must be refused (0 extra writes).
+      await page.mouse.down();
+      await page.mouse.up();
+      expect(server.recordedWrites).toHaveLength(4);
+      server.holdWrites = false;
+      heldOff.accept();
+      // Wait for OFF ack to settle before next press.
+      await expect(mom).toHaveAttribute('data-pressed', 'false');
+      await expect(mom).not.toHaveAttribute('data-write-status', 'sending');
+      await expect(btn).toHaveAttribute('aria-disabled', 'false');
+
+      // 3. WS drop while pressed -> data-release-unconfirmed="true" + visible note; reconnect sends 0 compensating OFF and preserves unconfirmed!
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await server.waitForRecordedWrite(5);
+      await expect(mom).toHaveAttribute('data-pressed', 'true');
+      server.dropWebSockets();
+      await expect(mom).toHaveAttribute('data-release-unconfirmed', 'true');
+      await expect(mom.locator('.vsil-note')).toBeVisible();
+      await page.mouse.up();
+      // Wait for automatic reconnect to complete -> ZERO compensating OFF sent!
+      await expect(page.locator('#status')).toHaveAttribute('data-link', 'online');
+      expect(server.recordedWrites).toHaveLength(5);
+      await expect(mom).toHaveAttribute('data-release-unconfirmed', 'true');
+
+      // 4. Switch to Run 2 -> 0 OFF to Run 2; press on Run 2 then navigate away (pagehide) -> keepalive OFF observed on server!
+      server.switchTarget({ runId: '2', instance: 'inst-m' });
+      await expect(mom).not.toHaveAttribute('data-release-unconfirmed', 'true');
+      expect(server.recordedWrites).toHaveLength(5);
+
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      const onRun2 = await server.waitForRecordedWrite(6);
+      expect(onRun2.body.writes).toEqual({ Engine: { 'engine.horn': true } });
+      expect(onRun2.runId).toBe('2');
+
+      // Navigate away -> triggers real browser `pagehide` -> best-effort keepalive OFF hits server!
+      await page.goto('about:blank');
+      const keepaliveOff = await server.waitForRecordedWrite(7);
+      expect(keepaliveOff.body.writes).toEqual({ Engine: { 'engine.horn': false } });
+      expect(keepaliveOff.runId).toBe('2');
+      expect(errors).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
+});

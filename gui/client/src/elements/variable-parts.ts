@@ -1,7 +1,6 @@
 // The parts of one variable: show it, set it with a slider, number input, enum select, switch, or write button.
 import {
   ActionError,
-  DROPPED_MESSAGE,
   WATCH_PERIODS_MS,
   bindMomentary,
   createMomentary,
@@ -13,21 +12,43 @@ import {
   uiText,
   watch,
 } from '../index';
-import { toActionError } from './write-errors';
+import {
+  BIND_RANGE_INTERNAL_SYMBOL,
+  attachWriteInitiator,
+  failurePhaseOf,
+  readElementViewMeta,
+  toActionError,
+} from './write-errors';
 import type {
+  BindRangeOptions,
   Front,
   FrontVariable,
+  FrontWriteOptions,
   MomentaryControl,
-  QueuedWrite,
   Reason,
   RunState,
+  RunTarget,
   VariableRef,
   VariableView,
+  WriteOutcomePhase,
   WriteValue,
 } from '../index';
-import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
+import type {
+  SliderCommitMode,
+  VsilWriteEventMap,
+  WriteOutcome,
+  WriteQueuedInfo,
+} from './contracts';
 import { Part, h, isQuietReason, parseQuietAttr, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
+import {
+  bindPinnedWriteButton,
+  bindPinnedWriteSelect,
+  createStatusPinTracker,
+  sameRunTarget,
+  snapshotRunTarget,
+} from './target-pin';
+import type { StatusPinTracker } from './target-pin';
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
@@ -84,28 +105,21 @@ const RUN_BOUNDARY_STATES = new Set<RunState>(['none', 'starting', 'ended', 'cra
 const RUN_BOUNDARY_CONDITIONS = new Set(['unavailable', 'missing', 'waiting', 'ended']);
 const RUN_BOUNDARY_REASONS = new Set(['ended', 'not-ready', 'not-running']);
 
-type LocalWriteStatus = 'idle' | 'sending' | 'queued' | 'applied' | 'failed';
-
-/** Per-binding write lifecycle tracker following the latest initiated write (matching `VariableBinder.shown`). */
-interface WriteLifecycleTracker {
-  enqueueStarted: () => number;
-  enqueueQueued: (token: number) => void;
-  enqueueFailed: (token: number) => void;
-  appliedSucceeded: (token: number) => void;
-  appliedFailed: (token: number) => void;
-  dropped: () => void;
-  hasQueued: () => boolean;
-}
-
 /** Per-binding context passed from `VariablePart.draw()` to subclasses. */
 interface VariableDrawContext {
+  readonly client: Front;
   readonly variable: FrontVariable;
   readonly root: HTMLElement;
   readonly note: HTMLElement;
   readonly alive: () => boolean;
+  readonly periodMs: number | undefined;
   readonly fallbackRef: VariableRef;
-  readonly trackLifecycle: WriteLifecycleTracker;
+  readonly initiator: symbol;
+  readonly tracker: StatusPinTracker | null;
   readonly onRunBoundary: (listener: () => void) => void;
+  readonly initiateEnqueue: (value: WriteValue, pinnedTarget: RunTarget | null) => void;
+  readonly rejectInput: (message: string, value: WriteValue) => void;
+  readonly clearInvalidInput: () => void;
 }
 
 /** A part that shows or sets the variable of its `variable` attribute (`"ECU.variable"`). */
@@ -178,82 +192,168 @@ export abstract class VsilVariablePartElement extends Part {
     }
     const variable = client.variable(name);
     const note = h('small', { id: `vsil-note-${++noteIds}`, class: 'vsil-note' });
+    const fallbackRef = parseFallbackRef(name);
+    const initiator = Symbol(this.localName);
+    const tracker = this.writes ? createStatusPinTracker(client) : null;
+    if (tracker) this.own(tracker.stop);
+
     let lastView: VariableView | null = null;
-    let nextToken = 0;
-    let shownToken = 0;
-    let shownStatus: LocalWriteStatus = 'idle';
-    let queuedCount = 0;
+    let lastSeenTransitionSeq = readElementViewMeta(variable.get())?.transitionSeq ?? 0;
+    const handledCallIds = new Set<symbol>();
 
-    const syncWriteStatus = (): void => {
+    const dispatchWriteEvent = <K extends keyof VsilWriteEventMap>(
+      type: K,
+      detail: VsilWriteEventMap[K]['detail'],
+    ): void => {
+      if (!alive() || !this.isConnected) return;
+      this.dispatchEvent(new CustomEvent(type, { detail, bubbles: true, composed: true }));
+    };
+
+    const syncWriteStatus = (v: VariableView): void => {
       if (!this.writes || !alive()) return;
-      let status: string;
-      if (shownToken > 0) {
-        status = shownStatus;
-      } else {
-        const viewKind = lastView ? lastView.write_status.kind : 'idle';
-        if (viewKind !== 'idle') status = viewKind;
-        else if (lastView?.writing) status = 'sending';
-        else if (lastView?.problem) status = 'failed';
-        else status = 'idle';
-      }
-      setData(this, 'writeStatus', status);
+      setData(this, 'writeStatus', v.write_phase);
     };
 
-    const resetLocalStatus = (): void => {
-      shownToken = 0;
-      shownStatus = 'idle';
-      queuedCount = 0;
-      syncWriteStatus();
+    const emitCoordinatorTransitions = (v: VariableView): void => {
+      if (!this.writes) return;
+      const meta = readElementViewMeta(v);
+      if (!meta || meta.transitionSeq <= lastSeenTransitionSeq) return;
+      for (const t of meta.transitions) {
+        if (t.transitionSeq <= lastSeenTransitionSeq) continue;
+        lastSeenTransitionSeq = t.transitionSeq;
+        if (t.callId !== null) handledCallIds.add(t.callId);
+        if (t.initiator !== initiator) continue;
+        if (!alive() || !this.isConnected) return;
+        if (t.kind === 'queued') {
+          if (t.seq === null) continue;
+          const info: WriteQueuedInfo = {
+            run_id: t.run_id,
+            seq: t.seq,
+            peer: t.peer,
+            name: t.name,
+            value: t.value,
+          };
+          dispatchWriteEvent('vsil-write-queued', info);
+        } else if (t.kind === 'applied') {
+          if (t.seq === null) continue;
+          const detail: WriteOutcome = {
+            ok: true,
+            run_id: t.run_id,
+            seq: t.seq,
+            peer: t.peer,
+            name: t.name,
+            value: t.value,
+            applied_at_ms: t.at_ms,
+            late: t.late,
+          };
+          dispatchWriteEvent('vsil-write-result', detail);
+        } else {
+          const error =
+            t.error ??
+            new ActionError(
+              t.code ?? t.kind,
+              t.message ?? t.kind,
+              t.kind === 'unknown' ? 'unknown' : 'refused',
+              [],
+              undefined,
+              t.operation,
+            );
+          const detail: WriteOutcome = {
+            ok: false,
+            peer: t.peer,
+            name: t.name,
+            value: t.value,
+            error,
+            phase: t.kind,
+            ...(t.seq !== null ? { seq: t.seq } : {}),
+          };
+          dispatchWriteEvent('vsil-write-result', detail);
+        }
+      }
     };
+
     const boundaryListeners: (() => void)[] = [];
     const notifyBoundary = (): void => {
       for (const listener of boundaryListeners) listener();
     };
 
+    const initiateEnqueue = (value: WriteValue, pinnedTarget: RunTarget | null): void => {
+      if (!alive()) return;
+      const callId = Symbol('write-call');
+      const opts: FrontWriteOptions = pinnedTarget !== null ? { target: pinnedTarget } : {};
+      attachWriteInitiator(opts, initiator, callId);
+      void variable.enqueue(value, opts).then(
+        () => {
+          handledCallIds.delete(callId);
+        },
+        (error: unknown) => {
+          const alreadyHandled = handledCallIds.delete(callId);
+          if (alreadyHandled || !alive() || !this.isConnected) return;
+          const actionErr = toActionError(error);
+          if (
+            actionErr.code === 'closed' ||
+            actionErr.code === 'session-changed' ||
+            actionErr.code === 'not-running'
+          ) {
+            return;
+          }
+          if (!sameRunTarget(pinnedTarget, snapshotRunTarget(client))) return;
+          const phase = failurePhaseOf(actionErr);
+          const detail: WriteOutcome = {
+            ok: false,
+            peer: fallbackRef.peer,
+            name: fallbackRef.name,
+            value,
+            error: actionErr,
+            phase,
+            ...(actionErr.operation ? { seq: actionErr.operation.seq } : {}),
+          };
+          dispatchWriteEvent('vsil-write-result', detail);
+        },
+      );
+    };
+
+    const rejectInput = (message: string, value: WriteValue): void => {
+      if (!alive()) return;
+      const meta = readElementViewMeta(variable.get());
+      if (meta?.reject) {
+        meta.reject(message, initiator, value);
+        return;
+      }
+      setData(this, 'writeStatus', 'not-applied');
+      const detail: WriteOutcome = {
+        ok: false,
+        peer: fallbackRef.peer,
+        name: fallbackRef.name,
+        value,
+        error: new ActionError('invalid-argument', message, 'refused'),
+        phase: 'not-applied',
+      };
+      dispatchWriteEvent('vsil-write-result', detail);
+    };
+
+    const clearInvalidInput = (): void => {
+      readElementViewMeta(variable.get())?.clearInvalid?.();
+    };
+
     const show = this.build({
+      client,
       variable,
       root,
       note,
       alive,
-      fallbackRef: parseFallbackRef(name),
+      periodMs,
+      fallbackRef,
+      initiator,
+      tracker,
       onRunBoundary: (listener) => boundaryListeners.push(listener),
-      trackLifecycle: {
-        enqueueStarted: () => {
-          const token = ++nextToken;
-          shownToken = token;
-          shownStatus = 'sending';
-          syncWriteStatus();
-          return token;
-        },
-        enqueueQueued: (token: number) => {
-          queuedCount++;
-          if (token === shownToken) shownStatus = 'queued';
-          syncWriteStatus();
-        },
-        enqueueFailed: (token: number) => {
-          if (token === shownToken) shownStatus = 'failed';
-          syncWriteStatus();
-        },
-        appliedSucceeded: (token: number) => {
-          queuedCount = Math.max(0, queuedCount - 1);
-          if (token === shownToken) shownStatus = 'applied';
-          syncWriteStatus();
-        },
-        appliedFailed: (token: number) => {
-          queuedCount = Math.max(0, queuedCount - 1);
-          if (token === shownToken) shownStatus = 'failed';
-          syncWriteStatus();
-        },
-        dropped: () => {
-          shownToken = ++nextToken;
-          shownStatus = 'failed';
-          syncWriteStatus();
-        },
-        hasQueued: () => queuedCount > 0,
-      },
+      initiateEnqueue,
+      rejectInput,
+      clearInvalidInput,
     });
     root.append(' ', note);
     this.own(() => {
+      handledCallIds.clear();
       setData(this, 'stale', null);
       setData(this, 'condition', null);
       setData(this, 'canWrite', null);
@@ -297,28 +397,33 @@ export abstract class VsilVariablePartElement extends Part {
     if (this.writes && client.status) {
       let prevRun: RunState | null = null;
       let prevFile: string | null | undefined;
+      let prevTarget: RunTarget | null | undefined;
       this.own(
         watch(client.status, (s) => {
+          const nextTarget = s.target
+            ? { instance: s.target.instance, run_id: s.target.run_id }
+            : null;
           if (prevRun !== null) {
             const runChanged =
               s.run !== prevRun &&
               (RUN_BOUNDARY_STATES.has(s.run) || RUN_BOUNDARY_STATES.has(prevRun));
             const fileChanged = s.file !== prevFile;
-            if (runChanged || fileChanged) {
-              resetLocalStatus();
+            const targetChanged =
+              prevTarget !== undefined && !sameRunTarget(prevTarget, nextTarget);
+            if (runChanged || fileChanged || targetChanged) {
               notifyBoundary();
               if (lastView) show(lastView);
             }
           }
           prevRun = s.run;
           prevFile = s.file;
+          prevTarget = nextTarget;
         }),
       );
     }
     let prevConditionKind: string | null = null;
     let prevWhyCode: string | null = null;
     let prevCanWrite: boolean | null = null;
-    let prevHasProblem = false;
     const onView = (v: VariableView): void => {
       const condKind = v.condition.kind;
       const whyCode = v.why?.code ?? null;
@@ -334,31 +439,26 @@ export abstract class VsilVariablePartElement extends Part {
           v.can_write &&
           prevWhyCode !== null &&
           RUN_BOUNDARY_REASONS.has(prevWhyCode);
-        const problemClearedExternally =
-          prevHasProblem && v.problem === null && shownStatus === 'failed';
-        if (enteredBoundary || leftBoundary || reopenedFromEnded || problemClearedExternally) {
-          shownToken = 0;
-          shownStatus = 'idle';
-          if (enteredBoundary || leftBoundary || reopenedFromEnded) {
-            queuedCount = 0;
-            notifyBoundary();
-          }
+        if (enteredBoundary || leftBoundary || reopenedFromEnded) {
+          notifyBoundary();
         }
       }
       lastView = v;
       prevConditionKind = condKind;
       prevWhyCode = whyCode;
       prevCanWrite = v.can_write;
-      prevHasProblem = v.problem !== null;
       setData(this, 'stale', String(v.stale));
       setData(this, 'condition', v.condition.kind);
       setData(this, 'canWrite', String(v.can_write));
       setData(this, 'availability', v.availability);
       if (this.writes) {
         renderWriteNote(v);
-        syncWriteStatus();
+        syncWriteStatus(v);
       }
       show(v);
+      if (this.writes) {
+        emitCoordinatorTransitions(v);
+      }
     };
     const stop = variable.subscribe(onView, periodMs !== undefined ? { periodMs } : undefined);
     this.own(stop);
@@ -414,46 +514,6 @@ export abstract class VsilWritingVariablePartElement extends VsilVariablePartEle
     options?: boolean | EventListenerOptions,
   ): void {
     super.removeEventListener(type, listener, options);
-  }
-
-  /** Dispatches a bubbling, composed write lifecycle event only while this binding is still alive and connected. */
-  protected emitWriteEvent<K extends keyof VsilWriteEventMap>(
-    type: K,
-    detail: VsilWriteEventMap[K]['detail'],
-    alive: () => boolean,
-  ): void {
-    if (!alive() || !this.isConnected) return;
-    this.dispatchEvent(new CustomEvent(type, { detail, bubbles: true, composed: true }));
-  }
-
-  /** Awaits stage 3+4 (`queued.applied()`) and emits `vsil-write-result` without ever leaking unhandled rejections. */
-  protected async awaitApplied(
-    queued: QueuedWrite,
-    token: number,
-    ctx: Pick<VariableDrawContext, 'alive' | 'trackLifecycle'>,
-    onSettled?: () => void,
-  ): Promise<void> {
-    try {
-      const result = await queued.applied({ allowPausedWait: true });
-      if (!ctx.alive()) return;
-      ctx.trackLifecycle.appliedSucceeded(token);
-      onSettled?.();
-      const detail: WriteOutcome = { ok: true, ...result };
-      this.emitWriteEvent('vsil-write-result', detail, ctx.alive);
-    } catch (error: unknown) {
-      if (!ctx.alive()) return;
-      ctx.trackLifecycle.appliedFailed(token);
-      onSettled?.();
-      const detail: WriteOutcome = {
-        ok: false,
-        peer: queued.peer,
-        name: queued.name,
-        value: queued.value,
-        error: toActionError(error),
-        seq: queued.seq,
-      };
-      this.emitWriteEvent('vsil-write-result', detail, ctx.alive);
-    }
   }
 }
 
@@ -663,9 +723,17 @@ export class VsilMeterElement extends VsilVariablePartElement {
   }
 }
 
-/** `<vsil-slider variable="ECU.variable">`: a number in the variable's range; it is written when the knob is released. */
+/** `<vsil-slider variable="ECU.variable" [commit-on="change"|"input"]>`: a number in the variable's range delegated to `FrontVariable.bindRange()`. */
 export class VsilSliderElement extends VsilWritingVariablePartElement {
-  static override observedAttributes = ['variable', 'period-ms', 'step', 'min', 'max', 'quiet'];
+  static override observedAttributes = [
+    'variable',
+    'period-ms',
+    'step',
+    'min',
+    'max',
+    'commit-on',
+    'quiet',
+  ];
 
   get step(): string {
     return this.getAttribute('step') ?? '';
@@ -691,16 +759,28 @@ export class VsilSliderElement extends VsilWritingVariablePartElement {
     else this.setAttribute('max', String(value));
   }
 
+  get commitOn(): SliderCommitMode {
+    return this.getAttribute('commit-on') === 'input' ? 'input' : 'change';
+  }
+  set commitOn(value: SliderCommitMode | null) {
+    if (value === null || value === undefined || String(value) === '') {
+      this.removeAttribute('commit-on');
+    } else {
+      this.setAttribute('commit-on', value === 'input' ? 'input' : 'change');
+    }
+  }
+
   constructor() {
     super();
-    this.upgrade('step', 'min', 'max');
+    this.upgrade('step', 'min', 'max', 'commitOn');
   }
 
   protected build(ctx: VariableDrawContext) {
-    const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const { variable, root, note, alive, periodMs, initiator } = ctx;
     const attrMin = parseFiniteAttr(this.getAttribute('min'));
     const attrMax = parseFiniteAttr(this.getAttribute('max'));
     const attrStep = parseStepAttr(this.getAttribute('step'));
+    const commitOn = this.commitOn;
     const effectiveRange = (v: VariableView) => {
       const min = attrMin ?? v.min;
       const max = attrMax ?? v.max;
@@ -711,137 +791,44 @@ export class VsilSliderElement extends VsilWritingVariablePartElement {
     // reaches it as its description (aria-describedby works on a hidden element), so neither goes into the name.
     const output = h('output', { 'aria-hidden': 'true' });
     note.setAttribute('aria-hidden', 'true');
-    let dragging = false;
-    // Single-slot coalescing (matching VariableBinder): while an enqueue() is in flight, newer slider commits overwrite
-    // `pending` so superseded intermediate values never reach the ECU and never emit `vsil-write-queued`.
-    let sending = false;
-    let pending: { value: number } | null = null;
-    const syncKnob = (v: VariableView): void => {
-      const busy = v.writing || sending || pending !== null || trackLifecycle.hasQueued();
-      // while a write is on its way the knob stays where it was put (the view still has the value that was read)
-      if (!dragging && !busy && typeof v.value === 'number') input.value = String(v.value);
-      // the output is hidden from a screen reader (it would become part of a label's name): the knob says the value itself
-      if (v.value === null || dragging || busy) input.removeAttribute('aria-valuetext');
-      else input.setAttribute('aria-valuetext', output.textContent ?? '');
-    };
-
-    const send = (value: number): void => {
-      if (!alive()) return;
-      sending = true;
-      const token = trackLifecycle.enqueueStarted();
-      void (async () => {
-        let queued: QueuedWrite;
-        try {
-          queued = await variable.enqueue(value);
-        } catch (error: unknown) {
-          sending = false;
-          pending = null;
-          if (!alive()) return;
-          trackLifecycle.enqueueFailed(token);
-          syncKnob(variable.get());
-          this.emitWriteEvent(
-            'vsil-write-result',
-            {
-              ok: false,
-              peer: fallbackRef.peer,
-              name: fallbackRef.name,
-              value,
-              error: toActionError(error),
-            },
-            alive,
-          );
-          return;
-        }
-        if (!alive()) {
-          sending = false;
-          pending = null;
-          return;
-        }
-        trackLifecycle.enqueueQueued(token);
-        const info: WriteQueuedInfo = {
-          run_id: queued.run_id,
-          seq: queued.seq,
-          peer: queued.peer,
-          name: queued.name,
-          value: queued.value,
-        };
-        // Keep `sending` true while dispatching `vsil-write-queued` so re-entrant changes coalesce into `pending`.
-        this.emitWriteEvent('vsil-write-queued', info, alive);
-        if (!alive()) {
-          sending = false;
-          pending = null;
-          return;
-        }
-        // Start waiting for stage 3+4 independently so the coalesced next value can enqueue immediately.
-        void this.awaitApplied(queued, token, ctx, () => syncKnob(variable.get()));
-        sending = false;
-        const next = pending;
-        pending = null;
-        if (next !== null) {
-          const current = variable.get();
-          const { ranged: currentRanged } = effectiveRange(current);
-          if (!input.disabled && current.can_write && currentRanged) {
-            send(next.value);
-          } else {
-            trackLifecycle.dropped();
-            syncKnob(current);
-            const why = current.why;
-            this.emitWriteEvent(
-              'vsil-write-result',
-              {
-                ok: false,
-                peer: fallbackRef.peer,
-                name: fallbackRef.name,
-                value: next.value,
-                error: new ActionError(
-                  why?.code ?? 'dropped',
-                  why?.message ?? DROPPED_MESSAGE,
-                  'refused',
-                ),
-              },
-              alive,
-            );
-          }
-        } else {
-          syncKnob(variable.get());
-        }
-      })();
-    };
-
-    input.addEventListener('input', () => {
-      dragging = true;
-      input.removeAttribute('aria-valuetext'); // while the knob moves it says its own position, not the value read
-    });
-    input.addEventListener('change', () => {
-      dragging = false;
-      if (!alive() || input.disabled || !variable.get().can_write) return;
-      const nextValue = Number(input.value);
-      if (!Number.isFinite(nextValue)) return;
-      if (sending) {
-        pending = { value: nextValue };
-        return;
-      }
-      send(nextValue);
-    });
-    // A knob let go of where it was picked up gives no `change`: it follows the variable again.
-    for (const name of ['pointerup', 'pointercancel', 'keyup', 'blur'])
-      input.addEventListener(name, () => (dragging = false));
     root.append(input, ' ', output);
-    return (v: VariableView) => {
-      const { min, max, ranged } = effectiveRange(v);
-      input.disabled = !v.can_write || !ranged;
-      if (!v.can_write) dragging = false; // a knob that cannot be released must not stay held
-      if (ranged) {
-        input.min = String(min);
-        input.max = String(max);
-        input.step = attrStep ?? (v.step === null ? 'any' : String(v.step));
-      } else if (v.can_write && !v.problem) {
+
+    let knobLocked = false;
+    const syncDisplay = (v: VariableView, locked: boolean, ranged: boolean): void => {
+      knobLocked = locked;
+      if (!ranged && v.can_write && !v.problem) {
         note.textContent = 'this variable has no range to set';
         note.hidden = this.isReasonSuppressed('no-range', false);
         setData(this, 'reason', 'no-range');
       }
       output.textContent = v.value === null ? '-' : `${v.text}${v.unit ? ` ${v.unit}` : ''}`;
-      syncKnob(v);
+      if (v.value === null || locked || v.writing) input.removeAttribute('aria-valuetext');
+      else input.setAttribute('aria-valuetext', output.textContent ?? '');
+    };
+
+    const bindOpts: BindRangeOptions = {
+      commitOn,
+      ...(periodMs !== undefined ? { periodMs } : {}),
+    };
+    Object.defineProperty(bindOpts, BIND_RANGE_INTERNAL_SYMBOL, {
+      value: {
+        initiator,
+        alive,
+        attrMin,
+        attrMax,
+        attrStep,
+        requireRange: true,
+        onSync: syncDisplay,
+      },
+      enumerable: false,
+      configurable: true,
+      writable: false,
+    });
+    this.own(variable.bindRange(input, bindOpts));
+
+    return (v: VariableView) => {
+      const { ranged } = effectiveRange(v);
+      syncDisplay(v, knobLocked, ranged);
     };
   }
 }
@@ -858,9 +845,9 @@ const target = (text: string | null): number | boolean | string => {
   return text;
 };
 
-/** `<vsil-write variable="ECU.variable" value="false" label="Cut">`: writes one value when pressed (not when it already is that value). */
+/** `<vsil-write variable="ECU.variable" value="false" label="Cut" [quiet="..."]>`: writes one value when pressed (not when it already is that value). */
 export class VsilWriteElement extends VsilWritingVariablePartElement {
-  static override observedAttributes = ['variable', 'period-ms', 'value', 'label'];
+  static override observedAttributes = ['variable', 'period-ms', 'value', 'label', 'quiet'];
 
   get value(): string | number | boolean | null {
     const raw = this.getAttribute('value');
@@ -884,50 +871,24 @@ export class VsilWriteElement extends VsilWritingVariablePartElement {
   }
 
   protected build(ctx: VariableDrawContext) {
-    const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const { client, root, note, alive, tracker, initiateEnqueue } = ctx;
     const value = target(this.getAttribute('value'));
     const button = h(
       'button',
       { type: 'button', 'aria-describedby': note.id },
       this.text('label', `${this.getAttribute('variable')} = ${String(value)}`),
     );
-    button.addEventListener('click', () => {
-      if (button.getAttribute('aria-disabled') === 'true' || !alive()) return;
-      const token = trackLifecycle.enqueueStarted();
-      void (async () => {
-        let queued: QueuedWrite;
-        try {
-          queued = await variable.enqueue(value);
-        } catch (error: unknown) {
-          if (!alive()) return;
-          trackLifecycle.enqueueFailed(token);
-          this.emitWriteEvent(
-            'vsil-write-result',
-            {
-              ok: false,
-              peer: fallbackRef.peer,
-              name: fallbackRef.name,
-              value,
-              error: toActionError(error),
-            },
-            alive,
-          );
-          return;
-        }
-        if (!alive()) return;
-        trackLifecycle.enqueueQueued(token);
-        const info: WriteQueuedInfo = {
-          run_id: queued.run_id,
-          seq: queued.seq,
-          peer: queued.peer,
-          name: queued.name,
-          value: queued.value,
-        };
-        this.emitWriteEvent('vsil-write-queued', info, alive);
-        if (!alive()) return;
-        await this.awaitApplied(queued, token, ctx);
-      })();
-    });
+    this.own(
+      bindPinnedWriteButton({
+        client,
+        button,
+        tracker: tracker!,
+        alive,
+        onInvoke: (pinnedTarget) => {
+          initiateEnqueue(value, pinnedTarget);
+        },
+      }),
+    );
     root.append(button);
     return (v: VariableView) => {
       const already = v.can_write && v.value === value;
@@ -991,7 +952,17 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
   }
 
   protected build(ctx: VariableDrawContext) {
-    const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const {
+      client,
+      variable,
+      root,
+      note,
+      alive,
+      tracker,
+      initiateEnqueue,
+      rejectInput,
+      clearInvalidInput,
+    } = ctx;
     const attrMin = parseFiniteAttr(this.getAttribute('min'));
     const attrMax = parseFiniteAttr(this.getAttribute('max'));
     const attrStep = parseStepAttr(this.getAttribute('step'));
@@ -1009,13 +980,100 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     root.append(form);
     this.own(onUiTextChange(() => (submit.textContent = submitLabel())));
 
+    type NumberEditPin =
+      | undefined
+      | { readonly kind: 'invalidated' }
+      | { readonly kind: 'pinned'; readonly target: RunTarget | null; readonly linkGen: number };
+
     let editing = false;
-    let sending = false;
     let composing = false;
     let validationError: string | null = null;
-    ctx.onRunBoundary(() => {
+    let editPin: NumberEditPin = undefined;
+    let submitPointerId: number | null = null;
+    const submitHeldKeys = new Set<string>();
+    let blurExpireTimer: ReturnType<typeof setTimeout> | undefined;
+    const win = submit.ownerDocument.defaultView;
+
+    const clearBlurExpire = (): void => {
+      clearTimeout(blurExpireTimer);
+      blurExpireTimer = undefined;
+    };
+
+    const schedulePinExpire = (): void => {
+      clearBlurExpire();
+      blurExpireTimer = setTimeout(() => {
+        blurExpireTimer = undefined;
+        if (submitPointerId !== null || submitHeldKeys.size > 0) return;
+        if (
+          document.activeElement !== input &&
+          document.activeElement !== submit &&
+          (!editing || editPin?.kind === 'invalidated')
+        ) {
+          editPin = undefined;
+        }
+      }, 0);
+    };
+
+    const restoreInputValue = (v: VariableView): void => {
+      const shown = v.display_value;
+      input.value = typeof shown === 'number' && Number.isFinite(shown) ? String(shown) : '';
+    };
+
+    const invalidateActiveEdit = (): void => {
+      clearBlurExpire();
+      const hadEdit = editing || editPin !== undefined;
       editing = false;
+      composing = false;
       validationError = null;
+      if (hadEdit) {
+        editPin = { kind: 'invalidated' };
+        restoreInputValue(variable.get());
+        if (submitPointerId === null && submitHeldKeys.size === 0) {
+          schedulePinExpire();
+        }
+      }
+    };
+
+    const pinTracker = tracker!;
+    this.own(
+      pinTracker.onChange(() => {
+        if (editPin?.kind !== 'pinned') return;
+        if (
+          !sameRunTarget(editPin.target, snapshotRunTarget(client)) ||
+          pinTracker.linkGen() !== editPin.linkGen
+        ) {
+          invalidateActiveEdit();
+        }
+      }),
+    );
+    ctx.onRunBoundary(() => {
+      invalidateActiveEdit();
+    });
+
+    const onSubmitPointerUp = (ev: PointerEvent): void => {
+      const pid =
+        typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
+      if (submitPointerId === null || pid !== submitPointerId) return;
+      submitPointerId = null;
+      if (submitHeldKeys.size === 0) schedulePinExpire();
+    };
+    const onSubmitPointerCancel = (ev: PointerEvent): void => {
+      const pid =
+        typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
+      if (submitPointerId === null || pid !== submitPointerId) return;
+      submitPointerId = null;
+      if (editPin !== undefined) editPin = { kind: 'invalidated' };
+      if (submitHeldKeys.size === 0) schedulePinExpire();
+    };
+    win?.addEventListener('pointerup', onSubmitPointerUp);
+    win?.addEventListener('pointercancel', onSubmitPointerCancel);
+    this.own(() => {
+      clearBlurExpire();
+      editPin = undefined;
+      submitPointerId = null;
+      submitHeldKeys.clear();
+      win?.removeEventListener('pointerup', onSubmitPointerUp);
+      win?.removeEventListener('pointercancel', onSubmitPointerCancel);
     });
 
     const syncNote = (v: VariableView): void => {
@@ -1038,15 +1096,75 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     };
 
     const syncControls = (v: VariableView): void => {
+      const sending = v.write_phase === 'sending';
       const disabled = !v.can_write || sending;
       input.disabled = disabled;
       submit.disabled = disabled;
-      const busy = v.writing || sending || trackLifecycle.hasQueued();
-      if (!editing && !busy) {
-        input.value = typeof v.value === 'number' ? String(v.value) : '';
+      if (!editing) {
+        restoreInputValue(v);
       }
     };
 
+    const captureEditPin = (): void => {
+      clearBlurExpire();
+      editPin = {
+        kind: 'pinned',
+        target: snapshotRunTarget(client),
+        linkGen: pinTracker.linkGen(),
+      };
+    };
+
+    input.addEventListener('focus', () => {
+      clearBlurExpire();
+      if (editPin === undefined) {
+        captureEditPin();
+      }
+    });
+    input.addEventListener('blur', (event) => {
+      if (event.relatedTarget === submit) return;
+      schedulePinExpire();
+    });
+    submit.addEventListener('pointerdown', (ev) => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      if (submitPointerId !== null) return;
+      submitPointerId =
+        typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
+      clearBlurExpire();
+      if (editPin === undefined) {
+        editPin = submit.disabled
+          ? { kind: 'invalidated' }
+          : {
+              kind: 'pinned',
+              target: snapshotRunTarget(client),
+              linkGen: pinTracker.linkGen(),
+            };
+      }
+    });
+    submit.addEventListener('pointercancel', onSubmitPointerCancel);
+    submit.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      submitHeldKeys.add(ev.key);
+      if (ev.repeat) return;
+      clearBlurExpire();
+      if (editPin === undefined) {
+        editPin = submit.disabled
+          ? { kind: 'invalidated' }
+          : {
+              kind: 'pinned',
+              target: snapshotRunTarget(client),
+              linkGen: pinTracker.linkGen(),
+            };
+      }
+    });
+    submit.addEventListener('keyup', (ev) => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      if (!submitHeldKeys.delete(ev.key)) return;
+      if (submitPointerId === null && submitHeldKeys.size === 0) schedulePinExpire();
+    });
+    submit.addEventListener('blur', () => {
+      submitHeldKeys.clear();
+      if (submitPointerId === null) schedulePinExpire();
+    });
     input.addEventListener('compositionstart', () => (composing = true));
     input.addEventListener('compositionend', () => (composing = false));
     input.addEventListener('keydown', (event) => {
@@ -1056,23 +1174,56 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       }
       if (event.key === 'Escape') {
         editing = false;
+        editPin = undefined;
         validationError = null;
+        clearInvalidInput();
         const current = variable.get();
-        input.value = typeof current.value === 'number' ? String(current.value) : '';
+        restoreInputValue(current);
         syncNote(current);
       }
     });
     input.addEventListener('input', () => {
       editing = true;
       validationError = null;
+      clearInvalidInput();
+      if (editPin === undefined || editPin.kind === 'invalidated') {
+        captureEditPin();
+      }
       syncNote(variable.get());
     });
 
     form.addEventListener('submit', (event) => {
       event.preventDefault();
-      if (!alive() || composing || sending || input.disabled) return;
+      clearBlurExpire();
+      const pin = editPin;
+      editPin = undefined;
+      if (!alive() || composing || input.disabled) return;
       const current = variable.get();
-      if (!current.can_write) return;
+      if (!current.can_write || current.write_phase === 'sending') return;
+
+      if (pin?.kind === 'invalidated') {
+        editing = false;
+        validationError = null;
+        restoreInputValue(current);
+        syncNote(current);
+        return;
+      }
+      let submitTarget: RunTarget | null;
+      if (pin?.kind === 'pinned') {
+        if (
+          !sameRunTarget(pin.target, snapshotRunTarget(client)) ||
+          pinTracker.linkGen() !== pin.linkGen
+        ) {
+          editing = false;
+          validationError = null;
+          restoreInputValue(current);
+          syncNote(current);
+          return;
+        }
+        submitTarget = pin.target;
+      } else {
+        submitTarget = snapshotRunTarget(client);
+      }
 
       const effectiveMin = attrMin ?? current.min;
       const effectiveMax = attrMax ?? current.max;
@@ -1105,65 +1256,14 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         validationError = message;
         note.textContent = message;
         note.hidden = false;
-        trackLifecycle.dropped();
-        this.emitWriteEvent(
-          'vsil-write-result',
-          {
-            ok: false,
-            peer: fallbackRef.peer,
-            name: fallbackRef.name,
-            value: Number.isFinite(parsedNum) ? parsedNum : normalized,
-            error: new ActionError('invalid-argument', message, 'refused'),
-          },
-          alive,
-        );
+        rejectInput(message, Number.isFinite(parsedNum) ? parsedNum : normalized);
         return;
       }
 
       const parsed = result.value;
-
       editing = false;
       validationError = null;
-      sending = true;
-      syncControls(current);
-      const token = trackLifecycle.enqueueStarted();
-      void (async () => {
-        let queued: QueuedWrite;
-        try {
-          queued = await variable.enqueue(parsed);
-        } catch (error: unknown) {
-          sending = false;
-          if (!alive()) return;
-          trackLifecycle.enqueueFailed(token);
-          syncControls(variable.get());
-          this.emitWriteEvent(
-            'vsil-write-result',
-            {
-              ok: false,
-              peer: fallbackRef.peer,
-              name: fallbackRef.name,
-              value: parsed,
-              error: toActionError(error),
-            },
-            alive,
-          );
-          return;
-        }
-        sending = false;
-        if (!alive()) return;
-        trackLifecycle.enqueueQueued(token);
-        syncControls(variable.get());
-        const info: WriteQueuedInfo = {
-          run_id: queued.run_id,
-          seq: queued.seq,
-          peer: queued.peer,
-          name: queued.name,
-          value: queued.value,
-        };
-        this.emitWriteEvent('vsil-write-queued', info, alive);
-        if (!alive()) return;
-        await this.awaitApplied(queued, token, ctx, () => syncControls(variable.get()));
-      })();
+      initiateEnqueue(parsed, submitTarget);
     });
 
     return (v: VariableView) => {
@@ -1177,7 +1277,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         attrStep ?? (v.step !== null ? String(v.step) : v.info?.type === 'integer' ? '1' : 'any');
       unit.textContent = v.unit;
       unit.hidden = !v.unit;
-      if (!v.can_write || v.problem) validationError = null;
+      if (!v.can_write || (v.problem && v.write_status.kind !== 'invalid')) validationError = null;
       syncNote(v);
       syncControls(v);
     };
@@ -1189,66 +1289,42 @@ export class VsilSelectElement extends VsilWritingVariablePartElement {
   static override observedAttributes = ['variable', 'period-ms', 'quiet'];
 
   protected build(ctx: VariableDrawContext) {
-    const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const { client, variable, root, note, alive, tracker, initiateEnqueue } = ctx;
     const select = h('select', { 'aria-describedby': note.id });
     root.append(select);
 
     let lastKey: string | null = null;
     let hasEnum = false;
-    let sendingCount = 0;
 
     const syncSelection = (v: VariableView): void => {
       if (!hasEnum) return;
-      const busy = v.writing || sendingCount > 0 || trackLifecycle.hasQueued();
-      if (!busy) select.value = typeof v.value === 'number' ? String(v.value) : '';
+      const shown = v.display_value;
+      select.value = typeof shown === 'number' ? String(shown) : '';
     };
 
-    select.addEventListener('change', () => {
-      if (!alive() || select.disabled || !hasEnum) return;
-      const current = variable.get();
-      if (!current.can_write || select.value === '') return;
-      const nextValue = Number(select.value);
-      if (!Number.isFinite(nextValue)) return;
-
-      sendingCount++;
-      const token = trackLifecycle.enqueueStarted();
-      void (async () => {
-        let queued: QueuedWrite;
-        try {
-          queued = await variable.enqueue(nextValue);
-        } catch (error: unknown) {
-          sendingCount = Math.max(0, sendingCount - 1);
-          if (!alive()) return;
-          trackLifecycle.enqueueFailed(token);
-          syncSelection(variable.get());
-          this.emitWriteEvent(
-            'vsil-write-result',
-            {
-              ok: false,
-              peer: fallbackRef.peer,
-              name: fallbackRef.name,
-              value: nextValue,
-              error: toActionError(error),
-            },
-            alive,
-          );
-          return;
-        }
-        sendingCount = Math.max(0, sendingCount - 1);
-        if (!alive()) return;
-        trackLifecycle.enqueueQueued(token);
-        const info: WriteQueuedInfo = {
-          run_id: queued.run_id,
-          seq: queued.seq,
-          peer: queued.peer,
-          name: queued.name,
-          value: queued.value,
-        };
-        this.emitWriteEvent('vsil-write-queued', info, alive);
-        if (!alive()) return;
-        await this.awaitApplied(queued, token, ctx, () => syncSelection(variable.get()));
-      })();
-    });
+    this.own(
+      bindPinnedWriteSelect({
+        client,
+        select,
+        tracker: tracker!,
+        alive,
+        onRestore: () => syncSelection(variable.get()),
+        onSelect: (pinnedTarget) => {
+          if (!alive() || select.disabled || !hasEnum) return;
+          const current = variable.get();
+          if (!current.can_write || select.value === '') {
+            syncSelection(current);
+            return;
+          }
+          const nextValue = Number(select.value);
+          if (!Number.isFinite(nextValue)) {
+            syncSelection(current);
+            return;
+          }
+          initiateEnqueue(nextValue, pinnedTarget);
+        },
+      }),
+    );
 
     this.own(
       onUiTextChange(() => {
@@ -1314,7 +1390,7 @@ export class VsilSwitchElement extends VsilWritingVariablePartElement {
   }
 
   protected build(ctx: VariableDrawContext) {
-    const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const { client, variable, root, note, alive, tracker, initiateEnqueue } = ctx;
     const button = h('button', {
       type: 'button',
       role: 'switch',
@@ -1324,76 +1400,43 @@ export class VsilSwitchElement extends VsilWritingVariablePartElement {
     root.append(button);
     this.own(() => setData(this, 'on', null));
 
-    let sending = false;
-
     const canToggle = (v: VariableView): boolean =>
       v.can_write &&
       (typeof v.value === 'boolean' ||
         (v.value === null && (v.info === null || v.info.type === 'bool')));
 
+    const isBusy = (v: VariableView): boolean =>
+      v.writing || v.write_phase === 'sending' || v.write_phase === 'queued';
+
     const syncButton = (v: VariableView): void => {
-      const isBool = typeof v.value === 'boolean';
-      setData(this, 'on', isBool ? String(v.value) : null);
+      const shown = typeof v.display_value === 'boolean' ? v.display_value : v.value;
+      const isBool = typeof shown === 'boolean';
+      setData(this, 'on', isBool ? String(shown) : null);
       button.textContent =
-        v.value === true
+        shown === true
           ? (this.getAttribute('on') ?? uiText('on'))
-          : v.value === false
+          : shown === false
             ? (this.getAttribute('off') ?? uiText('off'))
             : '-';
-      button.setAttribute('aria-checked', String(v.value === true));
-      button.setAttribute(
-        'aria-disabled',
-        String(!canToggle(v) || v.writing || sending || trackLifecycle.hasQueued()),
-      );
+      button.setAttribute('aria-checked', String(shown === true));
+      button.setAttribute('aria-disabled', String(!canToggle(v) || isBusy(v)));
     };
     this.own(onUiTextChange(() => syncButton(variable.get())));
 
-    button.addEventListener('click', () => {
-      if (button.getAttribute('aria-disabled') === 'true' || !alive()) return;
-      const current = variable.get();
-      if (!canToggle(current)) return;
-      const nextValue = !(current.value === true);
-      sending = true;
-      syncButton(current);
-      const token = trackLifecycle.enqueueStarted();
-      void (async () => {
-        let queued: QueuedWrite;
-        try {
-          queued = await variable.enqueue(nextValue);
-        } catch (error: unknown) {
-          sending = false;
-          if (!alive()) return;
-          trackLifecycle.enqueueFailed(token);
-          syncButton(variable.get());
-          this.emitWriteEvent(
-            'vsil-write-result',
-            {
-              ok: false,
-              peer: fallbackRef.peer,
-              name: fallbackRef.name,
-              value: nextValue,
-              error: toActionError(error),
-            },
-            alive,
-          );
-          return;
-        }
-        sending = false;
-        if (!alive()) return;
-        trackLifecycle.enqueueQueued(token);
-        syncButton(variable.get());
-        const info: WriteQueuedInfo = {
-          run_id: queued.run_id,
-          seq: queued.seq,
-          peer: queued.peer,
-          name: queued.name,
-          value: queued.value,
-        };
-        this.emitWriteEvent('vsil-write-queued', info, alive);
-        if (!alive()) return;
-        await this.awaitApplied(queued, token, ctx, () => syncButton(variable.get()));
-      })();
-    });
+    this.own(
+      bindPinnedWriteButton({
+        client,
+        button,
+        tracker: tracker!,
+        alive,
+        onInvoke: (pinnedTarget) => {
+          const current = variable.get();
+          if (!canToggle(current) || isBusy(current)) return;
+          const nextValue = !(current.value === true);
+          initiateEnqueue(nextValue, pinnedTarget);
+        },
+      }),
+    );
 
     return syncButton;
   }
@@ -1500,7 +1543,7 @@ export class VsilMomentaryElement extends Part {
     return matcher !== null && matcher(code);
   }
 
-  protected draw(client: Front, root: HTMLElement): void {
+  protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
     const name = this.getAttribute('variable');
     if (!name) {
       throw new Error(
@@ -1547,6 +1590,7 @@ export class VsilMomentaryElement extends Part {
     let control: MomentaryControl | null = null;
     let unbind: (() => void) | null = null;
     let stopState: (() => void) | null = null;
+    let lastErrorOutcome: 'refused' | 'unknown' | null = null;
 
     const onKeyDownPreventScroll = (event: KeyboardEvent) => {
       if (
@@ -1565,15 +1609,27 @@ export class VsilMomentaryElement extends Part {
     button.addEventListener('blur', onButtonBlur);
 
     const renderState = () => {
-      if (!control) return;
+      if (!alive() || !control) return;
       const s = control.state.get();
+      if (s.problem === null && !s.release_unconfirmed) {
+        lastErrorOutcome = null;
+      }
       button.setAttribute('aria-pressed', String(s.pressed));
       button.setAttribute('aria-disabled', String(!s.enabled));
       setData(this, 'pressed', String(s.pressed));
       setData(this, 'canWrite', String(s.enabled));
       setData(this, 'reason', !s.enabled && s.reason ? s.reason.code : null);
       setData(this, 'releaseUnconfirmed', s.release_unconfirmed ? 'true' : null);
-      setData(this, 'writeStatus', s.writing ? 'sending' : s.problem !== null ? 'failed' : 'idle');
+      const writeStatus: WriteOutcomePhase = s.release_unconfirmed
+        ? 'unknown'
+        : s.writing
+          ? 'sending'
+          : s.problem !== null
+            ? lastErrorOutcome === 'unknown'
+              ? 'unknown'
+              : 'not-applied'
+            : s.view.write_phase;
+      setData(this, 'writeStatus', writeStatus);
       let text = '';
       if (s.release_unconfirmed) {
         const unconfirmedText = reasonText({
@@ -1603,12 +1659,19 @@ export class VsilMomentaryElement extends Part {
       control?.close();
       currentOn = onVal;
       currentOff = offVal;
-      control = createMomentary(client, name, {
+      lastErrorOutcome = null;
+      const mounted = createMomentary(client, name, {
         on: onVal,
         off: offVal,
         allowWhilePaused,
+        onError: (err) => {
+          if (!alive() || control !== mounted) return;
+          lastErrorOutcome = err.outcome;
+          renderState();
+        },
         ...(periodMs !== undefined ? { periodMs } : {}),
       });
+      control = mounted;
       unbind = bindMomentary(control, button, {
         activeClass: 'active',
         syncDisabled: false,
@@ -1620,7 +1683,8 @@ export class VsilMomentaryElement extends Part {
       });
       stopState = control.state.subscribe((s) => {
         const varType = s.view.info?.type;
-        if (!s.pressed && !s.writing && varType !== undefined) {
+        // U2: never remount and destroy `release_unconfirmed` when variable metadata arrives or updates.
+        if (!s.pressed && !s.writing && !s.release_unconfirmed && varType !== undefined) {
           const nextOn = coerceMomentaryValue(onAttr, true, varType);
           const nextOff = coerceMomentaryValue(offAttr, false, varType);
           if (!Object.is(nextOn, currentOn) || !Object.is(nextOff, currentOff)) {

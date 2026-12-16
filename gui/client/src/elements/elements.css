@@ -168,7 +168,7 @@ vsil-status[data-problem] .vsil-problem,
   border-color: light-dark(#cf222e, #f85149);
 }
 
-/* Write lifecycle status */
+/* Write lifecycle status (6-phase WriteOutcomePhase + momentary release-unconfirmed) */
 [data-write-status='sending'],
 [data-write-status='queued'] {
   opacity: 0.78;
@@ -179,9 +179,25 @@ vsil-status[data-problem] .vsil-problem,
   outline-offset: 2px;
 }
 
-[data-write-status='failed'] {
+[data-write-status='not-applied'] {
   outline: 1px solid light-dark(#cf222e, #f85149);
   outline-offset: 2px;
+}
+
+[data-write-status='unknown'],
+[data-release-unconfirmed='true'] {
+  outline: 1px dashed light-dark(#9a6700, #d29922);
+  outline-offset: 2px;
+}
+
+[data-release-unconfirmed='true'] .vsil-note:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid light-dark(#9a6700, #d29922);
+  border-radius: 0.3rem;
+  background: light-dark(#fff8c5, #3d2e00);
+  color: light-dark(#6c4500, #f0c05a);
 }
 
 /* Outside / bridge and bus-gate lists */
@@ -247,8 +263,20 @@ vsil-outside li[data-role='bridge'] .vsil-role {
   }
 
   [data-write-status='applied'],
-  [data-write-status='failed'] {
+  [data-write-status='not-applied'] {
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+
+  [data-write-status='unknown'],
+  [data-release-unconfirmed='true'] {
+    outline: 2px dashed Highlight;
+    outline-offset: 2px;
+  }
+
+  [data-release-unconfirmed='true'] .vsil-note:not([hidden]) {
+    border: 2px dashed CanvasText;
+    background: Canvas;
+    color: CanvasText;
   }
 }

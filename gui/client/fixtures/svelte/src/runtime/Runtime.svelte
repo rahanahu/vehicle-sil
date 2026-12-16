@@ -113,6 +113,9 @@
     onvsil-write-queued={onQueuedFor('bg')}
     onvsil-write-result={onResultFor('bg')}
   ></vsil-bus-gates>
+  <vsil-meter id="mtr" client={front} variable="E.e.speed" min={0} max={200}></vsil-meter>
+  <vsil-config-select id="cfg" client={front}></vsil-config-select>
+  <vsil-momentary id="mom" client={front} variable="E.e.horn" label="Horn"></vsil-momentary>
   <vehicle-sil-timeline
     id="tl"
     style="display: block; width: 700px"

@@ -567,6 +567,7 @@ async function runChromiumSmokePage(browser, { name, bundlePath }) {
         {
           source: 'w-fail',
           ok: false,
+          phase: 'not-applied',
           peer: 'E',
           name: 'e.fault',
           value: true,
@@ -838,6 +839,22 @@ async function runChromiumSmokePage(browser, { name, bundlePath }) {
       'vehicle-sil-timeline setAttribute("compact", "false") disables compact and removes attribute',
     );
 
+    // Verify PR 5a/5b additions (<vsil-meter>, <vsil-config-select>, <vsil-momentary>) mounted cleanly.
+    const extraElements = await page.evaluate(() => ({
+      meterOutput: document.querySelector('#mtr output')?.textContent ?? null,
+      meterValue: document.querySelector('#mtr meter')?.getAttribute('value') ?? null,
+      cfgOptions: document.querySelectorAll('#cfg select option').length,
+      momButton: document.querySelector('#mom button')?.textContent ?? null,
+    }));
+    assertEq(extraElements.meterOutput, '42 km/h', 'vsil-meter renders value and unit');
+    assertEq(extraElements.meterValue, '42', 'vsil-meter reflects value on <meter>');
+    if (extraElements.cfgOptions < 2) {
+      throw new ConsumerFailure(
+        `[runtime:${name}] vsil-config-select expected >=2 options, got ${extraElements.cfgOptions}`,
+      );
+    }
+    assertEq(extraElements.momButton, 'Horn', 'vsil-momentary renders label');
+
     if (pageErrors.length > 0) {
       throw new ConsumerFailure(
         `[runtime:${name}] uncaught page errors:\n${pageErrors.join('\n')}`,
@@ -910,6 +927,23 @@ async function main() {
           'tarball installation did not populate node_modules/@vehicle-sil/gui-client',
         );
       }
+      // Verify non-DOM root entry (@vehicle-sil/gui-client) imports cleanly in bare Node with zero DOM globals.
+      runCmd(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import * as pkg from '@vehicle-sil/gui-client';
+if (typeof globalThis.window !== 'undefined' || typeof globalThis.document !== 'undefined' || typeof globalThis.HTMLElement !== 'undefined') {
+  throw new Error('DOM globals unexpectedly defined in bare Node');
+}
+if (typeof pkg.createFront !== 'function' || typeof pkg.connect !== 'function') {
+  throw new Error('root entry missing createFront/connect');
+}`,
+        ],
+        vanillaStage,
+        'bare Node DOM-free root entry check',
+      );
       const installMs = performance.now() - tInstall;
 
       // 2. Angular stage (ngc + strictTemplates: true): isolated stage with only Angular core packages + real .tgz.

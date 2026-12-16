@@ -100,6 +100,7 @@ import {
 import type {
   IntentPatch,
   IntentStore,
+  SliderCommitMode,
   VsilBusGatesElement,
   VsilCaseSelectElement,
   VsilConfigSelectElement,
@@ -113,8 +114,10 @@ import type {
   VsilSelectElement,
   VsilSessionElement,
   VsilSessionEventMap,
+  VsilSliderElement,
   VsilSwitchElement,
   VsilVariantSelectElement,
+  WriteFailure,
 } from '@vehicle-sil/gui-client/elements';
 setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
 setUiText({ start: 'Run', 'no-configs': '(none)' });
@@ -183,10 +186,25 @@ mom.off = 0;
 mom.allowWhilePaused = true;
 mom.label = 'Horn';
 mom.quiet = 'paused';
+const slider: VsilSliderElement = document.createElement('vsil-slider');
+slider.variable = 'Engine.e.throttle';
+slider.min = 0;
+slider.max = 100;
+slider.step = 5;
+const commitMode: SliderCommitMode = 'input';
+slider.commitOn = commitMode;
+slider.addEventListener('vsil-write-result', (ev) => {
+  if (!ev.detail.ok) {
+    const fail: WriteFailure = ev.detail;
+    const phase: 'not-applied' | 'unknown' = fail.phase;
+    void phase;
+  }
+});
 const write = document.createElement('vsil-write');
 write.variable = 'Engine.e.connected';
 write.value = false;
 write.periodMs = 100;
+write.quiet = 'read-only';
 const busGates: VsilBusGatesElement = document.createElement('vsil-bus-gates');
 busGates.peer = 'Engine';
 busGates.network = 'CAN1';
@@ -221,6 +239,7 @@ void [
   sel,
   sw,
   mom,
+  slider,
 ];
 document.body.append(write);
 `;

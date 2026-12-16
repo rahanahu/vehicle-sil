@@ -70,6 +70,7 @@ import {
   validateWriteLatestOptions,
 } from './front-variable';
 import { bindRangeControl } from './front-range';
+import { preserveWriteInitiator } from './variable-binding-types';
 import { createVariableGroup } from './watch-variables';
 import { sameOptionalRunTarget, type RunTarget } from './session';
 import { type CloseWaitHook, TIMER_MAX_MS, waitUntil } from './front-wait';
@@ -761,7 +762,10 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
             const explicitTarget = copyWriteTarget(validated);
             const target = explicitTarget ?? snapshotWriteTarget();
             if (target === null) return;
-            base.writeLatest(value, { ...validated, target });
+            base.writeLatest(
+              value,
+              preserveWriteInitiator(latestOptions, { ...validated, target }),
+            );
           },
           enqueue: (value, writeOptions) => enqueueWithSync(value, writeOptions),
           write: (value, writeOptions) => {

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>画面 A — ECU 操作パネル（Web Components 版）</title>
+    <link rel="stylesheet" href="/vsil/vehicle-sil-elements.css" />
+  </head>
+  <body>
+    <!--
+      `<vsil-session>`:
+        - `url` 省略時は配信元 GUI サーバーに自動接続（`#token=` も自動取得）
+        - 子孫の全 `<vsil-*>` 要素に単一 `Front` と隔離された `IntentStore` を供給
+        - 要素削除時は microtask 保護付きで自動 `front.close()`
+    -->
+    <vsil-session id="ecu-operator-session">
+      <main class="operator-panel">
+        <header class="panel-header">
+          <h1>Engine / Dashboard 操作パネル</h1>
+          <!-- 接続状態・Run 状態・仮想時間・異常アラート表示 -->
+          <vsil-status></vsil-status>
+          <!-- 設定ファイル選択による Run 切替 + Start / Stop / Force Stop + Pause / Resume / Step / Speed -->
+          <div class="toolbar">
+            <label>
+              構成ファイル
+              <vsil-config-select></vsil-config-select>
+            </label>
+            <vsil-run-controls start-paused record-can></vsil-run-controls>
+            <vsil-time-controls speeds="0.5 1 5 max" step-ms="10"></vsil-time-controls>
+          </div>
+        </header>
+
+        <section class="control-section" aria-labelledby="throttle-heading">
+          <h2 id="throttle-heading">スロットル入力（連続合流書込み・書込み状態表示）</h2>
+          <!--
+            `commit-on="input"`:
+              ドラッグ中も VariableBinder 単一コーディネータの `writeLatest` で単一スロット合流し、
+              `display_value` でノブ巻き戻りを防止。`pointerdown` 時の `RunTarget` 捕捉で Run 切替時の誤書込みを防止。
+              `data-write-status` に 6 区分 ('idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown') を出力。
+          -->
+          <label>
+            Engine Throttle
+            <vsil-slider
+              variable="Engine.engine.throttle"
+              min="0"
+              max="100"
+              step="5"
+              commit-on="input"
+            ></vsil-slider>
+          </label>
+        </section>
+
+        <section class="telemetry-section" aria-labelledby="telemetry-heading">
+          <h2 id="telemetry-heading">複数 ECU リアルタイム観測（ECU 切断時は data-stale と理由を自動表示）</h2>
+          <label>
+            Engine Speed (Engine ECU / 10 ms)
+            <vsil-meter variable="Engine.engine.speed" min="0" max="4000"></vsil-meter>
+          </label>
+          <label>
+            Dashboard Speed (Dashboard ECU / 5 ms)
+            <vsil-meter variable="Dashboard.dashboard.engine_speed" min="0" max="4000"></vsil-meter>
+          </label>
+        </section>
+      </main>
+    </vsil-session>
+
+    <script type="module" src="./screen-a-wc.js"></script>
+  </body>
+</html>

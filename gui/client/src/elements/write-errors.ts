@@ -2,7 +2,77 @@
 // Kept inside `src/elements/` so custom elements import runtime values solely from `../index`
 // (externalized as `./index.js` by `build-elements.mjs`) without leaking internals in `src/index.ts`.
 import { ActionError, WriteError } from '../index';
-import type { OperationPeer, OperationView } from '../index';
+import type {
+  OperationPeer,
+  OperationView,
+  VariableView,
+  WriteOutcomePhase,
+  WriteValue,
+} from '../index';
+
+/** Well-known symbol keys shared with `VariableBinder` / `front-range` across bundle boundaries. */
+export const WRITE_INITIATOR_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-initiator');
+export const WRITE_VIEW_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-view-meta');
+export const BIND_RANGE_INTERNAL_SYMBOL = Symbol.for('vehicle-sil.gui-client.bind-range-internal');
+
+/** Coordinator-authored write transition read from non-enumerable `VariableView` metadata. */
+export interface ElementWriteTransition {
+  readonly transitionSeq: number;
+  readonly kind: 'queued' | 'applied' | 'not-applied' | 'unknown';
+  readonly initiator: symbol | null;
+  readonly callId: symbol | null;
+  readonly run_id: string;
+  readonly seq: number | null;
+  readonly peer: string;
+  readonly name: string;
+  readonly value: WriteValue;
+  readonly at_ms: number | null;
+  readonly late: boolean;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly operation: OperationView | null;
+  readonly error: ActionError | null;
+}
+
+/** Non-enumerable coordinator metadata attached to `VariableView` by `front-variable.ts`. */
+export interface ElementViewWriteMeta {
+  readonly run_id: string | null;
+  readonly transitionSeq: number;
+  readonly transitions: readonly ElementWriteTransition[];
+  readonly reject?: (message: string, initiator?: symbol | null, value?: WriteValue) => void;
+  readonly clearInvalid?: () => void;
+}
+
+/** Reads non-enumerable coordinator write metadata from a `VariableView`, or `null` if absent. */
+export function readElementViewMeta(
+  view: VariableView | null | undefined,
+): ElementViewWriteMeta | null {
+  if (!view || typeof view !== 'object') return null;
+  const raw = (view as unknown as Record<symbol, unknown>)[WRITE_VIEW_META_SYMBOL];
+  return typeof raw === 'object' && raw !== null ? (raw as ElementViewWriteMeta) : null;
+}
+
+/** Attaches non-enumerable initiator attribution to a write options object without adding enumerable keys. */
+export function attachWriteInitiator<T extends object>(
+  options: T,
+  element: symbol,
+  callId?: symbol,
+): T {
+  Object.defineProperty(options, WRITE_INITIATOR_SYMBOL, {
+    value: callId ? { element, callId } : element,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  return options;
+}
+
+/** Maps a write failure `ActionError` to the 2-way `WriteFailure.phase` (`'not-applied' | 'unknown'`). */
+export function failurePhaseOf(
+  error: ActionError,
+): Extract<WriteOutcomePhase, 'not-applied' | 'unknown'> {
+  return error.outcome === 'unknown' ? 'unknown' : 'not-applied';
+}
 
 const DEFINITIVELY_ZERO_APPLIED_PEER_STATES: ReadonlySet<string> = new Set([
   'late',

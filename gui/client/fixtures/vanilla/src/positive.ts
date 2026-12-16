@@ -36,14 +36,18 @@ import type {
 import '@vehicle-sil/gui-client/elements';
 import { pageIntent, setUiText } from '@vehicle-sil/gui-client/elements';
 import type {
+  SliderCommitMode,
   VsilBusGatesElement,
   VsilCaseSelectElement,
+  VsilConfigSelectElement,
   VsilElementContracts,
+  VsilMeterElement,
   VsilMomentaryElement,
   VsilNumberElement,
   VsilRunControlsElement,
   VsilScenarioSelectElement,
   VsilSelectElement,
+  VsilSessionElement,
   VsilSliderElement,
   VsilSwitchElement,
   VsilTimeControlsElement,
@@ -167,6 +171,25 @@ export function checkVanilla(front: Front): void {
   pageIntent.reset({ scenario: 'scenarios/a.yaml' });
   pageIntent.reset();
 
+  const session: VsilSessionElement = document.createElement('vsil-session');
+  session.url = 'http://127.0.0.1:8080/';
+  session.token = 'tok';
+  session.watchPeriodMs = 50;
+  session.addEventListener('vsil-status', (e) => {
+    const link: FrontStatus['link'] = e.detail.link;
+    void link;
+  });
+  const sessionFront: Front | null = session.front;
+  void sessionFront;
+
+  const configSelect: VsilConfigSelectElement = document.createElement('vsil-config-select');
+  configSelect.client = front;
+  configSelect.value = 'simulation.yaml';
+  configSelect.addEventListener('vsil-config-change', (e) => {
+    const file: string | null = e.detail.file;
+    void file;
+  });
+
   const status = document.createElement('vsil-status');
   status.client = front;
 
@@ -202,6 +225,18 @@ export function checkVanilla(front: Front): void {
   val.off = 'off';
   val.noUnit = true;
 
+  const meter: VsilMeterElement = document.createElement('vsil-meter');
+  meter.client = front;
+  meter.variable = 'Dash.d.speed';
+  meter.periodMs = 20;
+  meter.min = 0;
+  meter.max = 4000;
+  meter.low = 500;
+  meter.high = 3500;
+  meter.optimum = 2000;
+  meter.noUnit = false;
+  meter.quiet = 'stale-peer';
+
   const slider: VsilSliderElement = document.createElement('vsil-slider');
   slider.client = front;
   slider.variable = 'Engine.e.throttle';
@@ -209,6 +244,9 @@ export function checkVanilla(front: Front): void {
   slider.step = 5;
   slider.min = 0;
   slider.max = 100;
+  const mode: SliderCommitMode = 'input';
+  slider.commitOn = mode;
+  slider.commitOn = 'change';
   slider.addEventListener('vsil-write-queued', (e) => {
     const info: WriteQueuedInfo = e.detail;
     const seq: number = info.seq;
@@ -221,7 +259,8 @@ export function checkVanilla(front: Front): void {
       void at;
     } else {
       const code: string = outcome.error.code;
-      void code;
+      const phase: 'not-applied' | 'unknown' = outcome.phase;
+      void [code, phase];
     }
   });
 
@@ -303,6 +342,7 @@ export function checkVanilla(front: Front): void {
   write.value = 'eco';
   write.value = null;
   write.label = 'Cut';
+  write.quiet = 'already';
   write.addEventListener('vsil-write-queued', (e) => {
     const runId: string = e.detail.run_id;
     void runId;
@@ -393,22 +433,39 @@ export function checkVanilla(front: Front): void {
   });
 
   const _tags: (keyof VsilElementContracts)[] = [
-    'vsil-bus-gates',
-    'vsil-case-select',
-    'vsil-momentary',
+    'vsil-session',
+    'vsil-config-select',
+    'vsil-status',
+    'vsil-run-controls',
+    'vsil-time-controls',
+    'vsil-value',
+    'vsil-meter',
+    'vsil-slider',
     'vsil-number',
     'vsil-select',
     'vsil-switch',
+    'vsil-momentary',
+    'vsil-write',
+    'vsil-scenario-select',
     'vsil-variant-select',
+    'vsil-case-select',
+    'vsil-scenario-result',
+    'vsil-timeline',
+    'vsil-connect',
+    'vsil-outside',
+    'vsil-bus-gates',
   ];
   const _tlTag: keyof VehicleSilTimelineContract = 'vehicle-sil-timeline';
   void [
     _tags,
     _tlTag,
+    session,
+    configSelect,
     status,
     run,
     time,
     val,
+    meter,
     slider,
     num,
     enumSelect,

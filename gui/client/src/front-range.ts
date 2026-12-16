@@ -10,7 +10,25 @@ import {
 } from './front-types';
 import { sameOptionalRunTarget, type RunTarget } from './session';
 import { rethrowLater, type ErrorSink } from './values';
+import { BIND_RANGE_INTERNAL_SYMBOL, WRITE_INITIATOR_SYMBOL } from './variable-binding-types';
+import { hasRange } from './variable-state';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN, isAbortSignalLike } from './variables';
+
+interface BindRangeInternalOptions {
+  readonly initiator?: symbol | null | undefined;
+  readonly alive?: (() => boolean) | undefined;
+  readonly attrMin?: number | null | undefined;
+  readonly attrMax?: number | null | undefined;
+  readonly attrStep?: string | null | undefined;
+  readonly requireRange?: boolean | undefined;
+  readonly onSync?: ((view: VariableView, locked: boolean, ranged: boolean) => void) | undefined;
+}
+
+function readBindRangeInternal(options: unknown): BindRangeInternalOptions | null {
+  if (typeof options !== 'object' || options === null) return null;
+  const raw = (options as Record<symbol, unknown>)[BIND_RANGE_INTERNAL_SYMBOL];
+  return typeof raw === 'object' && raw !== null ? (raw as BindRangeInternalOptions) : null;
+}
 
 const BIND_RANGE_OPTION_FIELDS = new Set(['signal', 'periodMs', 'commitOn', 'onInput']);
 
@@ -100,6 +118,7 @@ export function bindRangeControl(
     );
   }
   const options = validateBindRangeOptions(rawOptions);
+  const internal = readBindRangeInternal(rawOptions);
   const signal = options.signal;
   if (signal?.aborted) {
     return () => undefined;
@@ -139,20 +158,79 @@ export function bindRangeControl(
     heldSliderKeys.size > 0 ||
     pendingCommitTarget !== undefined;
 
+  const effectiveRangeOf = (
+    view: VariableView,
+  ): { min: number | null; max: number | null; ranged: boolean } => {
+    const min =
+      internal?.attrMin !== undefined && internal.attrMin !== null ? internal.attrMin : view.min;
+    const max =
+      internal?.attrMax !== undefined && internal.attrMax !== null ? internal.attrMax : view.max;
+    return { min, max, ranged: hasRange({ min, max }) };
+  };
+
+  const writeLatestWithTarget = (val: number, target: RunTarget): void => {
+    if (internal?.alive && !internal.alive()) return;
+    const writeOpts: { target: RunTarget } = { target };
+    if (internal?.initiator) {
+      Object.defineProperty(writeOpts, WRITE_INITIATOR_SYMBOL, {
+        value: internal.initiator,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+    }
+    variable.writeLatest(val, writeOpts);
+  };
+
+  const notifySync = (view: VariableView, ranged: boolean): void => {
+    if (!internal?.onSync || unbound) return;
+    try {
+      internal.onSync(view, isDomValueLocked(), ranged);
+    } catch (error) {
+      try {
+        onError(error);
+      } catch (sinkError) {
+        rethrowLater(sinkError);
+      }
+    }
+  };
+
   const syncDomFromView = (view: VariableView): void => {
     if (unbound) return;
-    input.disabled = !view.can_write;
+    const { min, max, ranged } = effectiveRangeOf(view);
+    input.disabled = !view.can_write || (internal?.requireRange === true && !ranged);
+    if (!view.can_write) {
+      knobLocked = false;
+      if (gestureTarget === undefined && activePointerId === null && heldSliderKeys.size === 0) {
+        clearPendingCommit();
+      }
+    }
     // Never overwrite input.min/max/step/value while a pointer/key gesture or pending trailing
     // `change` window is active: mutating min/max/step runs HTML <input type="range"> value
     // sanitization (§4.10.5.1.13) and clamps input.value mid-drag. Once unlocked, write
     // min/max/step before value so values outside [0, 100] or fractional steps restore intact.
-    if (isDomValueLocked()) return;
-    input.min = view.min !== null ? String(view.min) : '';
-    input.max = view.max !== null ? String(view.max) : '';
-    input.step = view.step !== null ? String(view.step) : '';
-    if (typeof view.display_value === 'number' && Number.isFinite(view.display_value)) {
-      input.value = String(view.display_value);
+    if (!isDomValueLocked()) {
+      if (internal) {
+        if (ranged) {
+          input.min = String(min);
+          input.max = String(max);
+          input.step =
+            internal.attrStep !== undefined && internal.attrStep !== null
+              ? internal.attrStep
+              : view.step === null
+                ? 'any'
+                : String(view.step);
+        }
+      } else {
+        input.min = view.min !== null ? String(view.min) : '';
+        input.max = view.max !== null ? String(view.max) : '';
+        input.step = view.step !== null ? String(view.step) : '';
+      }
+      if (typeof view.display_value === 'number' && Number.isFinite(view.display_value)) {
+        input.value = String(view.display_value);
+      }
     }
+    notifySync(view, ranged);
   };
 
   const schedulePendingCommitExpiry = (): void => {
@@ -247,6 +325,9 @@ export function bindRangeControl(
     if (unbound) return;
     const val = input.valueAsNumber;
     if (!Number.isFinite(val)) return;
+    const view = variable.get();
+    const { ranged } = effectiveRangeOf(view);
+    if (internal?.requireRange && !ranged) return;
     const t = gestureTarget !== undefined ? gestureTarget : snapshotTarget();
     clearTimeout(pendingCommitTimer);
     pendingCommitTimer = undefined;
@@ -255,6 +336,7 @@ export function bindRangeControl(
     if (gestureTarget === undefined) {
       schedulePendingCommitExpiry();
     }
+    notifySync(view, ranged);
     if (t === null) return;
     if (onInputCb) {
       try {
@@ -269,7 +351,7 @@ export function bindRangeControl(
       if (unbound) return;
     }
     if (commitOn === 'input') {
-      variable.writeLatest(val, { target: t });
+      writeLatestWithTarget(val, t);
       lastInputSent = { target: t, value: val };
     }
   };
@@ -284,16 +366,27 @@ export function bindRangeControl(
       }
       return;
     }
-    if (pendingCommitTarget !== undefined && Object.is(val, pendingCommitValue)) {
+    const currentView = variable.get();
+    const { ranged } = effectiveRangeOf(currentView);
+    if (internal?.requireRange && !ranged) {
+      clearPendingCommit();
+      if (!unbound && !isDomValueLocked()) {
+        syncDomFromView(currentView);
+      }
+      return;
+    }
+    if (pendingCommitTarget !== undefined) {
       const t = pendingCommitTarget;
+      const samePendingValue = Object.is(val, pendingCommitValue);
       const alreadySent =
+        samePendingValue &&
         commitOn === 'input' &&
         lastInputSent !== null &&
         Object.is(lastInputSent.value, val) &&
         sameOptionalRunTarget(lastInputSent.target, t);
       clearPendingCommit();
       if (!alreadySent && t !== null) {
-        variable.writeLatest(val, { target: t });
+        writeLatestWithTarget(val, t);
       }
       if (!unbound && !isDomValueLocked()) {
         syncDomFromView(variable.get());
@@ -303,7 +396,7 @@ export function bindRangeControl(
     clearPendingCommit();
     const t = gestureTarget !== undefined ? gestureTarget : snapshotTarget();
     if (t !== null) {
-      variable.writeLatest(val, { target: t });
+      writeLatestWithTarget(val, t);
     }
     if (!unbound && !isDomValueLocked()) {
       syncDomFromView(variable.get());

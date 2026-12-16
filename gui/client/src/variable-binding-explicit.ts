@@ -22,6 +22,8 @@ import {
   ExplicitAdmission,
   SettledViewSnapshot,
   WriteOwner,
+  WriteTransitionRecord,
+  attachWriteStatusMeta,
   detachPendingLatestAbort,
   keyOf,
 } from './variable-binding-types';
@@ -37,6 +39,7 @@ export interface ExplicitAdmissionHost {
   pruneIfIdle(entry: Entry): void;
   changed(entry: Entry): void;
   scheduleKey(entry: Entry): void;
+  recordTransition(entry: Entry, record: Omit<WriteTransitionRecord, 'transitionSeq'>): number;
   restorePendingOwner(entry: Entry): void;
   restoreRolledBackView(snap: EntrySnapshot, settledBehind: SettledViewSnapshot | null): void;
   applySettledView(
@@ -157,6 +160,8 @@ export class ExplicitAdmissionCoordinator {
         checkGate: options.checkGate,
         toActionError: options.toActionError,
         silentView: options.silentView === true,
+        initiator: options.initiator ?? null,
+        callId: options.callId ?? null,
         resolve,
         reject,
         onAbort: null,
@@ -294,12 +299,42 @@ export class ExplicitAdmissionCoordinator {
         if (entry.pendingLatest !== null) {
           const clearedSeq = entry.pendingLatest.entrySeq;
           const clearedValue = entry.pendingLatest.value;
+          const clearedInitiator = entry.pendingLatest.initiator;
+          const clearedCallId = entry.pendingLatest.callId;
           detachPendingLatestAbort(entry.pendingLatest);
           entry.pendingLatest = null;
+          let tSeq = entry.transitionSeq;
+          if (!this.host.isDisposing() && error.code !== 'session-changed') {
+            tSeq = this.host.recordTransition(entry, {
+              kind: 'not-applied',
+              initiator: clearedInitiator,
+              callId: clearedCallId,
+              run_id: entry.session,
+              seq: null,
+              peer: entry.ref.peer,
+              name: entry.ref.name,
+              value: clearedValue,
+              at_ms: null,
+              late: false,
+              code: error.code,
+              message: DROPPED_MESSAGE,
+              operation: null,
+              error: new ActionError(error.code, DROPPED_MESSAGE, 'refused'),
+            });
+          }
           if (entry.sendingOwner === null) {
             entry.pending = null;
             entry.shownOwnerId = clearedSeq;
-            entry.status = { kind: 'dropped', message: DROPPED_MESSAGE, value: clearedValue };
+            entry.status = attachWriteStatusMeta(
+              { kind: 'dropped', message: DROPPED_MESSAGE, value: clearedValue },
+              {
+                transitionSeq: tSeq,
+                run_id: entry.session,
+                late: false,
+                operation: null,
+                initiator: clearedInitiator,
+              },
+            );
             entry.phase = 'not-applied';
             entry.invalidInfo = undefined;
             entry.problem = null;
@@ -409,6 +444,8 @@ export class ExplicitAdmissionCoordinator {
       runEpoch: admission.runEpoch,
       valuesByKey: admission.valuesByKey,
       silentView: admission.silentView,
+      initiator: admission.initiator,
+      callId: admission.callId,
     };
 
     const snapshots: EntrySnapshot[] = entries.map((entry) => ({
@@ -512,16 +549,44 @@ export class ExplicitAdmissionCoordinator {
         entry.ref.name,
         admission.wirePeerKeys,
       );
+      const runId = operation.run_id || entry.session;
+      const late = peerResult?.late ?? false;
       if (itemPhase === 'applied') {
+        const atMs = peerResult?.applied_at_ms ?? null;
+        const tSeq = this.host.recordTransition(entry, {
+          kind: 'applied',
+          initiator: admission.initiator,
+          callId: admission.callId,
+          run_id: runId,
+          seq: operation.seq,
+          peer: entry.ref.peer,
+          name: entry.ref.name,
+          value: val!,
+          at_ms: atMs,
+          late,
+          code: null,
+          message: null,
+          operation,
+          error: null,
+        });
         this.host.applySettledView(
           entry,
           owner.ownerId,
-          {
-            kind: 'applied',
-            at_ms: peerResult?.applied_at_ms ?? null,
-            seq: operation.seq,
-            value: val,
-          },
+          attachWriteStatusMeta(
+            {
+              kind: 'applied',
+              at_ms: atMs,
+              seq: operation.seq,
+              value: val,
+            },
+            {
+              transitionSeq: tSeq,
+              run_id: runId,
+              late,
+              operation,
+              initiator: admission.initiator,
+            },
+          ),
           'applied',
           true,
           null,
@@ -531,10 +596,37 @@ export class ExplicitAdmissionCoordinator {
       const code =
         peerResult && peerResult.state !== 'applied' ? peerResult.state : operation.state;
       const message = peerResult?.reason ?? 'write operation did not apply';
+      const errOutcome = itemPhase === 'unknown' ? 'unknown' : 'refused';
+      const actionErr = new ActionError(code, message, errOutcome, [], undefined, operation);
+      const tSeq = this.host.recordTransition(entry, {
+        kind: itemPhase,
+        initiator: admission.initiator,
+        callId: admission.callId,
+        run_id: runId,
+        seq: operation.seq,
+        peer: entry.ref.peer,
+        name: entry.ref.name,
+        value: val!,
+        at_ms: null,
+        late,
+        code,
+        message,
+        operation,
+        error: actionErr,
+      });
       this.host.applySettledView(
         entry,
         owner.ownerId,
-        { kind: 'failed', message, code, seq: operation.seq, value: val },
+        attachWriteStatusMeta(
+          { kind: 'failed', message, code, seq: operation.seq, value: val },
+          {
+            transitionSeq: tSeq,
+            run_id: runId,
+            late,
+            operation,
+            initiator: admission.initiator,
+          },
+        ),
         itemPhase,
         false,
         { code, message },
@@ -557,20 +649,57 @@ export class ExplicitAdmissionCoordinator {
             if (outcome.kind === 'failed' && outcome.operation !== null) {
               applyOperationToEntry(entry, outcome.operation);
             } else {
+              const phase = outcome.kind === 'refused' ? 'not-applied' : 'unknown';
               const problem = failure
                 ? { code: failure.code, message: failure.message }
                 : { code: outcome.code ?? outcome.kind, message: outcome.message };
+              const actionErr =
+                failure ??
+                new ActionError(
+                  problem.code,
+                  problem.message,
+                  phase === 'unknown' ? 'unknown' : 'refused',
+                  [],
+                  undefined,
+                  outcome.operation,
+                );
+              const runId = outcome.operation?.run_id || entry.session;
+              const tSeq = this.host.recordTransition(entry, {
+                kind: phase,
+                initiator: admission.initiator,
+                callId: admission.callId,
+                run_id: runId,
+                seq: outcome.operation?.seq ?? null,
+                peer: entry.ref.peer,
+                name: entry.ref.name,
+                value: val!,
+                at_ms: null,
+                late: false,
+                code: actionErr.code,
+                message: actionErr.message,
+                operation: outcome.operation,
+                error: actionErr,
+              });
               this.host.applySettledView(
                 entry,
                 owner.ownerId,
-                {
-                  kind: outcome.kind,
-                  message: outcome.message,
-                  code: outcome.code,
-                  seq: outcome.operation?.seq ?? null,
-                  value: val,
-                },
-                outcome.kind === 'refused' ? 'not-applied' : 'unknown',
+                attachWriteStatusMeta(
+                  {
+                    kind: outcome.kind,
+                    message: outcome.message,
+                    code: outcome.code,
+                    seq: outcome.operation?.seq ?? null,
+                    value: val,
+                  },
+                  {
+                    transitionSeq: tSeq,
+                    run_id: runId,
+                    late: false,
+                    operation: outcome.operation,
+                    initiator: admission.initiator,
+                  },
+                ),
+                phase,
                 false,
                 problem,
               );
@@ -596,10 +725,32 @@ export class ExplicitAdmissionCoordinator {
       queuedSynced = true;
       admission.state = 'done';
       let settledSynchronously = false;
+      const queuedRunId = queued.run_id || admission.session;
+      const queuedTransitionByEntry = new Map<Entry, number>();
       for (const entry of entries) {
         if (entry.sendingOwner === owner) entry.sendingOwner = null;
         if (!admission.silentView) {
-          entry.unsettledOwners.set(owner.ownerId, admission.valuesByKey.get(entry.key)!);
+          const val = admission.valuesByKey.get(entry.key)!;
+          entry.unsettledOwners.set(owner.ownerId, val);
+          if (this.host.entriesMap().get(entry.key) === entry) {
+            const tSeq = this.host.recordTransition(entry, {
+              kind: 'queued',
+              initiator: admission.initiator,
+              callId: admission.callId,
+              run_id: queuedRunId,
+              seq,
+              peer: entry.ref.peer,
+              name: entry.ref.name,
+              value: val,
+              at_ms: null,
+              late: false,
+              code: null,
+              message: null,
+              operation: null,
+              error: null,
+            });
+            queuedTransitionByEntry.set(entry, tSeq);
+          }
         }
       }
       if (!admission.silentView && typeof queued[ON_SETTLED] === 'function') {
@@ -611,16 +762,24 @@ export class ExplicitAdmissionCoordinator {
       if (!admission.silentView && !settledSynchronously) {
         const queuedNotify: Entry[] = [];
         for (const entry of entries) {
-          if (
-            this.host.entriesMap().get(entry.key) === entry &&
-            entry.shownOwnerId === owner.ownerId
-          ) {
-            entry.status = {
-              kind: 'queued',
-              seq,
-              value: admission.valuesByKey.get(entry.key)!,
-            };
-            entry.phase = 'queued';
+          if (this.host.entriesMap().get(entry.key) === entry) {
+            if (entry.shownOwnerId === owner.ownerId) {
+              entry.status = attachWriteStatusMeta(
+                {
+                  kind: 'queued',
+                  seq,
+                  value: admission.valuesByKey.get(entry.key)!,
+                },
+                {
+                  transitionSeq: queuedTransitionByEntry.get(entry) ?? entry.transitionSeq,
+                  run_id: queuedRunId,
+                  late: false,
+                  operation: null,
+                  initiator: admission.initiator,
+                },
+              );
+              entry.phase = 'queued';
+            }
             queuedNotify.push(entry);
           }
         }
@@ -672,34 +831,98 @@ export class ExplicitAdmissionCoordinator {
               ) {
                 applyOperationToEntry(entry, error.operation);
               } else if (error instanceof WriteError) {
+                const phase = error.kind === 'refused' ? 'not-applied' : 'unknown';
+                const errCode = failure ? failure.code : (error.code ?? error.kind);
+                const errMsg = failure ? failure.message : error.message;
+                const actionErr =
+                  failure ??
+                  new ActionError(
+                    errCode,
+                    errMsg,
+                    phase === 'unknown' ? 'unknown' : 'refused',
+                    [],
+                    undefined,
+                    error.operation,
+                  );
+                const runId = error.operation?.run_id || entry.session;
+                const tSeq = this.host.recordTransition(entry, {
+                  kind: phase,
+                  initiator: admission.initiator,
+                  callId: admission.callId,
+                  run_id: runId,
+                  seq: error.operation?.seq ?? null,
+                  peer: entry.ref.peer,
+                  name: entry.ref.name,
+                  value: val!,
+                  at_ms: null,
+                  late: false,
+                  code: actionErr.code,
+                  message: actionErr.message,
+                  operation: error.operation,
+                  error: actionErr,
+                });
                 if (this.host.canWriteFailureProblem(entry, owner.ownerId)) {
-                  entry.problem = failure
-                    ? { code: failure.code, message: failure.message }
-                    : { code: error.code ?? error.kind, message: error.message };
+                  entry.problem = { code: errCode, message: errMsg };
                 }
                 if (entry.shownOwnerId === owner.ownerId) {
-                  entry.status = {
-                    kind: error.kind,
-                    message: error.message,
-                    code: error.code,
-                    seq: error.operation?.seq ?? null,
-                    value: val,
-                  };
-                  entry.phase = error.kind === 'refused' ? 'not-applied' : 'unknown';
+                  entry.status = attachWriteStatusMeta(
+                    {
+                      kind: error.kind,
+                      message: error.message,
+                      code: error.code,
+                      seq: error.operation?.seq ?? null,
+                      value: val,
+                    },
+                    {
+                      transitionSeq: tSeq,
+                      run_id: runId,
+                      late: false,
+                      operation: error.operation,
+                      initiator: admission.initiator,
+                    },
+                  );
+                  entry.phase = phase;
                 }
               } else if (failure) {
+                const phase = failure.outcome === 'unknown' ? 'unknown' : 'not-applied';
+                const runId = failure.operation?.run_id || entry.session;
+                const tSeq = this.host.recordTransition(entry, {
+                  kind: phase,
+                  initiator: admission.initiator,
+                  callId: admission.callId,
+                  run_id: runId,
+                  seq: failure.operation?.seq ?? null,
+                  peer: entry.ref.peer,
+                  name: entry.ref.name,
+                  value: val!,
+                  at_ms: null,
+                  late: false,
+                  code: failure.code,
+                  message: failure.message,
+                  operation: failure.operation,
+                  error: failure,
+                });
                 if (this.host.canWriteFailureProblem(entry, owner.ownerId)) {
                   entry.problem = { code: failure.code, message: failure.message };
                 }
                 if (entry.shownOwnerId === owner.ownerId) {
-                  entry.status = {
-                    kind: failure.outcome === 'unknown' ? 'no-answer' : 'refused',
-                    message: failure.message,
-                    code: failure.code,
-                    seq: failure.operation?.seq ?? null,
-                    value: val,
-                  };
-                  entry.phase = failure.outcome === 'unknown' ? 'unknown' : 'not-applied';
+                  entry.status = attachWriteStatusMeta(
+                    {
+                      kind: failure.outcome === 'unknown' ? 'no-answer' : 'refused',
+                      message: failure.message,
+                      code: failure.code,
+                      seq: failure.operation?.seq ?? null,
+                      value: val,
+                    },
+                    {
+                      transitionSeq: tSeq,
+                      run_id: runId,
+                      late: false,
+                      operation: failure.operation,
+                      initiator: admission.initiator,
+                    },
+                  );
+                  entry.phase = phase;
                 }
               }
             }
