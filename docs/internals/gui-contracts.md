@@ -1,0 +1,19 @@
+# GUI operation contracts
+
+This is a guide to the API and its regression tests. If they disagree, check the implementation and intended behavior. Update this guide only when a guarantee, its owner or a reference changes.
+
+## Stop during reconnect
+
+If the client knows the [instance and run ID](../../gui/protocol/README.md#run-targeting-instance-and-run_id) when `stop()` or `forceStop()` is called during reconnect, it keeps that target. After sync it can send to the same run, but [never forwards the stop to a replacement](../../gui/client/src/front-run.spec.ts).
+
+## Writes to one variable
+
+- For the same variable, the client lets `enqueue` supersede an older **unsent** `writeLatest` value. [Once a send starts](../../gui/client/src/front-variable.spec.ts), `enqueue` waits its turn and a later `writeLatest` cannot overtake it.
+- An older result cannot replace [a newer write's settled `write_status`](../../gui/client/src/variable-binding.spec.ts). A failed wait can still update `problem`. Aborting the wait alone does not cancel the write.
+- If [waiting for application](../../gui/client/README.md#one-variable-clientvariableref) times out after queueing, the outcome is [`unknown`](../../gui/client/src/front-variable.spec.ts). Retrying can repeat the write.
+
+## Time commands and readings
+
+- With `wait: true`, [HTTP 200](../../gui/protocol/README.md#time-commands-apitime) carries the launcher's decision, including refusals. [Without waiting](../../gui/server/tests/test_time_correlation.py), it confirms forwarding only.
+- For [step and runUntil](../../gui/client/README.md#run-time-and-until), the client also needs WebSocket state confirming [the exact stop](../../gui/client/src/front-time.spec.ts) at the accepted target and epoch with the initial hold cleared. Live variable updates can arrive later.
+- For [step-and-read](../../gui/protocol/README.md#endpoints), the GUI server checks that the snapshot for requested readings still matches the confirmed stop. [Pausing again at the same time](../../gui/server/tests/test_step_coordinator_regressions.py) in a different epoch during the read invalidates the snapshot.

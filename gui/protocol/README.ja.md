@@ -239,7 +239,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 **`instance` と `run_id` は両方必須です**（`api/run`、`api/session`、または WebSocket の `hello` で得た空でない文字列）。サーバーはランチャーへ書く直前に両方をまとめて照合し、一致しない場合、実行がない場合、次の実行を開始中の場合は 409 `session-changed` を返します。2 つの値はランチャーへのコマンドや応答の `command` に含めません。欠落・空文字・`null`・未知のフィールドは 400 `invalid-field` になります。
 
-サーバーは、動いている実行のランチャーの標準入力に 1 行で書き、ランチャーの判断を待たずに HTTP 200 を返します。**HTTP 200 はサーバーがランチャーの標準入力へ転送したことの応答であり、ランチャーがコマンドを受理・適用したことを意味しません。**
+`wait` を省略するか `false` にした場合、**HTTP 200 はサーバーがランチャーの標準入力にコマンドを 1 行で書き込んだことだけを示します。** 以下はこの場合の説明です。
 
 - 受け付けたかどうかと理由は、WebSocket の `event` メッセージ（`event: "command"`。`accepted`、`message`、`reason`（`accepted: true` のときは常に `null`）、`id`、実行ウィンドウ外でのランチャー側拒否時に付く `asked_run`、受け付けた `step` の `ms` と `at_ms`、受け付けた `run_until` の `at_ms`）として非同期に届きます。コマンドが反映されたことは `time` と `state` のイベントで届きます。
 - **セットアップ完了前の区間**: `POST api/run` が 200 を返した直後は、`launcher_state` が `null` かセットアップ中（`allowed.<cmd>.ok === false`、`reason: "not-set-up"`）のことがあります。`launcher_state.allowed.<cmd>.reason` が `"not-running"` の場合（このときは HTTP 409 `not-running` を即時返却）を除き、`POST api/time` は HTTP 200 を返し、ランチャーがセットアップ完了までコマンドを待機させたうえで `command` イベントを返します。外部クライアントは `launcher_state.allowed.<cmd>.ok === true`（または `phase === "running"` / `holding === true`）を待ってから送るか、非同期の `command` 拒否を扱ってください。
