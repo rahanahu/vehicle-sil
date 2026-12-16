@@ -251,4 +251,44 @@ describe('createSpeedPreference', () => {
     expect(rig.front.status.get().link).toBe('online');
     expect(launcherAllowed().speed).toMatchObject(ok);
   });
+
+  it('does not dispatch POST api/time if a subscriber disposes or supersedes during commitAll() in set()', async () => {
+    const rig = await harness.running(stateEvent(1, { speed: 1 }));
+    const pref = createSpeedPreference(rig.front);
+    pref.subscribe((view) => {
+      if (view.preferred === 2) {
+        pref.dispose();
+      }
+    });
+
+    await expect(pref.set(2)).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
+
+    // Supersede inside subscriber: inner set(4) dispatches value 4, outer set(2) sends 0 stale requests
+    const pref2 = createSpeedPreference(rig.front);
+    let innerPromise: Promise<void> | null = null;
+    pref2.subscribe((view) => {
+      if (view.preferred === 2 && innerPromise === null) {
+        innerPromise = pref2.set(4);
+      }
+    });
+    const outerPromise = pref2.set(2);
+    await expect(outerPromise).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+    const req = rig.http.expectOne('api/time');
+    expect(req.request.body).toMatchObject({ command: 'speed', value: 4 });
+    req.flush({
+      run_id: '1',
+      command: { command: 'speed' },
+      decision: {
+        accepted: true,
+        command: 'speed',
+        id: 1,
+        seq: 60,
+        reason: null,
+        message: null,
+      },
+    });
+    await innerPromise;
+    pref2.dispose();
+  });
 });

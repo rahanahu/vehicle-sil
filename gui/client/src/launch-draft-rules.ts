@@ -671,13 +671,15 @@ export function reduceLaunchDraft(
       const hasParams = 'params' in patch && patch.params !== undefined;
       const hasAfterScenario = 'after_scenario' in patch && patch.after_scenario !== undefined;
 
-      // Precedence 1: variant (revalidates current case if scenario/case are not also replaced)
+      // Precedence 1: variant (revalidates current case if scenario does not change and case is not also replaced)
+      const scenarioWillChange =
+        hasScenario && normalizeOptionalString(patch.scenario) !== scenario;
       if (hasVariant) {
         const nextVariant = normalizeOptionalString(patch.variant);
         if (nextVariant !== variant) {
           variant = nextVariant;
           if (
-            !hasScenario &&
+            !scenarioWillChange &&
             !hasCase &&
             isCaseIncompatibleWithVariant(context?.checkScenario, scenarioCase, variant)
           ) {
@@ -987,15 +989,15 @@ export function resolveEffectiveTimeLock(
   const removedConnect = new Set(
     Object.keys(lastCheckedConnect).filter((net) => !Object.hasOwn(selection.connect, net)),
   );
+  // Under realtime/default policy, any remaining external lock cause from check.raw.time_lock.because
+  // (including a role: bridge observed under a prior time_policy: 'free' check) re-locks immediately.
   const remainingFromCheck =
-    checkLock && checkLock.locked
-      ? checkLock.because.filter((entry) => !removedConnect.has(entry))
-      : [];
+    checkLock !== null ? checkLock.because.filter((entry) => !removedConnect.has(entry)) : [];
 
   if (
     activeConnectNetworks.length > 0 ||
-    (checkLock?.locked === true &&
-      (remainingFromCheck.length > 0 || checkLock.because.length === 0))
+    remainingFromCheck.length > 0 ||
+    (checkLock?.locked === true && checkLock.because.length === 0)
   ) {
     const because = new Set<string>([...remainingFromCheck, ...activeConnectNetworks]);
     return Object.freeze({ locked: true, because: Object.freeze([...because]) });
@@ -1209,19 +1211,13 @@ export function buildCanonicalLaunchRequest(
   if (selection.manual.length > 0) rawIntent['manual'] = [...selection.manual];
   if (selection.variant !== null) rawIntent['variant'] = selection.variant;
 
-  // Scenario-scoped fields (stripped via SCENARIO_SCOPED_FIELDS when effectiveScenario === null)
-  if (effectiveScenario !== null) {
-    rawIntent['scenario'] = effectiveScenario;
-    if (selection.case !== null) rawIntent['case'] = selection.case;
-    if (Object.keys(selection.params).length > 0) rawIntent['params'] = { ...selection.params };
-    if (selection.after_scenario === 'pause') rawIntent['after_scenario'] = 'pause';
-    if (selection.record_after_fail_ms !== null) {
-      rawIntent['record_after_fail_ms'] = selection.record_after_fail_ms;
-    }
-  } else {
-    for (const field of SCENARIO_SCOPED_FIELDS) {
-      delete rawIntent[field];
-    }
+  // Populate scenario-scoped fields before the single-source-of-truth SCENARIO_SCOPED_FIELDS strip below.
+  if (effectiveScenario !== null) rawIntent['scenario'] = effectiveScenario;
+  if (selection.case !== null) rawIntent['case'] = selection.case;
+  if (Object.keys(selection.params).length > 0) rawIntent['params'] = { ...selection.params };
+  if (selection.after_scenario === 'pause') rawIntent['after_scenario'] = 'pause';
+  if (selection.record_after_fail_ms !== null) {
+    rawIntent['record_after_fail_ms'] = selection.record_after_fail_ms;
   }
 
   if (selection.record.length > 0) rawIntent['record'] = [...selection.record];
@@ -1239,6 +1235,13 @@ export function buildCanonicalLaunchRequest(
   if (selection.strict) rawIntent['strict'] = true;
   if (Object.keys(selection.connect).length > 0) rawIntent['connect'] = { ...selection.connect };
   if (selection.time_policy !== null) rawIntent['time_policy'] = selection.time_policy;
+
+  // Single source of truth: strip every SCENARIO_SCOPED_FIELDS key when effectiveScenario === null.
+  if (effectiveScenario === null) {
+    for (const field of SCENARIO_SCOPED_FIELDS) {
+      delete rawIntent[field];
+    }
+  }
 
   const intent = rawIntent as Intent;
   const canBuildCheck =

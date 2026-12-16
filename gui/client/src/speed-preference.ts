@@ -149,6 +149,7 @@ export function createSpeedPreference(
   }
 
   let preferredValue: DraftSpeed | null = initialPreferred;
+  let setSeq = 0;
   let idleSource: IdleTimeLockSource | null = null;
   let idleUnsub: (() => void) | null = null;
   let disposed = false;
@@ -292,9 +293,21 @@ export function createSpeedPreference(
           ),
         );
       }
+      const seq = ++setSeq;
       preferredValue = value;
       commitAll();
-      if (active) {
+      // Re-check after synchronous subscriber notifications in commitAll().
+      if (disposed) {
+        return Promise.reject(
+          new ActionError('closed', 'the speed preference was disposed', 'refused'),
+        );
+      }
+      if (seq !== setSeq) {
+        return Promise.reject(
+          new ActionError('aborted', 'speed change was superseded before it was sent', 'refused'),
+        );
+      }
+      if (isRunActiveForSpeed(front.status.get().run)) {
         return front.time.setSpeed(value, timeOptions);
       }
       return Promise.resolve();
@@ -302,6 +315,7 @@ export function createSpeedPreference(
 
     clear: (): void => {
       if (disposed || preferredValue === null) return;
+      setSeq += 1;
       preferredValue = null;
       commitAll();
     },

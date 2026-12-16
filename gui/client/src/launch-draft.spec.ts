@@ -949,4 +949,290 @@ describe('createLaunchDraft', () => {
     const handle = await startP;
     expect(handle.run_id).toBe('11');
   });
+
+  it('preserves auto-check timer on synchronous re-entry inside setFile and clearFile subscribers', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'selector',
+      checkMode: 'auto',
+      checkDelayMs: 100,
+      loadScenarios: 'on-demand',
+    });
+    rig.http.expectOne('api/configs').flush(makeConfigsResponse(['a.yaml', 'b.yaml']));
+    await rig.turn();
+
+    // Re-entrant setFile('b.yaml') inside subscriber of setFile('a.yaml') must auto-check b.yaml
+    let redirected = false;
+    draft.subscribe((snap) => {
+      if (!redirected && snap.file === 'a.yaml') {
+        redirected = true;
+        draft.setFile('b.yaml');
+      }
+    });
+    draft.setFile('a.yaml');
+    await vi.advanceTimersByTimeAsync(150);
+    const check1 = rig.http.expectOne('api/check');
+    expect(check1.request.body).toMatchObject({ file: 'b.yaml' });
+    check1.flush(makeCheckResponse('b.yaml'));
+    await rig.turn();
+
+    // Re-entrant setFile('a.yaml') inside subscriber of clearFile() must auto-check a.yaml
+    let restoredOnClear = false;
+    draft.subscribe((snap) => {
+      if (!restoredOnClear && snap.fileStatus === 'cleared') {
+        restoredOnClear = true;
+        draft.setFile('a.yaml');
+      }
+    });
+    draft.clearFile();
+    await vi.advanceTimersByTimeAsync(150);
+    const check2 = rig.http.expectOne('api/check');
+    expect(check2.request.body).toMatchObject({ file: 'a.yaml' });
+    check2.flush(makeCheckResponse('a.yaml'));
+    await rig.turn();
+
+    draft.dispose();
+  });
+
+  it('aborts pre-dispatch HTTP calls on synchronous re-entry inside commit() for check, configs, scenarios, and disconnectMonitorAndStart', async () => {
+    const rig = await harness.open();
+    const monitorBlocked = refusal('can-monitor-active', 'external CAN monitor is active');
+    await rig.deliver(helloMsg({ allowed: serverAllowed(1, monitorBlocked) }), {
+      type: 'synced',
+      run_id: null,
+      last_seq: 0,
+    });
+
+    // 1. disconnectMonitorAndStart: subscriber mutates on disconnectingMonitor === true -> 0 POST /api/can-monitor/stop
+    const d1 = createLaunchDraft(rig.front, {
+      mode: 'fixed',
+      file: 'a.yaml',
+      loadScenarios: 'on-demand',
+    });
+    let mutatedOnDisconnect = false;
+    d1.subscribe((snap) => {
+      if (!mutatedOnDisconnect && snap.disconnectingMonitor) {
+        mutatedOnDisconnect = true;
+        d1.update({ strict: true });
+      }
+    });
+    await expect(d1.disconnectMonitorAndStart()).rejects.toMatchObject({
+      code: 'draft-changed',
+      outcome: 'refused',
+    });
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/can-monitor/stop')).toHaveLength(
+      0,
+    );
+    expect(d1.get().disconnectingMonitor).toBe(false);
+    d1.dispose();
+
+    // 2. check(): subscriber mutates on check.status === 'loading' -> 0 POST /api/check
+    const d2 = createLaunchDraft(rig.front, {
+      mode: 'selector',
+      loadScenarios: 'on-demand',
+    });
+    rig.http.expectOne('api/configs').flush(makeConfigsResponse(['a.yaml', 'b.yaml']));
+    await rig.turn();
+    d2.setFile('a.yaml');
+    let switchedOnCheck = false;
+    d2.subscribe((snap) => {
+      if (!switchedOnCheck && snap.check.status === 'loading') {
+        switchedOnCheck = true;
+        d2.setFile('b.yaml');
+      }
+    });
+    await expect(d2.check()).rejects.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/check')).toHaveLength(0);
+
+    // 3. check(): subscriber aborts caller signal on check.status === 'loading' -> 0 POST /api/check
+    const ac = new AbortController();
+    d2.subscribe((snap) => {
+      if (snap.check.status === 'loading' && !ac.signal.aborted) {
+        ac.abort();
+      }
+    });
+    await expect(d2.check({ signal: ac.signal })).rejects.toMatchObject({
+      code: 'aborted',
+      outcome: 'refused',
+    });
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/check')).toHaveLength(0);
+
+    // 4. reloadScenarios(): subscriber disposes on scenarios.status === 'loading' -> 0 GET /api/scenarios
+    d2.subscribe((snap) => {
+      if (snap.scenarios.status === 'loading') {
+        d2.dispose();
+      }
+    });
+    await expect(d2.reloadScenarios()).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    expect(
+      rig.http.requests.filter((r) => r.request.path.startsWith('api/scenarios')),
+    ).toHaveLength(0);
+
+    // 5. reloadConfigs(): subscriber disposes on configs.status === 'loading' -> 0 GET /api/configs
+    const d3 = createLaunchDraft(rig.front, {
+      mode: 'selector',
+      loadScenarios: 'on-demand',
+    });
+    rig.http.expectOne('api/configs').flush(makeConfigsResponse(['a.yaml']));
+    await rig.turn();
+    d3.subscribe((snap) => {
+      if (snap.configs.status === 'loading') {
+        d3.dispose();
+      }
+    });
+    await expect(d3.reloadConfigs()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/configs')).toHaveLength(0);
+  });
+
+  it('rejects disconnectMonitorAndStart when server-default status.file changes during pre-send wait', async () => {
+    const appWithInitial = {
+      ...(harness.app() as Record<string, unknown>),
+      initial_file: 'a.yaml',
+    };
+    const rig = await harness.open(appWithInitial);
+    const monitorBlocked = refusal('can-monitor-active', 'external CAN monitor is active');
+    await rig.deliver(helloMsg({ allowed: serverAllowed(1, monitorBlocked) }), {
+      type: 'synced',
+      run_id: null,
+      last_seq: 0,
+    });
+
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'server-default',
+      loadScenarios: 'on-demand',
+    });
+    expect(draft.get().file).toBe('a.yaml');
+
+    const p = draft.disconnectMonitorAndStart({ monitorTimeoutMs: 1000 }).catch((e: unknown) => e);
+    const stopReq = rig.http.expectOne('api/can-monitor/stop');
+
+    // While awaiting stopCanMonitor, WS session changes status.file to b.yaml and clears monitor
+    await rig.deliver({
+      type: 'session',
+      session: endedSession('7', 'b.yaml'),
+      allowed: serverAllowed(2, startOk),
+    });
+    await expect(p).resolves.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
+    stopReq.flush({ instance: 'x', monitor: null });
+    await rig.turn();
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
+    draft.dispose();
+  });
+
+  it('invalidates in-flight manual check when reloadScenarios drops the selected scenario', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const draft = createLaunchDraft(rig.front, { mode: 'fixed', file: 'a.yaml' });
+    rig.http
+      .expectOne('api/scenarios?file=a.yaml')
+      .flush(makeScenariosResponse('a.yaml', ['scenarios/s1.yaml']));
+    await rig.turn();
+
+    draft.update({ scenario: 'scenarios/s1.yaml' });
+    const pCheck = draft.check();
+    const checkReq = rig.http.expectOne('api/check');
+
+    // While check is in flight, reloadScenarios returns empty list -> s1 becomes out-of-list
+    const pReload = draft.reloadScenarios();
+    rig.http.expectOne('api/scenarios?file=a.yaml').flush(makeScenariosResponse('a.yaml', []));
+    await pReload;
+
+    await expect(pCheck).rejects.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
+    // Even after stale check HTTP finishes, check.result MUST NOT be stored
+    checkReq.flush(makeCheckResponse('a.yaml'));
+    await rig.turn();
+    expect(draft.get().check.result).toBeNull();
+    expect(draft.get().check.key).toBeNull();
+    draft.dispose();
+  });
+
+  it('enforces draft-level single-flight guard on start() even on an async Front and allows next start after settlement', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    // Wrap front.run.start with an async deferred gate without mutating front.controls synchronously
+    let resolveStart!: (handle: never) => void;
+    let startCalls = 0;
+    const wrappedFront = {
+      ...rig.front,
+      run: {
+        ...rig.front.run,
+        start: () => {
+          startCalls += 1;
+          return new Promise<never>((resolve) => {
+            resolveStart = resolve;
+          });
+        },
+      },
+    };
+
+    const draft = createLaunchDraft(wrappedFront, {
+      mode: 'fixed',
+      file: 'a.yaml',
+      loadScenarios: 'on-demand',
+    });
+
+    const p1 = draft.start();
+    const p2 = draft.start();
+    await expect(p2).rejects.toMatchObject({ code: 'busy', outcome: 'refused' });
+    expect(startCalls).toBe(1);
+
+    // Post-send draft edit does not abort p1
+    draft.update({ start_paused: true });
+    resolveStart({ run_id: '42' } as never);
+    await expect(p1).resolves.toMatchObject({ run_id: '42' });
+
+    // Next valid operation after settlement works cleanly
+    const p3 = draft.start();
+    expect(startCalls).toBe(2);
+    resolveStart({ run_id: '43' } as never);
+    await expect(p3).resolves.toMatchObject({ run_id: '43' });
+    draft.dispose();
+  });
+
+  it('aborts in-flight check on enableSelectorMode() and resets FILE_SCOPED_FIELDS when default resolves to another file', async () => {
+    const appWithInitial = {
+      ...(harness.app() as Record<string, unknown>),
+      initial_file: 'a.yaml',
+    };
+    const rig = await harness.open(appWithInitial);
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'server-default',
+      loadScenarios: 'on-demand',
+    });
+    expect(draft.get().file).toBe('a.yaml');
+    draft.update({ variant: 'v1', disable: ['Body'], start_paused: true });
+    draft.setConnect('CAN1', 'vcan0');
+    draft.stageParameters([{ peer: 'ecu.a', name: 'gain', value: 2 }]);
+
+    const pCheck = draft.check();
+    const checkReq = rig.http.expectOne('api/check');
+
+    // Promote to selector mode with initialFilePolicy: 'default' -> aborts in-flight check immediately
+    draft.enableSelectorMode({ initialFilePolicy: 'default' });
+    await expect(pCheck).rejects.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
+    checkReq.flush(makeCheckResponse('a.yaml'));
+
+    // Server config list does not contain a.yaml, so non-truncated default falls back to b.yaml
+    rig.http.expectOne('api/configs').flush(makeConfigsResponse(['b.yaml'], false));
+    await rig.turn();
+
+    expect(draft.get().file).toBe('b.yaml');
+    expect(draft.get().fileStatus).toBe('confirmed');
+    // FILE_SCOPED_FIELDS from a.yaml were reset; independent start_paused preserved
+    expect(draft.get().selection.variant).toBeNull();
+    expect(draft.get().selection.disable).toEqual([]);
+    expect(draft.get().selection.connect).toEqual({});
+    expect(draft.get().selection.parameters).toEqual([]);
+    expect(draft.get().selection.start_paused).toBe(true);
+    draft.dispose();
+  });
 });

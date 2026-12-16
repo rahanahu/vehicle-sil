@@ -609,4 +609,58 @@ describe('launch-draft-rules (pure core)', () => {
     expect(outOfRange.startRequest).toBeNull();
     expect(outOfRange.checkRequest?.intent.speed).toBeUndefined();
   });
+
+  it('revalidates case when variant changes alongside unchanged scenario, and re-locks role: bridge immediately when leaving time_policy free', () => {
+    const checkScenario: CheckScenario = {
+      file: 'scenarios/brake.yaml',
+      name: 'Brake',
+      steps: 2,
+      end_ms: null,
+      cases: [
+        { name: 'v1_only', only: ['v1'] },
+        { name: 'shared', only: ['v1', 'v2'] },
+      ],
+    };
+    let state = createInitialLaunchDraftState(undefined, 'sim-a.yaml');
+    state = reduceLaunchDraft(state, {
+      type: 'update',
+      patch: {
+        variant: 'v1',
+        scenario: 'scenarios/brake.yaml',
+        case: 'v1_only',
+        params: { target_kph: 80 },
+      },
+    }).state;
+
+    // Passing the same scenario in the same patch as a variant change must still revalidate case
+    const updated = reduceLaunchDraft(
+      state,
+      { type: 'update', patch: { variant: 'v2', scenario: 'scenarios/brake.yaml' } },
+      { checkScenario },
+    ).state;
+    expect(updated.selection.variant).toBe('v2');
+    expect(updated.selection.scenario).toBe('scenarios/brake.yaml');
+    expect(updated.selection.case).toBeNull();
+    expect(updated.selection.params).toEqual({});
+
+    // Switching time_policy from 'free' back to null/realtime re-locks a bridge from checkLock.because immediately
+    const freeBridgeCheck = makeCheckResult({
+      raw: { time_lock: { locked: false, because: ['CanBridge'] } },
+    });
+    const backToDefault = reduceLaunchDraft(state, {
+      type: 'update',
+      patch: { time_policy: null },
+    }).state;
+    expect(resolveEffectiveTimeLock(backToDefault.selection, freeBridgeCheck, {})).toEqual({
+      locked: true,
+      because: ['CanBridge'],
+    });
+    const built = buildCanonicalLaunchRequest(
+      backToDefault,
+      baseCtx({ preferredSpeed: 4, checkResult: freeBridgeCheck }),
+    );
+    expect(built.effectiveTimeLock).toEqual({ locked: true, because: ['CanBridge'] });
+    expect(built.checkRequest?.intent.speed).toBeUndefined();
+    expect(built.startRequest?.intent.speed).toBeUndefined();
+  });
 });
