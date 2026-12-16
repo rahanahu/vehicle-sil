@@ -480,4 +480,169 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
       await server.stop();
     }
   });
+
+  test('U1 real-browser <vsil-number> regressions: Focus Fixup after Enter submit does not lock out Set click, and submit-focused Enter/Space/autoRepeat recover cleanly', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => {
+      if (m.type() === 'error') errors.push(m.text());
+    });
+
+    const server = new MockGuiServer({
+      instance: 'inst-num-r2',
+      initialRun: { runId: '1', paused: false, simMs: 100 },
+      routes: { '/': { contentType: 'text/html; charset=utf-8', body: U1_U2_HTML } },
+    });
+    await server.start();
+
+    try {
+      await page.goto(server.urlFor('/'));
+      await expect(page.locator('#status')).toHaveAttribute('data-link', 'online');
+      const cdp = await page.context().newCDPSession(page);
+
+      const pressKey = async (key: 'Enter' | ' ', autoRepeat = false): Promise<void> => {
+        const isEnter = key === 'Enter';
+        const code = isEnter ? 'Enter' : 'Space';
+        const vk = isEnter ? 13 : 32;
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key,
+          code,
+          windowsVirtualKeyCode: vk,
+          nativeVirtualKeyCode: vk,
+          text: isEnter ? '\r' : ' ',
+          unmodifiedText: isEnter ? '\r' : ' ',
+          autoRepeat,
+        });
+      };
+      const releaseKey = async (key: 'Enter' | ' '): Promise<void> => {
+        const isEnter = key === 'Enter';
+        const code = isEnter ? 'Enter' : 'Space';
+        const vk = isEnter ? 13 : 32;
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key,
+          code,
+          windowsVirtualKeyCode: vk,
+          nativeVirtualKeyCode: vk,
+        });
+      };
+
+      const rpmPart = page.locator('#num-rpm');
+      const rpmInput = rpmPart.locator('input');
+      const rpmSubmit = rpmPart.locator('button[type="submit"]');
+      await expect(rpmInput).toHaveValue('1000');
+
+      // 1. Input value edit -> normal Enter submit (triggers input.disabled = true Focus Fixup without blur) ->
+      //    after write completes, Set button click must also submit (not locked out by stuck inputEnterHeld).
+      await rpmInput.click();
+      await rpmInput.fill('2500');
+      await pressKey('Enter', false);
+      await releaseKey('Enter');
+      const w1 = await server.waitForRecordedWrite(1);
+      expect(w1.runId).toBe('1');
+      expect(w1.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2500 } });
+      await expect(rpmPart).toHaveAttribute('data-write-status', 'applied');
+      await expect(rpmInput).toHaveValue('2500');
+      await expect(rpmSubmit).toBeEnabled();
+
+      await rpmSubmit.click();
+      const w2 = await server.waitForRecordedWrite(2);
+      expect(w2.runId).toBe('1');
+      expect(w2.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2500 } });
+      await expect(rpmPart).toHaveAttribute('data-write-status', 'applied');
+      await expect(rpmSubmit).toBeEnabled();
+
+      // 2. Submit button focused -> Enter submit (submit.disabled = true Focus Fixup without blur) ->
+      //    after write completes, Set button click must also submit (not locked out by stuck submitHeldKeys).
+      await rpmSubmit.focus();
+      await expect(rpmSubmit).toBeFocused();
+      await pressKey('Enter', false);
+      await releaseKey('Enter');
+      const w3 = await server.waitForRecordedWrite(3);
+      expect(w3.runId).toBe('1');
+      expect(w3.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2500 } });
+      await expect(rpmPart).toHaveAttribute('data-write-status', 'applied');
+      await expect(rpmSubmit).toBeEnabled();
+
+      await rpmSubmit.click();
+      const w4 = await server.waitForRecordedWrite(4);
+      expect(w4.runId).toBe('1');
+      expect(w4.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2500 } });
+      await expect(rpmPart).toHaveAttribute('data-write-status', 'applied');
+      await expect(rpmSubmit).toBeEnabled();
+
+      // 3. Edit input in Run 1 -> move focus to submit -> Run 1->Run 2 switch ->
+      //    1st Enter on submit is invalidated (0 HTTP) -> 2nd Enter succeeds on Run 2 -> Space succeeds on Run 2.
+      await rpmInput.click();
+      await rpmInput.fill('4000');
+      await rpmSubmit.focus();
+      await expect(rpmSubmit).toBeFocused();
+      server.switchTarget({
+        runId: '2',
+        instance: 'inst-num-r2',
+        values: { Engine: { 'engine.rpm_cmd': 2600 } },
+      });
+      await expect(rpmInput).toHaveValue('2600');
+      await expect(rpmSubmit).toBeFocused();
+
+      // 1st Enter consumes Run 1 edit invalidation (0 writes).
+      await pressKey('Enter', false);
+      await releaseKey('Enter');
+      expect(server.recordedWrites).toHaveLength(4);
+      await expect(rpmSubmit).toBeFocused();
+
+      // 2nd Enter while still focused on submit succeeds on Run 2!
+      await pressKey('Enter', false);
+      await releaseKey('Enter');
+      const w5 = await server.waitForRecordedWrite(5);
+      expect(w5.runId).toBe('2');
+      expect(w5.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2600 } });
+      await expect(rpmSubmit).toBeEnabled();
+
+      // Space on submit also succeeds on Run 2!
+      await rpmSubmit.focus();
+      await expect(rpmSubmit).toBeFocused();
+      await pressKey(' ', false);
+      await releaseKey(' ');
+      const w6 = await server.waitForRecordedWrite(6);
+      expect(w6.runId).toBe('2');
+      expect(w6.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2600 } });
+      await expect(rpmSubmit).toBeEnabled();
+
+      // 4. Submit focused -> standalone autoRepeat: true Enter -> keyUp (0 writes) ->
+      //    legitimate non-repeat Enter and Space succeed without leaving focus.
+      await rpmSubmit.focus();
+      await expect(rpmSubmit).toBeFocused();
+      await pressKey('Enter', true);
+      await releaseKey('Enter');
+      expect(server.recordedWrites).toHaveLength(6);
+      await expect(rpmSubmit).toBeFocused();
+
+      await pressKey('Enter', false);
+      await releaseKey('Enter');
+      const w7 = await server.waitForRecordedWrite(7);
+      expect(w7.runId).toBe('2');
+      expect(w7.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2600 } });
+      await expect(rpmSubmit).toBeEnabled();
+
+      await rpmSubmit.focus();
+      await expect(rpmSubmit).toBeFocused();
+      await pressKey(' ', true);
+      await releaseKey(' ');
+      expect(server.recordedWrites).toHaveLength(7);
+      await expect(rpmSubmit).toBeFocused();
+
+      await pressKey(' ', false);
+      await releaseKey(' ');
+      const w8 = await server.waitForRecordedWrite(8);
+      expect(w8.runId).toBe('2');
+      expect(w8.body.writes).toEqual({ Engine: { 'engine.rpm_cmd': 2600 } });
+      expect(errors).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
 });

@@ -1386,4 +1386,65 @@ describe('PR 5b U2 momentary', () => {
     expect(keepaliveReq.request.keepalive).toBe(true);
     expect(part.dataset['releaseUnconfirmed']).toBe('true');
   });
+
+  it('<vsil-slider> releases held ArrowRight via window keyup after input.disabled Focus Fixup (no blur)', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+    const part = await mountPart('vsil-slider', rig.front, {
+      variable: 'Engine.e.throttle',
+      'commit-on': 'change',
+    });
+    await rig.pushValues({ Engine: { 'e.throttle': 25 } });
+    const input = part.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect(input.value).toBe('25');
+
+    // User presses and holds ArrowRight on Run 1.
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: false }));
+    input.value = '30';
+    input.dispatchEvent(new Event('input'));
+
+    // Run 1 ends while key is held -> input.disabled = true (HTML Focus Fixup moves focus to body without blur).
+    await rig.deliver(
+      makeVarHello(
+        makeVarSession(1, {
+          state: 'ended',
+          launcher_state: {
+            ...RUNNING_STATE,
+            seq: 10,
+            rev: 10,
+            allowed: {
+              ...RUNNING_STATE.allowed,
+              write: { ok: false, reason: 'ended', message: 'ended', caution: null },
+            },
+          },
+          result: { kind: 'stopped' },
+          variables: makeVariablesSummary(DEFAULT_PEERS, 'ended'),
+        }),
+        { instance: 'inst-a' },
+      ),
+      makeSynced(1),
+    );
+    expect(input.disabled).toBe(true);
+
+    // Key release lands on window (never reaches disabled input).
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight' }));
+
+    // Run 2 starts with value 60 -> DOM must NOT remain stuck at 30, and next Run 2 gesture writes cleanly.
+    await rig.switchRun(2, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.throttle': 60 } }, 20, 2);
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe('60');
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: false }));
+    input.value = '61';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new Event('change'));
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight' }));
+    const req = rig.http.expectOne('api/write');
+    expect(req.request.body as { writes: unknown }).toMatchObject({
+      writes: { Engine: { 'e.throttle': 61 } },
+    });
+    req.flush({ run_id: '2', operation: 1 });
+    await settle();
+  });
 });

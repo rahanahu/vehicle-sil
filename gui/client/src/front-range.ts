@@ -433,6 +433,7 @@ export function bindRangeControl(
   input.addEventListener('change', onChange);
   win?.addEventListener?.('pointerup', onPointerEnd);
   win?.addEventListener?.('pointercancel', onPointerCancel);
+  win?.addEventListener?.('keyup', onKeyUp);
 
   let unsubVar: (() => void) | null = null;
   const detachDom = (): void => {
@@ -447,6 +448,7 @@ export function bindRangeControl(
     input.removeEventListener('change', onChange);
     win?.removeEventListener?.('pointerup', onPointerEnd);
     win?.removeEventListener?.('pointercancel', onPointerCancel);
+    win?.removeEventListener?.('keyup', onKeyUp);
   };
 
   const onAbort = () => unbind();

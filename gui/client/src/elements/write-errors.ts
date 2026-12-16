@@ -227,8 +227,14 @@ export function toActionError(error: unknown): ActionError {
       error.operation,
     );
   }
-  const message = error instanceof Error ? error.message : String(error);
   const obj = error !== null && typeof error === 'object' ? error : null;
+  const rawMessage: unknown = obj ? Reflect.get(obj, 'message') : undefined;
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof rawMessage === 'string' && rawMessage !== ''
+        ? rawMessage
+        : String(error);
   const code: unknown = obj ? Reflect.get(obj, 'code') : undefined;
   const kind: unknown = obj ? Reflect.get(obj, 'kind') : undefined;
   const outcome: unknown = obj ? Reflect.get(obj, 'outcome') : undefined;

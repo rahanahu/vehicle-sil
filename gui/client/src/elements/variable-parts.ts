@@ -993,6 +993,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     let submitPointerId: number | null = null;
     const submitHeldKeys = new Set<string>();
     let blurExpireTimer: ReturnType<typeof setTimeout> | undefined;
+    let pendingReleaseExpire = false;
     const win = submit.ownerDocument.defaultView;
 
     const hasHeldSubmit = (): boolean =>
@@ -1001,21 +1002,30 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     const clearBlurExpire = (): void => {
       clearTimeout(blurExpireTimer);
       blurExpireTimer = undefined;
+      pendingReleaseExpire = false;
     };
 
-    const schedulePinExpire = (): void => {
+    const schedulePinExpire = (allowSubmitFocus = false): void => {
       clearBlurExpire();
+      pendingReleaseExpire = allowSubmitFocus;
       blurExpireTimer = setTimeout(() => {
         blurExpireTimer = undefined;
+        pendingReleaseExpire = false;
         if (hasHeldSubmit()) return;
-        if (
-          document.activeElement !== input &&
-          document.activeElement !== submit &&
-          (!editing || editPin?.kind === 'invalidated')
-        ) {
+        const active = submit.ownerDocument.activeElement;
+        if (active === input) return;
+        if (!allowSubmitFocus && active === submit) return;
+        if (!editing || editPin?.kind === 'invalidated') {
           editPin = undefined;
         }
       }, 0);
+    };
+
+    const flushPendingReleaseExpire = (): void => {
+      if (pendingReleaseExpire && !hasHeldSubmit() && editPin?.kind === 'invalidated') {
+        clearBlurExpire();
+        editPin = undefined;
+      }
     };
 
     const restoreInputValue = (v: VariableView): void => {
@@ -1059,7 +1069,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
       if (submitPointerId === null || pid !== submitPointerId) return;
       submitPointerId = null;
-      if (!hasHeldSubmit()) schedulePinExpire();
+      if (!hasHeldSubmit()) schedulePinExpire(true);
     };
     const onSubmitPointerCancel = (ev: PointerEvent): void => {
       const pid =
@@ -1067,10 +1077,28 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       if (submitPointerId === null || pid !== submitPointerId) return;
       submitPointerId = null;
       if (editPin !== undefined) editPin = { kind: 'invalidated' };
-      if (!hasHeldSubmit()) schedulePinExpire();
+      if (!hasHeldSubmit()) schedulePinExpire(true);
+    };
+    const onKeyUp = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Enter') {
+        const hadInputEnter = inputEnterHeld;
+        const hadSubmitEnter = submitHeldKeys.delete('Enter');
+        inputEnterHeld = false;
+        if (!hadInputEnter && !hadSubmitEnter) return;
+        if (!hasHeldSubmit() && editPin?.kind === 'invalidated') {
+          clearBlurExpire();
+          editPin = undefined;
+        }
+        return;
+      }
+      if (ev.key === ' ') {
+        if (!submitHeldKeys.delete(' ')) return;
+        if (!hasHeldSubmit()) schedulePinExpire(true);
+      }
     };
     win?.addEventListener('pointerup', onSubmitPointerUp);
     win?.addEventListener('pointercancel', onSubmitPointerCancel);
+    win?.addEventListener('keyup', onKeyUp);
     this.own(() => {
       clearBlurExpire();
       editPin = undefined;
@@ -1079,6 +1107,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       submitHeldKeys.clear();
       win?.removeEventListener('pointerup', onSubmitPointerUp);
       win?.removeEventListener('pointercancel', onSubmitPointerCancel);
+      win?.removeEventListener('keyup', onKeyUp);
     });
 
     const syncNote = (v: VariableView): void => {
@@ -1133,6 +1162,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     submit.addEventListener('pointerdown', (ev) => {
       if (ev.pointerType === 'mouse' && ev.button !== 0) return;
       if (submitPointerId !== null) return;
+      flushPendingReleaseExpire();
       submitPointerId =
         typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
       clearBlurExpire();
@@ -1149,6 +1179,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     submit.addEventListener('pointercancel', onSubmitPointerCancel);
     submit.addEventListener('keydown', (ev) => {
       if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      if (!ev.repeat) flushPendingReleaseExpire();
       submitHeldKeys.add(ev.key);
       if (ev.repeat) {
         ev.preventDefault();
@@ -1169,11 +1200,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
             };
       }
     });
-    submit.addEventListener('keyup', (ev) => {
-      if (ev.key !== 'Enter' && ev.key !== ' ') return;
-      if (!submitHeldKeys.delete(ev.key)) return;
-      if (!hasHeldSubmit()) schedulePinExpire();
-    });
+    submit.addEventListener('keyup', onKeyUp);
     submit.addEventListener('blur', () => {
       submitHeldKeys.clear();
       if (!hasHeldSubmit()) schedulePinExpire();
@@ -1186,6 +1213,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
           event.preventDefault();
           return;
         }
+        if (!event.repeat) flushPendingReleaseExpire();
         inputEnterHeld = true;
         if (event.repeat) {
           event.preventDefault();
@@ -1207,13 +1235,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         syncNote(current);
       }
     });
-    input.addEventListener('keyup', (event) => {
-      if (event.key !== 'Enter') return;
-      inputEnterHeld = false;
-      if (!hasHeldSubmit() && editPin?.kind === 'invalidated') {
-        editPin = undefined;
-      }
-    });
+    input.addEventListener('keyup', onKeyUp);
     input.addEventListener('input', () => {
       editing = true;
       validationError = null;

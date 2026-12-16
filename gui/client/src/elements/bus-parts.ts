@@ -13,6 +13,7 @@ import {
   uiText,
 } from '../index';
 import {
+  failedOutcome,
   failurePhaseOf,
   readFrontElementWriteBridge,
   readQueuedOnSettled,
@@ -602,12 +603,14 @@ export class VsilBusGatesElement extends Part {
               handleApplied(outcome);
             } else {
               handleFailed(
-                {
-                  kind: 'failed',
-                  code: outcome.state,
-                  message: `the write (operation ${outcome.seq}) did not apply: ${outcome.state}`,
-                  operation: outcome,
-                },
+                new ActionError(
+                  outcome.state,
+                  `the write (operation ${outcome.seq}) did not apply: ${outcome.state}`,
+                  failedOutcome(outcome),
+                  [],
+                  undefined,
+                  outcome,
+                ),
                 queued.seq,
               );
             }
