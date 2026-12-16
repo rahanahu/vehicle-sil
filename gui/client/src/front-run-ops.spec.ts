@@ -1,7 +1,8 @@
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
 import { actionError } from './front-actions';
-import { ActionError, type StepWindow } from './front-types';
+import { ActionError, type AbortSignalLike, type StepWindow } from './front-types';
+import { runStepAndRead, type RunOpsContext } from './front-run-ops';
 import { HttpError, fetchTransport } from './http';
 import { createFrontFromClient } from './internal';
 import {
@@ -1755,6 +1756,501 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       );
       expect(step.time.from_ns).toBe(9007199254740993n);
       expect(step.time.to_ns).toBe(9007199254740995n);
+    });
+  });
+
+  // ==============================================================================================
+  // 5. Round 1 Challenger Regressions (TS-B1 .. TS-B5)
+  // ==============================================================================================
+  describe('Challenger round 1 regressions (TS-B1..TS-B5)', () => {
+    it('[TS-B1] scopes compound exclusion to owning RunTarget so Run A in-flight stepAndRead never locks Run B after replacement', async () => {
+      const { rig, run: runA } = await bootPausedRun('run-a');
+      const throttle = rig.front.variable('Engine.engine.throttle');
+
+      // Start Run A stepAndRead and keep its HTTP POST in flight.
+      const stepAP = runA.stepAndRead({ stepMs: 10 });
+      const reqA = rig.http.expectOne(buildStepAndReadPath('run-a'));
+      expect(throttle.get().can_write).toBe(false);
+      expect(throttle.get().block).toBe('step-in-progress');
+
+      // Replace Run A with Run B while Run A's stepAndRead HTTP POST is still pending.
+      await rig.deliver(endSessionMsg('run-a', false), {
+        type: 'session',
+        session: summary({ state: 'running', phase: 'running', intent: {} }, 'run-b'),
+      });
+      await rig.deliver(event(pausedAt(1, 0, 1), 'run-b'), varsMsg('run-b', 'ready'), {
+        type: 'synced',
+        run_id: 'run-b',
+        last_seq: 50,
+      });
+      const runB = rig.front.run.current()!;
+      expect(runB.run_id).toBe('run-b');
+
+      // Run B must NOT be blocked by Run A's stale in-flight stepAndRead.
+      expect({
+        can_write: throttle.get().can_write,
+        block: throttle.get().block,
+        why: throttle.get().why,
+      }).toEqual({ can_write: true, block: null, why: null });
+
+      // Normal write on Run B succeeds.
+      const writeBP = throttle.enqueue(42);
+      rig.http.expectOne('api/write').flush({ run_id: 'run-b', operation: 1 });
+      await expect(writeBP).resolves.toMatchObject({ seq: 1 });
+
+      // Run B's standalone time.step ALSO succeeds while Run A's stepAndRead is still in flight!
+      const timeStepWhileAInFlight = runB.time.step(10);
+      rig.http.expectOne('api/time').flush({
+        run_id: 'run-b',
+        command: { command: 'step', id: 1 },
+        decision: {
+          accepted: true,
+          command: 'step',
+          id: 1,
+          seq: 1,
+          time_epoch: 2,
+          at_ms: 10,
+          reason: null,
+          message: null,
+        },
+      });
+      await rig.deliver(event(pausedAt(2, 10, 2), 'run-b'));
+      await expect(timeStepWhileAInFlight).resolves.toMatchObject({
+        from_ms: 0,
+        to_ms: 10,
+        delta_ms: 10,
+      });
+
+      // Run B's own stepAndRead acquires the compound slot cleanly.
+      const stepBP = runB.stepAndRead({ stepMs: 10 });
+      const reqB = rig.http.expectOne(buildStepAndReadPath('run-b'));
+      expect(throttle.get().can_write).toBe(false);
+      expect(throttle.get().block).toBe('step-in-progress');
+
+      // Late response from Run A must NOT release Run B's active compound slot or alter Run B's UI.
+      reqA.flush(makeStepResponse({ run_id: 'run-a' }));
+      await expect(stepAP).resolves.toMatchObject({ status: 'ok' });
+      expect(throttle.get().can_write).toBe(false);
+      expect(throttle.get().block).toBe('step-in-progress');
+      await expect(runB.stepAndRead({ stepMs: 10 })).rejects.toMatchObject({
+        code: 'busy',
+        outcome: 'refused',
+      });
+
+      // Once Run B's stepAndRead completes, Run B unlocks cleanly.
+      reqB.flush(makeStepResponse({ run_id: 'run-b' }));
+      await expect(stepBP).resolves.toMatchObject({ status: 'ok' });
+      expect(throttle.get().can_write).toBe(true);
+      expect(throttle.get().block).toBeNull();
+    });
+
+    it('[TS-B2] prevents closeHook leaks on 100 sync aborts, blocks 1-HTTP slip-through on sync run switch/WS drop, and releases compound gate synchronously', async () => {
+      const { rig, run: runA } = await bootPausedRun('run-b2-a');
+      const throttle = rig.front.variable('Engine.engine.throttle');
+
+      // 1) Direct closeHook leak check: 100 synchronous aborts inside addEventListener -> 0 leaked hooks & 0 HTTP.
+      let activeCloseHooks = 0;
+      let totalCloseRegistrations = 0;
+      const fakeCtx = {
+        target: runA.target,
+        low: rig.front.low,
+        http: rig.http.transport,
+        actions: { hasActiveTimeAdvance: () => false },
+        snapshot: () => ({
+          connection: 'open',
+          failures: 0,
+          closedBefore: false,
+          rejected: false,
+          incompatible: null,
+          ready: true,
+          instance: 'inst-1',
+          session: rig.front.low.session.session.get(),
+          allowed: null,
+          limits: {},
+          busy: new Set(),
+        }),
+        isClosed: () => false,
+        makeCloseHook: () => ({
+          isClosed: () => false,
+          register: () => {
+            totalCloseRegistrations += 1;
+            activeCloseHooks += 1;
+            let removed = false;
+            return () => {
+              if (!removed) {
+                removed = true;
+                activeCloseHooks -= 1;
+              }
+            };
+          },
+          error: () => new ActionError('closed', 'closed', 'unknown'),
+        }),
+        isReplaced: () => false,
+        isReadOnlyUnknown: () => false,
+        isCurrentSession: () => true,
+        guardActiveMutation: () => null,
+        getStagedOperationSeqForInitialStep: () => null,
+        markStagedOperationConsumed: () => undefined,
+        getRecordedCan: () => false,
+      } as unknown as RunOpsContext;
+
+      const makeSyncAbortSignal = (): AbortSignalLike => {
+        let aborted = false;
+        return {
+          get aborted() {
+            return aborted;
+          },
+          reason: 'sync-abort',
+          addEventListener(_type, listener) {
+            aborted = true;
+            listener();
+          },
+          removeEventListener() {
+            // no-op
+          },
+        };
+      };
+
+      for (let i = 0; i < 100; i += 1) {
+        await expect(
+          runStepAndRead(fakeCtx, { stepMs: 10, signal: makeSyncAbortSignal() }),
+        ).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+      }
+      expect(totalCloseRegistrations).toBe(100);
+      expect(activeCloseHooks).toBe(0);
+      rig.http.expectNone(buildStepAndReadPath('run-b2-a'));
+
+      // 2) Synchronous abort inside addEventListener releases compound gate synchronously so the
+      //    very next synchronous stepAndRead() succeeds (NOT busy/refused).
+      const syncAbortP = runA.stepAndRead({ stepMs: 10, signal: makeSyncAbortSignal() });
+      // Immediately on the next synchronous line (zero await/microtask!):
+      const immediateNextP = runA.stepAndRead({ stepMs: 10 });
+      await expect(syncAbortP).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+      const nextReq = rig.http.expectOne(buildStepAndReadPath('run-b2-a'));
+      nextReq.flush(makeStepResponse({ run_id: 'run-b2-a' }));
+      await expect(immediateNextP).resolves.toMatchObject({ status: 'ok' });
+
+      // 3) Synchronous WS disconnect inside beginCompoundStep() subscriber -> 0 POST & offline/refused.
+      let droppedOnce = false;
+      const unsubDrop = throttle.subscribe((view) => {
+        if (!droppedOnce && view.block === 'step-in-progress') {
+          droppedOnce = true;
+          rig.socket.fail();
+        }
+      });
+      await expect(runA.stepAndRead({ stepMs: 10 })).rejects.toMatchObject({
+        code: 'offline',
+        outcome: 'refused',
+      });
+      unsubDrop();
+      rig.http.expectNone(buildStepAndReadPath('run-b2-a'));
+      expect(throttle.get().block).not.toBe('step-in-progress');
+
+      // 4) Synchronous Run A -> Run B switch inside custom AbortSignalLike.addEventListener ->
+      //    0 POST for stepAndRead and 0 GET for readSnapshot.
+      const { rig: rigStepSwitch, run: runStepA } = await bootPausedRun('run-b2-step-a');
+      const stepSwitchSignal: AbortSignalLike = {
+        aborted: false,
+        reason: undefined,
+        addEventListener() {
+          rigStepSwitch.socket.send({
+            type: 'session',
+            stream_seq: 9001,
+            session: summary({ state: 'running', phase: 'running', intent: {} }, 'run-b2-step-b'),
+          });
+          vi.advanceTimersByTime(BATCH_MS);
+        },
+        removeEventListener() {
+          // no-op
+        },
+      };
+
+      await expect(
+        runStepA.stepAndRead({ stepMs: 10, signal: stepSwitchSignal }),
+      ).rejects.toMatchObject({ code: 'session-changed', outcome: 'refused' });
+      rigStepSwitch.http.expectNone(buildStepAndReadPath('run-b2-step-a'));
+
+      // Boot a fresh pair for readSnapshot sync run switch.
+      const { rig: rigSnap, run: runSnapA } = await bootPausedRun('run-b2-snap-a');
+      const snapSwitchSignal: AbortSignalLike = {
+        aborted: false,
+        reason: undefined,
+        addEventListener() {
+          rigSnap.socket.send({
+            type: 'session',
+            stream_seq: 9002,
+            session: summary({ state: 'running', phase: 'running', intent: {} }, 'run-b2-snap-b'),
+          });
+          vi.advanceTimersByTime(BATCH_MS);
+        },
+        removeEventListener() {
+          // no-op
+        },
+      };
+      await expect(
+        runSnapA.readSnapshot({ rpm: 'Engine.engine.speed' }, { signal: snapSwitchSignal }),
+      ).rejects.toMatchObject({ code: 'session-changed', outcome: 'refused' });
+      expect(rigSnap.http.requests.length).toBe(0);
+    });
+
+    it('[TS-B3] classifies HTTP 409 omitting detail.mutated as unknown when known side effects (detail.operation or normalized detail.time) exist', () => {
+      const stepWindowWire = {
+        from_ms: 0,
+        to_ms: 10,
+        delta_ms: 10,
+        from_ns: 0,
+        to_ns: 10_000_000,
+        initial_hold: false,
+      };
+
+      // Counterexample 1: 409 omitting detail.mutated, with detail.operation -> outcome 'unknown'.
+      const aeWithOp = actionError(
+        new HttpError(409, 'Conflict', {
+          code: 'step-failed',
+          message: 'write committed before conflict',
+          detail: {
+            operation: { seq: 7, state: 'applied', done: true, peers: {} },
+          },
+        }),
+        'r1',
+      );
+      expect(aeWithOp.outcome).toBe('unknown');
+      expect(aeWithOp.operation?.seq).toBe(7);
+
+      // Counterexample 2: 409 omitting detail.mutated, with normalized detail.time -> outcome 'unknown'.
+      const aeWithTime = actionError(
+        new HttpError(409, 'Conflict', {
+          code: 'snapshot-inconsistent',
+          message: 'stepped before snapshot conflict',
+          detail: {
+            time: stepWindowWire,
+          },
+        }),
+        'r1',
+      );
+      expect(aeWithTime.outcome).toBe('unknown');
+      expect((aeWithTime.detail as { time: StepWindow }).time.to_ns).toBe(10_000_000n);
+
+      // Normal control 1: explicit detail.mutated === false on 409 -> 'refused' (even if detail has metadata).
+      const aeMutatedFalse = actionError(
+        new HttpError(409, 'Conflict', {
+          code: 'not-paused',
+          message: 'refused before mutation',
+          detail: {
+            mutated: false,
+            time: stepWindowWire,
+          },
+        }),
+        'r1',
+      );
+      expect(aeMutatedFalse.outcome).toBe('refused');
+
+      // Normal control 2: 409 without mutated/operation/valid time -> 'refused'.
+      const aePlain409 = actionError(
+        new HttpError(409, 'Conflict', {
+          code: 'not-paused',
+          message: 'run is running',
+          detail: { time: 'not-a-step-window' },
+        }),
+        'r1',
+      );
+      expect(aePlain409.outcome).toBe('refused');
+
+      // Normal control 3: 5xx with detail.mutated === false stays 'unknown'.
+      const ae500 = actionError(
+        new HttpError(500, 'Internal Server Error', {
+          code: 'internal',
+          message: 'server error',
+          detail: { mutated: false },
+        }),
+        'r1',
+      );
+      expect(ae500.outcome).toBe('unknown');
+    });
+
+    it('[TS-B4] normalizes throwing custom AbortSignalLike.addEventListener to unavailable and pre-HTTP sync abort to refused in queryCanWindow', async () => {
+      const { rig, run } = await bootPausedRun('run-b4', { recordCan: true });
+
+      // Counterexample 1: custom addEventListener throws synchronously -> resolves { status: 'unavailable' }, 0 HTTP.
+      const throwingSignal: AbortSignalLike = {
+        aborted: false,
+        reason: undefined,
+        addEventListener() {
+          throw new Error('custom signal listener exploded');
+        },
+        removeEventListener() {
+          // no-op
+        },
+      };
+      await expect(
+        run.queryCanWindow({ from_ms: 0, to_ms: 10 }, undefined, { signal: throwingSignal }),
+      ).resolves.toEqual({
+        status: 'unavailable',
+        code: 'failed',
+        message: 'custom signal listener exploded',
+      });
+      expect(rig.http.requests.length).toBe(0);
+
+      // Counterexample 2: custom addEventListener aborts synchronously before HTTP -> rejects ActionError('aborted', ..., 'refused'), 0 HTTP.
+      let syncAborted = false;
+      const syncAbortSignal: AbortSignalLike = {
+        get aborted() {
+          return syncAborted;
+        },
+        reason: 'cancelled-sync',
+        addEventListener(_type, listener) {
+          syncAborted = true;
+          listener();
+        },
+        removeEventListener() {
+          // no-op
+        },
+      };
+      await expect(
+        run.queryCanWindow({ from_ms: 0, to_ms: 10 }, undefined, { signal: syncAbortSignal }),
+      ).rejects.toMatchObject({
+        name: 'ActionError',
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      expect(rig.http.requests.length).toBe(0);
+
+      // Normal control 1: abort AFTER HTTP handoff rejects with outcome 'unknown'.
+      const postSendAc = new AbortController();
+      const inFlightP = run.queryCanWindow({ from_ms: 0, to_ms: 10 }, undefined, {
+        signal: postSendAc.signal,
+      });
+      rig.http.expectOne(rig.http.requests[0].request.path);
+      postSendAc.abort();
+      await expect(inFlightP).rejects.toMatchObject({
+        name: 'ActionError',
+        code: 'aborted',
+        outcome: 'unknown',
+      });
+
+      // Normal control 2: subsequent valid query succeeds cleanly.
+      const okP = run.queryCanWindow({ from_ms: 0, to_ms: 10 });
+      rig.http.expectOne(rig.http.requests[0].request.path).flush({
+        retention: makeRetention({ available: true, clean_close: true }),
+        networks: ['J1939_CAN'],
+        items: [makeQueryItem(1, 5)],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+      });
+      await expect(okP).resolves.toMatchObject({ status: 'complete', count: 1 });
+    });
+
+    it('[TS-B5] preserves recordedCan learned via later session snapshot (can.reason=not-requested) across run replacement for 404 queryCanWindow', async () => {
+      // Counterexample: Run A starts with record_can omitted and can=null, later receives can.reason='not-requested',
+      // then is replaced by Run B -> Run A's 404 not-found resolves { status: 'not-recorded', reason: 'not-recorded' }.
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          instance: 'inst-1',
+          session: summary(
+            { state: 'running', phase: 'running', intent: {}, can: null },
+            'run-b5-a',
+          ),
+        }),
+        event(pausedAt(1, 0, 1), 'run-b5-a'),
+        varsMsg('run-b5-a', 'ready'),
+        { type: 'synced', run_id: 'run-b5-a', last_seq: 60 },
+      );
+      const runA = rig.front.run.current()!;
+      expect(runA.run_id).toBe('run-b5-a');
+
+      // Later WS session update sets can.reason = 'not-requested' while Run A is still current.
+      await rig.deliver({
+        type: 'session',
+        session: summary(
+          {
+            state: 'running',
+            phase: 'running',
+            intent: {},
+            can: {
+              state: 'off',
+              reason: 'not-requested',
+              networks: [],
+              total_frames: 0,
+              kept_frames: 0,
+              oldest_seq: null,
+              latest_seq: 0,
+              ring_log_backed: false,
+              dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+            },
+          },
+          'run-b5-a',
+        ),
+      });
+
+      // Replace Run A with Run B (Run A handle becomes replaced).
+      await rig.deliver(
+        {
+          type: 'session',
+          session: summary(
+            { state: 'running', phase: 'running', intent: {}, can: null },
+            'run-b5-b',
+          ),
+        },
+        event(pausedAt(1, 0, 1), 'run-b5-b'),
+        varsMsg('run-b5-b', 'ready'),
+      );
+      expect(runA.status.get().state).toBe('replaced');
+
+      const qA = runA.queryCanWindow({ from_ms: 0, to_ms: 10 });
+      rig.http
+        .expectOne(rig.http.requests[0].request.path)
+        .flush(
+          { error: { code: 'not-found', message: 'no can log for run', detail: null } },
+          { status: 404, statusText: 'Not Found' },
+        );
+      await expect(qA).resolves.toEqual({ status: 'not-recorded', reason: 'not-recorded' });
+
+      // Normal control: Run B starts with record_can omitted & can=null, later records CAN, gets replaced by Run C ->
+      // Run B's 404 not-found resolves { status: 'unavailable', code: 'not-found' } (aged-out log, NOT not-recorded).
+      const runB = rig.front.run.current()!;
+      expect(runB.run_id).toBe('run-b5-b');
+      await rig.deliver({
+        type: 'session',
+        session: summary(
+          {
+            state: 'running',
+            phase: 'running',
+            intent: {},
+            can: {
+              state: 'recording',
+              reason: null,
+              networks: ['CAN0'],
+              total_frames: 5,
+              kept_frames: 5,
+              oldest_seq: 1,
+              latest_seq: 5,
+              ring_log_backed: true,
+              dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+            },
+          },
+          'run-b5-b',
+        ),
+      });
+      await rig.deliver({
+        type: 'session',
+        session: summary({ state: 'running', phase: 'running', intent: {}, can: null }, 'run-b5-c'),
+      });
+      expect(runB.status.get().state).toBe('replaced');
+
+      const qB = runB.queryCanWindow({ from_ms: 0, to_ms: 10 });
+      rig.http
+        .expectOne(rig.http.requests[0].request.path)
+        .flush(
+          { error: { code: 'not-found', message: 'can log evicted', detail: null } },
+          { status: 404, statusText: 'Not Found' },
+        );
+      await expect(qB).resolves.toMatchObject({ status: 'unavailable', code: 'not-found' });
     });
   });
 

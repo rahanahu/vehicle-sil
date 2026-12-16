@@ -338,22 +338,40 @@ function parseStepWrites(rawWrites: unknown):
   return { entries, wireWrites };
 }
 
+interface SendPinnedHttpHooks {
+  readonly preSendCheck?: () => ActionError | null;
+  readonly onFail?: () => void;
+}
+
 function sendPinnedHttp<T>(
   ctx: RunOpsContext,
   req: Omit<HttpRequest, 'signal'>,
   read: (body: unknown) => T,
   callerSignal: AbortSignalLike | undefined,
   opLabel: string,
+  hooks?: SendPinnedHttpHooks,
 ): Promise<T> {
+  const rejectSync = (err: ActionError): Promise<T> => {
+    try {
+      hooks?.onFail?.();
+    } finally {
+      // Ensure caller always receives the rejected promise even if hook throws.
+    }
+    return Promise.reject(err);
+  };
   if (ctx.isClosed()) {
-    return Promise.reject(
+    return rejectSync(
       new ActionError('closed', `the client was closed before ${opLabel} was sent`, 'refused'),
     );
   }
   if (callerSignal?.aborted) {
-    return Promise.reject(
+    return rejectSync(
       abortedActionError(callerSignal, `${opLabel} was aborted before it was sent`, 'refused'),
     );
+  }
+  const initialPreSendErr = hooks?.preSendCheck?.();
+  if (initialPreSendErr) {
+    return rejectSync(initialPreSendErr);
   }
   return new Promise<T>((resolve, reject) => {
     let settled = false;
@@ -366,8 +384,9 @@ function sendPinnedHttp<T>(
     let unregisterClose: (() => void) | undefined;
 
     const cleanup = () => {
-      unregisterClose?.();
+      const unreg = unregisterClose;
       unregisterClose = undefined;
+      unreg?.();
       if (callerSignal) {
         try {
           callerSignal.removeEventListener('abort', onCallerAbort);
@@ -386,7 +405,11 @@ function sendPinnedHttp<T>(
       } catch {
         // Ignore transport abort hook errors; public promise already settles cleanly.
       }
-      reject(err);
+      try {
+        hooks?.onFail?.();
+      } finally {
+        reject(err);
+      }
     };
 
     const onCallerAbort = () => {
@@ -413,15 +436,29 @@ function sendPinnedHttp<T>(
       );
     };
 
+    // Register closeHook BEFORE callerSignal.addEventListener so a synchronous abort or throw
+    // inside addEventListener always cleans up closeHook with zero leaks.
+    const unreg = closeHook.register(onClose);
+    if (settled) {
+      unreg();
+      return;
+    }
+    unregisterClose = unreg;
+
+    if (ctx.isClosed()) {
+      onClose();
+      return;
+    }
+
     try {
       callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
     } catch (err) {
       finishErr(actionError(err, ctx.target.run_id));
       return;
     }
-    unregisterClose = closeHook.register(onClose);
 
-    if (settled || ctx.isClosed()) {
+    if (settled) return;
+    if (ctx.isClosed()) {
       onClose();
       return;
     }
@@ -429,6 +466,12 @@ function sendPinnedHttp<T>(
       onCallerAbort();
       return;
     }
+    const preSendErr = hooks?.preSendCheck?.();
+    if (preSendErr) {
+      finishErr(preSendErr);
+      return;
+    }
+    if (settled) return;
 
     handedOff = true;
     try {
@@ -551,6 +594,34 @@ function projectRunSnapshotReadings<R extends VariableRefMap>(
   return out as { readonly [K in keyof R]: SnapshotReading };
 }
 
+function checkReadSnapshotPreSend(ctx: RunOpsContext): ActionError | null {
+  if (ctx.isClosed()) {
+    return new ActionError(
+      'closed',
+      'the client was closed before readSnapshot was sent',
+      'refused',
+    );
+  }
+  if (ctx.isReplaced()) {
+    return new ActionError(
+      'session-changed',
+      'this run has been replaced by another run: its variable snapshot is no longer retained',
+      'refused',
+    );
+  }
+  if (ctx.isReadOnlyUnknown()) {
+    const current = ctx.low.session.currentTarget();
+    if (current !== null && !sameRunTarget(current, ctx.target)) {
+      return new ActionError(
+        'session-changed',
+        'another run is current on the server: variable snapshots are retained only for the latest run',
+        'refused',
+      );
+    }
+  }
+  return null;
+}
+
 /** Implements `RunHandle.readSnapshot(read, options?)`. */
 export function runReadSnapshot<const R extends VariableRefMap>(
   ctx: RunOpsContext,
@@ -574,27 +645,8 @@ export function runReadSnapshot<const R extends VariableRefMap>(
   }
 
   // Variable snapshots are retained only while this run has not been replaced by another run.
-  if (ctx.isReplaced()) {
-    return Promise.reject(
-      new ActionError(
-        'session-changed',
-        'this run has been replaced by another run: its variable snapshot is no longer retained',
-        'refused',
-      ),
-    );
-  }
-  if (ctx.isReadOnlyUnknown()) {
-    const current = ctx.low.session.currentTarget();
-    if (current !== null && !sameRunTarget(current, ctx.target)) {
-      return Promise.reject(
-        new ActionError(
-          'session-changed',
-          'another run is current on the server: variable snapshots are retained only for the latest run',
-          'refused',
-        ),
-      );
-    }
-  }
+  const preCheckErr = checkReadSnapshotPreSend(ctx);
+  if (preCheckErr) return Promise.reject(preCheckErr);
 
   const uniquePeers: string[] = [];
   const seenPeers = new Set<string>();
@@ -620,6 +672,7 @@ export function runReadSnapshot<const R extends VariableRefMap>(
     readRunSnapshotResponse,
     opts.signal,
     'readSnapshot',
+    { preSendCheck: () => checkReadSnapshotPreSend(ctx) },
   ).then((wire) => {
     if (wire.instance !== ctx.target.instance || wire.run_id !== ctx.target.run_id) {
       throw new ActionError(
@@ -938,34 +991,43 @@ export function runStepAndRead<const O extends StepAndReadInput>(
     }
   }
 
-  const guardErr = ctx.guardActiveMutation();
-  if (guardErr) return Promise.reject(guardErr);
-
-  const snap = ctx.snapshot();
-  const link = linkOf(snap);
-  if (link === 'rejected' || link === 'incompatible') {
-    const why = linkProblem(snap);
-    return Promise.reject(new ActionError(link, why?.message ?? link, 'refused'));
-  }
-  if (link === 'offline' || link === 'connecting') {
-    const why = linkProblem(snap);
-    return Promise.reject(new ActionError('offline', why?.message ?? 'offline', 'refused'));
-  }
-
-  // Bidirectional non-queued exclusion: reject immediately (0 HTTP) if a standalone time advance,
-  // another compound step, or any normal write admission/sending/unsent-latest is active.
-  if (ctx.actions.hasActiveTimeAdvance()) {
-    return Promise.reject(
-      new ActionError(
+  const checkStepPreSend = (): ActionError | null => {
+    if (ctx.isClosed()) {
+      return new ActionError(
+        'closed',
+        'the client was closed before stepAndRead was sent',
+        'refused',
+      );
+    }
+    const guardErr = ctx.guardActiveMutation();
+    if (guardErr) return guardErr;
+    const snap = ctx.snapshot();
+    const link = linkOf(snap);
+    if (link === 'rejected' || link === 'incompatible') {
+      const why = linkProblem(snap);
+      return new ActionError(link, why?.message ?? link, 'refused');
+    }
+    if (link !== 'online') {
+      const why = linkProblem(snap);
+      return new ActionError('offline', why?.message ?? 'offline', 'refused');
+    }
+    // Bidirectional non-queued exclusion: reject immediately (0 HTTP) if a standalone time advance
+    // is already in progress.
+    if (ctx.actions.hasActiveTimeAdvance()) {
+      return new ActionError(
         'busy',
         'a time advance operation is already in progress: wait for it to finish',
         'refused',
-      ),
-    );
-  }
+      );
+    }
+    return null;
+  };
+
+  const preCheckErr = checkStepPreSend();
+  if (preCheckErr) return Promise.reject(preCheckErr);
 
   const binder = clientVariableBinder(ctx.low);
-  const compoundToken = binder ? binder.beginCompoundStep() : Symbol('compound-step');
+  const compoundToken = binder ? binder.beginCompoundStep(ctx.target) : Symbol('compound-step');
   if (compoundToken === null) {
     return Promise.reject(
       new ActionError(
@@ -993,10 +1055,10 @@ export function runStepAndRead<const O extends StepAndReadInput>(
       abortedActionError(signal, 'stepAndRead was aborted before it was sent', 'refused'),
     );
   }
-  const postAcquireGuard = ctx.guardActiveMutation();
-  if (postAcquireGuard) {
+  const postAcquireErr = checkStepPreSend();
+  if (postAcquireErr) {
     releaseCompound();
-    return Promise.reject(postAcquireGuard);
+    return Promise.reject(postAcquireErr);
   }
 
   const stagedOperationSeq = ctx.getStagedOperationSeqForInitialStep();
@@ -1025,6 +1087,10 @@ export function runStepAndRead<const O extends StepAndReadInput>(
     readStepAndReadResponse,
     signal,
     'stepAndRead',
+    {
+      preSendCheck: checkStepPreSend,
+      onFail: releaseCompound,
+    },
   )
     .then((wire) => {
       if (wire.instance !== ctx.target.instance || wire.run_id !== ctx.target.run_id) {
@@ -1382,9 +1448,14 @@ function classifyCanWindowError(
   ctx: RunOpsContext,
   error: unknown,
   callerSignal: AbortSignalLike | undefined,
+  handedOff: boolean,
 ): CanWindowResult<'frames'> | CanWindowResult<'j1939'> {
   if (callerSignal?.aborted) {
-    throw abortedActionError(callerSignal, 'queryCanWindow was aborted', 'unknown');
+    throw abortedActionError(
+      callerSignal,
+      handedOff ? 'queryCanWindow was aborted' : 'queryCanWindow was aborted before it was sent',
+      handedOff ? 'unknown' : 'refused',
+    );
   }
   if (isCanSupersededAbort(error)) {
     return {
@@ -1452,13 +1523,30 @@ export async function runQueryCanWindow(
 
   const { mode, filter } = parsedFilter;
   const limit = win.isDegenerateEmpty ? 1 : (filter.limit ?? CAN_WINDOW_DEFAULT_LIMIT);
-  const bridged = bridgeAbortSignal(opts.signal);
-  const reqOptions: CanRequestOptions = {
-    ...(bridged.abortSignal ? { signal: bridged.abortSignal } : {}),
-    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-  };
+  let cleanupBridge: () => void = () => undefined;
+  let handedOff = false;
 
   try {
+    const bridged = bridgeAbortSignal(opts.signal);
+    cleanupBridge = bridged.cleanup;
+    if (opts.signal?.aborted) {
+      throw abortedActionError(
+        opts.signal,
+        'queryCanWindow was aborted before it was sent',
+        'refused',
+      );
+    }
+    if (ctx.isClosed()) {
+      return {
+        status: 'unavailable',
+        code: 'closed',
+        message: 'the client was closed before queryCanWindow was sent',
+      };
+    }
+    const reqOptions: CanRequestOptions = {
+      ...(bridged.abortSignal ? { signal: bridged.abortSignal } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    };
     if (mode === 'j1939') {
       const jf = filter as CanJ1939WindowFilter;
       const networks = mergeStringList(jf.network, jf.networks);
@@ -1478,6 +1566,7 @@ export async function runQueryCanWindow(
         ...(jf.transports && jf.transports.length > 0 ? { transports: jf.transports } : {}),
         ...(jf.statuses && jf.statuses.length > 0 ? { statuses: jf.statuses } : {}),
       };
+      handedOff = true;
       const res = await ctx.low.queryCanJ1939Messages(ctx.target.run_id, params, reqOptions);
       if (opts.signal?.aborted) {
         throw abortedActionError(opts.signal, 'queryCanWindow was aborted', 'unknown');
@@ -1533,6 +1622,7 @@ export async function runQueryCanWindow(
       ...(ff.rtr !== undefined ? { rtr: ff.rtr } : {}),
       ...(ff.fd !== undefined ? { fd: ff.fd } : {}),
     };
+    handedOff = true;
     const res = await ctx.low.queryCanFrames(ctx.target.run_id, params, reqOptions);
     if (opts.signal?.aborted) {
       throw abortedActionError(opts.signal, 'queryCanWindow was aborted', 'unknown');
@@ -1566,8 +1656,8 @@ export async function runQueryCanWindow(
       ? { status: 'incomplete', ...base }
       : { status: 'complete', ...base };
   } catch (error) {
-    return classifyCanWindowError(ctx, error, opts.signal);
+    return classifyCanWindowError(ctx, error, opts.signal, handedOff);
   } finally {
-    bridged.cleanup();
+    cleanupBridge();
   }
 }

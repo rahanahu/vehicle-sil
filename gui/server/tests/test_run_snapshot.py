@@ -2717,3 +2717,249 @@ def test_run_snapshot_missing_peer_zero_rpc_syntax_400_and_known_omission_409() 
     asyncio.run(run_test())
 
 
+def test_run_snapshot_all_unknown_locally_ended_never_fabricates_paused() -> None:
+    """Hub-first ended (same time_epoch) and launcher phase='ended' never fabricate 200 paused for all-unknown peers."""
+
+    async def scenario() -> None:
+        sources: list[_SnapshotSource] = []
+
+        def make_source(_addr: str, _tok: str) -> _SnapshotSource:
+            src = _SnapshotSource()
+            sources.append(src)
+            return src
+
+        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            # --- Case 1: Hub ends first with the SAME time_epoch as stale launcher_state(paused=True) ---
+            st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
+            assert st == 200, started
+            run_id = started["run_id"]
+            fake_run = env.runtime.runs[-1]
+            await fake_run.started.wait()
+            fake_run.emit("control_server", address="127.0.0.1:50081", tls=False, credentials="")
+            src = sources[-1]
+            assert src.sink is not None
+            schema = [{"name": "rpm", "type": "integer", "role": "output"}]
+            src.sink.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=2)
+            src.samples = {"Engine": ListSample("e1", 10 * MS, 2, [1500])}
+            src.peer_connected = {"Engine": True}
+            src.peer_settled = {"Engine": True}
+            src.sink.on_time(src.time)
+            src.sink.on_synced()
+            _emit_state(fake_run, rev=1, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+
+            # Normal control: active paused run returns 200 paused (0 RPC).
+            src.calls.clear()
+            code_ok, snap_ok = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost1")
+            assert code_ok == 200, snap_ok
+            assert snap_ok["run_state"] == "paused"
+            assert snap_ok["peers"]["Ghost1"]["status"] == "missing"
+            assert src.calls == []
+
+            # Hub reports ended=True at the SAME time_epoch=2 while launcher_state still says paused=True.
+            # Gate any background on_time final-snapshot freeze so final_snapshot stays None during the check.
+            src.release_read.clear()
+            src.time = TimeInfo(10 * MS, False, False, True, holding=False, time_epoch=2)
+            src.consistent = False
+            src.sink.on_time(src.time)
+            calls_before = len(src.calls)
+            code_hub_end, err_hub_end = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost1")
+            assert code_hub_end == 409 and err_hub_end["error"]["code"] == "snapshot-inconsistent", (
+                code_hub_end,
+                err_hub_end,
+            )
+            # Only the background on_time freeze (if started) may touch src; GET ?peer=Ghost1 itself makes 0 RPCs.
+            assert len(src.calls) <= calls_before + 1
+
+            # Release freeze and verify once final_snapshot is frozen (before launcher result arrives),
+            # GET ?peer=Ghost1 returns 200 run_state="ended" with 0 RPCs.
+            src.release_read.set()
+            assert env.server.runs.current is not None
+            await env.server.runs.current.variables.refresh(force=True)
+            assert env.server.runs.current.variables.final_snapshot is not None
+            src.calls.clear()
+            code_frozen, snap_frozen = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost1")
+            assert code_frozen == 200, snap_frozen
+            RunSnapshotResponse.model_validate(snap_frozen)
+            assert snap_frozen["run_state"] == "ended"
+            assert snap_frozen["peers"]["Ghost1"]["status"] == "missing"
+            assert src.calls == []
+
+            fake_run.emit(
+                "result",
+                run=run_id,
+                result={"vehicle_sil_run": 3, "result": "passed", "ok": True, "end": "completed"},
+                launcher_ends=True,
+                status={},
+            )
+            await fake_run.finish()
+
+            # --- Case 2: launcher_state phase='ended' arrives first while wt still has paused=True, ended=False ---
+            st2, started2 = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
+            assert st2 == 200, started2
+            run_id2 = started2["run_id"]
+            fake_run2 = env.runtime.runs[-1]
+            await fake_run2.started.wait()
+            fake_run2.emit("control_server", address="127.0.0.1:50082", tls=False, credentials="")
+            src2 = sources[-1]
+            assert src2.sink is not None
+            src2.sink.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
+            src2.time = TimeInfo(15 * MS, True, True, False, holding=False, time_epoch=3)
+            src2.samples = {"Engine": ListSample("e1", 15 * MS, 2, [1800])}
+            src2.peer_connected = {"Engine": True}
+            src2.peer_settled = {"Engine": True}
+            src2.sink.on_time(src2.time)
+            src2.sink.on_synced()
+            _emit_state(fake_run2, rev=1, phase="ended", paused=True, paused_at_ms=15, holding=False, time_epoch=3)
+
+            src2.calls.clear()
+            code_ls_end, err_ls_end = await env.client.get(f"api/runs/{run_id2}/snapshot?peer=Ghost1")
+            assert code_ls_end == 409 and err_ls_end["error"]["code"] == "snapshot-inconsistent", (
+                code_ls_end,
+                err_ls_end,
+            )
+            assert src2.calls == []
+
+            # Next legitimate operation: after Hub ends and launcher finishes, frozen snapshot serves 200 ended (0 RPC).
+            src2.time = TimeInfo(15 * MS, False, False, True, holding=False, time_epoch=3)
+            src2.consistent = False
+            src2.sink.on_time(src2.time)
+            fake_run2.emit(
+                "result",
+                run=run_id2,
+                result={"vehicle_sil_run": 3, "result": "passed", "ok": True, "end": "completed"},
+                launcher_ends=True,
+                status={},
+            )
+            await fake_run2.finish()
+
+            src2.calls.clear()
+            code_done, snap_done = await env.client.get(f"api/runs/{run_id2}/snapshot?peer=Ghost1")
+            assert code_done == 200, snap_done
+            RunSnapshotResponse.model_validate(snap_done)
+            assert snap_done["run_state"] == "ended"
+            assert snap_done["peers"]["Ghost1"]["status"] == "missing"
+            assert src2.calls == []
+
+    asyncio.run(scenario())
+
+
+def test_run_snapshot_all_unknown_legacy_launcher_without_time_epoch() -> None:
+    """Legacy launcher state without time_epoch returns 409 not-paused when running (paused=False) and 200 paused when paused."""
+
+    async def scenario() -> None:
+        sources: list[_SnapshotSource] = []
+
+        def make_source(_addr: str, _tok: str) -> _SnapshotSource:
+            src = _SnapshotSource()
+            sources.append(src)
+            return src
+
+        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
+            assert st == 200, started
+            run_id = started["run_id"]
+            fake_run = env.runtime.runs[-1]
+            await fake_run.started.wait()
+            fake_run.emit("control_server", address="127.0.0.1:50083", tls=False, credentials="")
+            src = sources[-1]
+            assert src.sink is not None
+            schema = [{"name": "rpm", "type": "integer", "role": "output"}]
+            src.sink.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=0)
+            src.samples = {"Engine": ListSample("e1", 10 * MS, 1, [1500])}
+            src.peer_connected = {"Engine": True}
+            src.peer_settled = {"Engine": True}
+            src.sink.on_time(src.time)
+            src.sink.on_synced()
+
+            # Normal control: legacy state omitting time_epoch while paused -> 200 paused (0 RPC).
+            fake_run.emit(
+                "state",
+                run=fake_run.spec.config,
+                rev=1,
+                phase="running",
+                paused=True,
+                paused_at_ms=10,
+                paused_at_ns=10 * MS,
+                holding=False,
+                speed=1,
+                pacing="on-time",
+                stop={"requests": 0, "by": None},
+                scenario=False,
+                handed_over=False,
+                scenario_over_at_ms=None,
+                allowed=_ok_allowed(),
+                outside=[],
+            )
+            src.calls.clear()
+            code_paused, snap_paused = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost1")
+            assert code_paused == 200, snap_paused
+            RunSnapshotResponse.model_validate(snap_paused)
+            assert snap_paused["run_state"] == "paused"
+            assert snap_paused["sim_ms"] == 10
+            assert snap_paused["peers"]["Ghost1"]["status"] == "missing"
+            assert src.calls == []
+
+            # Counterexample: legacy state omitting time_epoch resumes (paused=False) while wt is still stale paused=True.
+            fake_run.emit(
+                "state",
+                run=fake_run.spec.config,
+                rev=2,
+                phase="running",
+                paused=False,
+                paused_at_ms=None,
+                paused_at_ns=None,
+                holding=False,
+                speed=1,
+                pacing="on-time",
+                stop={"requests": 0, "by": None},
+                scenario=False,
+                handed_over=False,
+                scenario_over_at_ms=None,
+                allowed=_ok_allowed(),
+                outside=[],
+            )
+            src.calls.clear()
+            code_running, err_running = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost1")
+            assert code_running == 409 and err_running["error"]["code"] == "not-paused", (
+                code_running,
+                err_running,
+            )
+            assert src.calls == []
+
+            # Next legitimate operation: legacy launcher pauses again at 20ms -> 200 paused (0 RPC).
+            src.time = TimeInfo(20 * MS, True, True, False, holding=False, time_epoch=0)
+            src.sink.on_time(src.time)
+            fake_run.emit(
+                "state",
+                run=fake_run.spec.config,
+                rev=3,
+                phase="running",
+                paused=True,
+                paused_at_ms=20,
+                paused_at_ns=20 * MS,
+                holding=False,
+                speed=1,
+                pacing="on-time",
+                stop={"requests": 0, "by": None},
+                scenario=False,
+                handed_over=False,
+                scenario_over_at_ms=None,
+                allowed=_ok_allowed(),
+                outside=[],
+            )
+            src.calls.clear()
+            code_paused2, snap_paused2 = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost1")
+            assert code_paused2 == 200, snap_paused2
+            RunSnapshotResponse.model_validate(snap_paused2)
+            assert snap_paused2["run_state"] == "paused"
+            assert snap_paused2["sim_ms"] == 20
+            assert snap_paused2["peers"]["Ghost1"]["status"] == "missing"
+            assert src.calls == []
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+

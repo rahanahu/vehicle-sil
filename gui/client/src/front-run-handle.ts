@@ -133,6 +133,7 @@ interface ObservedRunSnapshot {
   timeline_url: string | null;
   sim_ms: number | null;
   paused: boolean;
+  recordedCan: boolean | null;
 }
 
 interface PendingStartObservation {
@@ -175,6 +176,19 @@ function unknownOperationView(runId: string, seq: number): OperationView {
     done: false,
     peers: {},
   };
+}
+
+function extractRecordedCan(session: SessionView): boolean | null {
+  if (session.intent?.record_can !== undefined) {
+    return Boolean(session.intent.record_can);
+  }
+  if (session.can && session.can.state !== 'off') {
+    return true;
+  }
+  if (session.can?.reason === 'not-requested') {
+    return false;
+  }
+  return null;
 }
 
 function extractSessionSnapshot(instance: string, session: SessionView): ObservedRunSnapshot {
@@ -226,6 +240,7 @@ function extractSessionSnapshot(instance: string, session: SessionView): Observe
     timeline_url: session.timelineUrl ?? null,
     sim_ms: simMsOf(session),
     paused: state === 'paused',
+    recordedCan: extractRecordedCan(session),
   };
 }
 
@@ -631,6 +646,7 @@ class RunHandleImpl implements RunHandle {
       readonly timelineUrl: string | null;
       readonly simMs: number | null;
       readonly stagedOperation: FrontQueuedOperation | null;
+      readonly recordedCan?: boolean | null;
     },
   ) {
     this.pinnedTarget = copyTarget(init.target);
@@ -645,6 +661,7 @@ class RunHandleImpl implements RunHandle {
     this.terminalResult = init.terminalResult;
     this.replacedFlag = init.replaced;
     this.stagedOp = init.stagedOperation;
+    this.recordedCan = init.recordedCan ?? null;
     this.captureRecordedCanFromSession();
     this.statusCell = new Writable<RunHandleStatus | null>(null, sameData, registry.deps.onError);
 
@@ -835,6 +852,7 @@ class RunHandleImpl implements RunHandle {
     if (snap.file !== null) this.frozenFile = snap.file;
     if (snap.timeline_url !== null) this.frozenTimelineUrl = snap.timeline_url;
     if (snap.sim_ms !== null) this.frozenSimMs = snap.sim_ms;
+    if (snap.recordedCan !== null) this.recordedCan = snap.recordedCan;
     if (snap.terminalState !== null) {
       this.terminalState = snap.terminalState;
       if (snap.terminalResult !== null) {
@@ -857,13 +875,8 @@ class RunHandleImpl implements RunHandle {
   private captureRecordedCanFromSession(): void {
     const session = this.registry.deps.low.session.session.get();
     if (!session || session.id !== this.run_id) return;
-    if (session.intent?.record_can !== undefined) {
-      this.recordedCan = Boolean(session.intent.record_can);
-    } else if (session.can && session.can.state !== 'off') {
-      this.recordedCan = true;
-    } else if (session.can?.reason === 'not-requested') {
-      this.recordedCan = false;
-    }
+    const rc = extractRecordedCan(session);
+    if (rc !== null) this.recordedCan = rc;
   }
 
   private makeOpsContext(): RunOpsContext {
@@ -2089,6 +2102,7 @@ export class RunHandleRegistry {
       timelineUrl: session.timelineUrl ?? null,
       simMs: simMsOf(session),
       stagedOperation: this.stagedOperationFor(target),
+      recordedCan: extractRecordedCan(session),
     });
     this.currentRunTarget = copyTarget(target);
     this.currentActiveHandle = handle;
@@ -2131,6 +2145,7 @@ export class RunHandleRegistry {
         timelineUrl: snap?.timeline_url ?? null,
         simMs: snap?.sim_ms ?? null,
         stagedOperation: this.stagedOperationFor(target),
+        recordedCan: snap?.recordedCan ?? null,
       });
       this.currentRunTarget = copyTarget(target);
       if (isLiveCurrent) {
@@ -2154,6 +2169,7 @@ export class RunHandleRegistry {
         timelineUrl: obs.timeline_url,
         simMs: obs.sim_ms,
         stagedOperation: this.stagedOperationFor(target),
+        recordedCan: obs.recordedCan,
       });
     }
     // Unknown target: permanent read-only handle that NEVER auto-promotes even if a run with the same target appears later.
@@ -2189,6 +2205,7 @@ export class RunHandleRegistry {
       timelineUrl: snap.timeline_url,
       simMs: snap.sim_ms,
       stagedOperation: stagedOp,
+      recordedCan: snap.recordedCan,
     });
     if (isCurrent) {
       this.registerLiveHandle(handle);

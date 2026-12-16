@@ -129,28 +129,32 @@ function abortedActionError(
   return new ActionError('aborted', message, outcome);
 }
 
-function normalizeActionErrorDetail(detail: unknown): unknown {
+function normalizeActionErrorDetail(detail: unknown): {
+  readonly detail: unknown;
+  readonly hasNormalizedTime: boolean;
+} {
   if (typeof detail !== 'object' || detail === null || Array.isArray(detail)) {
-    return detail;
+    return { detail, hasNormalizedTime: false };
   }
   const rec = detail as Record<string, unknown>;
   const rawTime = rec['time'];
   if (typeof rawTime === 'object' && rawTime !== null && !Array.isArray(rawTime)) {
     try {
       const normalizedTime = readStepWindowWire(rawTime, 'error.detail.time');
-      return { ...rec, time: normalizedTime };
+      return { detail: { ...rec, time: normalizedTime }, hasNormalizedTime: true };
     } catch {
-      return detail;
+      return { detail, hasNormalizedTime: false };
     }
   }
-  return detail;
+  return { detail, hasNormalizedTime: false };
 }
 
 /**
  * Turns what went wrong on the way to the server into an ActionError following §6 outcome precedence:
- * 1. `detail.mutated === true` -> `'unknown'` (even on HTTP 409; preserves `normalizedDetail` and `operation`).
+ * 1. `detail.mutated === true` (or `detail.mutated !== false` with known side effects `operation` /
+ *    normalized `detail.time`) -> `'unknown'` (even on HTTP 409; preserves `normalizedDetail` and `operation`).
  * 2. `detail.mutated === false` + HTTP 4xx (or pre-send allowlisted 503) -> `'refused'` (never downgrades unconfirmed 5xx).
- * 3. Standard HTTP 4xx (without `mutated: true`) or pre-send allowlisted 503 -> `'refused'`.
+ * 3. Standard HTTP 4xx (without `mutated: true` or known side effects) or pre-send allowlisted 503 -> `'refused'`.
  * 4. Network drop, abort, timeout, or 5xx -> `'unknown'`.
  */
 export function actionError(error: unknown, fallbackRunId = ''): ActionError {
@@ -162,7 +166,7 @@ export function actionError(error: unknown, fallbackRunId = ''): ActionError {
   }
   if (error instanceof HttpError) {
     const rawDetail = error.problem?.detail;
-    const normalizedDetail = normalizeActionErrorDetail(rawDetail);
+    const { detail: normalizedDetail, hasNormalizedTime } = normalizeActionErrorDetail(rawDetail);
     const mutated =
       error.problem?.mutated !== undefined
         ? error.problem.mutated
@@ -206,8 +210,9 @@ export function actionError(error: unknown, fallbackRunId = ''): ActionError {
     }
     const code = error.problem?.code ?? `http-${error.status}`;
     const findings = error.problem?.findings ?? [];
+    const hasKnownSideEffect = operation !== null || hasNormalizedTime;
     let outcome: 'refused' | 'unknown';
-    if (mutated === true) {
+    if (mutated === true || (mutated !== false && hasKnownSideEffect)) {
       outcome = 'unknown';
     } else if (error.status >= 400 && error.status < 500) {
       outcome = 'refused';
@@ -2003,7 +2008,9 @@ export class FrontActions {
     }
     if (
       (op === 'step' || op === 'run_until' || op === 'resume') &&
-      clientVariableBinder(this.src.low)?.isCompoundStepActive()
+      clientVariableBinder(this.src.low)?.isCompoundStepActive(
+        options.target !== undefined ? options.target : currentTarget,
+      )
     ) {
       return this.fail(
         new ActionError(
@@ -2662,7 +2669,7 @@ export class FrontActions {
     }
     if (
       (op === 'step' || op === 'run_until' || op === 'resume') &&
-      clientVariableBinder(this.src.low)?.isCompoundStepActive()
+      clientVariableBinder(this.src.low)?.isCompoundStepActive(target)
     ) {
       return new ActionError(
         'busy',

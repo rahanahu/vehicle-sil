@@ -384,7 +384,15 @@ class RunManager:
             )
 
     @staticmethod
+    def _is_locally_ended(run: Run) -> bool:
+        ls = run.session.launcher_state if isinstance(run.session.launcher_state, dict) else None
+        wt = run.variables.time
+        return (wt is not None and wt.ended) or (ls is not None and ls.get("phase") == "ended")
+
+    @staticmethod
     def _resolve_local_pause_point(run: Run) -> tuple[int | None, int | None, bool] | None:
+        if RunManager._is_locally_ended(run):
+            return None
         ls = run.session.launcher_state if isinstance(run.session.launcher_state, dict) else None
         wt = run.variables.time
         ls_epoch = (
@@ -400,6 +408,8 @@ class RunManager:
         ls_ns = StepCoordinator._event_paused_ns(ls) if ls is not None else None
         wt_paused = wt is not None and wt.paused and not wt.ended
 
+        if ls is not None and ls_epoch is None and ls.get("paused") is False:
+            return None
         if wt is not None and (ls_epoch is None or wt.time_epoch > ls_epoch):
             return (wt.now_ns, wt.time_epoch, _time_is_holding(wt)) if wt_paused else None
         if ls_epoch is not None and (wt is None or ls_epoch > wt.time_epoch):
@@ -454,6 +464,14 @@ class RunManager:
             None if req_peers is None else [name for name in req_peers if name in run.variables.peers]
         )
         if known_peers is not None and not known_peers:
+            if self._is_locally_ended(run):
+                if run.variables.final_snapshot is not None:
+                    return self._project_run_snapshot(run, run_state="ended", peer_names=req_peers)
+                raise Refused(
+                    409,
+                    "snapshot-inconsistent",
+                    f"run {run_id!r} ended before its final snapshot was frozen: retry to read the final snapshot",
+                )
             local_pause = self._resolve_local_pause_point(run)
             if local_pause is None:
                 raise Refused(

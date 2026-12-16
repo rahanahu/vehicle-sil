@@ -61,6 +61,11 @@ export type {
 // momentary) per key with monotonic entrySeq, lexicographical multi-key atomic reservation,
 // pre-transport final gating, and the compound step-and-read exclusion seam. No framework needed.
 
+interface CompoundOwner {
+  readonly token: symbol;
+  readonly target: RunTarget | null;
+}
+
 /**
  * Single-authority write admission, per-key FIFO serialization, multi-key lexicographical reservation,
  * compound step-and-read exclusion seam, and per-run variable write state coordinator. One per GuiClient.
@@ -69,7 +74,7 @@ export class VariableBinder {
   private entries = new Map<string, Entry>();
   private entriesKey: string | null = null;
   private nextSeq = 0;
-  private compoundOwner: symbol | null = null;
+  private compoundOwner: CompoundOwner | null = null;
   private disposing = false;
   /** Per variable, the functions to call when the write status or compound block changes. */
   private readonly listeners = new Map<string, Set<() => void>>();
@@ -85,7 +90,7 @@ export class VariableBinder {
     this.explicit = new ExplicitAdmissionCoordinator({
       sources,
       isDisposing: () => this.disposing,
-      isCompoundStepActive: () => this.compoundOwner !== null,
+      isCompoundStepActive: () => this.isCompoundStepActive(),
       entriesMap: () => this.entries,
       syncEntries: () => this.syncEntries(),
       nextEntrySeq: () => ++this.nextSeq,
@@ -175,9 +180,25 @@ export class VariableBinder {
 
   // --- Compound Step Exclusion Seam (GuiClient-scoped) ----------------------------------------
 
-  /** Whether a compound `stepAndRead` operation currently holds the client write exclusion gate. */
-  isCompoundStepActive(): boolean {
-    return this.compoundOwner !== null;
+  private isCompoundOwnerCurrent(): boolean {
+    if (this.compoundOwner === null) return false;
+    const ownerTarget = this.compoundOwner.target;
+    if (ownerTarget !== null && this.sources.currentTarget) {
+      return sameRunTarget(ownerTarget, this.sources.currentTarget());
+    }
+    return true;
+  }
+
+  /**
+   * Whether a compound `stepAndRead` operation currently holds the client write exclusion gate
+   * for the active run (or for `target` when supplied).
+   */
+  isCompoundStepActive(target?: RunTarget | null): boolean {
+    if (!this.isCompoundOwnerCurrent()) return false;
+    if (target !== undefined && this.compoundOwner!.target !== null) {
+      return sameRunTarget(this.compoundOwner!.target, target);
+    }
+    return true;
   }
 
   /**
@@ -201,15 +222,28 @@ export class VariableBinder {
   /**
    * Acquires the GuiClient-scoped compound exclusion gate synchronously before any `await`.
    * Returns a unique ownership token on success, or `null` (0-HTTP local refusal) if another
-   * compound step or any normal write admission/sending/unsent-latest is active.
+   * compound step or any normal write admission/sending/unsent-latest is active for the current run.
    */
-  beginCompoundStep(): symbol | null {
+  beginCompoundStep(target?: RunTarget | null): symbol | null {
     this.syncEntries();
+    if (this.compoundOwner !== null && !this.isCompoundOwnerCurrent()) {
+      this.compoundOwner = null;
+      this.notifyCompoundChange();
+    }
     if (this.compoundOwner !== null || this.hasActiveNormalWriteAdmission()) {
       return null;
     }
+    const resolvedTarget: RunTarget | null =
+      target !== undefined
+        ? target
+          ? { instance: target.instance, run_id: target.run_id }
+          : null
+        : (() => {
+            const cur = this.sources.currentTarget?.() ?? null;
+            return cur ? { instance: cur.instance, run_id: cur.run_id } : null;
+          })();
     const token = Symbol('compound-step');
-    this.compoundOwner = token;
+    this.compoundOwner = { token, target: resolvedTarget };
     this.reconcileInvalid();
     this.notifyCompoundChange();
     return token;
@@ -220,7 +254,7 @@ export class VariableBinder {
    * Never auto-pumps any writes on release.
    */
   endCompoundStep(token: symbol): boolean {
-    if (this.compoundOwner !== token) return false;
+    if (this.compoundOwner?.token !== token) return false;
     this.compoundOwner = null;
     this.notifyCompoundChange();
     return true;
@@ -300,7 +334,7 @@ export class VariableBinder {
       beforeStart: isHolding(this.sources.session.get()),
       peerConnected: this.peerConnected(ref.peer),
       launcherRefuses: this.launcherReason() !== null,
-      compoundStepActive: this.compoundOwner !== null,
+      compoundStepActive: this.isCompoundStepActive(),
     });
   }
 
@@ -416,7 +450,7 @@ export class VariableBinder {
    * unsent value with monotonic `entrySeq` so explicit writes stay strictly ordered.
    */
   writeLatest(ref: VariableRef, value: WriteValue, options?: BinderWriteLatestOptions): void {
-    if (this.disposing || this.compoundOwner !== null) return;
+    if (this.disposing || this.isCompoundStepActive()) return;
     if (options?.signal?.aborted) return;
     if (this.block(ref) !== null) return;
     const pinnedTarget =
@@ -560,7 +594,7 @@ export class VariableBinder {
         sameRun &&
         targetOk &&
         !nextLatest.signal?.aborted &&
-        this.compoundOwner === null &&
+        !this.isCompoundStepActive() &&
         this.block(entry.ref) === null
       ) {
         this.sendLatest(
@@ -662,7 +696,7 @@ export class VariableBinder {
     if (this.sources.connectionEpoch() !== expectedLinkEpoch || !this.connected()) {
       return new ActionError('offline', 'the connection to the GUI server is down', 'refused');
     }
-    if (this.compoundOwner !== null) {
+    if (this.isCompoundStepActive(pinnedTarget ?? undefined)) {
       return new ActionError('step-in-progress', COMPOUND_BLOCK_MESSAGE, 'refused');
     }
     return null;
@@ -820,7 +854,19 @@ export class VariableBinder {
     const runId = this.sources.variables.state.get().run_id;
     const epoch = this.sources.variables.runEpoch();
     const entryKey = runId === null ? null : `${epoch}:${runId}`;
+    let compoundCleared = false;
     if (entryKey !== this.entriesKey) {
+      if (this.compoundOwner !== null) {
+        const curTarget = this.sources.currentTarget?.() ?? null;
+        if (
+          this.compoundOwner.target === null ||
+          curTarget === null ||
+          !sameRunTarget(this.compoundOwner.target, curTarget)
+        ) {
+          this.compoundOwner = null;
+          compoundCleared = true;
+        }
+      }
       this.explicit.cancelAllWaitingAdmissions(
         new ActionError(
           'session-changed',
@@ -833,6 +879,12 @@ export class VariableBinder {
       }
       this.entries = new Map();
       this.entriesKey = entryKey;
+    } else if (this.compoundOwner !== null && !this.isCompoundOwnerCurrent()) {
+      this.compoundOwner = null;
+      compoundCleared = true;
+    }
+    if (compoundCleared) {
+      this.notifyCompoundChange();
     }
     return runId;
   }
@@ -1025,7 +1077,7 @@ export class VariableBinder {
       this.sources.session.get()?.id !== entry.session ||
       this.sources.variables.state.get().run_id !== entry.session ||
       this.sources.variables.runEpoch() !== entry.epoch ||
-      this.compoundOwner !== null ||
+      this.isCompoundStepActive(targetCopy ?? undefined) ||
       this.block(entry.ref) !== null
     ) {
       const prevStillActive =
