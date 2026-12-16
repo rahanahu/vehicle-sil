@@ -368,8 +368,16 @@ export class VsilConfigSelectElement extends Part {
     return this.getAttribute('value') ?? '';
   }
   set value(file: string | null) {
-    this.#authoredValue = file || null;
+    const next = file || null;
+    this.#authoredValue = next;
+    const prevAttr = this.getAttribute('value');
     this.reflectNonEmpty('value', file);
+    if (!this.isConnected) {
+      this.#pendingValueUpdate = next;
+    } else if (prevAttr === this.getAttribute('value')) {
+      const applied = this.#applyValueAttr?.(next) ?? false;
+      if (!applied) this.#pendingValueUpdate = next;
+    }
   }
 
   constructor() {
@@ -438,7 +446,11 @@ export class VsilConfigSelectElement extends Part {
     if (name === 'value') {
       if (this.#syncingValue) return;
       this.#authoredValue = after || null;
-      if (before === after || !this.isConnected) return;
+      if (before === after) return;
+      if (!this.isConnected) {
+        this.#pendingValueUpdate = this.#authoredValue;
+        return;
+      }
       const applied = this.#applyValueAttr?.(this.#authoredValue) ?? false;
       if (!applied) this.#pendingValueUpdate = this.#authoredValue;
       return;
@@ -475,16 +487,32 @@ export class VsilConfigSelectElement extends Part {
     };
 
     const syncDisplay = () => {
-      if (!alive() || !loaded || availablePaths.length === 0) return;
+      if (!alive() || !loaded) return;
+      if (availablePaths.length === 0) {
+        if (select.value !== '') select.value = '';
+        if (this.hasAttribute('value')) syncValueAttr(null);
+        if (intentStore.getFile() !== null) intentStore.setFile(null);
+        return;
+      }
       const currentFile = intentStore.getFile();
+      const statusFile = client.status.get().file;
       if (currentFile !== null) {
         if (availablePaths.includes(currentFile)) {
           if (select.value !== currentFile) select.value = currentFile;
           if (this.getAttribute('value') !== currentFile) syncValueAttr(currentFile);
+          return;
         }
+        // Reconcile unlisted intentStore files back to the valid displayed/fallback choice so display,
+        // value attribute, intentStore.getFile(), and POST api/run never diverge.
+        const reconciled =
+          (select.value && availablePaths.includes(select.value) ? select.value : null) ??
+          (statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null) ??
+          availablePaths[0]!;
+        if (select.value !== reconciled) select.value = reconciled;
+        if (this.getAttribute('value') !== reconciled) syncValueAttr(reconciled);
+        intentStore.setFile(reconciled);
         return;
       }
-      const statusFile = client.status.get().file;
       const fallback =
         statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null;
       if (fallback !== null) {
@@ -572,12 +600,16 @@ export class VsilConfigSelectElement extends Part {
       if (loaded) {
         if (nextFile !== null && availablePaths.includes(nextFile)) {
           select.value = nextFile;
+          if (this.getAttribute('value') !== nextFile) syncValueAttr(nextFile);
           intentStore.setFile(nextFile);
         } else if (nextFile === null) {
           intentStore.setFile(null);
           syncDisplay();
+        } else {
+          syncDisplay();
         }
       } else {
+        pendingValue = nextFile;
         intentStore.setFile(nextFile);
       }
       return true;

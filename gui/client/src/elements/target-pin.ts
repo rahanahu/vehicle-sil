@@ -487,6 +487,16 @@ export function bindPinnedSpeedSelect(options: {
       }
       return;
     }
+    // `Enter` confirms/closes an open popup without starting a new direct navigation gesture; keep the popup's pin
+    // intact until `change` / `keyup('Enter')` clears it.
+    if (ev.key === 'Enter') return;
+    // Native `<select>` popups swallow `keydown` while open. Receiving a fresh non-repeat `keydown` with no held
+    // keys therefore proves any prior popup was already dismissed without `change`/`blur`/`Escape`/`Enter`
+    // (e.g. same-option click, double-click close, `Space`+click, `F4` toggle, or `Alt+ArrowUp`).
+    if (popupOpen && heldKeys.size === 0) {
+      popupOpen = false;
+      pin = undefined;
+    }
     if (isPopupOpenKey) popupOpen = true;
     else heldKeys.add(ev.key);
     if (pin === undefined) {
@@ -521,6 +531,9 @@ export function bindPinnedSpeedSelect(options: {
     const currentPin = pin;
     if (heldKeys.size === 0) {
       pin = undefined;
+      popupOpen = false;
+    } else {
+      // Direct keyboard navigation (`change` while a key is held) cannot occur inside a native popup.
       popupOpen = false;
     }
     if (!alive()) return;

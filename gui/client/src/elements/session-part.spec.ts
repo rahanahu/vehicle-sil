@@ -1048,4 +1048,101 @@ describe('<vsil-config-select>', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('applies detached config.value updates on reconnect to the same session and keeps display, attribute, intent, and Start aligned for unlisted files', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+        { path: 'c.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    cfg.setAttribute('value', 'b.yaml');
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, run);
+    document.body.append(session);
+    await settle();
+
+    const sel = cfg.querySelector('select')!;
+    expect(sel.value).toBe('b.yaml');
+    expect(session.intent.getFile()).toBe('b.yaml');
+
+    // User selects a.yaml.
+    sel.value = 'a.yaml';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(session.intent.getFile()).toBe('a.yaml');
+
+    // 1. Detached value update (`config.value = 'c.yaml'`) then reconnect to the SAME session must apply 'c.yaml'.
+    cfg.remove();
+    cfg.value = 'c.yaml';
+    session.prepend(cfg);
+    await settle();
+
+    const selAfter = cfg.querySelector('select')!;
+    expect(selAfter.value).toBe('c.yaml');
+    expect(cfg.value).toBe('c.yaml');
+    expect(cfg.getAttribute('value')).toBe('c.yaml');
+    expect(session.intent.getFile()).toBe('c.yaml');
+
+    // Adjacent path: detached `setAttribute('value', 'b.yaml')` also applies on reconnect to the same session.
+    cfg.remove();
+    cfg.setAttribute('value', 'b.yaml');
+    session.prepend(cfg);
+    await settle();
+    expect(cfg.querySelector('select')!.value).toBe('b.yaml');
+    expect(session.intent.getFile()).toBe('b.yaml');
+
+    // Adjacent path: detached `config.value = 'b.yaml'` (matching teardown-restored authored value) after user chose 'a.yaml' applies 'b.yaml'.
+    const selMid = cfg.querySelector('select')!;
+    selMid.value = 'a.yaml';
+    selMid.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(session.intent.getFile()).toBe('a.yaml');
+    cfg.remove();
+    cfg.value = 'b.yaml';
+    session.prepend(cfg);
+    await settle();
+    expect(cfg.querySelector('select')!.value).toBe('b.yaml');
+    expect(session.intent.getFile()).toBe('b.yaml');
+
+    // Adjacent path: plain remove + re-append without changing value still preserves user selection 'a.yaml'.
+    const selPlain = cfg.querySelector('select')!;
+    selPlain.value = 'a.yaml';
+    selPlain.dispatchEvent(new Event('change', { bubbles: true }));
+    cfg.remove();
+    session.prepend(cfg);
+    await settle();
+    expect(cfg.querySelector('select')!.value).toBe('a.yaml');
+    expect(session.intent.getFile()).toBe('a.yaml');
+
+    // 2. Unlisted `config.value = 'unknown.yaml'` while loaded must keep attribute, select, and intent aligned immediately.
+    cfg.value = 'unknown.yaml';
+    expect(cfg.querySelector('select')!.value).toBe('a.yaml');
+    expect(cfg.getAttribute('value')).toBe('a.yaml');
+    expect(cfg.value).toBe('a.yaml');
+    expect(session.intent.getFile()).toBe('a.yaml');
+
+    // 3. Unlisted `session.intent.setFile('unknown.yaml')` while loaded must reconcile intent so display and POST api/run agree.
+    session.intent.setFile('unknown.yaml');
+    expect(cfg.querySelector('select')!.value).toBe('a.yaml');
+    expect(cfg.getAttribute('value')).toBe('a.yaml');
+    expect(cfg.value).toBe('a.yaml');
+    expect(session.intent.getFile()).toBe('a.yaml');
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'a.yaml' });
+
+    // Next valid operation: valid selection 'c.yaml' still works cleanly.
+    cfg.value = 'c.yaml';
+    expect(cfg.querySelector('select')!.value).toBe('c.yaml');
+    expect(cfg.getAttribute('value')).toBe('c.yaml');
+    expect(session.intent.getFile()).toBe('c.yaml');
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'c.yaml' });
+  });
 });

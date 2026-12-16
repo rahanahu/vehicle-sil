@@ -89,6 +89,7 @@ export class VsilScenarioSelectElement extends Part {
           if (intentStore.get().scenario || intentStore.get().case) {
             lastScenario = '';
             intentStore.update({ scenario: '', case: '' });
+            if (!alive() || file !== asked || seq !== requestSeq) return;
           }
           // Reset `file` after clearing so a subsequent status transition can retry without looping immediately.
           file = undefined;
@@ -193,6 +194,7 @@ export class VsilVariantSelectElement extends Part {
           const variants = checked.variants ?? [];
           if (variants.length === 0) {
             clear();
+            if (!alive() || lastFile !== file || nextController.signal.aborted) return;
             loaded = true;
             return;
           }
@@ -210,6 +212,7 @@ export class VsilVariantSelectElement extends Part {
         () => {
           if (!alive() || lastFile !== file || nextController.signal.aborted) return;
           clear();
+          if (!alive() || lastFile !== file || nextController.signal.aborted) return;
           lastFile = undefined;
         },
       );
@@ -327,6 +330,7 @@ export class VsilCaseSelectElement extends Part {
           const options = caseOptionsFor(checked.scenario, activeVariant);
           if (options.length === 0) {
             clear();
+            if (!alive() || key !== nextKey || nextController.signal.aborted) return;
             loaded = true;
             return;
           }
@@ -351,6 +355,7 @@ export class VsilCaseSelectElement extends Part {
         () => {
           if (!alive() || key !== nextKey || nextController.signal.aborted) return;
           clear();
+          if (!alive() || key !== nextKey || nextController.signal.aborted) return;
           // Clear key after clear() so clearing intentStore.case does not immediately re-trigger a retry loop,
           // while allowing a subsequent status or intent transition to recover cleanly.
           key = null;

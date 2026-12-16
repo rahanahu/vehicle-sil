@@ -1244,4 +1244,145 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     expect(front.spies.setSpeed).toHaveBeenCalledTimes(3);
     expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
   });
+
+  it('does not lock out keyboard speed changes after popup dismissal without change/blur (click x2, idle click x2, F4, Alt+Arrow, Space+click)', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    const part = await mount('vsil-time-controls', front, { speeds: '0.5 1 5 max' });
+    const speedSel = part.querySelector('select')!;
+
+    // 1. Same-option / double-click close on Run A -> switch to Run B -> first ArrowDown succeeds on B.
+    await userEvent.click(speedSel);
+    await userEvent.click(speedSel);
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+
+    // 2. Click x2 close on Run B -> ArrowDown on Run B -> switch to Run A -> first ArrowDown succeeds on A.
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.click(speedSel);
+    await userEvent.click(speedSel);
+    await userEvent.keyboard('{ArrowDown}');
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(2);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(3);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
+
+    // 3. Idle click x2 close -> Run B starts externally -> first ArrowDown succeeds on B.
+    front.cells.status.patch({ run: 'none', run_id: null, target: null });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.click(speedSel);
+    await userEvent.click(speedSel);
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(4);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+
+    // 4. Alt+ArrowDown -> Alt+ArrowUp close on Run B -> switch to Run A -> first ArrowDown succeeds on A.
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.focus();
+    await userEvent.keyboard('{Alt>}{ArrowDown}{/Alt}');
+    await userEvent.keyboard('{Alt>}{ArrowUp}{/Alt}');
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(5);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
+
+    // 5. Space -> click select close on Run A -> switch to Run B -> first ArrowDown succeeds on B.
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.focus();
+    await userEvent.keyboard('{Space}');
+    await userEvent.click(speedSel);
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(6);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+
+    // 6a. Real Chromium F4 opens native popup (2nd F4 does not close on Linux Chromium): keeping it open across
+    // Run B -> Run A blocks ArrowDown + Enter, then immediate ArrowDown on A succeeds.
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.focus();
+    await userEvent.keyboard('{F4}{F4}');
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await userEvent.keyboard('{Enter}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(6);
+    expect(speedSel.value).toBe('1');
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(7);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
+
+    // 6b. Real Chromium F4 open -> Alt+ArrowUp close on Run A -> switch to Run B -> first ArrowDown succeeds on B.
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.focus();
+    await userEvent.keyboard('{F4}');
+    await userEvent.keyboard('{Alt>}{ArrowUp}{/Alt}');
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(8);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+
+    // 6c. Non-opening / toggle-closing F4 (e.g. macOS Chromium where F4 emits keydown+keyup without opening a popup):
+    // Run B -> F4 keydown+keyup -> switch to Run A -> first ArrowDown succeeds on A.
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.focus();
+    speedSel.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'F4', repeat: false, bubbles: true }),
+    );
+    speedSel.dispatchEvent(new KeyboardEvent('keyup', { key: 'F4', bubbles: true }));
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(9);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
+
+    // 7. Adjacent path: click x2 close on Run A -> switch to Run B -> Space + ArrowDown + Enter on B succeeds.
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.click(speedSel);
+    await userEvent.click(speedSel);
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{Space}');
+    await userEvent.keyboard('{ArrowDown}');
+    await userEvent.keyboard('{Enter}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(10);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+
+    // 8. Adjacent path: Space popup kept OPEN across Run B -> Run A still blocks ArrowDown + Enter, then immediate ArrowDown on A succeeds.
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.focus();
+    await userEvent.keyboard('{Space}');
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await userEvent.keyboard('{Enter}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(10);
+    expect(speedSel.value).toBe('1');
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(11);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
+  });
 });
