@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-from .contracts import StepCoordinatorPhase
+from .contracts import StepCoordinatorPhase, VariableRefInput
 from .refusal import Refused
 from .source import Sample
 from .variables_state import (
@@ -129,16 +129,58 @@ def _values_equal(a: object, b: object) -> bool:
     return a == b
 
 
-def parse_read_refs(read_map: Mapping[str, str] | None) -> dict[str, tuple[str, str]]:
-    """Validates and splits `read` alias mappings of the form `<peer>.<variable>`."""
+def parse_read_refs(
+    read_map: Mapping[str, str | VariableRefInput | Mapping[str, Any]] | None,
+) -> dict[str, tuple[str, str]]:
+    """Validates and normalizes `read` alias mappings (`<peer>.<variable>` or `{peer, name}`)."""
     out: dict[str, tuple[str, str]] = {}
     for alias, ref in (read_map or {}).items():
+        if not isinstance(alias, str) or not alias:
+            fail_step(
+                400,
+                "invalid-field",
+                f"read alias must be a non-empty string, got {alias!r}",
+                mutated=False,
+                phase="validate",
+            )
+        if isinstance(ref, VariableRefInput):
+            out[alias] = (ref.peer, ref.name)
+            continue
+        if isinstance(ref, Mapping):
+            if set(ref) != {"peer", "name"}:
+                fail_step(
+                    400,
+                    "invalid-field",
+                    f"read[{alias!r}] must have exact keys {{'peer', 'name'}}, got {sorted(map(str, ref))!r}",
+                    mutated=False,
+                    phase="validate",
+                )
+            peer = ref["peer"]
+            var = ref["name"]
+            if not isinstance(peer, str) or not peer or not isinstance(var, str) or not var:
+                fail_step(
+                    400,
+                    "invalid-field",
+                    f"read[{alias!r}] peer and name must be non-empty strings",
+                    mutated=False,
+                    phase="validate",
+                )
+            out[alias] = (peer, var)
+            continue
+        if not isinstance(ref, str):
+            fail_step(
+                400,
+                "invalid-field",
+                f"read[{alias!r}] must be '<peer>.<variable>' or {{peer, name}}, got {ref!r}",
+                mutated=False,
+                phase="validate",
+            )
         peer, sep, var = ref.partition(".")
         if not (peer and sep and var):
             fail_step(
                 400,
                 "invalid-field",
-                f"read[{alias!r}] must be '<peer>.<variable>', got {ref!r}",
+                f"read[{alias!r}] must be '<peer>.<variable>' or {{peer, name}}, got {ref!r}",
                 mutated=False,
                 phase="validate",
             )

@@ -1516,6 +1516,7 @@ class Variables:
         peer_names: list[str] | None = None,
         ended_sim_ms: int | None = None,
         snapshot: MergedSnapshot | None = None,
+        local_pause: tuple[int | None, int | None, bool] | None = None,
     ) -> dict:
         """Projects an authoritative `MergedSnapshot` (active paused) or frozen ended state into `RunSnapshotResponse`."""
         effective_snapshot = (
@@ -1533,6 +1534,7 @@ class Variables:
             ended_sim_ms=ended_sim_ms,
             reason=self.reason,
             snapshot=effective_snapshot,
+            local_pause=local_pause,
         )
 
     # ------------------------------------------------------------ writes

@@ -2136,6 +2136,12 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
                 "sample_ms": 0, "sample_ns": 0, "sample_seq": 1,
                 "values": {"x": 0.5}, "availability": {"x": "inactive"},
             },
+            "Ghost": {
+                "status": "missing", "connected": False, "virtual_time": None,
+                "step_ns": None, "sample_period_ns": None,
+                "sample_ms": None, "sample_ns": None, "sample_seq": None,
+                "values": {}, "availability": {},
+            },
         },
     }
     C.RunSnapshotResponse.model_validate(snap_payload)
@@ -2422,6 +2428,62 @@ def test_run_request_if_current_and_check_request_separation() -> None:
     assert cond_schema["additionalProperties"] is False
     run_id_branches = cond_schema["properties"]["run_id"]["anyOf"]
     assert {"type": "null"} in run_id_branches
+
+
+def test_step_and_read_variable_ref_input_and_snapshot_missing_status_contracts() -> None:
+    """Validates VariableRefInput dual-form StepAndReadRequest.read and RunSnapshotPeer 'missing' status."""
+    from vehicle_sil_gui.openapi import build_openapi_document
+
+    vref = C.VariableRefInput.model_validate({"peer": "ecu.left", "name": "eng.rpm"})
+    assert (vref.peer, vref.name) == ("ecu.left", "eng.rpm")
+    for bad_ref in (
+        {"peer": "", "name": "rpm"},
+        {"peer": "ecu.left", "name": ""},
+        {"peer": "ecu.left"},
+        {"name": "rpm"},
+        {"peer": "ecu.left", "name": "rpm", "extra": 1},
+        {"peer": 1, "name": "rpm"},
+        {"peer": "ecu.left", "name": None},
+    ):
+        with pytest.raises(ValidationError):
+            C.VariableRefInput.model_validate(bad_ref)
+
+    req = C.StepAndReadRequest.model_validate({
+        "instance": "i1",
+        "step_ms": 10,
+        "read": {
+            "str_ref": "Engine.engine.speed",
+            "obj_ref": {"peer": "ecu.left", "name": "rpm"},
+            "obj_dot_var": {"peer": "ecu.right", "name": "eng.temp"},
+        },
+    })
+    assert req.read is not None
+    assert req.read["str_ref"] == "Engine.engine.speed"
+    assert isinstance(req.read["obj_ref"], C.VariableRefInput)
+    assert (req.read["obj_ref"].peer, req.read["obj_ref"].name) == ("ecu.left", "rpm")
+
+    for bad_read in (
+        {"": "Engine.rpm"},
+        {"": {"peer": "Engine", "name": "rpm"}},
+        {"x": "NoDot"},
+        {"x": ".var"},
+        {"x": "peer."},
+        {"x": ""},
+        {"x": 123},
+        {"x": {"peer": "", "name": "rpm"}},
+        {"x": {"peer": "ecu.left", "name": ""}},
+        {"x": {"peer": "ecu.left", "name": "rpm", "extra": 1}},
+    ):
+        with pytest.raises(ValidationError):
+            C.StepAndReadRequest.model_validate({"instance": "i1", "step_ms": 10, "read": bad_read})
+
+    doc = build_openapi_document()
+    schemas = doc["components"]["schemas"]
+    assert "VariableRefInput" in schemas
+    vref_schema = schemas["VariableRefInput"]
+    assert set(vref_schema["required"]) == {"peer", "name"}
+    assert vref_schema["additionalProperties"] is False
+    assert "missing" in schemas["RunSnapshotPeer"]["properties"]["status"]["enum"]
 
 
 

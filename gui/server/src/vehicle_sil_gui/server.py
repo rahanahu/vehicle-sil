@@ -224,8 +224,9 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "`409 snapshot-unavailable`, Control Server RPC or availability projection failures with "
                   "`502 snapshot-failed` or `504 snapshot-timeout`, invalid/unknown query keys or empty `peer` with "
                   "`400 invalid-field`, mismatched `instance` with `409 session-changed`, unknown `run_id` with "
-                  "`404 not-found`, unready variables with `409 variables-not-ready`, and unknown `peer` names with "
-                  "`400 unknown-participant`."
+                  "`404 not-found`, and unready variables with `409 variables-not-ready`. Unknown `peer` names "
+                  "return `status: \"missing\"` with empty variables (issuing zero gRPC calls when all requested "
+                  "peers are unknown)."
               )),
     RouteSpec("POST", "/api/runs/{run_id}/step-and-read", "post_step_and_read", "stepAndRead",
               "Write variables, advance virtual time with time_epoch CAS, settle snapshot, and reconcile writes",
@@ -236,7 +237,9 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               description=(
                   "Single-round-trip coordinated step: optionally submits writes (recording them for "
                   "`GET /api/recording`), advances virtual time via `step` or `run_until` guarded by `if_time_epoch`, "
-                  "waits for target pause, settles requested variable readings, and reconciles write outcomes. "
+                  "waits for target pause, settles requested variable readings (`read` accepts `\"<peer>.<variable>\"` "
+                  "strings or `{peer, name}` `VariableRefInput` objects; unknown references return `status: \"missing\"` "
+                  "with zero snapshot RPCs when all requested reads are unknown), and reconciles write outcomes. "
                   "Uses a non-queued single active slot rejecting conflicting mutations with `409 step-in-progress` "
                   "(`detail.mutated: false`). All structured `4xx`/`5xx` handler errors include "
                   "`StepAndReadErrorDetail` with mandatory `mutated`."

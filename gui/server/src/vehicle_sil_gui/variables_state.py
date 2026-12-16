@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 import math
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import ValidationError
 from vehicle_sil_control.protocol import STEP_MS_MAX as AT_MS_MAX
@@ -670,6 +670,37 @@ def validate_ended_snapshot(
         )
 
 
+def missing_run_snapshot_peer() -> dict[str, Any]:
+    """Returns the canonical `RunSnapshotPeer` payload for an unknown `?peer=` reference."""
+    return {
+        "status": "missing",
+        "connected": False,
+        "virtual_time": None,
+        "step_ns": None,
+        "sample_period_ns": None,
+        "sample_ms": None,
+        "sample_ns": None,
+        "sample_seq": None,
+        "values": {},
+        "availability": {},
+    }
+
+
+def _format_run_snapshot_peer(peer: _Peer, proj: ProjectedPeerSnapshot) -> dict[str, Any]:
+    return {
+        "status": proj.status,
+        "connected": proj.connected,
+        "virtual_time": proj.virtual_time,
+        "step_ns": peer.step_ns,
+        "sample_period_ns": peer.sample_period_ns,
+        "sample_ms": None if proj.sample is None else proj.sample.time_ns // NS_PER_MS,
+        "sample_ns": None if proj.sample is None else proj.sample.time_ns,
+        "sample_seq": proj.sample.sequence if (proj.sample is not None and proj.sample.sequence >= 1) else None,
+        "values": proj.values,
+        "availability": proj.availability,
+    }
+
+
 def build_run_snapshot_payload(
     *,
     instance: str,
@@ -681,49 +712,47 @@ def build_run_snapshot_payload(
     ended_sim_ms: int | None,
     reason: str | None,
     snapshot: MergedSnapshot | None = None,
+    local_pause: tuple[int | None, int | None, bool] | None = None,
 ) -> dict:
     """Projects an authoritative `MergedSnapshot` (active paused) or frozen ended snapshot into `RunSnapshotResponse`."""
     del watch_time, ended_sim_ms
-    if run_state == "paused" and snapshot is None:
-        raise ValueError("authoritative snapshot is required when run_state == 'paused'")
     if run_state == "ended" and (snapshot is None or not snapshot.all_ended):
         raise SnapshotProjectionError(
             "snapshot-unavailable",
             f"the final snapshot for ended run {run_id!r} is unavailable",
             http_status=409,
         )
-    assert snapshot is not None
-    selected = [peers[name] for name in peer_names] if peer_names is not None else list(peers.values())
-
-    sim_ns: int = snapshot.time.now_ns
-    time_epoch: int = snapshot.time.time_epoch
-    holding = False if run_state == "ended" else _time_is_holding(snapshot.time)
+    all_unknown = peer_names is not None and not any(name in peers for name in peer_names)
+    if snapshot is not None:
+        sim_ns: int | None = snapshot.time.now_ns
+        time_epoch: int | None = snapshot.time.time_epoch
+        holding = False if run_state == "ended" else _time_is_holding(snapshot.time)
+    elif run_state == "paused" and all_unknown and local_pause is not None:
+        sim_ns, time_epoch, holding = local_pause
+    else:
+        raise ValueError("authoritative snapshot is required when run_state == 'paused'")
 
     out_peers: dict[str, dict] = {}
-    for peer in selected:
-        proj = project_merged_snapshot_peer(
-            peer,
-            snapshot=snapshot,
-            run_state=run_state,
-        )
-        out_peers[peer.name] = {
-            "status": proj.status,
-            "connected": proj.connected,
-            "virtual_time": proj.virtual_time,
-            "step_ns": peer.step_ns,
-            "sample_period_ns": peer.sample_period_ns,
-            "sample_ms": None if proj.sample is None else proj.sample.time_ns // NS_PER_MS,
-            "sample_ns": None if proj.sample is None else proj.sample.time_ns,
-            "sample_seq": proj.sample.sequence if (proj.sample is not None and proj.sample.sequence >= 1) else None,
-            "values": proj.values,
-            "availability": proj.availability,
-        }
+    if peer_names is None:
+        for peer in peers.values():
+            assert snapshot is not None
+            proj = project_merged_snapshot_peer(peer, snapshot=snapshot, run_state=run_state)
+            out_peers[peer.name] = _format_run_snapshot_peer(peer, proj)
+    else:
+        for name in peer_names:
+            peer = peers.get(name)
+            if peer is None:
+                out_peers[name] = missing_run_snapshot_peer()
+                continue
+            assert snapshot is not None
+            proj = project_merged_snapshot_peer(peer, snapshot=snapshot, run_state=run_state)
+            out_peers[name] = _format_run_snapshot_peer(peer, proj)
 
     return {
         "instance": instance,
         "run_id": run_id,
         "run_state": run_state,
-        "sim_ms": sim_ns // NS_PER_MS,
+        "sim_ms": None if sim_ns is None else sim_ns // NS_PER_MS,
         "sim_ns": sim_ns,
         "time_epoch": time_epoch,
         "holding": holding,

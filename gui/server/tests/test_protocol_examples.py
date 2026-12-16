@@ -2238,6 +2238,53 @@ def test_protocol_contract_schemas_catch_drift() -> None:
     with pytest.raises(jsonschema.ValidationError):
         check_v.validate({"file": "simulation.yaml", "if_current": {"instance": "abc", "run_id": None}})
 
+    # POST /api/runs/{run_id}/step-and-read accepts mixed "<peer>.<var>" and VariableRefInput {peer, name}
+    step_v = validators["req:POST /api/runs/{run_id}/step-and-read"]
+    step_v.validate({
+        "instance": "abc",
+        "step_ms": 10,
+        "read": {
+            "a": "Engine.engine.speed",
+            "b": {"peer": "ecu.left", "name": "rpm"},
+        },
+    })
+    for bad_step_read in (
+        {"instance": "abc", "step_ms": 10, "read": {"a": ""}},
+        {"instance": "abc", "step_ms": 10, "read": {"a": {"peer": "", "name": "rpm"}}},
+        {"instance": "abc", "step_ms": 10, "read": {"a": {"peer": "ecu.left", "name": ""}}},
+        {"instance": "abc", "step_ms": 10, "read": {"a": {"peer": "ecu.left", "name": "rpm", "extra": 1}}},
+        {"instance": "abc", "step_ms": 10, "read": {"a": 123}},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            step_v.validate(bad_step_read)
+
+    # GET /api/runs/{run_id}/snapshot response accepts status="missing"
+    snap_v = validators["resp:GET /api/runs/{run_id}/snapshot"]
+    snap_v.validate({
+        "instance": "abc",
+        "run_id": "abc-1",
+        "run_state": "paused",
+        "sim_ms": 10,
+        "sim_ns": 10_000_000,
+        "time_epoch": 2,
+        "holding": False,
+        "reason": None,
+        "peers": {
+            "Ghost": {
+                "status": "missing",
+                "connected": False,
+                "virtual_time": None,
+                "step_ns": None,
+                "sample_period_ns": None,
+                "sample_ms": None,
+                "sample_ns": None,
+                "sample_seq": None,
+                "values": {},
+                "availability": {},
+            },
+        },
+    })
+
     # WS server schema precision: seq/t_ms on all launcher events, tightened summaries, non-empty availability, float scenario ms
     ws_srv_v = validators["WsServerMessage"]
     for bad_ev_frame in (

@@ -110,7 +110,7 @@ def _emit_state(
 
 
 def test_run_snapshot_all_status_branches_and_query_validation() -> None:
-    """Covers all 8 decision branches (503, 400, 409 session-changed, 404, 409 not-ready, 400 peer, 409 not-paused, 200)."""
+    """Covers all decision branches (503, 400, 409 session-changed, 404, 409 not-ready, 409 not-paused, 200)."""
 
     async def scenario() -> None:
         sources: list[_SnapshotSource] = []
@@ -196,12 +196,18 @@ def test_run_snapshot_all_status_branches_and_query_validation() -> None:
             src.sink.on_synced()
             _emit_state(fake_run, rev=1, paused=False, paused_at_ms=None, holding=False, time_epoch=1)
 
-            # 6. Unknown ?peer= -> 400 unknown-participant (checked before not-paused)
+            # 6. Active run running (!paused && !ended) -> 409 not-paused (both mixed and all-unknown 0-RPC)
+            src.calls.clear()
             code, err = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Engine&peer=Ghost")
-            assert code == 400 and err["error"]["code"] == "unknown-participant"
-            assert err["error"]["detail"] == {"peer": "Ghost"}
+            assert code == 409 and err["error"]["code"] == "not-paused", (code, err)
+            assert err["error"]["detail"] is None
 
-            # 7. Active run running (!paused && !ended) -> 409 not-paused
+            src.calls.clear()
+            code, err = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost")
+            assert code == 409 and err["error"]["code"] == "not-paused", (code, err)
+            assert src.calls == []
+
+            # 7. Active run running without ?peer= -> 409 not-paused
             code, err = await env.client.get(f"api/runs/{run_id}/snapshot")
             assert code == 409 and err["error"]["code"] == "not-paused"
             assert err["error"]["detail"] is None
@@ -232,10 +238,43 @@ def test_run_snapshot_all_status_branches_and_query_validation() -> None:
             assert eng["values"] == {"engine.speed": 1500.0, "engine.throttle": 50.0}
             assert eng["availability"] == {"engine.speed": "inactive", "engine.throttle": "active"}
 
+            src.calls.clear()
             code, filtered = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Engine")
             assert code == 200, filtered
             RunSnapshotResponse.model_validate(filtered)
             assert list(filtered["peers"]) == ["Engine"]
+            assert src.calls == [(["Engine"], True)]
+
+            # Mixed known + unknown ?peer= queries only known peer and marks unknown peer as "missing"
+            src.calls.clear()
+            code, mixed = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Engine&peer=Ghost")
+            assert code == 200, mixed
+            RunSnapshotResponse.model_validate(mixed)
+            assert src.calls == [(["Engine"], True)]
+            assert list(mixed["peers"]) == ["Engine", "Ghost"]
+            assert mixed["peers"]["Engine"]["status"] == "observed"
+            assert mixed["peers"]["Ghost"] == {
+                "status": "missing",
+                "connected": False,
+                "virtual_time": None,
+                "step_ns": None,
+                "sample_period_ns": None,
+                "sample_ms": None,
+                "sample_ns": None,
+                "sample_seq": None,
+                "values": {},
+                "availability": {},
+            }
+
+            # All-unknown ?peer= makes ZERO gRPC calls and returns "missing"
+            src.calls.clear()
+            code, all_miss = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost")
+            assert code == 200, all_miss
+            RunSnapshotResponse.model_validate(all_miss)
+            assert src.calls == []
+            assert all_miss["peers"]["Ghost"]["status"] == "missing"
+            assert all_miss["sim_ns"] == 10 * MS
+            assert all_miss["time_epoch"] == 2
 
             # 1. Server shutting down (closing=True) -> 503 shutting-down (highest priority, even before query check)
             env.server.runs._closing = True
@@ -431,8 +470,8 @@ def test_run_snapshot_returns_not_paused_when_run_resumes_mid_refresh() -> None:
     asyncio.run(scenario())
 
 
-def test_run_snapshot_peer_removed_during_refresh_returns_unknown_participant() -> None:
-    """If a requested ?peer= disappears during refresh(), GET /snapshot returns 400 unknown-participant."""
+def test_run_snapshot_peer_removed_during_refresh_returns_missing() -> None:
+    """If a requested ?peer= disappears during refresh(), GET /snapshot returns 200 with status='missing'."""
 
     async def scenario() -> None:
         sources: list[_SnapshotSource] = []
@@ -465,9 +504,21 @@ def test_run_snapshot_peer_removed_during_refresh_returns_unknown_participant() 
                 s.sink.on_peers([], ["Dashboard"])
 
             src.on_read = drop_dashboard_during_read
-            code, err = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Dashboard")
-            assert code == 400 and err["error"]["code"] == "unknown-participant", (code, err)
-            assert err["error"]["detail"] == {"peer": "Dashboard"}
+            code, snap = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Dashboard")
+            assert code == 200, (code, snap)
+            RunSnapshotResponse.model_validate(snap)
+            assert snap["peers"]["Dashboard"] == {
+                "status": "missing",
+                "connected": False,
+                "virtual_time": None,
+                "step_ns": None,
+                "sample_period_ns": None,
+                "sample_ms": None,
+                "sample_ns": None,
+                "sample_seq": None,
+                "values": {},
+                "availability": {},
+            }
             await fake_run.finish()
 
     asyncio.run(scenario())
@@ -2532,5 +2583,137 @@ def test_run_snapshot_ended_mid_run_disconnect_with_declared_availability_does_n
             assert snap["peers"]["Body"]["availability"] == {"io.lamp": "active", "rpm": "active"}
 
     asyncio.run(scenario())
+
+
+def test_run_snapshot_missing_peer_zero_rpc_syntax_400_and_known_omission_409() -> None:
+    """Verifies all-unknown 0-RPC missing, mixed known+unknown, query syntax 400, ended 0-RPC, and known RPC omission 409."""
+
+    class _OmitEngineSource(_SnapshotSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.omit_peers: set[str] = set()
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            self.calls.append((list(peers), settle))
+            if self.fail_next is not None:
+                err, self.fail_next = self.fail_next, None
+                raise err
+            returned = [p for p in peers if p not in self.omit_peers]
+            settled_map = {p: self.peer_settled.get(p, self.consistent) for p in returned}
+            return SnapshotInfo(
+                time=self.time,
+                samples={p: self.samples.get(p) for p in returned},
+                consistent=self.consistent,
+                settled=self.consistent and all(settled_map.values()),
+                peer_settled=settled_map,
+                peer_availability={p: dict(self.peer_availability[p]) for p in returned if p in self.peer_availability},
+                peer_connected={p: self.peer_connected.get(p, True) for p in returned},
+                peer_virtual_time={p: True for p in returned},
+            )
+
+    async def run_test() -> None:
+        sources: list[_OmitEngineSource] = []
+
+        def make_source(_addr: str, _tok: str) -> _OmitEngineSource:
+            src = _OmitEngineSource()
+            sources.append(src)
+            return src
+
+        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
+            assert st == 200, started
+            run_id = started["run_id"]
+            fake_run = env.runtime.runs[-1]
+            await fake_run.started.wait()
+            fake_run.emit("control_server", address="127.0.0.1:50080", tls=False, credentials="")
+            src = sources[-1]
+            assert src.sink is not None
+            schema = [{"name": "rpm", "type": "integer", "role": "output"}]
+            src.sink.on_peers([
+                PeerInfo("Engine", "e1", True, schema, virtual_time=True),
+                PeerInfo("ecu.left", "l1", True, schema, virtual_time=True),
+            ], [])
+            src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=2)
+            src.samples = {
+                "Engine": ListSample("e1", 10 * MS, 2, [1500]),
+                "ecu.left": ListSample("l1", 10 * MS, 2, [750]),
+            }
+            src.peer_connected = {"Engine": True, "ecu.left": True}
+            src.peer_settled = {"Engine": True, "ecu.left": True}
+            src.sink.on_time(src.time)
+            src.sink.on_synced()
+            _emit_state(fake_run, rev=1, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+
+            # 1. Syntax violations -> 400 invalid-field with 0 RPCs
+            src.calls.clear()
+            for bad_qs in ("peer=", "peer=Engine&peer=", "peers=Engine", "peer"):
+                code, err = await env.client.get(f"api/runs/{run_id}/snapshot?{bad_qs}")
+                assert code == 400 and err["error"]["code"] == "invalid-field", (bad_qs, code, err)
+            assert src.calls == []
+
+            # 2. All-unknown ?peer= -> 200 missing with 0 RPCs (no wildcard full read)
+            src.calls.clear()
+            code, all_miss = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost1&peer=ghost.ecu")
+            assert code == 200, all_miss
+            RunSnapshotResponse.model_validate(all_miss)
+            assert src.calls == []
+            assert list(all_miss["peers"]) == ["Ghost1", "ghost.ecu"]
+            assert all(all_miss["peers"][p]["status"] == "missing" for p in ("Ghost1", "ghost.ecu"))
+
+            # 3. Normal control + mixed known + unknown (including dotted known peer)
+            src.calls.clear()
+            code, mixed = await env.client.get(f"api/runs/{run_id}/snapshot?peer=ecu.left&peer=Ghost1")
+            assert code == 200, mixed
+            RunSnapshotResponse.model_validate(mixed)
+            assert src.calls == [(["ecu.left"], True)]
+            assert mixed["peers"]["ecu.left"]["status"] == "observed"
+            assert mixed["peers"]["ecu.left"]["values"] == {"rpm": 750}
+            assert mixed["peers"]["Ghost1"]["status"] == "missing"
+            assert mixed["peers"]["Ghost1"]["values"] == {}
+            assert mixed["peers"]["Ghost1"]["availability"] == {}
+
+            # 4. Counterexample: known registered peer omitted from RPC reply -> 409 snapshot-inconsistent (NOT missing)
+            src.omit_peers = {"Engine"}
+            src.calls.clear()
+            code_omit, err_omit = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Engine&peer=Ghost1")
+            assert code_omit == 409 and err_omit["error"]["code"] == "snapshot-inconsistent", (code_omit, err_omit)
+            assert src.calls == [(["Engine"], True)]
+            src.omit_peers.clear()
+
+            # 5. Ended run with frozen final_snapshot: all-unknown & mixed make 0 RPCs
+            src.time = TimeInfo(20 * MS, False, False, True, holding=False, time_epoch=3)
+            src.consistent = False
+            src.samples = {
+                "Engine": ListSample("e1", 20 * MS, 3, [2000]),
+                "ecu.left": ListSample("l1", 20 * MS, 3, [900]),
+            }
+            src.sink.on_time(src.time)
+            fake_run.emit("phase", run=run_id, phase="stopping")
+            fake_run.emit(
+                "result",
+                run=run_id,
+                result={"vehicle_sil_run": 3, "result": "passed", "ok": True, "end": "completed"},
+                launcher_ends=True,
+                status={},
+            )
+            await fake_run.finish()
+
+            src.calls.clear()
+            code_end_miss, end_miss = await env.client.get(f"api/runs/{run_id}/snapshot?peer=Ghost1")
+            assert code_end_miss == 200, end_miss
+            RunSnapshotResponse.model_validate(end_miss)
+            assert end_miss["run_state"] == "ended"
+            assert end_miss["peers"]["Ghost1"]["status"] == "missing"
+            assert src.calls == []
+
+            code_end_mix, end_mix = await env.client.get(f"api/runs/{run_id}/snapshot?peer=ecu.left&peer=Ghost1")
+            assert code_end_mix == 200, end_mix
+            RunSnapshotResponse.model_validate(end_mix)
+            assert end_mix["peers"]["ecu.left"]["status"] == "observed"
+            assert end_mix["peers"]["ecu.left"]["values"] == {"rpm": 900}
+            assert end_mix["peers"]["Ghost1"]["status"] == "missing"
+            assert src.calls == []
+
+    asyncio.run(run_test())
 
 

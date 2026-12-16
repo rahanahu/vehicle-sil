@@ -151,7 +151,7 @@ OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {}
 QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "file": "Root-relative configuration path using `/` separators (must stay inside `--root`).",
     "instance": "Optional server instance guard (`409 session-changed` when mismatched).",
-    "peer": "Optional participant name filter (repeatable; omit to return all peers).",
+    "peer": "Optional participant name filter (repeatable; omit to return all peers; unknown names yield `status: \"missing\"` with zero gRPC calls when all requested peers are unknown).",
     "network": "CAN network name filter (repeatable).",
     "can_id": "CAN arbitration ID filter in decimal or `0x` hex (repeatable).",
     "can_id_prefix": "Raw CAN arbitration ID hex prefix filter matching numeric exact, zero-padded display prefix (3-digit STD / 8-digit EXT), or unpadded hex prefix.",
