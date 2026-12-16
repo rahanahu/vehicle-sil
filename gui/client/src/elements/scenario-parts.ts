@@ -459,7 +459,7 @@ export class VsilTimelineElement extends Part {
       }
     };
 
-    this.own(watch(client.timelineUrl, apply));
+    this.own(watch(client.timeline_url, apply));
     this.own(() => {
       abort();
       currentUrl = null;

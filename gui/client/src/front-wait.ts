@@ -22,7 +22,7 @@ export interface CloseWaitHook {
 
 export function withAbortSignal<T>(
   promise: Promise<T>,
-  signal?: AbortSignal,
+  signal?: AbortSignalLike,
   closeHook?: CloseWaitHook,
 ): Promise<T> {
   if (!signal && !closeHook) return promise;

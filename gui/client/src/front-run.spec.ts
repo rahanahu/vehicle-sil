@@ -4,7 +4,6 @@ import { HttpError, HttpTransport, fetchTransport } from './http';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
-  defaultRuntime,
   notRunning,
   ok,
   pausedState,
@@ -52,42 +51,96 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       unsubscribe();
     });
 
-    it('keeps stops of consecutive starts as separate operations', async () => {
-      const rig = await running();
-      const start1 = rig.front.run.start({}, { file: 'sim.yaml' });
-      const stop1 = rig.front.run.stop();
+    it('refuses untargeted stop during unobserved start (no reservation) and keeps stops of consecutive runs separate', async () => {
+      const rig = await open();
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
+      // PR4a replaces queued-stop-on-pending-start: untargeted stop while start is unobserved rejects starting/refused with 0 HTTP.
+      const start1 = rig.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
+      await expect(rig.front.run.stop()).rejects.toMatchObject({
+        code: 'starting',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/stop-session');
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
-      await start1;
-      await rig.turn();
-      const request1 = rig.http.expectOne('api/stop-session');
-      const start2 = rig.front.run.start({}, { file: 'sim.yaml' });
-      const stop2 = rig.front.run.stop();
-      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '3' });
-      await start2;
-      await rig.turn();
+      await rig.deliver({ type: 'session', session: summary({}, '2') });
+      const run2 = await start1;
+      expect(run2.run_id).toBe('2');
+
+      const stop2 = run2.stop();
       const request2 = rig.http.expectOne('api/stop-session');
-      expect(request1.request.body).toMatchObject({ run_id: '2', instance: 'x' });
-      expect(request2.request.body).toMatchObject({ run_id: '3', instance: 'x' });
-      request1.flush({ instance: 'x', run_id: '2' });
-      request2.flush({ instance: 'x', run_id: '3' });
-      await Promise.all([stop1, stop2]);
+      expect(request2.request.body).toMatchObject({ run_id: '2', instance: 'x' });
+      request2.flush({ instance: 'x', run_id: '2' });
+      await stop2;
+
+      await rig.deliver({
+        type: 'session',
+        session: summary(
+          {
+            state: 'ended',
+            phase: 'ended',
+            launcher: {
+              mode: 'cold',
+              pid: 1,
+              running: false,
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              end: 'stopped',
+              result: 'stopped',
+              ok: true,
+              message: 'stopped',
+              scenario: null,
+            },
+            allowed: serverAllowed(4, startOk, notRunning),
+          },
+          '2',
+        ),
+      });
+
+      const start3 = rig.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
+      const run3Req = rig.http.expectOne('api/run');
+      expect(run3Req.request.body).toMatchObject({ if_current: { instance: 'x', run_id: '2' } });
+      run3Req.flush({ instance: 'x', run_id: '3' });
+      await rig.deliver({ type: 'session', session: summary({}, '3') });
+      const run3 = await start3;
+      const stop3 = run3.stop();
+      const request3 = rig.http.expectOne('api/stop-session');
+      expect(request3.request.body).toMatchObject({ run_id: '3', instance: 'x' });
+      request3.flush({ instance: 'x', run_id: '3' });
+      await stop3;
     });
 
-    it('does not offer a force stop for the old run while the next run starts', async () => {
+    it('refuses start immediately with 0 HTTP while stopping, keeps forceStop({ target }) usable, and rejects bare RunTarget', async () => {
       const rig = await running();
       await rig.deliver({ type: 'session', session: summary({ stop: 'requested' }) });
-      const start = rig.front.run.start({}, { file: 'sim.yaml' });
-      expect(rig.front.controls.get().force_stop.ok).toBe(false);
-      await expect(rig.front.run.forceStop({ run_id: '1', instance: 'x' })).rejects.toMatchObject({
-        code: 'starting',
+      // PR4a: start during stopping is 0-HTTP refused (never waits for stopping to finish).
+      expect(rig.front.controls.get().start.ok).toBe(false);
+      await expect(rig.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+        code: 'stopping',
+        outcome: 'refused',
       });
+      rig.http.expectNone('api/run');
+      // Bare positional RunTarget is rejected at runtime (must pass { target }).
+      await expect(
+        rig.front.run.forceStop({ run_id: '1', instance: 'x' } as never),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
       rig.http.expectNone('api/stop-session');
-      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
-      await start;
-      await expect(rig.front.run.forceStop({ run_id: '1', instance: 'x' })).rejects.toMatchObject({
-        code: 'session-changed',
-      });
-      rig.http.expectNone('api/stop-session');
+      // Explicit { target } forceStop succeeds while stopping, while mismatched target is refused.
+      await expect(
+        rig.front.run.forceStop({ target: { run_id: '99', instance: 'x' } }),
+      ).rejects.toMatchObject({ code: 'session-changed', outcome: 'refused' });
+      const forceP = rig.front.run.forceStop({ target: { run_id: '1', instance: 'x' } });
+      const forceReq = rig.http.expectOne('api/stop-session');
+      expect(forceReq.request.body).toEqual({ force: true, instance: 'x', run_id: '1' });
+      forceReq.flush({ instance: 'x', run_id: '1' });
+      await forceP;
     });
 
     it('turns force_stop on after a stop has been asked for', async () => {
@@ -118,7 +171,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       await secondStop;
     });
 
-    it('starts the run with what it was given, and says starting meanwhile', async () => {
+    it('starts the run with what it was given (plus if_current), says starting meanwhile, and resolves RunHandle', async () => {
       const rig = await open();
       await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
         type: 'synced',
@@ -127,7 +180,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       });
       const start = rig.front.run.start(
         { speed: 'max', start_paused: true, disable: ['Logger'] },
-        { file: 'sim.yaml' },
+        { file: 'sim.yaml', waitUntil: 'accepted' },
       );
       expect(rig.front.status.get().run).toBe('starting');
       expect(rig.front.controls.get().start.reason?.code).toBe('busy');
@@ -137,13 +190,16 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         speed: 'max',
         start_paused: true,
         disable: ['Logger'],
+        if_current: { instance: 'x', run_id: null },
       });
       request.flush({ instance: 'x', run_id: '1' });
-      await start;
+      await rig.deliver({ type: 'session', session: summary({}, '1') });
+      const handle = await start;
+      expect(handle.run_id).toBe('1');
       expect(rig.front.status.get().run).not.toBe('none');
     });
 
-    it('has left the ended state of the run before it when start resolves (the answer is applied first)', async () => {
+    it('has left the ended state of the run before it when start resolves', async () => {
       const rig = await open();
       const ended = summary({
         state: 'ended',
@@ -164,15 +220,18 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       );
       // A run that is over (without the launcher's end event it reads as crashed): both are what a wait for the end tests
       expect(['ended', 'crashed']).toContain(rig.front.status.get().run);
-      const start = rig.front.run.start({}, { file: 'sim.yaml' });
-      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
-      await start;
-      // `until(status, s => s.run === 'ended')` after `await start()` waits for the new run, not for the old one
+      const start = rig.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
+      const req = rig.http.expectOne('api/run');
+      expect(req.request.body).toMatchObject({ if_current: { instance: 'x', run_id: '1' } });
+      req.flush({ instance: 'x', run_id: '2' });
+      await rig.deliver({ type: 'session', session: summary({}, '2') });
+      const handle = await start;
+      expect(handle.run_id).toBe('2');
       expect(['ended', 'crashed']).not.toContain(rig.front.status.get().run);
       expect(rig.front.status.get().result).toBeNull();
     });
 
-    it('sends the intent as the request file has it: every key it was given, and no null', async () => {
+    it('sends the intent as the request file has it: every key it was given, if_current, and no null', async () => {
       const rig = await open();
       await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
         type: 'synced',
@@ -191,7 +250,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           connect: { ETH_EXT: 'eth0' },
           time_policy: 'free',
         },
-        { file: 'sim.yaml' },
+        { file: 'sim.yaml', waitUntil: 'accepted' },
       );
       const request = rig.http.expectOne('api/run');
       expect(request.request.body).toEqual({
@@ -205,13 +264,20 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         strict: true,
         connect: { ETH_EXT: 'eth0' },
         time_policy: 'free',
+        if_current: { instance: 'x', run_id: null },
       });
       request.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver({ type: 'session', session: summary({}, '1') });
       await start;
     });
 
     it('rejects a start that got no answer as unknown', async () => {
       const rig = await open();
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
       const start = rig.front.run
         .start(undefined, { file: 'sim.yaml' })
         .catch((e: unknown) => e as ActionError);
@@ -308,8 +374,16 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       });
     });
 
-    it('exposes configs(), recording(), and run.start(..., { onStarted }) on Front', async () => {
+    it('exposes configs(), recording(), returns RunHandle from run.start(), and rejects removed onStarted', async () => {
       const rig = await open();
+      await rig.deliver(
+        helloMsg({ instance: 'i1', allowed: serverAllowed(1, startOk, notRunning) }),
+        {
+          type: 'synced',
+          run_id: null,
+          last_seq: null,
+        },
+      );
       const cfgPromise = rig.front.configs();
       rig.http.expectOne('api/configs').flush({
         files: [
@@ -329,18 +403,28 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       rig.http.expectOne('api/recording').flush({ recording: null });
       expect(await recPromise).toBeNull();
 
-      let capturedId: string | null = null;
+      // Removed onStarted option must be rejected with 0 HTTP.
+      await expect(
+        rig.front.run.start(
+          { stop_at_ms: 100 },
+          { file: 'simulation.yaml', onStarted: (() => undefined) as never },
+        ),
+      ).rejects.toMatchObject({ outcome: 'refused' });
+      rig.http.expectNone('api/run');
+
       const startPromise = rig.front.run.start(
         { stop_at_ms: 100 },
-        { file: 'simulation.yaml', onStarted: (s) => (capturedId = s.run_id) },
+        { file: 'simulation.yaml', waitUntil: 'accepted' },
       );
       const runReq = rig.http.expectOne('api/run');
       runReq.flush({
         instance: 'i1',
         run_id: '42',
       });
-      await startPromise;
-      expect(capturedId).toBe('42');
+      await rig.deliver({ type: 'session', session: summary({ file: 'simulation.yaml' }, '42') });
+      const run = await startPromise;
+      expect(run.run_id).toBe('42');
+      expect(run.instance).toBe('i1');
     });
   });
 
@@ -411,7 +495,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           record_can: true,
           speed: 'max',
         },
-        { file: 'sim.yaml' },
+        { file: 'sim.yaml', waitUntil: 'accepted' },
       );
       const runReq = rig.http.expectOne('api/run');
       expect(runReq.request.body).toEqual({
@@ -424,9 +508,9 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         record_events: true,
         record_can: true,
         speed: 'max',
+        if_current: { instance: 'x', run_id: null },
       });
       runReq.flush({ instance: 'x', run_id: '1' });
-      await startPromise;
 
       // Deliver session running with scenario-running write refusal
       await rig.deliver(
@@ -481,6 +565,8 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           },
         },
       );
+      const startedRun = await startPromise;
+      expect(startedRun.run_id).toBe('1');
 
       const variable = rig.front.variable({ peer: 'Engine', name: 'engine.offset' });
       expect(variable.get()).toMatchObject({
@@ -784,6 +870,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       const frontWithFetch = await connect({
         baseUrl: 'https://127.0.0.1:8765/',
         token: 'tok',
+        waitForSync: false,
         http: transport,
         socket: fakeWs.factory,
       });
@@ -866,7 +953,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
     });
   });
 
-  describe('front.run.ready() and front.run.done()', () => {
+  describe('RunHandle.ready() and RunHandle.done() (moved from FrontRun)', () => {
     const endedSummary = (
       okResult: boolean,
       message: string,
@@ -911,8 +998,8 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         allowed: serverAllowed(5, startOk, notRunning),
       });
 
-    it('run.ready() resolves on running or paused (after starting/waiting) and rejects on crash, end, none, stopping, link failure, or close', async () => {
-      // 1. starting -> waiting -> running
+    it('RunHandle.ready() resolves on running or paused (after starting/waiting) and rejects on crash, end, stopping, link failure, or close', async () => {
+      // 1. starting -> waiting -> running (waitForVariables: false checks run state only; default checks catalog ready/off too)
       const rig = await open();
       await rig.deliver(
         helloMsg({
@@ -922,19 +1009,23 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
+      const run1 = rig.front.run.current()!;
+      expect(run1).not.toBeNull();
       expect(rig.front.status.get().run).toBe('starting');
-      const readyP = rig.front.run.ready();
+      const readyP = run1.ready({ waitForVariables: false });
       await rig.deliver({
         type: 'session',
         session: summary({ phase: 'waiting' }),
       });
       expect(rig.front.status.get().run).toBe('waiting');
       await rig.deliver(event(stateEvent(1)));
-      await expect(readyP).resolves.toMatchObject({ run: 'running', link: 'online' });
+      await expect(readyP).resolves.toMatchObject({ run: 'running', run_id: '1' });
 
-      // 2. Already paused resolves immediately
+      // 2. Already paused resolves immediately (with waitForVariables: false)
       await rig.deliver(event(pausedState(2, 100)));
-      await expect(rig.front.run.ready()).resolves.toMatchObject({ run: 'paused' });
+      await expect(run1.ready({ waitForVariables: false })).resolves.toMatchObject({
+        run: 'paused',
+      });
 
       // 3. Crashed during startup rejects immediately with launcher-crashed
       const rigCrash = await open();
@@ -946,7 +1037,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
-      const crashP = rigCrash.front.run.ready().catch((e: unknown) => e as ActionError);
+      const crashP = rigCrash.front.run
+        .current()!
+        .ready()
+        .catch((e: unknown) => e as ActionError);
       await rigCrash.deliver({ type: 'session', session: crashedSummary() });
       const crashErr = await crashP;
       expect(crashErr).toBeInstanceOf(ActionError);
@@ -963,7 +1057,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
-      const failP = rigFail.front.run.ready().catch((e: unknown) => e as ActionError);
+      const failP = rigFail.front.run
+        .current()!
+        .ready()
+        .catch((e: unknown) => e as ActionError);
       await rigFail.deliver({
         type: 'session',
         session: endedSummary(false, 'participant exited early', 'error'),
@@ -983,26 +1080,19 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
-      await expect(rigOkEnd.front.run.ready()).rejects.toMatchObject({
+      const endedHandle = rigOkEnd.front.run.attach({ instance: 'x', run_id: '1' });
+      await expect(endedHandle.ready()).rejects.toMatchObject({
         code: 'ended',
         message: 'finished cleanly',
         outcome: 'refused',
       });
 
-      // 5. none -> not-running; stopping -> stopping
-      const rigNone = await open();
-      await rigNone.deliver(
-        helloMsg({ version: '0.7.0', allowed: serverAllowed(1, startOk, notRunning) }),
-        { type: 'synced', run_id: null, last_seq: null },
-      );
-      await expect(rigNone.front.run.ready()).rejects.toMatchObject({
-        code: 'not-running',
-        outcome: 'refused',
-      });
-
+      // 5. stopping -> stopping (current() is null while stopping; attach(target) rejects 'stopping')
       const rigStop = await running();
+      const stopHandle = rigStop.front.run.current()!;
       await rigStop.deliver({ type: 'session', session: summary({ stop: 'requested' }) });
-      await expect(rigStop.front.run.ready()).rejects.toMatchObject({
+      expect(rigStop.front.run.current()).toBeNull();
+      await expect(stopHandle.ready()).rejects.toMatchObject({
         code: 'stopping',
         outcome: 'refused',
       });
@@ -1017,7 +1107,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
-      const offP = rigOff.front.run.ready().catch((e: unknown) => e as ActionError);
+      const offP = rigOff.front.run
+        .current()!
+        .ready()
+        .catch((e: unknown) => e as ActionError);
       rigOff.socket.fail();
       expect(await offP).toMatchObject({ code: 'offline', outcome: 'refused' });
 
@@ -1031,10 +1124,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
-      const closeP = rigClose.front.run.ready().catch((e: unknown) => e as ActionError);
+      const closeHandle = rigClose.front.run.current()!;
+      const closeP = closeHandle.ready().catch((e: unknown) => e as ActionError);
       rigClose.front.close();
       expect(await closeP).toMatchObject({ code: 'closed', outcome: 'refused' });
-      await expect(rigClose.front.run.ready()).rejects.toMatchObject({
+      await expect(closeHandle.ready()).rejects.toMatchObject({
         code: 'closed',
         outcome: 'refused',
       });
@@ -1049,7 +1143,8 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }),
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
-      const callerFailP = rigCallerFail.front.run
+      const callerHandle = rigCallerFail.front.run.current()!;
+      const callerFailP = callerHandle
         .ready({ failIf: (s) => (s.run === 'waiting' ? 'stopped on waiting' : null) })
         .catch((e: unknown) => e as ActionError);
       await rigCallerFail.deliver({ type: 'session', session: summary({ phase: 'waiting' }) });
@@ -1058,16 +1153,16 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         message: 'stopped on waiting',
         outcome: 'refused',
       });
-      await expect(rigCallerFail.front.run.ready({ bogus: 1 } as never)).rejects.toMatchObject({
+      await expect(callerHandle.ready({ bogus: 1 } as never)).rejects.toMatchObject({
         code: 'unknown-field',
         outcome: 'refused',
       });
     });
 
-    it('run.done() resolves with FrontResult on ended/crashed and rejects on none, link failure, close (unknown), abort, or timeout', async () => {
+    it('RunHandle.done() resolves with FrontResult on ended/crashed and rejects on link failure, close (unknown), abort, or timeout', async () => {
       // 1. Resolves on ended (ok: true)
       const rig = await running();
-      const doneP = rig.front.run.done();
+      const doneP = rig.front.run.current()!.done();
       await rig.deliver({
         type: 'session',
         session: endedSummary(true, 'scenario passed', 'stopped'),
@@ -1081,55 +1176,45 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
 
       // 2. Resolves on crashed with FrontResult (ok: false, end: 'crashed')
       const rigCrash = await running();
-      const crashDoneP = rigCrash.front.run.done();
+      const crashDoneP = rigCrash.front.run.current()!.done();
       await rigCrash.deliver({ type: 'session', session: crashedSummary() });
       const crashResult = await crashDoneP;
       expect(crashResult).toMatchObject({ end: 'crashed', ok: false, scenario: null });
       expect(crashResult.message).toContain('exit code 139');
 
-      // 3. Rejects immediately on run === 'none'
-      const rigNone = await open();
-      await rigNone.deliver(
-        helloMsg({ version: '0.7.0', allowed: serverAllowed(1, startOk, notRunning) }),
-        { type: 'synced', run_id: null, last_seq: null },
-      );
-      await expect(rigNone.front.run.done()).rejects.toMatchObject({
-        code: 'not-running',
-        outcome: 'refused',
-      });
-
-      // 4. Rejects immediately on offline
+      // 3. Rejects immediately on offline
       const rigOff = await running();
-      const offDoneP = rigOff.front.run.done().catch((e: unknown) => e as ActionError);
+      const offDoneP = rigOff.front.run
+        .current()!
+        .done()
+        .catch((e: unknown) => e as ActionError);
       rigOff.socket.fail();
       expect(await offDoneP).toMatchObject({ code: 'offline', outcome: 'refused' });
 
-      // 5. Rejects on close() before or during wait with code 'closed' and outcome 'unknown' (NEVER 'offline')
+      // 4. Rejects on close() before or during wait with code 'closed' and outcome 'unknown' (NEVER 'offline')
       const rigClose = await running();
-      const closeDoneP = rigClose.front.run.done().catch((e: unknown) => e as ActionError);
+      const closeHandle = rigClose.front.run.current()!;
+      const closeDoneP = closeHandle.done().catch((e: unknown) => e as ActionError);
       rigClose.front.close();
       expect(await closeDoneP).toMatchObject({ code: 'closed', outcome: 'unknown' });
-      await expect(rigClose.front.run.done()).rejects.toMatchObject({
+      await expect(closeHandle.done()).rejects.toMatchObject({
         code: 'closed',
         outcome: 'unknown',
       });
 
-      // 6. Composes caller failIf, supports timeoutMs & signal, validates options
+      // 5. Composes caller failIf, supports timeoutMs & signal, validates options
       const rigOpts = await running();
+      const optsHandle = rigOpts.front.run.current()!;
       const ac = new AbortController();
-      const abortP = rigOpts.front.run
-        .done({ signal: ac.signal })
-        .catch((e: unknown) => e as ActionError);
+      const abortP = optsHandle.done({ signal: ac.signal }).catch((e: unknown) => e as ActionError);
       ac.abort();
       expect(await abortP).toMatchObject({ code: 'aborted', outcome: 'unknown' });
 
-      const timeoutP = rigOpts.front.run
-        .done({ timeoutMs: 250 })
-        .catch((e: unknown) => e as ActionError);
+      const timeoutP = optsHandle.done({ timeoutMs: 250 }).catch((e: unknown) => e as ActionError);
       await vi.advanceTimersByTimeAsync(250);
       expect(await timeoutP).toMatchObject({ code: 'timeout', outcome: 'unknown' });
 
-      const failIfP = rigOpts.front.run
+      const failIfP = optsHandle
         .done({
           failIf: (s) =>
             s.run === 'paused' ? { code: 'unexpected-pause', message: 'paused' } : null,
@@ -1142,81 +1227,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         outcome: 'refused',
       });
 
-      await expect(rigOpts.front.run.done({ failIf: 123 as never })).rejects.toMatchObject({
+      await expect(optsHandle.done({ failIf: 123 as never })).rejects.toMatchObject({
         code: 'invalid-argument',
         outcome: 'refused',
       });
-    });
-
-    it('run.ready() and run.done() wait for initial sync while link is connecting before evaluating run === none', async () => {
-      const rigWaitReady = await open();
-      expect(rigWaitReady.front.status.get()).toMatchObject({ link: 'connecting', run: 'none' });
-      const readyP = rigWaitReady.front.run.ready();
-      await rigWaitReady.deliver(
-        helloMsg({
-          version: '0.7.0',
-          session: summary({ phase: 'running' }),
-          allowed: serverAllowed(1, notRunning),
-        }),
-        { type: 'synced', run_id: '1', last_seq: 1 },
-      );
-      await expect(readyP).resolves.toMatchObject({ link: 'online', run: 'running' });
-
-      const rigIdleDone = await open();
-      const doneP = rigIdleDone.front.run.done().catch((e: unknown) => e as ActionError);
-      await rigIdleDone.deliver(
-        helloMsg({ version: '0.7.0', allowed: serverAllowed(1, startOk, notRunning) }),
-        { type: 'synced', run_id: null, last_seq: null },
-      );
-      expect(await doneP).toMatchObject({ code: 'not-running', outcome: 'refused' });
-
-      // connecting -> rejected / incompatible / offline must preserve link error codes (never mask as not-running)
-      for (const linkCase of ['rejected', 'incompatible', 'offline'] as const) {
-        const rigLinkReady = await open();
-        const rigLinkDone = await open();
-        const rP = rigLinkReady.front.run.ready().catch((e: unknown) => e as ActionError);
-        const dP = rigLinkDone.front.run.done().catch((e: unknown) => e as ActionError);
-        if (linkCase === 'rejected') {
-          const errMsg = {
-            type: 'error' as const,
-            run_id: null,
-            code: 'unauthorized',
-            message: 'bad token',
-            detail: null,
-          };
-          rigLinkReady.socket.send(errMsg);
-          rigLinkDone.socket.send(errMsg);
-        } else if (linkCase === 'incompatible') {
-          const mismatch = {
-            type: 'hello' as const,
-            vehicle_sil_gui: 999,
-            version: '9.0.0',
-            instance: 'x',
-            runtime: defaultRuntime,
-            session: null,
-            allowed: serverAllowed(1, startOk, notRunning),
-            replay: null,
-          };
-          await rigLinkReady.deliver(mismatch);
-          await rigLinkDone.deliver(mismatch);
-        } else {
-          rigLinkReady.socket.fail();
-          rigLinkDone.socket.fail();
-        }
-        expect(await rP).toMatchObject({ code: linkCase, outcome: 'refused' });
-        expect(await dP).toMatchObject({ code: linkCase, outcome: 'refused' });
-        if (linkCase === 'offline') {
-          // Calling ready/done when already offline with run === 'none' also preserves 'offline'
-          await expect(rigLinkReady.front.run.ready()).rejects.toMatchObject({
-            code: 'offline',
-            outcome: 'refused',
-          });
-          await expect(rigLinkDone.front.run.done()).rejects.toMatchObject({
-            code: 'offline',
-            outcome: 'refused',
-          });
-        }
-      }
     });
 
     it('start() sync close() inside low.run.starting, front.status, and front.controls subscribers leaks 0 sends, rejects closed/refused, and emits 0 unhandled rejections', async () => {
@@ -1233,9 +1247,18 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }
       ).process;
       nodeProc?.on?.('unhandledRejection', onUnhandled);
+      const syncIdle = async () => {
+        const rig = await open();
+        await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+          type: 'synced',
+          run_id: null,
+          last_seq: null,
+        });
+        return rig;
+      };
       try {
         // 1. Sync close inside low.run.starting subscriber
-        const rig1 = await open();
+        const rig1 = await syncIdle();
         const unsub1 = rig1.front.low.run.starting.subscribe((starting) => {
           if (starting) rig1.front.close();
         });
@@ -1248,7 +1271,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         rig1.http.expectNone('api/run');
 
         // 2. Sync close inside front.status subscriber (triggered by problem === null / busy change)
-        const rig2 = await open();
+        const rig2 = await syncIdle();
         const badIntent = { scenaro: 'x' } as unknown as Parameters<typeof rig2.front.run.start>[0];
         await expect(rig2.front.run.start(badIntent, { file: 'sim.yaml' })).rejects.toThrow();
         expect(rig2.front.status.get().problem).not.toBeNull();
@@ -1264,7 +1287,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         rig2.http.expectNone('api/run');
 
         // 3. Sync close inside front.controls subscriber (triggered by busy('start'))
-        const rig3 = await open();
+        const rig3 = await syncIdle();
         const unsub3 = rig3.front.controls.subscribe((controls) => {
           if (controls.start.reason?.code === 'busy') rig3.front.close();
         });
@@ -1277,19 +1300,20 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         rig3.http.expectNone('api/run');
 
         // 4. Re-entrant start() inside front.controls subscriber rejects 'busy' with only 1 send
-        const rig4 = await open();
+        const rig4 = await syncIdle();
         let reentrant: Promise<unknown> | null = null;
         const unsub4 = rig4.front.controls.subscribe((controls) => {
           if (controls.start.reason?.code === 'busy' && reentrant === null) {
             reentrant = rig4.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
           }
         });
-        const outer = rig4.front.run.start({}, { file: 'sim.yaml' });
+        const outer = rig4.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
         unsub4();
         expect(reentrant).not.toBeNull();
         expect(await reentrant).toMatchObject({ code: 'busy', outcome: 'refused' });
         rig4.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
         rig4.http.expectNone('api/run');
+        await rig4.deliver({ type: 'session', session: summary({}, '1') });
         await outer;
 
         await Promise.resolve();
@@ -1300,7 +1324,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       }
     });
 
-    it('B1.4a: idle sync front.run.stop() inside front.controls subscriber during start() queues stop for the new run', async () => {
+    it('B1.4a (updated PR4a): idle sync front.run.stop() inside front.controls subscriber during unobserved start() refuses starting/refused with 0 stops', async () => {
       const rig = await open();
       await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
         type: 'synced',
@@ -1308,29 +1332,27 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         last_seq: null,
       });
 
-      let syncStop: Promise<void> | null = null;
+      let syncStop: Promise<unknown> | null = null;
       const unsub = rig.front.controls.subscribe((controls) => {
-        if (controls.stop.ok && controls.start.reason?.code === 'busy' && syncStop === null) {
-          syncStop = rig.front.run.stop();
+        if (controls.start.reason?.code === 'busy' && syncStop === null) {
+          syncStop = rig.front.run.stop().catch((e: unknown) => e);
         }
       });
 
-      const start = rig.front.run.start({}, { file: 'sim.yaml' });
+      const start = rig.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
       unsub();
       expect(syncStop).not.toBeNull();
+      expect(await syncStop).toMatchObject({ code: 'starting', outcome: 'refused' });
       rig.http.expectNone('api/stop-session');
 
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
-      await start;
-      await rig.turn();
-
-      const stopReq = rig.http.expectOne('api/stop-session');
-      expect(stopReq.request.body).toEqual({ force: false, instance: 'x', run_id: '1' });
-      stopReq.flush({ instance: 'x', run_id: '1' });
-      await syncStop;
+      await rig.deliver({ type: 'session', session: summary({}, '1') });
+      const run = await start;
+      expect(run.run_id).toBe('1');
+      rig.http.expectNone('api/stop-session');
     });
 
-    it('B1.4b: after ended run 1, sync front.run.stop() inside front.controls subscriber during start() sends 0 early stops for run 1 and stops new run 2 after Ack', async () => {
+    it('B1.4b (updated PR4a): after ended run 1, sync front.run.stop() inside front.controls subscriber during start() refuses starting/refused with 0 stops', async () => {
       const rig = await open();
       await rig.deliver(
         helloMsg({
@@ -1340,50 +1362,24 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
 
-      let syncStop: Promise<void> | null = null;
+      let syncStop: Promise<unknown> | null = null;
       const unsub = rig.front.controls.subscribe((controls) => {
-        if (controls.stop.ok && controls.start.reason?.code === 'busy' && syncStop === null) {
-          syncStop = rig.front.run.stop();
+        if (controls.start.reason?.code === 'busy' && syncStop === null) {
+          syncStop = rig.front.run.stop().catch((e: unknown) => e);
         }
       });
 
-      const start = rig.front.run.start({}, { file: 'sim.yaml' });
+      const start = rig.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
       unsub();
       expect(syncStop).not.toBeNull();
-      // Must NOT send an early stop for ended run '1' before api/run Ack.
+      expect(await syncStop).toMatchObject({ code: 'starting', outcome: 'refused' });
       rig.http.expectNone('api/stop-session');
 
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
-      await start;
-      await rig.turn();
-
-      const stopReq = rig.http.expectOne('api/stop-session');
-      expect(stopReq.request.body).toEqual({ force: false, instance: 'x', run_id: '2' });
-      stopReq.flush({ instance: 'x', run_id: '2' });
-      await syncStop;
-    });
-
-    it('B1.4c: while run 1 is stopping, sync front.run.forceStop(run 1) inside front.controls subscriber during start() rejects starting/refused with 0 early stops', async () => {
-      const rig = await running();
-      await rig.deliver({ type: 'session', session: summary({ stop: 'requested' }) });
-
-      let syncForceStop: Promise<unknown> | null = null;
-      const unsub = rig.front.controls.subscribe((controls) => {
-        if (controls.start.reason?.code === 'busy' && syncForceStop === null) {
-          syncForceStop = rig.front.run
-            .forceStop({ run_id: '1', instance: 'x' })
-            .catch((e: unknown) => e);
-        }
-      });
-
-      const start = rig.front.run.start({}, { file: 'sim.yaml' });
-      unsub();
-      expect(syncForceStop).not.toBeNull();
-      expect(await syncForceStop).toMatchObject({ code: 'starting', outcome: 'refused' });
+      await rig.deliver({ type: 'session', session: summary({}, '2') });
+      const run = await start;
+      expect(run.run_id).toBe('2');
       rig.http.expectNone('api/stop-session');
-
-      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
-      await start;
     });
 
     it('B1.3/B1.3c: start() and stop() settle immediately as closed/unknown on front.close() after handoff to unresponsive transports, reset low.run state, and ignore late errors', async () => {
@@ -1396,6 +1392,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         const p = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 't',
+          waitForSync: false,
           socket: fake1.factory,
           http: (req, done) => {
             if (req.path === 'api/app') {
@@ -1412,9 +1409,14 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             done({ ok: false, error: new HttpError(404, 'Not Found', null) });
           },
         });
+        const f = await p;
         fake1.last().open();
-        fake1.last().send(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }));
-        return p;
+        fake1
+          .last()
+          .send(helloMsg({ stream_seq: 1, allowed: serverAllowed(1, startOk, notRunning) }));
+        fake1.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+        await vi.advanceTimersByTimeAsync(100);
+        return f;
       })();
 
       const starting = front1.run.start({}, { file: 'sim.yaml' });
@@ -1441,6 +1443,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       const front2 = await connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 't',
+        waitForSync: false,
         socket: fake2.factory,
         http: (req, done) => {
           if (req.path === 'api/app') {
@@ -1497,6 +1500,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         const connectP = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           http: transport,
           socket: fake.factory,
           answerTimeoutMs: 1000,
@@ -1742,6 +1746,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           const connectP = connect({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
+            waitForSync: false,
             batchMs: 0,
             http: transport,
             socket: fake.factory,
@@ -1826,6 +1831,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           const connectP = connect({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
+            waitForSync: false,
             batchMs: 0,
             http: transport,
             socket: fake.factory,
@@ -1885,24 +1891,35 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         await rig.turn();
         expect(rig.front.status.get().link).toBe('offline');
 
+        // Bare RunTarget positional arg -> 0 POSTs, invalid-argument/refused
+        await expect(rig.front.run.stop(T as never)).rejects.toMatchObject({
+          code: 'invalid-argument',
+          outcome: 'refused',
+        });
+        await expect(rig.front.run.forceStop(T as never)).rejects.toMatchObject({
+          code: 'invalid-argument',
+          outcome: 'refused',
+        });
         // Mismatched explicit target while offline -> 0 POSTs, session-changed/refused
-        await expect(rig.front.run.stop({ instance: 'x', run_id: '999' })).rejects.toMatchObject({
+        await expect(
+          rig.front.run.stop({ target: { instance: 'x', run_id: '999' } }),
+        ).rejects.toMatchObject({
           code: 'session-changed',
           outcome: 'refused',
         });
         await expect(
-          rig.front.run.forceStop({ instance: 'x', run_id: '999' }),
+          rig.front.run.forceStop({ target: { instance: 'x', run_id: '999' } }),
         ).rejects.toMatchObject({ code: 'session-changed', outcome: 'refused' });
         rig.http.expectNone('api/stop-session');
 
         // Exact matching explicit target while offline -> sends 1 POST each
-        const stopP = rig.front.run.stop(T);
+        const stopP = rig.front.run.stop({ target: T });
         const stopReq = rig.http.expectOne('api/stop-session');
         expect(stopReq.request.body).toEqual({ force: false, instance: 'x', run_id: '1' });
         stopReq.flush({ instance: 'x', run_id: '1' });
         await expect(stopP).resolves.toBeUndefined();
 
-        const forceP = rig.front.run.forceStop(T);
+        const forceP = rig.front.run.forceStop({ target: T });
         const forceReq = rig.http.expectOne('api/stop-session');
         expect(forceReq.request.body).toEqual({ force: true, instance: 'x', run_id: '1' });
         forceReq.flush({ instance: 'x', run_id: '1' });
@@ -1922,6 +1939,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             const connectP = connect({
               baseUrl: 'http://127.0.0.1:1/',
               token: 'secret',
+              waitForSync: false,
               batchMs: 0,
               http: transport,
               socket: fake.factory,
@@ -2027,6 +2045,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           const connectP = connect({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
+            waitForSync: false,
             http: transport,
             socket: fake.factory,
             answerTimeoutMs: 1000,
@@ -2079,6 +2098,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         const connectP = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           batchMs: 0,
           http: http.transport,
           socket: fake.factory,

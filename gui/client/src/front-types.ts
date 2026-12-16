@@ -28,7 +28,6 @@ import type {
   OutsideState,
   Recording,
   RetainedTimelineSummary,
-  RunAck,
   RunEnd,
   RuntimeStatus,
   ScenarioFile,
@@ -47,6 +46,7 @@ import type {
 import type {
   OperationView,
   VariableInfo,
+  VariablePeer,
   VariableRef,
   VariableValue,
   WriteAppliedWaitOptions,
@@ -131,10 +131,10 @@ export interface FrontStatus {
   /** The server's run identifier (`run_id`) of the active, starting (once answered), or last run; null before any run. */
   readonly run_id: string | null;
   /**
-   * Pinning target `{ instance, run_id }` of the current or last known session (including while `'stopping'`),
-   * or `null` before any run/instance is known.
+   * Pinning target `{ instance, run_id }` of the current or last known session (including while `'stopping'`,
+   * when `front.run.current()` is `null`), or `null` before any run/instance is known.
    */
-  readonly target?: RunTarget | null;
+  readonly target: RunTarget | null;
   /** The configuration file of the run (the last one if none is running); the start-up file when there has been no run. */
   file: string | null;
   /** Set while `run` is `ended` or `crashed`. */
@@ -334,109 +334,262 @@ export interface Outside {
 /** Scalar value accepted when staging Step-0 parameters or writing variables. */
 export type VariableScalar = WriteValue;
 
-/** One variable write entry accepted by `front.stageParameters()`. */
+/** One variable write entry accepted in Step-0 `options.parameters`. */
 export type VariableWrite =
-  | { readonly peer: string; readonly name: string; readonly value: VariableScalar }
-  | { readonly variable: string; readonly value: VariableScalar };
+  | { readonly peer: string; readonly name: string; readonly value: WriteValue }
+  | { readonly variable: string; readonly value: WriteValue };
 
-/** Parameter staging input accepted by `front.stageParameters()`. */
-export type StagedParameterInput =
-  Readonly<Record<string, VariableScalar>> | readonly VariableWrite[];
+/** Step-0 parameter values passed to `front.run.start(..., { parameters })` or `front.run.ensurePaused(..., { parameters })`. */
+export type StagedParameterInput = FlatVariableWrites | readonly VariableWrite[];
 
-/** Options of `front.run.start()`. */
-export interface FrontStartOptions {
-  file?: string;
-  onStarted?: (started: RunAck) => void;
-  signal?: AbortSignal;
-  timeoutMs?: number;
+/** Options for `front.run.start(intent, options)`. */
+export interface RunStartOptions {
+  readonly file?: string | undefined;
+  /** Step-0 `role: parameter` writes accepted/queued while `holding` at `t = 0` (`run.staged_operation`); application settles on the first virtual-time advance (`t = 0` `on_step_begin`). */
+  readonly parameters?: StagedParameterInput | undefined;
+  /**
+   * `'accepted'` (default): resolves as soon as both `POST api/run` Ack and WebSocket `session` registration match the started `(instance, run_id)`
+   * (safe for fast-finishing scenario runs and `manual` participant waits).
+   * `'ready'`: additionally waits until `run` reaches `'running'` or `'paused'` (and variables catalog is ready/off).
+   */
+  readonly waitUntil?: 'accepted' | 'ready' | undefined;
+  readonly signal?: AbortSignalLike | undefined;
+  readonly timeoutMs?: number | undefined;
+  /** Compile-time guard rejecting removed v0.12 `onStarted` callback (`start()` now resolves to `RunHandle`). */
+  readonly onStarted?: never;
+}
+
+/** Policy when `front.run.ensurePaused()` finds an already-active run on the server. */
+export type ExistingRunPolicy = 'join-compatible' | 'join-any' | 'refuse';
+
+/** Options for `front.run.ensurePaused(intent, options)`. */
+export interface EnsurePausedOptions extends Omit<RunStartOptions, 'waitUntil'> {
+  /**
+   * How to handle an already-active run:
+   * - `'join-compatible'` (default): pauses and joins if `file`, `record_can`, `record_events`, `scenario`, `case`, `variant`
+   *   match and `parameters` is omitted (staging `parameters` onto an existing active run, including `holding` at
+   *   `t = 0`, is not permitted and rejects with `ActionError('run-mismatch', ..., 'refused')`).
+   * - `'join-any'`: pauses and joins whatever run is active regardless of `intent`/`file`.
+   * - `'refuse'`: rejects with `ActionError('already-running', ..., 'refused')` instead of pausing or joining an existing run.
+   */
+  readonly onExisting?: ExistingRunPolicy | undefined;
+  /**
+   * When `true`, checks writability both before issuing `pause()` and immediately before completion:
+   * rejects with `ActionError('scenario-running', ..., 'refused')` if blocked before `pause()` (zero side effects),
+   * or `ActionError('scenario-running', ..., 'unknown')` (preserving known target/stage in `detail`, without auto-`stop`) if writability is lost after `pause()` acceptance or run start.
+   */
+  readonly requireWritable?: boolean | undefined;
+  /** Compile-time guard: `ensurePaused()` always waits until paused and variables ready/off. */
+  readonly waitUntil?: never;
+}
+
+/** Options for `run.ready(options)`. */
+export interface RunReadyOptions extends UntilOptions<FrontStatus> {
+  /** When `true` (default), also waits until the run's variable catalog is `'ready'` or `'off'`. */
+  readonly waitForVariables?: boolean | undefined;
+}
+
+/** Status projection scoped permanently to one `RunHandle` (`'replaced'` once another run takes over). */
+export type RunHandleState = RunState | 'replaced';
+
+/** Reactive status snapshot of a specific `RunHandle` (`run.status.get()`). */
+export interface RunHandleStatus {
+  readonly link: Link;
+  readonly state: RunHandleState;
+  readonly active: boolean;
+  readonly sim_ms: number | null;
+  readonly paused: boolean;
+  readonly result: FrontResult | null;
+  readonly timeline_url: string | null;
+  readonly problem: Reason | null;
+}
+
+/** Options for time and stop actions on `RunHandle` (target is permanently pinned to `run.target`). */
+export interface RunActionOptions {
+  readonly signal?: AbortSignalLike | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly target?: never;
+  readonly instance?: never;
+  readonly run_id?: never;
+}
+
+/** Options for `run.variable(ref).writeLatest()` (`target` is permanently pinned to `run.target`). */
+export type RunVariableWriteLatestOptions = Omit<VariableWriteLatestOptions, 'target'> & {
+  readonly target?: never;
+};
+
+/** Options for `run.enqueueVariables()` (`target` is permanently pinned to `run.target`). */
+export type RunWriteOptions = Omit<FrontWriteOptions, 'target'> & {
+  readonly target?: never;
+};
+
+/** Options for `run.writeVariables()` (`target` is permanently pinned to `run.target`). */
+export type RunWriteAppliedOptions = Omit<FrontWriteAppliedOptions, 'target'> & {
+  readonly target?: never;
+};
+
+/**
+ * Reactive variable handle permanently pinned to one `RunHandle` (`run.variable(ref)`).
+ * Both reads and writes are permanently pinned to `run.target`: when another run replaces `run.target`,
+ * upstream subscriptions are torn down and values from the newer run never leak into this handle.
+ */
+export interface RunVariable extends Readable<VariableView> {
+  readonly target: RunTarget;
+  readonly subscribe: (
+    listener: (value: VariableView) => void,
+    options?: VariableSubscribeOptions,
+  ) => () => void;
+  writeLatest(value: WriteValue, options?: RunVariableWriteLatestOptions): void;
+  enqueue(value: WriteValue, options?: RunWriteOptions): Promise<QueuedWrite>;
+  write(value: WriteValue, options?: RunWriteAppliedOptions): Promise<WriteResult>;
+  bindRange(input: RangeInputLike, options?: BindRangeOptions): () => void;
+}
+
+/**
+ * Ref-counted, lazy-subscribing handle permanently pinned to one `(instance, run_id)` simulation run.
+ * Mutating operations on an ended or replaced `RunHandle` reject before sending any HTTP request
+ * (`'session-changed'` / `'not-running'`); `forceStop()` remains permitted while `'stopping'`.
+ */
+export interface RunHandle {
+  readonly instance: string;
+  readonly run_id: string;
+  readonly target: RunTarget;
+  readonly file: string | null;
+  /** True when `ensurePaused()`, `current()`, or `attach()` bound to an already-existing run instead of starting a new one. */
+  readonly joined_existing: boolean;
+  /** True only while this run is `'starting' | 'waiting' | 'running' | 'paused'` (`false` on `'stopping' | 'ended' | 'crashed' | 'replaced'`). */
+  readonly active: boolean;
+  readonly timeline_url: string | null;
+  /** Step-0 parameter write operation queued when started with `{ parameters }`, or `null`. */
+  readonly staged_operation: FrontQueuedOperation | null;
+  /** Ref-counted lazy `Readable` (zero upstream listeners while unsubscribed). */
+  readonly status: Readable<RunHandleStatus>;
+  readonly time: {
+    pause(options?: RunActionOptions): Promise<void>;
+    resume(options?: RunActionOptions): Promise<void>;
+    step(ms: number, options?: RunActionOptions): Promise<StepWindow>;
+    runUntil(atMs: number, options?: RunActionOptions): Promise<StepWindow>;
+    setSpeed(value: number | 'max', options?: RunActionOptions): Promise<void>;
+  };
+  ready(options?: RunReadyOptions): Promise<FrontStatus>;
+  done(options?: UntilOptions<FrontStatus>): Promise<FrontResult>;
+  stop(options?: RunActionOptions): Promise<void>;
+  /**
+   * Forces immediate termination of this pinned `(instance, run_id)` without waiting for participants.
+   * Permitted while `status.get().state` is `'starting' | 'waiting' | 'running' | 'paused' | 'stopping'`.
+   */
+  forceStop(options?: RunActionOptions): Promise<void>;
+  /** Returns a reactive `RunVariable` handle whose reads and writes are permanently pinned to `this.target`. */
+  variable(ref: string | VariableRef): RunVariable;
+  enqueueVariables(
+    writes: FlatVariableWrites,
+    options?: RunWriteOptions,
+  ): Promise<FrontQueuedOperation>;
+  writeVariables(
+    writes: FlatVariableWrites,
+    options?: RunWriteAppliedOptions,
+  ): Promise<OperationView>;
+  /** Fetches the recorded timeline JSON document of this specific run. */
+  timeline(options?: { readonly signal?: AbortSignalLike | undefined }): Promise<unknown>;
 }
 
 /** One case executed by `front.sweep()`. */
 export interface SweepCase<T = unknown> {
   /** Optional display name for this case (defaults to `case-<index>`). */
-  readonly name?: string;
+  readonly name?: string | undefined;
   /** Optional configuration file override (defaults to `options.file` or the server's start-up file). */
-  readonly file?: string;
+  readonly file?: string | undefined;
   /** Optional run intent merged over `options.intent` for this case. */
-  readonly intent?: Intent;
+  readonly intent?: Intent | undefined;
   /** Optional Step-0 parameter values staged for this case (merged over `options.parameters`). */
-  readonly parameters?: StagedParameterInput;
+  readonly parameters?: StagedParameterInput | undefined;
   /**
-   * Optional virtual time (ms) to advance to via `time.runUntil(runUntilMs)` before collecting variables and stopping.
+   * Optional virtual time (ms) to advance to via `run.time.runUntil(runUntilMs)` before collecting variables and stopping.
    * When omitted, waits for the run to end naturally (`run.done()`).
    */
-  readonly runUntilMs?: number;
+  readonly runUntilMs?: number | undefined;
   /** Optional variable refs (`"Peer.var"` or `{ peer, name }`) collected into `result.values`. */
-  readonly collect?: readonly (string | VariableRef)[];
+  readonly collect?: readonly (string | VariableRef)[] | undefined;
   /** Optional hook invoked after `runUntilMs` (or after `run.done()` when `runUntilMs` is omitted). */
-  readonly measure?: (
-    front: Front,
-    context: { readonly index: number; readonly name: string; readonly runId: string | null },
-  ) => T | Promise<T>;
+  readonly measure?:
+    | ((
+        front: Front,
+        context: {
+          readonly index: number;
+          readonly name: string;
+          readonly run_id: string;
+          readonly run: RunHandle;
+        },
+      ) => T | Promise<T>)
+    | undefined;
 }
 
 /** Options of `front.sweep()`. */
 export interface SweepOptions {
   /** Default configuration file for cases that omit `file`. */
-  readonly file?: string;
+  readonly file?: string | undefined;
   /** Base run intent merged under each case's `intent`. */
-  readonly intent?: Intent;
+  readonly intent?: Intent | undefined;
   /** Base Step-0 parameters merged under each case's `parameters`. */
-  readonly parameters?: StagedParameterInput;
+  readonly parameters?: StagedParameterInput | undefined;
   /** Abort signal to stop the sweep cleanly without leaking subscriptions. */
-  readonly signal?: AbortSignal;
+  readonly signal?: AbortSignalLike | undefined;
   /** Per-case timeout (ms) applied to start/ready/done waits. */
-  readonly timeoutMs?: number;
+  readonly timeoutMs?: number | undefined;
   /** Continue subsequent cases after an operational failure (recording `error` on that case). Default: `false`. */
-  readonly continueOnError?: boolean;
+  readonly continueOnError?: boolean | undefined;
   /** Invoked after each case settles. */
-  readonly onCaseDone?: (result: SweepCaseResult<unknown>) => void;
+  readonly onCaseDone?: ((result: SweepCaseResult<unknown>) => void) | undefined;
 }
 
 /** Structured outcome of one case executed by `front.sweep()`. */
 export interface SweepCaseResult<T = unknown> {
   readonly index: number;
   readonly name: string;
-  readonly runId: string | null;
+  readonly run_id: string | null;
   readonly ok: boolean;
   readonly result: FrontResult | null;
-  readonly timelineUrl: string | null;
+  readonly timeline_url: string | null;
   readonly values: Readonly<Record<string, VariableValue>>;
   readonly output: T | undefined;
   readonly error: ActionError | null;
 }
 
-/** Options of `until()`, `front.synced()`, `front.run.ready()`, and `front.run.done()`. */
+/** Options of `until()`, `front.synced()`, `run.ready()`, and `run.done()`. */
 export interface UntilOptions<T = unknown> {
   /** Maximum wait duration in milliseconds before rejecting with `ActionError('timeout', ..., 'unknown')`. */
-  timeoutMs?: number;
+  readonly timeoutMs?: number | undefined;
   /** Signal to abort the wait with `ActionError('aborted', ..., 'unknown')`. */
-  signal?: AbortSignal;
+  readonly signal?: AbortSignalLike | undefined;
   /**
    * When this returns an `ActionError`, `Reason`, `string`, or `true`, the wait rejects immediately with an
    * `ActionError` instead of waiting for `timeoutMs`.
    */
-  failIf?: (value: T) => ActionError | Reason | string | boolean | null | undefined;
+  readonly failIf?:
+    ((value: T) => ActionError | Reason | string | boolean | null | undefined) | undefined;
 }
 
-/** Operations of the run. Each resolves when the server has taken the request; whether the run began is `status.run`. */
+/** Run lifecycle entry point (`front.run`). */
 export interface FrontRun {
-  /** Starts a run of `file` (default: the start-up file). Rejects with `check-failed` and the findings if the check refuses it. */
-  start(intent?: Intent, options?: FrontStartOptions): Promise<void>;
   /**
-   * Waits until the run reaches `'running'` or `'paused'`, rejecting immediately if the run crashes, ends, is stopping,
-   * is not running, the connection fails, or the client closes.
+   * Starts a new simulation run via conditional start (`if_current: { instance, run_id }`) and resolves with its
+   * `RunHandle` once both HTTP Ack and WS `session` registration match (or `'ready'` when requested). Post-start
+   * failures reject with `outcome: 'unknown'` and known target/seq WITHOUT automatically stopping the run.
    */
-  ready(options?: UntilOptions<FrontStatus>): Promise<FrontStatus>;
+  start(intent?: Intent, options?: RunStartOptions): Promise<RunHandle>;
   /**
-   * Waits until the run finishes (`'ended'` or `'crashed'` with a non-null `result`) and resolves with `FrontResult`.
-   * Rejects immediately if there is no run (`not-running`), the connection fails, or the client closes.
+   * One-line entry point for interactive debugging: starts a new paused run (via conditional `if_current`) with
+   * variables ready, or safely pauses and joins a compatible active run (`onExisting` defaults to `'join-compatible'`).
    */
-  done(options?: UntilOptions<FrontStatus>): Promise<FrontResult>;
-  /** Stops in order. Works whatever the state of the connection (the request is sent if the network is up). */
-  stop(target?: RunTarget): Promise<void>;
-  /** Stops without waiting for the participants. */
-  forceStop(target?: RunTarget): Promise<void>;
+  ensurePaused(intent?: Intent, options?: EnsurePausedOptions): Promise<RunHandle>;
+  /** Returns the memoized `RunHandle` of the currently active run (`'starting' | 'waiting' | 'running' | 'paused'`), or `null`. */
+  current(): RunHandle | null;
+  /** Creates or retrieves a `RunHandle` pinned to an explicit `RunTarget` (an unknown target stays read-only and never auto-promotes). */
+  attach(target: RunTarget): RunHandle;
+  /** Requests an orderly stop (optionally pinned via `{ target }`, e.g. `front.status.get().target`). */
+  stop(options?: TimeActionOptions): Promise<void>;
+  /** Forces immediate termination without waiting for participants (optionally pinned via `{ target }`, e.g. `front.status.get().target`). */
+  forceStop(options?: TimeActionOptions): Promise<void>;
 }
 
 /** Options for time actions on `Front` (`target` pins the operation to a specific run). */
@@ -728,25 +881,18 @@ export interface Front {
   readonly clock: Readable<FrontClock>;
   readonly controls: Readable<FrontControls>;
   readonly scenario: Readable<FrontScenario | null>;
+  /** ECU participants and their variable catalogs + timing metadata (`step_ns`, `sample_period_ns`, `virtual_time`). */
+  readonly peers: Readable<readonly VariablePeer[]>;
   /** Where the server serves the timeline of the run (`api/timeline/<run_id>`), or null until the run has ended with one. */
-  readonly timelineUrl: Readable<string | null>;
+  readonly timeline_url: Readable<string | null>;
   /** Retained timelines currently kept by the GUI server (oldest first). */
   readonly timelines: Readable<readonly RetainedTimelineSummary[]>;
   /** Current persistent runtime state (mode, ready/preparing/resetting/cold reason), or null until received. */
   readonly runtime: Readable<RuntimeStatus | null>;
-  /** Step-0 parameters staged for automatic application at `t=0` on the next `run.start()`. */
-  readonly stagedParameters: Readable<ReadonlyMap<string, VariableScalar>>;
   readonly run: FrontRun;
   readonly time: FrontTime;
   /** Opt-in live CAN trace stream (`watch()` / `state()` / `subscribe()` / `clear()`). */
   readonly can: ClientCan;
-  /**
-   * Stages `role: parameter` variable writes to apply automatically at `t=0` on `run.start()`.
-   * Validates targets against `role === 'parameter'` immediately when variable metadata is loaded.
-   */
-  stageParameters(writes: StagedParameterInput): void;
-  /** Clears all staged Step-0 parameters, or only the named `"Peer.variable"` keys when provided. */
-  clearStagedParameters(keys?: readonly string[]): void;
   /**
    * Runs sequential multi-run sweep cases cleanly with optional per-case Step-0 parameters, `runUntilMs` or
    * completion waits, variable collection, and `AbortSignal` cleanup.
@@ -811,8 +957,8 @@ export interface Front {
    */
   timeline(
     options?:
-      | { runId?: string; url?: never; signal?: AbortSignal }
-      | { url?: string; runId?: never; signal?: AbortSignal },
+      | { runId?: string; url?: never; signal?: AbortSignalLike }
+      | { url?: string; runId?: never; signal?: AbortSignalLike },
   ): Promise<unknown>;
   /**
    * Reads the dashboard file next to `options.file` (default: the start-up file) via `GET api/dashboard`.

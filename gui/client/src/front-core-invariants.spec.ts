@@ -409,6 +409,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: spiedTransport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -440,12 +441,13 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
 
       const start = front.run.start({}, { file: 'sim.yaml' });
       start.catch(() => undefined);
+      // PR4a: untargeted stop() during unobserved start rejects starting/refused immediately (0 reservation, 0 sends).
       const stop = front.run.stop();
-      stop.catch(() => undefined);
+      await expect(stop).rejects.toMatchObject({ code: 'starting', outcome: 'refused' });
       expect(stopSends).toBe(0);
 
       front.close();
-      await expect(stop).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+      await expect(start).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
 
       http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await Promise.resolve();
@@ -479,6 +481,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         const connectA = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           http: transportA,
           socket: fakeA.factory,
           answerTimeoutMs: ANSWER_MS,
@@ -537,6 +540,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         const connectB = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           http: transportB,
           socket: fakeB.factory,
           answerTimeoutMs: ANSWER_MS,
@@ -579,6 +583,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: spiedTransport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -644,6 +649,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: spiedTransport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -709,6 +715,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: unresponsiveTransport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -779,6 +786,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         const connectP = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           http: spiedTransport,
           socket: fake.factory,
           answerTimeoutMs: ANSWER_MS,
@@ -796,7 +804,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
 
         let syncStop: Promise<void> | null = null;
         const unsub = front.controls.subscribe((controls) => {
-          if (controls.stop.ok && controls.start.reason?.code === 'busy' && syncStop === null) {
+          if (controls.start.reason?.code === 'busy' && syncStop === null) {
             syncStop = front.run.stop();
             front.close();
           }
@@ -806,7 +814,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         unsub();
         expect(syncStop).not.toBeNull();
         await expect(startP).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-        await expect(syncStop).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+        await expect(syncStop).rejects.toMatchObject({ code: 'starting', outcome: 'refused' });
         expect(runSends).toBe(0);
         expect(stopSends).toBe(0);
         expect(front.low.run.starting.get()).toBe(false);
@@ -989,7 +997,9 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
 
       // Late HTTP Ack for Run A arrives after Run B is already active -> MUST NOT overwrite B!
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
-      await startA;
+      const handleA = await startA;
+      expect(handleA.run_id).toBe('1');
+      expect(handleA.status.get().state).toBe('replaced');
 
       expect(rig.front.status.get()).toMatchObject({
         run: 'running',
@@ -1008,26 +1018,34 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const earlyStop = rig.front.run.stop().catch((e: unknown) => e as ActionError);
       rig.http.expectNone('api/stop-session');
 
-      // Now start() is called while still connecting
-      const start = rig.front.run.start({}, { file: 'sim.yaml' });
-      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
-      await start;
+      // Now start() is called while still connecting: waits for initial sync before sending POST api/run
+      const start = rig.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
+      rig.http.expectNone('api/run');
 
-      // Now WS sync completes with Run 1
+      // Now WS sync completes with session: null
       await rig.deliver(
         helloMsg({
-          session: summary({}, '1'),
-          allowed: serverAllowed(1, alreadyRunning),
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
         }),
-        { type: 'synced', run_id: '1', last_seq: 1 },
+        { type: 'synced', run_id: null, last_seq: null },
       );
 
       // Earlier untargeted stop MUST reject refused/not-running and send 0 api/stop-session!
       expect(await earlyStop).toMatchObject({ code: 'not-running', outcome: 'refused' });
       rig.http.expectNone('api/stop-session');
+
+      // start() now sends POST api/run with if_current: { instance: 'x', run_id: null }
+      const runReq = rig.http.expectOne('api/run');
+      expect(runReq.request.body).toMatchObject({ if_current: { instance: 'x', run_id: null } });
+      runReq.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver({ type: 'session', session: summary({}, '1') });
+      const run = await start;
+      expect(run.run_id).toBe('1');
+      rig.http.expectNone('api/stop-session');
     });
 
-    it('L1: explicit stop(T) and forceStop(T) on observed controllable T (including stopping) work while start Ack is pending, and FrontStatus.target stays set', async () => {
+    it('L1: explicit stop({ target }) and forceStop({ target }) on observed controllable T (including stopping) work while start Ack is pending, and FrontStatus.target stays set', async () => {
       const rig = await open();
       await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
         type: 'synced',
@@ -1035,36 +1053,38 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         last_seq: null,
       });
 
-      const start = rig.front.run.start({}, { file: 'sim.yaml' });
+      const start = rig.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
       const runReq = rig.http.expectOne('api/run');
       // WS observes Run 1 BEFORE api/run Ack returns!
       await rig.deliver({ type: 'session', session: summary({}, '1') }, event(stateEvent(1), '1'));
       const target = rig.front.status.get().target;
       expect(target).toEqual({ instance: 'x', run_id: '1' });
 
-      // Explicit stop(T) works immediately while api/run Ack is still pending!
-      const stopP = rig.front.run.stop(target!);
+      // Explicit stop({ target }) works immediately while api/run Ack is still pending!
+      const stopP = rig.front.run.stop({ target: target! });
       const stopReq = rig.http.expectOne('api/stop-session');
       expect(stopReq.request.body).toEqual({ force: false, instance: 'x', run_id: '1' });
       stopReq.flush({ instance: 'x', run_id: '1' });
       await stopP;
 
-      // During 'stopping', FrontStatus.target MUST keep { instance, run_id }!
+      // During 'stopping', FrontStatus.target MUST keep { instance, run_id } while current() is null!
       expect(rig.front.status.get()).toMatchObject({
         run: 'stopping',
         run_id: '1',
         target: { instance: 'x', run_id: '1' },
       });
+      expect(rig.front.run.current()).toBeNull();
 
-      // Explicit forceStop(T) during 'stopping' also works while api/run Ack is STILL pending!
-      const forceP = rig.front.run.forceStop(target!);
+      // Explicit forceStop({ target }) during 'stopping' also works while api/run Ack is STILL pending!
+      const forceP = rig.front.run.forceStop({ target: target! });
       const forceReq = rig.http.expectOne('api/stop-session');
       expect(forceReq.request.body).toEqual({ force: true, instance: 'x', run_id: '1' });
       forceReq.flush({ instance: 'x', run_id: '1' });
       await forceP;
 
       runReq.flush({ instance: 'x', run_id: '1' });
-      await start;
+      const handle = await start;
+      expect(handle.run_id).toBe('1');
     });
 
     it('L2: front.variable() does not retain unsubscribed handles across 1,000 run switches', async () => {
@@ -1107,6 +1127,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: http.transport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -1205,6 +1226,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: transport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -1292,6 +1314,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const front = await connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: syncTransport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -1440,6 +1463,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       const connectP = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: transport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -1849,6 +1873,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         const connectP = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           http: transport,
           socket: fake.factory,
           answerTimeoutMs: ANSWER_MS,
@@ -2104,6 +2129,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         const connectP = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           http: transport,
           socket: fake.factory,
           answerTimeoutMs: ANSWER_MS,

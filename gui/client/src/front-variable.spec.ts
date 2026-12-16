@@ -1349,6 +1349,7 @@ describe('the front door: a variable', () => {
       const connectP = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: transport,
         socket: fake.factory,
         answerTimeoutMs: 1000,
@@ -1757,6 +1758,7 @@ describe('the front door: a variable', () => {
       const connectP = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         batchMs: 0,
         http: transport,
         socket: fake.factory,
@@ -2164,6 +2166,7 @@ describe('the front door: a variable', () => {
         const connectP = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           batchMs: 0,
           http: transport,
           socket: fake.factory,
@@ -2240,6 +2243,7 @@ describe('the front door: a variable', () => {
         const connectP = connect({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
+          waitForSync: false,
           batchMs: 0,
           http: transport,
           socket: fake.factory,
@@ -2310,6 +2314,7 @@ describe('the front door: a variable', () => {
           const connectP = connect({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
+            waitForSync: false,
             http: transport,
             socket: fake.factory,
             answerTimeoutMs: 1000,
@@ -2374,6 +2379,7 @@ describe('the front door: a variable', () => {
           const connectP = connect({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
+            waitForSync: false,
             batchMs: 0,
             http: http.transport,
             socket: fake.factory,
@@ -2477,6 +2483,7 @@ describe('the front door: a variable', () => {
       const connectP = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         batchMs: 0,
         http: transport,
         socket: fake.factory,

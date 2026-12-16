@@ -383,6 +383,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         const attempt2 = connect({
           baseUrl: undefined,
           token: 'explicit-token',
+          waitForSync: false,
           http: http2.transport,
           socket: fake2.factory,
         });
@@ -415,21 +416,91 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       expect(fake.sockets.at(-1)?.closedByClient).toBe(true);
     });
 
-    it('connects with options without a token (for --no-auth servers)', async () => {
+    it('connects with options without a token (for --no-auth servers) and defaults waitForSync to true', async () => {
       const http = new FakeHttp();
       const fake = new FakeWebSockets();
       const app = httpExample('app').response;
+      let resolved = false;
       const attempt = connect({
         baseUrl: 'http://127.0.0.1:1/',
         http: http.transport,
         socket: fake.factory,
+      }).then((f) => {
+        resolved = true;
+        return f;
       });
       http.expectOne('api/app').flush(app);
-      const front = await attempt;
+      await Promise.resolve();
+      await Promise.resolve();
+      // Default waitForSync is true: connect() does not resolve until initial WS sync completes
+      expect(resolved).toBe(false);
       expect(fake.sockets).toHaveLength(1);
       fake.last().open();
       expect(fake.last().greeting).toEqual([{ type: 'auth', token: '' }]);
+      fake.last().send(helloMsg({ stream_seq: 1, allowed: serverAllowed(1, startOk, notRunning) }));
+      fake.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+      const front = await attempt;
+      expect(resolved).toBe(true);
+      expect(front.status.get().link).toBe('online');
       front.close();
+    });
+
+    it('connect() tolerates transient initial WS drop within timeoutMs, supports signal abort, and allows explicit waitForSync: false', async () => {
+      const app = httpExample('app').response;
+
+      // 1. Transient initial WS drop recovers on reconnect within timeoutMs
+      const http1 = new FakeHttp();
+      const fake1 = new FakeWebSockets();
+      const attempt1 = connect({
+        baseUrl: 'http://127.0.0.1:8765/#token=tok',
+        timeoutMs: 5_000,
+        http: http1.transport,
+        socket: fake1.factory,
+      });
+      http1.expectOne('api/app').flush(app);
+      await Promise.resolve();
+      // First WS drops before hello/synced -> link becomes offline temporarily, must NOT immediately fail
+      fake1.last().fail();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fake1.sockets.length).toBeGreaterThanOrEqual(2);
+      fake1.last().open();
+      fake1
+        .last()
+        .send(helloMsg({ stream_seq: 1, allowed: serverAllowed(1, startOk, notRunning) }));
+      fake1.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+      const front1 = await attempt1;
+      expect(front1.status.get().link).toBe('online');
+      front1.close();
+
+      // 2. signal aborts connect() and closes temporary Front
+      const ac = new AbortController();
+      const http2 = new FakeHttp();
+      const fake2 = new FakeWebSockets();
+      const attempt2 = connect({
+        baseUrl: 'http://127.0.0.1:8765/#token=tok',
+        signal: ac.signal,
+        http: http2.transport,
+        socket: fake2.factory,
+      }).catch((e: unknown) => e as ActionError);
+      http2.expectOne('api/app').flush(app);
+      await Promise.resolve();
+      ac.abort();
+      expect(await attempt2).toMatchObject({ code: 'aborted' });
+      expect(fake2.last().closedByClient).toBe(true);
+
+      // 3. Explicit waitForSync: false resolves immediately after /api/app
+      const http3 = new FakeHttp();
+      const fake3 = new FakeWebSockets();
+      const attempt3 = connect({
+        baseUrl: 'http://127.0.0.1:8765/#token=tok',
+        waitForSync: false,
+        http: http3.transport,
+        socket: fake3.factory,
+      });
+      http3.expectOne('api/app').flush(app);
+      const front3 = await attempt3;
+      expect(front3.status.get().link).toBe('connecting');
+      front3.close();
     });
 
     it('connect(url, options) extracts #token=, supports waitForSync, and closes on sync failure', async () => {
@@ -1042,7 +1113,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         { type: 'synced', run_id: '1', last_seq: 1 },
       );
 
-      expect(rig.front.timelineUrl.get()).toBe('api/timeline/1');
+      expect(rig.front.timeline_url.get()).toBe('api/timeline/1');
 
       expect(rig.front.scenario.get()).toMatchObject({
         case: 'full_load',
@@ -1104,7 +1175,10 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         params: { target_rpm: 3000, dry_run: false },
         connect: { Engine: 'lab' },
       });
-      const rerun = rig.front.run.start(session!.intent!, { file: session!.file });
+      const rerun = rig.front.run.start(session!.intent!, {
+        file: session!.file,
+        waitUntil: 'accepted',
+      });
       const runReq = rig.http.expectOne('api/run');
       expect(runReq.request.body).toEqual({
         file: 'sub/simulation.yaml',
@@ -1115,6 +1189,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         variant: 'hil',
         params: { target_rpm: 3000, dry_run: false },
         connect: { Engine: 'lab' },
+        if_current: { instance: 'x', run_id: '1' },
       });
       runReq.flush({ instance: 'x', run_id: '2' });
       await rig.deliver(
@@ -1124,7 +1199,8 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         },
         event(stateEvent(1), '2'),
       );
-      await expect(rerun).resolves.toBeUndefined();
+      const rerunHandle = await rerun;
+      expect(rerunHandle.run_id).toBe('2');
     });
 
     it('createFront(options?) auto-fills browser baseUrl and takeToken(window), and throws no-token in Node without baseUrl', () => {

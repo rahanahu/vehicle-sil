@@ -46,12 +46,6 @@ export interface Snapshot {
   limits: AppInfo['limits'];
   /** Operations of this page whose request has not been answered yet. */
   busy: ReadonlySet<OperationName>;
-  /** A start of this page succeeded (`POST api/run` returned `run_id`), waiting for its WebSocket session summary. */
-  awaitingRunSession?: boolean;
-  /** Run id returned by `POST api/run` before the WebSocket session summary arrives. */
-  startedRunId?: string | null;
-  /** Target `{ instance, run_id }` returned by `POST api/run` before the WebSocket session summary arrives. */
-  startedTarget?: RunTarget | null;
   /** A stop of this page for the current run was confirmed by `POST api/stop-session`. */
   stopConfirmed?: boolean;
   /** Latest virtual time reported by a `values` frame of the active run. */
@@ -73,9 +67,7 @@ const NOT_PACED: Pacing = 'not-paced';
 
 /** Whether a start is on its way: this page's request, or another page's (the server says `starting`). */
 function startOnItsWay(s: Snapshot): boolean {
-  return (
-    s.busy.has('start') || s.awaitingRunSession === true || s.allowed?.start.reason === 'starting'
-  );
+  return s.busy.has('start') || s.allowed?.start.reason === 'starting';
 }
 
 export function runOf(s: Snapshot): RunState {
@@ -146,7 +138,6 @@ export function resultFor(s: Snapshot, run: RunState): FrontResult | null {
 }
 
 export function runIdFor(s: Snapshot): string | null {
-  if (s.startedRunId) return s.startedRunId;
   const session = s.session;
   if (!session) return null;
   const outcome = runOutcome(session);
@@ -160,7 +151,6 @@ export function runIdFor(s: Snapshot): string | null {
 }
 
 export function targetFor(s: Snapshot): RunTarget | null {
-  if (s.startedTarget) return { ...s.startedTarget };
   const session = s.session;
   const instance = s.instance ?? null;
   if (!session || !instance) return null;
@@ -351,10 +341,10 @@ function composeControls(s: Snapshot, run: RunState): { controls: FrontControls;
   if (link === 'rejected' || link === 'incompatible') start = control(false, down);
   else if (s.busy.has('start')) start = control(false, busyReason('start'));
   else if (down) start = control(false, down);
-  else if (s.awaitingRunSession)
+  else if (run === 'stopping')
     start = control(
       false,
-      reason('already-running', 'a run is going: stop it before you start another'),
+      reason('stopping', 'a run is stopping: wait until it finishes before starting another'),
     );
   else if (s.allowed) start = fromServer(s.allowed.start, 'the server does not start a run now');
   else
@@ -365,22 +355,17 @@ function composeControls(s: Snapshot, run: RunState): { controls: FrontControls;
         )
       : control(true);
 
-  // stop: whatever the connection says, as long as the last known state is a run (or a start is on its way)
-  // (a launcher that runs on after its result is not live, but the server, which knows its launcher, still stops it;
-  // after a first stop `allowed.stop` turns to `already-stopping` while `allowed.force` stays `ok`)
+  // stop: whatever the connection says, as long as an observable controllable target is known
+  // (never future-reserve a targetless stop while a start has not yet been observed by SessionFeed)
   const serverStop = s.allowed?.stop;
   const serverForce = s.allowed?.force;
-  const stoppable =
-    s.busy.has('start') ||
-    live ||
-    run === 'starting' ||
-    serverStop?.ok === true ||
-    serverForce?.ok === true;
+  const startingWithoutSession =
+    (s.busy.has('start') || s.allowed?.start.reason === 'starting') && !live;
+  const stoppable = live || serverStop?.ok === true || serverForce?.ok === true;
   let stop: Control;
-  if (!s.busy.has('start') && s.allowed?.start.reason === 'starting')
+  if (startingWithoutSession)
     stop = control(false, reason('starting', 'wait until the new run can be identified'));
   else if (s.busy.has('stop')) stop = control(false, busyReason('stop'));
-  else if (s.busy.has('start')) stop = control(true);
   else if (serverStop && !serverStop.ok && serverStop.reason !== 'not-running')
     stop = fromServer(serverStop, 'the server does not stop the run now');
   else if (!stoppable)
@@ -394,7 +379,7 @@ function composeControls(s: Snapshot, run: RunState): { controls: FrontControls;
 
   // force_stop: also the server's, and only after a first stop (it is the second step)
   let force: Control;
-  if (s.busy.has('start') || s.allowed?.start.reason === 'starting')
+  if (startingWithoutSession)
     force = control(false, reason('starting', 'wait until the new run can be identified'));
   else if (s.busy.has('force_stop')) force = control(false, busyReason('force stop'));
   else if (serverForce && !serverForce.ok && serverForce.reason !== 'not-running')

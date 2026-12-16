@@ -3,6 +3,7 @@
 import type { GuiClient } from './client';
 import { actionError, noFileError } from './front-actions';
 import { entriesOf } from './front-outside';
+import type { AbortSignalLike } from './front-types';
 import { ActionError, type ConnectEntry, type Front } from './front-types';
 import type { HttpTransport } from './http';
 import type { DashboardResponse, ScenarioFile } from './protocol';
@@ -21,7 +22,7 @@ export interface FrontArtifactDeps {
   readonly low: GuiClient;
   readonly http: HttpTransport;
   readonly baseUrl: string;
-  readonly timelineUrl: Readable<string | null>;
+  readonly timeline_url: Readable<string | null>;
   readonly initialFile: () => string | null;
 }
 
@@ -143,7 +144,7 @@ export function fetchFrontTimeline(
       }
       path = `api/timeline/${encodeURIComponent(runId)}`;
     } else {
-      const currentUrl = deps.timelineUrl.get();
+      const currentUrl = deps.timeline_url.get();
       if (currentUrl === null) {
         throw new ActionError(
           'no-timeline',
@@ -157,7 +158,7 @@ export function fetchFrontTimeline(
     return Promise.reject(actionError(error));
   }
 
-  const signal = timelineOptions?.signal;
+  const signal: AbortSignalLike | undefined = timelineOptions?.signal;
   if (signal?.aborted) {
     return Promise.reject(
       new ActionError('aborted', 'the timeline request was aborted', 'unknown'),
@@ -172,20 +173,23 @@ export function fetchFrontTimeline(
       reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    deps.http({ method: 'GET', path, ...(signal ? { signal } : {}) }, (outcome) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      if (!outcome.ok) {
-        if (outcome.error.status === 0 && !outcome.error.timedOut && signal?.aborted) {
-          reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
+    deps.http(
+      { method: 'GET', path, ...(signal ? { signal: signal as AbortSignal } : {}) },
+      (outcome) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        if (!outcome.ok) {
+          if (outcome.error.status === 0 && !outcome.error.timedOut && signal?.aborted) {
+            reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
+            return;
+          }
+          reject(actionError(outcome.error));
           return;
         }
-        reject(actionError(outcome.error));
-        return;
-      }
-      resolve(outcome.body);
-    });
+        resolve(outcome.body);
+      },
+    );
   });
 }
 

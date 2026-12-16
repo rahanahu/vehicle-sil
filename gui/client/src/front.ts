@@ -3,7 +3,15 @@
 // to the low client and changes nothing in it. The rules of what it shows are in front-compose.ts, the operations in
 // front-actions.ts, the variable in front-variable.ts, Step-0 staging in front-staged.ts, sweeps in front-sweep.ts,
 // wait helpers in front-wait.ts, and artifact/metadata fetches in front-artifacts.ts.
-import { CLIENT_OPTION_FIELDS, ClientOptions, buildClient, validateClientOptions } from './client';
+import {
+  CLIENT_OPTION_FIELDS,
+  type ClientOptions,
+  type ClientParts,
+  type GuiClient,
+  buildClient,
+  clientPartsOf,
+  validateClientOptions,
+} from './client';
 import { HttpError } from './http';
 import { ANSWER_TIMEOUT_MS } from './time';
 import { takeToken } from './token';
@@ -14,11 +22,11 @@ import {
   Front,
   FrontClock,
   FrontControls,
-  FrontResult,
   FrontScenario,
   FrontStatus,
   FrontVariable,
   type FrontWriteAppliedOptions,
+  type OperationName,
   type VariableWriteLatestOptions,
 } from './front-types';
 import {
@@ -43,7 +51,8 @@ import {
   fetchFrontTimeline,
 } from './front-artifacts';
 import { outsideRows } from './front-outside';
-import { type StagedParameterController, createStagedParameterController } from './front-staged';
+import { RunHandleRegistry } from './front-run-handle';
+import { CheckMetadataCache } from './front-staged';
 import { runFrontSweep } from './front-sweep';
 import {
   computeWriteDeadline,
@@ -63,29 +72,36 @@ import {
 import { bindRangeControl } from './front-range';
 import { createVariableGroup } from './watch-variables';
 import { sameOptionalRunTarget, type RunTarget } from './session';
-import { type CloseWaitHook, waitUntil } from './front-wait';
-import { Readable, derived } from './values';
-import { isAbortSignalLike } from './variables';
+import { type CloseWaitHook, TIMER_MAX_MS, waitUntil } from './front-wait';
+import { Readable, Writable, derived } from './values';
+import { type VariablePeer, isAbortSignalLike } from './variables';
 
 export type { UntilOptions } from './front-types';
 export { until, watch } from './front-wait';
 
-/** Options of `connect()`: the same camelCase options as `createFront()` and `createClient()`, plus `waitForSync`. */
+/** Options of `connect()`: the same camelCase options as `createFront()` and `createClient()`, plus `waitForSync`, `timeoutMs`, and `signal`. */
 export interface ConnectOptions extends ClientOptions {
-  /** When true, `connect()` waits for `front.synced()` after `loadApp()` before resolving (default: false). */
+  /** When true (default), `connect()` waits for initial WebSocket sync (`status.link === 'online'`) before resolving. */
   waitForSync?: boolean;
+  /** Total deadline (ms) covering `/api/app` and initial sync wait (default: `answerTimeoutMs` or 15 s). */
+  timeoutMs?: number;
+  /** Cancels `connect()` and closes the temporary `Front` before rejecting with `ActionError('aborted', ...)`. */
+  signal?: AbortSignalLike;
 }
 
-function makeFront(options: ClientOptions, onClose: () => void): Front {
+function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
   const {
     client: low,
     http,
     onError,
     runControl,
     sessionFeed,
+    lifecycleGate,
     connectionEpoch,
     valuesSimMs,
-  } = buildClient(options);
+    baseUrl,
+    answerTimeoutMs,
+  } = parts;
 
   let counter = 0;
   const stamp = () => ++counter;
@@ -105,10 +121,19 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   };
 
   const initialFile = () => low.app.get()?.initial_file ?? null;
+  const checkMetadata = new CheckMetadataCache();
   // Late: the operations are made first, and the values below read them
   // eslint-disable-next-line prefer-const
   let actions: FrontActions;
-  let staged: StagedParameterController | null = null;
+  let runRegistry: RunHandleRegistry | null = null;
+  const awaitingStartCell = new Writable<boolean>(false, Object.is, onError);
+  const busyForSnapshot = (): ReadonlySet<OperationName> => {
+    const busy = actions.busyForCurrent();
+    if (!runRegistry?.awaitingNewRun.get() || busy.has('start')) return busy;
+    const next = new Set(busy);
+    next.add('start');
+    return next;
+  };
   const snapshot = (): Snapshot => ({
     connection: low.connection.state.get(),
     failures: low.connection.failures.get(),
@@ -120,10 +145,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     session: low.session.session.get(),
     allowed: low.session.allowed.get(),
     limits: low.limits.get(),
-    busy: actions.busyForCurrent(),
-    awaitingRunSession: actions.isAwaitingRunSession(),
-    startedRunId: actions.currentStartedRunId(),
-    startedTarget: actions.currentStartedTarget(),
+    busy: busyForSnapshot(),
     stopConfirmed: actions.isStopConfirmed(),
     valuesSimMs: valuesSimMs.get(),
     valuesSession: low.variables.state.get().run_id,
@@ -147,14 +169,13 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     subscribe: (listener, subOptions) => controlsValue.subscribe(listener, subOptions),
   };
   const run = () => runOf(snapshot());
-  const answerTimeoutMs = options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS;
   actions = new FrontActions({
     low,
     http,
-    startRun: (request, canSend, onSend) => runControl.start(request, { canSend, onSend }),
-    captureStop: (target) => runControl.captureStop(target),
-    activeTarget: () => runControl.activeTarget(),
-    hasUnobservedStart: () => runControl.hasUnobservedStart(),
+    startRun: (request, startOpts) => runControl.start(request, startOpts),
+    captureStop: (target) => runControl.captureStop(target, false),
+    hasUnobservedStart: () =>
+      runControl.hasUnobservedStart() || (runRegistry?.awaitingNewRun.get() ?? false),
     runSwitchSeq: () => sessionFeed.runSwitchSeq(),
     connectionEpoch,
     snapshot,
@@ -164,19 +185,16 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     answerTimeoutMs,
     onError,
     stamp,
-    onCheck: (result, file) => staged?.recordCheckMetadata(result, file),
+    onCheck: (result, file) => checkMetadata.record(result, file),
   });
-  // Register clock before controlsValue, writeControl, and status (and subscribe to
-  // actions.startedRunId) so subscribers to status or controls reading front.clock.get() during
-  // a run switch always see the updated run's clock even when FrontActions clears startedRunId first.
   const clock: Readable<FrontClock> = derived(
-    [...sources, valuesSimMs, actions.startedRunId],
+    [...sources, valuesSimMs, awaitingStartCell],
     () => clockOf(snapshot()),
     sameData,
     onError,
   );
   const controlsValue = derived(
-    [...sources, actions.busy, actions.startedRunId, actions.stopConfirmedFor],
+    [...sources, actions.busy, awaitingStartCell, actions.stopConfirmedFor],
     () => {
       const s = snapshot();
       return controlsOf(s, runOf(s));
@@ -186,7 +204,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   );
 
   const writeControl = derived(
-    [...sources, actions.busy, actions.startedRunId, actions.stopConfirmedFor],
+    [...sources, actions.busy, awaitingStartCell, actions.stopConfirmedFor],
     () => {
       const s = snapshot();
       return writeOf(s, runOf(s));
@@ -196,7 +214,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   );
 
   const status: Readable<FrontStatus> = derived(
-    [...sources, actions.busy, actions.startedRunId, actions.stopConfirmedFor, actions.failure],
+    [...sources, actions.busy, awaitingStartCell, actions.stopConfirmedFor, actions.failure],
     () => {
       const s = snapshot();
       const base = statusOf(s, initialFile());
@@ -252,9 +270,16 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     onError,
   );
 
-  const timelineUrl: Readable<string | null> = derived(
+  const timeline_url: Readable<string | null> = derived(
     [low.session.session],
     () => low.session.session.get()?.timelineUrl ?? null,
+    Object.is,
+    onError,
+  );
+
+  const peers: Readable<readonly VariablePeer[]> = derived(
+    [low.variables.state],
+    () => low.variables.state.get().peers,
     Object.is,
     onError,
   );
@@ -403,26 +428,35 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     return { target: pin.pinned ? pin.target : current };
   };
 
-  const stagedController = createStagedParameterController({
+  const runRegistryInst = new RunHandleRegistry({
     low,
+    sessionFeed,
+    lifecycleGate,
     actions,
-    activeTarget: () => runControl.activeTarget(),
     status,
     clock,
+    timelineUrl: timeline_url,
     snapshot,
+    connectionEpoch,
     initialFile,
     answerTimeoutMs,
     onError,
+    checkMetadata,
+    isClosed: () => closed,
     makeCloseHook,
     refuseWriteForLink,
+    getFront: () => front,
   });
-  staged = stagedController;
+  runRegistry = runRegistryInst;
+  const stopAwaitingSync = runRegistryInst.awaitingNewRun.subscribe((v) =>
+    awaitingStartCell.set(v),
+  );
 
   const artifactDeps: FrontArtifactDeps = {
     low,
     http,
-    baseUrl: options.baseUrl,
-    timelineUrl,
+    baseUrl,
+    timeline_url,
     initialFile,
   };
 
@@ -432,23 +466,18 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     clock,
     controls,
     scenario,
-    timelineUrl,
+    timeline_url,
     timelines: low.session.timelines,
     runtime: low.session.runtime,
-    stagedParameters: stagedController.stagedParameters,
+    peers,
     outside: outside.value,
     can: low.can,
-    stageParameters: stagedController.stageParameters,
-    clearStagedParameters: stagedController.clearStagedParameters,
     sweep: (cases, sweepOptions) =>
       runFrontSweep(
         {
           front,
           low,
           status,
-          timelineUrl,
-          actions,
-          staged: stagedController,
           answerTimeoutMs,
           makeCloseHook,
         },
@@ -559,66 +588,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     readConfig: (readOptions) => actions.readConfig(readOptions),
     describeAgain: (describeOptions) => actions.describeAgain(describeOptions),
     saveConfig: (saveOptions) => actions.saveConfig(saveOptions),
-    run: {
-      start: (intent, startOptions) =>
-        stagedController.startWithStagedParameters(intent, startOptions).then(() => undefined),
-      ready: (waitOptions) =>
-        waitUntil(
-          status,
-          (s) => s.link === 'online' && (s.run === 'running' || s.run === 'paused'),
-          waitOptions,
-          'run.ready',
-          makeCloseHook('the client was closed while waiting for the run to be ready', 'refused'),
-          undefined,
-          (s) => {
-            const linkErr = linkFailureOf(s);
-            if (linkErr) return linkErr;
-            if (s.run === 'crashed') {
-              return new ActionError(
-                'launcher-crashed',
-                s.result?.message ?? s.problem?.message ?? 'launcher crashed',
-                'refused',
-              );
-            }
-            if (s.run === 'ended') {
-              return new ActionError(
-                s.result?.ok ? 'ended' : 'run-failed',
-                s.result?.message ?? 'the run has ended',
-                'refused',
-              );
-            }
-            if (s.run === 'none' && s.link === 'online') {
-              return new ActionError('not-running', 'no run is starting or running', 'refused');
-            }
-            if (s.run === 'stopping') {
-              return new ActionError('stopping', 'the run is stopping', 'refused');
-            }
-            return null;
-          },
-          offlineFailureOf,
-        ),
-      done: (waitOptions) =>
-        waitUntil(
-          status,
-          (s) =>
-            s.link === 'online' && (s.run === 'ended' || s.run === 'crashed') && s.result !== null,
-          waitOptions,
-          'run.done',
-          makeCloseHook('the client was closed while waiting for the run to finish', 'unknown'),
-          undefined,
-          (s) => {
-            const linkErr = linkFailureOf(s);
-            if (linkErr) return linkErr;
-            if (s.run === 'none' && s.link === 'online') {
-              return new ActionError('not-running', 'no run is going', 'refused');
-            }
-            return null;
-          },
-          offlineFailureOf,
-        ).then((s) => s.result as FrontResult),
-      stop: (target) => actions.stop(target),
-      forceStop: (target) => actions.forceStop(target),
-    },
+    run: runRegistryInst.asFrontRun(),
     time: {
       pause: (timeOptions) => actions.pause(timeOptions),
       resume: (timeOptions) => actions.resume(timeOptions),
@@ -945,8 +915,11 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       if (closed) return;
       closed = true;
       stopVariablePrune();
+      stopAwaitingSync();
       for (const cancel of [...waitCancelers]) cancel();
       waitCancelers.clear();
+      runRegistryInst.dispose();
+      checkMetadata.clear();
       outside.stop();
       actions.dispose();
       low.close();
@@ -959,12 +932,34 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   return front;
 }
 
+function makeFront(options: ClientOptions, onClose: () => void): Front {
+  return makeFrontFromParts(buildClient(options), onClose);
+}
+
+/**
+ * Internal helper for tests: builds an additional `Front` attached to an existing `GuiClient`
+ * (sharing its underlying `RunLifecycleGate`, `SessionFeed`, and transports).
+ */
+export function createFrontFromClient(client: GuiClient): Front {
+  const parts = clientPartsOf(client);
+  if (!parts) {
+    throw new ActionError(
+      'invalid-argument',
+      'createFrontFromClient requires a GuiClient returned by createClient()',
+      'refused',
+    );
+  }
+  return makeFrontFromParts(parts, () => undefined);
+}
+
 /** The connection that `connect()` without options shares (a promise, so that two callers at once get one connection). */
 let shared: Promise<Front> | null = null;
 
 function splitConnectOptions(options: unknown): {
   clientOptions: ClientOptions;
   waitForSync: boolean;
+  timeoutMs: number | undefined;
+  signal: AbortSignalLike | undefined;
 } {
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new ActionError('invalid-argument', 'options must be an object with baseUrl', 'refused');
@@ -974,24 +969,134 @@ function splitConnectOptions(options: unknown): {
   if (waitForSync !== undefined && typeof waitForSync !== 'boolean') {
     throw new ActionError('invalid-argument', 'options.waitForSync must be a boolean', 'refused');
   }
+  const timeoutMs = record['timeoutMs'];
+  if (
+    timeoutMs !== undefined &&
+    (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0)
+  ) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.timeoutMs must be a finite number of milliseconds greater than 0',
+      'refused',
+    );
+  }
+  const signal = record['signal'];
+  if (signal !== undefined && !isAbortSignalLike(signal)) {
+    throw new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
+  }
   const clientOptions: Record<string, unknown> = {};
   for (const key of Object.keys(record)) {
-    if (key !== 'waitForSync') clientOptions[key] = record[key];
+    if (key !== 'waitForSync' && key !== 'timeoutMs' && key !== 'signal') {
+      clientOptions[key] = record[key];
+    }
   }
   return {
     clientOptions: clientOptions as unknown as ClientOptions,
-    waitForSync: waitForSync === true,
+    waitForSync: waitForSync ?? true,
+    timeoutMs: timeoutMs as number | undefined,
+    signal: signal as AbortSignalLike | undefined,
   };
 }
 
+function awaitWithDeadlineAndSignal<T>(
+  promise: Promise<T>,
+  deadline: number,
+  timeoutLabel: string,
+  signal?: AbortSignalLike,
+): Promise<T> {
+  if (signal?.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(new ActionError('aborted', 'connect was aborted', 'refused'));
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    promise.catch(() => undefined);
+    return Promise.reject(new ActionError('timeout', timeoutLabel, 'unknown'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors.
+        }
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new ActionError('aborted', 'connect was aborted', 'unknown'));
+    };
+    const timer = setTimeout(
+      () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new ActionError('timeout', timeoutLabel, 'unknown'));
+      },
+      Math.min(Math.max(0, remaining), TIMER_MAX_MS),
+    );
+    signal?.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 async function open(rawOptions: unknown, onClose: () => void): Promise<Front> {
-  const { clientOptions, waitForSync } = splitConnectOptions(rawOptions);
+  const { clientOptions, waitForSync, timeoutMs, signal } = splitConnectOptions(rawOptions);
+  if (signal?.aborted) {
+    throw new ActionError('aborted', 'connect was aborted before it started', 'refused');
+  }
+  const totalBudgetMs = timeoutMs ?? clientOptions.answerTimeoutMs ?? ANSWER_TIMEOUT_MS;
+  const deadline = Date.now() + totalBudgetMs;
   const front = makeFront(clientOptions, onClose);
   front.low.connect();
   try {
-    await front.low.loadApp();
+    await awaitWithDeadlineAndSignal(
+      front.low.loadApp(),
+      deadline,
+      `connect() did not finish loading /api/app within ${totalBudgetMs / 1000} s`,
+      signal,
+    );
     if (waitForSync) {
-      await front.synced();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new ActionError(
+          'timeout',
+          `initial WebSocket sync did not complete within ${totalBudgetMs / 1000} s`,
+          'unknown',
+        );
+      }
+      // Tolerate transient initial WS disconnects (`link === 'offline'`) within the timeoutMs
+      // budget so reconnect succeeds; still fail immediately on permanent rejected/incompatible.
+      await waitUntil(
+        front.status,
+        (s) => s.link === 'online',
+        { timeoutMs: remaining, ...(signal !== undefined ? { signal } : {}) },
+        'connect.synced',
+        undefined,
+        remaining,
+        (s) =>
+          s.link === 'rejected' || s.link === 'incompatible'
+            ? new ActionError(s.link, s.problem?.message ?? s.link, 'refused')
+            : null,
+      );
     }
   } catch (error) {
     front.close();

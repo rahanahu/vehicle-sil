@@ -557,7 +557,7 @@ describe('<vsil-timeline>', () => {
     expect(timeline.hasAttribute('src')).toBe(false);
     expect(part.dataset['timeline']).toBe('none');
 
-    front.cells.timelineUrl.set('timelines/run.json');
+    front.cells.timeline_url.set('timelines/run.json');
     expect(timeline.hidden).toBe(false);
     expect(part.dataset['timeline']).toBe('shown');
     expect(front.spies.timeline).toHaveBeenCalledWith(
@@ -571,7 +571,7 @@ describe('<vsil-timeline>', () => {
     expect([...timeline.attributes].map((a) => a.name).sort()).toEqual(['compact', 'hide']);
     expect(part.dataset['error']).toBeUndefined();
 
-    front.cells.timelineUrl.set(null);
+    front.cells.timeline_url.set(null);
     expect(timeline.hidden).toBe(true);
     expect(timeline.data).toBeNull();
     expect(timeline.hasAttribute('src')).toBe(false);
@@ -579,7 +579,7 @@ describe('<vsil-timeline>', () => {
     expect(part.dataset['error']).toBeUndefined();
   });
 
-  it('shows a manual-run timeline from front.timelineUrl when scenario is null', async () => {
+  it('shows a manual-run timeline from front.timeline_url when scenario is null', async () => {
     mockTimelineDefined();
     const front = fakeFront();
     const doc = { manual: true };
@@ -589,13 +589,13 @@ describe('<vsil-timeline>', () => {
     expect(timeline.hidden).toBe(true);
     expect(part.dataset['timeline']).toBe('none');
 
-    front.cells.timelineUrl.set('api/timeline/manual-1');
+    front.cells.timeline_url.set('api/timeline/manual-1');
     await settle();
     expect(timeline.hidden).toBe(false);
     expect(timeline.data).toBe(doc);
     expect(part.dataset['timeline']).toBe('shown');
 
-    front.cells.timelineUrl.set(null);
+    front.cells.timeline_url.set(null);
     expect(timeline.hidden).toBe(true);
     expect(timeline.data).toBeNull();
     expect(part.dataset['timeline']).toBe('none');
@@ -612,7 +612,7 @@ describe('<vsil-timeline>', () => {
     const part = await mountTimeline(front);
     const made = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
     expect(made).not.toBeNull();
-    front.cells.timelineUrl.set('t.json');
+    front.cells.timeline_url.set('t.json');
     expect(signals).toHaveLength(1);
     expect(signals[0]!.aborted).toBe(false);
     part.remove();
@@ -626,7 +626,7 @@ describe('<vsil-timeline>', () => {
     front2.spies.timeline.mockResolvedValueOnce(doc);
     const page = await mountTimeline(front2, '<vehicle-sil-timeline></vehicle-sil-timeline>');
     const own = page.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
-    front2.cells.timelineUrl.set('t2.json');
+    front2.cells.timeline_url.set('t2.json');
     await settle();
     expect(own.data).toBe(doc);
     page.remove();
@@ -649,12 +649,12 @@ describe('<vsil-timeline>', () => {
     const part = await mountTimeline(front);
     const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
 
-    front.cells.timelineUrl.set('t1.json');
-    front.cells.timelineUrl.set('t1.json'); // deduped while in-flight
+    front.cells.timeline_url.set('t1.json');
+    front.cells.timeline_url.set('t1.json'); // deduped while in-flight
     expect(front.spies.timeline).toHaveBeenCalledTimes(1);
 
     // Switch URL while t1 is still in-flight
-    front.cells.timelineUrl.set('t2.json');
+    front.cells.timeline_url.set('t2.json');
     expect(front.spies.timeline).toHaveBeenCalledTimes(2);
     expect(signals[0]!.aborted).toBe(true);
     expect(signals[1]!.aborted).toBe(false);
@@ -670,7 +670,7 @@ describe('<vsil-timeline>', () => {
     expect(timeline.data).toBe(doc2);
 
     // Setting t2 again after loaded is deduped
-    front.cells.timelineUrl.set('t2.json');
+    front.cells.timeline_url.set('t2.json');
     expect(front.spies.timeline).toHaveBeenCalledTimes(2);
   });
 
@@ -683,7 +683,7 @@ describe('<vsil-timeline>', () => {
     const part = await mountTimeline(front);
     const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
 
-    front.cells.timelineUrl.set('t.json');
+    front.cells.timeline_url.set('t.json');
     await settle();
     expect(part.dataset['error']).toBe('timeline-unavailable');
     expect(timeline.data).toBeNull();
@@ -691,7 +691,7 @@ describe('<vsil-timeline>', () => {
     // Retry same URL succeeds because loadedUrl was reset on error
     const doc = { ok: true };
     front.spies.timeline.mockResolvedValueOnce(doc);
-    front.cells.timelineUrl.set('t.json');
+    front.cells.timeline_url.set('t.json');
     await settle();
     expect(front.spies.timeline).toHaveBeenCalledTimes(2);
     expect(part.dataset['error']).toBeUndefined();
@@ -713,7 +713,7 @@ describe('<vsil-timeline>', () => {
     const doc1 = { v: 1 };
     const doc2 = { v: 2 };
     front.spies.timeline.mockResolvedValueOnce(doc1).mockResolvedValueOnce(doc2);
-    front.cells.timelineUrl.set('t1.json');
+    front.cells.timeline_url.set('t1.json');
     const part = await mountTimeline(front);
     const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
 
@@ -723,7 +723,7 @@ describe('<vsil-timeline>', () => {
     expect(warn).toHaveBeenCalledTimes(1);
 
     // Changing URL does not warn a second time in the same binding
-    front.cells.timelineUrl.set('t2.json');
+    front.cells.timeline_url.set('t2.json');
     await settle();
     expect(timeline.data).toBe(doc2);
     expect(warn).toHaveBeenCalledTimes(1);
@@ -742,12 +742,12 @@ describe('<vsil-timeline>', () => {
     const timeline = part.querySelector<HTMLElement>('vehicle-sil-timeline')!;
     const set = vi.spyOn(timeline, 'setAttribute');
 
-    front.cells.timelineUrl.set('t.json');
-    front.cells.timelineUrl.set('t.json');
+    front.cells.timeline_url.set('t.json');
+    front.cells.timeline_url.set('t.json');
     expect(timeline.getAttribute('src')).toBe('/t.json');
     expect(set).toHaveBeenCalledTimes(1);
 
-    front.cells.timelineUrl.set('u.json');
+    front.cells.timeline_url.set('u.json');
     expect(timeline.getAttribute('src')).toBe('/u.json');
     expect(set).toHaveBeenCalledTimes(2);
   });
@@ -759,12 +759,12 @@ describe('<vsil-timeline>', () => {
     front.spies.timeline
       .mockResolvedValueOnce(doc1)
       .mockRejectedValueOnce(Object.assign(new Error('boom'), { code: 'http-500' }));
-    front.cells.timelineUrl.set('api/timeline/1');
+    front.cells.timeline_url.set('api/timeline/1');
     const part = await mountTimeline(front);
     const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
     expect(timeline.data).toBe(doc1);
 
-    front.cells.timelineUrl.set('api/timeline/2');
+    front.cells.timeline_url.set('api/timeline/2');
     await settle();
     expect(timeline.data).toBeNull();
     expect(part.dataset['error']).toBe('http-500');

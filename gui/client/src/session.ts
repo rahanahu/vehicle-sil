@@ -48,6 +48,20 @@ export interface RunTarget {
   instance: string;
 }
 
+/** A prior session snapshot flushed with all events received before it was superseded in the same WS batch. */
+export interface SupersededSession {
+  readonly instance: string;
+  readonly session: SessionView;
+}
+
+/** Atomic session transition committed at the end of a single `SessionFeed.apply()` batch. */
+export interface CommittedRunTransition {
+  readonly superseded: readonly SupersededSession[];
+  readonly instance: string | null;
+  readonly session: SessionView | null;
+  readonly switched: boolean;
+}
+
 export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): boolean {
   return (
     left !== null &&
@@ -231,6 +245,9 @@ export class SessionFeed implements ClientSession {
   private readonly rejectedValue: Writable<boolean>;
   private readonly incompatibleValue: Writable<string | null>;
   private readonly messageListeners = new Set<(batch: readonly ServerMessage[]) => void>();
+  private readonly transitionStagers = new Set<
+    (transition: CommittedRunTransition) => (() => void) | void
+  >();
   private noticeId = 0;
   private stoppedFlag = false;
 
@@ -330,6 +347,18 @@ export class SessionFeed implements ClientSession {
   onRawMessages(listener: (batch: readonly unknown[], current: () => boolean) => void): () => void {
     this.rawListeners.add(listener);
     return () => this.rawListeners.delete(listener);
+  }
+
+  /**
+   * Registers an internal stager invoked atomically during `apply()` before subscriber notifications,
+   * receiving every superseded session (flushed with its events) and the final session of the batch.
+   * Any returned callback is invoked during the notification phase.
+   */
+  onRunTransition(stager: (transition: CommittedRunTransition) => (() => void) | void): () => void {
+    this.transitionStagers.add(stager);
+    return () => {
+      this.transitionStagers.delete(stager);
+    };
   }
 
   /** Instance associated with the current session, or null if its origin is not known. */
@@ -469,6 +498,7 @@ export class SessionFeed implements ClientSession {
     let resyncing = this.resyncing;
     let events: LauncherEvent[] = [];
     const notices: string[] = [];
+    const superseded: SupersededSession[] = [];
     const selectedBatch: ServerMessage[] = [];
     const selectedRaw: unknown[] = [];
     let firstSwitchRawIndex = -1;
@@ -527,6 +557,8 @@ export class SessionFeed implements ClientSession {
           runtimeNow = message.runtime;
           timelinesNow = message.timelines ?? [];
           const prevId = session?.id ?? null;
+          const prevInstance = instance;
+          const prevSession = session;
           const switchedInstance = instance !== null && instance !== message.instance;
           instance = message.instance;
           if (!summary) {
@@ -537,6 +569,9 @@ export class SessionFeed implements ClientSession {
             session = sessionFromSummary(summary);
           }
           if (switchedInstance || (session?.id ?? null) !== prevId) {
+            if (prevSession !== null && prevInstance !== null) {
+              superseded.push({ instance: prevInstance, session: prevSession });
+            }
             batchRunSwitches += 1;
             if (firstSwitchRawIndex < 0) firstSwitchRawIndex = selectedRaw.length;
             lastSwitchRawIndex = selectedRaw.length;
@@ -584,6 +619,7 @@ export class SessionFeed implements ClientSession {
           break;
         case 'session': {
           const prevId = session?.id ?? null;
+          const prevSession = session;
           takeAllowed(message.session.allowed);
           if (message.timelines !== undefined) {
             timelinesNow = message.timelines;
@@ -593,6 +629,9 @@ export class SessionFeed implements ClientSession {
               ? applySummary(session, message.session)
               : sessionFromSummary(message.session);
           if (session.id !== prevId) {
+            if (prevSession !== null && instance !== null) {
+              superseded.push({ instance, session: prevSession });
+            }
             batchRunSwitches += 1;
             if (firstSwitchRawIndex < 0) firstSwitchRawIndex = selectedRaw.length;
             lastSwitchRawIndex = selectedRaw.length;
@@ -720,12 +759,37 @@ export class SessionFeed implements ClientSession {
           ? selectedRaw.slice(lastSwitchRawIndex)
           : selectedRaw;
       const notifyBatchStage = this.hooks?.stageBatch?.(rawToDeliver, sessionId);
+      const transitionNotifiers: (() => void)[] = [];
+      if (this.transitionStagers.size > 0) {
+        const transition: CommittedRunTransition = {
+          superseded,
+          instance,
+          session,
+          switched: batchRunSwitches > 0,
+        };
+        for (const stager of [...this.transitionStagers]) {
+          if (!this.transitionStagers.has(stager)) continue;
+          try {
+            const notifier = stager(transition);
+            if (typeof notifier === 'function') transitionNotifiers.push(notifier);
+          } catch (error) {
+            try {
+              this.onError(error);
+            } catch (sinkError) {
+              rethrowLater(sinkError);
+            }
+          }
+        }
+      }
       notifyTimelines();
       notifySession();
       notifyAllowed();
       notifyRuntime();
       notifyUnsynced?.();
       notifyVarSwitch?.();
+      for (const notifyTransition of transitionNotifiers) {
+        notifyTransition();
+      }
       if (!sameStream()) return false;
       notifyBatchStage?.();
       if (!sameStream()) return false;

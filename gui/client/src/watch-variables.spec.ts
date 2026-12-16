@@ -626,6 +626,7 @@ describe('watchVariables', () => {
       link: 'online',
       run: 'running',
       run_id: '1',
+      target: { instance: 'x', run_id: '1' },
       file: 'simulation.yaml',
       result: null,
       problem: null,
@@ -1114,16 +1115,26 @@ describe('watchVariables', () => {
 
     // Starting a new run flips status.run to 'starting' before the new session arrives:
     // watchVariables must NOT resurrect run 1's reading.simMs (620) or reading.paused (true)
-    const startPromise = rig.front.run.start(undefined, { file: 'sim.yaml' });
+    const startPromise = rig.front.run.start(undefined, {
+      file: 'sim.yaml',
+      waitUntil: 'accepted',
+    });
     expect(rig.front.status.get().run).toBe('starting');
     expect(rig.front.clock.get().sim_ms).toBe(500);
     expect(snaps.at(-1)?.sim_ms).toBe(500);
     expect(snaps.at(-1)?.paused).toBe(false);
 
     rig.http.expectOne('api/run').flush({ run_id: '2', instance: 'x' });
-    await startPromise;
+    await rig.turn();
+    // Before WS session arrives, status stays 'starting' and does NOT resurrect ended simMs (620) or paused (true)
     expect(rig.front.status.get().run).toBe('starting');
     expect(snaps.at(-1)?.sim_ms).toBe(500);
+    expect(snaps.at(-1)?.paused).toBe(false);
+
+    await rig.deliver({ type: 'session', session: summary({ phase: 'starting' }, '2') });
+    await startPromise;
+    expect(rig.front.status.get().run).toBe('starting');
+    expect(snaps.at(-1)?.sim_ms).toBeNull();
     expect(snaps.at(-1)?.paused).toBe(false);
 
     stop();
