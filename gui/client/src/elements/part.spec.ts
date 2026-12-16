@@ -87,8 +87,8 @@ describe('the life of a part', () => {
     await settle();
     expect(variableSpy).toHaveBeenCalledTimes(2);
     expect(variableSpy).toHaveBeenLastCalledWith('Engine.e.speed');
-    expect(front.variables.get('Engine.e.flag')!.cell.listeners.size).toBe(0);
-    expect(front.variables.get('Engine.e.speed')!.cell.listeners.size).toBe(1);
+    expect(front.variableMap.get('Engine.e.flag')!.cell.listeners.size).toBe(0);
+    expect(front.variableMap.get('Engine.e.speed')!.cell.listeners.size).toBe(1);
     expect(part.querySelectorAll('.vsil')).toHaveLength(1);
   });
 
@@ -104,7 +104,7 @@ describe('the life of a part', () => {
     await settle();
     expect(variableSpy).toHaveBeenCalledTimes(1);
     expect(part.querySelectorAll('.vsil')).toHaveLength(1);
-    expect(front.variables.get('Engine.e.speed')!.cell.listeners.size).toBe(1);
+    expect(front.variableMap.get('Engine.e.speed')!.cell.listeners.size).toBe(1);
   });
 
   it('uses the shared connection, called without options', async () => {
@@ -127,8 +127,8 @@ describe('the life of a part', () => {
     await settle();
     part.setAttribute('variable', 'B.b');
     await settle();
-    expect(front.variables.get('A.a')!.cell.listeners.size).toBe(0);
-    expect(front.variables.get('B.b')!.cell.listeners.size).toBe(1);
+    expect(front.variableMap.get('A.a')!.cell.listeners.size).toBe(0);
+    expect(front.variableMap.get('B.b')!.cell.listeners.size).toBe(1);
     expect(part.querySelectorAll('output')).toHaveLength(1);
   });
 
@@ -283,11 +283,11 @@ describe('the life of a part', () => {
     expect(writeFalse.getAttribute('value')).toBe('false');
     expect(writeFalse.querySelector('button')!.textContent).toBe('Disconnect');
     writeFalse.querySelector('button')!.click();
-    expect(front.variables.get('E.e.connected')!.enqueue).toHaveBeenCalledWith(false);
+    expect(front.variableMap.get('E.e.connected')!.enqueue).toHaveBeenCalledWith(false);
 
     expect(writeZero.getAttribute('value')).toBe('0');
     writeZero.querySelector('button')!.click();
-    expect(front.variables.get('E.e.throttle')!.enqueue).toHaveBeenCalledWith(0);
+    expect(front.variableMap.get('E.e.throttle')!.enqueue).toHaveBeenCalledWith(0);
 
     expect(valueEl.hasAttribute('no-unit')).toBe(true);
     expect(valueEl.getAttribute('on')).toBe('HI');

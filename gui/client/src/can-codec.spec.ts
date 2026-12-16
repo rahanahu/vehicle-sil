@@ -359,7 +359,11 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
     it('supports decodeCanBatch on GuiClient and Front with compact CanRowDecodeSummary, codec_revision, max_signals, AbortSignal, and ActionError mapping', async () => {
       expect(MAX_CAN_CODEC_DECODE_BATCH_ITEMS).toBe(2000);
       const http = new FakeHttp();
-      const front = createFront({ baseUrl: 'http://127.0.0.1:8765/', http: http.transport });
+      const front = createFront({
+        baseUrl: 'http://127.0.0.1:8765/',
+        autoConnect: false,
+        http: http.transport,
+      });
       const rowSummary: CanRowDecodeSummary = {
         status: 'decoded',
         transfer_status: null,

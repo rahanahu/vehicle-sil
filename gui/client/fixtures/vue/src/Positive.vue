@@ -35,7 +35,7 @@ function onWriteQueued(event: CustomEvent<WriteQueuedInfo>) {
 
 function onWriteResult(event: CustomEvent<WriteOutcome>) {
   if (event.detail.ok) {
-    const at: number | null = event.detail.appliedAtMs;
+    const at: number | null = event.detail.applied_at_ms;
     void at;
   } else {
     const code: string = event.detail.error.code;

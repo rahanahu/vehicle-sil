@@ -54,6 +54,13 @@ export const PANEL_DTS = `// Standalone type declarations for vehicle-sil custom
 export type PanelVariableScalar = number | boolean | string;
 export type PanelVariableValue = number | boolean | null;
 export type PanelVariableAvailability = 'unknown' | 'active' | 'inactive';
+export type PanelWriteOutcomePhase =
+  | 'idle'
+  | 'sending'
+  | 'queued'
+  | 'applied'
+  | 'not-applied'
+  | 'unknown';
 
 export interface PanelVariableRef {
   peer: string;
@@ -84,39 +91,104 @@ export interface PanelVariableInfo {
   enum: { name: string; value: number }[] | null;
 }
 
+export interface PanelWriteTarget {
+  readonly instance: string;
+  readonly run_id: string;
+}
+
+export interface PanelSubscribeOptions {
+  readonly signal?: AbortSignal;
+  readonly immediate?: boolean;
+  readonly periodMs?: number;
+}
+
 export interface PanelWriteOptions {
   atMs?: number;
   late?: 'reject' | 'apply';
   timeoutMs?: number;
   keepalive?: boolean;
+  allowPausedWait?: boolean;
+  target?: PanelWriteTarget;
   signal?: AbortSignal;
 }
 
+export interface PanelWriteLatestOptions {
+  atMs?: number;
+  late?: 'reject' | 'apply';
+  target?: PanelWriteTarget;
+  signal?: AbortSignal;
+}
+
+export interface PanelRangeInputLike {
+  value: string;
+  readonly valueAsNumber: number;
+  min: string;
+  max: string;
+  step: string;
+  disabled: boolean;
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | EventListenerOptions,
+  ): void;
+}
+
+export interface PanelBindRangeOptions {
+  readonly signal?: AbortSignal;
+  readonly periodMs?: number;
+  readonly commitOn?: 'input' | 'change';
+  readonly onInput?: (value: number) => void;
+}
+
 export interface PanelWriteResult {
-  readonly session: string;
+  readonly run_id: string;
   readonly seq: number;
   readonly peer: string;
   readonly name: string;
   readonly value: PanelVariableScalar;
-  readonly appliedAtMs: number | null;
+  readonly applied_at_ms: number | null;
   readonly late: boolean;
+}
+
+export interface PanelQueuedWrite {
+  readonly run_id: string;
+  readonly seq: number;
+  readonly peer: string;
+  readonly name: string;
+  readonly value: PanelVariableScalar;
+  applied(options?: {
+    timeoutMs?: number;
+    readonly allowPausedWait?: boolean;
+    signal?: AbortSignal;
+  }): Promise<PanelWriteResult>;
 }
 
 export interface PanelVariableView {
   readonly info: PanelVariableInfo | null;
   readonly value: PanelVariableValue;
+  readonly display_value: PanelVariableValue;
+  readonly pending_value: PanelVariableScalar | null;
   readonly text: string;
   readonly unit: string;
   readonly min: number | null;
   readonly max: number | null;
   readonly step: number | null;
-  readonly sim_ms: number | null;
+  readonly sample_ms: number | null;
+  readonly sample_ns: bigint | null;
+  readonly sample_seq: bigint | null;
+  readonly peer_connected: boolean | null;
   readonly stale: boolean;
   readonly note: string | null;
   readonly availability: PanelVariableAvailability;
   readonly can_write: boolean;
   readonly why: PanelReason | null;
   readonly writing: boolean;
+  readonly write_phase: PanelWriteOutcomePhase;
   readonly problem: PanelReason | null;
 }
 
@@ -124,9 +196,12 @@ export interface PanelFrontVariable {
   get(): PanelVariableView;
   subscribe(
     listener: (value: PanelVariableView) => void,
-    options?: { periodMs?: number },
+    options?: PanelSubscribeOptions,
   ): () => void;
+  enqueue(value: PanelVariableScalar, options?: PanelWriteOptions): Promise<PanelQueuedWrite>;
   write(value: PanelVariableScalar, options?: PanelWriteOptions): Promise<PanelWriteResult>;
+  writeLatest(value: PanelVariableScalar, options?: PanelWriteLatestOptions): void;
+  bindRange(input: PanelRangeInputLike, options?: PanelBindRangeOptions): () => void;
 }
 
 export interface PanelFront {
@@ -136,10 +211,9 @@ export interface PanelFront {
 export interface DashboardPanelProps<
   Options extends Record<string, unknown> = Record<string, unknown>,
 > {
-  client: unknown;
-  front: PanelFront;
-  options: Options;
-  variables: PanelVariableRef[];
+  readonly front: PanelFront;
+  readonly options: Options;
+  readonly variables: readonly PanelVariableRef[];
 }
 
 export interface PanelVariableSnapshot {
@@ -147,39 +221,34 @@ export interface PanelVariableSnapshot {
   readonly view: PanelVariableView;
   readonly info: PanelVariableInfo | null;
   readonly value: PanelVariableValue;
+  readonly display_value: PanelVariableValue;
   readonly text: string;
   readonly unit: string;
-  /** Declared enum label for the current value, or \`null\` when not an enum or unmatched. */
-  readonly enumLabel: string | null;
+  /** Declared enum label for the confirmed value, or \`null\` when not an enum or unmatched. */
+  readonly enum_label: string | null;
+  /** Declared enum label for \`display_value\`, or \`null\` when not an enum or unmatched. */
+  readonly display_enum_label: string | null;
   /** Declared enum choices for enum variables (empty array otherwise). */
   readonly items: readonly PanelEnumItem[];
-  /** Most recent write failure (\`PanelReason\`), or \`null\` when no write problem is active. */
-  readonly lastWriteProblem: PanelReason | null;
-  readonly canWrite: boolean;
+  readonly can_write: boolean;
   readonly why: PanelReason | null;
   readonly writing: boolean;
+  readonly write_phase: PanelWriteOutcomePhase;
+  readonly problem: PanelReason | null;
 }
 
 export interface PanelVariableHandle {
   readonly ref: PanelVariableRef;
   readonly variable: PanelFrontVariable;
-  readonly info: PanelVariableInfo | null;
-  readonly value: PanelVariableValue;
-  readonly text: string;
-  readonly unit: string;
-  readonly enumLabel: string | null;
-  readonly items: readonly PanelEnumItem[];
-  readonly lastWriteProblem: PanelReason | null;
-  readonly canWrite: boolean;
-  readonly why: PanelReason | null;
-  readonly writing: boolean;
   get(): PanelVariableSnapshot;
   subscribe(
     listener: (snapshot: PanelVariableSnapshot) => void,
-    options?: { periodMs?: number },
+    options?: PanelSubscribeOptions,
   ): () => void;
+  writeLatest(value: PanelVariableScalar, options?: PanelWriteLatestOptions): void;
+  enqueue(value: PanelVariableScalar, options?: PanelWriteOptions): Promise<PanelQueuedWrite>;
   write(value: PanelVariableScalar, options?: PanelWriteOptions): Promise<PanelWriteResult>;
-  clearWriteProblem(): void;
+  bindRange(input: PanelRangeInputLike, options?: PanelBindRangeOptions): () => void;
 }
 
 export type PanelCleanup = () => void;

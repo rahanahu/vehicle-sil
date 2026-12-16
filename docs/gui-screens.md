@@ -474,7 +474,7 @@ The screen loads all the modules in `panels:`, then creates an element with the 
 | `options` | The item's `options` (a plain object) |
 | `variables` | The item's `variables` (`[{peer, name}]`) |
 
-- **Hot-reload-safe registration (`definePanel` / `mountPanel`) and `↻` button**: register custom panels with `definePanel(tag, impl)` from `@vehicle-sil/gui-client/panel` (or `/vsil/vehicle-sil-gui-client.mjs`; standalone type definitions are served at `/vsil/panel.d.ts`). Clicking the **`↻`** button in a panel's header re-imports its module(s) from the same origin with a cache-busting query (`/panels/<key>/<path>?v=<n>`, preserving CSP `script-src 'self'`), tears down the old instance, and mounts the updated panel. `definePanel` also passes enriched `PanelVariableHandle` handles (`enumLabel`, `items`, `lastWriteProblem`, and Promise-returning `write()`). If a legacy panel uses raw `customElements.define(tag, ...)` and throws `NotSupportedError` on reload, the panel frame catches it cleanly without breaking sibling widgets and shows an actionable message recommending `definePanel`.
+- **Hot-reload-safe registration (`definePanel` / `mountPanel`) and `↻` button**: register custom panels with `definePanel(tag, impl)` from `@vehicle-sil/gui-client/panel` (or `/vsil/vehicle-sil-gui-client.mjs`; standalone type definitions are served at `/vsil/panel.d.ts`). Clicking the **`↻`** button in a panel's header re-imports its module(s) from the same origin with a cache-busting query (`/panels/<key>/<path>?v=<n>`, preserving CSP `script-src 'self'`), tears down the old instance, and mounts the updated panel. `definePanel` also passes enriched `PanelVariableHandle` handles (`get()` snapshot with `enum_label`, `display_enum_label`, `items`, `write_phase`, `can_write`, `problem`; plus `writeLatest()`, `enqueue()`, `write()`, and `bindRange()`). If a legacy panel uses raw `customElements.define(tag, ...)` and throws `NotSupportedError` on reload, the panel frame catches it cleanly without breaking sibling widgets and shows an actionable message recommending `definePanel`.
 - **Safe DOM handling with `styles` and minimal working example**: when you pass `styles` to `definePanel` / `mountPanel`, the SDK prepends `<style data-vsil-panel-style>` into `ctx.host`. Always append a dedicated container (`ctx.host.append(root)`) and update children inside `root` (`root.replaceChildren(...)`) instead of calling `ctx.host.replaceChildren(...)`, which would wipe the injected stylesheet. Bind DOM event listeners with `{ signal: ctx.signal }` and subscribe through `PanelVariableHandle` so hot-reloading never duplicates listeners, subscriptions, or writes:
 
   ```js
@@ -507,7 +507,7 @@ The screen loads all the modules in `panels:`, then creates an element with the 
         // snap.view.availability is narrowed to 'unknown' | 'active' | 'inactive'.
         root.dataset.availability = snap.view.availability;
         valueEl.textContent = snap.text ? `${snap.text} ${snap.unit}`.trim() : '—';
-        button.disabled = !snap.canWrite || snap.writing;
+        button.disabled = !snap.can_write || snap.writing;
       };
       render(handle.get());
       handle.subscribe(render, { periodMs: 100 }); // Auto-cleaned on unmount/reload.

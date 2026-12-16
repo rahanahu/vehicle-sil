@@ -55,7 +55,7 @@ describe('data-availability', () => {
       await mount('vsil-switch', front, { variable: 'E.e.a' }),
       await mount('vsil-write', front, { variable: 'E.e.a', value: '1' }),
     ];
-    const cell = front.variables.get('E.e.a')!.cell;
+    const cell = front.variableMap.get('E.e.a')!.cell;
     expect(parts.map((p) => p.dataset['availability'])).toEqual([
       'active',
       'active',
@@ -110,7 +110,7 @@ describe('period-ms attribute', () => {
   it('forwards valid period-ms to variable.subscribe and re-subscribes when changed', async () => {
     const front = fakeFront();
     const part = await mount('vsil-value', front, { variable: 'E.e.speed', 'period-ms': '50' });
-    const variable = front.variables.get('E.e.speed')!;
+    const variable = front.variableMap.get('E.e.speed')!;
     expect(variable.subscribeOptions).toEqual([{ periodMs: 50 }]);
 
     part.periodMs = 200;
@@ -128,7 +128,7 @@ describe('period-ms attribute', () => {
       const part = await mount('vsil-value', front, { variable: 'E.e.speed', 'period-ms': bad });
       expect(part.dataset['error']).toBe('invalid-argument');
       expect(part.querySelector('[role=alert]')?.textContent).toContain('period-ms');
-      expect(front.variables.has('E.e.speed')).toBe(false);
+      expect(front.variableMap.has('E.e.speed')).toBe(false);
     }
   });
 });
@@ -137,7 +137,7 @@ describe('<vsil-value>', () => {
   it('shows the text and the unit, and the stale mark in data-stale', async () => {
     const front = fakeFront();
     const part = await mount('vsil-value', front, { variable: 'Dash.d.speed' });
-    const cell = front.variables.get('Dash.d.speed')!.cell;
+    const cell = front.variableMap.get('Dash.d.speed')!.cell;
     expect(noteEl(part).hidden).toBe(true); // empty note stays hidden to avoid layout jitter
     cell.set(viewOf({ value: 42, text: '42', unit: 'km/h', stale: true, note: 'Paused.' }));
     expect(part.querySelector('output')!.textContent).toBe('42 km/h');
@@ -155,7 +155,7 @@ describe('<vsil-value>', () => {
   it('shows a bool as the on and off text and in data-on', async () => {
     const front = fakeFront();
     const part = await mount('vsil-value', front, { variable: 'E.e.lost', on: 'LOST', off: 'ok' });
-    const cell = front.variables.get('E.e.lost')!.cell;
+    const cell = front.variableMap.get('E.e.lost')!.cell;
     cell.set(viewOf({ value: true }));
     expect(part.querySelector('output')!.textContent).toBe('LOST');
     expect(part.dataset['on']).toBe('true');
@@ -172,7 +172,7 @@ describe('<vsil-value>', () => {
   it('sets data-condition, routes non-live notes through setReasonText, preserves ended visibility, and re-renders reactively', async () => {
     const front = fakeFront();
     const part = await mount('vsil-value', front, { variable: 'Dash.d.speed' });
-    const cell = front.variables.get('Dash.d.speed')!.cell;
+    const cell = front.variableMap.get('Dash.d.speed')!.cell;
     const reading = { value: 42, sampleMs: 10, simMs: 10, paused: false };
 
     expect(part.dataset['condition']).toBe('live');
@@ -283,7 +283,7 @@ describe('<vsil-slider>', () => {
     part.client = front;
     label.append(part);
     await settle();
-    front.variables.get('Engine.e.throttle')!.cell.set(
+    front.variableMap.get('Engine.e.throttle')!.cell.set(
       viewOf({
         value: 30,
         text: '30',
@@ -304,7 +304,7 @@ describe('<vsil-slider>', () => {
   it('takes range and value from the variable and writes the number when the knob is released', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     variable.cell.set(viewOf({ value: 30, text: '30', unit: '%', min: 0, max: 100, step: 5 }));
     const input = part.querySelector('input')!;
     expect([input.min, input.max, input.step, input.value]).toEqual(['0', '100', '5', '30']);
@@ -319,7 +319,7 @@ describe('<vsil-slider>', () => {
   it('lets go of a knob that was held when the variable becomes unwritable', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const cell = front.variables.get('Engine.e.throttle')!.cell;
+    const cell = front.variableMap.get('Engine.e.throttle')!.cell;
     const range = { min: 0, max: 100, step: 1 };
     cell.set(viewOf({ value: 30, text: '30', ...range }));
     const input = part.querySelector('input')!;
@@ -333,7 +333,7 @@ describe('<vsil-slider>', () => {
   it('is disabled with the reason when it cannot write, hides quiet/empty notes, and shows failures', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const cell = front.variables.get('Engine.e.throttle')!.cell;
+    const cell = front.variableMap.get('Engine.e.throttle')!.cell;
     const range = { min: 0, max: 100 };
     cell.set(
       viewOf({ ...range, can_write: false, why: { code: 'ended', message: 'The run has ended.' } }),
@@ -351,7 +351,7 @@ describe('<vsil-slider>', () => {
     expect(note(part)).toBe('The run has ended.');
     // Reactive re-render does not clobber user draft input, drag state, write events, or subclass-owned notes.
     const num = await mount('vsil-number', front, { variable: 'Engine.e.rpm' });
-    const numCell = front.variables.get('Engine.e.rpm')!.cell;
+    const numCell = front.variableMap.get('Engine.e.rpm')!.cell;
     numCell.set(viewOf({ value: 1000, text: '1000', min: 0, max: 5000 }));
     const numInput = num.querySelector<HTMLInputElement>('input')!;
     numInput.value = '2500';
@@ -374,7 +374,7 @@ describe('<vsil-slider>', () => {
     expect(writeEvents).toEqual([]);
     // Subclass-owned note (e.g. slider no-range) is preserved when setReasonText updates while can_write && !problem.
     const noRangeSlider = await mount('vsil-slider', front, { variable: 'Engine.e.norang' });
-    front.variables.get('Engine.e.norang')!.cell.set(viewOf({ value: 1, min: null, max: null }));
+    front.variableMap.get('Engine.e.norang')!.cell.set(viewOf({ value: 1, min: null, max: null }));
     expect(note(noRangeSlider)).toBe('this variable has no range to set');
     setReasonText((r) => `ja:${r.code}`);
     expect(note(noRangeSlider)).toBe('this variable has no range to set');
@@ -411,7 +411,7 @@ describe('<vsil-slider>', () => {
   it('keeps the knob where it was put while the write is on its way', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     const range = { min: 0, max: 100, step: 1 };
     variable.cell.set(viewOf({ value: 30, text: '30', ...range }));
     const input = part.querySelector('input')!;
@@ -427,7 +427,7 @@ describe('<vsil-slider>', () => {
   it('follows the variable when the real pointer takes the knob and puts it back', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     const range = { min: 0, max: 100, step: 1 };
     variable.cell.set(viewOf({ value: 50, text: '50', ...range }));
     const input = part.querySelector('input')!;
@@ -451,7 +451,7 @@ describe('<vsil-slider>', () => {
   it('writes the value that the real pointer leaves the knob at', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     variable.cell.set(viewOf({ value: 50, text: '50', min: 0, max: 100, step: 1 }));
     const input = part.querySelector('input')!;
     input.style.width = '400px';
@@ -479,7 +479,7 @@ describe('<vsil-slider>', () => {
     // Vitest fails the run on an unhandled rejection.
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
     const err = new ActionError('no-answer', 'x', 'unknown');
     variable.enqueue.mockRejectedValue(err);
@@ -510,7 +510,7 @@ describe('<vsil-slider>', () => {
   it('coalesces rapid slider changes while enqueue is in flight without emitting vsil-write-queued for dropped values', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
 
     const enq1 = deferred<QueuedWrite>();
@@ -553,7 +553,7 @@ describe('<vsil-slider>', () => {
 
     // First enqueue resolves -> emits vsil-write-queued(seq=1, 20) and immediately flushes coalesced 80 (never 40 or 60).
     enq1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
@@ -564,13 +564,13 @@ describe('<vsil-slider>', () => {
     expect(variable.enqueue).toHaveBeenCalledTimes(2);
     expect(variable.enqueue).toHaveBeenNthCalledWith(2, 80);
     expect(queued).toEqual([
-      { session: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
+      { run_id: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
     ]);
     expect(part.dataset['writeStatus']).toBe('sending');
 
     // Second enqueue resolves -> emits vsil-write-queued(seq=2, 80).
     enq2.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 2,
       peer: 'Engine',
       name: 'e.throttle',
@@ -579,31 +579,31 @@ describe('<vsil-slider>', () => {
     });
     await settle();
     expect(queued).toEqual([
-      { session: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
-      { session: 's1', seq: 2, peer: 'Engine', name: 'e.throttle', value: 80 },
+      { run_id: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
+      { run_id: 's1', seq: 2, peer: 'Engine', name: 'e.throttle', value: 80 },
     ]);
     expect(part.dataset['writeStatus']).toBe('queued');
 
     // Resolve applied() for seq 1 then seq 2.
     app1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
       value: 20,
-      appliedAtMs: 120,
+      applied_at_ms: 120,
       late: false,
     });
     await settle();
     expect(part.dataset['writeStatus']).toBe('queued'); // seq 2 is still awaiting applied()
 
     app2.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 2,
       peer: 'Engine',
       name: 'e.throttle',
       value: 80,
-      appliedAtMs: 140,
+      applied_at_ms: 140,
       late: true,
     });
     await settle();
@@ -611,22 +611,22 @@ describe('<vsil-slider>', () => {
     expect(results).toEqual([
       {
         ok: true,
-        session: 's1',
+        run_id: 's1',
         seq: 1,
         peer: 'Engine',
         name: 'e.throttle',
         value: 20,
-        appliedAtMs: 120,
+        applied_at_ms: 120,
         late: false,
       },
       {
         ok: true,
-        session: 's1',
+        run_id: 's1',
         seq: 2,
         peer: 'Engine',
         name: 'e.throttle',
         value: 80,
-        appliedAtMs: 140,
+        applied_at_ms: 140,
         late: true,
       },
     ]);
@@ -641,7 +641,7 @@ describe('<vsil-slider>', () => {
   it('discards coalesced slider value when the in-flight enqueue fails and never emits vsil-write-queued', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
 
     const enq1 = deferred<QueuedWrite>();
@@ -672,7 +672,7 @@ describe('<vsil-slider>', () => {
   it('emits dropped failure without vsil-write-queued if the variable becomes unwritable before flushing a coalesced slider value', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
 
     const enq1 = deferred<QueuedWrite>();
@@ -703,7 +703,7 @@ describe('<vsil-slider>', () => {
     );
 
     enq1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
@@ -714,7 +714,7 @@ describe('<vsil-slider>', () => {
 
     expect(variable.enqueue).toHaveBeenCalledTimes(1);
     expect(queued).toEqual([
-      { session: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
+      { run_id: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
     ]);
     expect(results).toHaveLength(1);
     expect(results[0]!.ok).toBe(false);
@@ -726,12 +726,12 @@ describe('<vsil-slider>', () => {
     }
 
     app1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
       value: 20,
-      appliedAtMs: 50,
+      applied_at_ms: 50,
       late: false,
     });
     await settle();
@@ -744,7 +744,7 @@ describe('<vsil-slider>', () => {
   it('keeps the slider knob at the queued value while stage 3+4 is pending and preserves latest status on out-of-order settlement', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
 
     const enq1 = deferred<QueuedWrite>();
@@ -760,7 +760,7 @@ describe('<vsil-slider>', () => {
     input.dispatchEvent(new Event('change'));
 
     enq1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
@@ -769,7 +769,7 @@ describe('<vsil-slider>', () => {
     });
     await settle();
     enq2.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 2,
       peer: 'Engine',
       name: 'e.throttle',
@@ -784,12 +784,12 @@ describe('<vsil-slider>', () => {
 
     // Newer seq 2 applies first, then older seq 1 fails -> data-write-status stays 'applied'.
     app2.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 2,
       peer: 'Engine',
       name: 'e.throttle',
       value: 80,
-      appliedAtMs: 140,
+      applied_at_ms: 140,
       late: false,
     });
     await settle();
@@ -805,7 +805,7 @@ describe('<vsil-slider>', () => {
   it('invalidates old slider binding immediately on re-entrant or same-tick rebind so no stale events or old-variable sends occur', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const v1 = front.variables.get('Engine.e.throttle')!;
+    const v1 = front.variableMap.get('Engine.e.throttle')!;
     v1.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
 
     // 1. Re-entrant rebind inside vsil-write-queued listener with coalesced pending value.
@@ -829,7 +829,7 @@ describe('<vsil-slider>', () => {
     input.dispatchEvent(new Event('change'));
 
     enq1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
@@ -838,12 +838,12 @@ describe('<vsil-slider>', () => {
     });
     await settle();
     app1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
       value: 20,
-      appliedAtMs: 50,
+      applied_at_ms: 50,
       late: false,
     });
     await settle();
@@ -853,7 +853,7 @@ describe('<vsil-slider>', () => {
     expect(part.dataset['writeStatus']).toBe('idle');
 
     // 2. Same-tick enqueue resolution followed synchronously by variable rebind.
-    const v2 = front.variables.get('Engine.e.other')!;
+    const v2 = front.variableMap.get('Engine.e.other')!;
     v2.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
     const enq2 = deferred<QueuedWrite>();
     v2.enqueue.mockReturnValueOnce(enq2.promise);
@@ -866,7 +866,7 @@ describe('<vsil-slider>', () => {
     input2.value = '90';
     input2.dispatchEvent(new Event('change'));
     enq2.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 2,
       peer: 'Engine',
       name: 'e.other',
@@ -890,7 +890,7 @@ describe('<vsil-slider>', () => {
   it('emits zero events for locally disabled slider changes or after disconnect', async () => {
     const front = fakeFront();
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     const events: Event[] = [];
     document.body.addEventListener('vsil-write-queued', (e) => events.push(e));
     document.body.addEventListener('vsil-write-result', (e) => events.push(e));
@@ -913,7 +913,7 @@ describe('<vsil-slider>', () => {
     part.remove();
     expect(part.dataset['writeStatus']).toBeUndefined();
     enq.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
@@ -936,7 +936,7 @@ describe('<vsil-slider>', () => {
       max: '50',
       step: '0.5',
     });
-    const variable = front.variables.get('Engine.e.throttle')!;
+    const variable = front.variableMap.get('Engine.e.throttle')!;
     variable.cell.set(viewOf({ value: 25, text: '25', min: null, max: null, step: null }));
     const input = part.querySelector('input')!;
     expect(input.disabled).toBe(false);
@@ -951,18 +951,18 @@ describe('<vsil-slider>', () => {
     input.value = '40';
     input.dispatchEvent(new Event('change'));
     enq1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'Engine',
       name: 'e.throttle',
       value: 10,
       applied: async () => ({
-        session: 's1',
+        run_id: 's1',
         seq: 1,
         peer: 'Engine',
         name: 'e.throttle',
         value: 10,
-        appliedAtMs: 10,
+        applied_at_ms: 10,
         late: false,
       }),
     });
@@ -1022,7 +1022,7 @@ describe('<vsil-number>', () => {
   it('preserves user draft while editing, restores on Escape, and ignores IME composing Enter', async () => {
     const front = fakeFront();
     const part = await mount('vsil-number', front, { variable: 'Engine.e.rpm', label: 'Set' });
-    const variable = front.variables.get('Engine.e.rpm')!;
+    const variable = front.variableMap.get('Engine.e.rpm')!;
     variable.cell.set(viewOf({ value: 1200, text: '1200', unit: 'rpm', min: 0, max: 6000 }));
 
     const input = part.querySelector('input')!;
@@ -1059,7 +1059,7 @@ describe('<vsil-number>', () => {
       min: '1',
       max: '6',
     });
-    const variable = front.variables.get('Engine.e.gear')!;
+    const variable = front.variableMap.get('Engine.e.gear')!;
     variable.cell.set(
       viewOf({
         value: 2,
@@ -1108,7 +1108,7 @@ describe('<vsil-number>', () => {
   it('rejects unsafe integers and inverted ranges, and normalizes full-width digits and signs', async () => {
     const front = fakeFront();
     const intPart = await mount('vsil-number', front, { variable: 'Engine.e.count' });
-    const intVar = front.variables.get('Engine.e.count')!;
+    const intVar = front.variableMap.get('Engine.e.count')!;
     intVar.cell.set(
       viewOf({
         value: 0,
@@ -1143,7 +1143,7 @@ describe('<vsil-number>', () => {
 
     // Full-width decimal on real variable is normalized and enqueued
     const realPart = await mount('vsil-number', front, { variable: 'Engine.e.demand' });
-    const realVar = front.variables.get('Engine.e.demand')!;
+    const realVar = front.variableMap.get('Engine.e.demand')!;
     realVar.cell.set(
       viewOf({
         value: 10,
@@ -1167,7 +1167,7 @@ describe('<vsil-number>', () => {
       min: '10',
       max: '5',
     });
-    const badVar = front.variables.get('Engine.e.bad')!;
+    const badVar = front.variableMap.get('Engine.e.bad')!;
     badVar.cell.set(
       viewOf({
         value: 7,
@@ -1188,7 +1188,7 @@ describe('<vsil-number>', () => {
   it('enqueues valid submit, disables controls while sending, emits lifecycle events, and handles failures', async () => {
     const front = fakeFront();
     const part = await mount('vsil-number', front, { variable: 'Engine.e.rpm' });
-    const variable = front.variables.get('Engine.e.rpm')!;
+    const variable = front.variableMap.get('Engine.e.rpm')!;
     variable.cell.set(viewOf({ value: 1000, text: '1000', min: 0, max: 6000 }));
 
     const queued: WriteQueuedInfo[] = [];
@@ -1215,7 +1215,7 @@ describe('<vsil-number>', () => {
     expect(part.dataset['writeStatus']).toBe('sending');
 
     enq.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 3,
       peer: 'Engine',
       name: 'e.rpm',
@@ -1226,15 +1226,15 @@ describe('<vsil-number>', () => {
     expect(input.disabled).toBe(false);
     expect(button.disabled).toBe(false);
     expect(part.dataset['writeStatus']).toBe('queued');
-    expect(queued).toEqual([{ session: 's1', seq: 3, peer: 'Engine', name: 'e.rpm', value: 3000 }]);
+    expect(queued).toEqual([{ run_id: 's1', seq: 3, peer: 'Engine', name: 'e.rpm', value: 3000 }]);
 
     app.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 3,
       peer: 'Engine',
       name: 'e.rpm',
       value: 3000,
-      appliedAtMs: 55,
+      applied_at_ms: 55,
       late: false,
     });
     await settle();
@@ -1277,7 +1277,7 @@ describe('<vsil-select>', () => {
   it('populates options once without rebuilding DOM nodes on unchanged enum updates, and writes on change', async () => {
     const front = fakeFront();
     const part = await mount('vsil-select', front, { variable: 'Engine.e.mode' });
-    const variable = front.variables.get('Engine.e.mode')!;
+    const variable = front.variableMap.get('Engine.e.mode')!;
     const enumItems = [
       { name: 'Off', value: 0 },
       { name: 'Eco', value: 1 },
@@ -1365,7 +1365,7 @@ describe('<vsil-switch>', () => {
       on: 'ENABLED',
       off: 'DISABLED',
     });
-    const variable = front.variables.get('E.e.enable')!;
+    const variable = front.variableMap.get('E.e.enable')!;
     const button = part.querySelector('button')!;
 
     expect(button.getAttribute('role')).toBe('switch');
@@ -1406,7 +1406,7 @@ describe('<vsil-switch>', () => {
     expect(variable.enqueue).toHaveBeenCalledTimes(1);
 
     enq.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 7,
       peer: 'E',
       name: 'e.enable',
@@ -1414,7 +1414,7 @@ describe('<vsil-switch>', () => {
       applied: () => app.promise,
     });
     await settle();
-    expect(queued).toEqual([{ session: 's1', seq: 7, peer: 'E', name: 'e.enable', value: true }]);
+    expect(queued).toEqual([{ run_id: 's1', seq: 7, peer: 'E', name: 'e.enable', value: true }]);
     expect(part.dataset['writeStatus']).toBe('queued');
 
     variable.cell.set(viewOf({ value: true }));
@@ -1423,12 +1423,12 @@ describe('<vsil-switch>', () => {
     expect(part.dataset['on']).toBe('true');
 
     app.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 7,
       peer: 'E',
       name: 'e.enable',
       value: true,
-      appliedAtMs: 70,
+      applied_at_ms: 70,
       late: false,
     });
     await settle();
@@ -1463,7 +1463,7 @@ describe('<vsil-switch>', () => {
       on: 'ON',
       off: 'OFF',
     });
-    const variable = front.variables.get('E.param.enable')!;
+    const variable = front.variableMap.get('E.param.enable')!;
     const button = part.querySelector('button')!;
 
     // Writable bool parameter before Step 0 (value === null): shows '-', aria-checked="false", no data-on, enabled
@@ -1526,7 +1526,7 @@ describe('<vsil-write>', () => {
       value: 'false',
       label: 'Cut',
     });
-    const variable = front.variables.get('E.e.connected')!;
+    const variable = front.variableMap.get('E.e.connected')!;
     const button = part.querySelector('button')!;
     expect(button.textContent).toBe('Cut');
     variable.cell.set(viewOf({ value: true }));
@@ -1549,7 +1549,7 @@ describe('<vsil-write>', () => {
   it('describes why it cannot be pressed when the variable already has the value, hidden, and hides empty notes', async () => {
     const front = fakeFront();
     const part = await mount('vsil-write', front, { variable: 'E.e.connected', value: 'false' });
-    const cell = front.variables.get('E.e.connected')!.cell;
+    const cell = front.variableMap.get('E.e.connected')!.cell;
     cell.set(viewOf({ value: false }));
     const button = part.querySelector('button')!;
     const why = document.getElementById(button.getAttribute('aria-describedby')!)!;
@@ -1581,12 +1581,12 @@ describe('<vsil-write>', () => {
     const front = fakeFront();
     const number = await mount('vsil-write', front, { variable: 'E.e.gear', value: '3' });
     expect(number.querySelector('button')!.textContent).toBe('E.e.gear = 3');
-    front.variables.get('E.e.gear')!.cell.set(viewOf({ value: 1 }));
+    front.variableMap.get('E.e.gear')!.cell.set(viewOf({ value: 1 }));
     number.querySelector('button')!.click();
-    expect(front.variables.get('E.e.gear')!.enqueue).toHaveBeenCalledWith(3);
+    expect(front.variableMap.get('E.e.gear')!.enqueue).toHaveBeenCalledWith(3);
     const text = await mount('vsil-write', front, { variable: 'E.e.mode', value: 'eco' });
     text.querySelector('button')!.click();
-    expect(front.variables.get('E.e.mode')!.enqueue).toHaveBeenCalledWith('eco');
+    expect(front.variableMap.get('E.e.mode')!.enqueue).toHaveBeenCalledWith('eco');
   });
 
   it('emits bubbling vsil-write-queued before vsil-write-result for success and post-queue failure', async () => {
@@ -1600,7 +1600,7 @@ describe('<vsil-write>', () => {
     container.append(part);
     await settle();
 
-    const variable = front.variables.get('E.e.connected')!;
+    const variable = front.variableMap.get('E.e.connected')!;
     variable.cell.set(viewOf({ value: true }));
 
     const log: string[] = [];
@@ -1631,7 +1631,7 @@ describe('<vsil-write>', () => {
     expect(part.dataset['writeStatus']).toBe('sending');
 
     enq1.resolve({
-      session: 'run-7',
+      run_id: 'run-7',
       seq: 11,
       peer: 'E',
       name: 'e.connected',
@@ -1640,30 +1640,30 @@ describe('<vsil-write>', () => {
     });
     await settle();
     expect(queued).toEqual([
-      { session: 'run-7', seq: 11, peer: 'E', name: 'e.connected', value: false },
+      { run_id: 'run-7', seq: 11, peer: 'E', name: 'e.connected', value: false },
     ]);
     expect(results).toEqual([]);
     expect(part.dataset['writeStatus']).toBe('queued');
 
     app1.resolve({
-      session: 'run-7',
+      run_id: 'run-7',
       seq: 11,
       peer: 'E',
       name: 'e.connected',
       value: false,
-      appliedAtMs: 250,
+      applied_at_ms: 250,
       late: false,
     });
     await settle();
     expect(results).toEqual([
       {
         ok: true,
-        session: 'run-7',
+        run_id: 'run-7',
         seq: 11,
         peer: 'E',
         name: 'e.connected',
         value: false,
-        appliedAtMs: 250,
+        applied_at_ms: 250,
         late: false,
       },
     ]);
@@ -1672,7 +1672,7 @@ describe('<vsil-write>', () => {
     // 2. Post-queue failure: vsil-write-queued fires, then vsil-write-result fires with ok:false, seq, and concrete ActionError.
     const appErr = new ActionError('rejected', 'ecu rejected write', 'refused');
     variable.enqueue.mockResolvedValueOnce({
-      session: 'run-7',
+      run_id: 'run-7',
       seq: 12,
       peer: 'E',
       name: 'e.connected',
@@ -1705,7 +1705,7 @@ describe('<vsil-write>', () => {
   it('never emits vsil-write-queued on pre-queue failure or disabled clicks, and leaks zero events after disconnect or rebind', async () => {
     const front = fakeFront();
     const part = await mount('vsil-write', front, { variable: 'E.e.connected', value: 'false' });
-    const variable = front.variables.get('E.e.connected')!;
+    const variable = front.variableMap.get('E.e.connected')!;
     const queued: WriteQueuedInfo[] = [];
     const results: WriteOutcome[] = [];
     document.body.addEventListener('vsil-write-queued', (e) =>
@@ -1737,7 +1737,7 @@ describe('<vsil-write>', () => {
     // 3. Re-bind while applied() is in flight -> zero events from old binding.
     const appOld = deferred<WriteResult>();
     variable.enqueue.mockResolvedValueOnce({
-      session: 's1',
+      run_id: 's1',
       seq: 20,
       peer: 'E',
       name: 'e.connected',
@@ -1754,11 +1754,11 @@ describe('<vsil-write>', () => {
     expect(results).toHaveLength(1); // old rejection did not leak after rebind
 
     // 4. Synchronous disconnect inside vsil-write-queued listener -> zero vsil-write-result leaked.
-    const otherVar = front.variables.get('E.e.other')!;
+    const otherVar = front.variableMap.get('E.e.other')!;
     otherVar.cell.set(viewOf({ value: true }));
     const appAfterDisconnect = deferred<WriteResult>();
     otherVar.enqueue.mockResolvedValueOnce({
-      session: 's1',
+      run_id: 's1',
       seq: 21,
       peer: 'E',
       name: 'e.other',
@@ -1771,12 +1771,12 @@ describe('<vsil-write>', () => {
     expect(queued).toHaveLength(2);
     expect(part.isConnected).toBe(false);
     appAfterDisconnect.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 21,
       peer: 'E',
       name: 'e.other',
       value: false,
-      appliedAtMs: 99,
+      applied_at_ms: 99,
       late: false,
     });
     await settle();
@@ -1787,7 +1787,7 @@ describe('<vsil-write>', () => {
     const front = fakeFront();
     front.cells.status.patch({ run: 'running' });
     const part = await mount('vsil-write', front, { variable: 'E.e.cmd', value: '1' });
-    const variable = front.variables.get('E.e.cmd')!;
+    const variable = front.variableMap.get('E.e.cmd')!;
     variable.cell.set(viewOf({ value: 0 }));
 
     // 1. Out-of-order applied(): seq 2 applied then seq 1 failed -> stays 'applied'.
@@ -1795,7 +1795,7 @@ describe('<vsil-write>', () => {
     const app2 = deferred<WriteResult>();
     variable.enqueue
       .mockResolvedValueOnce({
-        session: 's1',
+        run_id: 's1',
         seq: 1,
         peer: 'E',
         name: 'e.cmd',
@@ -1803,7 +1803,7 @@ describe('<vsil-write>', () => {
         applied: () => app1.promise,
       })
       .mockResolvedValueOnce({
-        session: 's1',
+        run_id: 's1',
         seq: 2,
         peer: 'E',
         name: 'e.cmd',
@@ -1816,12 +1816,12 @@ describe('<vsil-write>', () => {
     await settle();
     expect(part.dataset['writeStatus']).toBe('queued');
     app2.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 2,
       peer: 'E',
       name: 'e.cmd',
       value: 1,
-      appliedAtMs: 20,
+      applied_at_ms: 20,
       late: false,
     });
     await settle();
@@ -1835,7 +1835,7 @@ describe('<vsil-write>', () => {
     const app4 = deferred<WriteResult>();
     variable.enqueue
       .mockResolvedValueOnce({
-        session: 's1',
+        run_id: 's1',
         seq: 3,
         peer: 'E',
         name: 'e.cmd',
@@ -1843,7 +1843,7 @@ describe('<vsil-write>', () => {
         applied: () => app3.promise,
       })
       .mockResolvedValueOnce({
-        session: 's1',
+        run_id: 's1',
         seq: 4,
         peer: 'E',
         name: 'e.cmd',
@@ -1857,12 +1857,12 @@ describe('<vsil-write>', () => {
     await settle();
     expect(part.dataset['writeStatus']).toBe('failed');
     app3.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 3,
       peer: 'E',
       name: 'e.cmd',
       value: 1,
-      appliedAtMs: 30,
+      applied_at_ms: 30,
       late: false,
     });
     await settle();
@@ -1871,18 +1871,18 @@ describe('<vsil-write>', () => {
     // 3. Slow pre-queue failure after a newer write already applied -> stays 'applied'.
     const slowEnq = deferred<QueuedWrite>();
     variable.enqueue.mockReturnValueOnce(slowEnq.promise).mockResolvedValueOnce({
-      session: 's1',
+      run_id: 's1',
       seq: 5,
       peer: 'E',
       name: 'e.cmd',
       value: 1,
       applied: async () => ({
-        session: 's1',
+        run_id: 's1',
         seq: 5,
         peer: 'E',
         name: 'e.cmd',
         value: 1,
-        appliedAtMs: 50,
+        applied_at_ms: 50,
         late: false,
       }),
     });
@@ -1928,7 +1928,7 @@ describe('<vsil-write>', () => {
     const front1 = fakeFront();
     const front2 = fakeFront();
     const part = await mount('vsil-write', front1, { variable: 'E.e.cmd', value: '1' });
-    const v1 = front1.variables.get('E.e.cmd')!;
+    const v1 = front1.variableMap.get('E.e.cmd')!;
     v1.cell.set(viewOf({ value: 0 }));
 
     const leaked: Event[] = [];
@@ -1937,7 +1937,7 @@ describe('<vsil-write>', () => {
     // Same-tick applied() resolution right before variable rebind + synchronous old button click.
     const app1 = deferred<WriteResult>();
     v1.enqueue.mockResolvedValueOnce({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'E',
       name: 'e.cmd',
@@ -1948,12 +1948,12 @@ describe('<vsil-write>', () => {
     oldButton.click();
     await settle();
     app1.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'E',
       name: 'e.cmd',
       value: 1,
-      appliedAtMs: 11,
+      applied_at_ms: 11,
       late: false,
     });
     part.variable = 'E.e.other';
@@ -1964,11 +1964,11 @@ describe('<vsil-write>', () => {
     expect(part.dataset['writeStatus']).toBe('idle');
 
     // Same-tick applied() resolution right before client swap.
-    const vOther = front1.variables.get('E.e.other')!;
+    const vOther = front1.variableMap.get('E.e.other')!;
     vOther.cell.set(viewOf({ value: 0 }));
     const app2 = deferred<WriteResult>();
     vOther.enqueue.mockResolvedValueOnce({
-      session: 's1',
+      run_id: 's1',
       seq: 2,
       peer: 'E',
       name: 'e.other',
@@ -1978,12 +1978,12 @@ describe('<vsil-write>', () => {
     part.querySelector('button')!.click();
     await settle();
     app2.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 2,
       peer: 'E',
       name: 'e.other',
       value: 1,
-      appliedAtMs: 22,
+      applied_at_ms: 22,
       late: false,
     });
     part.client = front2;
@@ -1995,7 +1995,7 @@ describe('<vsil-write>', () => {
   it('resets unsubmitted <vsil-number> draft across run boundaries', async () => {
     const front = fakeFront();
     const part = await mount('vsil-number', front, { variable: 'E.e.offset' });
-    const cell = front.variables.get('E.e.offset')!.cell;
+    const cell = front.variableMap.get('E.e.offset')!.cell;
     cell.set(viewOf({ value: 25, text: '25', info: { ...viewOf().info!, type: 'real' } as never }));
     const input = part.querySelector('input')!;
     input.value = '49';
@@ -2012,11 +2012,11 @@ describe('<vsil-write>', () => {
   it('keeps <vsil-switch> aria-disabled while queued even if v.writing is false', async () => {
     const front = fakeFront();
     const part = await mount('vsil-switch', front, { variable: 'E.e.flag' });
-    const v = front.variables.get('E.e.flag')!;
+    const v = front.variableMap.get('E.e.flag')!;
     v.cell.set(viewOf({ value: false, text: 'false' }));
     const app = deferred<WriteResult>();
     v.enqueue.mockResolvedValueOnce({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'E',
       name: 'e.flag',
@@ -2033,12 +2033,12 @@ describe('<vsil-write>', () => {
     expect(v.enqueue).toHaveBeenCalledTimes(1);
 
     app.resolve({
-      session: 's1',
+      run_id: 's1',
       seq: 1,
       peer: 'E',
       name: 'e.flag',
       value: true,
-      appliedAtMs: 10,
+      applied_at_ms: 10,
       late: false,
     });
     await settle();
@@ -2048,7 +2048,7 @@ describe('<vsil-write>', () => {
   it('C3B-N: preserves operation and delegates kind=failed on plain-object rejection in variable-parts toActionError', async () => {
     const front = fakeFront();
     const part = await mount('vsil-switch', front, { variable: 'E.e.flag' });
-    const v = front.variables.get('E.e.flag')!;
+    const v = front.variableMap.get('E.e.flag')!;
     v.cell.set(viewOf({ value: false, text: 'false' }));
     const results: WriteOutcome[] = [];
     part.addEventListener('vsil-write-result', (e) => {
@@ -2056,7 +2056,7 @@ describe('<vsil-write>', () => {
     });
     const app = deferred<WriteResult>();
     v.enqueue.mockResolvedValueOnce({
-      session: 'r1',
+      run_id: 'r1',
       seq: 55,
       peer: 'E',
       name: 'e.flag',
@@ -2070,15 +2070,15 @@ describe('<vsil-write>', () => {
       code: 'rejected',
       message: 'rejected',
       operation: {
-        session: 'r1',
+        run_id: 'r1',
         seq: 55,
         state: 'rejected',
         done: true,
         peers: {
           E: {
             state: 'rejected',
-            appliedWrites: null,
-            failedWrite: 1,
+            applied_writes: null,
+            failed_write: 1,
           },
         },
       },
@@ -2091,7 +2091,7 @@ describe('<vsil-write>', () => {
     if (!r.ok) {
       expect(r.error).toBeInstanceOf(ActionError);
       expect(r.error.outcome).toBe('unknown');
-      expect(r.error.operation).toMatchObject({ session: 'r1', seq: 55 });
+      expect(r.error.operation).toMatchObject({ run_id: 'r1', seq: 55 });
     }
   });
 });

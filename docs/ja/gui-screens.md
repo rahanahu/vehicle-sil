@@ -478,7 +478,7 @@ sections:
 | `options` | 項目の `options`（プレーンなオブジェクト） |
 | `variables` | 項目の `variables`（`[{peer, name}]`） |
 
-- **ホットリロード対応登録（`definePanel` / `mountPanel`）と `↻` ボタン**: カスタムパネルは `@vehicle-sil/gui-client/panel`（または `/vsil/vehicle-sil-gui-client.mjs`。型定義単体は `/vsil/panel.d.ts`）の `definePanel(tag, impl)` で登録してください。パネル枠ヘッダーの **`↻`** ボタンを押すと、同一オリジンかつキャッシュバスト付き URL（`/panels/<key>/<path>?v=<n>`、CSP `script-src 'self'` 準拠）でモジュールを再取得し、旧要素を破棄して新しい要素を再マウントします。`definePanel` は拡充された `PanelVariableHandle`（`enumLabel`・`items`・`lastWriteProblem`・Promise 返却型 `write()`）も提供します。既存の生 `customElements.define(tag, ...)` を使うパネルが再読込時に `NotSupportedError` を投げた場合も、他ウィジェットを壊さずに捕捉し、`definePanel` への移行案内をパネル枠内へ表示します。
+- **ホットリロード対応登録（`definePanel` / `mountPanel`）と `↻` ボタン**: カスタムパネルは `@vehicle-sil/gui-client/panel`（または `/vsil/vehicle-sil-gui-client.mjs`。型定義単体は `/vsil/panel.d.ts`）の `definePanel(tag, impl)` で登録してください。パネル枠ヘッダーの **`↻`** ボタンを押すと、同一オリジンかつキャッシュバスト付き URL（`/panels/<key>/<path>?v=<n>`、CSP `script-src 'self'` 準拠）でモジュールを再取得し、旧要素を破棄して新しい要素を再マウントします。`definePanel` は拡充された `PanelVariableHandle`（`get()` スナップショットの `enum_label`・`display_enum_label`・`items`・`write_phase`・`can_write`・`problem`、および `writeLatest()`・`enqueue()`・`write()`・`bindRange()`）も提供します。既存の生 `customElements.define(tag, ...)` を使うパネルが再読込時に `NotSupportedError` を投げた場合も、他ウィジェットを壊さずに捕捉し、`definePanel` への移行案内をパネル枠内へ表示します。
 - **`styles` 指定時の安全な DOM 操作と最小動作例**: `definePanel` / `mountPanel` に `styles` を渡すと、`ctx.host` の先頭に `<style data-vsil-panel-style>` が挿入されます。`ctx.host.replaceChildren(...)` を直接呼ぶとこのスタイル要素ごと消えてしまうため、専用のコンテナ要素を `ctx.host.append(root)` で追加し、描画更新は `root.replaceChildren(...)` のように `root` の内側で行ってください。イベントリスナーに `{ signal: ctx.signal }` を渡し、変数購読に `PanelVariableHandle` を使うことで、ホットリロード時も表示・購読・書き込みが二重化しません。
 
   ```js
@@ -511,7 +511,7 @@ sections:
         // snap.view.availability は 'unknown' | 'active' | 'inactive' に絞り込まれている
         root.dataset.availability = snap.view.availability;
         valueEl.textContent = snap.text ? `${snap.text} ${snap.unit}`.trim() : '—';
-        button.disabled = !snap.canWrite || snap.writing;
+        button.disabled = !snap.can_write || snap.writing;
       };
       render(handle.get());
       handle.subscribe(render, { periodMs: 100 }); // アンマウント・再読込時に自動解除

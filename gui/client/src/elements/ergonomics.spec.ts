@@ -29,7 +29,7 @@ describe('<vsil-momentary>', () => {
     const front = fakeFront();
     front.cells.status.patch({ link: 'online', run: 'running', run_id: '1' });
     front.variable('Engine.e.horn');
-    const v = front.variables.get('Engine.e.horn')!;
+    const v = front.variableMap.get('Engine.e.horn')!;
     v.cell.set(
       viewOf({
         value: type === 'bool' ? false : 0,
@@ -303,7 +303,7 @@ describe('opt-in quiet attribute on variable parts', () => {
       why: { code: 'read-only', message: 'read only variable' },
     });
     front.variable('Engine.e.x');
-    front.variables.get('Engine.e.x')!.cell.set(waitingView);
+    front.variableMap.get('Engine.e.x')!.cell.set(waitingView);
 
     const defaultVal = await mount('vsil-value', front, { variable: 'Engine.e.x' });
     expect(defaultVal.querySelector<HTMLElement>('.vsil-note')!.hidden).toBe(false);
@@ -413,7 +413,7 @@ describe('definePanel in real Chromium CustomElementRegistry', () => {
   it('hot-reloads function-based panels cleanly without NotSupportedError and cleans up subscriptions', () => {
     const front = fakeFront();
     front.variable('Engine.e.mode');
-    const v = front.variables.get('Engine.e.mode')!;
+    const v = front.variableMap.get('Engine.e.mode')!;
     v.cell.set(
       viewOf({
         value: 1,
@@ -444,7 +444,7 @@ describe('definePanel in real Chromium CustomElementRegistry', () => {
       const h = ctx.variable(0)!;
       const span = document.createElement('span');
       const render = () => {
-        span.textContent = `v1:${h.enumLabel}`;
+        span.textContent = `v1:${h.get().enum_label}`;
       };
       render();
       h.subscribe(render);
@@ -453,9 +453,11 @@ describe('definePanel in real Chromium CustomElementRegistry', () => {
     });
     expect(first).toEqual({ tag, hotReloaded: false, external: false });
 
-    const el = document.createElement(tag) as HTMLElement & Partial<DashboardPanelProps>;
+    type MutablePanelProps = {
+      -readonly [K in keyof DashboardPanelProps]?: DashboardPanelProps[K];
+    };
+    const el = document.createElement(tag) as HTMLElement & MutablePanelProps;
     el.front = front;
-    el.client = {} as DashboardPanelProps['client'];
     el.options = {};
     el.variables = [{ peer: 'Engine', name: 'e.mode' }];
     document.body.append(el);
@@ -466,7 +468,7 @@ describe('definePanel in real Chromium CustomElementRegistry', () => {
     const second = definePanel(tag, (ctx) => {
       const h = ctx.variable(0)!;
       const span = document.createElement('span');
-      span.textContent = `v2:${h.enumLabel}:${h.items.length}`;
+      span.textContent = `v2:${h.get().enum_label}:${h.get().items.length}`;
       ctx.host.append(span);
       return () => cleanups.push('v2');
     });
@@ -506,7 +508,10 @@ describe('definePanel in real Chromium CustomElementRegistry', () => {
     }
 
     expect(definePanel(tag, PanelV1)).toEqual({ tag, hotReloaded: false, external: false });
-    const el = document.createElement(tag) as HTMLElement & Partial<DashboardPanelProps>;
+    type MutablePanelProps = {
+      -readonly [K in keyof DashboardPanelProps]?: DashboardPanelProps[K];
+    };
+    const el = document.createElement(tag) as HTMLElement & MutablePanelProps;
     el.front = front;
     el.options = { label: 'RPM' };
     el.variables = [];
@@ -526,8 +531,10 @@ describe('definePanel in real Chromium CustomElementRegistry', () => {
     const tag = 'vsil-test-preupgrade-panel';
 
     // Create and populate the element BEFORE definePanel() defines the custom element.
-    const el = document.createElement(tag) as HTMLElement & Partial<DashboardPanelProps>;
-    el.client = {} as DashboardPanelProps['client'];
+    type MutablePanelProps = {
+      -readonly [K in keyof DashboardPanelProps]?: DashboardPanelProps[K];
+    };
+    const el = document.createElement(tag) as HTMLElement & MutablePanelProps;
     el.front = front;
     el.options = { title: 'BeforeDefine' };
     el.variables = [{ peer: 'Engine', name: 'e.rpm' }];

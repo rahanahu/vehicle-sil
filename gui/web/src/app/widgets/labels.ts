@@ -136,11 +136,11 @@ export function writeText(status: WriteStatus): MarkedText & { english: string |
         english: null,
       };
     case 'applied':
-      return status.atMs === null
+      return status.at_ms === null
         ? { mark: '✓', text: $localize`反映しました`, english: null }
         : {
             mark: '✓',
-            text: $localize`${seconds(status.atMs)}:time: s のステップで反映しました`,
+            text: $localize`${seconds(status.at_ms)}:time: s のステップで反映しました`,
             english: null,
           };
     case 'invalid':

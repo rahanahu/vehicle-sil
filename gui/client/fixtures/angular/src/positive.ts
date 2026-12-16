@@ -152,7 +152,7 @@ export class AngularConsumerComponent {
   onWriteResult(event: Event): void {
     const detail = (event as CustomEvent<WriteOutcome>).detail;
     if (detail.ok) {
-      const at: number | null = detail.appliedAtMs;
+      const at: number | null = detail.applied_at_ms;
       void at;
     } else {
       const code: string = detail.error.code;
@@ -195,7 +195,7 @@ export class AngularConsumerComponent {
       });
       slider.addEventListener('vsil-write-result', (e) => {
         if (e.detail.ok) {
-          const at: number | null = e.detail.appliedAtMs;
+          const at: number | null = e.detail.applied_at_ms;
           void at;
         } else {
           // @ts-expect-error error.code is string, not number
@@ -218,8 +218,8 @@ export class AngularConsumerComponent {
     if (sel) {
       sel.periodMs = 50;
       sel.addEventListener('vsil-write-result', (e) => {
-        // @ts-expect-error appliedAtMs requires narrowing ok === true
-        const bad: number | null = e.detail.appliedAtMs;
+        // @ts-expect-error applied_at_ms requires narrowing ok === true
+        const bad: number | null = e.detail.applied_at_ms;
         void bad;
       });
     }
@@ -239,12 +239,12 @@ export class AngularConsumerComponent {
       write.value = false;
       write.value = 0;
       write.addEventListener('vsil-write-queued', (e) => {
-        const session: string = e.detail.session;
-        void session;
+        const runId: string = e.detail.run_id;
+        void runId;
       });
       write.addEventListener('vsil-write-result', (e) => {
-        // @ts-expect-error appliedAtMs requires narrowing ok === true
-        const bad: number | null = e.detail.appliedAtMs;
+        // @ts-expect-error applied_at_ms requires narrowing ok === true
+        const bad: number | null = e.detail.applied_at_ms;
         void bad;
       });
     }
@@ -262,8 +262,8 @@ export class AngularConsumerComponent {
         void [seq, bad];
       });
       busGates.addEventListener('vsil-write-result', (e) => {
-        // @ts-expect-error appliedAtMs requires narrowing ok === true
-        const bad: number | null = e.detail.appliedAtMs;
+        // @ts-expect-error applied_at_ms requires narrowing ok === true
+        const bad: number | null = e.detail.applied_at_ms;
         void bad;
       });
     }

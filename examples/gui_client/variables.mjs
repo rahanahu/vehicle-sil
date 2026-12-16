@@ -201,7 +201,7 @@ async function main() {
   const variables = await until(
     client.variables.state,
     (v) =>
-      v.session === started?.run_id &&
+      v.run_id === started?.run_id &&
       v.status !== "unknown" &&
       v.status !== "connecting" &&
       (v.status !== "ready" ||
@@ -259,8 +259,8 @@ async function main() {
   const operation = await written;
   const applied = operation.peers[write.peer];
   expect(
-    applied?.appliedAtMs === 0,
-    `${write.name} was applied in the step at ${applied?.appliedAtMs} ms`,
+    applied?.applied_at_ms === 0,
+    `${write.name} was applied in the step at ${applied?.applied_at_ms} ms`,
   );
 
   // Values at the paused time: when paused is true, the values of every step before that time have arrived

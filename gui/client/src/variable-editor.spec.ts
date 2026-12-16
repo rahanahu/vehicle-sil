@@ -168,7 +168,7 @@ describe('createVariableEditor', () => {
     expect(editor.state.get()).toMatchObject({
       shown: 42,
       canWrite: true,
-      view: { value: 42, text: '42', sim_ms: 100, condition: { kind: 'live' } },
+      view: { value: 42, text: '42', sample_ms: 100, condition: { kind: 'live' } },
     });
 
     // Hiding stops the single watch and clears the displayed reading
@@ -201,7 +201,7 @@ describe('createVariableEditor', () => {
     await deliver(values(50, { 'engine.demand': 75 }));
     expect(editor.state.get()).toMatchObject({
       shown: 75,
-      view: { value: 75, sim_ms: 50 },
+      view: { value: 75, sample_ms: 50 },
     });
 
     editor.close();

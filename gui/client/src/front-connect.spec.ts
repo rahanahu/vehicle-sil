@@ -20,12 +20,13 @@ import {
 describe('the front door: connect, watch, until, and initial sync', () => {
   const { event, open, running } = useFrontHarness();
 
-  it('createFront makes the front at once, without connecting or asking the server', () => {
+  it('createFront makes the front at once without connecting when autoConnect: false', () => {
     const http = new FakeHttp();
     const fake = new FakeWebSockets();
     const front = createFront({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
+      autoConnect: false,
       http: http.transport,
       socket: fake.factory,
     });
@@ -39,6 +40,43 @@ describe('the front door: connect, watch, until, and initial sync', () => {
     } finally {
       front.close();
     }
+  });
+
+  it('createFront defaults to autoConnect: true, fetches /api/app, retries on reconnect, closes on signal, and rejects waitForSync', async () => {
+    const http = new FakeHttp();
+    const fake = new FakeWebSockets();
+    const ac = new AbortController();
+    const front = createFront({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      signal: ac.signal,
+      http: http.transport,
+      socket: fake.factory,
+    });
+    expect(fake.sockets).toHaveLength(1);
+    const appReq1 = http.expectOne('api/app');
+    appReq1.flush(null, { status: 503, statusText: 'Unavailable' });
+    await vi.advanceTimersByTimeAsync(0);
+    // Reconnect retries /api/app because initial fetch failed
+    fake.last().open();
+    fake.last().send(helloMsg({ stream_seq: 1, session: null }));
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    const appReq2 = http.expectOne('api/app');
+    appReq2.flush(httpExample('app').response);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(front.low.app.get()).not.toBeNull();
+
+    ac.abort();
+    expect(fake.last().closedByClient).toBe(true);
+
+    expect(() =>
+      createFront({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        waitForSync: true,
+      } as unknown as Parameters<typeof createFront>[0]),
+    ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
   });
 
   describe('watch and until', () => {
@@ -751,12 +789,12 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         peers: { Engine: { state: 'applied', applied_at_ms: 100, late: false, reason: null } },
       });
       await expect(writePromise).resolves.toEqual({
-        session: '42',
+        run_id: '42',
         seq: 9,
         peer: 'Engine',
         name: 'engine.offset',
         value: 25,
-        appliedAtMs: 100,
+        applied_at_ms: 100,
         late: false,
       });
     });
@@ -1128,7 +1166,11 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       try {
         const http1 = new FakeHttp();
         const fake1 = new FakeWebSockets();
-        const front1 = createFront({ http: http1.transport, socket: fake1.factory });
+        const front1 = createFront({
+          autoConnect: false,
+          http: http1.transport,
+          socket: fake1.factory,
+        });
         expect(replacedUrls).toEqual(['/workbench/?ecu=Engine']);
         front1.low.connect();
         expect(fake1.last().url).toBe('ws://127.0.0.1:8765/ws');
@@ -1140,6 +1182,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         const fake2 = new FakeWebSockets();
         const front2 = createFront({
           baseUrl: 'http://127.0.0.1:8765/',
+          autoConnect: false,
           socket: fake2.factory,
         });
         front2.low.connect();
@@ -1150,6 +1193,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         const fakeCross = new FakeWebSockets();
         const frontCross = createFront({
           baseUrl: 'http://127.0.0.1:9999/',
+          autoConnect: false,
           socket: fakeCross.factory,
         });
         frontCross.low.connect();

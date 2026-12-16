@@ -244,7 +244,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
    * `SessionFeed` notifies `session` subscribers, returning the deferred notification.
    */
   stageValuesSimMs(batch: readonly unknown[], sessionId: string | null): () => void {
-    if (sessionId === null || this.stateValue.get().session !== sessionId) {
+    if (sessionId === null || this.stateValue.get().run_id !== sessionId) {
       return () => undefined;
     }
     let next: number | null = null;
@@ -313,13 +313,13 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           this.resyncedBeforeHello = false;
           if (isObject(summary) && id !== null) {
             const instance = this.instanceId;
-            if (id !== this.stateValue.get().session) {
+            if (id !== this.stateValue.get().run_id) {
               this.enter(id);
               if (!current()) return;
             }
             this.watches.ensureRegistered();
             const sameIdentity = () =>
-              current() && this.instanceId === instance && this.stateValue.get().session === id;
+              current() && this.instanceId === instance && this.stateValue.get().run_id === id;
             const variables = summary['variables'];
             if (sameIdentity() && variables !== undefined) {
               let notifyOperations: () => void = () => undefined;
@@ -371,12 +371,12 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           const summary = message['session'];
           const id = isObject(summary) ? runIdOf(summary['id']) : null;
           // Another run started: its variable notification (variables) follows. Unknown until then
-          if (id !== null && id !== this.stateValue.get().session) {
+          if (id !== null && id !== this.stateValue.get().run_id) {
             flush();
             if (!current()) return;
             this.enter(id);
             if (!current()) return;
-            if (this.stateValue.get().session !== id) break;
+            if (this.stateValue.get().run_id !== id) break;
             touchedAll = true;
           }
           if (id !== null) this.watches.ensureRegistered();
@@ -386,14 +386,14 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           const id = runIdOf(message['run_id']);
           if (id === null) break;
           const details = message['variables'];
-          const existing = this.stateValue.get().session;
+          const existing = this.stateValue.get().run_id;
           if (id !== existing) {
             flush();
             if (!current()) return;
-            if (this.stateValue.get().session !== id) {
+            if (this.stateValue.get().run_id !== id) {
               this.enter(id);
               if (!current()) return;
-              if (this.stateValue.get().session !== id) break;
+              if (this.stateValue.get().run_id !== id) break;
               touchedAll = true;
             }
           }
@@ -406,7 +406,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           break;
         }
         case 'values': {
-          const activeSession = this.stateValue.get().session;
+          const activeSession = this.stateValue.get().run_id;
           if (activeSession === null || runIdOf(message['run_id']) !== activeSession) break;
           if (
             this.watches.takeValues(message, touched, (simMs) => {
@@ -423,7 +423,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
         }
         case 'operation': {
           const id = runIdOf(message['run_id']);
-          if (id === null || id !== this.stateValue.get().session) break;
+          if (id === null || id !== this.stateValue.get().run_id) break;
           const operation = readOperation(message, id);
           if (operation) {
             operations = this.withOperation(operations ?? this.operationsValue.get(), operation);
@@ -433,7 +433,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
         }
         case 'availability': {
           // Replaces the states of each participant listed. A disconnection changes nothing: the last states stay
-          const id = this.stateValue.get().session;
+          const id = this.stateValue.get().run_id;
           if (runIdOf(message['run_id']) !== id || id === null) break;
           if (this.takeAvailability(message['peers'])) touchedAll = true;
           break;
@@ -500,12 +500,12 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   }
 
   private prepareEnter(
-    session: string | null,
+    runId: string | null,
     force = false,
     status: VariablesStatus = 'unknown',
   ): () => void {
     const current = this.stateValue.get();
-    if (!force && session === current.session && status === current.status) {
+    if (!force && runId === current.run_id && status === current.status) {
       return () => undefined;
     }
     // Clear every observable part before notifying any subscriber. A subscriber can synchronously
@@ -513,12 +513,12 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     this.epoch += 1;
     this.lastValuesSimMs = null;
     this.watches.clearReadingsAndHistories();
-    const initial = { ...NO_VARIABLES, session, status };
+    const initial = { ...NO_VARIABLES, run_id: runId, status };
     const notifyValuesSimMs = this.valuesSimMsValue.setDeferred(null);
     const notifyOperations = this.operationsValue.setDeferred([]);
     const notifyState = this.stateValue.setDeferred(initial);
     const notifyWatches = this.watches.deferClearHandleValues();
-    this.writes.failForRunSwitch(session, force);
+    this.writes.failForRunSwitch(runId, force);
     return () => {
       notifyValuesSimMs();
       notifyOperations();

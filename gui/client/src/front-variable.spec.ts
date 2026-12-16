@@ -328,12 +328,12 @@ describe('the front door: a variable', () => {
         peers: { Engine: { state: 'applied', applied_at_ms: 500, late: false, reason: null } },
       });
       await expect(release).resolves.toEqual({
-        session: '1',
+        run_id: '1',
         seq: 7,
         peer: 'Engine',
         name: 'engine.offset',
         value: 0,
-        appliedAtMs: 500,
+        applied_at_ms: 500,
         late: false,
       });
     });
@@ -371,14 +371,14 @@ describe('the front door: a variable', () => {
       req2.flush({ run_id: '1', operation: 11 });
       const [q1, q2] = await Promise.all([q1Promise, q2Promise]);
       expect(q1).toMatchObject({
-        session: '1',
+        run_id: '1',
         seq: 10,
         peer: 'Engine',
         name: 'engine.offset',
         value: 25,
       });
       expect(q2).toMatchObject({
-        session: '1',
+        run_id: '1',
         seq: 11,
         peer: 'Engine',
         name: 'engine.offset',
@@ -404,12 +404,12 @@ describe('the front door: a variable', () => {
         peers: { Engine: { state: 'applied', applied_at_ms: 50, late: false, reason: null } },
       });
       await expect(a1).resolves.toEqual({
-        session: '1',
+        run_id: '1',
         seq: 10,
         peer: 'Engine',
         name: 'engine.offset',
         value: 25,
-        appliedAtMs: 50,
+        applied_at_ms: 50,
         late: false,
       });
       expect(variable.get().writing).toBe(true);
@@ -424,12 +424,12 @@ describe('the front door: a variable', () => {
         peers: { Engine: { state: 'applied', applied_at_ms: 100, late: true, reason: null } },
       });
       await expect(a2).resolves.toEqual({
-        session: '1',
+        run_id: '1',
         seq: 11,
         peer: 'Engine',
         name: 'engine.offset',
         value: 75,
-        appliedAtMs: 100,
+        applied_at_ms: 100,
         late: true,
       });
       expect(variable.get().writing).toBe(false);
@@ -518,7 +518,7 @@ describe('the front door: a variable', () => {
         done: true,
         peers: { Engine: { state: 'applied', applied_at_ms: 100, late: false, reason: null } },
       });
-      await expect(p2).resolves.toMatchObject({ seq: 20, appliedAtMs: 100 });
+      await expect(p2).resolves.toMatchObject({ seq: 20, applied_at_ms: 100 });
       expect(variable.get()).toMatchObject({ writing: false, problem: null });
 
       // 3) Competing enqueued writes + VariableBinder slider write clear stale problem on subsequent applied
@@ -548,7 +548,7 @@ describe('the front door: a variable', () => {
         done: true,
         peers: { Engine: { state: 'applied', applied_at_ms: 150, late: false, reason: null } },
       });
-      await expect(passWait).resolves.toMatchObject({ seq: 22, appliedAtMs: 150 });
+      await expect(passWait).resolves.toMatchObject({ seq: 22, applied_at_ms: 150 });
       expect(variable.get()).toMatchObject({ writing: false, problem: null });
 
       // Slider write via VariableBinder after a FrontVariable failure also clears stale problem
@@ -742,7 +742,7 @@ describe('the front door: a variable', () => {
       const seenStatuses: unknown[] = [];
       const unsub = offset.subscribe((v) => seenStatuses.push(v.write_status));
       const qSingleP = offset.enqueue(42.5);
-      expect(offset.get().write_status).toEqual({ kind: 'sending' });
+      expect(offset.get().write_status).toMatchObject({ kind: 'sending' });
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 31 });
       const qSingle = await qSingleP;
       expect(qSingle.seq).toBe(31);
@@ -758,21 +758,19 @@ describe('the front door: a variable', () => {
       });
       await expect(qSingle.applied()).resolves.toMatchObject({
         seq: 31,
-        appliedAtMs: 510,
+        applied_at_ms: 510,
         value: 42.5,
       });
-      expect(offset.get().write_status).toEqual({ kind: 'applied', atMs: 510 });
+      expect(offset.get().write_status).toMatchObject({ kind: 'applied', at_ms: 510 });
       expect(seenStatuses).toContainEqual({ kind: 'queued', seq: 31, value: 42.5 });
       unsub();
 
-      // 2. front.enqueueVariables & front.writeVariables accept both peer-grouped (busGateWritesForMode) and flat 'Peer.var'
+      // 2. front.enqueueVariables & front.writeVariables accept flat 'Peer.var' keys and reject nested objects (PR3c)
       const rxVar = rig.front.variable('Engine.ecu.bus.CAN1.rx');
       const batchQPromise = rig.front.enqueueVariables({
-        Engine: {
-          'ecu.bus.CAN1.connected': true,
-          'ecu.bus.CAN1.tx': true,
-          'ecu.bus.CAN1.rx': false,
-        },
+        'Engine.ecu.bus.CAN1.connected': true,
+        'Engine.ecu.bus.CAN1.tx': true,
+        'Engine.ecu.bus.CAN1.rx': false,
         'Engine.engine.offset': 90,
       });
       const batchReq = rig.http.expectOne('api/write');
@@ -790,7 +788,7 @@ describe('the front door: a variable', () => {
       });
       batchReq.flush({ run_id: '1', operation: 32 });
       const batchQueued = await batchQPromise;
-      expect(batchQueued).toMatchObject({ session: '1', seq: 32 });
+      expect(batchQueued).toMatchObject({ run_id: '1', seq: 32 });
       expect(rxVar.get().write_status).toEqual({ kind: 'queued', seq: 32, value: false });
       expect(offset.get().write_status).toEqual({ kind: 'queued', seq: 32, value: 90 });
 
@@ -804,7 +802,7 @@ describe('the front door: a variable', () => {
       });
       const opView = await batchQueued.applied();
       expect(opView.state).toBe('applied');
-      expect(rxVar.get().write_status).toEqual({ kind: 'applied', atMs: 520 });
+      expect(rxVar.get().write_status).toMatchObject({ kind: 'applied', at_ms: 520 });
 
       // 3. writeVariables resolves once applied (allowPausedWait while paused) and maps validation + server refusals to ActionError without polluting status.problem
       const writeAllP = rig.front.writeVariables(
@@ -830,7 +828,10 @@ describe('the front door: a variable', () => {
         }),
       );
       await expect(
-        rig.front.enqueueVariables({ Engine: { 'engine.offset': 1 }, 'Engine.engine.offset': 2 }),
+        rig.front.enqueueVariables({ Engine: { 'engine.offset': 1 } } as unknown as Record<
+          string,
+          number
+        >),
       ).rejects.toEqual(
         expect.objectContaining({
           name: 'ActionError',
@@ -868,7 +869,7 @@ describe('the front door: a variable', () => {
       );
       const variable = rig.front.variable('Engine.engine.offset');
 
-      // 1. Settle a VariableBinder write first so bound.writeStatus stays { kind: 'applied', atMs: 200 }
+      // 1. Settle a VariableBinder write first so bound.writeStatus stays { kind: 'applied', at_ms: 200 }
       binding.write(10);
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 40 });
       await rig.deliver({
@@ -879,12 +880,12 @@ describe('the front door: a variable', () => {
         done: true,
         peers: { Engine: { state: 'applied', applied_at_ms: 200, late: false, reason: null } },
       });
-      expect(binding.state.get().writeStatus).toEqual({ kind: 'applied', atMs: 200 });
-      expect(variable.get().write_status).toEqual({ kind: 'applied', atMs: 200 });
+      expect(binding.state.get().writeStatus).toMatchObject({ kind: 'applied', at_ms: 200 });
+      expect(variable.get().write_status).toMatchObject({ kind: 'applied', at_ms: 200 });
 
       // 2. Subsequent front.variable().enqueue() must override the stale binder status through sending -> queued -> applied
       const q1P = variable.enqueue(25);
-      expect(variable.get().write_status).toEqual({ kind: 'sending' });
+      expect(variable.get().write_status).toMatchObject({ kind: 'sending' });
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 41 });
       const q1 = await q1P;
       expect(variable.get().write_status).toEqual({ kind: 'queued', seq: 41, value: 25 });
@@ -897,11 +898,11 @@ describe('the front door: a variable', () => {
         peers: { Engine: { state: 'applied', applied_at_ms: 310, late: false, reason: null } },
       });
       await q1.applied();
-      expect(variable.get().write_status).toEqual({ kind: 'applied', atMs: 310 });
+      expect(variable.get().write_status).toMatchObject({ kind: 'applied', at_ms: 310 });
 
       // 3. Subsequent front.enqueueVariables() failure also overrides the stale binder status
       const q2P = rig.front.enqueueVariables({ 'Engine.engine.offset': 50 });
-      expect(variable.get().write_status).toEqual({ kind: 'sending' });
+      expect(variable.get().write_status).toMatchObject({ kind: 'sending' });
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 42 });
       const q2 = await q2P;
       expect(variable.get().write_status).toEqual({ kind: 'queued', seq: 42, value: 50 });
@@ -916,7 +917,7 @@ describe('the front door: a variable', () => {
         },
       });
       await expect(q2.applied()).rejects.toMatchObject({ code: 'late', outcome: 'refused' });
-      expect(variable.get().write_status).toEqual({
+      expect(variable.get().write_status).toMatchObject({
         kind: 'failed',
         code: 'late',
         message: 'missed step',
@@ -925,7 +926,7 @@ describe('the front door: a variable', () => {
 
       // 4. A newer VariableBinder transition clears the FrontVariable override and takes precedence again
       binding.write(75);
-      expect(variable.get().write_status).toEqual({ kind: 'sending' });
+      expect(variable.get().write_status).toMatchObject({ kind: 'sending' });
       expect(variable.get().problem).toBeNull();
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 43 });
       await rig.turn();
@@ -1331,9 +1332,9 @@ describe('the front door: a variable', () => {
         case 'variable.write':
           return front.variable('Engine.rpm').write(value, options);
         case 'enqueueVariables':
-          return front.enqueueVariables({ Engine: { rpm: value } }, options);
+          return front.enqueueVariables({ 'Engine.rpm': value }, options);
         case 'writeVariables':
-          return front.writeVariables({ Engine: { rpm: value } }, options);
+          return front.writeVariables({ 'Engine.rpm': value }, options);
       }
     }
 
@@ -1522,7 +1523,7 @@ describe('the front door: a variable', () => {
           writes: { Engine: { rpm: 510 } },
         });
         req.flush({ run_id: 'x-1', operation: 1 });
-        await expect(p).resolves.toMatchObject({ session: 'x-1', seq: 1 });
+        await expect(p).resolves.toMatchObject({ run_id: 'x-1', seq: 1 });
         ctx.front.close();
       }
 
@@ -1618,7 +1619,7 @@ describe('the front door: a variable', () => {
           writes: { Engine: { rpm: 540 } },
         });
         req.flush({ run_id: 'x-1', operation: 1 });
-        await expect(p).resolves.toMatchObject({ session: 'x-1', seq: 1 });
+        await expect(p).resolves.toMatchObject({ run_id: 'x-1', seq: 1 });
         ctx.front.close();
       }
     });
@@ -1737,9 +1738,9 @@ describe('the front door: a variable', () => {
         case 'variable.write':
           return front.variable('Engine.rpm').write(value, opts);
         case 'enqueueVariables':
-          return front.enqueueVariables({ Engine: { rpm: value } }, opts);
+          return front.enqueueVariables({ 'Engine.rpm': value }, opts);
         case 'writeVariables':
-          return front.writeVariables({ Engine: { rpm: value } }, opts);
+          return front.writeVariables({ 'Engine.rpm': value }, opts);
       }
     }
 
@@ -1864,7 +1865,7 @@ describe('the front door: a variable', () => {
           await vi.advanceTimersByTimeAsync(0);
         }
         const receipt = await legitP;
-        expect(receipt).toMatchObject({ session: 'x-2', seq: 7 });
+        expect(receipt).toMatchObject({ run_id: 'x-2', seq: 7 });
         stopStatus();
         ctx.front.close();
       },
@@ -2005,7 +2006,7 @@ describe('the front door: a variable', () => {
         writes: { Engine: { rpm: 555 } },
       });
       req.flush({ run_id: 'x-1', operation: 1 });
-      await expect(p).resolves.toMatchObject({ session: 'x-1', seq: 1 });
+      await expect(p).resolves.toMatchObject({ run_id: 'x-1', seq: 1 });
       ctx.front.close();
     });
 
@@ -2068,8 +2069,8 @@ describe('the front door: a variable', () => {
 
       // Uncached batch write immediately reflects on subsequent front.variable(ref).get()
       const uncachedBatchP = ctx.front.enqueueVariables({
-        Brake: { pedal: 40 },
-        Engine: { rpm: 800 },
+        'Brake.pedal': 40,
+        'Engine.rpm': 800,
       });
       expect(ctx.front.variable('Engine.rpm').get()).toMatchObject({
         writing: true,
@@ -2083,12 +2084,12 @@ describe('the front door: a variable', () => {
       // Queue two reversed-order overlapping batches while first batch is in flight; abort first waiting batch
       const ac = new AbortController();
       const waitingBatch1 = ctx.front.enqueueVariables(
-        { Engine: { rpm: 900 }, Brake: { pedal: 50 } },
+        { 'Engine.rpm': 900, 'Brake.pedal': 50 },
         { signal: ac.signal },
       );
       const waitingBatch2 = ctx.front.enqueueVariables({
-        Brake: { pedal: 60 },
-        Engine: { rpm: 950 },
+        'Brake.pedal': 60,
+        'Engine.rpm': 950,
       });
       expect(ctx.http.requests).toHaveLength(1);
 
@@ -2200,8 +2201,8 @@ describe('the front door: a variable', () => {
             : kind === 'variable.write'
               ? v.write(11)
               : kind === 'enqueueVariables'
-                ? front.enqueueVariables({ Engine: { rpm: 11 } })
-                : front.writeVariables({ Engine: { rpm: 11 } });
+                ? front.enqueueVariables({ 'Engine.rpm': 11 })
+                : front.writeVariables({ 'Engine.rpm': 11 });
         const result = p.catch((e: unknown) => e);
 
         socket.send(
@@ -2261,8 +2262,8 @@ describe('the front door: a variable', () => {
             : kind === 'variable.write'
               ? v.write(22)
               : kind === 'enqueueVariables'
-                ? front.enqueueVariables({ Engine: { rpm: 22 } })
-                : front.writeVariables({ Engine: { rpm: 22 } });
+                ? front.enqueueVariables({ 'Engine.rpm': 22 })
+                : front.writeVariables({ 'Engine.rpm': 22 });
         const result = p.catch((e: unknown) => e);
 
         socket.send(
@@ -2343,8 +2344,8 @@ describe('the front door: a variable', () => {
               : kind === 'variable.write'
                 ? v.write(11)
                 : kind === 'enqueueVariables'
-                  ? front.enqueueVariables({ Engine: { rpm: 11 } })
-                  : front.writeVariables({ Engine: { rpm: 11 } });
+                  ? front.enqueueVariables({ 'Engine.rpm': 11 })
+                  : front.writeVariables({ 'Engine.rpm': 11 });
           const result = p.catch((e: unknown) => e);
 
           socket.send(
@@ -2393,8 +2394,8 @@ describe('the front door: a variable', () => {
               : kind === 'variable.write'
                 ? v.write(11)
                 : kind === 'enqueueVariables'
-                  ? front.enqueueVariables({ Engine: { rpm: 11 } })
-                  : front.writeVariables({ Engine: { rpm: 11 } });
+                  ? front.enqueueVariables({ 'Engine.rpm': 11 })
+                  : front.writeVariables({ 'Engine.rpm': 11 });
           const result = p.catch((e: unknown) => e);
 
           socket.send(
@@ -2528,7 +2529,7 @@ describe('the front door: a variable', () => {
       await vi.advanceTimersByTimeAsync(0);
       req1.flush({ run_id: 'x-1', operation: 1 });
       const q1 = await enqP;
-      await expect(q1.applied()).resolves.toMatchObject({ seq: 1, appliedAtMs: 10 });
+      await expect(q1.applied()).resolves.toMatchObject({ seq: 1, applied_at_ms: 10 });
       expect(seenKinds).not.toContain('queued');
       expect(seenKinds.slice(-2)).toEqual(['sending', 'applied']);
 
@@ -2544,7 +2545,7 @@ describe('the front door: a variable', () => {
       expect(err2).toMatchObject({
         code: 'disconnected',
         outcome: 'unknown',
-        operation: { session: 'x-1', seq: 2 },
+        operation: { run_id: 'x-1', seq: 2 },
       });
       expect(v.get().write_status.kind).toBe('no-answer');
       expect(v.get().writing).toBe(false);
@@ -2569,7 +2570,7 @@ describe('the front door: a variable', () => {
         expect(err).toMatchObject({
           code: 'closed',
           outcome: 'unknown',
-          operation: { session: 'x-1', seq: 61 },
+          operation: { run_id: 'x-1', seq: 61 },
         });
         unsub();
       }
@@ -2587,7 +2588,7 @@ describe('the front door: a variable', () => {
         expect(err).toMatchObject({
           code: 'aborted',
           outcome: 'unknown',
-          operation: { session: 'x-1', seq: 62 },
+          operation: { run_id: 'x-1', seq: 62 },
         });
         unsub();
         ctx.front.close();
@@ -2610,7 +2611,7 @@ describe('the front door: a variable', () => {
         expect(err).toMatchObject({
           code: 'no-answer',
           outcome: 'unknown',
-          operation: { session: 'x-1', seq: 63 },
+          operation: { run_id: 'x-1', seq: 63 },
         });
         unsub();
         ctx.front.close();
@@ -2654,7 +2655,7 @@ describe('the front door: a variable', () => {
 
       const wf = writeFailure(
         new WriteError('no-answer', 'lost', 'disconnected', {
-          session: 'x-1',
+          run_id: 'x-1',
           seq: 99,
           state: 'unknown',
           done: false,
@@ -2664,7 +2665,7 @@ describe('the front door: a variable', () => {
       expect(wf).toMatchObject({
         code: 'disconnected',
         outcome: 'unknown',
-        operation: { session: 'x-1', seq: 99 },
+        operation: { run_id: 'x-1', seq: 99 },
       });
     });
 
@@ -2709,10 +2710,10 @@ describe('the front door: a variable', () => {
       expect(err).toMatchObject({
         code: 'rejected',
         outcome: 'unknown',
-        operation: { session: 'x-1', seq: 70 },
+        operation: { run_id: 'x-1', seq: 70 },
       });
       // Wire index 0 ("2") < applied_writes(1) -> applied; Wire index 1 ("10") >= 1 -> not-applied
-      expect(v2.get().write_status).toEqual({ kind: 'applied', atMs: 20 });
+      expect(v2.get().write_status).toMatchObject({ kind: 'applied', at_ms: 20 });
       expect(v2.get().problem).toBeNull();
       expect(binder.phase({ peer: 'Engine', name: '2' })).toBe('applied');
 
@@ -2810,18 +2811,18 @@ describe('the front door: a variable', () => {
       const wireKeys = new Map<string, readonly string[]>([['Engine', ['2', '10']]]);
       for (const badK of [-1, 1.5] as const) {
         const op = {
-          session: 'x-1',
+          run_id: 'x-1',
           seq: 88,
           state: 'rejected',
           done: true,
           peers: {
             Engine: {
               state: 'rejected',
-              appliedAtMs: null,
+              applied_at_ms: null,
               late: false,
               reason: 'bad count',
-              appliedWrites: badK,
-              failedWrite: null,
+              applied_writes: badK,
+              failed_write: null,
             },
           },
         };
@@ -2863,7 +2864,7 @@ describe('the front door: a variable', () => {
       expect(err).toMatchObject({
         code: 'run-paused',
         outcome: 'refused',
-        operation: { session: 'x-1', seq: 90 },
+        operation: { run_id: 'x-1', seq: 90 },
       });
       expect(v.get().write_status).toEqual({ kind: 'queued', seq: 90, value: 55 });
 
@@ -2923,7 +2924,7 @@ describe('the front door: a variable', () => {
       });
       await vi.advanceTimersByTimeAsync(0);
       await appP;
-      expect(settled).toMatchObject({ seq: 95, appliedAtMs: 20 });
+      expect(settled).toMatchObject({ seq: 95, applied_at_ms: 20 });
       ctx.front.close();
     });
 
@@ -2947,7 +2948,7 @@ describe('the front door: a variable', () => {
         expect(settled).toMatchObject({
           code: 'timeout',
           outcome: 'unknown',
-          operation: { session: 'x-1', seq: 101 },
+          operation: { run_id: 'x-1', seq: 101 },
         });
         ctx.front.close();
       }
@@ -2974,7 +2975,7 @@ describe('the front door: a variable', () => {
         expect(await wP).toMatchObject({
           code: 'run-paused',
           outcome: 'unknown',
-          operation: { session: 'x-1', seq: 102 },
+          operation: { run_id: 'x-1', seq: 102 },
         });
         ctx.front.close();
       }
@@ -3001,7 +3002,7 @@ describe('the front door: a variable', () => {
         expect(settled).toMatchObject({
           code: 'timeout',
           outcome: 'unknown',
-          operation: { session: 'x-1', seq: 103 },
+          operation: { run_id: 'x-1', seq: 103 },
         });
 
         // Immediate WS disconnect under allowPausedWait: true
@@ -3014,7 +3015,7 @@ describe('the front door: a variable', () => {
         expect(await w2P).toMatchObject({
           code: 'disconnected',
           outcome: 'unknown',
-          operation: { session: 'x-1', seq: 104 },
+          operation: { run_id: 'x-1', seq: 104 },
         });
         ctx.front.close();
       }
@@ -3046,7 +3047,7 @@ describe('the front door: a variable', () => {
         await expect(qAt50.applied()).rejects.toMatchObject({
           code: 'run-paused',
           outcome: 'refused',
-          operation: { session: 'x-1', seq: 110 },
+          operation: { run_id: 'x-1', seq: 110 },
         });
         ctx.send(
           event(
@@ -3064,7 +3065,7 @@ describe('the front door: a variable', () => {
           done: true,
           peers: { Engine: { state: 'applied', applied_at_ms: 50, late: false, reason: null } },
         });
-        await expect(wait50).resolves.toMatchObject({ seq: 110, appliedAtMs: 50 });
+        await expect(wait50).resolves.toMatchObject({ seq: 110, applied_at_ms: 50 });
 
         // onItsWay uses paused_at_ns & time_epoch (sub-ms 9_999_999n < 10_000_000n stays onItsWay=true)
         const session = ctx.front.low.session.session.get()!;
@@ -3110,7 +3111,7 @@ describe('the front door: a variable', () => {
         expect(await wBatch).toMatchObject({
           code: 'run-paused',
           outcome: 'unknown',
-          operation: { session: 'x-1', seq: 120 },
+          operation: { run_id: 'x-1', seq: 120 },
         });
 
         // Resume -> confirmed late settlement stays outcome: 'refused' with operation attached
@@ -3135,7 +3136,7 @@ describe('the front door: a variable', () => {
         expect(await wLate).toMatchObject({
           code: 'late',
           outcome: 'refused',
-          operation: { session: 'x-1', seq: 121, state: 'late' },
+          operation: { run_id: 'x-1', seq: 121, state: 'late' },
         });
         ctx.front.close();
       }
@@ -3169,7 +3170,7 @@ describe('the front door: a variable', () => {
         ),
       );
       await vi.advanceTimersByTimeAsync(0);
-      await expect(writeP).resolves.toMatchObject({ seq: 201, appliedAtMs: 15 });
+      await expect(writeP).resolves.toMatchObject({ seq: 201, applied_at_ms: 15 });
 
       // Resume and test standalone q.applied() with the same single-batch race
       ctx.send(event({ ...stateEvent(3), time_epoch: 3 }, 'x-1'));
@@ -3193,7 +3194,7 @@ describe('the front door: a variable', () => {
         ),
       );
       await vi.advanceTimersByTimeAsync(0);
-      await expect(appP).resolves.toMatchObject({ seq: 202, appliedAtMs: 25 });
+      await expect(appP).resolves.toMatchObject({ seq: 202, applied_at_ms: 25 });
       ctx.front.close();
     });
 
@@ -3223,7 +3224,7 @@ describe('the front door: a variable', () => {
         expect(await appP).toMatchObject({
           code: 'run-paused',
           outcome: 'refused',
-          operation: { session: 'x-1', seq: 301 },
+          operation: { run_id: 'x-1', seq: 301 },
         });
 
         // After advancing 1 step (time_epoch 3 -> 4, paused_at 110ms >= 80ms), q.applied() waits and resolves
@@ -3244,7 +3245,7 @@ describe('the front door: a variable', () => {
           peers: { Engine: { state: 'applied', applied_at_ms: 110, late: true, reason: null } },
         });
         await vi.advanceTimersByTimeAsync(0);
-        await expect(appAfterStep).resolves.toMatchObject({ seq: 301, appliedAtMs: 110 });
+        await expect(appAfterStep).resolves.toMatchObject({ seq: 301, applied_at_ms: 110 });
         ctx.front.close();
       }
 
@@ -3294,7 +3295,7 @@ describe('the front door: a variable', () => {
           peers: { Engine: { state: 'applied', applied_at_ms: 20, late: false, reason: null } },
         });
         await vi.advanceTimersByTimeAsync(0);
-        await expect(appP).resolves.toMatchObject({ seq: 302, appliedAtMs: 20 });
+        await expect(appP).resolves.toMatchObject({ seq: 302, applied_at_ms: 20 });
         ctx.front.close();
       }
     });
@@ -3322,7 +3323,7 @@ describe('the front door: a variable', () => {
       expect(await appPromise!.catch((e: unknown) => e)).toMatchObject({
         code: 'run-paused',
         outcome: 'refused',
-        operation: { session: 'x-1', seq: 305 },
+        operation: { run_id: 'x-1', seq: 305 },
       });
 
       // onItsWay() direct check + Front derived stores on run_until(1e305)

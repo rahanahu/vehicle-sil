@@ -206,6 +206,7 @@ describe('GuiClient.createCanExport & Front.exportCan', () => {
     const front = createFront({
       baseUrl: 'http://127.0.0.1:8765/',
       token: 'tok',
+      autoConnect: false,
       http: http.transport,
       socket: sockets.factory,
     });

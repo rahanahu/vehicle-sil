@@ -69,22 +69,17 @@ async function mount(
   return part;
 }
 
-function startRunning(
-  front: FakeFront,
-  peers: VariablePeer[],
-  values: WatchValues,
-  session = 'r1',
-) {
+function startRunning(front: FakeFront, peers: VariablePeer[], values: WatchValues, run_id = 'r1') {
   front.cells.status.patch({ link: 'online', run: 'running' });
   front.cells.watchValues.set(values);
   front.cells.variablesState.set({
-    session,
+    run_id,
     status: 'ready',
     reason: null,
     peers,
     availability: new Map(),
-    peersOmitted: 0,
-    variablesOmitted: 0,
+    peers_omitted: 0,
+    variables_omitted: 0,
   });
 }
 
@@ -251,26 +246,26 @@ describe('<vsil-bus-gates>', () => {
     part.querySelector<HTMLButtonElement>('button[data-mode="tx-cut"]')!.click();
     expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
 
-    enq.resolve({ session: 'r1', seq: 7, applied: () => app.promise });
+    enq.resolve({ run_id: 'r1', seq: 7, applied: () => app.promise });
     await settle();
     expect(part.dataset['writeStatus']).toBe('queued');
     expect(queued).toEqual([
-      { session: 'r1', seq: 7, peer: 'Engine', name: 'ecu.bus.CAN.1', value: 'rx-cut' },
+      { run_id: 'r1', seq: 7, peer: 'Engine', name: 'ecu.bus.CAN.1', value: 'rx-cut' },
     ]);
 
     app.resolve({
-      session: 'r1',
+      run_id: 'r1',
       seq: 7,
       state: 'applied',
       done: true,
       peers: {
         Engine: {
           state: 'applied',
-          appliedAtMs: 250,
+          applied_at_ms: 250,
           late: false,
           reason: null,
-          appliedWrites: 3,
-          failedWrite: null,
+          applied_writes: 3,
+          failed_write: null,
         },
       },
     });
@@ -279,12 +274,12 @@ describe('<vsil-bus-gates>', () => {
     expect(results).toEqual([
       {
         ok: true,
-        session: 'r1',
+        run_id: 'r1',
         seq: 7,
         peer: 'Engine',
         name: 'ecu.bus.CAN.1',
         value: 'rx-cut',
-        appliedAtMs: 250,
+        applied_at_ms: 250,
         late: false,
       },
     ]);
@@ -422,7 +417,7 @@ describe('<vsil-bus-gates>', () => {
     expect(row.dataset['writeStatus']).toBe('sending');
 
     // 1. run_id change resets pending & displayed state; stale rejection does not overwrite idle.
-    front.cells.variablesState.patch({ session: 'r2' });
+    front.cells.variablesState.patch({ run_id: 'r2' });
     expect(part.dataset['writeStatus']).toBe('idle');
     expect(row.dataset['writeStatus']).toBe('idle');
     expect(row.dataset['mode']).toBe('unknown');
@@ -465,7 +460,7 @@ describe('<vsil-bus-gates>', () => {
     expect(row.dataset['reason']).toBe('ended');
 
     front.cells.status.patch({ run: 'none' });
-    front.cells.variablesState.patch({ status: 'off', session: null, peers: [] });
+    front.cells.variablesState.patch({ status: 'off', run_id: null, peers: [] });
     expect(part.dataset['empty']).toBe('true');
     expect(part.querySelectorAll('li.vsil-bus-row')).toHaveLength(0);
   });
@@ -571,7 +566,7 @@ describe('<vsil-bus-gates>', () => {
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('false');
 
     // While queued (e.g. paused waiting for next ECU step): aria-pressed remains on rx-cut.
-    enq.resolve({ session: 'r1', seq: 11, applied: () => app.promise });
+    enq.resolve({ run_id: 'r1', seq: 11, applied: () => app.promise });
     await settle();
     expect(row.dataset['writeStatus']).toBe('queued');
     expect(row.dataset['mode']).toBe('connected');
@@ -622,7 +617,7 @@ describe('<vsil-bus-gates>', () => {
 
     // Queue write #1 (rx-cut).
     rxCutBtn.click();
-    enq1.resolve({ session: 'r1', seq: 1, applied: () => app1.promise });
+    enq1.resolve({ run_id: 'r1', seq: 1, applied: () => app1.promise });
     await settle();
     expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
     expect(rxCutBtn.getAttribute('aria-pressed')).toBe('true');
@@ -636,25 +631,25 @@ describe('<vsil-bus-gates>', () => {
     connectedBtn.click();
     expect(front.enqueueBatch).toHaveBeenCalledTimes(2);
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
-    enq2.resolve({ session: 'r1', seq: 2, applied: () => app2.promise });
+    enq2.resolve({ run_id: 'r1', seq: 2, applied: () => app2.promise });
     await settle();
     expect(row.dataset['writeStatus']).toBe('queued');
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
 
     // Write #1 settles first: #2 is still queued, so status stays queued and connected stays pressed.
     app1.resolve({
-      session: 'r1',
+      run_id: 'r1',
       seq: 1,
       state: 'applied',
       done: true,
       peers: {
         Engine: {
           state: 'applied',
-          appliedAtMs: 110,
+          applied_at_ms: 110,
           late: false,
           reason: null,
-          appliedWrites: 3,
-          failedWrite: null,
+          applied_writes: 3,
+          failed_write: null,
         },
       },
     });
@@ -675,21 +670,21 @@ describe('<vsil-bus-gates>', () => {
 
     // Queue write #4 (tx-cut), then settle #2: tx-cut stays pressed while #4 is still queued.
     txCutBtn.click();
-    enq4.resolve({ session: 'r1', seq: 4, applied: () => app4.promise });
+    enq4.resolve({ run_id: 'r1', seq: 4, applied: () => app4.promise });
     await settle();
     app2.resolve({
-      session: 'r1',
+      run_id: 'r1',
       seq: 2,
       state: 'applied',
       done: true,
       peers: {
         Engine: {
           state: 'applied',
-          appliedAtMs: 120,
+          applied_at_ms: 120,
           late: false,
           reason: null,
-          appliedWrites: 3,
-          failedWrite: null,
+          applied_writes: 3,
+          failed_write: null,
         },
       },
     });
@@ -699,18 +694,18 @@ describe('<vsil-bus-gates>', () => {
 
     // Write #4 settles: pendingMode clears back to observed mode (connected).
     app4.resolve({
-      session: 'r1',
+      run_id: 'r1',
       seq: 4,
       state: 'applied',
       done: true,
       peers: {
         Engine: {
           state: 'applied',
-          appliedAtMs: 130,
+          applied_at_ms: 130,
           late: false,
           reason: null,
-          appliedWrites: 3,
-          failedWrite: null,
+          applied_writes: 3,
+          failed_write: null,
         },
       },
     });
@@ -783,7 +778,7 @@ describe('<vsil-bus-gates>', () => {
     part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
 
     row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!.click();
-    enq.resolve({ session: 'r1', seq: 9, applied: appliedSpy });
+    enq.resolve({ run_id: 'r1', seq: 9, applied: appliedSpy });
     await settle();
     expect(appliedSpy).not.toHaveBeenCalled();
     expect(results).toEqual([]);
@@ -821,9 +816,9 @@ describe('<vsil-bus-gates>', () => {
     expect(row.dataset['mode']).toBe('rx-cut');
 
     // Consecutive live session switches r1 -> r2 -> r3 while watch still returns r1Values must stay unknown.
-    front.cells.variablesState.patch({ session: 'r2' });
+    front.cells.variablesState.patch({ run_id: 'r2' });
     expect(row.dataset['mode']).toBe('unknown');
-    front.cells.variablesState.patch({ session: 'r3' });
+    front.cells.variablesState.patch({ run_id: 'r3' });
     expect(row.dataset['mode']).toBe('unknown');
 
     // Switch to r4 with fresh values already present in activeWatch.values -> immediately re-seeds.
@@ -835,7 +830,7 @@ describe('<vsil-bus-gates>', () => {
         'ecu.bus.CAN1.rx': reading(true),
       },
     };
-    front.cells.variablesState.patch({ session: 'r4' });
+    front.cells.variablesState.patch({ run_id: 'r4' });
     expect(row.dataset['mode']).toBe('disconnected');
   });
 
@@ -906,22 +901,22 @@ describe('<vsil-bus-gates>', () => {
       rxCutBtn.click();
       await settle();
       const op: OperationView = {
-        session: 'r1',
+        run_id: 'r1',
         seq: appliedWrites === null ? 41 : 42,
         state: 'rejected',
         done: true,
         peers: {
           Engine: {
             state: 'rejected',
-            appliedAtMs: null,
+            applied_at_ms: null,
             late: false,
             reason: 'partial apply uncertain',
-            appliedWrites,
-            failedWrite: 1,
+            applied_writes: appliedWrites,
+            failed_write: 1,
           },
         },
       };
-      enq.resolve({ session: 'r1', seq: op.seq, applied: () => app.promise });
+      enq.resolve({ run_id: 'r1', seq: op.seq, applied: () => app.promise });
       await settle();
       app.reject(new WriteError('failed', 'rejected', 'rejected', op));
       await settle();
@@ -937,7 +932,7 @@ describe('<vsil-bus-gates>', () => {
       if (!r.ok) {
         expect(r.error).toBeInstanceOf(ActionError);
         expect(r.error.outcome).toBe('unknown');
-        expect(r.error.operation).toMatchObject({ session: 'r1', seq: expectedSeq });
+        expect(r.error.operation).toMatchObject({ run_id: 'r1', seq: expectedSeq });
       }
     }
   });
@@ -964,7 +959,7 @@ describe('<vsil-bus-gates>', () => {
     front.enqueueBatch.mockReturnValueOnce(enq.promise);
     part.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!.click();
     await settle();
-    enq.resolve({ session: 'r1', seq: 51, applied: () => app.promise });
+    enq.resolve({ run_id: 'r1', seq: 51, applied: () => app.promise });
     await settle();
     // Plain cross-realm / duck-typed error object (not instanceof WriteError)
     app.reject({
@@ -972,15 +967,15 @@ describe('<vsil-bus-gates>', () => {
       code: 'rejected',
       message: 'rejected',
       operation: {
-        session: 'r1',
+        run_id: 'r1',
         seq: 51,
         state: 'rejected',
         done: true,
         peers: {
           Engine: {
             state: 'rejected',
-            appliedWrites: null,
-            failedWrite: 1,
+            applied_writes: null,
+            failed_write: 1,
           },
         },
       },
@@ -993,7 +988,7 @@ describe('<vsil-bus-gates>', () => {
     if (!r.ok) {
       expect(r.error).toBeInstanceOf(ActionError);
       expect(r.error.outcome).toBe('unknown');
-      expect(r.error.operation).toMatchObject({ session: 'r1', seq: 51 });
+      expect(r.error.operation).toMatchObject({ run_id: 'r1', seq: 51 });
     }
   });
 });

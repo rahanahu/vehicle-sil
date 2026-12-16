@@ -92,7 +92,7 @@ describe('readable values', () => {
     expect(value.get()).toBe(2);
   });
 
-  it('still tells a subscriber that leaves during the news, that once', () => {
+  it('skips a subscriber that leaves during the news (L2)', () => {
     const value = new Writable(0);
     const seen: string[] = [];
     let stopB = () => undefined as void;
@@ -103,7 +103,26 @@ describe('readable values', () => {
     stopB = value.subscribe(() => seen.push('b'));
     value.set(1);
     value.set(2);
-    expect(seen).toEqual(['a', 'b', 'a']);
+    expect(seen).toEqual(['a', 'a']);
+  });
+
+  it('registers duplicate function subscriptions independently and supports SubscribeOptions', () => {
+    const value = new Writable(10);
+    const seen: number[] = [];
+    const fn = (v: number) => seen.push(v);
+    const stop1 = value.subscribe(fn, { immediate: true });
+    const ac = new AbortController();
+    const stop2 = value.subscribe(fn, { signal: ac.signal });
+    expect(seen).toEqual([10]);
+    value.set(20);
+    expect(seen).toEqual([10, 20, 20]);
+    stop1();
+    value.set(30);
+    expect(seen).toEqual([10, 20, 20, 30]);
+    ac.abort();
+    value.set(40);
+    expect(seen).toEqual([10, 20, 20, 30]);
+    stop2();
   });
 
   it('derives a value from others, and tells only real changes', () => {

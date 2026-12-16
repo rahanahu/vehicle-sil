@@ -1,270 +1,65 @@
-import type { ConnectionState } from './connection';
-import { ActionError } from './front-types';
-import type { VariableAvailability } from './protocol';
+import { ActionError, type AbortSignalLike } from './front-types';
 import { sameRunTarget, type RunTarget } from './session';
-import { Reason, SessionView, isHolding, launcherAnswer } from './session-state';
-import { ErrorSink, Readable, Writable, callEach } from './values';
+import { Reason, isHolding, launcherAnswer } from './session-state';
+import { callEach } from './values';
 import {
-  ValueCondition,
+  IDLE_WRITE_STATUS,
   WriteBlock,
   WriteOutcomePhase,
   WriteStatus,
   WriteValue,
-  hasRange,
   pauseStopPointOf,
-  sameCondition,
   sameEditableSchema,
   valueCondition,
   writeBlock,
 } from './variable-state';
 import { failedWriteError } from './variables-wire';
-import { TIMER_MAX_MS } from './variables-types';
 import { settleItemPhase } from './write-outcome';
 import {
-  HistoryPoint,
   InternalQueuedOperation,
   ON_SETTLED,
   OperationView,
-  QueuedOperation,
   VariableInfo,
   VariableReading,
   VariableRef,
-  VariableWatch,
   VariablesState,
-  WatchOptions,
   WriteError,
   WriteOptions,
 } from './variables';
+import {
+  BinderEnqueueOptions,
+  BinderWriteLatestOptions,
+  BindOptions,
+  BindingSources,
+  BoundVariable,
+  COMPOUND_BLOCK_MESSAGE,
+  DROPPED_MESSAGE,
+  Entry,
+  EntrySnapshot,
+  PendingLatestSlot,
+  SettledViewSnapshot,
+  VariableBinding,
+  WriteOwner,
+  detachPendingLatestAbort,
+  keyOf,
+} from './variable-binding-types';
+import { ExplicitAdmissionCoordinator } from './variable-binding-explicit';
+import { Binding } from './variable-binding-widget';
 
-// Binding of one variable to one screen widget (client.variables.bind), and the single-authority
-// GuiClient-scoped VariableBinder that serializes all normal writes (writeLatest / bind.write,
-// variable.enqueue, variable.write, enqueueVariables, writeVariables, momentary) per key with
-// monotonic entrySeq, lexicographical multi-key atomic reservation, pre-transport final gating,
-// and the compound step-and-read exclusion seam. No framework needed.
+export { DROPPED_MESSAGE } from './variable-binding-types';
+export type {
+  BindOptions,
+  BinderEnqueueOptions,
+  BinderWriteLatestOptions,
+  BindingSources,
+  BoundVariable,
+  VariableBinding,
+} from './variable-binding-types';
 
-/** Options of client.variables.bind. */
-export interface BindOptions {
-  /** Interval at which values are received (ms; default WATCH_PERIOD_MS). */
-  periodMs?: number;
-  /** Number of history points to keep (for graphs; default 0). */
-  history?: number;
-  /** Do not allow writes to a variable without a range (min and max) (sliders). Meanwhile block is `no-range`. */
-  needsRange?: boolean;
-  /**
-   * Do not allow writes while there is no value (read or sent) (widgets that move from the value: sliders). Meanwhile
-   * block is `no-value`.
-   */
-  needsValue?: boolean;
-  /**
-   * Whether to receive values from the start (default true). If false, nothing is watched until setVisible(true) is
-   * called (so that only widgets visible on the screen receive values).
-   */
-  visible?: boolean;
-}
-
-/** Current state of one variable (the value of VariableBinding.state). */
-export interface BoundVariable {
-  /** Which variable. */
-  readonly ref: VariableRef;
-  /** Definition of the variable (undefined if it is not in the current run). */
-  readonly info: VariableInfo | undefined;
-  /** The last value (undefined if none yet, or if values are not received (visible is false)). */
-  readonly reading: VariableReading | undefined;
-  /**
-   * Whether the ECU uses the variable now (`unknown` if the variable is not in the current run). Information only: it
-   * does not enter condition or block, and a disconnection does not change it.
-   */
-  readonly availability: VariableAvailability;
-  /** State of the value (stale, none yet, the value at the paused time and so on). */
-  readonly condition: ValueCondition;
-  /** Why the variable cannot be written now (null if it can). */
-  readonly block: WriteBlock | null;
-  /**
-   * When block is `launcher`: the launcher's reason, as it wrote it in `allowed.write` of its `state` (`code`, such as
-   * `scenario-running`, and one English sentence). null otherwise.
-   */
-  readonly launcherReason: Reason | null;
-  /**
-   * Status of the last write to this variable (in the current run). Every bind of the same variable sees the same
-   * status.
-   */
-  readonly writeStatus: WriteStatus;
-  /**
-   * The value sent whose result has not arrived yet (null if none). If set, a widget shows it instead of the value
-   * read (so a switch that was clicked does not appear to flip back while the result is pending). Cleared when the run
-   * changes.
-   */
-  readonly pending: WriteValue | null;
-}
-
-/**
- * Binding to one variable. Call close() when done with it.
- */
-export interface VariableBinding {
-  /** Which variable. */
-  readonly ref: VariableRef;
-  /**
-   * The current state. get() always builds it from the current state (it does not depend on the order of subscribers).
-   */
-  readonly state: Readable<BoundVariable>;
-  /**
-   * History (oldest first; only when BindOptions.history asks for it and values are being received; empty otherwise). A
-   * new array on every call.
-   */
-  history(): HistoryPoint[];
-  /**
-   * Writes. Does nothing when the variable cannot be written (block of state). If the server has not received the
-   * previous write yet, the value is held instead of sent, and once the server receives it only the last value is sent
-   * (so dragging a slider or repeating a key does not pile up writes; at that point it checks again that the run is the
-   * same and the variable can still be written, and if not, nothing is sent and writeStatus is `dropped`). A write
-   * whose result never came is not resent. The result appears in writeStatus of state (no Promise is returned).
-   */
-  write(value: WriteValue): void;
-  /**
-   * Shows an error the widget found before sending (not a number, out of range and so on) as the write status
-   * (`invalid`). Leaves alone the write being sent, the write waiting for its result and the next value held.
-   */
-  reject(message: string): void;
-  /**
-   * Clears a client-side `invalid` write status back to `idle`. Does nothing for any other status
-   * (`sending`, `queued`, `applied`, `refused`, `failed`, `dropped`, `no-answer`, `closed`) and
-   * leaves in-flight writes and pending values alone.
-   */
-  clearInvalid(): void;
-  /**
-   * Whether to receive values (widgets that watch only while visible call it whenever they show or hide). While false,
-   * reading is undefined.
-   */
-  setVisible(visible: boolean): void;
-  /** Stops (cleans up the watch and the subscriptions). write, reject and setVisible do nothing afterwards. */
-  close(): void;
-}
-
-/** Text used when a held value was not sent (dropped of WriteStatus). */
-export const DROPPED_MESSAGE =
-  'the value kept back was not sent: the variable cannot be written any more ' +
-  '(the run ended or another one started, the ECU is not connected, or the launcher does not take writes now). ' +
-  'Check the value and write it again';
-
-const COMPOUND_BLOCK_MESSAGE =
-  'a step-and-read operation is in progress: wait until it finishes before writing';
-
-/** What bind reads (the client's state). */
-export interface BindingSources {
-  readonly variables: {
-    readonly state: Readable<VariablesState>;
-    watch(variables: readonly VariableRef[], options?: WatchOptions): VariableWatch;
-    enqueue(
-      writes: Record<string, Record<string, number | boolean | string>>,
-      options?: WriteOptions,
-    ): Promise<QueuedOperation>;
-    enqueueWithSyncHook?(
-      writes: Record<string, Record<string, number | boolean | string>>,
-      options?: WriteOptions,
-      onQueuedSync?: (seq: number, queued: InternalQueuedOperation) => void,
-      httpTimeoutMs?: number,
-    ): Promise<InternalQueuedOperation>;
-    isStale(ref: VariableRef): boolean;
-    runEpoch(): number;
-    defaultWatchPeriodMs?(): number;
-  };
-  readonly connectionState?: Readable<ConnectionState>;
-  readonly ready: Readable<boolean>;
-  readonly rejected?: Readable<boolean>;
-  readonly incompatible?: Readable<string | null>;
-  readonly connectionEpoch: () => number;
-  readonly subscribeConnectionEpoch?: (listener: () => void) => () => void;
-  readonly session: Readable<SessionView | null>;
-  readonly currentTarget?: () => RunTarget | null;
-  readonly onError: ErrorSink;
-}
-
-/** Options for explicit Promise-returning writes routed through `VariableBinder.enqueueExplicit`. */
-export interface BinderEnqueueOptions {
-  readonly pinnedTarget: RunTarget | null;
-  readonly writeOptions?: WriteOptions;
-  /** Optional monotonic deadline (`Date.now()` ms) checked in the final pre-transport gate and forwarded to HTTP. */
-  readonly deadline?: number;
-  readonly signal?: AbortSignal;
-  /** Caller-provided synchronous gate check (`closed`, `rejected`, `incompatible`, `offline`, etc.). */
-  readonly checkGate: () => ActionError | null;
-  /** Converts transport/settlement errors to `ActionError` for `VariableView.problem`. */
-  readonly toActionError?: (error: unknown) => ActionError;
-  /** When true (e.g. `createMomentary`), participates in admission/serialization/gating without mutating `VariableView.problem`/`write_status`. */
-  readonly silentView?: boolean;
-}
-
-interface WriteOwner {
-  readonly ownerId: number;
-  readonly kind: 'latest' | 'explicit';
-  readonly keys: readonly string[];
-  readonly session: string;
-  readonly runEpoch: number;
-}
-
-interface PendingLatestSlot {
-  readonly entrySeq: number;
-  readonly value: WriteValue;
-}
-
-interface ExplicitAdmission {
-  readonly ownerId: number;
-  readonly keys: readonly string[];
-  readonly refsByKey: ReadonlyMap<string, VariableRef>;
-  readonly valuesByKey: ReadonlyMap<string, WriteValue>;
-  readonly grouped: Record<string, Record<string, WriteValue>>;
-  /** Exact wire key order per peer (`Object.keys(grouped[peer])`), matching JSON serialization order. */
-  readonly wirePeerKeys: ReadonlyMap<string, readonly string[]>;
-  readonly session: string;
-  readonly runEpoch: number;
-  readonly pinnedTarget: RunTarget | null;
-  readonly writeOptions: WriteOptions | undefined;
-  readonly deadline: number | undefined;
-  readonly signal: AbortSignal | undefined;
-  readonly checkGate: () => ActionError | null;
-  readonly toActionError: ((error: unknown) => ActionError) | undefined;
-  readonly silentView: boolean;
-  readonly resolve: (queued: InternalQueuedOperation) => void;
-  readonly reject: (error: unknown) => void;
-  onAbort: (() => void) | null;
-  waitTimer: ReturnType<typeof setTimeout> | undefined;
-  state: 'waiting' | 'sending' | 'done';
-}
-
-interface EntrySnapshot {
-  readonly entry: Entry;
-  readonly status: WriteStatus;
-  readonly phase: WriteOutcomePhase;
-  readonly invalidInfo: VariableInfo | undefined;
-  readonly pending: WriteValue | null;
-  readonly lastOwnerId: number;
-  readonly shownOwnerId: number | null;
-  readonly problem: Reason | null;
-}
-
-interface Entry {
-  readonly session: string;
-  readonly epoch: number;
-  readonly key: string;
-  readonly ref: VariableRef;
-  status: WriteStatus;
-  /** Lossless per-variable write phase (`idle`, `sending`, `queued`, `applied`, `not-applied`, `unknown`). */
-  phase: WriteOutcomePhase;
-  /** Variable schema snapshot when `status` became `invalid`, used to clear stale errors on schema changes. */
-  invalidInfo: VariableInfo | undefined;
-  pending: WriteValue | null;
-  sendingOwner: WriteOwner | null;
-  pendingLatest: PendingLatestSlot | null;
-  waitQueue: ExplicitAdmission[];
-  unsettledOwners: Set<number>;
-  lastOwnerId: number;
-  shownOwnerId: number | null;
-  problem: Reason | null;
-}
-
-const keyOf = (ref: VariableRef) => `${ref.peer}\u0000${ref.name}`;
-
-const IDLE: WriteStatus = { kind: 'idle' };
+// Single-authority GuiClient-scoped VariableBinder that serializes all normal writes
+// (writeLatest / bind.write, variable.enqueue, variable.write, enqueueVariables, writeVariables,
+// momentary) per key with monotonic entrySeq, lexicographical multi-key atomic reservation,
+// pre-transport final gating, and the compound step-and-read exclusion seam. No framework needed.
 
 /**
  * Single-authority write admission, per-key FIFO serialization, multi-key lexicographical reservation,
@@ -273,7 +68,7 @@ const IDLE: WriteStatus = { kind: 'idle' };
 export class VariableBinder {
   private entries = new Map<string, Entry>();
   private entriesKey: string | null = null;
-  private nextEntrySeq = 0;
+  private nextSeq = 0;
   private compoundOwner: symbol | null = null;
   private disposing = false;
   /** Per variable, the functions to call when the write status or compound block changes. */
@@ -284,8 +79,54 @@ export class VariableBinder {
   private table = new Map<string, Map<string, VariableInfo>>();
   private connectedPeers = new Set<string>();
   private readonly stops: (() => void)[] = [];
+  private readonly explicit: ExplicitAdmissionCoordinator;
 
   constructor(readonly sources: BindingSources) {
+    this.explicit = new ExplicitAdmissionCoordinator({
+      sources,
+      isDisposing: () => this.disposing,
+      isCompoundStepActive: () => this.compoundOwner !== null,
+      entriesMap: () => this.entries,
+      syncEntries: () => this.syncEntries(),
+      nextEntrySeq: () => ++this.nextSeq,
+      ensureEntry: (ref) => this.entry(ref),
+      pruneIfIdle: (entry) => this.pruneIfIdle(entry),
+      changed: (entry) => this.changed(entry),
+      scheduleKey: (entry) => this.scheduleKey(entry),
+      restorePendingOwner: (entry) => this.restorePendingOwner(entry),
+      restoreRolledBackView: (snap, settledBehind) =>
+        this.restoreRolledBackView(snap, settledBehind),
+      applySettledView: (entry, ownerId, status, phase, clearProblem, problem, restoredOwnerId) =>
+        this.applySettledView(
+          entry,
+          ownerId,
+          status,
+          phase,
+          clearProblem,
+          problem,
+          restoredOwnerId,
+        ),
+      canWriteFailureProblem: (entry, ownerId) => this.canWriteFailureProblem(entry, ownerId),
+      evaluateFinalGate: (
+        checkGate,
+        signal,
+        pinnedTarget,
+        expectedSession,
+        expectedRunEpoch,
+        expectedLinkEpoch,
+        deadline,
+      ) =>
+        this.evaluateFinalGate(
+          checkGate,
+          signal,
+          pinnedTarget,
+          expectedSession,
+          expectedRunEpoch,
+          expectedLinkEpoch,
+          deadline,
+        ),
+    });
+
     const reconcile = () => this.reconcileInvalid();
     const onLinkOrReadyChange = () => {
       this.reconcileInvalid();
@@ -315,7 +156,7 @@ export class VariableBinder {
     try {
       const hadCompound = this.compoundOwner !== null;
       this.compoundOwner = null;
-      this.cancelAllWaitingAdmissions(
+      this.explicit.cancelAllWaitingAdmissions(
         new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
         true,
       );
@@ -426,6 +267,13 @@ export class VariableBinder {
     return this.connectedPeers.has(peer);
   }
 
+  /** Whether that participant is connected (`null` if the peer is not in the current run). */
+  peerConnectedStatus(peer: string): boolean | null {
+    this.lookUp();
+    if (!this.table.has(peer)) return null;
+    return this.connectedPeers.has(peer);
+  }
+
   /** Whether the connection between the client and the GUI server is open and synced. */
   connected(): boolean {
     return (
@@ -466,7 +314,7 @@ export class VariableBinder {
 
   /** Status of the last write to that variable in the current run. */
   status(ref: VariableRef): WriteStatus {
-    return this.existingEntry(ref)?.status ?? IDLE;
+    return this.existingEntry(ref)?.status ?? IDLE_WRITE_STATUS;
   }
 
   /** Lossless per-variable write phase in the current run (`idle` when none). */
@@ -479,18 +327,23 @@ export class VariableBinder {
     return this.existingEntry(ref)?.pending ?? null;
   }
 
+  /** Raw unsent value currently buffered in the single-slot `writeLatest` slot (null if none). */
+  pendingLatestValue(ref: VariableRef): WriteValue | null {
+    return this.existingEntry(ref)?.pendingLatest?.value ?? null;
+  }
+
   /** Last write problem recorded for that variable in the current run (null if none). */
   problem(ref: VariableRef): Reason | null {
     return this.existingEntry(ref)?.problem ?? null;
   }
 
-  /** Whether any write for this variable is queued for admission, sending, or awaiting ECU apply. */
+  /** Whether any non-silent write for this variable is queued for admission, sending, or awaiting ECU apply. */
   hasActiveWrite(ref: VariableRef): boolean {
     const entry = this.existingEntry(ref);
     if (!entry) return false;
     return (
-      entry.sendingOwner !== null ||
-      entry.waitQueue.length > 0 ||
+      (entry.sendingOwner !== null && !entry.sendingOwner.silentView) ||
+      entry.waitQueue.some((admission) => !admission.silentView) ||
       entry.pendingLatest !== null ||
       entry.unsettledOwners.size > 0
     );
@@ -498,7 +351,7 @@ export class VariableBinder {
 
   /**
    * Pure, zero-subscription, side-effect-free snapshot of `BoundVariable` for `FrontVariable.get()`
-   * and `watchVariables`. Does not open a `VariableWatch` or allocate a `Binding`.
+   * and `front.variables()`. Does not open a `VariableWatch` or allocate a `Binding`.
    */
   snapshotFor(ref: VariableRef, reading?: VariableReading): BoundVariable {
     const variables = this.sources.variables.state.get();
@@ -557,309 +410,129 @@ export class VariableBinder {
   // --- Normal Write Entry 1: Latest-Value Write (`bind.write` / `writeLatest`) ----------------
 
   /**
-   * Writes latest value (`void`). Does nothing when write-blocked (including during compound step).
+   * Writes latest value (`void`). Does nothing when write-blocked (including during compound step),
+   * when `signal` is already aborted, or when `target` does not match the active run.
    * If a write is currently sending or explicit writes are waiting on this key, holds only the latest
    * unsent value with monotonic `entrySeq` so explicit writes stay strictly ordered.
    */
-  write(ref: VariableRef, value: WriteValue): void {
+  writeLatest(ref: VariableRef, value: WriteValue, options?: BinderWriteLatestOptions): void {
     if (this.disposing || this.compoundOwner !== null) return;
+    if (options?.signal?.aborted) return;
     if (this.block(ref) !== null) return;
+    const pinnedTarget =
+      options?.target !== undefined
+        ? options.target
+          ? { instance: options.target.instance, run_id: options.target.run_id }
+          : null
+        : (this.sources.currentTarget?.() ?? null);
+    if (
+      pinnedTarget !== null &&
+      this.sources.currentTarget &&
+      !sameRunTarget(pinnedTarget, this.sources.currentTarget())
+    ) {
+      return;
+    }
     const entry = this.entry(ref);
     if (!entry) return;
-    const entrySeq = ++this.nextEntrySeq;
+    if (pinnedTarget !== null && pinnedTarget.run_id !== entry.session) return;
+    const entrySeq = ++this.nextSeq;
     if (entry.sendingOwner !== null || entry.waitQueue.length > 0) {
-      entry.pendingLatest = { entrySeq, value };
+      detachPendingLatestAbort(entry.pendingLatest);
+      const slot: PendingLatestSlot = {
+        entrySeq,
+        value,
+        target: pinnedTarget,
+        atMs: options?.atMs,
+        late: options?.late,
+        signal: options?.signal,
+        onAbort: null,
+      };
+      if (slot.signal) {
+        const onAbort = () => {
+          if (entry.pendingLatest !== slot) return;
+          detachPendingLatestAbort(slot);
+          entry.pendingLatest = null;
+          if (entry.lastOwnerId === slot.entrySeq) {
+            this.restorePendingOwner(entry);
+          }
+          if (this.entries.get(entry.key) === entry) {
+            this.pruneIfIdle(entry);
+            this.changed(entry);
+          }
+        };
+        slot.onAbort = onAbort;
+        slot.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      entry.pendingLatest = slot;
       entry.pending = value;
       entry.lastOwnerId = entrySeq;
       entry.invalidInfo = undefined;
       entry.problem = null;
       if (entry.sendingOwner?.kind === 'latest') {
         entry.shownOwnerId = entry.sendingOwner.ownerId;
-        entry.status = { kind: 'sending' };
+        entry.status = { kind: 'sending', value: entry.sendingOwner.value ?? value };
         entry.phase = 'sending';
       }
       this.changed(entry);
       return;
     }
-    this.sendLatest(entry, value, entrySeq);
+    detachPendingLatestAbort(entry.pendingLatest);
+    entry.pendingLatest = null;
+    this.sendLatest(
+      entry,
+      value,
+      entrySeq,
+      pinnedTarget,
+      options?.atMs,
+      options?.late,
+      options?.signal,
+    );
+  }
+
+  /** Low-level widget binding write (delegates to `writeLatest`). */
+  write(ref: VariableRef, value: WriteValue): void {
+    this.writeLatest(ref, value);
   }
 
   // --- Normal Write Entry 2: Explicit Single / Multi-Key Promise Write ------------------------
 
-  /**
-   * Routes an explicit single-key or multi-key atomic batch write through the single `VariableBinder`
-   * coordinator with monotonic `entrySeq`, lexicographical multi-key atomic reservation, superseding
-   * of older unsent `pendingLatest`, and synchronous Unified Pre-Transport Final Gating.
-   */
   enqueueExplicit(
     grouped: Record<string, Record<string, WriteValue>>,
     options: BinderEnqueueOptions,
   ): Promise<InternalQueuedOperation> {
-    if (this.disposing) {
-      return Promise.reject(
-        new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
-      );
-    }
-    if (options.signal?.aborted) {
-      return Promise.reject(
-        new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
-      );
-    }
-    const earlyGate = options.checkGate();
-    if (earlyGate) return Promise.reject(earlyGate);
-    if (this.compoundOwner !== null) {
-      return Promise.reject(new ActionError('step-in-progress', COMPOUND_BLOCK_MESSAGE, 'refused'));
-    }
-
-    const session = this.syncEntries();
-    const runEpoch = this.sources.variables.runEpoch();
-    const pinnedTarget = options.pinnedTarget
-      ? { instance: options.pinnedTarget.instance, run_id: options.pinnedTarget.run_id }
-      : null;
-
-    if (
-      pinnedTarget !== null &&
-      this.sources.currentTarget &&
-      !sameRunTarget(pinnedTarget, this.sources.currentTarget())
-    ) {
-      return Promise.reject(
-        new ActionError(
-          'session-changed',
-          'the target run changed before the write was sent',
-          'refused',
-        ),
-      );
-    }
-    if (session === null) {
-      return Promise.reject(
-        new ActionError('not-running', 'there is no run to write to', 'refused'),
-      );
-    }
-    if (pinnedTarget !== null && pinnedTarget.run_id !== session) {
-      return Promise.reject(
-        new ActionError(
-          'session-changed',
-          'the target run changed before the write was sent',
-          'refused',
-        ),
-      );
-    }
-
-    const refsByKey = new Map<string, VariableRef>();
-    const valuesByKey = new Map<string, WriteValue>();
-    const wirePeerKeys = new Map<string, readonly string[]>();
-    for (const [peer, peerWrites] of Object.entries(grouped)) {
-      const peerWireNames = Object.keys(peerWrites);
-      wirePeerKeys.set(peer, peerWireNames);
-      for (const name of peerWireNames) {
-        const value = peerWrites[name]!;
-        const ref: VariableRef = { peer, name };
-        const key = keyOf(ref);
-        refsByKey.set(key, ref);
-        valuesByKey.set(key, value);
-      }
-    }
-    // Lexicographical sort guarantees deadlock-free multi-key atomic reservation.
-    const keys = [...refsByKey.keys()].sort();
-    const ownerId = ++this.nextEntrySeq;
-
-    return new Promise<InternalQueuedOperation>((resolve, reject) => {
-      const admission: ExplicitAdmission = {
-        ownerId,
-        keys,
-        refsByKey,
-        valuesByKey,
-        grouped,
-        wirePeerKeys,
-        session,
-        runEpoch,
-        pinnedTarget,
-        writeOptions: options.writeOptions,
-        deadline: options.deadline,
-        signal: options.signal,
-        checkGate: options.checkGate,
-        toActionError: options.toActionError,
-        silentView: options.silentView === true,
-        resolve,
-        reject,
-        onAbort: null,
-        waitTimer: undefined,
-        state: 'waiting',
-      };
-
-      const entries: Entry[] = [];
-      const reconciledEntries: Entry[] = [];
-      for (const key of keys) {
-        const entry = this.entry(refsByKey.get(key)!);
-        if (!entry) {
-          reject(new ActionError('not-running', 'there is no run to write to', 'refused'));
-          return;
-        }
-        // Newer explicit write supersedes any older unsent latest value on the same key.
-        if (entry.pendingLatest !== null && entry.pendingLatest.entrySeq < ownerId) {
-          const oldSeq = entry.pendingLatest.entrySeq;
-          entry.pendingLatest = null;
-          if (entry.lastOwnerId === oldSeq) {
-            entry.pending = null;
-            reconciledEntries.push(entry);
-          }
-        }
-        entry.waitQueue.push(admission);
-        entries.push(entry);
-      }
-
-      if (options.signal) {
-        const onAbort = () => {
-          this.cancelWaitingAdmission(
-            admission,
-            new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
-          );
-        };
-        admission.onAbort = onAbort;
-        options.signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      const started = this.tryStartAdmission(admission);
-      if (!started) {
-        if (admission.state === 'waiting' && admission.deadline !== undefined) {
-          const delayMs = Math.min(TIMER_MAX_MS, Math.max(1, admission.deadline - Date.now()));
-          admission.waitTimer = setTimeout(() => {
-            this.cancelWaitingAdmission(
-              admission,
-              new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
-            );
-          }, delayMs);
-          (admission.waitTimer as { unref?: () => void }).unref?.();
-        }
-        const toNotify = admission.silentView ? reconciledEntries : entries;
-        for (const entry of toNotify) {
-          this.changed(entry);
-        }
-      }
-    });
+    return this.explicit.enqueueExplicit(grouped, options);
   }
 
-  private detachAdmissionAbort(admission: ExplicitAdmission): void {
-    if (admission.waitTimer !== undefined) {
-      clearTimeout(admission.waitTimer);
-      admission.waitTimer = undefined;
-    }
-    if (admission.onAbort && admission.signal) {
-      try {
-        admission.signal.removeEventListener('abort', admission.onAbort);
-      } catch {
-        // Ignore removeEventListener errors during cleanup.
-      }
-      admission.onAbort = null;
-    }
+  /**
+   * Shows an error the widget found before sending (not a number, out of range and so on) as the write status. Leaves
+   * alone the write being sent, the write waiting for its result and the next value held. Ignored when write-blocked.
+   */
+  reject(ref: VariableRef, message: string): void {
+    if (this.block(ref) !== null) return;
+    const entry = this.entry(ref);
+    if (!entry) return;
+    entry.shownOwnerId = null;
+    entry.status = { kind: 'invalid', message };
+    entry.phase = 'not-applied';
+    entry.invalidInfo = this.find(ref);
+    this.changed(entry);
   }
 
-  private removeAdmissionFromWaitQueues(admission: ExplicitAdmission): Entry[] {
-    const affected: Entry[] = [];
-    for (const key of admission.keys) {
-      const entry = this.entries.get(key);
-      if (!entry) continue;
-      const idx = entry.waitQueue.indexOf(admission);
-      if (idx >= 0) {
-        entry.waitQueue.splice(idx, 1);
-        affected.push(entry);
-      }
-    }
-    return affected;
+  /**
+   * Clears a client-side `invalid` status back to `idle`. Never clears server/transport errors or
+   * in-flight write tracking (`sending`, `queued`, `pending`).
+   */
+  clearInvalid(ref: VariableRef): void {
+    const entry = this.existingEntry(ref);
+    if (!entry || entry.status.kind !== 'invalid') return;
+    entry.status = IDLE_WRITE_STATUS;
+    entry.phase = 'idle';
+    entry.invalidInfo = undefined;
+    this.pruneIfIdle(entry);
+    this.changed(entry);
   }
 
-  private cancelWaitingAdmission(admission: ExplicitAdmission, error: ActionError): void {
-    if (admission.state !== 'waiting') return;
-    admission.state = 'done';
-    this.detachAdmissionAbort(admission);
-    const affected = this.removeAdmissionFromWaitQueues(admission);
-    for (const entry of affected) {
-      this.pruneIfIdle(entry);
-    }
-    for (const entry of affected) {
-      this.changed(entry);
-    }
-    for (const entry of affected) {
-      if (this.entries.get(entry.key) === entry) {
-        this.scheduleKey(entry);
-      }
-    }
-    admission.reject(error);
-  }
-
-  private cancelAllWaitingAdmissions(error: ActionError, clearPendingLatest = false): void {
-    const seen = new Set<ExplicitAdmission>();
-    const affected = new Set<Entry>();
-    for (const entry of this.entries.values()) {
-      for (const admission of entry.waitQueue) {
-        if (admission.state === 'waiting') seen.add(admission);
-      }
-    }
-    // Pass 1: atomically detach waiting admissions and reconcile pendingLatest before any subscriber or rejection runs.
-    for (const admission of seen) {
-      admission.state = 'done';
-      this.detachAdmissionAbort(admission);
-      for (const key of admission.keys) {
-        const entry = this.entries.get(key);
-        if (!entry) continue;
-        const idx = entry.waitQueue.indexOf(admission);
-        if (idx >= 0) {
-          entry.waitQueue.splice(idx, 1);
-          affected.add(entry);
-        }
-      }
-    }
-    if (clearPendingLatest) {
-      for (const entry of this.entries.values()) {
-        if (entry.pendingLatest !== null) {
-          const clearedSeq = entry.pendingLatest.entrySeq;
-          entry.pendingLatest = null;
-          if (entry.sendingOwner === null) {
-            entry.pending = null;
-            entry.shownOwnerId = null;
-            entry.status = { kind: 'dropped', message: DROPPED_MESSAGE };
-            entry.phase = 'not-applied';
-            entry.invalidInfo = undefined;
-            affected.add(entry);
-          } else if (entry.lastOwnerId === clearedSeq) {
-            entry.pending = null;
-            affected.add(entry);
-          }
-        }
-      }
-    }
-    for (const entry of affected) {
-      this.pruneIfIdle(entry);
-    }
-    // Pass 2: notify subscribers on affected keys in a single atomic pass.
-    for (const entry of affected) {
-      this.changed(entry);
-    }
-    // Pass 3: reject cancelled admissions.
-    for (const admission of seen) {
-      admission.reject(error);
-    }
-  }
-
-  private canStartAdmission(admission: ExplicitAdmission): boolean {
-    if (admission.state !== 'waiting') return false;
-    for (const key of admission.keys) {
-      const entry = this.entries.get(key);
-      if (!entry) return false;
-      if (entry.sendingOwner !== null) return false;
-      if (entry.waitQueue[0] !== admission) return false;
-      if (entry.pendingLatest !== null && entry.pendingLatest.entrySeq < admission.ownerId) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private tryStartAdmission(admission: ExplicitAdmission): boolean {
-    if (!this.canStartAdmission(admission)) return false;
-    this.startExplicitAdmission(admission);
-    return true;
-  }
+  // --- Scheduling & Pre-Transport Final Gate --------------------------------------------------
 
   private scheduleKey(entry: Entry): void {
     if (this.entries.get(entry.key) !== entry) return;
@@ -869,28 +542,48 @@ export class VariableBinder {
     const nextLatest = entry.pendingLatest;
 
     if (nextExplicit && (!nextLatest || nextExplicit.ownerId < nextLatest.entrySeq)) {
-      this.tryStartAdmission(nextExplicit);
+      this.explicit.tryStartAdmission(nextExplicit);
       return;
     }
 
     if (nextLatest) {
+      detachPendingLatestAbort(nextLatest);
       entry.pendingLatest = null;
       const sameRun =
-        this.sources.variables.state.get().session === entry.session &&
+        this.sources.variables.state.get().run_id === entry.session &&
         this.sources.variables.runEpoch() === entry.epoch;
-      if (sameRun && this.compoundOwner === null && this.block(entry.ref) === null) {
-        this.sendLatest(entry, nextLatest.value, nextLatest.entrySeq);
+      const targetOk =
+        nextLatest.target === null ||
+        !this.sources.currentTarget ||
+        sameRunTarget(nextLatest.target, this.sources.currentTarget());
+      if (
+        sameRun &&
+        targetOk &&
+        !nextLatest.signal?.aborted &&
+        this.compoundOwner === null &&
+        this.block(entry.ref) === null
+      ) {
+        this.sendLatest(
+          entry,
+          nextLatest.value,
+          nextLatest.entrySeq,
+          nextLatest.target,
+          nextLatest.atMs,
+          nextLatest.late,
+          nextLatest.signal,
+        );
         return;
       }
       entry.pending = null;
-      entry.shownOwnerId = null;
-      entry.status = { kind: 'dropped', message: DROPPED_MESSAGE };
+      entry.shownOwnerId = nextLatest.entrySeq;
+      entry.status = { kind: 'dropped', message: DROPPED_MESSAGE, value: nextLatest.value };
       entry.phase = 'not-applied';
       entry.invalidInfo = undefined;
+      entry.problem = null;
       this.changed(entry);
       // If an explicit waiter is still queued behind the dropped latest, try starting it.
       if (entry.waitQueue[0]) {
-        this.tryStartAdmission(entry.waitQueue[0]);
+        this.explicit.tryStartAdmission(entry.waitQueue[0]);
       }
       return;
     }
@@ -904,7 +597,7 @@ export class VariableBinder {
    */
   private evaluateFinalGate(
     checkGate: () => ActionError | null,
-    signal: AbortSignal | undefined,
+    signal: AbortSignalLike | undefined,
     pinnedTarget: RunTarget | null,
     expectedSession: string,
     expectedRunEpoch: number,
@@ -956,7 +649,7 @@ export class VariableBinder {
       );
     }
     if (
-      this.sources.variables.state.get().session !== expectedSession ||
+      this.sources.variables.state.get().run_id !== expectedSession ||
       this.sources.variables.runEpoch() !== expectedRunEpoch
     ) {
       return new ActionError(
@@ -975,381 +668,130 @@ export class VariableBinder {
     return null;
   }
 
-  private startExplicitAdmission(admission: ExplicitAdmission): void {
-    // Check if stale before touching display state.
-    if (
-      this.syncEntries() !== admission.session ||
-      this.sources.variables.runEpoch() !== admission.runEpoch
+  /**
+   * Recomputes `(entry.pending, entry.lastOwnerId)` from the newest still-active non-silent owner
+   * (`pendingLatest`, non-silent `sendingOwner`, or `unsettledOwners`), or clears both when none exist.
+   */
+  private restorePendingOwner(entry: Entry): void {
+    if (entry.pendingLatest !== null) {
+      entry.pending = entry.pendingLatest.value;
+      entry.lastOwnerId = entry.pendingLatest.entrySeq;
+      return;
+    }
+    let bestId = 0;
+    let bestValue: WriteValue | null = null;
+    if (entry.sendingOwner !== null && !entry.sendingOwner.silentView) {
+      const val =
+        entry.sendingOwner.kind === 'latest'
+          ? (entry.sendingOwner.value ?? null)
+          : (entry.sendingOwner.valuesByKey?.get(entry.key) ?? null);
+      if (val !== null) {
+        bestId = entry.sendingOwner.ownerId;
+        bestValue = val;
+      }
+    }
+    for (const [id, val] of entry.unsettledOwners) {
+      if (id > bestId) {
+        bestId = id;
+        bestValue = val;
+      }
+    }
+    entry.lastOwnerId = bestId;
+    entry.pending = bestValue;
+  }
+
+  private applySettledView(
+    entry: Entry,
+    ownerId: number,
+    status: WriteStatus,
+    phase: WriteOutcomePhase,
+    clearProblem: boolean,
+    problem: Reason | null,
+    restoredOwnerId: number = ownerId,
+  ): void {
+    if (clearProblem) {
+      if (entry.shownOwnerId === ownerId) entry.problem = null;
+    } else if (problem && this.canWriteFailureProblem(entry, ownerId)) {
+      entry.problem = problem;
+    }
+    if (entry.shownOwnerId === ownerId) {
+      entry.status = status;
+      entry.phase = phase;
+      entry.shownOwnerId = restoredOwnerId;
+    } else if (
+      entry.sendingOwner !== null &&
+      !entry.sendingOwner.silentView &&
+      entry.shownOwnerId === entry.sendingOwner.ownerId &&
+      ownerId < entry.shownOwnerId
     ) {
-      this.cancelWaitingAdmission(
-        admission,
-        new ActionError(
-          'session-changed',
-          'the target run changed before the write was sent',
-          'refused',
-        ),
-      );
-      return;
-    }
-
-    const preNotifyGate = this.evaluateFinalGate(
-      admission.checkGate,
-      admission.signal,
-      admission.pinnedTarget,
-      admission.session,
-      admission.runEpoch,
-      this.sources.connectionEpoch(),
-      admission.deadline,
-    );
-    if (preNotifyGate) {
-      this.cancelWaitingAdmission(admission, preNotifyGate);
-      return;
-    }
-
-    const entries: Entry[] = [];
-    for (const key of admission.keys) {
-      const entry = this.entries.get(key);
-      if (!entry) {
-        this.cancelWaitingAdmission(
-          admission,
-          new ActionError(
-            'session-changed',
-            'the target run changed before the write was sent',
-            'refused',
-          ),
-        );
-        return;
+      if (entry.settledBehind === null || ownerId >= entry.settledBehind.ownerId) {
+        entry.settledBehind = { ownerId, status, phase, clearProblem, problem };
       }
-      entries.push(entry);
     }
+  }
 
-    // Pop admission from head of every key atomically.
-    for (const entry of entries) {
-      const idx = entry.waitQueue.indexOf(admission);
-      if (idx >= 0) entry.waitQueue.splice(idx, 1);
-    }
-    admission.state = 'sending';
-
-    const owner: WriteOwner = {
-      ownerId: admission.ownerId,
-      kind: 'explicit',
-      keys: admission.keys,
-      session: admission.session,
-      runEpoch: admission.runEpoch,
-    };
-
-    const snapshots: EntrySnapshot[] = entries.map((entry) => ({
-      entry,
-      status: entry.status,
-      phase: entry.phase,
-      invalidInfo: entry.invalidInfo,
-      pending: entry.pending,
-      lastOwnerId: entry.lastOwnerId,
-      shownOwnerId: entry.shownOwnerId,
-      problem: entry.problem,
-    }));
-
-    const sendLinkEpoch = this.sources.connectionEpoch();
-
-    for (const entry of entries) {
-      entry.sendingOwner = owner;
-      if (!admission.silentView) {
-        entry.status = { kind: 'sending' };
-        entry.phase = 'sending';
+  private restoreRolledBackView(
+    snap: EntrySnapshot,
+    settledBehind: SettledViewSnapshot | null,
+  ): void {
+    const { entry } = snap;
+    const snapInProgress =
+      snap.status.kind === 'sending' ||
+      snap.status.kind === 'queued' ||
+      snap.phase === 'sending' ||
+      snap.phase === 'queued';
+    const snapStillActive =
+      snap.shownOwnerId !== null &&
+      (entry.unsettledOwners.has(snap.shownOwnerId) ||
+        (entry.sendingOwner !== null &&
+          !entry.sendingOwner.silentView &&
+          entry.sendingOwner.ownerId === snap.shownOwnerId));
+    if (snapInProgress && !snapStillActive) {
+      if (
+        settledBehind !== null &&
+        (snap.shownOwnerId === null || settledBehind.ownerId >= snap.shownOwnerId)
+      ) {
+        entry.status = settledBehind.status;
+        entry.phase = settledBehind.phase;
         entry.invalidInfo = undefined;
-        entry.pending = admission.valuesByKey.get(entry.key)!;
-        entry.lastOwnerId = owner.ownerId;
-        entry.shownOwnerId = owner.ownerId;
-        entry.problem = null;
-      }
-    }
-
-    // Broadcast `sending` synchronously; subscribers may re-entrantly close, abort, or switch runs.
-    if (!admission.silentView) {
-      for (const entry of entries) {
-        this.changed(entry);
-      }
-    }
-
-    // Unified Pre-Transport Final Gate: zero re-entry points between this check and transport().
-    const finalGateError = this.evaluateFinalGate(
-      admission.checkGate,
-      admission.signal,
-      admission.pinnedTarget,
-      admission.session,
-      admission.runEpoch,
-      sendLinkEpoch,
-      admission.deadline,
-    );
-    if (finalGateError) {
-      this.detachAdmissionAbort(admission);
-      admission.state = 'done';
-      // Pass 1: atomically release sendingOwner and restore state on ALL keys before any subscriber runs.
-      const sameRunEntries: Entry[] = [];
-      for (const snap of snapshots) {
-        const { entry } = snap;
-        if (entry.sendingOwner === owner) entry.sendingOwner = null;
-        if (entry.shownOwnerId === owner.ownerId) {
-          entry.status = snap.status;
-          entry.phase = snap.phase;
-          entry.invalidInfo = snap.invalidInfo;
-          entry.problem = snap.problem;
-          entry.shownOwnerId = snap.shownOwnerId;
-        }
-        if (entry.lastOwnerId === owner.ownerId) {
-          entry.pending = snap.pending;
-          entry.lastOwnerId = snap.lastOwnerId;
-        }
-        if (this.entries.get(entry.key) === entry) {
-          this.pruneIfIdle(entry);
-          sameRunEntries.push(entry);
-        }
-      }
-      // Pass 2: notify subscribers on all affected keys.
-      for (const entry of sameRunEntries) {
-        this.changed(entry);
-      }
-      // Pass 3: schedule next waiters/latest writes on all affected keys.
-      for (const entry of sameRunEntries) {
-        if (this.entries.get(entry.key) === entry) {
-          this.scheduleKey(entry);
-        }
-      }
-      admission.reject(finalGateError);
-      return;
-    }
-
-    this.detachAdmissionAbort(admission);
-
-    const lowOpts: WriteOptions = {
-      ...(admission.writeOptions ?? {}),
-      ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
-    };
-    const httpTimeoutMs =
-      admission.deadline !== undefined ? Math.max(1, admission.deadline - Date.now()) : undefined;
-
-    const applyOperationToEntry = (entry: Entry, operation: OperationView) => {
-      const peerResult = Object.hasOwn(operation.peers, entry.ref.peer)
-        ? operation.peers[entry.ref.peer]
-        : undefined;
-      const itemPhase = settleItemPhase(
-        operation,
-        entry.ref.peer,
-        entry.ref.name,
-        admission.wirePeerKeys,
-      );
-      if (itemPhase === 'applied') {
-        if (entry.shownOwnerId === owner.ownerId) {
+        if (settledBehind.clearProblem) {
           entry.problem = null;
-          entry.status = { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null };
-          entry.phase = 'applied';
+        } else if (settledBehind.problem !== null) {
+          entry.problem = settledBehind.problem;
         }
+        entry.shownOwnerId = settledBehind.ownerId;
         return;
       }
-      const code =
-        peerResult && peerResult.state !== 'applied' ? peerResult.state : operation.state;
-      const message = peerResult?.reason ?? 'write operation did not apply';
-      if (this.canWriteFailureProblem(entry, owner.ownerId)) {
-        entry.problem = { code, message };
+      if (entry.problem !== null) {
+        entry.status = {
+          kind: entry.problem.code === 'closed' ? 'closed' : 'no-answer',
+          message: entry.problem.message,
+          code: entry.problem.code === 'closed' ? null : entry.problem.code,
+          seq: snap.status.kind === 'queued' ? snap.status.seq : null,
+          value: 'value' in snap.status ? snap.status.value : null,
+        };
+        entry.phase = 'unknown';
+        entry.invalidInfo = undefined;
+        entry.shownOwnerId = snap.shownOwnerId;
+        return;
       }
-      if (entry.shownOwnerId === owner.ownerId) {
-        entry.status = { kind: 'failed', message, code };
-        entry.phase = itemPhase;
-      }
-    };
-
-    const handleSettled = (outcome: OperationView | WriteError) => {
-      const failure =
-        outcome instanceof WriteError && admission.toActionError
-          ? admission.toActionError(outcome)
-          : null;
-      const toNotify: Entry[] = [];
-      for (const entry of entries) {
-        entry.unsettledOwners.delete(owner.ownerId);
-        const sameRun = this.entries.get(entry.key) === entry;
-        if (outcome instanceof WriteError) {
-          if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
-          if (sameRun) {
-            if (outcome.kind === 'failed' && outcome.operation !== null) {
-              applyOperationToEntry(entry, outcome.operation);
-            } else {
-              if (this.canWriteFailureProblem(entry, owner.ownerId)) {
-                entry.problem = failure
-                  ? { code: failure.code, message: failure.message }
-                  : { code: outcome.code ?? outcome.kind, message: outcome.message };
-              }
-              if (entry.shownOwnerId === owner.ownerId) {
-                entry.status = {
-                  kind: outcome.kind,
-                  message: outcome.message,
-                  code: outcome.code,
-                };
-                entry.phase = outcome.kind === 'refused' ? 'not-applied' : 'unknown';
-              }
-            }
-            toNotify.push(entry);
-          }
-        } else {
-          if (entry.lastOwnerId === owner.ownerId) entry.pending = null;
-          if (sameRun) {
-            applyOperationToEntry(entry, outcome);
-            toNotify.push(entry);
-          }
-        }
-      }
-      for (const entry of toNotify) {
-        this.changed(entry);
-      }
-    };
-
-    let queuedSynced = false;
-    const onQueuedSync = (seq: number, queued: InternalQueuedOperation) => {
-      if (queuedSynced) return;
-      queuedSynced = true;
-      admission.state = 'done';
-      let settledSynchronously = false;
-      for (const entry of entries) {
-        if (entry.sendingOwner === owner) entry.sendingOwner = null;
-        if (!admission.silentView) {
-          entry.unsettledOwners.add(owner.ownerId);
-        }
-      }
-      if (!admission.silentView && typeof queued[ON_SETTLED] === 'function') {
-        queued[ON_SETTLED]((outcome) => {
-          settledSynchronously = true;
-          handleSettled(outcome);
-        });
-      }
-      if (!admission.silentView && !settledSynchronously) {
-        const queuedNotify: Entry[] = [];
-        for (const entry of entries) {
-          if (this.entries.get(entry.key) === entry && entry.shownOwnerId === owner.ownerId) {
-            entry.status = {
-              kind: 'queued',
-              seq,
-              value: admission.valuesByKey.get(entry.key)!,
-            };
-            entry.phase = 'queued';
-            queuedNotify.push(entry);
-          }
-        }
-        for (const entry of queuedNotify) {
-          this.changed(entry);
-        }
-      }
-      for (const entry of entries) {
-        if (this.entries.get(entry.key) === entry) {
-          this.scheduleKey(entry);
-        }
-      }
-      admission.resolve(queued);
-    };
-
-    const requestPromise: Promise<InternalQueuedOperation> = this.sources.variables
-      .enqueueWithSyncHook
-      ? this.sources.variables.enqueueWithSyncHook(
-          admission.grouped,
-          lowOpts,
-          onQueuedSync,
-          httpTimeoutMs,
-        )
-      : (this.sources.variables.enqueue(
-          admission.grouped,
-          lowOpts,
-        ) as Promise<InternalQueuedOperation>);
-
-    requestPromise.then(
-      (queued) => {
-        if (!queuedSynced) onQueuedSync(queued.seq, queued);
-      },
-      (error: unknown) => {
-        admission.state = 'done';
-        const failure =
-          !admission.silentView && admission.toActionError ? admission.toActionError(error) : null;
-        // Pass 1: atomically release sendingOwner and update view state on ALL keys before any subscriber runs.
-        const sameRunEntries: Entry[] = [];
-        for (const entry of entries) {
-          if (entry.sendingOwner === owner) entry.sendingOwner = null;
-          if (!admission.silentView && entry.lastOwnerId === owner.ownerId) entry.pending = null;
-          if (this.entries.get(entry.key) === entry) {
-            if (!admission.silentView) {
-              if (
-                error instanceof WriteError &&
-                error.kind === 'failed' &&
-                error.operation !== null
-              ) {
-                applyOperationToEntry(entry, error.operation);
-              } else if (error instanceof WriteError) {
-                if (this.canWriteFailureProblem(entry, owner.ownerId)) {
-                  entry.problem = failure
-                    ? { code: failure.code, message: failure.message }
-                    : { code: error.code ?? error.kind, message: error.message };
-                }
-                if (entry.shownOwnerId === owner.ownerId) {
-                  entry.status = { kind: error.kind, message: error.message, code: error.code };
-                  entry.phase = error.kind === 'refused' ? 'not-applied' : 'unknown';
-                }
-              } else if (failure) {
-                if (this.canWriteFailureProblem(entry, owner.ownerId)) {
-                  entry.problem = { code: failure.code, message: failure.message };
-                }
-                if (entry.shownOwnerId === owner.ownerId) {
-                  entry.status = {
-                    kind: failure.outcome === 'unknown' ? 'no-answer' : 'refused',
-                    message: failure.message,
-                    code: failure.code,
-                  };
-                  entry.phase = failure.outcome === 'unknown' ? 'unknown' : 'not-applied';
-                }
-              }
-            }
-            sameRunEntries.push(entry);
-          }
-        }
-        // Pass 2: notify subscribers on all affected keys.
-        if (!admission.silentView) {
-          for (const entry of sameRunEntries) {
-            this.changed(entry);
-          }
-        }
-        // Pass 3: schedule next waiters/latest writes on all affected keys.
-        for (const entry of sameRunEntries) {
-          if (this.entries.get(entry.key) === entry) {
-            this.scheduleKey(entry);
-          }
-        }
-        admission.reject(error);
-      },
-    );
+      entry.status = IDLE_WRITE_STATUS;
+      entry.phase = 'idle';
+      entry.invalidInfo = undefined;
+      entry.shownOwnerId = null;
+      return;
+    }
+    entry.status = snap.status;
+    entry.phase = snap.phase;
+    entry.invalidInfo = snap.invalidInfo;
+    entry.problem = entry.problem ?? snap.problem;
+    entry.shownOwnerId = snap.shownOwnerId;
   }
 
-  /**
-   * Shows an error the widget found before sending (not a number, out of range and so on) as the write status. Leaves
-   * alone the write being sent, the write waiting for its result and the next value held. Ignored when write-blocked.
-   */
-  reject(ref: VariableRef, message: string): void {
-    if (this.block(ref) !== null) return;
-    const entry = this.entry(ref);
-    if (!entry) return;
-    entry.shownOwnerId = null;
-    entry.status = { kind: 'invalid', message };
-    entry.phase = 'not-applied';
-    entry.invalidInfo = this.find(ref);
-    this.changed(entry);
-  }
-
-  /**
-   * Clears a client-side `invalid` status back to `idle`. Never clears server/transport errors or
-   * in-flight write tracking (`sending`, `queued`, `pending`).
-   */
-  clearInvalid(ref: VariableRef): void {
-    const entry = this.existingEntry(ref);
-    if (!entry || entry.status.kind !== 'invalid') return;
-    entry.status = IDLE;
-    entry.phase = 'idle';
-    entry.invalidInfo = undefined;
-    this.pruneIfIdle(entry);
-    this.changed(entry);
+  private consumeSettledBehind(entry: Entry): SettledViewSnapshot | null {
+    const snap = entry.settledBehind;
+    entry.settledBehind = null;
+    return snap;
   }
 
   private canWriteFailureProblem(entry: Entry, ownerId: number): boolean {
@@ -1362,7 +804,7 @@ export class VariableBinder {
   }
 
   private cancelOfflineWaiting(): void {
-    this.cancelAllWaitingAdmissions(
+    this.explicit.cancelAllWaitingAdmissions(
       new ActionError('offline', 'the connection to the GUI server is down', 'refused'),
       true,
     );
@@ -1375,21 +817,24 @@ export class VariableBinder {
   }
 
   private syncEntries(): string | null {
-    const session = this.sources.variables.state.get().session;
+    const runId = this.sources.variables.state.get().run_id;
     const epoch = this.sources.variables.runEpoch();
-    const entryKey = session === null ? null : `${epoch}:${session}`;
+    const entryKey = runId === null ? null : `${epoch}:${runId}`;
     if (entryKey !== this.entriesKey) {
-      this.cancelAllWaitingAdmissions(
+      this.explicit.cancelAllWaitingAdmissions(
         new ActionError(
           'session-changed',
           'the target run changed before the write was sent',
           'refused',
         ),
       );
+      for (const entry of this.entries.values()) {
+        detachPendingLatestAbort(entry.pendingLatest);
+      }
       this.entries = new Map();
       this.entriesKey = entryKey;
     }
-    return session;
+    return runId;
   }
 
   /**
@@ -1406,7 +851,7 @@ export class VariableBinder {
         this.block(entry.ref) !== null ||
         !sameEditableSchema(entry.invalidInfo, this.find(entry.ref))
       ) {
-        entry.status = IDLE;
+        entry.status = IDLE_WRITE_STATUS;
         entry.phase = 'idle';
         entry.invalidInfo = undefined;
         this.pruneIfIdle(entry);
@@ -1423,7 +868,7 @@ export class VariableBinder {
 
   private pruneIfIdle(entry: Entry): void {
     if (
-      entry.status === IDLE &&
+      entry.status === IDLE_WRITE_STATUS &&
       entry.phase === 'idle' &&
       entry.pending === null &&
       entry.sendingOwner === null &&
@@ -1453,26 +898,36 @@ export class VariableBinder {
         epoch,
         key,
         ref: { peer: ref.peer, name: ref.name },
-        status: IDLE,
+        status: IDLE_WRITE_STATUS,
         phase: 'idle',
         invalidInfo: undefined,
         pending: null,
         sendingOwner: null,
         pendingLatest: null,
         waitQueue: [],
-        unsettledOwners: new Set(),
+        unsettledOwners: new Map(),
         lastOwnerId: 0,
         shownOwnerId: null,
         problem: null,
+        settledBehind: null,
       };
       this.entries.set(key, entry);
     }
     return entry;
   }
 
-  private sendLatest(entry: Entry, value: WriteValue, ownerId: number): void {
+  private sendLatest(
+    entry: Entry,
+    value: WriteValue,
+    ownerId: number,
+    explicitTarget?: RunTarget | null,
+    atMs?: number,
+    late?: 'reject' | 'apply',
+    signal?: AbortSignalLike,
+  ): void {
     const linkEpoch = this.sources.connectionEpoch();
-    const pinnedTarget = this.sources.currentTarget?.() ?? null;
+    const pinnedTarget =
+      explicitTarget !== undefined ? explicitTarget : (this.sources.currentTarget?.() ?? null);
     const targetCopy = pinnedTarget
       ? { instance: pinnedTarget.instance, run_id: pinnedTarget.run_id }
       : null;
@@ -1482,13 +937,23 @@ export class VariableBinder {
       keys: [entry.key],
       session: entry.session,
       runEpoch: entry.epoch,
+      value,
     };
     const { peer, name } = entry.ref;
     const singleWirePeerKeys = new Map<string, readonly string[]>([[peer, [name]]]);
+    const prevStatus = entry.status;
+    const prevPhase = entry.phase;
+    const prevShownOwnerId = entry.shownOwnerId;
+    const prevInProgress =
+      prevStatus.kind === 'sending' ||
+      prevStatus.kind === 'queued' ||
+      prevPhase === 'sending' ||
+      prevPhase === 'queued';
+    entry.settledBehind = null;
     entry.sendingOwner = owner;
     entry.lastOwnerId = ownerId;
     entry.shownOwnerId = ownerId;
-    entry.status = { kind: 'sending' };
+    entry.status = { kind: 'sending', value };
     entry.phase = 'sending';
     entry.invalidInfo = undefined;
     entry.problem = null;
@@ -1499,17 +964,22 @@ export class VariableBinder {
       phase: WriteOutcomePhase,
       clearProblem: boolean,
       problem: Reason | null,
+      restoredOwnerId: number = ownerId,
+      preservePendingLatest = false,
     ) => {
       entry.unsettledOwners.delete(ownerId);
       let clearedPendingSeq: number | null = null;
-      if (entry.sendingOwner === owner) {
+      const releasedSending = entry.sendingOwner === owner;
+      if (releasedSending) {
         entry.sendingOwner = null;
         if (
+          !preservePendingLatest &&
           entry.pendingLatest !== null &&
           (entry.waitQueue.length === 0 ||
             entry.pendingLatest.entrySeq < entry.waitQueue[0].ownerId)
         ) {
           clearedPendingSeq = entry.pendingLatest.entrySeq;
+          detachPendingLatestAbort(entry.pendingLatest);
           entry.pendingLatest = null;
         }
       }
@@ -1520,23 +990,29 @@ export class VariableBinder {
         entry.pending = null;
       }
       if (this.entries.get(entry.key) === entry) {
-        if (clearProblem) {
-          if (entry.shownOwnerId === ownerId) entry.problem = null;
-        } else if (problem && this.canWriteFailureProblem(entry, ownerId)) {
-          entry.problem = problem;
-        }
-        if (entry.shownOwnerId === ownerId) {
-          entry.status = status;
-          entry.phase = phase;
-        }
+        this.applySettledView(
+          entry,
+          ownerId,
+          status,
+          phase,
+          clearProblem,
+          problem,
+          restoredOwnerId,
+        );
         this.changed(entry);
-        this.scheduleKey(entry);
+        if (releasedSending) {
+          this.scheduleKey(entry);
+        } else {
+          this.pruneIfIdle(entry);
+        }
       }
     };
 
     // A synchronous subscriber can close the client, drop the WS, start a compound step, or switch runs.
     this.changed(entry);
+    const settledBehind = this.consumeSettledBehind(entry);
     if (
+      signal?.aborted ||
       this.sources.connectionEpoch() !== linkEpoch ||
       (this.sources.connectionState !== undefined &&
         this.sources.connectionState.get() !== 'open') ||
@@ -1547,12 +1023,35 @@ export class VariableBinder {
         this.sources.currentTarget &&
         !sameRunTarget(targetCopy, this.sources.currentTarget())) ||
       this.sources.session.get()?.id !== entry.session ||
-      this.sources.variables.state.get().session !== entry.session ||
+      this.sources.variables.state.get().run_id !== entry.session ||
       this.sources.variables.runEpoch() !== entry.epoch ||
       this.compoundOwner !== null ||
       this.block(entry.ref) !== null
     ) {
-      finishSettled({ kind: 'dropped', message: DROPPED_MESSAGE }, 'not-applied', false, null);
+      const prevStillActive =
+        prevShownOwnerId !== null && entry.unsettledOwners.has(prevShownOwnerId);
+      if (
+        prevInProgress &&
+        !prevStillActive &&
+        settledBehind !== null &&
+        (prevShownOwnerId === null || settledBehind.ownerId >= prevShownOwnerId) &&
+        !settledBehind.clearProblem
+      ) {
+        finishSettled(
+          settledBehind.status,
+          settledBehind.phase,
+          false,
+          settledBehind.problem,
+          settledBehind.ownerId,
+        );
+        return;
+      }
+      finishSettled(
+        { kind: 'dropped', message: DROPPED_MESSAGE, value },
+        'not-applied',
+        false,
+        null,
+      );
       return;
     }
 
@@ -1565,23 +1064,44 @@ export class VariableBinder {
             : undefined;
           if (itemPhase === 'applied') {
             finishSettled(
-              { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null },
+              {
+                kind: 'applied',
+                at_ms: peerResult?.applied_at_ms ?? null,
+                seq: outcome.operation.seq,
+                value,
+              },
               'applied',
               true,
               null,
+              ownerId,
+              outcome.operation.done,
             );
             return;
           }
           finishSettled(
-            { kind: outcome.kind, message: outcome.message, code: outcome.code },
+            {
+              kind: outcome.kind,
+              message: outcome.message,
+              code: outcome.code,
+              seq: outcome.operation.seq,
+              value,
+            },
             itemPhase,
             false,
             { code: outcome.code ?? outcome.kind, message: outcome.message },
+            ownerId,
+            outcome.operation.done && itemPhase !== 'unknown',
           );
           return;
         }
         finishSettled(
-          { kind: outcome.kind, message: outcome.message, code: outcome.code },
+          {
+            kind: outcome.kind,
+            message: outcome.message,
+            code: outcome.code,
+            seq: outcome.operation?.seq ?? null,
+            value,
+          },
           outcome.kind === 'refused' ? 'not-applied' : 'unknown',
           false,
           { code: outcome.code ?? outcome.kind, message: outcome.message },
@@ -1591,7 +1111,12 @@ export class VariableBinder {
         const itemPhase = settleItemPhase(outcome, peer, name, singleWirePeerKeys);
         if (itemPhase === 'applied') {
           finishSettled(
-            { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null },
+            {
+              kind: 'applied',
+              at_ms: peerResult?.applied_at_ms ?? null,
+              seq: outcome.seq,
+              value,
+            },
             'applied',
             true,
             null,
@@ -1599,7 +1124,13 @@ export class VariableBinder {
         } else {
           const failed = failedWriteError(outcome);
           finishSettled(
-            { kind: failed.kind, message: failed.message, code: failed.code },
+            {
+              kind: failed.kind,
+              message: failed.message,
+              code: failed.code,
+              seq: outcome.seq,
+              value,
+            },
             itemPhase,
             false,
             { code: failed.code ?? failed.kind, message: failed.message },
@@ -1614,7 +1145,7 @@ export class VariableBinder {
       acceptedSynced = true;
       if (entry.sendingOwner !== owner) return;
       entry.sendingOwner = null;
-      entry.unsettledOwners.add(ownerId);
+      entry.unsettledOwners.set(ownerId, value);
 
       let settledSynchronously = false;
       if (typeof queued[ON_SETTLED] === 'function') {
@@ -1638,19 +1169,34 @@ export class VariableBinder {
       this.scheduleKey(entry);
     };
 
-    const lowOpts: WriteOptions | undefined = targetCopy
-      ? { instance: targetCopy.instance }
-      : undefined;
+    const lowOpts: WriteOptions = {};
+    let hasLowOpts = false;
+    if (targetCopy) {
+      lowOpts.instance = targetCopy.instance;
+      hasLowOpts = true;
+    }
+    if (atMs !== undefined) {
+      lowOpts.atMs = atMs;
+      hasLowOpts = true;
+    }
+    if (late !== undefined) {
+      lowOpts.late = late;
+      hasLowOpts = true;
+    }
+    if (signal !== undefined) {
+      lowOpts.signal = signal;
+      hasLowOpts = true;
+    }
     const requestPromise: Promise<InternalQueuedOperation> = this.sources.variables
       .enqueueWithSyncHook
       ? this.sources.variables.enqueueWithSyncHook(
           { [peer]: { [name]: value } },
-          lowOpts,
+          hasLowOpts ? lowOpts : undefined,
           onQueuedSync,
         )
       : (this.sources.variables.enqueue(
           { [peer]: { [name]: value } },
-          lowOpts,
+          hasLowOpts ? lowOpts : undefined,
         ) as Promise<InternalQueuedOperation>);
 
     requestPromise.then(
@@ -1662,148 +1208,12 @@ export class VariableBinder {
           onSettledOutcome(error);
         } else {
           const message = String(error);
-          finishSettled({ kind: 'no-answer', message, code: null }, 'unknown', false, {
+          finishSettled({ kind: 'no-answer', message, code: null, value }, 'unknown', false, {
             code: 'no-answer',
             message,
           });
         }
       },
     );
-  }
-}
-
-function sameBound(a: BoundVariable, b: BoundVariable): boolean {
-  return (
-    a.info === b.info &&
-    a.availability === b.availability &&
-    a.reading === b.reading &&
-    a.block === b.block &&
-    a.launcherReason?.code === b.launcherReason?.code &&
-    a.launcherReason?.message === b.launcherReason?.message &&
-    a.writeStatus === b.writeStatus &&
-    a.pending === b.pending &&
-    sameCondition(a.condition, b.condition)
-  );
-}
-
-/** One bind. Rebuilds state whenever the client's state or the write status changes. */
-class Binding implements VariableBinding {
-  readonly state: Readable<BoundVariable>;
-  private readonly value: Writable<BoundVariable>;
-  private readonly stops: (() => void)[] = [];
-  private watch: VariableWatch | null = null;
-  private stopWatch: (() => void) | null = null;
-  private open = true;
-
-  constructor(
-    private readonly binder: VariableBinder,
-    readonly ref: VariableRef,
-    private readonly options: BindOptions,
-  ) {
-    const { sources } = binder;
-    if (options.visible ?? true) this.openWatch();
-    this.value = new Writable(this.compute(), sameBound, sources.onError);
-    const refresh = () => this.refresh();
-    this.stops.push(
-      sources.variables.state.subscribe(refresh),
-      sources.ready.subscribe(refresh),
-      sources.session.subscribe(refresh),
-      binder.onChange(ref, refresh),
-      binder.onCompoundChange(refresh),
-    );
-    this.state = {
-      // Built from the current state on every read (never returns a stale status, even if another subscriber was called
-      // first)
-      get: () => {
-        this.refresh();
-        return this.value.get();
-      },
-      subscribe: (listener) => {
-        let active = true;
-        const off = this.value.subscribe((v) => {
-          if (!active || !this.open) return;
-          listener(v);
-        });
-        return () => {
-          if (!active) return;
-          active = false;
-          off();
-        };
-      },
-    };
-  }
-
-  private refresh(): void {
-    if (this.open) this.value.set(this.compute());
-  }
-
-  private compute(): BoundVariable {
-    const { binder, ref } = this;
-    const base = binder.snapshotFor(ref, this.watch?.value(ref));
-    const block = this.blockOf(base.block, base.info, base.reading, base.pending);
-    if (block === base.block) return base;
-    return {
-      ...base,
-      block,
-      launcherReason: block === 'launcher' ? binder.launcherReason() : null,
-    };
-  }
-
-  private blockOf(
-    base: WriteBlock | null,
-    info: VariableInfo | undefined,
-    reading: VariableReading | undefined,
-    pending: WriteValue | null,
-  ): WriteBlock | null {
-    if (base !== null) return base;
-    if (this.options.needsRange && info && !hasRange(info)) return 'no-range';
-    if (this.options.needsValue && reading === undefined && pending === null) return 'no-value';
-    return null;
-  }
-
-  private openWatch(): void {
-    const { periodMs, history } = this.options;
-    const watch = this.binder.sources.variables.watch([this.ref], { periodMs, history });
-    this.watch = watch;
-    this.stopWatch = watch.values.subscribe(() => this.refresh());
-  }
-
-  private closeWatch(): void {
-    this.stopWatch?.();
-    this.stopWatch = null;
-    this.watch?.close();
-    this.watch = null;
-  }
-
-  history(): HistoryPoint[] {
-    return this.options.history && this.watch ? this.watch.history(this.ref) : [];
-  }
-
-  write(value: WriteValue): void {
-    if (!this.open) return;
-    if (this.compute().block !== null) return;
-    this.binder.write(this.ref, value);
-  }
-
-  reject(message: string): void {
-    if (this.open) this.binder.reject(this.ref, message);
-  }
-
-  clearInvalid(): void {
-    if (this.open) this.binder.clearInvalid(this.ref);
-  }
-
-  setVisible(visible: boolean): void {
-    if (!this.open || visible === (this.watch !== null)) return;
-    if (visible) this.openWatch();
-    else this.closeWatch();
-    this.refresh();
-  }
-
-  close(): void {
-    if (!this.open) return;
-    this.open = false;
-    for (const stop of this.stops) stop();
-    this.closeWatch();
   }
 }

@@ -1090,6 +1090,7 @@ describe('CanPage live update throttling (10 Hz)', () => {
             return createFront({
               baseUrl: inject(DOCUMENT).baseURI,
               token: () => auth.token(),
+              autoConnect: false,
               http: httpClientTransport(inject(HttpClient)),
               socket: inject(SOCKET_FACTORY),
               batchMs: 10,

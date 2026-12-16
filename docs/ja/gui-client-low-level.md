@@ -51,7 +51,7 @@
 | --- | --- |
 | 関数 | `connect(serverUrlOrOptions?, options?)`、`createFront(options?)`、`watch(source, fn)`、`until(source, test, options?)` |
 | クラス | `ActionError`（`code`、`message`、`outcome`、`findings`） |
-| 型 | `ConnectOptions`（`ClientOptions` + `waitForSync`）、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`timelines`、`runtime`、`outside`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`enqueueVariables()`、`writeVariables()`、`decodeCanBatch()`、`exportCan()`、`canMonitor()`、`startCanMonitor()`、`stopCanMonitor()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`（`run_id` を含む）、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FrontVariableWrites`、`FrontQueuedOperation`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
+| 型 | `ConnectOptions`（`ClientOptions` + `waitForSync`）、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`timelines`、`runtime`、`outside`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`variables()`、`enqueueVariables()`、`writeVariables()`、`decodeCanBatch()`、`exportCan()`、`canMonitor()`、`startCanMonitor()`、`stopCanMonitor()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`（`run_id` を含む）、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FlatVariableWrites`、`FrontQueuedOperation`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
 
 ### トークン
 
@@ -294,7 +294,7 @@ try {
   // 2 段階書き込み: enqueue() で ECU キュー到達を確認し、applied() でステップ反映を待つ。
   const queued = await client.variables.enqueue({ Engine: { 'engine.throttle': 50 } });
   const operation = await queued.applied();
-  console.log(operation.peers['Engine'].appliedAtMs);
+  console.log(operation.peers['Engine'].applied_at_ms);
 } catch (error) {
   if (error instanceof WriteError) console.log(error.kind, error.code, error.message);
 }

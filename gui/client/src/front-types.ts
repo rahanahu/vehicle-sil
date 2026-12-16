@@ -1,7 +1,12 @@
 // Shapes of the front door (`connect()` in front.ts). Data fields use the wire's names (snake_case: the same words as
 // the launcher's `state` event and the GUI server's `allowed`); functions use JavaScript's (`forceStop`, `runUntil`).
 import type { ClientCan } from './can';
-import type { CanMonitorReadyOptions, CanMonitorStartOptions, GuiClient } from './client';
+import type {
+  CanMonitorReadyOptions,
+  CanMonitorStartOptions,
+  ClientOptions,
+  GuiClient,
+} from './client';
 import type { RunTarget } from './session';
 import type {
   AfterScenario,
@@ -32,15 +37,21 @@ import type {
   ScenarioStatus,
   ScenarioStep,
 } from './protocol';
-import type { ValueCondition, WriteBlock, WriteStatus, WriteValue } from './variable-state';
+import type {
+  ValueCondition,
+  WriteBlock,
+  WriteOutcomePhase,
+  WriteStatus,
+  WriteValue,
+} from './variable-state';
 import type {
   OperationView,
   VariableInfo,
   VariableRef,
   VariableValue,
-  WriteWaitOptions,
+  WriteAppliedWaitOptions,
 } from './variables';
-import type { Readable } from './values';
+import type { Readable, SubscribeOptions } from './values';
 
 import type { Reason } from './session-state';
 
@@ -90,6 +101,28 @@ export interface AbortSignalLike {
   ): void;
   removeEventListener(type: 'abort', listener: () => void): void;
 }
+
+/** Options accepted by `watch()`. */
+export interface WatchCallOptions {
+  /** Automatically stops watching when aborted. */
+  readonly signal?: AbortSignalLike | undefined;
+}
+
+/** Options accepted by `createFront()`. */
+export interface CreateFrontOptions extends Partial<ClientOptions> {
+  /**
+   * Automatically open the WebSocket and load `/api/app` (retrying `/api/app` on reconnect).
+   * Defaults to `true`. Pass `false` only when deferring connection via `front.low.connect()`.
+   */
+  readonly autoConnect?: boolean | undefined;
+  /** Closes the created `Front` automatically when aborted. */
+  readonly signal?: AbortSignalLike | undefined;
+  /** Compile-time guard: `createFront()` is synchronous; use `await connect()` to wait for initial sync. */
+  readonly waitForSync?: never;
+}
+
+/** Alias for `CreateFrontOptions` aligned with the v0.13 connection options contract. */
+export type FrontConnectionOptions = CreateFrontOptions;
 
 /** What a screen shows as the state (discrete values only; the time is in `clock`). */
 export interface FrontStatus {
@@ -144,6 +177,8 @@ export interface FrontControls {
   run_until: Control;
   /** `fastest`: whether the speed `'max'` is accepted besides the numbers from `min` to `max`. */
   speed: Control & { min: number; max: number; fastest: boolean };
+  /** Whether the launcher currently accepts variable writes (`state.allowed.write` with connection and run). */
+  write: Control;
   /**
    * `saveConfig()`, from the GUI server's `allowed.save` (`save-disabled`: started with `--no-save`). `caution`
    * `command-changes-allowed`: the server also saves edits that change the commands that run, and new files; show it
@@ -442,141 +477,247 @@ export interface FrontTime {
 export interface VariableView {
   /** The variable's metadata from the ECU (`type`, `role`, `writable`, `builtin`, `description`, `enum`, ...), or null if not yet discovered. */
   readonly info: VariableInfo | null;
-  value: VariableValue;
+  readonly value: VariableValue;
+  /**
+   * Coalesced display value (`pending -> sending -> queued -> value`, resolving known enum names to
+   * numeric values; falls back to confirmed `value` when unresolved so strings never leak).
+   */
+  readonly display_value: VariableValue;
+  /** Raw unsent value currently waiting in the single-slot pending buffer, or `null`. */
+  readonly pending_value: WriteValue | null;
   /** The value as text (an enum shows its item's name). Empty while there is no value. */
-  text: string;
-  unit: string;
-  min: number | null;
-  max: number | null;
-  step: number | null;
-  /** Virtual time of the step that read the value (ms). */
-  sim_ms: number | null;
+  readonly text: string;
+  readonly unit: string;
+  readonly min: number | null;
+  readonly max: number | null;
+  readonly step: number | null;
+  /** Virtual time (ms) of the ECU step that produced `value`, or `null` before first sample. */
+  readonly sample_ms: number | null;
+  /** Exact nanosecond timestamp (`Snapshot.time_ns`) of the ECU sample, or `null`. */
+  readonly sample_ns: bigint | null;
+  /** Monotonic sample sequence (`Snapshot.sequence`) of the ECU sample, or `null`. */
+  readonly sample_seq: bigint | null;
+  /** Whether the variable's owning ECU is currently connected to the Control Server (`null` if peer not in run). */
+  readonly peer_connected: boolean | null;
   /** The value may be out of date. */
-  stale: boolean;
+  readonly stale: boolean;
   /** One English sentence when the value is not a live one (waiting, paused, stale, ended, ...); null while live. */
-  note: string | null;
+  readonly note: string | null;
   /**
    * Whether the ECU uses the variable now (information only: `can_write`, `why`, `note` and `condition` do not look at
    * it). `active` from a server that does not say; `unknown` while the ECU has not said or the variable is not in the run.
    */
-  availability: 'unknown' | 'active' | 'inactive';
+  readonly availability: 'unknown' | 'active' | 'inactive';
   /** Whether it can be written: the variable's own conditions and what the launcher accepts (`state.allowed.write`). */
-  can_write: boolean;
+  readonly can_write: boolean;
   /** Why the variable cannot be written (null if it can). */
-  why: Reason | null;
+  readonly why: Reason | null;
   /** A write is on its way. */
-  writing: boolean;
+  readonly writing: boolean;
   /** Why the last write of this page did not go through (null if none). */
-  problem: Reason | null;
-  condition: ValueCondition;
-  block: WriteBlock | null;
-  write_status: WriteStatus;
+  readonly problem: Reason | null;
+  readonly condition: ValueCondition;
+  readonly block: WriteBlock | null;
+  /** Lossless per-variable write lifecycle phase. */
+  readonly write_phase: WriteOutcomePhase;
+  readonly write_status: WriteStatus;
 }
 
-/** Options of `variable.enqueue(value, options)` and `variable.write(value, options)`. */
+/** Options for `variable.subscribe()` and `front.variables()`. */
+export interface VariableSubscribeOptions extends SubscribeOptions {
+  /** Requested server watch interval in ms (`20..60_000`). */
+  readonly periodMs?: number | undefined;
+}
+
+/** Options for `variable.writeLatest(value, options)` (fire-and-coalesce for sliders/knobs). */
+export interface VariableWriteLatestOptions {
+  /** Pins the write to a specific `(instance, run_id)` captured at gesture start (`pointerdown`). */
+  readonly target?: RunTarget | undefined;
+  readonly atMs?: number | undefined;
+  readonly late?: 'reject' | 'apply' | undefined;
+  readonly signal?: AbortSignalLike | undefined;
+  readonly instance?: never;
+  readonly run_id?: never;
+}
+
+/** Options of `variable.enqueue(value, options)` and `front.enqueueVariables()`. */
 export interface FrontWriteOptions {
   /** Pins the write to a specific `{ instance, run_id }` run target; rejects with `session-changed`/`refused` if the active run differs. */
-  target?: RunTarget;
+  readonly target?: RunTarget | undefined;
   /** Virtual time at which to apply the write (ms). Omitted: the next step of the ECU. */
-  atMs?: number;
+  readonly atMs?: number | undefined;
   /** If `atMs` cannot be met: `'reject'` (default; not applied) or `'apply'` (applied in the next step). */
-  late?: 'reject' | 'apply';
+  readonly late?: 'reject' | 'apply' | undefined;
   /** Real-time timeout budget (ms; default `WRITE_TIMEOUT_MS`). Must be a finite number greater than 0. */
-  timeoutMs?: number;
-  /**
-   * When `true`, allows `write()` / `writeVariables()` to wait while the run is stationary paused
-   * (still bounded by real-time `timeoutMs` and immediate WS-disconnect `'unknown'`). Default `false`.
-   */
-  allowPausedWait?: boolean;
+  readonly timeoutMs?: number | undefined;
   /** Forwarded to `fetch(..., { keepalive })` so a release write sent on `pagehide` can outlive the page. */
-  keepalive?: boolean;
+  readonly keepalive?: boolean | undefined;
   /** Aborts the write or wait (`ActionError('aborted', ...)`). */
-  signal?: AbortSignal;
+  readonly signal?: AbortSignalLike | undefined;
   /** Compile-time guard rejecting bare `RunTarget` fields on write options. */
   readonly instance?: never;
   readonly run_id?: never;
 }
 
-/** Options of waiting for a queued high-level write (`queued.applied(options)`). */
-export interface FrontWriteAppliedOptions extends WriteWaitOptions {
-  /** Real-time timeout budget (ms; default `WRITE_TIMEOUT_MS`). Must be a finite number greater than 0. */
-  timeoutMs?: number;
+/** Options for `variable.write()` and `front.writeVariables()`. */
+export interface FrontWriteAppliedOptions extends FrontWriteOptions {
   /**
-   * When `true`, allows `applied()` to wait while the run is stationary paused instead of immediately
-   * rejecting with `ActionError('run-paused', ..., 'refused')` (still bounded by real-time `timeoutMs` and WS disconnect).
+   * When `true`, allows `write()` / `writeVariables()` to wait while the run is stationary paused
+   * (still bounded by real-time `timeoutMs` and immediate WS-disconnect `'unknown'`). Default `false`.
    */
-  allowPausedWait?: boolean;
-  /** Aborts the wait (`ActionError('aborted', ..., 'unknown', [], undefined, lastKnownOperation)`). */
-  signal?: AbortSignal;
+  readonly allowPausedWait?: boolean | undefined;
+}
+
+/**
+ * Structural contract matching standard DOM `HTMLInputElement` (`<input type="range">`)
+ * without requiring `lib.dom.d.ts` in headless Node TypeScript configurations.
+ */
+export interface RangeInputLike {
+  value: string;
+  readonly valueAsNumber: number;
+  min: string;
+  max: string;
+  step: string;
+  disabled: boolean;
+  addEventListener(
+    type: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    listener: (event: any) => void,
+    options?:
+      boolean | { readonly capture?: boolean; readonly once?: boolean; readonly passive?: boolean },
+  ): void;
+  removeEventListener(
+    type: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    listener: (event: any) => void,
+    options?: boolean | { readonly capture?: boolean },
+  ): void;
+  readonly ownerDocument?:
+    | {
+        readonly defaultView?:
+          | {
+              addEventListener?(
+                type: string,
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                listener: (event: any) => void,
+                options?:
+                  | boolean
+                  | {
+                      readonly capture?: boolean;
+                      readonly once?: boolean;
+                      readonly passive?: boolean;
+                    },
+              ): void;
+              removeEventListener?(
+                type: string,
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                listener: (event: any) => void,
+                options?: boolean | { readonly capture?: boolean },
+              ): void;
+            }
+          | null
+          | undefined;
+      }
+    | null
+    | undefined;
+  setPointerCapture?: ((pointerId: number) => void) | undefined;
+}
+
+/** Options for `variable.bindRange(input, options)` (bidirectional range-slider binding with automatic Run-pinning). */
+export interface BindRangeOptions {
+  /** Automatically unbinds all DOM and variable listeners when aborted. */
+  readonly signal?: AbortSignalLike | undefined;
+  /** Requested server watch interval in ms (`20..60_000`). */
+  readonly periodMs?: number | undefined;
+  /**
+   * When to commit writes: `'input'` (default, continuous single-slot coalescing via `writeLatest()`)
+   * or `'change'` (commit once when the drag/key gesture commits).
+   */
+  readonly commitOn?: 'input' | 'change' | undefined;
+  /** Optional callback invoked with the live numeric slider value during a valid active-run gesture. */
+  readonly onInput?: ((value: number) => void) | undefined;
 }
 
 /** Confirmed application of a variable write (`queued.applied()` / `variable.write()`). */
 export interface WriteResult {
-  readonly session: string;
+  readonly run_id: string;
   readonly seq: number;
   readonly peer: string;
   readonly name: string;
-  readonly value: number | boolean | string;
-  readonly appliedAtMs: number | null;
+  readonly value: WriteValue;
+  readonly applied_at_ms: number | null;
   readonly late: boolean;
 }
 
 /** Handle returned once the server accepted a variable write and the ECU queued it (`variable.enqueue()`). */
 export interface QueuedWrite {
-  readonly session: string;
+  readonly run_id: string;
   readonly seq: number;
   readonly peer: string;
   readonly name: string;
-  readonly value: number | boolean | string;
+  readonly value: WriteValue;
   /** Resolves with `WriteResult` once the ECU applies the write in a step; rejects with `ActionError` otherwise. */
-  applied(options?: FrontWriteAppliedOptions): Promise<WriteResult>;
+  applied(options?: WriteAppliedWaitOptions): Promise<WriteResult>;
 }
 
 /**
- * Multi-variable write payload accepted by `front.enqueueVariables()` and `front.writeVariables()`:
- * peer-grouped (`{ [peer]: { [variable]: value } }`, e.g. `{ [peer]: busGateWritesForMode('CAN1', 'rx-cut') }`),
- * flat `"Peer.variable"` keys (`{ 'Engine.e.throttle': 50, 'Brake.b.pedal': 0 }`), or a mix of both.
+ * Flat `"Peer.variable"` dictionary for a single-request multi-variable write batch (`{ 'Engine.engine.throttle': 50 }`);
+ * tracked under one operation `seq` with per-peer/per-item application settlement (not atomic across ECUs/items).
  */
-export type FrontVariableWrites = Readonly<
-  Record<string, WriteValue | Readonly<Record<string, WriteValue>>>
->;
+export type FlatVariableWrites = Readonly<Record<string, WriteValue>>;
 
 /** Handle returned once the server accepted a multi-variable write batch and the target ECUs queued it (`front.enqueueVariables()`). */
 export interface FrontQueuedOperation {
-  readonly session: string;
+  readonly run_id: string;
   readonly seq: number;
   /** Resolves with `OperationView` once all target ECUs apply the batch; rejects with `ActionError` otherwise. */
-  applied(options?: FrontWriteAppliedOptions): Promise<OperationView>;
+  applied(options?: WriteAppliedWaitOptions): Promise<OperationView>;
+}
+
+/** Mapping of arbitrary logical keys to `"Peer.variable"` strings or `VariableRef` objects. */
+export type VariableRefMap = Readonly<Record<string, string | VariableRef>>;
+
+/** Aligned multi-variable snapshot emitted by `front.variables(refs)`. */
+export interface VariableGroupSnapshot<M extends VariableRefMap = VariableRefMap> {
+  readonly run: RunState;
+  readonly run_id: string | null;
+  readonly sim_ms: number | null;
+  readonly paused: boolean;
+  readonly values: { readonly [K in keyof M]: VariableValue };
+  readonly views: { readonly [K in keyof M]: VariableView };
 }
 
 /**
  * A variable. Values arrive while someone subscribes (the first subscription asks the server for them, the last
- * unsubscribe stops it: there is no close()). `enqueue` and `write` need no subscription.
+ * unsubscribe stops it: there is no close()). `writeLatest`, `enqueue` and `write` need no subscription.
  */
 export interface FrontVariable extends Readable<VariableView> {
   /**
-   * Subscribes to changes of this variable's view. Optionally requests a polling interval (`periodMs`, finite
-   * `20..60_000` ms; default: the client's `watchPeriodMs`, or `WATCH_PERIOD_MS` = 100) while this subscription is
-   * active; the shortest active interval across all subscribers wins, and the slower interval is restored when faster
-   * subscribers unsubscribe. Note: latest-value polling at 20 ms does not guarantee capturing pulses shorter than 20 ms.
+   * Subscribes to changes of this variable's view. Supports `periodMs`, `signal`, and `immediate`.
    */
-  subscribe(
+  readonly subscribe: (
     listener: (value: VariableView) => void,
-    options?: {
-      /** Requested polling interval (ms; finite `20..60_000`, rounded to `WATCH_PERIODS_MS`). */
-      periodMs?: number;
-    },
-  ): () => void;
+    options?: VariableSubscribeOptions,
+  ) => () => void;
+  /**
+   * Single-slot coalescing write for continuous UI controls (sliders/knobs) during normal operation.
+   * Rejects immediately on all keys without buffering or post-step resending while a compound step is active.
+   */
+  writeLatest(value: WriteValue, options?: VariableWriteLatestOptions): void;
   /**
    * Sends the write and resolves once the server accepted it and the ECU queued it (stages 1+2).
    * Rejects immediately with an `ActionError` if refused or already terminally failed (`invalid`, `busy`, `late`, ...).
    */
-  enqueue(value: number | boolean | string, options?: FrontWriteOptions): Promise<QueuedWrite>;
+  enqueue(value: WriteValue, options?: FrontWriteOptions): Promise<QueuedWrite>;
   /**
    * Resolves with `WriteResult` when the value has been applied in an ECU step (`enqueue(v, opts).then(q => q.applied(...))`).
    * Rejects with an `ActionError` (`no-answer` is `unknown`: it is not sent again).
    */
-  write(value: number | boolean | string, options?: FrontWriteOptions): Promise<WriteResult>;
+  write(value: WriteValue, options?: FrontWriteAppliedOptions): Promise<WriteResult>;
+  /**
+   * Binds a `<input type="range">` element to this variable with 3-state DOM gesture Run-pinning.
+   */
+  bindRange(input: RangeInputLike, options?: BindRangeOptions): () => void;
 }
 
 /** The front door: `connect()` returns it. */
@@ -746,18 +887,28 @@ export interface Front {
   /** A variable by `"Peer.variable"` (cut at the first dot) or `{peer, name}` (for a peer whose name has a dot). */
   variable(ref: string | VariableRef): FrontVariable;
   /**
-   * Sends one atomic multi-variable `POST api/write` batch (`{ [peer]: { [name]: value } }` or `{ 'Peer.name': value }`)
+   * Returns a lazy ref-counted `Readable` live display group delivering the latest value per key as one batch.
+   */
+  variables<const M extends VariableRefMap>(
+    refs: M,
+    options?: Pick<VariableSubscribeOptions, 'periodMs'>,
+  ): Readable<VariableGroupSnapshot<M>>;
+  /**
+   * Sends one single-request multi-variable `POST api/write` batch (`{ 'Peer.name': value }`)
    * and resolves once accepted and queued by the target ECUs. Rejects with `ActionError` and does not write to `status.problem`.
    */
   enqueueVariables(
-    writes: FrontVariableWrites,
+    writes: FlatVariableWrites,
     options?: FrontWriteOptions,
   ): Promise<FrontQueuedOperation>;
   /**
-   * Sends one atomic multi-variable `POST api/write` batch and resolves with `OperationView` once applied in an ECU step.
+   * Sends one single-request multi-variable `POST api/write` batch and resolves with `OperationView` once applied in an ECU step.
    * Rejects with `ActionError` and does not write to `status.problem`.
    */
-  writeVariables(writes: FrontVariableWrites, options?: FrontWriteOptions): Promise<OperationView>;
+  writeVariables(
+    writes: FlatVariableWrites,
+    options?: FrontWriteAppliedOptions,
+  ): Promise<OperationView>;
   /** Disconnects and fails what is waiting. A connection that `connect()` shares is made again by the next `connect()`. */
   close(): void;
 }

@@ -848,7 +848,7 @@ export class BusGates {
       sending: { token, mode: targetMode },
       queued: existing?.queued ?? [],
       shownToken: token,
-      status: { kind: 'sending' },
+      status: { kind: 'sending', value: targetMode },
     }));
     if (!this.alive || gen !== this.boundaryGen) return;
 
@@ -898,7 +898,7 @@ export class BusGates {
     try {
       const operation = await queuedOp.applied();
       const peerResult = Object.hasOwn(operation.peers, peer) ? operation.peers[peer] : undefined;
-      finalStatus = { kind: 'applied', atMs: peerResult?.appliedAtMs ?? null };
+      finalStatus = { kind: 'applied', at_ms: peerResult?.applied_at_ms ?? null };
     } catch (error: unknown) {
       finalStatus = writeStatusFromError(error);
     }
@@ -989,7 +989,7 @@ export class BusGates {
     const session = this.client.session.session.get();
     const live = this.isLiveNow(status, varsState.status, session);
     const instance = this.client.session.currentTarget()?.instance ?? '';
-    const sessionId = varsState.session ?? session?.id ?? '';
+    const sessionId = varsState.run_id ?? session?.id ?? '';
     const activeBucket =
       OFFLINE_LINKS.has(status.link) ||
       RUN_STOP_STATES.has(status.run) ||

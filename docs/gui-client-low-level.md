@@ -51,7 +51,7 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 | --- | --- |
 | Function | `connect(serverUrlOrOptions?, options?)`, `createFront(options?)`, `watch(source, fn)`, `until(source, test, options?)` |
 | Class | `ActionError` (`code`, `message`, `outcome`, `findings`) |
-| Type | `ConnectOptions` (`ClientOptions` + `waitForSync`), `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `timelineUrl`, `timelines`, `runtime`, `outside`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `enqueueVariables()`, `writeVariables()`, `decodeCanBatch()`, `exportCan()`, `canMonitor()`, `startCanMonitor()`, `stopCanMonitor()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus` (includes `run_id`), `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FrontVariableWrites`, `FrontQueuedOperation`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
+| Type | `ConnectOptions` (`ClientOptions` + `waitForSync`), `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `timelineUrl`, `timelines`, `runtime`, `outside`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `variables()`, `enqueueVariables()`, `writeVariables()`, `decodeCanBatch()`, `exportCan()`, `canMonitor()`, `startCanMonitor()`, `stopCanMonitor()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus` (includes `run_id`), `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FlatVariableWrites`, `FrontQueuedOperation`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
 
 ### Token
 
@@ -294,7 +294,7 @@ try {
   // Two-stage write: enqueue() confirms ECU queue arrival, applied() waits for the ECU step.
   const queued = await client.variables.enqueue({ Engine: { 'engine.throttle': 50 } });
   const operation = await queued.applied();
-  console.log(operation.peers['Engine'].appliedAtMs);
+  console.log(operation.peers['Engine'].applied_at_ms);
 } catch (error) {
   if (error instanceof WriteError) console.log(error.kind, error.code, error.message);
 }

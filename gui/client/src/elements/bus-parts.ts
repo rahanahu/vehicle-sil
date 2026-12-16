@@ -17,8 +17,10 @@ import type {
   BusGateNetwork,
   BusGateTargetMode,
   Front,
+  FrontQueuedOperation,
   FrontStatus,
   Link,
+  OperationView,
   QueuedOperation,
   Reason,
   RunState,
@@ -280,7 +282,7 @@ export class VsilBusGatesElement extends Part {
     let currentRows: BusGateNetwork[] = [];
 
     let lastInstance: string | null = currentInstance();
-    let lastSession: string | null = varsApi?.state.get().session ?? null;
+    let lastSession: string | null = varsApi?.state.get().run_id ?? null;
     let lastRun: RunState = client.status.get().run;
     let lastSessionStopped = isSessionStopped(sessionReadable?.get() ?? null);
     let lastLink: Link = client.status.get().link;
@@ -424,12 +426,22 @@ export class VsilBusGatesElement extends Part {
 
       const eventName = `ecu.bus.${net.network}`;
       void (async () => {
-        let queued: QueuedOperation;
+        let queued: FrontQueuedOperation | QueuedOperation;
+        let awaitApplied: () => Promise<OperationView>;
         try {
-          queued =
-            typeof client.enqueueVariables === 'function'
-              ? await client.enqueueVariables({ [net.peer]: writes })
-              : await varsApi.enqueue({ [net.peer]: writes });
+          if (typeof client.enqueueVariables === 'function' && !net.peer.includes('.')) {
+            const flat: Record<string, boolean> = {};
+            for (const [varName, val] of Object.entries(writes)) {
+              flat[`${net.peer}.${varName}`] = val;
+            }
+            const frontQueued = await client.enqueueVariables(flat);
+            queued = frontQueued;
+            awaitApplied = () => frontQueued.applied({ allowPausedWait: true });
+          } else {
+            const lowQueued = await varsApi.enqueue({ [net.peer]: writes });
+            queued = lowQueued;
+            awaitApplied = () => lowQueued.applied();
+          }
         } catch (error: unknown) {
           if (rowDom.sending?.token === token) rowDom.sending = null;
           if (!alive()) return;
@@ -462,7 +474,7 @@ export class VsilBusGatesElement extends Part {
         }
 
         const queuedDetail: WriteQueuedInfo = {
-          session: queued.session,
+          run_id: queued.run_id,
           seq: queued.seq,
           peer: net.peer,
           name: eventName,
@@ -472,7 +484,7 @@ export class VsilBusGatesElement extends Part {
         if (!alive()) return;
 
         try {
-          const operation = await queued.applied({ allowPausedWait: true });
+          const operation = await awaitApplied();
           if (!alive()) return;
           if (gen === boundaryGen) {
             removeQueued(rowDom, token);
@@ -488,12 +500,12 @@ export class VsilBusGatesElement extends Part {
             : undefined;
           const okDetail: WriteOutcome = {
             ok: true,
-            session: operation.session,
+            run_id: operation.run_id,
             seq: operation.seq,
             peer: net.peer,
             name: eventName,
             value: targetMode,
-            appliedAtMs: peerResult?.appliedAtMs ?? null,
+            applied_at_ms: peerResult?.applied_at_ms ?? null,
             late: peerResult?.late ?? false,
           };
           this.#emitWriteEvent('vsil-write-result', okDetail, alive);
@@ -632,13 +644,13 @@ export class VsilBusGatesElement extends Part {
     const render = (): void => {
       if (!alive()) return;
       const varsState: VariablesState = varsApi?.state.get() ?? {
-        session: null,
+        run_id: null,
         status: 'off',
         reason: null,
         peers: [],
         availability: new Map(),
-        peersOmitted: 0,
-        variablesOmitted: 0,
+        peers_omitted: 0,
+        variables_omitted: 0,
       };
       const s = client.status.get();
       const sessionView = sessionReadable?.get() ?? null;
@@ -646,7 +658,7 @@ export class VsilBusGatesElement extends Part {
       const instance = currentInstance();
       const sessionStopped = isSessionStopped(sessionView);
       const instanceChanged = instance !== lastInstance;
-      const sessionChanged = varsState.session !== lastSession;
+      const sessionChanged = varsState.run_id !== lastSession;
       const runBoundary =
         s.run !== lastRun && (RUN_STOP_STATES.has(s.run) || RUN_STOP_STATES.has(lastRun));
       const sessionBoundary = sessionStopped !== lastSessionStopped;
@@ -665,7 +677,7 @@ export class VsilBusGatesElement extends Part {
         resetPendingAndDisplayed();
       }
       lastInstance = instance;
-      lastSession = varsState.session;
+      lastSession = varsState.run_id;
       lastRun = s.run;
       lastSessionStopped = sessionStopped;
       lastLink = s.link;

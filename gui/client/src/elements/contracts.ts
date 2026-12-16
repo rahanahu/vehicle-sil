@@ -49,7 +49,7 @@ export interface VsilPartProps {
 
 /** Detail of the `vsil-write-queued` event: the write reached the ECU queue (`seq` assigned). */
 export interface WriteQueuedInfo {
-  readonly session: string;
+  readonly run_id: string;
   readonly seq: number;
   readonly peer: string;
   readonly name: string;

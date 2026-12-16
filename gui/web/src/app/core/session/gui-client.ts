@@ -100,6 +100,7 @@ export const GUI_FRONT = new InjectionToken<Front>('GUI_FRONT', {
     const front = createFront({
       baseUrl: inject(DOCUMENT).baseURI,
       token: () => auth.token(),
+      autoConnect: false,
       http: httpClientTransport(inject(HttpClient)),
       socket: inject(SOCKET_FACTORY),
       answerTimeoutMs: inject(ANSWER_TIMEOUT),

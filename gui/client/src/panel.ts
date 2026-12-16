@@ -1,72 +1,72 @@
-import type { GuiClient } from './client';
 import type {
+  BindRangeOptions,
   Front,
   FrontVariable,
+  FrontWriteAppliedOptions,
   FrontWriteOptions,
+  QueuedWrite,
+  RangeInputLike,
   Reason,
-  VariableScalar,
+  VariableSubscribeOptions,
   VariableView,
+  VariableWriteLatestOptions,
   WriteResult,
 } from './front-types';
-import { errorMessage } from './http';
 import type { Readable } from './values';
+import type { WriteOutcomePhase, WriteValue } from './variable-state';
 import type { VariableInfo, VariableRef, VariableValue } from './variables';
 
 /** Properties assigned by `PanelHost` to a custom dashboard panel element before insertion into the DOM. */
 export interface DashboardPanelProps<
   Options extends Record<string, unknown> = Record<string, unknown>,
 > {
-  client: GuiClient;
-  front: Front;
-  options: Options;
-  variables: VariableRef[];
+  readonly front: Front;
+  readonly options: Options;
+  readonly variables: readonly VariableRef[];
 }
 
-/** One declared choice of an enum variable exposed on `PanelVariableHandle.items`. */
+/** One declared choice of an enum variable exposed on `PanelVariableSnapshot.items`. */
 export interface PanelEnumItem {
   readonly name: string;
   readonly value: number;
 }
 
-/** Immutable snapshot of one variable bound to a custom dashboard panel. */
+/** Immutable snapshot of one variable bound to a custom dashboard panel (`snake_case` data fields). */
 export interface PanelVariableSnapshot {
   readonly ref: VariableRef;
   readonly view: VariableView;
   readonly info: VariableInfo | null;
   readonly value: VariableValue;
+  readonly display_value: VariableValue;
   readonly text: string;
   readonly unit: string;
-  /** Declared enum label for the current value, or `null` when not an enum or unmatched. */
-  readonly enumLabel: string | null;
-  /** Declared enum choices for enum variables (empty array otherwise). */
+  /** Declared enum label for confirmed `value`, or `null` when not an enum or unmatched. */
+  readonly enum_label: string | null;
+  /** Declared enum label for coalesced `display_value` (including in-flight/queued enum writes), or `null`. */
+  readonly display_enum_label: string | null;
   readonly items: readonly PanelEnumItem[];
-  /** Most recent write failure (`Reason`), or `null` when no write problem is active. */
-  readonly lastWriteProblem: Reason | null;
-  readonly canWrite: boolean;
+  readonly can_write: boolean;
   readonly why: Reason | null;
   readonly writing: boolean;
+  readonly write_phase: WriteOutcomePhase;
+  readonly problem: Reason | null;
 }
 
-/** Ergonomic variable handle for custom panels: enum labels/items, write problem tracking, and Promise `write()`. */
+/**
+ * Ergonomic variable handle for custom dashboard panels: enum labels/items,
+ * single-coordinator `writeLatest` / `enqueue` / `write` / `bindRange`, and automatic panel unmount cleanup.
+ */
 export interface PanelVariableHandle extends Readable<PanelVariableSnapshot> {
   readonly ref: VariableRef;
   readonly variable: FrontVariable;
-  readonly info: VariableInfo | null;
-  readonly value: VariableValue;
-  readonly text: string;
-  readonly unit: string;
-  readonly enumLabel: string | null;
-  readonly items: readonly PanelEnumItem[];
-  readonly lastWriteProblem: Reason | null;
-  readonly canWrite: boolean;
-  readonly why: Reason | null;
-  readonly writing: boolean;
-  subscribe(
+  readonly subscribe: (
     listener: (snapshot: PanelVariableSnapshot) => void,
-    options?: { periodMs?: number },
-  ): () => void;
-  write(value: VariableScalar, options?: FrontWriteOptions): Promise<WriteResult>;
-  clearWriteProblem(): void;
+    options?: VariableSubscribeOptions,
+  ) => () => void;
+  writeLatest(value: WriteValue, options?: VariableWriteLatestOptions): void;
+  enqueue(value: WriteValue, options?: FrontWriteOptions): Promise<QueuedWrite>;
+  write(value: WriteValue, options?: FrontWriteAppliedOptions): Promise<WriteResult>;
+  bindRange(input: RangeInputLike, options?: BindRangeOptions): () => void;
 }
 
 /** Cleanup callback registered by a mounted custom panel. */
@@ -74,8 +74,8 @@ export type PanelCleanup = () => void;
 
 /** Optional lifecycle hooks returned by a custom panel mount function. */
 export interface PanelMounted<Options extends Record<string, unknown> = Record<string, unknown>> {
-  update?: (context: PanelContext<Options>) => void;
-  dispose?: () => void;
+  readonly update?: ((context: PanelContext<Options>) => void) | undefined;
+  readonly dispose?: (() => void) | undefined;
 }
 
 /** Return value of a custom panel mount function. */
@@ -106,8 +106,8 @@ export type PanelMountFn<Options extends Record<string, unknown> = Record<string
 export interface PanelDefinition<
   Options extends Record<string, unknown> = Record<string, unknown>,
 > {
-  mount: PanelMountFn<Options>;
-  styles?: string;
+  readonly mount: PanelMountFn<Options>;
+  readonly styles?: string | undefined;
 }
 
 /** Class-style custom element constructor accepted by `definePanel()`. */
@@ -129,8 +129,8 @@ export interface PanelMountHandle<
 
 /** Optional environment overrides for `definePanel()` (primarily for tests or isolated realms). */
 export interface DefinePanelOptions {
-  customElements?: Pick<CustomElementRegistry, 'define' | 'get'>;
-  HTMLElement?: typeof HTMLElement;
+  readonly customElements?: Pick<CustomElementRegistry, 'define' | 'get'> | undefined;
+  readonly HTMLElement?: typeof HTMLElement | undefined;
 }
 
 /** Result returned by `definePanel()`. */
@@ -212,38 +212,10 @@ function normalizeRef(ref: VariableRef | string): VariableRef {
   return { peer: ref.slice(0, dot), name: ref.slice(dot + 1) };
 }
 
-function reasonFromError(error: unknown): Reason {
-  if (typeof error === 'object' && error !== null) {
-    const candidate = error as { code?: unknown; message?: unknown; reason?: unknown };
-    if (
-      typeof candidate.reason === 'object' &&
-      candidate.reason !== null &&
-      typeof (candidate.reason as { code?: unknown }).code === 'string' &&
-      typeof (candidate.reason as { message?: unknown }).message === 'string'
-    ) {
-      const r = candidate.reason as { code: string; message: string };
-      return { code: r.code, message: r.message };
-    }
-    if (typeof candidate.code === 'string' && typeof candidate.message === 'string') {
-      return { code: candidate.code, message: candidate.message };
-    }
-    const kind = (candidate as { kind?: unknown }).kind;
-    if (typeof kind === 'string' && typeof candidate.message === 'string') {
-      return { code: kind, message: candidate.message };
-    }
-  }
-  return { code: 'write-failed', message: errorMessage(error) };
-}
-
-function sameReason(a: Reason | null, b: Reason | null): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.code === b.code && a.message === b.message;
-}
-
 /**
- * Wraps a `FrontVariable` in a `PanelVariableHandle` with `enumLabel`, `items`, `lastWriteProblem`, and a
- * Promise-returning `write()` helper.
+ * Wraps a `FrontVariable` in a `PanelVariableHandle` aligned with `subpaths/panel.d.ts`:
+ * `snake_case` snapshot (`display_value`, `display_enum_label`, `write_phase`), `writeLatest`,
+ * `enqueue`, `write`, `bindRange`, and automatic cleanup on panel unmount.
  */
 export function createPanelVariableHandle(
   front: Front,
@@ -253,12 +225,10 @@ export function createPanelVariableHandle(
   const normalized = normalizeRef(ref);
   const variable = front.variable(normalized);
 
-  // `undefined`: follow `view.problem`; `null`: explicitly cleared; `Reason`: recorded by handle.write().
-  let localWriteProblem: Reason | null | undefined = undefined;
-  let lastSeenViewProblem: Reason | null = variable.get().problem;
   let cachedEnumSource: readonly { name: string; value: number }[] | null | undefined = undefined;
   let cachedItems: readonly PanelEnumItem[] = [];
-  const localListeners = new Set<() => void>();
+  let cachedView: VariableView | undefined = undefined;
+  let cachedSnapshot: PanelVariableSnapshot | undefined = undefined;
 
   const itemsFor = (view: VariableView): readonly PanelEnumItem[] => {
     const raw = view.info?.enum ?? null;
@@ -268,92 +238,59 @@ export function createPanelVariableHandle(
     return cachedItems;
   };
 
-  const resolveProblem = (view: VariableView): Reason | null => {
-    if (!sameReason(view.problem, lastSeenViewProblem)) {
-      lastSeenViewProblem = view.problem;
-      localWriteProblem = undefined;
-    }
-    if (localWriteProblem !== undefined) return localWriteProblem;
-    return view.problem;
-  };
-
   const buildSnapshot = (view: VariableView): PanelVariableSnapshot => {
+    if (cachedSnapshot !== undefined && Object.is(view, cachedView)) {
+      return cachedSnapshot;
+    }
     const items = itemsFor(view);
-    const enumLabel =
+    const enum_label =
       typeof view.value === 'number'
         ? (items.find((item) => item.value === view.value)?.name ?? null)
         : null;
-    return {
+    const display_enum_label =
+      typeof view.display_value === 'number'
+        ? (items.find((item) => item.value === view.display_value)?.name ?? null)
+        : null;
+    cachedView = view;
+    cachedSnapshot = {
       ref: normalized,
       view,
       info: view.info,
       value: view.value,
+      display_value: view.display_value,
       text: view.text,
       unit: view.unit,
-      enumLabel,
+      enum_label,
+      display_enum_label,
       items,
-      lastWriteProblem: resolveProblem(view),
-      canWrite: view.can_write,
+      can_write: view.can_write,
       why: view.why,
       writing: view.writing,
+      write_phase: view.write_phase,
+      problem: view.problem,
     };
-  };
-
-  const emitLocal = (): void => {
-    for (const listener of [...localListeners]) listener();
+    return cachedSnapshot;
   };
 
   const get = (): PanelVariableSnapshot => buildSnapshot(variable.get());
 
   const subscribe = (
     listener: (snapshot: PanelVariableSnapshot) => void,
-    options?: { periodMs?: number },
+    options?: VariableSubscribeOptions,
   ): (() => void) => {
-    let active = true;
-    const notify = (view: VariableView): void => {
-      if (!active) return;
-      listener(buildSnapshot(view));
-    };
-    const onLocal = (): void => notify(variable.get());
-    localListeners.add(onLocal);
-    const unsubVar = variable.subscribe((view) => notify(view), options);
-    const unsub = (): void => {
-      if (!active) return;
-      active = false;
-      localListeners.delete(onLocal);
-      unsubVar();
-    };
-    registerCleanup?.(unsub);
+    const unsub = variable.subscribe((view) => listener(buildSnapshot(view)), options);
+    if (!options?.signal?.aborted) {
+      registerCleanup?.(unsub);
+    }
     return unsub;
   };
 
-  const write = async (
-    value: VariableScalar,
-    options?: FrontWriteOptions,
-  ): Promise<WriteResult> => {
-    try {
-      const result = await variable.write(value, options);
-      const prev = get().lastWriteProblem;
-      const currentViewProblem = variable.get().problem;
-      lastSeenViewProblem = currentViewProblem;
-      localWriteProblem = currentViewProblem === null ? undefined : null;
-      if (prev !== null) emitLocal();
-      return result;
-    } catch (error) {
-      const reason = reasonFromError(error);
-      const prev = get().lastWriteProblem;
-      localWriteProblem = reason;
-      lastSeenViewProblem = variable.get().problem;
-      if (!sameReason(prev, reason)) emitLocal();
-      throw error;
+  const bindRange = (input: RangeInputLike, options?: BindRangeOptions): (() => void) => {
+    const unbind = variable.bindRange(input, options);
+    if (!options?.signal?.aborted) {
+      registerCleanup?.(unbind);
     }
-  };
-
-  const clearWriteProblem = (): void => {
-    const prev = get().lastWriteProblem;
-    localWriteProblem = null;
-    lastSeenViewProblem = variable.get().problem;
-    if (prev !== null) emitLocal();
+    return unbind;
   };
 
   return {
@@ -361,38 +298,12 @@ export function createPanelVariableHandle(
     variable,
     get,
     subscribe,
-    write,
-    clearWriteProblem,
-    get info() {
-      return get().info;
-    },
-    get value() {
-      return get().value;
-    },
-    get text() {
-      return get().text;
-    },
-    get unit() {
-      return get().unit;
-    },
-    get enumLabel() {
-      return get().enumLabel;
-    },
-    get items() {
-      return get().items;
-    },
-    get lastWriteProblem() {
-      return get().lastWriteProblem;
-    },
-    get canWrite() {
-      return get().canWrite;
-    },
-    get why() {
-      return get().why;
-    },
-    get writing() {
-      return get().writing;
-    },
+    writeLatest: (value: WriteValue, options?: VariableWriteLatestOptions) =>
+      variable.writeLatest(value, options),
+    enqueue: (value: WriteValue, options?: FrontWriteOptions) => variable.enqueue(value, options),
+    write: (value: WriteValue, options?: FrontWriteAppliedOptions) =>
+      variable.write(value, options),
+    bindRange,
   };
 }
 
@@ -403,7 +314,6 @@ function readHostProps<Options extends Record<string, unknown>>(
   const source = host as HTMLElement & Partial<DashboardPanelProps<Options>>;
   const rawVars = override?.variables ?? source.variables ?? [];
   return {
-    client: (override?.client ?? source.client) as GuiClient,
     front: (override?.front ?? source.front) as Front,
     options: { ...((override?.options ?? source.options ?? {}) as Options) },
     variables: rawVars.map((v) => ({ peer: v.peer, name: v.name })),
@@ -473,7 +383,6 @@ export function mountPanel<Options extends Record<string, unknown> = Record<stri
       : [];
     return {
       host,
-      client: nextProps.client,
       front: nextProps.front,
       options: nextProps.options,
       variables: nextProps.variables,
@@ -636,7 +545,6 @@ export function definePanel<Options extends Record<string, unknown> = Record<str
   };
 
   class VsilDefinedPanel extends BaseHTMLElement implements PanelShellInstance {
-    private _client: GuiClient | undefined;
     private _front: Front | undefined;
     private _options: Record<string, unknown> = {};
     private _variables: VariableRef[] = [];
@@ -646,24 +554,16 @@ export function definePanel<Options extends Record<string, unknown> = Record<str
 
     constructor() {
       super();
-      this.upgradeProps('client', 'front', 'options', 'variables');
+      this.upgradeProps('front', 'options', 'variables');
     }
 
-    private upgradeProps(...names: ('client' | 'front' | 'options' | 'variables')[]): void {
+    private upgradeProps(...names: ('front' | 'options' | 'variables')[]): void {
       for (const name of names) {
         if (!Object.hasOwn(this, name)) continue;
         const value: unknown = Reflect.get(this, name);
         Reflect.deleteProperty(this, name);
         Reflect.set(this, name, value);
       }
-    }
-
-    get client(): GuiClient | undefined {
-      return this._client;
-    }
-    set client(value: GuiClient | undefined) {
-      this._client = value;
-      this.syncProps();
     }
 
     get front(): Front | undefined {
@@ -712,7 +612,6 @@ export function definePanel<Options extends Record<string, unknown> = Record<str
 
     private currentProps(): Partial<DashboardPanelProps<Record<string, unknown>>> {
       return {
-        client: this._client,
         front: this._front,
         options: { ...this._options },
         variables: this._variables.map((v) => ({ peer: v.peer, name: v.name })),

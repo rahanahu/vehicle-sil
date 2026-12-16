@@ -43,7 +43,7 @@ export function normalizeOperationDetail(
   if (typeof rawOp === 'number') {
     if (!Number.isSafeInteger(rawOp) || rawOp < 0) return null;
     return {
-      session: fallbackRunId,
+      run_id: fallbackRunId,
       seq: rawOp,
       state: fallbackState || 'sent',
       done: false,
@@ -56,11 +56,11 @@ export function normalizeOperationDetail(
   const rawState = rawOp['state'];
   const state =
     typeof rawState === 'string' && rawState.length > 0 ? rawState : fallbackState || 'unknown';
-  const session =
-    typeof rawOp['session'] === 'string' && rawOp['session'].length > 0
-      ? rawOp['session']
-      : typeof rawOp['run_id'] === 'string' && rawOp['run_id'].length > 0
-        ? rawOp['run_id']
+  const run_id =
+    typeof rawOp['run_id'] === 'string' && rawOp['run_id'].length > 0
+      ? rawOp['run_id']
+      : typeof rawOp['session'] === 'string' && rawOp['session'].length > 0
+        ? rawOp['session']
         : fallbackRunId;
 
   const peers: Record<string, OperationPeer> = {};
@@ -70,24 +70,24 @@ export function normalizeOperationDetail(
       if (!isPlainObject(rawPeer)) continue;
       peers[peerName] = {
         state: typeof rawPeer['state'] === 'string' ? rawPeer['state'] : 'unknown',
-        appliedAtMs:
-          finiteNumberOrNull(rawPeer['appliedAtMs']) ??
-          finiteNumberOrNull(rawPeer['applied_at_ms']),
-        late: Boolean(rawPeer['late']),
+        applied_at_ms:
+          finiteNumberOrNull(rawPeer['applied_at_ms']) ??
+          finiteNumberOrNull(rawPeer['appliedAtMs']),
+        late: typeof rawPeer['late'] === 'boolean' ? rawPeer['late'] : false,
         reason: typeof rawPeer['reason'] === 'string' ? rawPeer['reason'] : null,
-        appliedWrites:
-          finiteNumberOrNull(rawPeer['appliedWrites']) ??
-          finiteNumberOrNull(rawPeer['applied_writes']),
-        failedWrite:
-          finiteNumberOrNull(rawPeer['failedWrite']) ?? finiteNumberOrNull(rawPeer['failed_write']),
+        applied_writes:
+          finiteNumberOrNull(rawPeer['applied_writes']) ??
+          finiteNumberOrNull(rawPeer['appliedWrites']),
+        failed_write:
+          finiteNumberOrNull(rawPeer['failed_write']) ?? finiteNumberOrNull(rawPeer['failedWrite']),
       };
     }
   }
   return {
-    session,
+    run_id,
     seq,
     state,
-    done: Boolean(rawOp['done']),
+    done: typeof rawOp['done'] === 'boolean' ? rawOp['done'] : false,
     peers,
   };
 }
@@ -154,7 +154,7 @@ export function failedOutcome(operation: OperationView | null): 'refused' | 'unk
     if (DEFINITIVELY_ZERO_APPLIED_PEER_STATES.has(peer.state)) {
       continue;
     }
-    if (peer.state === 'rejected' && peer.appliedWrites === 0) {
+    if (peer.state === 'rejected' && peer.applied_writes === 0) {
       continue;
     }
     return 'unknown';
@@ -184,7 +184,7 @@ export function settleItemPhase(
     const names = wirePeerKeys.get(peer);
     const n = names ? names.length : 0;
     const idx = names ? names.indexOf(name) : -1;
-    const k = peerResult.appliedWrites;
+    const k = peerResult.applied_writes;
     if (idx >= 0 && n > 0 && typeof k === 'number' && Number.isInteger(k) && k >= 0 && k < n) {
       return idx < k ? 'applied' : 'not-applied';
     }

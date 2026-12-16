@@ -2,7 +2,7 @@ import { clientErrorSink, clientVariableBinder } from './client';
 import { sameData } from './front-compose';
 import { ActionError, type Front, type VariableView } from './front-types';
 import { refOf, viewOf } from './front-variable';
-import { Writable, type Readable } from './values';
+import { Writable, subscribeReadable, type Readable } from './values';
 import {
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
@@ -143,7 +143,7 @@ export function createVariableEditor(
         !closed &&
         client.session.ready.get() &&
         current !== null &&
-        current.run_id === client.variables.state.get().session &&
+        current.run_id === client.variables.state.get().run_id &&
         view.can_write &&
         bound.block === null &&
         !waiting,
@@ -193,13 +193,20 @@ export function createVariableEditor(
   const unsubscribeControls = front.controls.subscribe(refresh);
   const unsubscribeStatus = front.status.subscribe(refresh);
 
+  const getState = (): VariableEditorState => {
+    refresh();
+    return state.get();
+  };
+
   return {
     state: {
-      get: () => {
-        refresh();
-        return state.get();
-      },
-      subscribe: (listener) => state.subscribe(listener),
+      get: getState,
+      subscribe: (listener, subOptions) =>
+        subscribeReadable(
+          { get: getState, subscribeRaw: (fn) => state.subscribe(fn) },
+          listener,
+          subOptions,
+        ),
     },
     write(value) {
       const { canWrite, info } = read();

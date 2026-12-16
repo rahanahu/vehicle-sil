@@ -13,7 +13,7 @@ import {
 } from '@angular/core';
 import { DashboardPanelModule, errorMessage } from '@vehicle-sil/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
-import { GUI_CLIENT, GUI_FRONT } from '../core/session/gui-client';
+import { GUI_FRONT } from '../core/session/gui-client';
 import { DashboardPanel } from './dashboard-spec';
 import { panelProblemText } from './labels';
 
@@ -121,8 +121,8 @@ export class PanelModules {
 }
 
 /**
- * 持ち込みのパネル 1 つを置く枠: モジュールを読み込み終えたら custom element を作り、`client`（ライブラリの
- * GuiClient）、`front`（正面の口 Front）、`options`、`variables` をプロパティで渡してから、ページに入れる。
+ * 持ち込みのパネル 1 つを置く枠: モジュールを読み込み終えたら custom element を作り、`front`（正面の口 Front）、
+ * `options`、`variables` をプロパティで渡してから、ページに入れる。
  * 読み込みや定義に失敗したら、その場所に理由を出す（ほかの部品は描く）。ヘッダーの `↻` からモジュールを再読み込みし
  * 要素を再マウントできる。パネルの中身はパネルの責任（自分の PC に置いたコードとして信頼する）。
  */
@@ -285,7 +285,6 @@ export class PanelModules {
   `,
 })
 export class PanelHost {
-  private readonly client = inject(GUI_CLIENT);
   private readonly front = inject(GUI_FRONT);
   private readonly variables = inject(EcuVariables);
   private readonly loader = inject(PanelModules);
@@ -340,7 +339,6 @@ export class PanelHost {
           try {
             const element = this.document.createElement(panel.panel);
             Object.assign(element, {
-              client: this.client,
               front: this.front,
               options: { ...(panel.options ?? {}) },
               variables: (panel.variables ?? []).map((v) => ({ peer: v.peer, name: v.name })),

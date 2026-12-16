@@ -137,13 +137,13 @@ describe('the writes of a bound variable', () => {
 
   it('goes from sending over taken to applied, and shows the value sent until then', async () => {
     writes.write(OFFSET, 50);
-    expect(status()).toEqual({ kind: 'sending' });
+    expect(status()).toEqual({ kind: 'sending', value: 50 });
     expect(pending()).toBe(50);
     requests()[0].flush({ run_id: '1', operation: 4 });
     expect(status()).toEqual({ kind: 'queued', seq: 4, value: 50 });
     expect(pending()).toBe(50);
     await deliver(operation(4, 'applied', true));
-    expect(status()).toEqual({ kind: 'applied', atMs: 200 });
+    expect(status()).toMatchObject({ kind: 'applied', at_ms: 200 });
     expect(pending()).toBeNull();
   });
 
@@ -165,11 +165,11 @@ describe('the writes of a bound variable', () => {
       // The status field stays at the last action (the refused input)
       expect(status()).toEqual({ kind: 'invalid', message: 'not a number' });
       const next = expectNextIsSent(60);
-      expect(status()).toEqual({ kind: 'sending' });
+      expect(status()).toEqual({ kind: 'sending', value: 60 });
       expect(pending()).toBe(60);
       next.flush({ run_id: '1', operation: 5 });
       await deliver(operation(5, 'applied', true));
-      expect(status()).toEqual({ kind: 'applied', atMs: 200 });
+      expect(status()).toMatchObject({ kind: 'applied', at_ms: 200 });
       expect(pending()).toBeNull();
     });
   }
@@ -208,10 +208,10 @@ describe('the writes of a bound variable', () => {
     first.flush({ run_id: '1', operation: 4 });
     const [second] = requests();
     expect(valueOf(second)).toBe(60);
-    expect(status()).toEqual({ kind: 'sending' });
+    expect(status()).toEqual({ kind: 'sending', value: 60 });
     // The result of the earlier write does not touch the later write's status or value sent
     await deliver(operation(4, 'applied', true));
-    expect(status()).toEqual({ kind: 'sending' });
+    expect(status()).toEqual({ kind: 'sending', value: 60 });
     expect(pending()).toBe(60);
     second.flush({ run_id: '1', operation: 5 });
     await deliver(operation(5, 'late', true));
@@ -237,11 +237,11 @@ describe('the writes of a bound variable', () => {
     writes.write(OFFSET, 60); // 4 has been received, so this is sent at once
     const [second] = requests();
     await deliver(operation(4, 'late', true));
-    expect(status()).toEqual({ kind: 'sending' });
+    expect(status()).toEqual({ kind: 'sending', value: 60 });
     expect(pending()).toBe(60);
     second.flush({ run_id: '1', operation: 5 });
     await deliver(operation(5, 'applied', true));
-    expect(status()).toEqual({ kind: 'applied', atMs: 200 });
+    expect(status()).toMatchObject({ kind: 'applied', at_ms: 200 });
     expect(pending()).toBeNull();
   });
 

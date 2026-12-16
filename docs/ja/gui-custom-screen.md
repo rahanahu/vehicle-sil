@@ -10,7 +10,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 
 | 道 | 使うとき | 書くもの | 自分のコードが受け取るもの | サンプルの画面 | 出発点 |
 |---|---|---|---|---|---|
-| カスタムパネル | サンプルの画面に、自分の ECU の部品を足すとき。複数のチームが、それぞれの ECU の部品を持ち寄るときにも合います。 | カスタム要素を定義する ES モジュール。構成ファイルの横の `panels/` に置き、ダッシュボードのファイルに書きます。 | プロパティの `front`（つながった `Front`）、`client`（土台の `GuiClient`）、ダッシュボードの項目の `options` と `variables`（`DashboardPanelProps`）。 | 残ります。パネルは「変数」の画面に出ます。 | 「[カスタムパネル](gui-screens.md#カスタムパネル)」 |
+| カスタムパネル | サンプルの画面に、自分の ECU の部品を足すとき。複数のチームが、それぞれの ECU の部品を持ち寄るときにも合います。 | カスタム要素を定義する ES モジュール。構成ファイルの横の `panels/` に置き、ダッシュボードのファイルに書きます。 | プロパティの `front`（つながった `Front`）、ダッシュボードの項目の `options` と `variables`（`DashboardPanelProps`）。 | 残ります。パネルは「変数」の画面に出ます。 | 「[カスタムパネル](gui-screens.md#カスタムパネル)」 |
 | 自分の画面（`--web`） | 画面の全体を、自分の画面に置き換えるとき。 | 静的なファイル。クライアントのライブラリの部品を並べた HTML と、要るならスクリプト（フレームワークは自由）。 | ページの全体。GUI サーバーの origin から、URL にトークンを付けて開かれます。 | 置き換わります。実行の画面、時間の操作、「変数」の画面は、自分の画面に作らなければなくなります。 | ガイド [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | 画面のないツール | テストの駆動や記録を、プログラムからするとき。 | クライアントのライブラリか、サーバーの API を使うプログラム。 | サーバーが表示した、トークン付きの URL（環境変数で渡します）。 | 残ります。ツールは、画面と同じ GUI サーバーを並んで使います。 | 「[画面のないツールから使う](#画面のないツールから使う)」 |
 
@@ -256,7 +256,7 @@ panel.addEventListener('vsil-write-queued', (event) => {
 panel.addEventListener('vsil-write-result', (event) => {
   const outcome = event.detail; // WriteOutcome (WriteSuccess | WriteFailure)
   if (outcome.ok) {
-    console.log(`Applied #${outcome.seq} at ${outcome.appliedAtMs} ms (late=${outcome.late})`);
+    console.log(`Applied #${outcome.seq} at ${outcome.applied_at_ms} ms (late=${outcome.late})`);
   } else {
     console.error(`Write failed (${outcome.error.code}): ${outcome.error.message}`);
   }
@@ -429,7 +429,7 @@ export function RunTimeline(props: { src: string; onCursor: (ms: number | null) 
 
 `<vehicle-sil-timeline>` 内の CAN フレーム表示についての補足: 同期 CAN ドロワーのモード切替は **Raw CAN** と **J1939 フレーム**（`mode: 'j1939'`）の 2 つで、どちらも 1 フレーム＝1 行のステートレス表示です。**J1939 フレーム** モードで J1939 トランスポートプロトコル（PGN `0xEC00` / `0xEB00`）のフレームが含まれる場合は、生の `0xEC00` / `0xEB00` フレーム単位表示であること（再構成済みメッセージは `/can` または `.canlog` クエリで確認できること）を 1 行バナーで案内します。
 
-React 19 での `createFront()` + `watchVariables` エイリアスマップ + `<vehicle-sil-timeline>` 連携レシピを含む 5 フレームワーク全体（Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5）の完全な設定例は [gui/client/README.ja.md](../../gui/client/README.ja.md#5-フレームワークでのセットアップ) の「5 フレームワークでのセットアップ」にあります。
+React 19 での `createFront()` + `front.variables()` エイリアスマップ + `<vehicle-sil-timeline>` 連携レシピを含む 5 フレームワーク全体（Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5）の完全な設定例は [gui/client/README.ja.md](../../gui/client/README.ja.md#5-フレームワークでのセットアップ) の「5 フレームワークでのセットアップ」にあります。
 
 ### 画面のテンプレート（`gui_starter`）
 
@@ -515,7 +515,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 #### 保持入力・切断復帰・バス観測
 
 - **保持入力・モーメンタリ操作**: GUI サーバーは、ブラウザのタブが閉じたり WebSocket が切れたりしたときに変数の値を自動で戻しません（`POST api/write` は `/ws` とは独立したステートレス HTTP であり、サーバー側の自動リセットは別タブやスクリプトの設定値を上書きしたり、無通知切断の後に遅れて発火したりするためです）。用途に合わせて次の 2 つを使い分けます。
-  1. **押している間だけ効く GUI 操作（ホールドボタン・ペダル）**: `@vehicle-sil/gui-client` の `createMomentary()` と `bindMomentary()` を使ってください（[gui/client/README.ja.md](../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) のレシピ 6）。`enqueue()` による書き込み直列化、ポインターキャプチャ付きマルチソース管理、`blur` / `visibilitychange` / `running -> paused` / `pagehide`（`{ keepalive: true }`）での解放、およびオフライン解放後に同一実行へ再接続したときの補償解放を自動で行います。ハンドラを自前で書く場合は `pagehide` に `{ keepalive: true }` を渡します（`front.variable(ref).enqueue/write` と `front.low.variables.enqueue/write` の両方で指定可能）。これによりページ離脱時も `Authorization` と `Origin` を付けたまま `fetch()` が完了できます（認証有効時の `navigator.sendBeacon` は 401 で失敗し、開発プロキシを迂回したクロスオリジン `fetch` は 403 になります）。限界として、再接続しないままの回線断やブラウザのクラッシュでは最後に書いた値が残ります。クラッシュまで防ぐには ECU 側のウォッチドッグ（ハートビート変数）が必要ですが、対象 ECU の変更が要る点、仮想時間ウォッチドッグに対するブラウザの実時間送信は `x1` 付近に限られる点（`x4`/`max` では誤検知、`x0.1` では遅延）、定期書き込みが操作履歴上限（サーバー 256 件・クライアント 64 件）と記録上限（`MAX_WRITES = 2000`）を圧迫する点、複数タブ時は操作中のタブだけ送る配慮が要る点に注意してください。
+  1. **押している間だけ効く GUI 操作（ホールドボタン・ペダル）**: `@vehicle-sil/gui-client` の `createMomentary()` と `bindMomentary()` を使ってください（[gui/client/README.ja.md](../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) のレシピ 6）。`enqueue()` による書き込み直列化、ポインターキャプチャ付きマルチソース管理、`blur` / `visibilitychange` / `running -> paused` / `pagehide`（`{ keepalive: true }`）での解放、およびオフライン解放や不明な `on` 後に自動補償解放を行わず `state.release_unconfirmed: true` で明示する処理を自動で行います。ハンドラを自前で書く場合は `pagehide` に `{ keepalive: true }` を渡します（`front.variable(ref).enqueue/write` と `front.low.variables.enqueue/write` の両方で指定可能）。これによりページ離脱時も `Authorization` と `Origin` を付けたまま `fetch()` が完了できます（認証有効時の `navigator.sendBeacon` は 401 で失敗し、開発プロキシを迂回したクロスオリジン `fetch` は 403 になります）。限界として、再接続しないままの回線断やブラウザのクラッシュでは最後に書いた値が残ります。クラッシュまで防ぐには ECU 側のウォッチドッグ（ハートビート変数）が必要ですが、対象 ECU の変更が要る点、仮想時間ウォッチドッグに対するブラウザの実時間送信は `x1` 付近に限られる点（`x4`/`max` では誤検知、`x0.1` では遅延）、定期書き込みが操作履歴上限（サーバー 256 件・クライアント 64 件）と記録上限（`MAX_WRITES = 2000`）を圧迫する点、複数タブ時は操作中のタブだけ送る配慮が要る点に注意してください。
   2. **仮想時間で長さを決める決定的なパルス（一時停止中）**: 高レベルの `front.variable(ref).enqueue(value, { atMs, late })`（複数変数の同時書き込みには `front.low.variables.enqueue(...)`）を使います。一時停止中に `atMs: T` と `atMs: T + holdMs` の両エッジを `await enqueue(...)` してから `front.time.runUntil(...)` または `front.time.step(...)` で時間を進め（2 つ目のエッジを入れる ECU のステップの始まりまでは進めます。[gui/client/README.md](../../gui/client/README.ja.md#3-一時停止中の決定論的書き込みenqueue---step--rununtil---applied) のレシピ 3）、最後にそれぞれの `queued.applied()` を `await` します。`enqueue()` が ECU キュー到達（`WAIT_FOR_QUEUED`）まで待ち、仮想時間連動ウォッチドッグは健全かつ一時停止・保持中はタイマーを停止する（有限の `timeoutMs` で `Infinity` は不可。一時停止中の実時間上限が必要なら `signal: AbortSignal.timeout(ms)` を渡す）ため、`sleep()` なしで決定論的に完了し、キュー投入後にブラウザが切断してもパルスが完走します。走行中（`x1`/`x4`/`max`）のボタンには使わないでください。`front.clock.sim_ms` は WebSocket のバッチ間隔（`batchMs`、既定 100 ms）と RTT 分だけ遅れるため、`late: 'reject'` では落ち、`late: 'apply'` では 2 回の書き込みが同じステップの先頭に潰れて幅 0 ms になります。
 - **切断復帰**: GUI サーバーは 30 秒ごとに WebSocket の `heartbeat` を送ります（クライアント側から ping を送る必要はなく、無通知切断の検知には実時間で最大約 30 秒かかります）。再接続中（ソケットが開いてから `hello` と `synced` が届くまでの間を含む）は `session.ready` が `false`、`status.link` が `online` 以外、`bind` の `block` が `'disconnected'` のままになります。`hello` と `synced` が届くと、`session.ready` を `true` にする（`status.link` が `'online'` になる）前に変数状態が更新されるため、再接続に反応するコードは直ちに現在の実行の変数を参照できます。同じ実行中のシミュレーションへ再接続したときは、セッション同期（`session.ready` / `can_write`）で書き込みが直ちに可能になる一方、キャッシュされた変数の値は再接続後最初の `values` サンプルが届くまで `stale`（`why: 'connection'`）のままになります（すでに終了した実行は `ended` になります）。
 - **バス観測（`ecu.connected` と `Spy`）**: ECU の `ecu.connected` を `false` にすると、その participant だけがステップを続けたままバスから切り離されますが、ほかの ECU が実際にバスへ流している内容は分かりません。GUI で実際のバストラフィックを監視するには、`Spy` participant（`Spy::watch<M>()`。[j1939-guide.md](j1939-guide.md)）を追加します。出力変数（`count`、`last_ms`、`period_ms`、`size`、`invalid`、`spy.missed`、`stale`、`.state`）が自動でダッシュボードに載ります。なお GUI はすべての生フレームをストリーム配信するのではなく最新値をポーリングする仕組みです（「[ライブポーリングと決定論的記録の使い分け](gui.md#ライブポーリングと決定論的記録の使い分け)」）。

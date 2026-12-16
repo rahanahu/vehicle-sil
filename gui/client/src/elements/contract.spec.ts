@@ -226,7 +226,7 @@ const _typedWriteListeners = (
   };
   const onResult = (e: CustomEvent<WriteOutcome>) => {
     if (e.detail.ok) {
-      const at: number | null = e.detail.appliedAtMs;
+      const at: number | null = e.detail.applied_at_ms;
       void at;
     } else {
       const code: string = e.detail.error.code;
@@ -399,7 +399,7 @@ describe('vsil-* element contracts and property reflection', () => {
     document.body.append(el);
     await settle();
 
-    const cell = front.variables.get('Dash.d.speed')!.cell;
+    const cell = front.variableMap.get('Dash.d.speed')!.cell;
     cell.set(viewOf({ value: 80, text: '80', unit: 'km/h' }));
     expect(el.noUnit).toBe(true);
     expect(el.hasAttribute('no-unit')).toBe(true);
@@ -449,7 +449,7 @@ describe('vsil-* element contracts and property reflection', () => {
 
     expect(el.variable).toBe('Engine.e.throttle');
     expect(el.getAttribute('variable')).toBe('Engine.e.throttle');
-    expect(front.variables.has('Engine.e.throttle')).toBe(true);
+    expect(front.variableMap.has('Engine.e.throttle')).toBe(true);
   });
 
   it('keeps falsy values (false, 0, "") on vsil-write.value without dropping them', async () => {
@@ -465,9 +465,9 @@ describe('vsil-* element contracts and property reflection', () => {
     expect(el.getAttribute('value')).toBe('false');
     expect(el.value).toBe(false);
     expect(el.label).toBe('Off');
-    front.variables.get('Engine.e.flag')!.cell.set(viewOf({ value: true }));
+    front.variableMap.get('Engine.e.flag')!.cell.set(viewOf({ value: true }));
     el.querySelector('button')!.click();
-    expect(front.variables.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(false);
+    expect(front.variableMap.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(false);
 
     el.value = 0;
     el.label = null;
@@ -476,22 +476,22 @@ describe('vsil-* element contracts and property reflection', () => {
     expect(el.value).toBe(0);
     expect(el.querySelector('button')!.textContent).toBe('Engine.e.flag = 0');
     el.querySelector('button')!.click();
-    expect(front.variables.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(0);
+    expect(front.variableMap.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(0);
 
     el.value = '';
     await settle();
     expect(el.getAttribute('value')).toBe('');
     expect(el.value).toBe('');
     el.querySelector('button')!.click();
-    expect(front.variables.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith('');
+    expect(front.variableMap.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith('');
 
     el.value = null;
     await settle();
     expect(el.hasAttribute('value')).toBe(false);
     expect(el.value).toBeNull();
-    front.variables.get('Engine.e.flag')!.cell.set(viewOf({ value: false }));
+    front.variableMap.get('Engine.e.flag')!.cell.set(viewOf({ value: false }));
     el.querySelector('button')!.click();
-    expect(front.variables.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(true);
+    expect(front.variableMap.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(true);
   });
 
   it('reflects vsil-connect network and file properties', async () => {
