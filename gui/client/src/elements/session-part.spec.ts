@@ -1,4 +1,5 @@
 import { settle } from '../testing/elements-harness';
+import { ActionError } from '../index';
 import type { ConfigList, CreateFrontOptions, FrontStatus } from '../index';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
@@ -217,6 +218,205 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
     expect(seen).toHaveLength(4);
     expect(seen[3]!.run).toBe('paused');
   });
+
+  it('leaks 0 subscriptions and emits no duplicate vsil-status on reentrant remove, client swap, or same-turn move inside vsil-status', async () => {
+    // (a) Reentrant session.remove() inside vsil-status listener.
+    const front1 = fakeFront();
+    const sessionA = document.createElement('vsil-session');
+    sessionA.client = front1;
+    let removeOnce = true;
+    const seenA: string[] = [];
+    sessionA.addEventListener('vsil-status', (ev) => {
+      seenA.push(ev.detail.run);
+      if (removeOnce) {
+        removeOnce = false;
+        sessionA.remove();
+      }
+    });
+    document.body.append(sessionA);
+    expect(front1.subscriptions()).toBe(0);
+    front1.cells.status.patch({ run: 'running', run_id: '1' });
+    expect(seenA).toEqual(['none']);
+
+    // Next valid operation: re-appending subscribes cleanly and fires once per update.
+    document.body.append(sessionA);
+    expect(front1.subscriptions()).toBe(1);
+    front1.cells.status.patch({ run: 'paused', run_id: '1' });
+    expect(seenA).toEqual(['none', 'running', 'paused']);
+    sessionA.remove();
+    expect(front1.subscriptions()).toBe(0);
+
+    // (b) Reentrant session.client = front2 inside vsil-status listener.
+    const frontB1 = fakeFront();
+    const frontB2 = fakeFront();
+    const sessionB = document.createElement('vsil-session');
+    sessionB.client = frontB1;
+    let swapped = false;
+    const seenB: string[] = [];
+    sessionB.addEventListener('vsil-status', (ev) => {
+      seenB.push(ev.detail.run);
+      if (!swapped) {
+        swapped = true;
+        sessionB.client = frontB2;
+      }
+    });
+    document.body.append(sessionB);
+    expect(frontB1.subscriptions()).toBe(0);
+    expect(frontB2.subscriptions()).toBe(1);
+
+    sessionB.remove();
+    expect(frontB1.subscriptions()).toBe(0);
+    expect(frontB2.subscriptions()).toBe(0);
+
+    // Re-appending must fire vsil-status once per update (no duplicate subscriptions).
+    seenB.length = 0;
+    document.body.append(sessionB);
+    expect(seenB).toEqual(['none']);
+    frontB2.cells.status.patch({ run: 'running', run_id: '2' });
+    expect(seenB).toEqual(['none', 'running']);
+    sessionB.remove();
+    expect(frontB2.subscriptions()).toBe(0);
+
+    // (c) Adjacent path: reentrant same-turn DOM move (remove + append) inside vsil-status listener.
+    const frontC = fakeFront();
+    const sessionC = document.createElement('vsil-session');
+    sessionC.client = frontC;
+    let moved = false;
+    const seenC: string[] = [];
+    sessionC.addEventListener('vsil-status', (ev) => {
+      seenC.push(ev.detail.run);
+      if (!moved) {
+        moved = true;
+        sessionC.remove();
+        document.body.append(sessionC);
+      }
+    });
+    document.body.append(sessionC);
+    expect(frontC.subscriptions()).toBe(1);
+    seenC.length = 0;
+    frontC.cells.status.patch({ run: 'running', run_id: '3' });
+    expect(seenC).toEqual(['running']);
+    sessionC.remove();
+    expect(frontC.subscriptions()).toBe(0);
+  });
+
+  it('synchronously tears down borrowed front1 subscriptions on same-turn child.client = explicitFront followed by session.client = front2', async () => {
+    const front1 = fakeFront();
+    const front2 = fakeFront();
+    const explicitFront = fakeFront();
+
+    const session = document.createElement('vsil-session');
+    session.client = front1;
+    const child = document.createElement('vsil-status');
+    session.append(child);
+    document.body.append(session);
+    await settle();
+    expect(front1.subscriptions()).toBeGreaterThan(1);
+
+    // Same turn: assign explicit client on child, then replace parent session client.
+    child.client = explicitFront;
+    session.client = front2;
+
+    // Borrowed subscriptions on front1 MUST be cleared synchronously (0 remaining).
+    expect(front1.subscriptions()).toBe(0);
+
+    await settle();
+    expect(explicitFront.subscriptions()).toBeGreaterThan(0);
+    // front2 only has session's own status watch, not child's bindings.
+    expect(front2.subscriptions()).toBe(1);
+
+    // Adjacent path: reverse order (session.client = front3, then child.client = explicitFront2 in same turn).
+    const front3 = fakeFront();
+    const explicitFront2 = fakeFront();
+    const child2 = document.createElement('vsil-status');
+    session.append(child2);
+    await settle();
+    expect(front2.subscriptions()).toBeGreaterThan(1);
+
+    session.client = front3;
+    child2.client = explicitFront2;
+    expect(front2.subscriptions()).toBe(0);
+    await settle();
+    expect(explicitFront2.subscriptions()).toBeGreaterThan(0);
+    expect(front3.subscriptions()).toBe(1);
+  });
+
+  it('keeps oldOwned intact and recovers cleanly when attributeChangedCallback throws on invalid watch-period-ms or url', async () => {
+    created.factory = (opts) => {
+      if (opts && typeof opts === 'object') {
+        if (opts.watchPeriodMs !== undefined && !Number.isFinite(opts.watchPeriodMs)) {
+          throw new ActionError('invalid-argument', 'watchPeriodMs must be finite', 'refused');
+        }
+        if (opts.baseUrl === 'not-a-valid-url') {
+          throw new ActionError('invalid-argument', 'invalid baseUrl', 'refused');
+        }
+      }
+      return fakeFront();
+    };
+
+    const captureWindowErrors = (fn: () => void): unknown[] => {
+      const caught: unknown[] = [];
+      const onError = (ev: ErrorEvent) => {
+        ev.preventDefault();
+        caught.push(ev.error);
+      };
+      window.addEventListener('error', onError);
+      try {
+        fn();
+      } finally {
+        window.removeEventListener('error', onError);
+      }
+      return caught;
+    };
+
+    const session = document.createElement('vsil-session');
+    session.setAttribute('url', 'http://127.0.0.1:18765/');
+    session.setAttribute('watch-period-ms', '100');
+    document.body.append(session);
+    await settle();
+
+    const owned1 = created.fronts[0]!;
+    expect(session.front).toBe(owned1);
+
+    // Invalid watch-period-ms throws (reported to window error in Custom Elements reaction),
+    // must NOT orphan owned1 or wedge subsequent valid updates.
+    const err1 = captureWindowErrors(() => session.setAttribute('watch-period-ms', 'abc'));
+    expect(err1).toHaveLength(1);
+    expect(err1[0]).toBeInstanceOf(ActionError);
+    expect(owned1.close).not.toHaveBeenCalled();
+    expect(session.front).toBe(owned1);
+
+    // Subsequent valid attribute update recovers cleanly and closes owned1 once.
+    session.setAttribute('watch-period-ms', '50');
+    await settle();
+    expect(owned1.close).toHaveBeenCalledTimes(1);
+    const owned2 = created.fronts[1]!;
+    expect(session.front).toBe(owned2);
+    expect(owned2.close).not.toHaveBeenCalled();
+
+    // Invalid url throw followed directly by disconnect still closes owned2 on microtask.
+    const err2 = captureWindowErrors(() => session.setAttribute('url', 'not-a-valid-url'));
+    expect(err2).toHaveLength(1);
+    expect(err2[0]).toBeInstanceOf(ActionError);
+    expect(owned2.close).not.toHaveBeenCalled();
+    session.remove();
+    await settle();
+    expect(owned2.close).toHaveBeenCalledTimes(1);
+
+    // Adjacent path: connected initially with invalid watch-period-ms recovers when fixed.
+    const session2 = document.createElement('vsil-session');
+    session2.setAttribute('watch-period-ms', 'abc');
+    const err3 = captureWindowErrors(() => document.body.append(session2));
+    expect(err3).toHaveLength(1);
+    expect(err3[0]).toBeInstanceOf(ActionError);
+    session2.setAttribute('watch-period-ms', '50');
+    await settle();
+    const owned3 = created.fronts[2]!;
+    expect(session2.front).toBe(owned3);
+    session2.remove();
+    await settle();
+    expect(owned3.close).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('intentFor(front) and multi-session isolation', () => {
@@ -411,5 +611,114 @@ describe('<vsil-config-select>', () => {
     expect([...cfg.querySelector('select')!.options].map((o) => o.value)).toEqual(['new-b.yaml']);
     expect(intentFor(front2).getFile()).toBe('new-b.yaml');
     expect(intentFor(front1).getFile()).toBeNull();
+  });
+
+  it('does not leak front1 runtime-reflected config or run-option state into intentFor(front2) on session.client replacement', async () => {
+    // Part A: <vsil-config-select> without authored value attribute.
+    const front1 = fakeFront();
+    front1.cells.status.patch({ file: 'a.yaml' });
+    front1.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const front2 = fakeFront();
+    front2.cells.status.patch({ file: 'b.yaml' });
+    intentFor(front2).setFile('b.yaml');
+    front2.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const frontEmpty = fakeFront();
+    frontEmpty.cells.status.patch({ file: null });
+    frontEmpty.spies.configs.mockResolvedValue({ files: [], truncated: false });
+
+    const session = document.createElement('vsil-session');
+    session.client = front1;
+    const cfg = document.createElement('vsil-config-select');
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, run);
+    document.body.append(session);
+    await settle();
+
+    expect(cfg.querySelector('select')!.value).toBe('a.yaml');
+    expect(cfg.value).toBe('a.yaml');
+    expect(intentFor(front1).getFile()).toBe('a.yaml');
+
+    // Part B: toggle start-paused checkbox on front1 (no authored attribute).
+    const cbPaused1 = run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    cbPaused1.checked = true;
+    cbPaused1.dispatchEvent(new Event('change'));
+    expect(intentFor(front1).get().start_paused).toBe(true);
+    expect(run.startPaused).toBe(true);
+
+    // Switch session.client to front2: front1 runtime state must NOT contaminate intentFor(front2).
+    session.client = front2;
+    await settle();
+
+    expect(cfg.querySelector('select')!.value).toBe('b.yaml');
+    expect(cfg.value).toBe('b.yaml');
+    expect(intentFor(front2).getFile()).toBe('b.yaml');
+    expect(intentFor(front2).get().start_paused).toBeUndefined();
+    const cbPaused2 = run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    expect(cbPaused2.checked).toBe(false);
+    expect(run.startPaused).toBe(false);
+
+    // Switch to frontEmpty (files: []): cfg.value must clear to ''.
+    session.client = frontEmpty;
+    await settle();
+    expect(cfg.value).toBe('');
+    expect(cfg.querySelector('select')!.disabled).toBe(true);
+    expect(intentFor(frontEmpty).getFile()).toBeNull();
+
+    // Adjacent path: switch back to front1 -> front1's checkbox state restores from intentFor(front1).
+    session.client = front1;
+    await settle();
+    expect(run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!.checked).toBe(
+      true,
+    );
+    expect(cfg.value).toBe('a.yaml');
+
+    // Adjacent path: authored value / start-paused attributes still apply to a fresh front.
+    const front3 = fakeFront();
+    front3.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    const sessionAuthored = document.createElement('vsil-session');
+    sessionAuthored.client = front3;
+    const cfgAuthored = document.createElement('vsil-config-select');
+    cfgAuthored.setAttribute('value', 'b.yaml');
+    const runAuthored = document.createElement('vsil-run-controls');
+    runAuthored.setAttribute('start-paused', '');
+    sessionAuthored.append(cfgAuthored, runAuthored);
+    document.body.append(sessionAuthored);
+    await settle();
+
+    expect(cfgAuthored.value).toBe('b.yaml');
+    expect(intentFor(front3).getFile()).toBe('b.yaml');
+    expect(intentFor(front3).get().start_paused).toBe(true);
+
+    // User unchecks authored start-paused on front3, then rebind via label change preserves uncheck.
+    const cb3 = runAuthored.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    cb3.checked = false;
+    cb3.dispatchEvent(new Event('change'));
+    expect(intentFor(front3).get().start_paused).toBeUndefined();
+    runAuthored.labelStart = 'Go';
+    await settle();
+    expect(intentFor(front3).get().start_paused).toBeUndefined();
+    expect(
+      runAuthored.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!.checked,
+    ).toBe(false);
   });
 });

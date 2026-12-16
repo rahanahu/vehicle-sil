@@ -230,7 +230,6 @@ export abstract class VsilPartElement extends HTMLElement {
    * `.client` or borrowing from a different session are unaffected.
    */
   _invalidateSession(session: SessionHost): void {
-    if (this.#client !== null) return;
     if (this.#session !== session) return;
     this.#bindings++;
     this.#bindScheduled = false;

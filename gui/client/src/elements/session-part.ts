@@ -22,6 +22,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #ownedFront: Front | null = null;
   #activeFront: Front | null = null;
   #statusStop: (() => void) | null = null;
+  #statusGen = 0;
   #closeGen = 0;
   readonly #borrowers = new Set<VsilPartElement>();
 
@@ -48,18 +49,22 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   set client(value: Front | null) {
     const next = value ?? null;
     if (next === this.#injectedClient) return;
-    this.#closeGen++;
-    this.#injectedClient = next;
     if (next !== null) {
+      this.#closeGen++;
+      this.#injectedClient = next;
       const oldOwned = this.#ownedFront;
       this.#ownedFront = null;
       this.#switchActiveFront(next);
       oldOwned?.close();
     } else if (this.isConnected) {
       const created = this.#createOwnedFront();
+      this.#closeGen++;
+      this.#injectedClient = null;
       this.#ownedFront = created;
       this.#switchActiveFront(created);
     } else {
+      this.#closeGen++;
+      this.#injectedClient = null;
       this.#switchActiveFront(null);
     }
   }
@@ -189,18 +194,23 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   attributeChangedCallback(_name: string, before: string | null, after: string | null): void {
     if (before === after) return;
     if (this.#injectedClient !== null) return;
-    if (this.#ownedFront === null) return;
+    if (!this.isConnected) {
+      if (this.#ownedFront === null) return;
+      this.#closeGen++;
+      const oldOwned = this.#ownedFront;
+      this.#ownedFront = null;
+      this.#switchActiveFront(null);
+      oldOwned.close();
+      return;
+    }
+    // Validate and construct the replacement before mutating `#ownedFront` so an invalid attribute
+    // never orphans the previous owned Front or wedges subsequent valid attribute updates.
+    const nextOwned = this.#createOwnedFront();
     this.#closeGen++;
     const oldOwned = this.#ownedFront;
-    this.#ownedFront = null;
-    if (this.isConnected) {
-      const nextOwned = this.#createOwnedFront();
-      this.#ownedFront = nextOwned;
-      this.#switchActiveFront(nextOwned);
-    } else {
-      this.#switchActiveFront(null);
-    }
-    oldOwned.close();
+    this.#ownedFront = nextOwned;
+    this.#switchActiveFront(nextOwned);
+    oldOwned?.close();
   }
 
   #upgrade(...names: string[]): void {
@@ -229,6 +239,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   }
 
   #stopStatus(): void {
+    this.#statusGen++;
     const stop = this.#statusStop;
     this.#statusStop = null;
     stop?.();
@@ -237,8 +248,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #bindStatus(front: Front): void {
     this.#stopStatus();
     if (!this.isConnected) return;
-    this.#statusStop = watch(front.status, (status: FrontStatus) => {
-      if (!this.isConnected || this.#activeFront !== front) return;
+    const gen = this.#statusGen;
+    const stop = watch(front.status, (status: FrontStatus) => {
+      if (this.#statusGen !== gen || !this.isConnected || this.#activeFront !== front) return;
       this.dispatchEvent(
         new CustomEvent<FrontStatus>('vsil-status', {
           detail: status,
@@ -247,6 +259,11 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         }),
       );
     });
+    if (this.#statusGen !== gen || !this.isConnected || this.#activeFront !== front) {
+      stop();
+      return;
+    }
+    this.#statusStop = stop;
   }
 
   #invalidateBorrowers(): void {
@@ -277,12 +294,14 @@ export class VsilConfigSelectElement extends Part {
   static override observedAttributes = ['value'];
 
   #syncingValue = false;
+  #authoredValue: string | null = null;
   #applyValueAttr: ((file: string | null) => void) | null = null;
 
   get value(): string {
     return this.getAttribute('value') ?? '';
   }
   set value(file: string | null) {
+    this.#authoredValue = file || null;
     this.reflectNonEmpty('value', file);
   }
 
@@ -343,8 +362,10 @@ export class VsilConfigSelectElement extends Part {
     after: string | null,
   ): void {
     if (name === 'value') {
-      if (before === after || this.#syncingValue || !this.isConnected) return;
-      this.#applyValueAttr?.(after || null);
+      if (this.#syncingValue) return;
+      this.#authoredValue = after || null;
+      if (before === after || !this.isConnected) return;
+      this.#applyValueAttr?.(this.#authoredValue);
       return;
     }
     super.attributeChangedCallback(name, before, after);
@@ -392,6 +413,7 @@ export class VsilConfigSelectElement extends Part {
           if (availablePaths.length === 0) {
             select.replaceChildren(new Option(uiText('no-configs'), ''));
             select.disabled = true;
+            syncValueAttr(null);
             setData(this, 'configs', 'none');
             return;
           }
@@ -399,7 +421,7 @@ export class VsilConfigSelectElement extends Part {
           select.disabled = false;
           setData(this, 'configs', 'available');
 
-          const explicitAttr = this.getAttribute('value') || null;
+          const explicitAttr = this.#authoredValue;
           const intentFile = intentStore.getFile();
           const statusFile = client.status.get().file;
           const chosen =
@@ -492,6 +514,7 @@ export class VsilConfigSelectElement extends Part {
       requestSeq++;
       abort();
       this.#applyValueAttr = null;
+      syncValueAttr(this.#authoredValue);
       setData(this, 'configs', null);
     });
   }

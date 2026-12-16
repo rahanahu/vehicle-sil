@@ -1,6 +1,18 @@
 import { deferred, settle } from '../testing/elements-harness';
+import { FakeHttp } from '../testing/fake-http';
+import { FakeWebSockets } from '../testing/fake-web-socket';
+import { buildProtocolExample } from '../testing/protocol-fixtures';
+import {
+  RUNNING_STATE,
+  makeSynced,
+  makeValuesMsg,
+  makeVarDef,
+  makeVarHello,
+  makeVarSession,
+  makeVariablesSummary,
+} from '../testing/variables-harness';
 import { userEvent } from 'vitest/browser';
-import { ActionError } from '../index';
+import { ActionError, createFront } from '../index';
 import type { QueuedWrite, ValueCondition, VariableInfo, WriteResult } from '../index';
 import { fakeFront, viewOf } from './fake-front';
 import type { FakeFront } from './fake-front';
@@ -2218,5 +2230,147 @@ describe('<vsil-meter>', () => {
     expect(part.dataset['stale']).toBe('false');
     expect(part.querySelector('output')!.textContent).toBe('-');
     expect(part.querySelector('meter')!.hasAttribute('value')).toBe(false);
+  });
+
+  it('ignores late retired Run A watch_id values frames on both <vsil-value> and <vsil-meter> via real createFront + FakeWebSockets', async () => {
+    const http = new FakeHttp();
+    const sockets = new FakeWebSockets();
+    const front = createFront({
+      baseUrl: 'http://test.invalid/',
+      token: 'tok',
+      http: http.transport,
+      socket: sockets.factory,
+      batchMs: 0,
+    });
+
+    const sessionEl = document.createElement('vsil-session');
+    sessionEl.client = front;
+    const valEl = document.createElement('vsil-value');
+    valEl.setAttribute('variable', 'Engine.engine.speed');
+    const meterEl = document.createElement('vsil-meter');
+    meterEl.setAttribute('variable', 'Engine.engine.speed');
+    sessionEl.append(valEl, meterEl);
+    document.body.append(sessionEl);
+    await settle();
+
+    http
+      .expectOne('api/app')
+      .flush((buildProtocolExample('app') as { response: unknown }).response);
+    const ws = sockets.last();
+    ws.open();
+    let streamSeq = 0;
+    const sendSequenced = (...msgs: Record<string, unknown>[]) => {
+      for (const msg of msgs) {
+        ws.send(msg['type'] === 'values' ? msg : { ...msg, stream_seq: ++streamSeq });
+      }
+    };
+    const varsSummary = makeVariablesSummary([
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVarDef('engine.speed', {
+            role: 'output',
+            writable: false,
+            unit: 'rpm',
+            min: 0,
+            max: 6000,
+          }),
+        ],
+      },
+    ]);
+    sendSequenced(
+      makeVarHello(makeVarSession('1', { launcher_state: RUNNING_STATE, variables: varsSummary })),
+      makeSynced('1'),
+    );
+    await settle();
+
+    const watchCmds = () =>
+      ws.sent.map((raw) => raw as { type?: string; id?: number }).filter((m) => m.type === 'watch');
+    const runAWatchId = watchCmds().at(-1)!.id!;
+
+    // Deliver Run A reading (1500 rpm).
+    sendSequenced(
+      makeValuesMsg(
+        runAWatchId,
+        100,
+        false,
+        { Engine: { sample_ms: 100, values: { 'engine.speed': 1500 } } },
+        '1',
+      ),
+    );
+    await settle();
+    expect(valEl.querySelector('output')!.textContent).toBe('1500 rpm');
+    expect(meterEl.querySelector('output')!.textContent).toBe('1500 rpm');
+    expect(meterEl.querySelector('meter')!.value).toBe(1500);
+
+    // Switch to Run B ('2') with fresh catalog.
+    sendSequenced(
+      {
+        type: 'session',
+        session: makeVarSession('2', { launcher_state: RUNNING_STATE }),
+      },
+      { type: 'variables', run_id: '2', variables: varsSummary },
+      makeSynced('2'),
+    );
+    await settle();
+
+    expect(valEl.querySelector('output')!.textContent).toBe('-');
+    expect(meterEl.querySelector('output')!.textContent).toBe('-');
+    expect(meterEl.querySelector('meter')!.hasAttribute('value')).toBe(false);
+
+    // Late Run A values frame (run_id '1') MUST be ignored by both <vsil-value> and <vsil-meter>.
+    sendSequenced(
+      makeValuesMsg(
+        runAWatchId,
+        999,
+        false,
+        { Engine: { sample_ms: 999, values: { 'engine.speed': 9999 } } },
+        '1',
+      ),
+    );
+    await settle();
+    expect(valEl.querySelector('output')!.textContent).toBe('-');
+    expect(meterEl.querySelector('output')!.textContent).toBe('-');
+    expect(meterEl.querySelector('meter')!.hasAttribute('value')).toBe(false);
+
+    // Rotate watch_id on Run B by adding a second variable watch, then deliver a late frame with the retired watch_id.
+    const extraEl = document.createElement('vsil-value');
+    extraEl.setAttribute('variable', 'Engine.engine.temp');
+    sessionEl.append(extraEl);
+    await settle();
+    const runBWatchId = watchCmds().at(-1)!.id!;
+    expect(runBWatchId).not.toBe(runAWatchId);
+
+    sendSequenced(
+      makeValuesMsg(
+        runAWatchId,
+        1000,
+        false,
+        { Engine: { sample_ms: 1000, values: { 'engine.speed': 8888 } } },
+        '2',
+      ),
+    );
+    await settle();
+    expect(valEl.querySelector('output')!.textContent).toBe('-');
+    expect(meterEl.querySelector('output')!.textContent).toBe('-');
+    expect(meterEl.querySelector('meter')!.hasAttribute('value')).toBe(false);
+
+    // Active Run B watch_id values frame updates both display elements cleanly.
+    sendSequenced(
+      makeValuesMsg(
+        runBWatchId,
+        200,
+        false,
+        { Engine: { sample_ms: 200, values: { 'engine.speed': 2200 } } },
+        '2',
+      ),
+    );
+    await settle();
+    expect(valEl.querySelector('output')!.textContent).toBe('2200 rpm');
+    expect(meterEl.querySelector('output')!.textContent).toBe('2200 rpm');
+    expect(meterEl.querySelector('meter')!.value).toBe(2200);
+
+    front.close();
   });
 });

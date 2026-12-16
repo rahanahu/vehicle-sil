@@ -823,4 +823,199 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
 
     front.close();
   });
+
+  it('tracks activePointerId across multi-pointer gestures, invalidates active pointercancel, and guards held-key & auto-repeat Enter across A->B', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.controls.patch({ stop: ok(), start: ok() });
+    const part = await mount('vsil-run-controls', front);
+    const stopBtn = button(part, 'Stop');
+    const startBtn = button(part, 'Start');
+
+    // 1. Multi-pointer on Stop: primary pointer (id=1) down on A -> secondary pointer (id=2) down/up/cancel ->
+    //    switch to B -> primary pointer (id=1) up + click => 0 calls to B!
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 1,
+        pointerType: 'touch',
+        button: 0,
+        bubbles: true,
+      }),
+    );
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 2,
+        pointerType: 'touch',
+        button: 0,
+        bubbles: true,
+      }),
+    );
+    window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 2, pointerType: 'touch' }));
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2, pointerType: 'touch' }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'touch' }));
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).not.toHaveBeenCalled();
+
+    // 2. Active pointercancel invalidates stray click immediately, while fresh press still works.
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 3,
+        pointerType: 'touch',
+        button: 0,
+        bubbles: true,
+      }),
+    );
+    window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 3, pointerType: 'touch' }));
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).not.toHaveBeenCalled();
+
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 4,
+        pointerType: 'touch',
+        button: 0,
+        bubbles: true,
+      }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 4, pointerType: 'touch' }));
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).toHaveBeenCalledTimes(1);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+    // 3. Auto-repeating Enter held across Run A -> Run B must NOT fall through to idle standalone click on B.
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    stopBtn.focus();
+    stopBtn.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', repeat: false, bubbles: true }),
+    );
+    stopBtn.click();
+    expect(front.spies.stop).toHaveBeenCalledTimes(2);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_A });
+
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    stopBtn.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true }),
+    );
+    stopBtn.click();
+    expect(front.spies.stop).toHaveBeenCalledTimes(2);
+
+    // Release Enter -> next fresh Enter on Run B succeeds!
+    stopBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+    stopBtn.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', repeat: false, bubbles: true }),
+    );
+    stopBtn.click();
+    stopBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+    expect(front.spies.stop).toHaveBeenCalledTimes(3);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+    // 4. Adjacent path: holding Space (with OS repeat: true) on SAME Run B still activates on keyup + click.
+    stopBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', repeat: false, bubbles: true }));
+    stopBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true }));
+    stopBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    stopBtn.click();
+    expect(front.spies.stop).toHaveBeenCalledTimes(4);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+    // 5. Held key set: holding Space + Enter simultaneously, releasing Enter while Space stays held keeps pin on A.
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    stopBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', repeat: false, bubbles: true }));
+    stopBtn.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', repeat: false, bubbles: true }),
+    );
+    stopBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    stopBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    stopBtn.click();
+    expect(front.spies.stop).toHaveBeenCalledTimes(4);
+
+    // 6. Start button multi-pointer + subscription-order hazard (none -> starting -> none with target: null).
+    front.cells.status.patch({ run: 'none', run_id: null, target: null });
+    startBtn.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 10,
+        pointerType: 'touch',
+        button: 0,
+        bubbles: true,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent('pointercancel', { pointerId: 11, pointerType: 'touch' }),
+    );
+    // Patch status ONLY (without updating controls.start / aria-disabled): none -> starting -> none.
+    front.cells.status.patch({ run: 'starting', run_id: null, target: null });
+    front.cells.status.patch({ run: 'none', run_id: null, target: null });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 10, pointerType: 'touch' }));
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).not.toHaveBeenCalled();
+
+    // Fresh Start press in none succeeds.
+    startBtn.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 12,
+        pointerType: 'touch',
+        button: 0,
+        bubbles: true,
+      }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 12, pointerType: 'touch' }));
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('resets speed select pin on Escape (real Chromium keyboard) so next Run B change is not dropped', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    const part = await mount('vsil-time-controls', front, { speeds: '0.5 1 5 max' });
+    const speedSel = part.querySelector('select')!;
+
+    // Open speed select via keyboard on Run A, dismiss with Escape (no blur/change), switch to Run B,
+    // then change Run B speed with ArrowDown => must succeed with TARGET_B.
+    speedSel.focus();
+    await userEvent.keyboard('{Space}');
+    await userEvent.keyboard('{Escape}');
+
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+
+    // Adjacent path: open on Run B, switch to Run A (invalidates pin), press Escape to dismiss, then ArrowDown on Run A succeeds.
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.focus();
+    await userEvent.keyboard('{Space}');
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{Escape}');
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(2);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
+
+    // Adjacent path: open on Run A, switch to Run B WITHOUT Escape -> ArrowDown is dropped and speed restored.
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.focus();
+    await userEvent.keyboard('{Space}');
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}');
+    await userEvent.keyboard('{Enter}');
+    await settle();
+
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(2);
+    expect(speedSel.value).toBe('1');
+  });
 });

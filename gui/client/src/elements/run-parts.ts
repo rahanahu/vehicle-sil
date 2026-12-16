@@ -1,6 +1,7 @@
 // The parts of the run: status, the run buttons and the time controls.
 import { onUiTextChange, uiText, watch } from '../index';
 import type { Front, FrontControls, FrontStatus, Intent, Reason, RunTarget } from '../index';
+import type { IntentStore } from './page-intent';
 import { Part, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
@@ -70,7 +71,15 @@ export class VsilStatusElement extends Part {
   }
 }
 
-const RUN_OPTION_ATTRS = new Set(['start-paused', 'record-can', 'record-events']);
+type RunOptionAttr = 'start-paused' | 'record-can' | 'record-events';
+type RunOptionKey = 'start_paused' | 'record_can' | 'record_events';
+
+const RUN_OPTION_ATTRS = new Set<string>(['start-paused', 'record-can', 'record-events']);
+const RUN_OPTION_KEY: Record<RunOptionAttr, RunOptionKey> = {
+  'start-paused': 'start_paused',
+  'record-can': 'record_can',
+  'record-events': 'record_events',
+};
 
 /** `<vsil-run-controls>`: Start (with the page's selection and the `intent` property), Stop and, after a first stop, force stop. */
 export class VsilRunControlsElement extends Part {
@@ -93,6 +102,8 @@ export class VsilRunControlsElement extends Part {
   }
   #intent: Intent | null = null;
   #syncingAttr = false;
+  readonly #authoredOptions = new Set<RunOptionAttr>();
+  readonly #seededIntents = new WeakSet<IntentStore>();
   #syncOptionsDom: (() => void) | null = null;
 
   get labelStart(): string {
@@ -127,21 +138,30 @@ export class VsilRunControlsElement extends Part {
     return readBoolAttr(this, 'start-paused');
   }
   set startPaused(value: boolean) {
-    this.toggleAttribute('start-paused', Boolean(value));
+    const on = Boolean(value);
+    if (on) this.#authoredOptions.add('start-paused');
+    else this.#authoredOptions.delete('start-paused');
+    this.toggleAttribute('start-paused', on);
   }
 
   get recordCan(): boolean {
     return readBoolAttr(this, 'record-can');
   }
   set recordCan(value: boolean) {
-    this.toggleAttribute('record-can', Boolean(value));
+    const on = Boolean(value);
+    if (on) this.#authoredOptions.add('record-can');
+    else this.#authoredOptions.delete('record-can');
+    this.toggleAttribute('record-can', on);
   }
 
   get recordEvents(): boolean {
     return readBoolAttr(this, 'record-events');
   }
   set recordEvents(value: boolean) {
-    this.toggleAttribute('record-events', Boolean(value));
+    const on = Boolean(value);
+    if (on) this.#authoredOptions.add('record-events');
+    else this.#authoredOptions.delete('record-events');
+    this.toggleAttribute('record-events', on);
   }
 
   constructor() {
@@ -164,15 +184,13 @@ export class VsilRunControlsElement extends Part {
     after: string | null,
   ): void {
     if (RUN_OPTION_ATTRS.has(name)) {
-      if (before === after || this.#syncingAttr || !this.isConnected) return;
+      if (this.#syncingAttr) return;
+      const attr = name as RunOptionAttr;
       const enabled = after !== null && after.toLowerCase() !== 'false';
-      const intentKey =
-        name === 'start-paused'
-          ? 'start_paused'
-          : name === 'record-can'
-            ? 'record_can'
-            : 'record_events';
-      this.intentStore().update({ [intentKey]: enabled ? true : undefined });
+      if (enabled) this.#authoredOptions.add(attr);
+      else this.#authoredOptions.delete(attr);
+      if (before === after || !this.isConnected) return;
+      this.intentStore().update({ [RUN_OPTION_KEY[attr]]: enabled ? true : undefined });
       this.#syncOptionsDom?.();
       return;
     }
@@ -244,13 +262,17 @@ export class VsilRunControlsElement extends Part {
     );
     const force = h('span', { class: 'vsil-force' }, forceBtn, forceWhy);
 
-    // Declarative run-option checkboxes synced two-way with attributes and the active `intentStore`.
-    const initialPatch: Partial<Intent> = {};
-    if (this.startPaused) initialPatch.start_paused = true;
-    if (this.recordCan) initialPatch.record_can = true;
-    if (this.recordEvents) initialPatch.record_events = true;
-    if (Object.keys(initialPatch).length > 0) {
-      intentStore.update(initialPatch);
+    // Seed authored host run-option attributes once per IntentStore so runtime-reflected checkbox state
+    // on an earlier Front never contaminates a newly bound Front's IntentStore.
+    if (!this.#seededIntents.has(intentStore)) {
+      this.#seededIntents.add(intentStore);
+      const initialPatch: Partial<Intent> = {};
+      if (this.#authoredOptions.has('start-paused')) initialPatch.start_paused = true;
+      if (this.#authoredOptions.has('record-can')) initialPatch.record_can = true;
+      if (this.#authoredOptions.has('record-events')) initialPatch.record_events = true;
+      if (Object.keys(initialPatch).length > 0) {
+        intentStore.update(initialPatch);
+      }
     }
 
     const makeOption = (
@@ -315,6 +337,17 @@ export class VsilRunControlsElement extends Part {
     this.own(onUiTextChange(syncLabels));
     this.own(() => {
       this.#syncOptionsDom = null;
+      this.#syncingAttr = true;
+      try {
+        for (const opt of allOptions) {
+          const authored = this.#authoredOptions.has(opt.attr);
+          if (this.hasAttribute(opt.attr) !== authored) {
+            this.toggleAttribute(opt.attr, authored);
+          }
+        }
+      } finally {
+        this.#syncingAttr = false;
+      }
     });
   }
 }
