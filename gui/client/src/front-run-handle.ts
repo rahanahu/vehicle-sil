@@ -2913,34 +2913,6 @@ export class RunHandleRegistry {
       }
       await this.waitHoldingForStep0(ackTarget, linkEpochAtStart, signal, cfg.deadline);
 
-      // Verify variable catalog metadata on T before sending POST api/write.
-      const peers = this.deps.low.variables.state.get().peers;
-      const grouped: Record<string, Record<string, WriteValue>> = {};
-      for (const entry of parsedParams) {
-        const peer = peers.find((p) => p.name === entry.ref.peer);
-        const info = peer?.variables.find((v) => v.name === entry.ref.name);
-        if (!info) {
-          throw this.deps.actions.record(
-            new ActionError(
-              'unknown-variable',
-              `staged parameter '${entry.key}' is not in this run: check the ECU and variable name`,
-              'unknown',
-              [],
-              makeLifecycleDetail(ackTarget, 'stage'),
-            ),
-          );
-        }
-        const problem = assertParameterMeta(
-          entry.key,
-          info,
-          'unknown',
-          makeLifecycleDetail(ackTarget, 'stage'),
-        );
-        if (problem) throw this.deps.actions.record(problem);
-        const peerWrites = (grouped[entry.ref.peer] ??= {});
-        peerWrites[entry.ref.name] = entry.value;
-      }
-
       // Step-0 dedicated gate reused across pre-send guard, waitQueue preNotifyGate, and pre-transport finalGateError.
       const refuseStep0Stage = (): ActionError | null => {
         const linkErr = this.deps.refuseWriteForLink();
@@ -3001,10 +2973,21 @@ export class RunHandleRegistry {
             'refused',
           );
         }
+        const vars = this.deps.low.variables.state.get();
+        if (vars.run_id !== ackTarget.run_id || vars.status !== 'ready') {
+          return new ActionError(
+            'not-ready',
+            vars.reason ??
+              'the variable catalog is no longer ready before Step-0 parameters were sent',
+            'unknown',
+            [],
+            makeLifecycleDetail(ackTarget, 'stage'),
+          );
+        }
         return null;
       };
 
-      // Final synchronous pre-send guard before staging POST api/write (same T, same L, online, paused, still holding).
+      // Final synchronous pre-send guard BEFORE reading peers / assertParameterMeta (same T, same L, online, paused, still holding, vars ready).
       if (this.deps.isClosed()) {
         throw new ActionError(
           'closed',
@@ -3047,6 +3030,34 @@ export class RunHandleRegistry {
             makeLifecycleDetail(ackTarget, 'stage'),
           ),
         );
+      }
+
+      // Verify variable catalog metadata on T before sending POST api/write.
+      const peers = this.deps.low.variables.state.get().peers;
+      const grouped: Record<string, Record<string, WriteValue>> = {};
+      for (const entry of parsedParams) {
+        const peer = peers.find((p) => p.name === entry.ref.peer);
+        const info = peer?.variables.find((v) => v.name === entry.ref.name);
+        if (!info) {
+          throw this.deps.actions.record(
+            new ActionError(
+              'unknown-variable',
+              `staged parameter '${entry.key}' is not in this run: check the ECU and variable name`,
+              'unknown',
+              [],
+              makeLifecycleDetail(ackTarget, 'stage'),
+            ),
+          );
+        }
+        const problem = assertParameterMeta(
+          entry.key,
+          info,
+          'unknown',
+          makeLifecycleDetail(ackTarget, 'stage'),
+        );
+        if (problem) throw this.deps.actions.record(problem);
+        const peerWrites = (grouped[entry.ref.peer] ??= {});
+        peerWrites[entry.ref.name] = entry.value;
       }
 
       let queued: FrontQueuedOperation;

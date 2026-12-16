@@ -3559,5 +3559,536 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         rig.front.run.attach({ instance: 'inst-2', run_id: 'sw-999' }).staged_operation,
       ).toBeNull();
     });
+
+    it('BLOCKING-1: checks refuseStep0Stage (including variables.state) before reading peers/assertParameterMeta on cross-run r2 switch and vars ready->failed (paused notification & waitQueue)', async () => {
+      // (a) Cross-run switch to r2 (with same-named role='input' and missing-variable variants) during paused notification
+      //     MUST reject with session-changed/unknown (0 POST api/write), never not-parameter or unknown-variable.
+      for (const r2Vars of [
+        [{ name: 'k_p', role: 'input' as const, writable: true }],
+        [{ name: 'other_param', role: 'parameter' as const, writable: true }],
+      ]) {
+        const ctx = await openRaw();
+        await ctx.deliver(
+          helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
+          { type: 'synced', run_id: null, last_seq: null },
+        );
+
+        const pending = ctx.front.run
+          .start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } })
+          .catch((e: unknown) => e as ActionError);
+
+        ctx.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await ctx.deliver(
+          {
+            type: 'session',
+            session: summary(
+              {
+                phase: 'starting',
+                launcher_state: stateEvent(1, { phase: 'starting', paused: true, holding: false }),
+              },
+              'r1',
+            ),
+          },
+          varsMsg('r1', 'ready'),
+        );
+
+        // Subscribe AFTER start() has entered waitHoldingForStep0 so waitHoldingForStep0 resolves first.
+        let switched = false;
+        const off = ctx.front.status.subscribe((s) => {
+          if (!switched && s.run === 'paused' && s.target?.run_id === 'r1') {
+            switched = true;
+            ctx.sendTo(ctx.fake.last(), [
+              {
+                type: 'session',
+                session: summary(
+                  {
+                    phase: 'waiting',
+                    launcher_state: stateEvent(1, {
+                      phase: 'waiting',
+                      paused: true,
+                      holding: true,
+                      paused_at_ms: 0,
+                      paused_at_ns: 0,
+                      time_epoch: 1,
+                    }),
+                  },
+                  'r2',
+                ),
+              },
+              varsMsg('r2', 'ready', r2Vars),
+            ]);
+          }
+        });
+
+        await ctx.deliver(
+          event(
+            stateEvent(2, {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            }),
+            'r1',
+          ),
+        );
+        off();
+
+        ctx.http.expectNone('api/write');
+        ctx.http.expectNone('api/stop-session');
+        ctx.http.expectNone('api/time');
+        const err = await pending;
+        expect(switched).toBe(true);
+        expect(err).toBeInstanceOf(ActionError);
+        expect(err).toMatchObject({
+          code: 'session-changed',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'stage' },
+        });
+
+        // Next legitimate operation on r2 still works cleanly.
+        const joinedR2 = await ctx.front.run.ensurePaused({}, { file: 'sim.yaml' });
+        expect(joinedR2.target).toEqual({ instance: 'inst-1', run_id: 'r2' });
+        expect(joinedR2.joined_existing).toBe(true);
+        ctx.front.close();
+      }
+
+      // (b1) vars: ready -> failed during paused notification -> not-ready/unknown (0 POST api/write).
+      {
+        const ctx = await openRaw();
+        await ctx.deliver(
+          helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
+          { type: 'synced', run_id: null, last_seq: null },
+        );
+
+        const pending = ctx.front.run
+          .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } })
+          .catch((e: unknown) => e as ActionError);
+
+        ctx.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await ctx.deliver(
+          {
+            type: 'session',
+            session: summary(
+              {
+                phase: 'starting',
+                launcher_state: stateEvent(1, { phase: 'starting', paused: true, holding: false }),
+              },
+              'r1',
+            ),
+          },
+          varsMsg('r1', 'ready'),
+        );
+
+        let failedVars = false;
+        const off = ctx.front.status.subscribe((s) => {
+          if (!failedVars && s.run === 'paused' && s.target?.run_id === 'r1') {
+            failedVars = true;
+            ctx.sendTo(ctx.fake.last(), [
+              varsMsg('r1', 'failed'),
+              event(pausedAt(3, 0, 1, { holding: true }), 'r1'),
+            ]);
+          }
+        });
+
+        await ctx.deliver(
+          event(
+            stateEvent(2, {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            }),
+            'r1',
+          ),
+        );
+        off();
+
+        ctx.http.expectNone('api/write');
+        ctx.http.expectNone('api/stop-session');
+        ctx.http.expectNone('api/time');
+        const err = await pending;
+        expect(failedVars).toBe(true);
+        expect(err).toBeInstanceOf(ActionError);
+        expect(err).toMatchObject({
+          code: 'not-ready',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'stage' },
+        });
+
+        // Next legitimate operation on r1 still works.
+        const stopP = ctx.front.run.stop();
+        ctx.http
+          .expectOne('api/stop-session')
+          .flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await expect(stopP).resolves.toBeUndefined();
+        ctx.front.close();
+      }
+
+      // (b2) vars: ready -> failed while waiting in waitQueue behind an earlier write on the same key -> not-ready/unknown (0 extra POST api/write).
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+
+        const pending = rig.front.run
+          .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 7 } })
+          .catch((e: unknown) => e as ActionError);
+        rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+
+        await rig.deliver(
+          {
+            type: 'session',
+            session: summary(
+              {
+                phase: 'starting',
+                launcher_state: stateEvent(1, { phase: 'starting', paused: true, holding: false }),
+              },
+              'r1',
+            ),
+          },
+          varsMsg('r1', 'ready'),
+        );
+        const blockerWrite = rig.front
+          .variable('Engine.k_p')
+          .enqueue(1)
+          .catch(() => undefined);
+        const blockerReq = rig.http.expectOne('api/write');
+
+        // Enter holding=true -> Step-0 admission waits in waitQueue behind blockerWrite.
+        await rig.deliver(
+          event(
+            stateEvent(2, {
+              phase: 'waiting',
+              paused: true,
+              holding: true,
+              paused_at_ms: 0,
+              paused_at_ns: 0,
+              time_epoch: 1,
+            }),
+            'r1',
+          ),
+        );
+        rig.http.expectNone('api/write');
+
+        // Transition vars ready -> failed while r1 remains paused/holding and Step-0 is queued.
+        await rig.deliver(varsMsg('r1', 'failed'));
+
+        // Complete blockerWrite -> waitQueue dequeues Step-0 admission -> refuseStep0Stage MUST reject with not-ready and 0 extra POST api/write!
+        blockerReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 1 });
+        await blockerWrite;
+        rig.http.expectNone('api/write');
+        rig.http.expectNone('api/stop-session');
+        rig.http.expectNone('api/time');
+        const err = await pending;
+        expect(err).toBeInstanceOf(ActionError);
+        expect(err).toMatchObject({
+          code: 'not-ready',
+          outcome: 'unknown',
+          detail: { instance: 'inst-1', run_id: 'r1', stage: 'stage' },
+        });
+      }
+
+      // Normal control: same run r1 stays holding=true and vars ready -> POST api/write succeeds cleanly.
+      {
+        const rig = await open();
+        await syncIdle(rig, 'inst-1');
+        const p = rig.front.run.ensurePaused(
+          {},
+          { file: 'sim.yaml', parameters: { 'Engine.k_p': 6.25 } },
+        );
+        rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await rig.deliver(
+          {
+            type: 'session',
+            session: summary(
+              {
+                phase: 'waiting',
+                launcher_state: stateEvent(2, {
+                  phase: 'waiting',
+                  paused: true,
+                  holding: true,
+                  paused_at_ms: 0,
+                  paused_at_ns: 0,
+                  time_epoch: 1,
+                }),
+              },
+              'r1',
+            ),
+          },
+          varsMsg('r1', 'ready'),
+        );
+        const wReq = rig.http.expectOne('api/write');
+        expect(wReq.request.body).toMatchObject({ writes: { Engine: { k_p: 6.25 } } });
+        wReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 11 });
+        const handle = await p;
+        expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+        expect(handle.staged_operation?.seq).toBe(11);
+      }
+    });
+
+    it('BLOCKING-2: late-registered front.status.subscribe injecting running/paused=false/holding=false inside paused notification blocks EXT-2A (0 api/write) and rejects EXT-2B (new-start & existing-join) with interrupted in both default and batchMs: 0 modes', async () => {
+      const resumeState = () =>
+        event(
+          stateEvent(
+            3,
+            {
+              phase: 'running',
+              paused: false,
+              holding: false,
+              paused_at_ms: null,
+              paused_at_ns: null,
+              time_epoch: 2,
+            },
+            { pause: ok, resume: ok },
+          ),
+          'r1',
+        );
+
+      for (const batchMode of ['default', 'zero'] as const) {
+        const opts = batchMode === 'zero' ? { batchMs: 0 } : {};
+
+        // 1. EXT-2A (start & ensurePaused with parameters): subscriber registered AFTER waitHoldingForStep0 subscribes.
+        for (const mode of ['start', 'ensurePaused'] as const) {
+          const ctx = await openRaw(opts);
+          await ctx.deliver(
+            helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
+            { type: 'synced', run_id: null, last_seq: null },
+          );
+
+          const pending = (
+            mode === 'start'
+              ? ctx.front.run.start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } })
+              : ctx.front.run.ensurePaused(
+                  {},
+                  { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
+                )
+          ).catch((e: unknown) => e as ActionError);
+
+          ctx.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+          await ctx.deliver(
+            {
+              type: 'session',
+              session: summary(
+                {
+                  phase: 'starting',
+                  launcher_state: stateEvent(1, {
+                    phase: 'starting',
+                    paused: true,
+                    holding: false,
+                  }),
+                },
+                'r1',
+              ),
+            },
+            varsMsg('r1', 'ready'),
+          );
+
+          // Register AFTER start()/ensurePaused() entered waitHoldingForStep0.
+          let injected = false;
+          const off = ctx.front.status.subscribe((s) => {
+            if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+              injected = true;
+              ctx.sendTo(ctx.fake.last(), [resumeState()]);
+            }
+          });
+
+          await ctx.deliver(
+            event(
+              stateEvent(2, {
+                phase: 'waiting',
+                paused: true,
+                holding: true,
+                paused_at_ms: 0,
+                paused_at_ns: 0,
+                time_epoch: 1,
+              }),
+              'r1',
+            ),
+          );
+          off();
+
+          ctx.http.expectNone('api/write');
+          ctx.http.expectNone('api/stop-session');
+          ctx.http.expectNone('api/time');
+          const err = await pending;
+          expect(injected, `EXT-2A/${batchMode}/${mode}`).toBe(true);
+          expect(err, `EXT-2A/${batchMode}/${mode}`).toBeInstanceOf(ActionError);
+          expect(err, `EXT-2A/${batchMode}/${mode}`).toMatchObject({
+            code: 'parameter',
+            outcome: 'unknown',
+            detail: { instance: 'inst-1', run_id: 'r1', stage: 'stage' },
+          });
+          ctx.front.close();
+        }
+
+        // 2. EXT-2B (new-start ensurePaused, no parameters): subscriber registered AFTER waitPausedAndCatalogReady subscribes.
+        {
+          const ctx = await openRaw(opts);
+          await ctx.deliver(
+            helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
+            { type: 'synced', run_id: null, last_seq: null },
+          );
+
+          const pending = ctx.front.run
+            .ensurePaused({}, { file: 'sim.yaml' })
+            .catch((e: unknown) => e as ActionError);
+          ctx.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+          await ctx.deliver(
+            {
+              type: 'session',
+              session: summary(
+                {
+                  phase: 'starting',
+                  launcher_state: stateEvent(1, {
+                    phase: 'starting',
+                    paused: true,
+                    holding: false,
+                  }),
+                },
+                'r1',
+              ),
+            },
+            varsMsg('r1', 'ready'),
+          );
+
+          let injected = false;
+          const off = ctx.front.status.subscribe((s) => {
+            if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+              injected = true;
+              ctx.sendTo(ctx.fake.last(), [resumeState()]);
+            }
+          });
+
+          await ctx.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+          off();
+
+          ctx.http.expectNone('api/time');
+          ctx.http.expectNone('api/stop-session');
+          const err = await pending;
+          expect(injected, `EXT-2B-new/${batchMode}`).toBe(true);
+          expect(err, `EXT-2B-new/${batchMode}`).toBeInstanceOf(ActionError);
+          expect(err, `EXT-2B-new/${batchMode}`).toMatchObject({
+            code: 'interrupted',
+            outcome: 'unknown',
+            detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
+          });
+          ctx.front.close();
+        }
+
+        // 3. EXT-2B (existing-join ensurePaused): subscriber registered AFTER ensurePaused() subscribes.
+        {
+          const ctx = await openRaw(opts);
+          await ctx.deliver(
+            helloMsg({
+              instance: 'inst-1',
+              session: summary(
+                {
+                  phase: 'starting',
+                  launcher_state: stateEvent(1, {
+                    phase: 'starting',
+                    paused: true,
+                    holding: false,
+                  }),
+                },
+                'r1',
+              ),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            varsMsg('r1', 'ready'),
+            { type: 'synced', run_id: 'r1', last_seq: 1 },
+          );
+
+          const pending = ctx.front.run
+            .ensurePaused({}, { file: 'sim.yaml' })
+            .catch((e: unknown) => e as ActionError);
+
+          // Register AFTER ensurePaused() synchronously entered waitPausedAndCatalogReady.
+          let injected = false;
+          const off = ctx.front.status.subscribe((s) => {
+            if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
+              injected = true;
+              ctx.sendTo(ctx.fake.last(), [resumeState()]);
+            }
+          });
+
+          await ctx.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+          off();
+
+          ctx.http.expectNone('api/time');
+          ctx.http.expectNone('api/stop-session');
+          const err = await pending;
+          expect(injected, `EXT-2B-existing/${batchMode}`).toBe(true);
+          expect(err, `EXT-2B-existing/${batchMode}`).toBeInstanceOf(ActionError);
+          expect(err, `EXT-2B-existing/${batchMode}`).toMatchObject({
+            code: 'interrupted',
+            outcome: 'refused',
+            detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
+          });
+
+          // Next legitimate ensurePaused cleanly pauses and joins the running simulation.
+          const p2 = ctx.front.run.ensurePaused({}, { file: 'sim.yaml' });
+          const pauseReq = ctx.http.expectOne('api/time');
+          expect((pauseReq.request.body as Record<string, unknown>)['command']).toBe('pause');
+          pauseReq.flush({
+            run_id: 'r1',
+            command: { command: 'pause' },
+            decision: {
+              accepted: true,
+              command: 'pause',
+              id: 1,
+              seq: 4,
+              reason: null,
+              message: null,
+              time_epoch: 3,
+            },
+          });
+          await ctx.deliver(event(pausedAt(5, 50, 3), 'r1'));
+          const h2 = await p2;
+          expect(h2.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+          expect(h2.joined_existing).toBe(true);
+          ctx.front.close();
+        }
+
+        // 4. Normal control with late subscriber observing paused (no resume injection) -> completes cleanly.
+        {
+          const ctx = await openRaw(opts);
+          await ctx.deliver(
+            helloMsg({
+              instance: 'inst-1',
+              session: summary(
+                {
+                  phase: 'starting',
+                  launcher_state: stateEvent(1, {
+                    phase: 'starting',
+                    paused: true,
+                    holding: false,
+                  }),
+                },
+                'r1',
+              ),
+              allowed: serverAllowed(1, alreadyRunning, ok),
+            }),
+            varsMsg('r1', 'ready'),
+            { type: 'synced', run_id: 'r1', last_seq: 1 },
+          );
+          const pending = ctx.front.run.ensurePaused({}, { file: 'sim.yaml' });
+          let sawPaused = false;
+          const off = ctx.front.status.subscribe((s) => {
+            if (s.run === 'paused' && s.target?.run_id === 'r1') sawPaused = true;
+          });
+          await ctx.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
+          off();
+          const h = await pending;
+          expect(sawPaused, `normal/${batchMode}`).toBe(true);
+          expect(h.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+          expect(h.joined_existing).toBe(true);
+          expect(h.status.get().state).toBe('paused');
+          ctx.front.close();
+        }
+      }
+    });
   });
 });

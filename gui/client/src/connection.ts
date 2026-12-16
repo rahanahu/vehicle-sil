@@ -195,6 +195,7 @@ export class Connection implements ClientConnection {
   private batchTimerDeadline = 0;
   private flushQueued = false;
   private flushing = false;
+  private flushingRevision: number | null = null;
   private flushAgain = false;
   private pending: unknown[] = [];
 
@@ -343,8 +344,14 @@ export class Connection implements ClientConnection {
       return;
     }
     this.flushing = true;
+    this.flushingRevision = this.attemptRevision;
     try {
       do {
+        clearTimeout(this.batchTimer);
+        this.batchTimer = undefined;
+        this.batchTimerStartedAt = 0;
+        this.batchTimerDeadline = 0;
+        this.flushQueued = false;
         this.flushAgain = false;
         const batch = this.pending;
         this.pending = [];
@@ -358,11 +365,16 @@ export class Connection implements ClientConnection {
       } while (this.flushAgain && this.pending.length > 0);
     } finally {
       this.flushing = false;
+      this.flushingRevision = null;
       this.flushAgain = false;
     }
   }
 
   private scheduleImmediateFlush(): void {
+    if (this.flushing && this.flushingRevision === this.attemptRevision) {
+      this.flushAgain = true;
+      return;
+    }
     if (this.flushQueued) return;
     this.flushQueued = true;
     const revision = this.attemptRevision;
