@@ -1,6 +1,12 @@
 ---
 name: state-machine-design
-description: Check a change to state, cache validity, command correlation, ownership, asynchronous dispatch or reentrant cleanup. Use for design, regression selection or an assigned challenge. Skip routine edits that leave these behaviors unchanged.
+description: >-
+  Use when designing, implementing, fixing, refactoring or reviewing
+  behavior that depends on prior events, operation order or lifetime.
+  Covers state transitions, ownership, target validity, asynchronous
+  completion, stale responses, cancellation, timeout, reconnect,
+  reentrancy, cleanup and cache invalidation.
+  Skip changes that preserve these behaviors.
 ---
 
 # Check one stateful decision
