@@ -603,17 +603,50 @@ export class RunPage {
       this.destroyRef.onDestroy(() => view.removeEventListener('hashchange', onHashChange));
     }
 
-    // Reset touched flags and sync raw text fields if draft clears/resets numeric fields externally
+    // Sync local numeric text inputs when LaunchDraft clears/resets or updates values externally,
+    // without clobbering active invalid input or resetting stopAtTouched while stopAtInvalid holds.
     let lastFileKey: string | null = this.selected();
     effect(() => {
       const file = this.selected();
-      if (file !== lastFileKey) {
-        lastFileKey = file;
-        untracked(() => {
-          this.stopAtTouched.set(false);
-          this.recordAfterFailTouched.set(false);
-        });
-      }
+      const selection = this.draftSelection();
+      const stopInvalid = this.stopAtInvalid();
+      const tailInvalid = this.recordAfterFailInvalid();
+      untracked(() => {
+        if (file !== lastFileKey) {
+          lastFileKey = file;
+          if (!stopInvalid) this.stopAtTouched.set(false);
+          if (!tailInvalid) this.recordAfterFailTouched.set(false);
+        }
+        if (!stopInvalid) {
+          const expectedStop = selection.stop_at_ms !== null ? String(selection.stop_at_ms) : '';
+          const rawStop = this.stopAtText().trim();
+          const stopMatches =
+            selection.stop_at_ms === null
+              ? rawStop === ''
+              : rawStop !== '' &&
+                !isInvalidPositiveInt(rawStop, STOP_AT_MS_MAX) &&
+                Number(rawStop) === selection.stop_at_ms;
+          if (!stopMatches) {
+            this.stopAtText.set(expectedStop);
+            this.stopAtTouched.set(false);
+          }
+        }
+        if (!tailInvalid) {
+          const expectedTail =
+            selection.record_after_fail_ms !== null ? String(selection.record_after_fail_ms) : '';
+          const rawTail = this.recordAfterFailMs().trim();
+          const tailMatches =
+            selection.record_after_fail_ms === null
+              ? rawTail === ''
+              : rawTail !== '' &&
+                !isInvalidPositiveInt(rawTail, RECORD_AFTER_FAIL_MS_MAX) &&
+                Number(rawTail) === selection.record_after_fail_ms;
+          if (!tailMatches) {
+            this.recordAfterFailMs.set(expectedTail);
+            this.recordAfterFailTouched.set(false);
+          }
+        }
+      });
     });
 
     let lastAdvancedFile: string | null | undefined = undefined;

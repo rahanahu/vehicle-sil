@@ -308,7 +308,22 @@ export class VsilConnectElement extends Part {
       prev?.abort();
     };
 
+    const isRealDraft = (): boolean =>
+      draft !== null && resolved !== null && !resolved.isPageBridge();
+
+    const renderFindingsFromCheck = (result: CheckResult, intent: Intent) => {
+      findings.replaceChildren(
+        ...findingsFor(result, intent, network).map(({ text, finding }) => {
+          const item = h('li', {}, text);
+          setData(item, 'severity', finding.severity);
+          setData(item, 'code', finding.code);
+          return item;
+        }),
+      );
+    };
+
     const check = () => {
+      if (isRealDraft() && draft!.get().check.status === 'deferred') return;
       const target = currentCheckTarget();
       if (target === null) return;
       const asked = ++checks;
@@ -320,14 +335,7 @@ export class VsilConnectElement extends Part {
         (result) => {
           if (!alive() || asked !== checks || signal.aborted) return;
           relisted = false;
-          findings.replaceChildren(
-            ...findingsFor(result, target.intent, network).map(({ text, finding }) => {
-              const item = h('li', {}, text);
-              setData(item, 'severity', finding.severity);
-              setData(item, 'code', finding.code);
-              return item;
-            }),
-          );
+          renderFindingsFromCheck(result, target.intent);
         },
         (error: unknown) => {
           // An abort is not a failure: the part has asked, or will ask, about the intent that replaced it.
@@ -396,7 +404,28 @@ export class VsilConnectElement extends Part {
         findings.replaceChildren();
         return;
       }
-      if (keyOf(target.intent, target.file) === checked) return;
+      const targetKey = keyOf(target.intent, target.file);
+      if (isRealDraft()) {
+        const snap = draft!.get();
+        // Respect LaunchDraft's deferCheckWhileRunning: never leak POST /api/check while deferred.
+        if (snap.check.status === 'deferred') {
+          checks++;
+          stopAsking();
+          checked = null;
+          findings.replaceChildren();
+          return;
+        }
+        // Reuse the LaunchDraft check result directly when it already matches the current target.
+        if (snap.check.matchesCurrent && snap.check.result !== null) {
+          checks++;
+          stopAsking();
+          checked = targetKey;
+          relisted = false;
+          renderFindingsFromCheck(snap.check.result, target.intent);
+          return;
+        }
+      }
+      if (targetKey === checked) return;
       stopAsking();
       timer = setTimeout(check, CHECK_DELAY_MS);
     };

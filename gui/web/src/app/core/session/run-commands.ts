@@ -491,7 +491,8 @@ export class RunCommands {
       return true;
     } catch (error: unknown) {
       if (!(error instanceof ActionError)) throw error;
-      if (this.status().problem === null) {
+      const problem = this.status().problem;
+      if (problem?.code !== error.code || problem.message !== error.message) {
         const formatted = formatDraftRefusal({ code: error.code, message: error.message });
         this.localStartErrorState.set({
           revision: snap.revision,

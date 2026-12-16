@@ -125,4 +125,37 @@ describe('RunPage: stop-at lifecycle', () => {
     await feed([passCheckEvent]);
     expect(input.value).toBe('250');
   });
+
+  it('keeps stop-at error visible across file switch while stopAtInvalid holds, and clears raw text on draft.reset()', async () => {
+    const fixture = await openWithFiles();
+    const commands = TestBed.inject(RunCommands);
+    const page = harness.runPage<{ selectFile: (f: string) => void }>(fixture);
+    const input = stopAtInput(fixture);
+
+    // Type invalid '0' and blur -> stop-at error visible
+    input.value = '0';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new Event('blur'));
+    TestBed.tick();
+    expect(commands.draftSnapshot().validation.stopAtInvalid).toBe(true);
+    expect(fixture.nativeElement.querySelector('#stop-at-error')?.textContent).toContain(
+      '停止時刻は 1 から',
+    );
+
+    // Switching config file preserves stop_at_ms / stopAtInvalid -> #stop-at-error MUST remain visible
+    page.selectFile(harness.configPath(1));
+    TestBed.tick();
+    expect(commands.draftSnapshot().validation.stopAtInvalid).toBe(true);
+    expect(input.value).toBe('0');
+    expect(fixture.nativeElement.querySelector('#stop-at-error')?.textContent).toContain(
+      '停止時刻は 1 から',
+    );
+
+    // External draft.reset() clears stopAtInvalid & stop_at_ms -> input syncs back to ''
+    commands.draft.reset();
+    TestBed.tick();
+    expect(commands.draftSnapshot().validation.stopAtInvalid).toBe(false);
+    expect(input.value).toBe('');
+    expect(fixture.nativeElement.querySelector('#stop-at-error')).toBeNull();
+  });
 });

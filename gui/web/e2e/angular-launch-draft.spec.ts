@@ -9,6 +9,7 @@ import {
   inSync,
   openAdvancedOptions,
   press,
+  result,
   selectOption,
   startButton,
   stopButton,
@@ -18,7 +19,7 @@ import { Target, stopRun } from './support/variables-page';
 
 const FEATURES =
   'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,scenario,' +
-  'control-server,scenario-control,scenario-end-ms,scenario-handover,scenario-cases,scenario-templates';
+  'control-server,scenario-control,scenario-end-ms,scenario-handover,scenario-cases,scenario-templates,record-after-fail';
 
 const TYPED_SCENARIO_YAML = [
   'vehicle_sil_scenario: 2',
@@ -31,6 +32,9 @@ const TYPED_SCENARIO_YAML = [
   '  normal:',
   '    params:',
   '      throttle: 55',
+  '  fast:',
+  '    params:',
+  '      throttle: 85',
   'steps:',
   '  - at_ms: 0',
   '    set: { Engine.engine.demand: 50 }',
@@ -220,15 +224,32 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     const scenarioRunReq = page.waitForRequest(
       (req) => req.url().endsWith('/api/run') && req.method() === 'POST',
     );
+    const scenarioRunRes = page.waitForResponse(
+      (res) => res.url().endsWith('/api/run') && res.request().method() === 'POST',
+    );
     await press(startButton(page));
     const scenarioRunBody = (await scenarioRunReq).postDataJSON() as Record<string, unknown>;
     expect(scenarioRunBody['scenario']).toBe('scenarios/cases_typed.yaml');
     expect(scenarioRunBody['case']).toBe('normal');
     expect(scenarioRunBody['start_paused']).toBeUndefined();
+    const scenarioStarted = (await (await scenarioRunRes).json()) as { run_id: string };
 
-    // Wait for scenario run to finish cleanly
-    await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true', {
-      timeout: RUN_TIMEOUT,
+    // Wait for the specific scenario run result card to appear (not the prior ended Free-Run)
+    await expect(result(page, scenarioStarted.run_id)).toBeVisible({ timeout: RUN_TIMEOUT });
+
+    // Regression: invalid record-after-fail-ms text clears cleanly when switching case (no stale 'abc')
+    const tailInput = page.getByTestId('record-after-fail-ms');
+    await tailInput.fill('abc');
+    await tailInput.blur();
+    await expect(startButton(page)).toHaveAttribute('aria-disabled', 'true');
+    const fastCheck = page.waitForResponse(
+      (res) => res.url().endsWith('/api/check') && res.status() === 200,
+    );
+    await selectOption(page, page.getByTestId('case-select'), /fast/);
+    await fastCheck;
+    await expect(tailInput).toHaveValue('');
+    await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+      timeout: scaled(10_000),
     });
   });
 
@@ -320,10 +341,8 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     });
     expect(otherStart.status(), await otherStart.text()).toBe(200);
     const otherStarted = (await otherStart.json()) as { run_id: string };
+    await expect(result(page, otherStarted.run_id)).toBeVisible({ timeout: RUN_TIMEOUT });
     await expect(page.getByTestId('scenario-rerun')).toBeVisible({ timeout: RUN_TIMEOUT });
-    await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true', {
-      timeout: RUN_TIMEOUT,
-    });
     // Preferred speed stays 2 (never overwritten by other screen's 'max')
     await expect(page.getByTestId('header-speed-2')).toHaveAttribute('aria-pressed', 'true');
 
@@ -331,15 +350,17 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     const rerunReq = page.waitForRequest(
       (req) => req.url().endsWith('/api/run') && req.method() === 'POST',
     );
+    const rerunRes = page.waitForResponse(
+      (res) => res.url().endsWith('/api/run') && res.request().method() === 'POST',
+    );
     await page.getByTestId('scenario-rerun').click();
     const rerunBody = (await rerunReq).postDataJSON() as Record<string, unknown>;
     expect(rerunBody['scenario']).toBe('scenarios/cases_typed.yaml');
     expect(rerunBody['speed']).toBe('max');
     expect((rerunBody['if_current'] as { run_id?: string })?.run_id).toBe(otherStarted.run_id);
+    const rerunStarted = (await (await rerunRes).json()) as { run_id: string };
 
-    await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true', {
-      timeout: RUN_TIMEOUT,
-    });
+    await expect(result(page, rerunStarted.run_id)).toBeVisible({ timeout: RUN_TIMEOUT });
     await expect(page.getByTestId('header-speed-2')).toHaveAttribute('aria-pressed', 'true');
   });
 

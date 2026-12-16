@@ -523,4 +523,27 @@ describe('RunCommands', () => {
     starting.set(false);
     expect(commands.selfRunStartedSeq()).toBe(1);
   });
+
+  it('surfaces local LaunchDraft start refusal even when front.status.problem is non-null from a prior failed run', async () => {
+    status.set({
+      ...status.get(),
+      run: 'ended',
+      problem: { code: 'run-failed', message: 'previous scenario failed' },
+    });
+    commands.draft.update({ scenario: 'scenarios/throttle.yaml' });
+    await commands.draft.check();
+    commands.stageParameters({ 'Engine.engine.mode': 1 });
+
+    const ok = await commands.startDraft();
+    expect(ok).toBe(false);
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(commands.failure()).toMatchObject({
+      op: 'start',
+      problem: { code: 'staged-parameters-with-scenario' },
+    });
+
+    // Editing the draft clears the local start failure cleanly
+    commands.clearStagedParameters();
+    expect(commands.failure()?.problem.code).not.toBe('staged-parameters-with-scenario');
+  });
 });

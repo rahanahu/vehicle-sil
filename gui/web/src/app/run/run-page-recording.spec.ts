@@ -240,6 +240,48 @@ describe('RunPage: recording options', () => {
     expect(element<HTMLInputElement>(reloaded, 'record-after-fail-ms').value).toBe('');
   });
 
+  it('clears invalid record-after-fail-ms raw text on scenario switch and syncs external draft updates', async () => {
+    const scenario = harness.scenarioPath();
+    const app = harness.appWith('record-after-fail');
+    const fixture = await openWithFiles({ app });
+    const commands = TestBed.inject(RunCommands);
+    const page = harness.runPage<{ selectScenario: (s: string | null) => void }>(fixture);
+    const tailInput = () => element<HTMLInputElement>(fixture, 'record-after-fail-ms');
+
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    page.selectScenario(scenario);
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    // Enter invalid text -> Start blocked
+    type(tailInput(), 'abc', true);
+    expect(commands.draftSnapshot().validation.recordAfterFailInvalid).toBe(true);
+    expect(text(fixture, 'blocked')).toContain('失敗後の追加記録は 1 から 600000 までの整数');
+
+    // Switching back to manual / another scenario clears recordAfterFailInvalid in LaunchDraft -> raw input syncs to ''
+    page.selectScenario(null);
+    TestBed.tick();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    page.selectScenario(scenario);
+    TestBed.tick();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+    expect(tailInput().value).toBe('');
+    expect(commands.draftSnapshot().validation.recordAfterFailInvalid).toBe(false);
+    expect(text(fixture, 'blocked')).toBe('');
+
+    // External draft.update({ record_after_fail_ms }) syncs the visible input text
+    commands.draft.update({ record_after_fail_ms: 450 });
+    TestBed.tick();
+    expect(tailInput().value).toBe('450');
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+  });
+
   it('shows Recorded signals on manual runs when manual-timeline is advertised, keeps record-after-fail scenario-only, and renders the manual timeline card', async () => {
     const app = harness.appWith('record-signals', 'record-after-fail', 'manual-timeline');
     const engineSpeed = checkWith([

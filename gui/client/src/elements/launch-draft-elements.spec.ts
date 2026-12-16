@@ -1298,4 +1298,73 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     customDraft.dispose();
     customSpeed.dispose();
   });
+
+  it('<vsil-connect> respects LaunchDraft deferCheckWhileRunning (0 check calls while active, renders findings on run end)', async () => {
+    vi.useFakeTimers();
+    try {
+      const front = fakeFront();
+      front.cells.status.patch({ link: 'online', run: 'running', file: 'connect.yaml' });
+      front.spies.configs.mockResolvedValue({
+        files: [{ path: 'connect.yaml', simulation: true }],
+        truncated: false,
+      });
+      front.spies.scenarios.mockResolvedValue([]);
+      front.spies.check.mockResolvedValue({
+        vehicle_sil_check: 2,
+        ok: true,
+        file: 'connect.yaml',
+        participants: [],
+        findings: [
+          {
+            severity: 'warning',
+            code: 'connect-note',
+            message: 'interface note on ETH_EXT',
+            network: 'ETH_EXT',
+            participant: 'bridge.ETH_EXT',
+            file: null,
+            line: null,
+          },
+        ],
+      });
+
+      const draft = createLaunchDraft(front, {
+        mode: 'selector',
+        initialFilePolicy: 'default',
+        checkMode: 'auto',
+        checkDelayMs: 50,
+        deferCheckWhileRunning: true,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const conn = document.createElement('vsil-connect');
+      conn.client = front;
+      conn.draft = draft;
+      conn.network = 'ETH_EXT';
+      document.body.append(conn);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Select an interface while Run is active -> LaunchDraft is deferred, <vsil-connect> MUST send 0 checks
+      draft.setConnect('ETH_EXT', 'fake0');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(draft.get().check.status).toBe('deferred');
+      expect(front.spies.check).toHaveBeenCalledTimes(0);
+
+      // Run ends -> LaunchDraft auto-rechecks once and <vsil-connect> reuses the result (no duplicate check)
+      front.cells.status.patch({ run: 'ended' });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(front.spies.check).toHaveBeenCalledTimes(1);
+      expect(front.spies.check).toHaveBeenLastCalledWith(
+        { connect: { ETH_EXT: 'fake0' } },
+        expect.objectContaining({ file: 'connect.yaml' }),
+      );
+      expect(conn.querySelector('.vsil-findings')?.textContent).toContain(
+        'interface note on ETH_EXT',
+      );
+
+      conn.remove();
+      draft.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
