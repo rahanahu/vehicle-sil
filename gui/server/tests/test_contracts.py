@@ -112,6 +112,7 @@ def test_omit_only_fields_reject_null_at_runtime_and_emit_no_null_in_json_schema
         (C.RunRequest, {"file": "a.yaml", "stop_at_ms": None}),
         (C.RunRequest, {"file": "a.yaml", "scenario": None}),
         (C.RunRequest, {"file": "a.yaml", "after_scenario": None}),
+        (C.RunRequest, {"file": "a.yaml", "if_current": None}),
         (C.StopSessionRequest, {"run_id": "r1", "instance": "i1", "force": None}),
         (C.WriteRequest, {"run_id": "r1", "instance": None, "writes": {"E": {"x": 1}}}),
         (C.WriteRequest, {"run_id": "r1", "instance": "i1", "writes": {"E": {"x": 1}}, "late": None}),
@@ -128,10 +129,17 @@ def test_omit_only_fields_reject_null_at_runtime_and_emit_no_null_in_json_schema
         with pytest.raises(ValidationError):
             model.model_validate(bad)
 
-    for model in (C.RunRequest, C.StopSessionRequest, C.PrepareRequest, C.DescribeRequest, C.CliReadyMessage, C.CanExportCreateRequest):
+    for model in (C.CheckFileRequest, C.StopSessionRequest, C.PrepareRequest, C.DescribeRequest, C.CliReadyMessage, C.CanExportCreateRequest):
         schema = model.model_json_schema(schema_generator=C.ContractJsonSchemaGenerator)
         jsonschema.Draft202012Validator.check_schema(schema)
         assert _collect_null_schemas(schema) == [], (model.__name__, schema)
+
+    run_schema = C.RunRequest.model_json_schema(schema_generator=C.ContractJsonSchemaGenerator)
+    jsonschema.Draft202012Validator.check_schema(run_schema)
+    assert _collect_null_schemas(run_schema) == [
+        "$defs.RunStartCondition.properties.run_id.anyOf[1]",
+    ], run_schema
+    assert "type" not in run_schema["properties"]["if_current"]
 
     err_schema = C.ErrorResponse.model_json_schema(schema_generator=C.ContractJsonSchemaGenerator)
     jsonschema.Draft202012Validator.check_schema(err_schema)
@@ -1439,8 +1447,11 @@ def test_contracts_constants_and_request_fields_stay_in_sync() -> None:
     assert C.STEP_MS_MAX == protocol.STEP_MS_MAX
     assert C.MAX_ID == protocol.MAX_ID
     assert C.TIME_COMMANDS == protocol.TIME_COMMANDS
-    assert set(C.REQUEST_FIELDS) == set(C.model_allowed_fields(C.RunRequest))
+    assert set(C.REQUEST_FIELDS) == set(C.model_allowed_fields(C.CheckFileRequest))
+    assert set(C.RUN_FIELDS) == set(C.model_allowed_fields(C.RunRequest))
+    assert set(C.RUN_FIELDS) == set(C.REQUEST_FIELDS) | {"if_current"}
     assert len(C.REQUEST_FIELDS) == len(set(C.REQUEST_FIELDS))
+    assert len(C.RUN_FIELDS) == len(set(C.RUN_FIELDS))
     assert set(C.CHECK_FIELDS) == set(C.REQUEST_FIELDS) | {"text"}
 
 
@@ -2355,6 +2366,63 @@ def test_step_and_read_staged_operation_seq_uint64_bounds_and_nested_write_outco
     }
     with pytest.raises(ValidationError):
         C.StepAndReadResponse.model_validate(flat_resp)
+
+
+def test_run_request_if_current_and_check_request_separation() -> None:
+    """Separates RunRequest (`if_current`) from CheckFileRequest and validates RunStartCondition."""
+    from vehicle_sil_gui.openapi import build_openapi_document
+
+    assert C.RunRequest is not C.CheckFileRequest
+    assert issubclass(C.RunRequest, C.CheckFileRequest)
+
+    for good_cond in (
+        {"instance": "inst-1", "run_id": None},
+        {"instance": "inst-1", "run_id": "inst-1-1"},
+    ):
+        cond = C.RunStartCondition.model_validate(good_cond)
+        assert (cond.instance, cond.run_id) == (good_cond["instance"], good_cond["run_id"])
+        req = C.RunRequest.model_validate({"file": "simulation.yaml", "if_current": good_cond})
+        assert req.if_current == cond
+
+    assert C.RunRequest.model_validate({"file": "simulation.yaml"}).if_current is None
+
+    for bad_cond in (
+        None,
+        {},
+        {"instance": "inst-1"},
+        {"run_id": None},
+        {"instance": "", "run_id": None},
+        {"instance": "inst-1", "run_id": ""},
+        {"instance": True, "run_id": None},
+        {"instance": "inst-1", "run_id": 123},
+        {"instance": "inst-1", "run_id": None, "extra": 1},
+    ):
+        with pytest.raises(ValidationError):
+            C.RunRequest.model_validate({"file": "simulation.yaml", "if_current": bad_cond})
+
+    # /api/check models reject `if_current`
+    with pytest.raises(ValidationError):
+        C.CheckFileRequest.model_validate({
+            "file": "simulation.yaml",
+            "if_current": {"instance": "inst-1", "run_id": None},
+        })
+    with pytest.raises(ValidationError):
+        C.CheckTextRequest.model_validate({
+            "file": "simulation.yaml",
+            "text": "vehicle_sil_simulation: 3\n",
+            "if_current": {"instance": "inst-1", "run_id": None},
+        })
+
+    doc = build_openapi_document()
+    schemas = doc["components"]["schemas"]
+    assert "if_current" in schemas["RunRequest"]["properties"]
+    assert "if_current" not in schemas["CheckFileRequest"]["properties"]
+    cond_schema = schemas["RunStartCondition"]
+    assert set(cond_schema["required"]) == {"instance", "run_id"}
+    assert cond_schema["additionalProperties"] is False
+    run_id_branches = cond_schema["properties"]["run_id"]["anyOf"]
+    assert {"type": "null"} in run_id_branches
+
 
 
 

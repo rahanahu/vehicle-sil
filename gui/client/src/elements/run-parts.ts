@@ -182,10 +182,12 @@ export class VsilRunControlsElement extends Part {
     const [startBtn, startWhy] = this.button(client, startLabel(), 'start', () => {
       // explicit `file` attribute, else the file that the scenario part lists the scenarios of (null: server start-up file)
       const chosenFile = (this.getAttribute('file') || null) ?? client.status.get().file;
-      return client.run.start(
-        { ...pageIntent.get(), ...this.intent },
-        chosenFile === null ? undefined : { file: chosenFile },
-      );
+      return client.run
+        .start(
+          { ...pageIntent.get(), ...this.intent },
+          chosenFile === null ? undefined : { file: chosenFile },
+        )
+        .then(() => undefined);
     });
     setData(startBtn, 'action', 'start');
     const [stopBtn, stopWhy] = this.button(client, stopLabel(), 'stop', () => client.run.stop());

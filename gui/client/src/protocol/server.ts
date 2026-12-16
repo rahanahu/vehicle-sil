@@ -100,6 +100,7 @@ export type {
   PrepareResponse,
   Recording,
   RunRequest,
+  RunStartCondition,
   SaveConfigRequest,
   SavedConfig,
   ScenarioFile,

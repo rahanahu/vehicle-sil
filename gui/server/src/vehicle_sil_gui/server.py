@@ -34,7 +34,7 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequ
                         CanRunSummaryResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
-                        PrepareResponse, REQUEST_FIELDS, RecordingResponse, RunRequest, RunResponse,
+                        PrepareResponse, RUN_FIELDS, RecordingResponse, RunRequest, RunResponse,
                         RunSnapshotResponse, ScenarioSaveRequest, ScenarioSaveResponse,
                         ScenariosResponse, SessionResponse, StepAndReadRequest, StepAndReadResponse,
                         StopSessionRequest, StopSessionResponse,
@@ -155,9 +155,13 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               tags=("runs",), request_model=RunRequest, response_model=RunResponse,
               error_statuses=(400, 401, 403, 404, 409, 413, 415, 422, 500, 502, 503, 504),
               description=(
-                  "Checks the configuration and starts a simulation run. HTTP 200 returns `{instance, run_id}` as soon "
-                  "as the run is handed off; lifecycle, logs, variables, and the final result arrive asynchronously on "
-                  "`/ws` (see `schemas/ws-server.schema.json`)."
+                  "Checks the configuration and starts a simulation run. Optional `if_current` (`{instance, run_id}`, "
+                  "`run_id: null` only before any run has registered, or the latest registered `run_id` afterwards) "
+                  "guards startup synchronously against server restarts or concurrent/intervening runs (`409 session-changed` "
+                  "on mismatch, `409 already-running` while active/stopping, `409 starting` while another start is in "
+                  "flight) without affecting the launcher request file or `session.intent`. HTTP 200 returns "
+                  "`{instance, run_id}` as soon as the run is handed off; lifecycle, logs, variables, and the final "
+                  "result arrive asynchronously on `/ws` (see `schemas/ws-server.schema.json`)."
               )),
     RouteSpec("POST", "/api/stop-session", "post_stop_session", "stopSession",
               "Request a graceful or forced stop of an identified run",
@@ -707,7 +711,7 @@ class GuiServer:
         self.runs.not_closing()
         req, body = await self._body_model(request, RunRequest, endpoint="api/run",
                                            max_size=_ROUTE_MAX_BODY["post_run"],
-                                           allowed_fields=REQUEST_FIELDS, defer_file=True)
+                                           allowed_fields=RUN_FIELDS, defer_file=True)
         return web.json_response(await self.runs.start_run(req, body))
 
     async def post_stop_session(self, request: web.Request) -> web.Response:

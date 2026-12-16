@@ -85,6 +85,7 @@ describe('the front door: live watch and batch period options', () => {
       const promise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: http.transport,
         socket: sockets.factory,
         answerTimeoutMs: ANSWER_MS,

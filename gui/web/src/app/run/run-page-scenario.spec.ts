@@ -162,7 +162,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(disabled(button(fixture, 'start'))).toBe(false);
     button(fixture, 'start').click();
     const runReq = harness.http.expectOne('api/run');
-    expect(runReq.request.body).toEqual(handover);
+    expect(runReq.request.body).toEqual({
+      ...handover,
+      if_current: { instance: '0123456789abcdef', run_id: null },
+    });
     runReq.flush(response('run'));
   });
 
@@ -444,7 +447,11 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(runCommands.draftSpeed()).toBe(2);
     button(fixture, 'scenario-rerun').click();
     const rerunReq = harness.http.expectOne('api/run');
-    expect(rerunReq.request.body).toEqual({ file: 'bad-lines.yaml', ...endedIntent });
+    expect(rerunReq.request.body).toEqual({
+      file: 'bad-lines.yaml',
+      ...endedIntent,
+      if_current: { instance: '0123456789abcdef', run_id: '42' },
+    });
     expect(runCommands.draftSpeed()).toBe(2);
     rerunReq.flush(response('run'));
     await settle();

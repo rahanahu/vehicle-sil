@@ -1,20 +1,23 @@
-// Sequential multi-run parameter sweep engine (`front.sweep()`). Internal module.
+// Sequential multi-run parameter sweep engine (`front.sweep()`), built on `RunHandle`. Internal module.
 import type { GuiClient } from './client';
-import { FrontActions, actionError } from './front-actions';
-import { type StagedParameterController, isActiveRunState } from './front-staged';
+import { actionError } from './front-actions';
+import { mergeStagedParameters } from './front-staged';
 import {
+  type AbortSignalLike,
   ActionError,
   type Front,
   type FrontResult,
   type FrontStatus,
   type Intent,
+  type RunHandle,
+  type RunVariable,
   type SweepCase,
   type SweepCaseResult,
   type SweepOptions,
 } from './front-types';
 import { refOf } from './front-variable';
 import { type CloseWaitHook, TIMER_MAX_MS, withAbortSignal } from './front-wait';
-import type { RunAck } from './protocol';
+import { sameRunTarget, type RunTarget } from './session';
 import type { Readable } from './values';
 import {
   currentValuesFrameGen,
@@ -40,9 +43,6 @@ export interface FrontSweepContext {
   readonly front: Front;
   readonly low: GuiClient;
   readonly status: Readable<FrontStatus>;
-  readonly timelineUrl: Readable<string | null>;
-  readonly actions: Pick<FrontActions, 'stop'>;
-  readonly staged: StagedParameterController;
   readonly answerTimeoutMs: number;
   readonly makeCloseHook: (message: string, outcome: 'refused' | 'unknown') => CloseWaitHook;
 }
@@ -50,7 +50,7 @@ export interface FrontSweepContext {
 interface CollectedSweepEntry {
   readonly key: string;
   readonly ref: VariableRef;
-  readonly handle: ReturnType<Front['variable']>;
+  readonly handle: RunVariable;
 }
 
 function waitCollectedSettled(
@@ -58,8 +58,8 @@ function waitCollectedSettled(
   entries: readonly CollectedSweepEntry[],
   targetMs: number,
   minFrameGen: number,
-  expectedRunId: string | null,
-  waitOptions?: { signal?: AbortSignal; timeoutMs?: number },
+  expectedTarget: RunTarget,
+  waitOptions?: { signal?: AbortSignalLike; timeoutMs?: number },
 ): Promise<void> {
   if (entries.length === 0) return Promise.resolve();
   const { low, status, answerTimeoutMs, makeCloseHook } = ctx;
@@ -164,12 +164,8 @@ function waitCollectedSettled(
         );
         return;
       }
-      const session = low.session.session.get();
-      if (
-        expectedRunId !== null &&
-        ((session !== null && session.id !== expectedRunId) ||
-          (s.run_id !== null && s.run_id !== expectedRunId))
-      ) {
+      const curTarget = low.session.currentTarget();
+      if (curTarget !== null && !sameRunTarget(curTarget, expectedTarget)) {
         finish(() =>
           reject(
             new ActionError(
@@ -205,6 +201,7 @@ function waitCollectedSettled(
         );
         return;
       }
+      const session = low.session.session.get();
       if (s.run === 'crashed' || (s.run === 'ended' && session?.state === 'ended')) {
         finish(() => resolve());
         return;
@@ -244,8 +241,8 @@ function waitCollectedSettled(
 
 function waitSessionFinalized(
   ctx: FrontSweepContext,
-  expectedRunId: string | null,
-  waitOptions?: { signal?: AbortSignal; timeoutMs?: number },
+  expectedTarget: RunTarget,
+  waitOptions?: { signal?: AbortSignalLike; timeoutMs?: number },
 ): Promise<void> {
   const { low, status, answerTimeoutMs, makeCloseHook } = ctx;
   return new Promise<void>((resolve, reject) => {
@@ -314,19 +311,13 @@ function waitSessionFinalized(
         );
         return;
       }
-      const session = low.session.session.get();
-      if (expectedRunId !== null && session !== null && session.id !== expectedRunId) {
-        finish(() =>
-          reject(
-            new ActionError(
-              'session-changed',
-              'another run replaced the sweep case run before finalization completed',
-              'unknown',
-            ),
-          ),
-        );
+      const curTarget = low.session.currentTarget();
+      if (curTarget !== null && !sameRunTarget(curTarget, expectedTarget)) {
+        // Another run already replaced this finished run; its finalization is already past.
+        finish(() => resolve());
         return;
       }
+      const session = low.session.session.get();
       if (s.link === 'online' && (session?.state === 'ended' || s.run === 'crashed')) {
         finish(() => resolve());
       }
@@ -354,6 +345,20 @@ function waitSessionFinalized(
       );
     }
   });
+}
+
+function detailRunIdOf(error: ActionError): string | null {
+  const d = error.detail;
+  if (typeof d === 'object' && d !== null) {
+    const rid = (d as Record<string, unknown>)['run_id'];
+    if (typeof rid === 'string' && rid.length > 0) return rid;
+    const t = (d as Record<string, unknown>)['target'];
+    if (typeof t === 'object' && t !== null) {
+      const trid = (t as Record<string, unknown>)['run_id'];
+      if (typeof trid === 'string' && trid.length > 0) return trid;
+    }
+  }
+  return null;
 }
 
 export async function runFrontSweep<T = unknown>(
@@ -401,239 +406,220 @@ export async function runFrontSweep<T = unknown>(
     throw new ActionError('aborted', 'the sweep was aborted before it started', 'unknown');
   }
 
-  const { front, low, status, timelineUrl, actions, staged, makeCloseHook } = ctx;
+  const { front, low, makeCloseHook } = ctx;
   const measureCloseHook = makeCloseHook('the client was closed during sweep', 'unknown');
-  const savedStaged = staged.snapshotEntries();
   const results: SweepCaseResult<T>[] = [];
-  try {
-    for (let index = 0; index < cases.length; index++) {
-      if (signal?.aborted) {
-        throw new ActionError('aborted', 'the sweep was aborted', 'unknown');
-      }
-      const item = cases[index]!;
-      const name = item.name ?? `case-${index}`;
-      const caseFile = item.file ?? sweepOptions?.file;
-      let caseRunId: string | null = null;
-      let caseRunAck: RunAck | null = null;
-      let startedThisCase = false;
-      const caseUnsubs: (() => void)[] = [];
-      const collectedVars: CollectedSweepEntry[] = [];
 
-      const readCollected = (): Record<string, VariableValue> => {
-        const out: Record<string, VariableValue> = {};
-        for (const entry of collectedVars) {
-          out[entry.key] = entry.handle.get().value;
+  for (let index = 0; index < cases.length; index++) {
+    if (signal?.aborted) {
+      throw new ActionError('aborted', 'the sweep was aborted', 'unknown');
+    }
+    const item = cases[index]!;
+    const name = item.name ?? `case-${index}`;
+    const caseFile = item.file ?? sweepOptions?.file;
+    let run: RunHandle | null = null;
+    const preWatchUnsubs: (() => void)[] = [];
+    const caseUnsubs: (() => void)[] = [];
+    const collectedVars: CollectedSweepEntry[] = [];
+    const collectSpecs: { key: string; ref: VariableRef }[] = [];
+
+    const readCollected = (): Record<string, VariableValue> => {
+      const out: Record<string, VariableValue> = {};
+      for (const entry of collectedVars) {
+        out[entry.key] = entry.handle.get().value;
+      }
+      return out;
+    };
+
+    const bindCollectedToRun = (activeRun: RunHandle) => {
+      for (const spec of collectSpecs) {
+        const handle = activeRun.variable(spec.ref);
+        caseUnsubs.push(handle.subscribe(() => undefined));
+        collectedVars.push({ key: spec.key, ref: spec.ref, handle });
+      }
+      for (const off of preWatchUnsubs) off();
+      preWatchUnsubs.length = 0;
+    };
+
+    try {
+      const mergedParams = mergeStagedParameters(sweepOptions?.parameters, item.parameters);
+      if (item.collect && item.collect.length > 0) {
+        for (const rawRef of item.collect) {
+          const ref = refOf(rawRef);
+          const key = `${ref.peer}.${ref.name}`;
+          collectSpecs.push({ key, ref });
+          // Pre-watch so values arriving before start() returns are not missed.
+          preWatchUnsubs.push(front.variable(ref).subscribe(() => undefined));
         }
-        return out;
+      }
+      const mergedIntent: Intent = {
+        ...(sweepOptions?.intent ?? {}),
+        ...(item.intent ?? {}),
+      };
+      const waitOpts = {
+        ...(signal !== undefined ? { signal } : {}),
+        ...(sweepOptions?.timeoutMs !== undefined ? { timeoutMs: sweepOptions.timeoutMs } : {}),
       };
 
-      try {
-        staged.clearStagedParameters();
-        if (sweepOptions?.parameters !== undefined) {
-          staged.stageParameters(sweepOptions.parameters);
-        }
-        if (item.parameters !== undefined) {
-          staged.stageParameters(item.parameters);
-        }
-        if (item.collect && item.collect.length > 0) {
-          for (const rawRef of item.collect) {
-            const ref = refOf(rawRef);
-            const key = `${ref.peer}.${ref.name}`;
-            const handle = front.variable(ref);
-            caseUnsubs.push(handle.subscribe(() => undefined));
-            collectedVars.push({ key, ref, handle });
-          }
-        }
-        const mergedIntent: Intent = {
-          ...(sweepOptions?.intent ?? {}),
-          ...(item.intent ?? {}),
-        };
-        const waitOpts = {
-          ...(signal !== undefined ? { signal } : {}),
-          ...(sweepOptions?.timeoutMs !== undefined ? { timeoutMs: sweepOptions.timeoutMs } : {}),
-        };
+      let runResult: FrontResult;
+      let output: T | undefined;
+      let values: Record<string, VariableValue>;
 
-        let runResult: FrontResult;
-        let output: T | undefined;
-        let values: Record<string, VariableValue>;
-
-        if (item.runUntilMs !== undefined) {
-          if (!Number.isFinite(item.runUntilMs) || item.runUntilMs < 0) {
-            throw new ActionError(
-              'invalid-argument',
-              `case '${name}': runUntilMs must be a finite number >= 0`,
-              'refused',
-            );
-          }
-          const startIntent: Intent =
-            mergedIntent.start_paused === undefined
-              ? { ...mergedIntent, start_paused: true }
-              : mergedIntent;
-          const pendingStagedOp = await staged.startWithStagedParameters(startIntent, {
-            ...(caseFile !== undefined ? { file: caseFile } : {}),
-            ...waitOpts,
-            onStarted: (ack) => {
-              caseRunAck = ack;
-              caseRunId = ack.run_id;
-              startedThisCase = true;
-            },
-          });
-          startedThisCase = true;
-          const ownedRun = caseRunAck as RunAck | null;
-          const stagedAppliedPromise = pendingStagedOp
-            ? pendingStagedOp.applied({ ...waitOpts, allowPausedWait: true })
-            : null;
-          stagedAppliedPromise?.catch(() => undefined);
-          await front.run.ready(waitOpts);
-          const minFrameGen = currentValuesFrameGen(low.variables);
-          const runUntilPromise = front.time.runUntil(item.runUntilMs, {
-            ...(ownedRun ? { target: ownedRun } : {}),
-            ...(signal !== undefined ? { signal } : {}),
-            ...(sweepOptions?.timeoutMs !== undefined ? { timeoutMs: sweepOptions.timeoutMs } : {}),
-          });
-          let stepWindow: Awaited<typeof runUntilPromise>;
-          if (stagedAppliedPromise) {
-            [stepWindow] = await Promise.all([runUntilPromise, stagedAppliedPromise]);
-          } else {
-            stepWindow = await runUntilPromise;
-          }
-          const targetMs = stepWindow.to_ms;
-          if (collectedVars.length > 0) {
-            await waitCollectedSettled(
-              ctx,
-              collectedVars,
-              targetMs,
-              minFrameGen,
-              caseRunId,
-              waitOpts,
-            );
-          }
-          values = readCollected();
-          if (item.measure) {
-            output = await withAbortSignal(
-              Promise.resolve(item.measure(front, { index, name, runId: caseRunId })),
-              signal,
-              measureCloseHook,
-            );
-          }
-          if (ownedRun !== null && !staged.ownsRun(ownedRun, null)) {
-            throw new ActionError(
-              'session-changed',
-              'another run replaced the sweep case run before it could be stopped',
-              'unknown',
-            );
-          }
-          if (status.get().run !== 'ended' && status.get().run !== 'crashed') {
-            await withAbortSignal(front.run.stop(), signal);
-          }
-          runResult = await front.run.done(waitOpts);
-          await waitSessionFinalized(ctx, caseRunId, waitOpts);
+      if (item.runUntilMs !== undefined) {
+        if (!Number.isFinite(item.runUntilMs) || item.runUntilMs < 0) {
+          throw new ActionError(
+            'invalid-argument',
+            `case '${name}': runUntilMs must be a finite number >= 0`,
+            'refused',
+          );
+        }
+        const startIntent: Intent =
+          mergedIntent.start_paused === undefined
+            ? { ...mergedIntent, start_paused: true }
+            : mergedIntent;
+        run = await front.run.start(startIntent, {
+          ...(caseFile !== undefined ? { file: caseFile } : {}),
+          ...(mergedParams !== undefined ? { parameters: mergedParams } : {}),
+          waitUntil: 'accepted',
+          ...waitOpts,
+        });
+        bindCollectedToRun(run);
+        const stagedAppliedPromise = run.staged_operation
+          ? run.staged_operation.applied({ ...waitOpts, allowPausedWait: true })
+          : null;
+        stagedAppliedPromise?.catch(() => undefined);
+        await run.ready(waitOpts);
+        const minFrameGen = currentValuesFrameGen(low.variables);
+        const runUntilPromise = run.time.runUntil(item.runUntilMs, waitOpts);
+        let stepWindow: Awaited<typeof runUntilPromise>;
+        if (stagedAppliedPromise) {
+          [stepWindow] = await Promise.all([runUntilPromise, stagedAppliedPromise]);
         } else {
-          const pendingStagedOp = await staged.startWithStagedParameters(mergedIntent, {
-            ...(caseFile !== undefined ? { file: caseFile } : {}),
-            ...waitOpts,
-            onStarted: (ack) => {
-              caseRunAck = ack;
-              caseRunId = ack.run_id;
-              startedThisCase = true;
-            },
-          });
-          startedThisCase = true;
-          const stagedAppliedPromise = pendingStagedOp
-            ? pendingStagedOp.applied({ ...waitOpts, allowPausedWait: true })
-            : null;
-          stagedAppliedPromise?.catch(() => undefined);
-          if (stagedAppliedPromise) {
-            const [doneResult] = await Promise.all([
-              front.run.done(waitOpts),
-              stagedAppliedPromise,
-            ]);
-            runResult = doneResult;
-          } else {
-            runResult = await front.run.done(waitOpts);
-          }
-          await waitSessionFinalized(ctx, caseRunId, waitOpts);
-          values = readCollected();
-          if (item.measure) {
-            output = await withAbortSignal(
-              Promise.resolve(item.measure(front, { index, name, runId: caseRunId })),
-              signal,
-              measureCloseHook,
-            );
-          }
+          stepWindow = await runUntilPromise;
         }
-
-        const caseResult: SweepCaseResult<T> = {
-          index,
-          name,
-          runId: caseRunId ?? status.get().run_id,
-          ok: runResult.ok,
-          result: runResult,
-          timelineUrl: timelineUrl.get(),
-          values,
-          output,
-          error: null,
-        };
-        results.push(caseResult);
-        sweepOptions?.onCaseDone?.(caseResult);
-      } catch (error: unknown) {
-        const err = signal?.aborted
-          ? new ActionError('aborted', 'the sweep was aborted', 'unknown')
-          : actionError(error);
-        if (startedThisCase) {
-          const ownedRun = caseRunAck as RunAck | null;
-          if (staged.ownsActiveRun(ownedRun, err)) {
-            if (signal?.aborted) {
-              void actions.stop().catch(() => undefined);
-            } else {
-              await actions.stop().catch(() => undefined);
-            }
-          }
-          if (
-            !signal?.aborted &&
-            sweepOptions?.continueOnError &&
-            staged.ownsRun(ownedRun, err) &&
-            (isActiveRunState(status.get().run) || status.get().run === 'stopping')
-          ) {
-            const expectedRunId = ownedRun?.run_id ?? null;
-            await front.run
-              .done({
-                ...(sweepOptions?.timeoutMs !== undefined
-                  ? { timeoutMs: sweepOptions.timeoutMs }
-                  : {}),
-                ...(expectedRunId !== null
-                  ? {
-                      failIf: (s) =>
-                        s.run_id !== null && s.run_id !== expectedRunId ? 'session-changed' : null,
-                    }
-                  : {}),
-              })
-              .catch(() => undefined);
-          }
+        const targetMs = stepWindow.to_ms;
+        if (collectedVars.length > 0) {
+          await waitCollectedSettled(
+            ctx,
+            collectedVars,
+            targetMs,
+            minFrameGen,
+            run.target,
+            waitOpts,
+          );
         }
-        if (signal?.aborted || !sweepOptions?.continueOnError) {
-          throw err;
+        values = readCollected();
+        if (item.measure) {
+          output = await withAbortSignal(
+            Promise.resolve(item.measure(front, { index, name, run_id: run.run_id, run })),
+            signal,
+            measureCloseHook,
+          );
         }
-        const failedResult: SweepCaseResult<T> = {
-          index,
-          name,
-          runId: caseRunId,
-          ok: false,
-          result: null,
-          timelineUrl: timelineUrl.get(),
-          values: readCollected(),
-          output: undefined,
-          error: err,
-        };
-        results.push(failedResult);
-        sweepOptions.onCaseDone?.(failedResult);
-      } finally {
-        for (const off of caseUnsubs) off();
-        caseUnsubs.length = 0;
+        const st = run.status.get().state;
+        if (st === 'replaced') {
+          throw new ActionError(
+            'session-changed',
+            'another run replaced the sweep case run before it could be stopped',
+            'unknown',
+          );
+        }
+        if (st !== 'ended' && st !== 'crashed') {
+          await withAbortSignal(run.stop(), signal);
+        }
+        runResult = await run.done(waitOpts);
+        await waitSessionFinalized(ctx, run.target, waitOpts);
+      } else {
+        run = await front.run.start(mergedIntent, {
+          ...(caseFile !== undefined ? { file: caseFile } : {}),
+          ...(mergedParams !== undefined ? { parameters: mergedParams } : {}),
+          waitUntil: 'accepted',
+          ...waitOpts,
+        });
+        bindCollectedToRun(run);
+        const stagedAppliedPromise = run.staged_operation
+          ? run.staged_operation.applied({ ...waitOpts, allowPausedWait: true })
+          : null;
+        stagedAppliedPromise?.catch(() => undefined);
+        if (stagedAppliedPromise) {
+          const [doneResult] = await Promise.all([run.done(waitOpts), stagedAppliedPromise]);
+          runResult = doneResult;
+        } else {
+          runResult = await run.done(waitOpts);
+        }
+        await waitSessionFinalized(ctx, run.target, waitOpts);
+        values = readCollected();
+        if (item.measure) {
+          output = await withAbortSignal(
+            Promise.resolve(item.measure(front, { index, name, run_id: run.run_id, run })),
+            signal,
+            measureCloseHook,
+          );
+        }
       }
+
+      const caseResult: SweepCaseResult<T> = {
+        index,
+        name,
+        run_id: run.run_id,
+        ok: runResult.ok,
+        result: runResult,
+        timeline_url: run.timeline_url,
+        values,
+        output,
+        error: null,
+      };
+      results.push(caseResult);
+      sweepOptions?.onCaseDone?.(caseResult);
+    } catch (error: unknown) {
+      const err = signal?.aborted
+        ? new ActionError('aborted', 'the sweep was aborted', 'unknown')
+        : actionError(error);
+      if (run !== null) {
+        const st = run.status.get().state;
+        if (st !== 'ended' && st !== 'crashed' && st !== 'replaced') {
+          if (signal?.aborted) {
+            void run.stop().catch(() => undefined);
+          } else {
+            await run.stop().catch(() => undefined);
+          }
+        }
+        if (
+          !signal?.aborted &&
+          sweepOptions?.continueOnError &&
+          run.status.get().state !== 'replaced' &&
+          run.status.get().state !== 'ended' &&
+          run.status.get().state !== 'crashed'
+        ) {
+          await run
+            .done(
+              sweepOptions?.timeoutMs !== undefined ? { timeoutMs: sweepOptions.timeoutMs } : {},
+            )
+            .catch(() => undefined);
+        }
+      }
+      if (signal?.aborted || !sweepOptions?.continueOnError) {
+        throw err;
+      }
+      const failedResult: SweepCaseResult<T> = {
+        index,
+        name,
+        run_id: run?.run_id ?? detailRunIdOf(err),
+        ok: false,
+        result: null,
+        timeline_url: run?.timeline_url ?? null,
+        values: readCollected(),
+        output: undefined,
+        error: err,
+      };
+      results.push(failedResult);
+      sweepOptions.onCaseDone?.(failedResult);
+    } finally {
+      for (const off of preWatchUnsubs) off();
+      preWatchUnsubs.length = 0;
+      for (const off of caseUnsubs) off();
+      caseUnsubs.length = 0;
     }
-    return results;
-  } finally {
-    staged.restoreEntries(savedStaged);
   }
+  return results;
 }

@@ -580,10 +580,10 @@ try {
   );
   const timelines = [];
   for (const r of results) {
-    if (!r.timelineUrl) {
-      throw new Error(`missing timelineUrl for case ${r.name}`);
+    if (!r.timeline_url) {
+      throw new Error(`missing timeline_url for case ${r.name}`);
     }
-    timelines.push(await front.timeline({ url: r.timelineUrl }));
+    timelines.push(await front.timeline({ url: r.timeline_url }));
   }
   console.log(JSON.stringify({ results, timelines }));
 } finally {
@@ -603,7 +603,7 @@ try {
     exact_target_ms_by_case: list[int | None] = [0, 120, None]
     for case_res, raw_tl, exact_target_ms in zip(results, timelines, exact_target_ms_by_case):
         assert case_res["ok"] is True and case_res["error"] is None, case_res
-        assert case_res["timelineUrl"], case_res
+        assert case_res["timeline_url"], case_res
         tl = Timeline.from_dict(raw_tl)
         sampled_by_var = {
             s["variable"]: s
@@ -634,6 +634,218 @@ try {
     assert results[0]["values"]["Engine.engine.speed"] > 0, results[0]
     assert results[1]["values"]["Engine.engine.speed"] > results[0]["values"]["Engine.engine.speed"], results
     assert results[2]["values"]["Engine.engine.speed"] >= results[1]["values"]["Engine.engine.speed"] - 50, results
+    assert gui.stderr_text() == ""
+
+
+def test_step_zero_parameters_and_if_current_with_stub_control_server(tmp_path: Path, bundle: Path,
+                                                                      control_env: dict) -> None:
+    """PR4a end-to-end over real HTTP/WS: Step-0 `{ parameters }` via `front.run.start(..., { parameters })`,
+    `run.staged_operation`, `if_current` conflict refusal, and recent `run_id` retention & non-reuse."""
+    import json
+
+    code = """
+const { ActionError, connect } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
+const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
+u.hash = '';
+const f1 = await connect({ baseUrl: u.href, token, waitForSync: true });
+const f2 = await connect({ baseUrl: u.href, token, waitForSync: true });
+try {
+  // 1. Step-0 parameter staging via start(..., { parameters })
+  const h1 = await f1.run.start(
+    {},
+    { file: 'simulation.yaml', parameters: { 'Engine.engine.mode': 1 }, waitUntil: 'ready' },
+  );
+  if (!h1.staged_operation) throw new Error('expected run.staged_operation');
+  const stagedOp = await h1.staged_operation.applied({ allowPausedWait: true, timeoutMs: 15_000 });
+  if (stagedOp.state !== 'applied') throw new Error(`unexpected stagedOp state: ${stagedOp.state}`);
+
+  // 2. Concurrent start from f2 while h1 is active is refused (0 side effects)
+  let conflictErr = null;
+  try {
+    await f2.run.start({}, { file: 'simulation.yaml' });
+  } catch (err) {
+    conflictErr = err;
+  }
+  if (!(conflictErr instanceof ActionError) || conflictErr.outcome !== 'refused') {
+    throw new Error(`expected refused ActionError, got ${conflictErr}`);
+  }
+
+  const postRun = async (ifCurrent) => {
+    const res = await fetch(new URL('api/run', u.href), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Origin': u.origin,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ file: 'simulation.yaml', if_current: ifCurrent }),
+    });
+    const body = await res.json();
+    return { status: res.status, code: body?.error?.code ?? null };
+  };
+
+  // 3. Stale if_current HTTP call is refused with 409 session-changed
+  const staleRes = await postRun({ instance: h1.instance, run_id: null });
+  if (staleRes.status !== 409 || staleRes.code !== 'session-changed') {
+    throw new Error(`expected 409 session-changed, got ${JSON.stringify(staleRes)}`);
+  }
+
+  // 4. Stop h1 -> status retains recent run_id/target; next run gets a distinct non-reused run_id
+  await h1.stop();
+  const done1 = await h1.done({ timeoutMs: 15_000 });
+  if (!done1.ok) throw new Error(`h1 failed: ${done1.message}`);
+  const endedStatus = f1.status.get();
+  if (endedStatus.run !== 'ended' || endedStatus.run_id !== h1.run_id || endedStatus.target?.run_id !== h1.run_id) {
+    throw new Error(`ended status did not retain target: ${JSON.stringify(endedStatus)}`);
+  }
+  if (f1.run.current() !== null || h1.active) {
+    throw new Error('expected no current active handle after end');
+  }
+
+  // Stale if_current: { run_id: null } after h1 ended is still refused with 409 session-changed
+  const postEndStale = await postRun({ instance: h1.instance, run_id: null });
+  if (postEndStale.status !== 409 || postEndStale.code !== 'session-changed') {
+    throw new Error(`expected post-end 409 session-changed, got ${JSON.stringify(postEndStale)}`);
+  }
+
+  const h2 = await f1.run.start({}, { file: 'simulation.yaml', waitUntil: 'ready' });
+  if (h2.run_id === h1.run_id) {
+    throw new Error(`run_id was reused: ${h1.run_id} === ${h2.run_id}`);
+  }
+  await h2.stop();
+  await h2.done({ timeoutMs: 15_000 });
+  console.log(JSON.stringify({
+    r1: h1.run_id,
+    r2: h2.run_id,
+    stagedSeq: stagedOp.seq,
+    conflictCode: conflictErr.code,
+    retainedRunId: endedStatus.target.run_id,
+  }));
+} finally {
+  f1.close();
+  f2.close();
+}
+"""
+    with gui_server(tmp_path, env=control_env) as gui:
+        out = _run_node_module(bundle, gui.url, code)
+    assert out.returncode == 0, out.stdout + out.stderr
+    payload = json.loads(out.stdout.strip().splitlines()[-1])
+    assert payload["r1"] != payload["r2"], payload
+    assert payload["retainedRunId"] == payload["r1"], payload
+    assert payload["stagedSeq"] == 1, payload
+    assert payload["conflictCode"] in {"already-running", "starting", "session-changed"}, payload
+
+
+@pytest.mark.skipif(not REAL or not real_configs.usable(real_configs.examples_dir(REAL)),
+                    reason="no real launcher with the ecu_main example next to it (scripts/verify-gui.py --launcher)")
+def test_if_current_conflict_retention_and_step_zero_with_real_launcher(tmp_path: Path, bundle: Path) -> None:
+    """Real C++ launcher + ecu_main over HTTP/WS: concurrent `if_current` start conflict,
+    recent `run_id` retention & non-reuse across runs, and Step-0 guard without auto-stopping."""
+    import json
+
+    configs = tmp_path / "configs"
+    real_configs.write(configs, real_configs.examples_dir(REAL))
+    code = """
+const { ActionError, connect } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
+const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
+u.hash = '';
+const f1 = await connect({ baseUrl: u.href, token, waitForSync: true });
+const f2 = await connect({ baseUrl: u.href, token, waitForSync: true });
+try {
+  // 1. Concurrent conditional start race (`if_current: { instance, run_id: null }`):
+  //    exactly one client obtains RunHandle and the loser rejects with ActionError(..., 'refused').
+  const [res1, res2] = await Promise.allSettled([
+    f1.run.start({ start_paused: true }, { file: 'forever.yaml', waitUntil: 'ready' }),
+    f2.run.start({ start_paused: true }, { file: 'forever.yaml', waitUntil: 'ready' }),
+  ]);
+  const wins = [res1, res2].filter((r) => r.status === 'fulfilled');
+  const losses = [res1, res2].filter((r) => r.status === 'rejected');
+  if (wins.length !== 1 || losses.length !== 1) {
+    throw new Error(`expected 1 win / 1 loss, got wins=${wins.length} losses=${losses.length}`);
+  }
+  const winner = res1.status === 'fulfilled' ? f1 : f2;
+  const h1 = wins[0].value;
+  const err = losses[0].reason;
+  if (!(err instanceof ActionError) || err.outcome !== 'refused') {
+    throw new Error(`expected refused ActionError, got ${err}`);
+  }
+
+  // 2. Stop h1 and verify recent run_id retained in status.target after end and NOT reused on next run.
+  await h1.stop();
+  await h1.done({ timeoutMs: 30_000 });
+
+  const retained = winner.status.get();
+  if (retained.run !== 'ended' || retained.run_id !== h1.run_id || retained.target?.run_id !== h1.run_id) {
+    throw new Error(`expected retained target ${h1.run_id}, got ${JSON.stringify(retained)}`);
+  }
+
+  const postRun = async (ifCurrent) => {
+    const res = await fetch(new URL('api/run', u.href), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Origin': u.origin,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ file: 'forever.yaml', if_current: ifCurrent }),
+    });
+    const body = await res.json();
+    return { status: res.status, code: body?.error?.code ?? null };
+  };
+
+  // Replaying stale if_current: { instance, run_id: null } is refused with 409 session-changed.
+  const staleRes = await postRun({ instance: h1.instance, run_id: null });
+  if (staleRes.status !== 409 || staleRes.code !== 'session-changed') {
+    throw new Error(`expected 409 session-changed, got ${JSON.stringify(staleRes)}`);
+  }
+
+  // Start h2 with a Step-0 parameter on ecu_main (which has no role:'parameter' vars):
+  // h2 starts and pauses at t=0, rejects 'not-parameter' ('unknown') without auto-stopping, leaving h2 alive to stop explicitly.
+  let step0Err = null;
+  try {
+    await winner.run.start(
+      {},
+      { file: 'forever.yaml', parameters: { 'Engine.engine.throttle': 50 }, waitUntil: 'ready' },
+    );
+  } catch (e) {
+    step0Err = e;
+  }
+  if (!(step0Err instanceof ActionError) || step0Err.code !== 'not-parameter' || step0Err.outcome !== 'unknown') {
+    throw new Error(`expected not-parameter unknown ActionError, got ${step0Err}`);
+  }
+  const h2 = winner.run.current();
+  if (!h2 || h2.run_id === h1.run_id || !h2.active) {
+    throw new Error(`expected active non-reused h2 after Step-0 failure, got ${h2?.run_id}`);
+  }
+  await h2.stop();
+  await h2.done({ timeoutMs: 30_000 });
+
+  // Confirm h1.run_id cannot be reused via stale if_current after h2 ended.
+  const reusedTargetRes = await postRun(h1.target);
+  if (reusedTargetRes.status !== 409 || reusedTargetRes.code !== 'session-changed') {
+    throw new Error(`expected 409 session-changed for h1.target, got ${JSON.stringify(reusedTargetRes)}`);
+  }
+
+  console.log(JSON.stringify({
+    h1: h1.run_id,
+    h2: h2.run_id,
+    lossCode: err.code,
+    step0Code: step0Err.code,
+  }));
+} finally {
+  f1.close();
+  f2.close();
+}
+"""
+    with gui_server(tmp_path, root=configs, launcher=Path(REAL)) as gui:
+        out = _run_node_module(bundle, gui.url, code)
+    assert out.returncode == 0, out.stdout + out.stderr
+    payload = json.loads(out.stdout.strip().splitlines()[-1])
+    assert payload["h1"] != payload["h2"], payload
+    assert payload["lossCode"] in {"starting", "already-running", "session-changed"}, payload
+    assert payload["step0Code"] == "not-parameter", payload
     assert gui.stderr_text() == ""
 
 

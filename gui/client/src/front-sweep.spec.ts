@@ -174,60 +174,76 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       });
     };
 
-    it('stages from Record and VariableWrite[], notifies stagedParameters, and validates against loaded metadata', async () => {
+    it('validates scoped parameters from Record and VariableWrite[] against loaded metadata before POST api/run', async () => {
       const rig = await open();
       await syncIdle(rig);
+      // Global stageParameters / clearStagedParameters / stagedParameters are removed in PR4a.
+      expect('stageParameters' in rig.front).toBe(false);
+      expect('clearStagedParameters' in rig.front).toBe(false);
+      expect('stagedParameters' in rig.front).toBe(false);
 
-      const seenSizes: number[] = [];
-      const unsub = rig.front.stagedParameters.subscribe((map) => seenSizes.push(map.size));
+      // Invalid parameter refs or duplicate keys are refused with 0 HTTP before POST api/run.
+      await expect(
+        rig.front.run.start({}, { file: 'sim.yaml', parameters: { BadKey: 1 } }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      rig.http.expectNone('api/run');
 
-      rig.front.stageParameters({ 'Engine.k_p': 1.5 });
-      rig.front.stageParameters([
-        { peer: 'Engine', name: 'k_i', value: 0.25 },
-        { variable: 'Engine.mode', value: 'eco' },
-      ]);
-      expect(rig.front.stagedParameters.get().get('Engine.k_p')).toBe(1.5);
-      expect(rig.front.stagedParameters.get().get('Engine.k_i')).toBe(0.25);
-      expect(rig.front.stagedParameters.get().get('Engine.mode')).toBe('eco');
-      expect(seenSizes).toEqual([1, 3]);
+      // Non-parameter check via cached check() metadata is refused before POST api/run.
+      const checkP = rig.front.check({}, { file: 'sim.yaml' });
+      rig.http.expectOne('api/check').flush({
+        check: {
+          vehicle_sil_check: 2,
+          file: 'sim.yaml',
+          result: 'passed',
+          errors: 0,
+          warnings: 0,
+          notes: 0,
+          participants: [
+            {
+              name: 'Engine',
+              required: true,
+              enabled: true,
+              step_ms: 10,
+              status: 'ok',
+              variables: [
+                { name: 'k_p', type: 'real', causality: 'parameter', builtin: false },
+                { name: 'throttle', type: 'real', causality: 'input', builtin: false },
+                { name: 'speed', type: 'real', causality: 'output', builtin: false },
+              ],
+            },
+          ],
+          networks: [],
+          findings: [],
+        },
+      });
+      await checkP;
 
-      // Reject non-parameter once runtime metadata is loaded
-      await rig.deliver(
-        { type: 'session', session: summary({}, 1) },
-        readyVariablesMsg('1', [
-          { name: 'k_p', role: 'parameter' },
-          { name: 'throttle', role: 'input' },
-          { name: 'speed', role: 'output' },
-        ]),
-      );
-      expect(rig.front.low.session.notices.get()).toEqual([]);
-      expect(rig.front.low.variables.state.get().status).toBe('ready');
-      expect(() => rig.front.stageParameters({ 'Engine.throttle': 50 })).toThrowError(ActionError);
-      expect(() => rig.front.stageParameters({ 'Engine.throttle': 50 })).toThrow(
-        /not-parameter|role 'input'/,
-      );
-      expect(() => rig.front.stageParameters({ 'Engine.speed': 100 })).toThrow(/role 'output'/);
-      // Rejected staging leaves existing map untouched
-      expect(rig.front.stagedParameters.get().size).toBe(3);
-
-      rig.front.clearStagedParameters(['Engine.mode']);
-      expect(rig.front.stagedParameters.get().size).toBe(2);
-      rig.front.clearStagedParameters();
-      expect(rig.front.stagedParameters.get().size).toBe(0);
-      unsub();
+      await expect(
+        rig.front.run.start({}, { file: 'sim.yaml', parameters: { 'Engine.throttle': 50 } }),
+      ).rejects.toMatchObject({ code: 'not-parameter', outcome: 'refused' });
+      await expect(
+        rig.front.run.start(
+          {},
+          { file: 'sim.yaml', parameters: [{ peer: 'Engine', name: 'speed', value: 100 }] },
+        ),
+      ).rejects.toMatchObject({ code: 'not-parameter', outcome: 'refused' });
+      rig.http.expectNone('api/run');
     });
 
-    it('starts paused, writes staged parameters at t=0, auto-resumes, and awaits applied()', async () => {
+    it('starts paused, writes scoped parameters at t=0, auto-resumes, exposes run.staged_operation, and awaits applied()', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.k_p': 2.5 });
 
-      const startPromise = rig.front.run.start({ speed: 'max' }, { file: 'sim.yaml' });
+      const startPromise = rig.front.run.start(
+        { speed: 'max' },
+        { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
+      );
       const runReq = rig.http.expectOne('api/run');
       expect(runReq.request.body).toMatchObject({
         file: 'sim.yaml',
         speed: 'max',
         start_paused: true,
+        if_current: { instance: 'x', run_id: null },
       });
       runReq.flush({ instance: 'x', run_id: '1' });
       await rig.turn();
@@ -296,11 +312,13 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         },
       );
 
-      await startPromise;
+      const handle = await startPromise;
+      expect(handle.run_id).toBe('1');
+      expect(handle.staged_operation?.seq).toBe(1);
       expect(rig.front.status.get().problem).toBeNull();
     });
 
-    it('applies staged parameters at t=0 after a previous run ended with sim_ms > 0', async () => {
+    it('applies scoped parameters at t=0 after a previous run ended with sim_ms > 0', async () => {
       const rig = await open();
       await rig.deliver(
         helloMsg({
@@ -350,15 +368,21 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       );
       expect(rig.front.clock.get().sim_ms).toBe(1000);
 
-      rig.front.stageParameters({ 'Engine.k_p': 2.5 });
-      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' });
+      const startPromise = rig.front.run.start(
+        {},
+        { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
+      );
       const runReq = rig.http.expectOne('api/run');
-      expect(runReq.request.body).toMatchObject({ file: 'sim.yaml', start_paused: true });
+      expect(runReq.request.body).toMatchObject({
+        file: 'sim.yaml',
+        start_paused: true,
+        if_current: { instance: 'x', run_id: '1' },
+      });
       runReq.flush({ instance: 'x', run_id: '2' });
       await rig.turn();
 
       // Deliver run 2 session + holding state at t=0 + ready variables in one batch:
-      // must not read stale run-1 sim_ms=1000 when FrontActions clears startedRunId.
+      // must not read stale run-1 sim_ms=1000.
       await rig.deliver(
         {
           type: 'session',
@@ -436,16 +460,19 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         },
       );
 
-      await startPromise;
+      const handle = await startPromise;
+      expect(handle.run_id).toBe('2');
       expect(rig.front.status.get().problem).toBeNull();
     });
 
-    it('keeps paused without calling resume() when caller explicitly passed start_paused: true', async () => {
+    it('keeps paused without calling resume() when caller explicitly passed start_paused: true, exposing staged_operation', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.k_p': 3.0 });
 
-      const startPromise = rig.front.run.start({ start_paused: true }, { file: 'sim.yaml' });
+      const startPromise = rig.front.run.start(
+        { start_paused: true },
+        { file: 'sim.yaml', parameters: { 'Engine.k_p': 3.0 } },
+      );
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await rig.turn();
 
@@ -481,18 +508,19 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
 
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
-      await startPromise;
+      const handle = await startPromise;
+      expect(handle.staged_operation?.seq).toBe(1);
       rig.http.expectNone('api/time');
       expect(rig.front.status.get().run).toBe('paused');
     });
 
-    it('refuses non-parameter at t=0 without calling resume(), stops paused run, and surfaces status.problem (P4)', async () => {
+    it('PR4a (no auto-stop): refuses non-parameter at t=0 without calling resume() or auto-stop, returning unknown with target/stage for explicit stop (P4)', async () => {
       const rig = await open();
       await syncIdle(rig);
-      // Staged before metadata was known
-      rig.front.stageParameters({ 'Engine.throttle': 40 });
 
-      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      const startPromise = rig.front.run
+        .start({}, { file: 'sim.yaml', parameters: { 'Engine.throttle': 40 } })
+        .catch((e: unknown) => e as ActionError);
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await rig.turn();
 
@@ -507,6 +535,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
             paused: true,
             holding: true,
             paused_at_ms: 0,
+            paused_at_ns: 0,
           }),
           1,
         ),
@@ -514,24 +543,30 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       );
       await rig.turn();
 
-      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
-      stopReq.flush({ instance: 'x', run_id: '1' });
-
-      await expect(startPromise).resolves.toMatchObject({
+      const err = await startPromise;
+      expect(err).toMatchObject({
         code: 'not-parameter',
-        outcome: 'refused',
+        outcome: 'unknown',
+        detail: { target: { instance: 'x', run_id: '1' }, stage: 'stage' },
       });
       rig.http.expectNone('api/write');
       rig.http.expectNone('api/time');
+      rig.http.expectNone('api/stop-session');
       expect(rig.front.status.get().problem?.code).toBe('not-parameter');
+
+      // Caller retains explicit stop control on the started run.
+      const stopP = rig.front.run.stop({ target: { instance: 'x', run_id: '1' } });
+      rig.http.expectOne('api/stop-session').flush({ instance: 'x', run_id: '1' });
+      await stopP;
     });
 
-    it('stops the running run if applied() fails after resume (P1)', async () => {
+    it('PR4a (no auto-stop): surfaces unknown + target/seq/stage if applied() fails after resume without implicit stop (P1)', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.k_p': 999 });
 
-      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      const startPromise = rig.front.run
+        .start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 999 } })
+        .catch((e: unknown) => e as ActionError);
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await rig.turn();
 
@@ -593,21 +628,22 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       );
       await rig.turn();
 
-      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
-      stopReq.flush({ instance: 'x', run_id: '1' });
-
-      await expect(startPromise).resolves.toMatchObject({
+      expect(await startPromise).toMatchObject({
         code: 'failed',
+        outcome: 'unknown',
+        detail: { target: { instance: 'x', run_id: '1' }, seq: 1, stage: 'apply' },
       });
+      rig.http.expectNone('api/stop-session');
       expect(rig.front.status.get().problem?.code).toBe('failed');
     });
 
-    it('stops the run if it advances past t=0 before staged parameters can be applied (P2)', async () => {
+    it('PR4a (no auto-stop): rejects unknown if run advances past t=0 before staged parameters can be applied (P2)', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.k_p': 2.0 });
 
-      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      const startPromise = rig.front.run
+        .start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.0 } })
+        .catch((e: unknown) => e as ActionError);
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await rig.turn();
 
@@ -618,25 +654,23 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.deliver(event(stateEvent(1, { phase: 'running', paused: false }), 1));
       await rig.turn();
 
-      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
-      stopReq.flush({ instance: 'x', run_id: '1' });
-
-      await expect(startPromise).resolves.toMatchObject({
+      expect(await startPromise).toMatchObject({
         code: 'parameter',
-        outcome: 'refused',
+        outcome: 'unknown',
+        detail: { target: { instance: 'x', run_id: '1' }, stage: 'wait-holding' },
       });
+      rig.http.expectNone('api/stop-session');
       expect(rig.front.status.get().problem?.code).toBe('parameter');
     });
 
-    it('issues best-effort stop when signal aborts while waiting for t=0 (P3)', async () => {
+    it('PR4a (no auto-stop): rejects aborted/unknown with target/stage when signal aborts while waiting for t=0 (P3)', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.k_p': 2.0 });
 
       const ac = new AbortController();
       const startPromise = rig.front.run
-        .start({}, { file: 'sim.yaml', signal: ac.signal })
-        .catch((e: unknown) => e);
+        .start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.0 }, signal: ac.signal })
+        .catch((e: unknown) => e as ActionError);
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await rig.turn();
 
@@ -660,13 +694,16 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
 
       ac.abort();
-      await expect(startPromise).resolves.toMatchObject({ code: 'aborted' });
-      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
-      stopReq.flush({ instance: 'x', run_id: '1' });
+      expect(await startPromise).toMatchObject({
+        code: 'aborted',
+        outcome: 'unknown',
+        detail: { target: { instance: 'x', run_id: '1' } },
+      });
+      rig.http.expectNone('api/stop-session');
       expect(rig.front.status.get().problem).toBeNull();
     });
 
-    it('honors pre-aborted FrontStartOptions.signal without staged parameters before sending POST api/run (P5)', async () => {
+    it('honors pre-aborted RunStartOptions.signal without staged parameters before sending POST api/run (P5)', async () => {
       const rig = await open();
       await syncIdle(rig);
 
@@ -681,9 +718,10 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
     it('does not stop a replacing active run when session-changed occurs before t=0 (EDGE-1)', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.k_p': 2.0 });
 
-      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      const startPromise = rig.front.run
+        .start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.0 } })
+        .catch((e: unknown) => e);
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await rig.turn();
 
@@ -706,12 +744,13 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(rig.front.status.get().run_id).toBe('2');
     });
 
-    it('preserves original unknown-variable error and status.problem when cleanup stop returns HTTP 500 (EDGE-2)', async () => {
+    it('surfaces unknown-variable with target/stage and 0 auto-stop when parameter is missing from catalog (EDGE-2)', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.missing': 1.0 });
 
-      const startPromise = rig.front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      const startPromise = rig.front.run
+        .start({}, { file: 'sim.yaml', parameters: { 'Engine.missing': 1.0 } })
+        .catch((e: unknown) => e as ActionError);
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await rig.turn();
 
@@ -735,16 +774,12 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       );
       await rig.turn();
 
-      const stopReq = await vi.waitFor(() => rig.http.expectOne('api/stop-session'));
-      stopReq.flush(
-        { error: { code: 'internal-error', message: 'stop failed', detail: null } },
-        { status: 500, statusText: 'Internal Server Error' },
-      );
-
-      await expect(startPromise).resolves.toMatchObject({
+      expect(await startPromise).toMatchObject({
         code: 'unknown-variable',
-        outcome: 'refused',
+        outcome: 'unknown',
+        detail: { target: { instance: 'x', run_id: '1' }, stage: 'stage' },
       });
+      rig.http.expectNone('api/stop-session');
       expect(rig.front.status.get().problem?.code).toBe('unknown-variable');
     });
   });
@@ -790,18 +825,21 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       ),
     });
 
-    it('runs sequential cases, applies per-case parameters, collects values, and restores prior staged parameters', async () => {
+    it('runs sequential cases, applies per-case parameters, collects values, and passes RunHandle to measure()', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.base': 99 });
 
+      let measuredRunIdFromHandle: string | null = null;
       const sweepPromise = rig.front.sweep(
         [
           {
             name: 'low-gain',
             intent: { speed: 'max' },
             parameters: { 'Engine.k_p': 1.0 },
-            measure: (_front, ctx) => `measured-${ctx.name}-${ctx.runId}`,
+            measure: (_front, ctx) => {
+              measuredRunIdFromHandle = ctx.run.run_id;
+              return `measured-${ctx.name}-${ctx.run_id}`;
+            },
           },
           {
             name: 'high-gain',
@@ -913,32 +951,29 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       const results = await sweepPromise;
       expect(results).toHaveLength(2);
+      expect(measuredRunIdFromHandle).toBe('1');
       expect(results[0]).toMatchObject({
         index: 0,
         name: 'low-gain',
-        runId: '1',
+        run_id: '1',
         ok: true,
         output: 'measured-low-gain-1',
-        timelineUrl: 'api/timeline/1',
+        timeline_url: 'api/timeline/1',
         error: null,
       });
       expect(results[1]).toMatchObject({
         index: 1,
         name: 'high-gain',
-        runId: '2',
+        run_id: '2',
         ok: true,
         values: { 'Engine.speed': 1234 },
         error: null,
       });
-      // Original staged parameters restored after sweep
-      expect(rig.front.stagedParameters.get().get('Engine.base')).toBe(99);
-      expect(rig.front.stagedParameters.get().size).toBe(1);
     });
 
-    it('aborts cleanly via AbortSignal and restores staged parameters without leaking subscriptions', async () => {
+    it('aborts cleanly via AbortSignal and stops owned active run without leaking subscriptions', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.keep': 1 });
 
       const ac = new AbortController();
       const sweepPromise = rig.front.sweep(
@@ -954,10 +989,8 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       ac.abort();
       await expect(sweepPromise).rejects.toMatchObject({ code: 'aborted' });
-      // Best-effort stop issued for active run
+      // Best-effort stop issued for owned active run
       rig.http.expectOne('api/stop-session').flush({ instance: 'x', run_id: '1' });
-      // Restored staged parameters
-      expect(rig.front.stagedParameters.get().get('Engine.keep')).toBe(1);
     });
 
     it('detects Step-0 parameter write rejection during runUntilMs sweep case and stops the run (P6)', async () => {
@@ -1050,16 +1083,19 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       });
     });
 
-    it('with continueOnError waits for stopped case 0 to end before starting case 1 after startWithStagedParameters failure', async () => {
+    it('with continueOnError waits for stopped case 0 to end before starting case 1 after owned run failure', async () => {
       const rig = await open();
       await syncIdle(rig);
 
       const sweepPromise = rig.front.sweep(
-        [{ name: 'bad-role', parameters: { 'Engine.throttle': 10 } }, { name: 'good-case' }],
+        [
+          { name: 'bad-param', parameters: { 'Engine.k_p': 999 }, runUntilMs: 50 },
+          { name: 'good-case' },
+        ],
         { file: 'sim.yaml', continueOnError: true },
       );
 
-      // Case 0: starts paused, fails not-parameter at t=0 -> startWithStagedParameters stops it -> sweep waits for run.done()
+      // Case 0: acquires RunHandle, queues Step-0 write, then applied() fails during runUntilMs -> sweep stops owned run & waits run.done()
       rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await rig.turn();
       await rig.deliver({
@@ -1067,18 +1103,34 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
       });
       await rig.deliver(
-        event(
-          stateEvent(1, {
-            phase: 'waiting',
-            paused: true,
-            holding: true,
-            paused_at_ms: 0,
-            paused_at_ns: 0,
-            time_epoch: 1,
-          }),
-          1,
-        ),
-        readyVariablesMsg('1', [{ name: 'throttle', role: 'input' }]),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await rig.turn();
+      const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
+      untilReq.flush(timeDecisionAck('1', 'run_until', { at_ms: 50, time_epoch: 2 }));
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', 1, { at_ms: 50 }), 1),
+        {
+          type: 'operation',
+          run_id: '1',
+          seq: 1,
+          state: 'failed',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'failed',
+              applied_at_ms: null,
+              late: false,
+              reason: 'out-of-range',
+              applied_writes: 0,
+              failed_write: 0,
+            },
+          },
+        },
+        event(pausedAt(3, 50, 2), 1),
       );
       await rig.turn();
 
@@ -1099,9 +1151,15 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       const results = await sweepPromise;
       expect(results).toHaveLength(2);
-      expect(results[0]).toMatchObject({ index: 0, name: 'bad-role', ok: false });
-      expect(results[0]!.error?.code).toBe('not-parameter');
-      expect(results[1]).toMatchObject({ index: 1, name: 'good-case', ok: true, error: null });
+      expect(results[0]).toMatchObject({ index: 0, name: 'bad-param', run_id: '1', ok: false });
+      expect(results[0]!.error?.code).toBe('failed');
+      expect(results[1]).toMatchObject({
+        index: 1,
+        name: 'good-case',
+        run_id: '2',
+        ok: true,
+        error: null,
+      });
     });
 
     it('does not stop a replacing run when another client takes over mid-runUntil (EDGE-4)', async () => {
@@ -1118,7 +1176,10 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         type: 'session',
         session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
       });
-      await rig.deliver(event(pausedAt(1, 0, 1), 1));
+      await rig.deliver(
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
@@ -1167,7 +1228,10 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         type: 'session',
         session: summary({ phase: 'waiting', allowed: serverAllowed(2, alreadyRunning) }, 1),
       });
-      await rig.deliver(event(pausedAt(1, 0, 1), 1));
+      await rig.deliver(
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
+        readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
+      );
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
@@ -1191,7 +1255,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(results[0]).toMatchObject({
         index: 0,
         name: 'c0',
-        runId: '1',
+        run_id: '1',
         ok: false,
         result: null,
       });
@@ -1225,7 +1289,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(results[0]).toMatchObject({
         index: 0,
         name: 'staged-case',
-        runId: '1',
+        run_id: '1',
         ok: false,
         result: null,
       });
@@ -2054,9 +2118,9 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
             name: 'run-to-end-flush',
             intent: { speed: 'max' },
             collect: ['Engine.speed'],
-            measure: (front) => {
-              measuredValue = front.variable('Engine.speed').get().value;
-              measuredTimeline = front.timelineUrl.get();
+            measure: (front, ctx) => {
+              measuredValue = ctx.run.variable('Engine.speed').get().value;
+              measuredTimeline = front.timeline_url.get();
               return measuredValue;
             },
           },
@@ -2133,7 +2197,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(results).toHaveLength(1);
       expect(results[0]).toMatchObject({
         ok: true,
-        timelineUrl: 'api/timeline/1',
+        timeline_url: 'api/timeline/1',
         values: { 'Engine.speed': 2450 },
         output: 2450,
         error: null,
@@ -2142,13 +2206,15 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(measuredTimeline).toBe('api/timeline/1');
     });
 
-    it('rejects staged parameters combined with intent.scenario in front.run.start() and all sweep() combinations before POST api/run', async () => {
+    it('rejects scoped parameters combined with intent.scenario in front.run.start() and all sweep() combinations before POST api/run', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.k_p': 2.5 });
 
       await expect(
-        rig.front.run.start({ scenario: 'scenarios/brake.yaml' }, { file: 'sim.yaml' }),
+        rig.front.run.start(
+          { scenario: 'scenarios/brake.yaml' },
+          { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
+        ),
       ).rejects.toMatchObject({
         name: 'ActionError',
         code: 'staged-parameters-with-scenario',
@@ -2201,14 +2267,11 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         outcome: 'refused',
       });
       rig.http.expectNone('api/run');
-      // Prior staged parameters remain intact after sweep failure
-      expect(rig.front.stagedParameters.get().get('Engine.k_p')).toBe(2.5);
     });
 
-    it('allows empty parameters: {} with scenario, { scenario: undefined } / whitespace overrides, and continueOnError restores staged params', async () => {
+    it('allows empty parameters: {} with scenario, { scenario: undefined } / whitespace overrides, and continueOnError', async () => {
       const rig = await open();
       await syncIdle(rig);
-      rig.front.stageParameters({ 'Engine.saved': 42 });
 
       const sweepPromise = rig.front.sweep(
         [
@@ -2392,7 +2455,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(results[2]).toMatchObject({
         index: 2,
         name: 'refused-with-scenario',
-        runId: null,
+        run_id: null,
         ok: false,
         result: null,
       });
@@ -2407,15 +2470,16 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         ok: true,
         error: null,
       });
-      expect(rig.front.stagedParameters.get().get('Engine.saved')).toBe(42);
     });
 
-    it('cancels Step-0 staged wait and sweep measure cleanly on front.close() and restores staged parameters', async () => {
+    it('cancels Step-0 staged wait and sweep measure cleanly on front.close()', async () => {
       // 1. close() while waiting for t=0 rejects staged run.start() with code 'closed' (outcome 'unknown')
       const rigStaged = await open();
       await syncIdle(rigStaged);
-      rigStaged.front.stageParameters({ 'Engine.p_gain': 2.5 });
-      const startPromise = rigStaged.front.run.start({}, { file: 'sim.yaml' });
+      const startPromise = rigStaged.front.run.start(
+        {},
+        { file: 'sim.yaml', parameters: { 'Engine.p_gain': 2.5 } },
+      );
       const runReq = rigStaged.http.expectOne('api/run');
       runReq.flush({ instance: 'x', run_id: '1' });
       await rigStaged.turn();
@@ -2425,10 +2489,9 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         outcome: 'unknown',
       });
 
-      // 2. close() during an async sweep measure() cancels via shared CloseWaitHook and restores staged entries
+      // 2. close() during an async sweep measure() cancels via shared CloseWaitHook
       const rigSweep = await open();
       await syncIdle(rigSweep);
-      rigSweep.front.stageParameters({ 'Engine.prior': 9 });
       let measureStarted!: () => void;
       const onMeasureStarted = new Promise<void>((resolve) => {
         measureStarted = resolve;
@@ -2511,8 +2574,6 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         code: 'closed',
         outcome: 'unknown',
       });
-      expect(rigSweep.front.stagedParameters.get().get('Engine.prior')).toBe(9);
-      expect(rigSweep.front.stagedParameters.get().has('Engine.p_gain')).toBe(false);
     });
   });
 

@@ -277,6 +277,7 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: http.transport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,

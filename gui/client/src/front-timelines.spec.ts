@@ -95,7 +95,9 @@ describe('front.timelines and low.session.timelines', () => {
       }
     });
 
-    const donePromise = rig.front.run.done();
+    const run = rig.front.run.current();
+    expect(run).not.toBeNull();
+    const donePromise = run!.done();
     await rig.deliver({
       type: 'session',
       session: summary(

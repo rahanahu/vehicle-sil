@@ -14,6 +14,7 @@ from .allowed import RunFacts
 from .can_trace import CAN_LIMITS, CanLimits
 from .contracts import (
     PROTOCOL,
+    RunStartCondition,
     StopSessionRequest,
     parse_time_command_request,
     parse_time_command_request_with_options,
@@ -268,6 +269,29 @@ def extract_passed_check_names(passed_check: dict) -> list[str] | None:
     if names or passed_check.get("result") not in ("usage",):
         return names
     return None
+
+
+def validate_run_start_condition(
+    if_current: RunStartCondition | None,
+    *,
+    instance: str,
+    current_run_id: str | None,
+) -> None:
+    """Validates `POST /api/run`'s optional `if_current` precondition against `(instance, current_run_id)`."""
+    if if_current is None:
+        return
+    if if_current.instance != instance:
+        raise Refused(
+            409,
+            "session-changed",
+            f"instance {if_current.instance!r} does not match this server instance ({instance!r}): no run was started",
+        )
+    if if_current.run_id != current_run_id:
+        raise Refused(
+            409,
+            "session-changed",
+            "the current run has changed: no run was started",
+        )
 
 
 def validate_stop_target(

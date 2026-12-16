@@ -7,9 +7,149 @@ import {
   RunTarget,
   Speed,
   StagedParameterInput,
+  VariableRef,
   VariableScalar,
+  VariableWrite,
   errorMessage,
 } from '@vehicle-sil/gui-client';
+
+export interface ParsedStagedEntry {
+  readonly key: string;
+  readonly ref: VariableRef;
+  readonly value: VariableScalar;
+}
+
+const FORBIDDEN_PARAM_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+function isValidStagedScalar(value: unknown): value is VariableScalar {
+  return (
+    typeof value === 'boolean' ||
+    typeof value === 'string' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  );
+}
+
+function splitParamRef(rawKey: string): VariableRef {
+  const dot = rawKey.indexOf('.');
+  if (dot <= 0 || dot >= rawKey.length - 1) {
+    throw new ActionError(
+      'invalid-argument',
+      `staged parameter '${rawKey}' must be in "ECU.variable" format`,
+      'refused',
+    );
+  }
+  return { peer: rawKey.slice(0, dot), name: rawKey.slice(dot + 1) };
+}
+
+/** Parses `FlatVariableWrites | readonly VariableWrite[]` for UI-local Step-0 parameter staging. */
+export function parseStagedParameterEntries(writes: StagedParameterInput): ParsedStagedEntry[] {
+  const entries: ParsedStagedEntry[] = [];
+  if (Array.isArray(writes)) {
+    for (const item of writes) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+        throw new ActionError(
+          'invalid-argument',
+          'each staged parameter entry must be an object with { peer, name, value } or { variable, value }',
+          'refused',
+        );
+      }
+      const record = item as Record<string, unknown>;
+      const rawValue = record['value'];
+      if (!isValidStagedScalar(rawValue)) {
+        throw new ActionError(
+          'invalid-argument',
+          'staged parameter value must be a finite number, boolean, or string',
+          'refused',
+        );
+      }
+      let ref: VariableRef;
+      if ('variable' in record && record['variable'] !== undefined) {
+        if (typeof record['variable'] !== 'string') {
+          throw new ActionError(
+            'invalid-argument',
+            'staged parameter variable must be a "ECU.variable" string',
+            'refused',
+          );
+        }
+        ref = splitParamRef(record['variable']);
+      } else {
+        const peer = record['peer'];
+        const name = record['name'];
+        if (
+          typeof peer !== 'string' ||
+          peer.length === 0 ||
+          typeof name !== 'string' ||
+          name.length === 0
+        ) {
+          throw new ActionError(
+            'invalid-argument',
+            'staged parameter entry requires non-empty peer and name strings (or variable)',
+            'refused',
+          );
+        }
+        ref = { peer, name };
+      }
+      if (FORBIDDEN_PARAM_KEYS.has(ref.peer) || FORBIDDEN_PARAM_KEYS.has(ref.name)) {
+        throw new ActionError(
+          'invalid-argument',
+          `invalid staged parameter key '${ref.peer}.${ref.name}'`,
+          'refused',
+        );
+      }
+      entries.push({ key: `${ref.peer}.${ref.name}`, ref, value: rawValue });
+    }
+    return entries;
+  }
+  if (typeof writes !== 'object' || writes === null) {
+    throw new ActionError(
+      'invalid-argument',
+      'parameters expects a Record<string, WriteValue> or readonly VariableWrite[]',
+      'refused',
+    );
+  }
+  for (const [rawKey, rawValue] of Object.entries(writes as Record<string, unknown>)) {
+    const ref = splitParamRef(rawKey);
+    if (FORBIDDEN_PARAM_KEYS.has(ref.peer) || FORBIDDEN_PARAM_KEYS.has(ref.name)) {
+      throw new ActionError(
+        'invalid-argument',
+        `invalid staged parameter key '${rawKey}'`,
+        'refused',
+      );
+    }
+    if (!isValidStagedScalar(rawValue)) {
+      throw new ActionError(
+        'invalid-argument',
+        `value for '${rawKey}' must be a finite number, boolean, or string`,
+        'refused',
+      );
+    }
+    entries.push({ key: `${ref.peer}.${ref.name}`, ref, value: rawValue });
+  }
+  return entries;
+}
+
+/** Validates parsed Step-0 parameter entries against cached `CheckResult` metadata when known. */
+export function validateStagedParameterCheck(
+  entries: readonly ParsedStagedEntry[],
+  check: CheckResult | null | undefined,
+): void {
+  if (!check) return;
+  for (const entry of entries) {
+    const participant = check.participants.find((p) => p.name === entry.ref.peer);
+    const variable = participant?.variables?.find((v) => v.name === entry.ref.name);
+    if (variable && variable.causality !== 'parameter') {
+      throw new ActionError(
+        'not-parameter',
+        `'${entry.key}' has role '${variable.causality}' and cannot be staged for t=0 (only writable role: parameter variables can be staged)`,
+        'refused',
+      );
+    }
+  }
+}
 
 export type DraftSpeed = Exclude<Speed, null>;
 import { GUI_FRONT, OperationFailure, lastOperation, readableSignal } from './gui-client';
@@ -89,10 +229,17 @@ export class RunCommands {
   /** 開始の応答を待っている間に、止めるよう頼んだ。 */
   readonly stopWhileStarting = computed(() => this.starting() && this.stopping() !== null);
 
-  /** Step-0 parameters staged for automatic application on the next `run.start()`. */
-  readonly stagedParameters = readableSignal(this.front.stagedParameters);
+  private readonly stagedEntriesState = signal<ReadonlyMap<string, ParsedStagedEntry>>(new Map());
+  /** Step-0 parameters staged in UI-local state for automatic passing via `run.start(..., { parameters })`. */
+  readonly stagedParameters = computed<ReadonlyMap<string, VariableScalar>>(() => {
+    const out = new Map<string, VariableScalar>();
+    for (const [key, entry] of this.stagedEntriesState()) {
+      out.set(key, entry.value);
+    }
+    return out;
+  });
   /** Number of staged Step-0 parameters. */
-  readonly stagedParameterCount = computed(() => this.stagedParameters().size);
+  readonly stagedParameterCount = computed(() => this.stagedEntriesState().size);
 
   private readonly lastCheckState = signal<CheckResult | null>(null);
   /** Latest successful `check()` result cached for pre-run variable metadata and time-lock visibility. */
@@ -189,7 +336,8 @@ export class RunCommands {
     this.disconnectStartErrorState.set(null);
     this.localStartErrorState.set(null);
     const effective = this.applyLaunchOverrides(intent, options);
-    if (this.stagedParameterCount() > 0 && Boolean(effective.scenario)) {
+    const stagedEntries = this.stagedEntriesState();
+    if (stagedEntries.size > 0 && Boolean(effective.scenario)) {
       this.localStartErrorState.set({
         op: 'start',
         problem: {
@@ -203,10 +351,20 @@ export class RunCommands {
     if (!options.preserveIntentSpeed) {
       this.draftSpeedState.set(undefined);
     }
+    const parameters: readonly VariableWrite[] | undefined =
+      stagedEntries.size > 0
+        ? [...stagedEntries.values()].map((entry) => ({
+            peer: entry.ref.peer,
+            name: entry.ref.name,
+            value: entry.value,
+          }))
+        : undefined;
     this.send('start', () =>
-      this.front.run.start(effective, { file }).then(() => {
-        this.selfRunStartedSeqState.update((n) => n + 1);
-      }),
+      this.front.run
+        .start(effective, parameters !== undefined ? { file, parameters } : { file })
+        .then(() => {
+          this.selfRunStartedSeqState.update((n) => n + 1);
+        }),
     );
   }
 
@@ -291,12 +449,34 @@ export class RunCommands {
 
   /** Stages one or more `role: parameter` writes for automatic Step-0 application on `start()`. */
   stageParameters(writes: StagedParameterInput): void {
-    this.front.stageParameters(writes);
+    const entries = parseStagedParameterEntries(writes);
+    validateStagedParameterCheck(
+      entries,
+      this.lastCheckState() ??
+        this.draftState()?.check ??
+        this.front.low.session.session.get()?.check,
+    );
+    if (entries.length === 0) return;
+    this.stagedEntriesState.update((prev) => {
+      const next = new Map(prev);
+      for (const entry of entries) next.set(entry.key, entry);
+      return next;
+    });
   }
 
   /** Clears all staged Step-0 parameters, or only the named `"Peer.variable"` keys. */
   clearStagedParameters(keys?: readonly string[]): void {
-    this.front.clearStagedParameters(keys);
+    this.stagedEntriesState.update((prev) => {
+      if (keys === undefined) {
+        return prev.size === 0 ? prev : new Map();
+      }
+      let changed = false;
+      const next = new Map(prev);
+      for (const key of keys) {
+        if (next.delete(key)) changed = true;
+      }
+      return changed ? next : prev;
+    });
     if (this.stagedParameterCount() === 0) {
       this.localStartErrorState.set(null);
     }
@@ -311,7 +491,9 @@ export class RunCommands {
   /** 強制停止（participant の終わりを待たずに強制終了する）。 */
   forceStop(target?: RunTarget): void {
     this.localStartErrorState.set(null);
-    this.send('force_stop', () => this.front.run.forceStop(target));
+    this.send('force_stop', () =>
+      this.front.run.forceStop(target !== undefined ? { target } : undefined),
+    );
   }
 
   /** Update the shared active configuration file selected across Run and Design views. */

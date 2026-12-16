@@ -647,6 +647,83 @@ describe('Connection', () => {
       expect(leaked).toEqual([[{ trigger: true }], [{ fresh: true }]]);
       c.close();
     });
+
+    it('drains re-entrant immediate frames iteratively before queued microtasks in both default and batchMs: 0 modes without stranding reconnect frames', async () => {
+      for (const mode of ['default', 'zero'] as const) {
+        const c = new Connection({
+          url: 'ws://127.0.0.1:1/ws',
+          socket: fake.factory,
+          greeting: () => [],
+          ...(mode === 'zero' ? { batchMs: 0 } : {}),
+        });
+        const events: string[] = [];
+        let reentered = false;
+
+        // Listener 1 queues a Promise microtask (modeling a waiter resolving on batch 1).
+        const off1 = c.onBatch((batch) => {
+          const id = (batch[0] as { id?: number }).id;
+          events.push(`L1:${id}`);
+          if (id === 1) {
+            void Promise.resolve().then(() => events.push('microtask-after-1'));
+          }
+        });
+        // Listener 2 (registered AFTER Listener 1) injects an immediate frame synchronously during batch 1.
+        const off2 = c.onBatch((batch) => {
+          const id = (batch[0] as { id?: number }).id;
+          events.push(`L2:${id}`);
+          if (!reentered && id === 1) {
+            reentered = true;
+            fake.last().send({
+              type: 'event',
+              id: 2,
+              event: { event: 'state', phase: 'running', paused: false },
+            });
+          }
+        });
+
+        c.connect();
+        fake.last().open();
+        fake.last().send({
+          type: 'event',
+          id: 1,
+          event: { event: 'state', phase: 'waiting', paused: true },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Batch 2 MUST drain inside the same flush() BEFORE the microtask scheduled by Listener 1!
+        expect(events, mode).toEqual(['L1:1', 'L2:1', 'L1:2', 'L2:2', 'microtask-after-1']);
+
+        // Advancing timers after iterative drain must not emit any spurious empty or duplicate batch.
+        vi.advanceTimersByTime(BATCH_MS * 2);
+        expect(events, mode).toEqual(['L1:1', 'L2:1', 'L1:2', 'L2:2', 'microtask-after-1']);
+        off1();
+        off2();
+
+        // Re-entrant close() + connect() + open() + immediate send on a new attemptRevision must not be stranded.
+        const nextBatches: unknown[][] = [];
+        let switched = false;
+        const offSwitch = c.onBatch((batch) => {
+          nextBatches.push([...batch]);
+          if (!switched) {
+            switched = true;
+            c.close();
+            c.connect();
+            fake.last().open();
+            fake.last().send({ type: 'synced', run_id: 'new', last_seq: 1 });
+          }
+        });
+        fake.last().send({ type: 'synced', run_id: 'old', last_seq: 0 });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(nextBatches, mode).toEqual([
+          [{ type: 'synced', run_id: 'old', last_seq: 0 }],
+          [{ type: 'synced', run_id: 'new', last_seq: 1 }],
+        ]);
+        offSwitch();
+        c.close();
+      }
+    });
   });
 
   describe('implicit autoBatchMs tracking', () => {

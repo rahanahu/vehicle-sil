@@ -1,3 +1,4 @@
+import type { AbortSignalLike } from './front-types';
 import { HttpError, HttpTransport, errorMessage } from './http';
 import {
   ProtocolError,
@@ -35,7 +36,12 @@ interface ActionFailure {
 export interface StopCapture {
   readonly key: object | string;
   readonly target: RunTarget | null;
-  readonly send: (force: boolean, canSend?: () => boolean, onSend?: () => void) => Promise<RunAck>;
+  readonly send: (
+    force: boolean,
+    canSend?: () => boolean,
+    onSend?: () => void,
+    options?: { readonly signal?: AbortSignalLike; readonly timeoutMs?: number },
+  ) => Promise<RunAck>;
 }
 
 /** Run control and its state (GuiClient.run). */
@@ -201,10 +207,19 @@ export class RunControl implements ClientRun {
   /** Starts a run. */
   start(
     request: RunRequest,
-    hooks?: { beforeSend?: () => void; canSend?: () => boolean; onSend?: () => void },
+    hooks?: {
+      beforeSend?: () => void;
+      canSend?: () => boolean;
+      onSend?: () => void;
+      signal?: AbortSignalLike;
+      timeoutMs?: number;
+    },
   ): Promise<RunAck> {
     if (this.disposed || hooks?.canSend?.() === false) {
       return Promise.reject(new Error('the client was closed before start was sent'));
+    }
+    if (hooks?.signal?.aborted) {
+      return Promise.reject(new HttpError(0, 'aborted', null));
     }
     if (this.startSending.get()) return Promise.reject(new Error('a start is already pending'));
     const startSwitchSeq = this.feed.runSwitchSeq();
@@ -222,7 +237,10 @@ export class RunControl implements ClientRun {
     this.stopAskedWhileStarting.set(false);
     this.startSending.set(true);
     const canSend = () =>
-      !this.disposed && myGen === this.stopGeneration && hooks?.canSend?.() !== false;
+      !this.disposed &&
+      myGen === this.stopGeneration &&
+      !hooks?.signal?.aborted &&
+      hooks?.canSend?.() !== false;
     if (canSend()) {
       hooks?.beforeSend?.();
     }
@@ -253,16 +271,24 @@ export class RunControl implements ClientRun {
       if (this.pendingStops.size === 0) {
         this.stopAskedWhileStarting.set(false);
       }
-      rejectStart(new Error('the client was closed before start was sent'));
+      rejectStart(
+        hooks?.signal?.aborted
+          ? new HttpError(0, 'aborted', null)
+          : new Error('the client was closed before start was sent'),
+      );
       return operation;
     }
+    const hasCallerTimeout = hooks?.timeoutMs !== undefined;
+    const timeoutMs = hasCallerTimeout ? hooks.timeoutMs : this.startTimeoutMs() || undefined;
     this.send(
       'api/run',
       request,
-      this.startTimeoutMs() || undefined,
+      timeoutMs,
       clearStart,
       canSend,
       hooks?.onSend,
+      hooks?.signal,
+      hasCallerTimeout,
     ).then(resolveStart, rejectStart);
     return operation;
   }
@@ -289,11 +315,11 @@ export class RunControl implements ClientRun {
     return this.requestStop(true);
   }
 
-  captureStop(explicitTarget?: RunTarget | null): StopCapture {
+  captureStop(explicitTarget?: RunTarget | null, allowPendingStart = true): StopCapture {
     const starting =
       explicitTarget !== undefined && explicitTarget !== null
         ? null
-        : this.hasUnobservedStart()
+        : allowPendingStart && this.hasUnobservedStart()
           ? this.startOperation
           : null;
     const target =
@@ -301,14 +327,25 @@ export class RunControl implements ClientRun {
         ? { instance: explicitTarget.instance, run_id: explicitTarget.run_id }
         : starting
           ? null
-          : this.activeTarget();
+          : allowPendingStart
+            ? this.activeTarget()
+            : this.feed.currentTarget();
     const targetKey = target
       ? JSON.stringify({ instance: target.instance, run_id: target.run_id })
       : 'null';
     return {
       key: starting ?? targetKey,
       target,
-      send: (force, canSend, onSend) => this.requestStop(force, starting, target, canSend, onSend),
+      send: (force, canSend, onSend, options) =>
+        this.requestStop(
+          force,
+          starting,
+          target,
+          canSend,
+          onSend,
+          options?.signal,
+          options?.timeoutMs,
+        ),
     };
   }
 
@@ -318,9 +355,14 @@ export class RunControl implements ClientRun {
     target: RunTarget | null = starting ? null : this.activeTarget(),
     canSend?: () => boolean,
     onSend?: () => void,
+    signal?: AbortSignalLike,
+    timeoutMs?: number,
   ): Promise<RunAck> {
     if (this.disposed || canSend?.() === false) {
       return Promise.reject(new Error('the client was closed before stop was sent'));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new HttpError(0, 'aborted', null));
     }
     const session = this.feed.session.get();
     const myGen = this.stopGeneration;
@@ -358,10 +400,12 @@ export class RunControl implements ClientRun {
       return this.send(
         'api/stop-session',
         { force, ...target },
-        undefined,
+        timeoutMs,
         done,
         () => myGen === this.stopGeneration && canSend?.() !== false,
         onSend,
+        signal,
+        timeoutMs !== undefined,
       );
     }
     this.stopAskedWhileStarting.set(true);
@@ -464,11 +508,17 @@ export class RunControl implements ClientRun {
     done: (ack?: RunAck) => void,
     canSend?: () => boolean,
     onSend?: () => void,
+    signal?: AbortSignalLike,
+    enforceLocalTimeout = false,
   ): Promise<RunAck> {
     const incompatible = this.feed.incompatible.get();
     if (incompatible) {
       done();
       return Promise.reject(new Error(incompatible));
+    }
+    if (signal?.aborted) {
+      done();
+      return Promise.reject(new HttpError(0, 'aborted', null));
     }
     if (this.disposed || (canSend && !canSend())) {
       done();
@@ -476,6 +526,10 @@ export class RunControl implements ClientRun {
     }
     this.failure.set(null);
     // Final synchronous pre-send re-check after failure notification, with ZERO re-entrancy points before transport().
+    if (signal?.aborted) {
+      done();
+      return Promise.reject(new HttpError(0, 'aborted', null));
+    }
     if (this.disposed || (canSend && !canSend())) {
       done();
       return Promise.reject(new Error('the client was closed before the request was sent'));
@@ -485,13 +539,25 @@ export class RunControl implements ClientRun {
       return Promise.reject(new Error(this.feed.incompatible.get()!));
     }
     const ac = new AbortController();
-    onSend?.();
     return new Promise<RunAck>((resolve, reject) => {
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const detachHooks = () => {
+        clearTimeout(timer);
+        timer = undefined;
+        this.activeSendCancelers.delete(cancelOnDispose);
+        if (signal) {
+          try {
+            signal.removeEventListener('abort', onCallerAbort);
+          } catch {
+            // Ignore removeEventListener errors during cleanup.
+          }
+        }
+      };
       const cancelOnDispose = () => {
         if (settled) return;
         settled = true;
-        this.activeSendCancelers.delete(cancelOnDispose);
+        detachHooks();
         try {
           ac.abort(new Error('the client was closed'));
         } catch {
@@ -500,12 +566,81 @@ export class RunControl implements ClientRun {
         done();
         reject(new Error('the client was closed'));
       };
+      const onCallerAbort = () => {
+        if (settled) return;
+        settled = true;
+        detachHooks();
+        try {
+          ac.abort(new Error('the request was aborted'));
+        } catch {
+          // Ignore transport abort hook errors.
+        }
+        done();
+        reject(new HttpError(0, 'aborted', null));
+      };
       this.activeSendCancelers.add(cancelOnDispose);
+      if (signal) {
+        try {
+          signal.addEventListener('abort', onCallerAbort, { once: true });
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            detachHooks();
+            done();
+            reject(err);
+          }
+          return;
+        }
+      }
+      if (settled) return;
+      if (signal?.aborted) {
+        onCallerAbort();
+        return;
+      }
+      if (this.disposed || (canSend && !canSend())) {
+        settled = true;
+        detachHooks();
+        done();
+        reject(new Error('the client was closed before the request was sent'));
+        return;
+      }
+      if (this.feed.incompatible.get()) {
+        settled = true;
+        detachHooks();
+        done();
+        reject(new Error(this.feed.incompatible.get()!));
+        return;
+      }
+      if (
+        enforceLocalTimeout &&
+        timeoutMs !== undefined &&
+        Number.isFinite(timeoutMs) &&
+        timeoutMs > 0
+      ) {
+        timer = setTimeout(
+          () => {
+            if (settled) return;
+            settled = true;
+            detachHooks();
+            try {
+              ac.abort(new Error('request timed out'));
+            } catch {
+              // Ignore transport abort hook errors.
+            }
+            done();
+            reject(HttpError.noAnswer('POST', path, timeoutMs));
+          },
+          Math.min(Math.ceil(timeoutMs), 2_147_483_647),
+        );
+        (timer as { unref?: () => void }).unref?.();
+      }
+      onSend?.();
+      if (settled || this.disposed) return;
       try {
         this.transport({ method: 'POST', path, body, timeoutMs, signal: ac.signal }, (outcome) => {
           if (settled || this.disposed) return;
           settled = true;
-          this.activeSendCancelers.delete(cancelOnDispose);
+          detachHooks();
           if (!outcome.ok) {
             const failure = outcome.error;
             const session = this.feed.session.get();
@@ -561,7 +696,7 @@ export class RunControl implements ClientRun {
       } catch (error) {
         if (!settled) {
           settled = true;
-          this.activeSendCancelers.delete(cancelOnDispose);
+          detachHooks();
           done();
           reject(error);
         }

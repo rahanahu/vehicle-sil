@@ -1166,3 +1166,227 @@ def test_retained_timelines_in_session_hello_and_ended_frames(tmp_path: Path) ->
 
     run_stub_gui(main, tmp_path, root=root, keep_runs=2)
 
+
+def test_post_run_if_current_lifecycle_and_no_intent_leak(tmp_path: Path) -> None:
+    """Verifies `if_current` on POST /api/run across idle/ended/active/instance-mismatch, `/api/check` rejection,
+    non-reuse of `run_id`, and exclusion from request files, launcher argv, and `session.intent`."""
+    seen = tmp_path / "seen"
+    seen.mkdir()
+
+    def made() -> list[dict]:
+        return [json.loads(f.read_text(encoding="utf-8")) for f in sorted(seen.iterdir(), key=lambda f: int(f.stem))]
+
+    async def main(c: Client) -> None:
+        _, app = await c.get("api/app")
+        inst = app["instance"]
+
+        # 1. /api/check rejects `if_current` for both file checks and unsaved text checks.
+        for bad_check in (
+            {"file": "simulation.yaml", "if_current": {"instance": inst, "run_id": None}},
+            {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "if_current": {"instance": inst, "run_id": None}},
+        ):
+            st, err = await c.post("api/check", bad_check)
+            assert (st, err["error"]["code"]) == (400, "invalid-field"), err
+            assert "if_current" in err["error"]["message"], err
+
+        # 2. Malformed `if_current` on /api/run returns 400 invalid-field without starting a run.
+        for bad_cond in (None, {"instance": inst}, {"instance": "", "run_id": None}, {"instance": inst, "run_id": ""}):
+            st, err = await c.post("api/run", {"file": "simulation.yaml", "if_current": bad_cond})
+            assert (st, err["error"]["code"]) == (400, "invalid-field"), (bad_cond, err)
+
+        # 3. Initial unregistered state: non-null run_id or wrong instance is refused with 409 session-changed and 0 launches.
+        for stale in (
+            {"instance": inst, "run_id": f"{inst}-1"},
+            {"instance": "wrong-instance", "run_id": None},
+        ):
+            st, err = await c.post("api/run", {"file": "simulation.yaml", "stop_at_ms": 500, "if_current": stale})
+            assert (st, err["error"]["code"]) == (409, "session-changed"), (stale, err)
+        assert made() == []
+
+        # 4. Initial unregistered state with `run_id: null` succeeds; `if_current` does not leak into request/argv/intent.
+        sock = await c.ws()
+        try:
+            await sock.until(is_synced)
+            st, r1 = await c.post("api/run", {
+                "file": "simulation.yaml",
+                "stop_at_ms": 500,
+                "if_current": {"instance": inst, "run_id": None},
+            })
+            assert st == 200 and r1 == {"instance": inst, "run_id": f"{inst}-1"}, r1
+            r1_id = r1["run_id"]
+
+            # 5. While r1 is active: stale run_id/instance -> 409 session-changed; matching run_id -> 409 already-running.
+            st, err = await c.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": inst, "run_id": None},
+            })
+            assert (st, err["error"]["code"]) == (409, "session-changed"), err
+            st, err = await c.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": inst, "run_id": r1_id},
+            })
+            assert (st, err["error"]["code"]) == (409, "already-running"), err
+
+            got = await sock.until(is_ended)
+            end1 = got[-1]["session"]
+            assert end1["id"] == r1_id and end1["state"] == "ended"
+            assert "if_current" not in end1["intent"]
+
+            # Request file & launcher argv must not contain `if_current`.
+            req_record = made()[-1]
+            assert "if_current" not in json.loads(req_record["text"])
+            assert not any("if_current" in arg for arg in req_record["argv"])
+
+            # 6. After r1 ended: `run_id: null`, wrong run_id, and wrong instance are refused with 409 session-changed.
+            before_count = len(made())
+            for stale in (
+                {"instance": inst, "run_id": None},
+                {"instance": inst, "run_id": f"{inst}-999"},
+                {"instance": "other-inst", "run_id": r1_id},
+            ):
+                st, err = await c.post("api/run", {
+                    "file": "simulation.yaml",
+                    "stop_at_ms": 500,
+                    "if_current": stale,
+                })
+                assert (st, err["error"]["code"]) == (409, "session-changed"), (stale, err)
+            assert len(made()) == before_count
+
+            # 7. Matching latest ended run_id starts r2 (new non-reused run_id), and legacy omitted `if_current` still works.
+            st, r2 = await c.post("api/run", {
+                "file": "simulation.yaml",
+                "stop_at_ms": 500,
+                "if_current": {"instance": inst, "run_id": r1_id},
+            })
+            assert st == 200 and r2 == {"instance": inst, "run_id": f"{inst}-2"}, r2
+            await sock.until(is_ended)
+
+            # Old r1_id is now stale; omitted if_current starts r3.
+            st, err = await c.post("api/run", {
+                "file": "simulation.yaml",
+                "stop_at_ms": 500,
+                "if_current": {"instance": inst, "run_id": r1_id},
+            })
+            assert (st, err["error"]["code"]) == (409, "session-changed"), err
+            st, r3 = await c.post("api/run", {"file": "simulation.yaml", "stop_at_ms": 500})
+            assert st == 200 and r3 == {"instance": inst, "run_id": f"{inst}-3"}, r3
+            await sock.until(is_ended)
+        finally:
+            await sock.close()
+
+    run_stub_gui(main, tmp_path, env={"REPLAY_SEEN_REQUESTS": str(seen), "REPLAY_NO_SLEEPERS": "0"})
+
+
+def test_post_run_if_current_stopping_concurrent_race_and_failed_start(tmp_path: Path) -> None:
+    """Verifies synchronous `if_current` admission under concurrent POST /api/run, stopping state, and failed starts."""
+    from fake_runtime import FakeRun, FakeRuntime, in_process_gui
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "simple.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
+
+    class _StagedCheckRuntime(FakeRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_next_check = False
+
+        async def start_run(self, spec):
+            if not self.fail_next_check:
+                return await super().start_run(spec)
+            self.fail_next_check = False
+            self.start_entered.set()
+            self._next_pid += 1
+
+            class _StagedFailRun(FakeRun):
+                waits_for_check = True
+
+                def start(self, sink) -> None:
+                    super().start(sink)
+                    self.emit("check", check={
+                        "vehicle_sil_check": 2, "file": "simple.yaml", "result": "failed",
+                        "errors": 1, "warnings": 0, "notes": 0,
+                        "findings": [{"severity": "error", "code": "bad", "message": "boom", "file": "simple.yaml", "line": 1}],
+                        "participants": [], "networks": [],
+                    })
+                    asyncio.create_task(self.finish(returncode=1))
+
+            run = _StagedFailRun(spec, pid=self._next_pid, on_done=self._active.discard)
+            self.runs.append(run)
+            self._active.add(run)
+            return run
+
+    async def main() -> None:
+        runtime = _StagedCheckRuntime()
+        async with in_process_gui(root, runtime=runtime) as app:
+            inst = app.server.instance
+            c = app.client
+
+            # 1. Failed staged start (check-failed before _commit_run) leaves baseline unchanged (`run_id: null`).
+            runtime.fail_next_check = True
+            st, err = await c.post("api/run", {
+                "file": "simple.yaml",
+                "if_current": {"instance": inst, "run_id": None},
+            })
+            assert (st, err["error"]["code"]) == (422, "check-failed"), err
+            assert app.server.runs.current is None
+            assert app.server.runs._next_session_id == 1
+            assert len(runtime.runs) == 1
+            await runtime.runs[0].finish(returncode=1)
+            runtime.runs.clear()
+            runtime.start_entered.clear()
+
+            # 2. Concurrent POST /api/run with identical `if_current`: only one enters runtime.start_run().
+            runtime.start_gate = asyncio.Event()
+            t1 = asyncio.create_task(c.post("api/run", {
+                "file": "simple.yaml",
+                "if_current": {"instance": inst, "run_id": None},
+            }))
+            await asyncio.wait_for(runtime.start_entered.wait(), timeout=5.0)
+            st2, err2 = await c.post("api/run", {
+                "file": "simple.yaml",
+                "if_current": {"instance": inst, "run_id": None},
+            })
+            assert st2 == 409 and err2["error"]["code"] == "starting", err2
+            st_wrong, err_wrong = await c.post("api/run", {
+                "file": "simple.yaml",
+                "if_current": {"instance": inst, "run_id": f"{inst}-1"},
+            })
+            assert st_wrong == 409 and err_wrong["error"]["code"] == "session-changed", err_wrong
+            assert len(runtime.runs) == 0
+
+            runtime.start_gate.set()
+            st1, r1 = await t1
+            assert st1 == 200 and r1 == {"instance": inst, "run_id": f"{inst}-1"}, r1
+            assert len(runtime.runs) == 1
+
+            # 3. Stopping state (stop requested, run not yet ended): rejects immediately with 409 and 0 side effects.
+            st_stop, _ = await c.post("api/stop-session", {"instance": inst, "run_id": r1["run_id"], "force": False})
+            assert st_stop == 200
+            assert app.server.runs.current is not None and app.server.runs.current.session.stop == "requested"
+
+            st_match, err_match = await c.post("api/run", {
+                "file": "simple.yaml",
+                "if_current": {"instance": inst, "run_id": r1["run_id"]},
+            })
+            assert st_match == 409 and err_match["error"]["code"] == "already-running", err_match
+
+            st_stale, err_stale = await c.post("api/run", {
+                "file": "simple.yaml",
+                "if_current": {"instance": inst, "run_id": None},
+            })
+            assert st_stale == 409 and err_stale["error"]["code"] == "session-changed", err_stale
+            assert len(runtime.runs) == 1
+
+            # 4. Once stopping finishes and run ends, `run_id` stays retained and enables next run once.
+            await runtime.runs[0].finish(returncode=0)
+            st_next, r2 = await c.post("api/run", {
+                "file": "simple.yaml",
+                "if_current": {"instance": inst, "run_id": r1["run_id"]},
+            })
+            assert st_next == 200 and r2 == {"instance": inst, "run_id": f"{inst}-2"}, r2
+            assert len(runtime.runs) == 2
+            await runtime.runs[1].finish(returncode=0)
+
+    asyncio.run(main())
+
+

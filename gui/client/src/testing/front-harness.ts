@@ -234,6 +234,7 @@ export function useFrontHarness(): FrontHarness {
     const promise = connect({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
+      waitForSync: false,
       http: http.transport,
       socket: fake.factory,
       answerTimeoutMs: ANSWER_MS,

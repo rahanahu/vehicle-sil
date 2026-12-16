@@ -389,14 +389,42 @@ export function createClient(options: ClientOptions): GuiClient {
   return buildClient(options).client;
 }
 
+/** Single-slot mutual exclusion gate per underlying `GuiClient` for high-level `start` / `ensurePaused`. */
+export interface RunLifecycleGate {
+  isActive(): boolean;
+  tryAcquire(): symbol | null;
+  release(token: symbol): boolean;
+}
+
+function createRunLifecycleGate(): RunLifecycleGate {
+  let owner: symbol | null = null;
+  return {
+    isActive: () => owner !== null,
+    tryAcquire(): symbol | null {
+      if (owner !== null) return null;
+      const token = Symbol('run-lifecycle');
+      owner = token;
+      return token;
+    },
+    release(token: symbol): boolean {
+      if (owner !== token) return false;
+      owner = null;
+      return true;
+    },
+  };
+}
+
 /** What the front (front.ts) needs besides the client: the transport and the error sink. */
 export interface ClientParts {
   client: GuiClient;
+  baseUrl: string;
+  answerTimeoutMs: number;
   http: HttpTransport;
   onError: ErrorSink;
   runControl: RunControl;
   sessionFeed: SessionFeed;
   binder: VariableBinder;
+  lifecycleGate: RunLifecycleGate;
   connectionEpoch: Readable<number>;
   valuesSimMs: Readable<number | null>;
 }
@@ -448,6 +476,12 @@ const clientErrorSinks = new WeakMap<GuiClient, ErrorSink>();
 const clientStaleChecks = new WeakMap<GuiClient, (ref: VariableRef) => boolean>();
 const clientBatches = new WeakMap<GuiClient, BatchCoordinator>();
 const clientBinders = new WeakMap<GuiClient, VariableBinder>();
+const clientPartsMap = new WeakMap<GuiClient, ClientParts>();
+
+/** Internal lookup of the `ClientParts` backing a `GuiClient` (for sharing one underlying client across `Front`s). */
+export function clientPartsOf(client: GuiClient): ClientParts | undefined {
+  return clientPartsMap.get(client);
+}
 
 /** Use the client's error sink for readables built on top of it. */
 export function clientErrorSink(client: GuiClient): ErrorSink | undefined {
@@ -695,6 +729,7 @@ export function buildClient(options: ClientOptions): ClientParts {
 
   const pendingMonitorWaits = new Set<() => void>();
   const canConcurrencyGate = createCanConcurrencyGate();
+  const lifecycleGate = createRunLifecycleGate();
 
   /** Sends and parses. after is called with the parsed value before the Promise resolves (in the same call). */
   const call = <T>(req: HttpRequest, read: (body: unknown) => T, after?: (value: T) => void) =>
@@ -1352,15 +1387,21 @@ export function buildClient(options: ClientOptions): ClientParts {
     client.session,
     () => session.syncedTarget(),
     () => session.hasSynced(),
+    () => session.syncedInstance(),
   );
-  return {
+  const parts: ClientParts = {
     client,
+    baseUrl,
+    answerTimeoutMs: options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS,
     http,
     onError,
     runControl: run,
     sessionFeed: session,
     binder,
+    lifecycleGate,
     connectionEpoch: connection.epoch,
     valuesSimMs: variables.valuesSimMs,
   };
+  clientPartsMap.set(client, parts);
+  return parts;
 }

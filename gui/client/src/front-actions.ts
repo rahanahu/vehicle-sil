@@ -10,6 +10,7 @@ import type {
   FrontControls,
   Intent,
   OperationName,
+  RunActionOptions,
   RunState,
   StepWindow,
   TimeActionOptions,
@@ -33,7 +34,6 @@ import {
   type RunAck,
   type RunRequest,
   type SavedConfig,
-  type ServerMessage,
   type StateReport,
   type TimeCommandDecision,
 } from './protocol';
@@ -61,9 +61,16 @@ export interface Failure {
 export interface ActionSources {
   low: GuiClient;
   http: HttpTransport;
-  startRun?(request: RunRequest, canSend?: () => boolean, onSend?: () => void): Promise<RunAck>;
+  startRun?(
+    request: RunRequest,
+    options?: {
+      canSend?: () => boolean;
+      onSend?: () => void;
+      signal?: AbortSignalLike;
+      timeoutMs?: number;
+    },
+  ): Promise<RunAck>;
   captureStop(target?: RunTarget | null): StopCapture;
-  activeTarget?(): RunTarget | null;
   hasUnobservedStart?(): boolean;
   runSwitchSeq?(): number;
   connectionEpoch?: Readable<number>;
@@ -85,6 +92,7 @@ export interface ActionSources {
 export interface WaitSyncResult {
   readonly pinned: boolean;
   readonly target: RunTarget | null;
+  readonly instance?: string | null;
 }
 
 /** Server maximum `wait_timeout_ms` for `POST /api/time` with `wait: true`. */
@@ -95,6 +103,9 @@ const PRE_STEP_PAUSE_PHASES = new Set(['checking', 'starting', 'waiting']);
 
 /** Allowed option keys for `TimeActionOptions`. */
 const TIME_ACTION_OPTION_FIELDS = new Set(['target', 'signal', 'timeoutMs']);
+
+/** Allowed option keys for `RunActionOptions` (RunHandle operations; target is permanently bound). */
+const RUN_ACTION_OPTION_FIELDS = new Set(['signal', 'timeoutMs']);
 
 function isAbortDomError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
@@ -265,9 +276,47 @@ export const noFileError = (): ActionError =>
     'refused',
   );
 
-export interface StartedRun {
-  readonly instance: string;
-  readonly runId: string;
+export function validateRunActionOptions(rawOptions: unknown): RunActionOptions | ActionError {
+  if (rawOptions === undefined) return {};
+  if (typeof rawOptions !== 'object' || rawOptions === null || Array.isArray(rawOptions)) {
+    return new ActionError(
+      'invalid-argument',
+      'run action options must be an object ({ signal?, timeoutMs? })',
+      'refused',
+    );
+  }
+  const candidate = rawOptions as Record<string, unknown>;
+  if ('target' in candidate || 'instance' in candidate || 'run_id' in candidate) {
+    return new ActionError(
+      'invalid-argument',
+      'RunHandle operations are permanently bound to their run and do not accept target, instance, or run_id',
+      'refused',
+    );
+  }
+  const unknown = Object.keys(candidate).filter((k) => !RUN_ACTION_OPTION_FIELDS.has(k));
+  if (unknown.length > 0) {
+    return new ActionError(
+      'unknown-field',
+      `run action options have ${unknown.join(', ')}, which are not known: the fields are ${[...RUN_ACTION_OPTION_FIELDS].join(', ')}`,
+      'refused',
+    );
+  }
+  const signal = candidate['signal'];
+  if (signal !== undefined && !isAbortSignalLike(signal)) {
+    return new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
+  }
+  const timeoutMs = candidate['timeoutMs'];
+  if (
+    timeoutMs !== undefined &&
+    (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0)
+  ) {
+    return new ActionError(
+      'invalid-argument',
+      'options.timeoutMs must be a finite number of milliseconds greater than 0',
+      'refused',
+    );
+  }
+  return candidate as RunActionOptions;
 }
 
 function validateTimeActionOptions(rawOptions: unknown): TimeActionOptions | ActionError {
@@ -336,18 +385,25 @@ function validateTimeActionOptions(rawOptions: unknown): TimeActionOptions | Act
   return candidate as TimeActionOptions;
 }
 
+interface StopInFlightEntry {
+  readonly key: object | string;
+  readonly promise: Promise<void>;
+  readonly isHandedOff: () => boolean;
+  readonly addWaiter: (
+    signal: AbortSignalLike | undefined,
+    timeoutMs: number | undefined,
+  ) => Promise<void>;
+  readonly cancel: () => void;
+}
+
 export class FrontActions {
   private readonly busyValue: Writable<ReadonlySet<OperationName>>;
   private readonly failureValue: Writable<Failure | null>;
-  private readonly startedRunIdValue: Writable<StartedRun | null>;
-  private readonly stopConfirmedForValue: Writable<string | null>;
+  private readonly stopConfirmedForValue: Writable<RunTarget | null>;
   private readonly activeTimeOps = new Set<ActiveTimeOp>();
   private activeStart: { cancel: () => void } | null = null;
   private pendingStartNotify: (() => void) | null = null;
-  private readonly inFlight = new Map<
-    'stop' | 'force_stop',
-    { key: object | string; promise: Promise<void>; cancel: () => void }
-  >();
+  private readonly inFlight = new Map<'stop' | 'force_stop', StopInFlightEntry>();
   private readonly syncCancelers = new Set<() => void>();
   private syncingStop: {
     promise: Promise<void>;
@@ -367,23 +423,20 @@ export class FrontActions {
 
   readonly busy: Readable<ReadonlySet<OperationName>>;
   readonly failure: Readable<Failure | null>;
-  readonly startedRunId: Readable<StartedRun | null>;
-  readonly stopConfirmedFor: Readable<string | null>;
+  readonly stopConfirmedFor: Readable<RunTarget | null>;
 
   constructor(private readonly src: ActionSources) {
     this.busyValue = new Writable<ReadonlySet<OperationName>>(new Set(), Object.is, src.onError);
     this.failureValue = new Writable<Failure | null>(null, Object.is, src.onError);
-    this.startedRunIdValue = new Writable<StartedRun | null>(null, Object.is, src.onError);
-    this.stopConfirmedForValue = new Writable<string | null>(null, Object.is, src.onError);
+    this.stopConfirmedForValue = new Writable<RunTarget | null>(
+      null,
+      sameOptionalRunTarget,
+      src.onError,
+    );
     this.busy = this.busyValue.readonly();
     this.failure = this.failureValue.readonly();
-    this.startedRunId = this.startedRunIdValue.readonly();
     this.stopConfirmedFor = this.stopConfirmedForValue.readonly();
     this.stops.push(
-      src.low.session.onMessages((batch) => this.onMessages(batch)),
-      src.low.session.session.subscribe(() => {
-        this.startedRunIdValue.set(null);
-      }),
       src.low.run.starting.subscribe((starting) => {
         if (!starting || !this.pendingStartNotify) return;
         const notify = this.pendingStartNotify;
@@ -391,10 +444,6 @@ export class FrontActions {
         notify();
       }),
     );
-  }
-
-  private currentRunSwitchSeq(): number {
-    return this.src.runSwitchSeq ? this.src.runSwitchSeq() : 0;
   }
 
   private currentLinkEpoch(): number {
@@ -408,136 +457,254 @@ export class FrontActions {
 
   // --- run ---------------------------------------------------------------------------------------
 
-  start(
-    intent: Intent = {},
-    options: { file?: string; onStarted?: (started: RunAck) => void } = {},
-  ): Promise<void> {
+  validateIntentFields(intent: Intent): ActionError | null {
+    if (typeof intent !== 'object' || intent === null || Array.isArray(intent)) {
+      return new ActionError('invalid-argument', 'intent must be an object', 'refused');
+    }
+    const unknown = Object.keys(intent).filter((k) => !INTENT_FIELDS.has(k));
+    if (unknown.length > 0) {
+      return new ActionError(
+        'unknown-field',
+        `the intent has ${unknown.join(', ')}, which start and check do not know: the fields are ${[...INTENT_FIELDS].join(', ')}`,
+        'refused',
+      );
+    }
+    return null;
+  }
+
+  buildRunRequest(intent: Intent, file?: string): RunRequest | ActionError {
+    return this.requestOf(intent, file !== undefined ? { file } : {});
+  }
+
+  dispatchStart(
+    request: RunRequest,
+    options: {
+      signal?: AbortSignalLike;
+      timeoutMs?: number;
+      onAck?: (ack: RunAck) => void;
+    } = {},
+  ): Promise<RunAck> {
     if (this.disposed) {
       return Promise.reject(
         new ActionError('closed', 'the client was closed before start was sent', 'refused'),
       );
     }
-    const request = this.requestOf(intent, options);
-    if (request instanceof ActionError) return this.fail(request);
+    const signal = options.signal;
+    if (signal?.aborted) {
+      return Promise.reject(
+        abortedActionError(signal, 'start was aborted before it was sent', 'refused'),
+      );
+    }
     const own = this.refusalOfStart();
     if (own) return this.fail(own);
-    const startSwitchSeq = this.currentRunSwitchSeq();
+    const timeoutMs = options.timeoutMs;
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+      return this.fail(
+        new ActionError(
+          'invalid-argument',
+          'options.timeoutMs must be a finite number of milliseconds greater than 0',
+          'refused',
+        ),
+      );
+    }
     this.startEpoch += 1;
-    let resolveStart!: () => void;
+    let resolveStart!: (ack: RunAck) => void;
     let rejectStart!: (reason: unknown) => void;
-    const promise = new Promise<void>((resolve, reject) => {
+    const promise = new Promise<RunAck>((resolve, reject) => {
       resolveStart = resolve;
       rejectStart = reject;
     });
     let finished = false;
     let handedOff = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const reqAc = new AbortController();
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (this.activeStart === entry) {
+        this.activeStart = null;
+      }
+      if (signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+      }
+      this.setBusy('start', false);
+    };
+
+    const finishErr = (err: ActionError, recordError: boolean) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      try {
+        reqAc.abort(err);
+      } catch {
+        // Ignore transport abort hook errors; public promise already settles cleanly.
+      }
+      rejectStart(recordError ? this.record(err) : err);
+    };
+
+    const onAbort = () => {
+      const err = abortedActionError(
+        signal,
+        handedOff ? 'start was aborted after being sent' : 'start was aborted before it was sent',
+        handedOff ? 'unknown' : 'refused',
+      );
+      finishErr(err, false);
+    };
+
     const entry = {
       cancel: () => {
-        if (finished) return;
-        finished = true;
-        if (this.activeStart === entry) {
-          this.activeStart = null;
-        }
-        this.setBusy('start', false);
         if (handedOff) {
-          rejectStart(
-            this.record(
-              new ActionError('closed', 'the client was closed before start was done', 'unknown'),
-            ),
+          finishErr(
+            new ActionError('closed', 'the client was closed before start was done', 'unknown'),
+            true,
           );
         } else {
-          rejectStart(
+          finishErr(
             new ActionError('closed', 'the client was closed before start was sent', 'refused'),
+            false,
           );
         }
       },
     };
+
+    const checkStartPreSend = (): ActionError | null => {
+      if (this.disposed) {
+        return new ActionError('closed', 'the client was closed before start was sent', 'refused');
+      }
+      if (signal?.aborted) {
+        return abortedActionError(signal, 'start was aborted before it was sent', 'refused');
+      }
+      const snap = this.src.snapshot();
+      const link = linkOf(snap);
+      if (link !== 'online') {
+        const why = linkProblem(snap);
+        return new ActionError(
+          link === 'connecting' ? 'offline' : link,
+          why?.message ?? link,
+          'refused',
+        );
+      }
+      if (this.src.run() === 'stopping') {
+        return new ActionError(
+          'stopping',
+          'a run is stopping: wait until it finishes before starting another',
+          'refused',
+        );
+      }
+      if (request.if_current !== undefined) {
+        if (
+          this.src.low.session.currentInstance() !== request.if_current.instance ||
+          (this.src.low.session.session.get()?.id ?? null) !== request.if_current.run_id
+        ) {
+          return new ActionError(
+            'session-changed',
+            'the registered run changed before start was sent',
+            'refused',
+          );
+        }
+      }
+      return null;
+    };
+
+    try {
+      signal?.addEventListener('abort', onAbort, { once: true });
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (finished) return promise;
+    const postAttachRefusal = checkStartPreSend();
+    if (postAttachRefusal) {
+      finishErr(
+        postAttachRefusal,
+        postAttachRefusal.code !== 'closed' && postAttachRefusal.code !== 'aborted',
+      );
+      return promise;
+    }
+
     this.activeStart = entry;
     const priorFailure = this.failureValue.get();
     const priorStopConfirmed = this.stopConfirmedForValue.get();
-    // Notify Front busy/status/controls subscribers AFTER RunControl reserves startOperation,
-    // startSwitchSeq, and startSending (hasUnobservedStart() === true) and BEFORE physical send:
-    // sync stop()/forceStop() in subscribers bind to the new start while sync close() sends 0 HTTP.
     this.pendingStartNotify = () => {
       if (this.disposed || finished) return;
       this.setBusy('start', true);
       if (!this.disposed && !finished && this.failureValue.get() === priorFailure) {
         this.failureValue.set(null);
       }
-      if (!this.disposed && !finished && this.stopConfirmedForValue.get() === priorStopConfirmed) {
+      if (
+        !this.disposed &&
+        !finished &&
+        sameOptionalRunTarget(this.stopConfirmedForValue.get(), priorStopConfirmed)
+      ) {
         this.stopConfirmedForValue.set(null);
       }
     };
+
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        finishErr(
+          new ActionError(
+            'timeout',
+            `start did not complete within ${timeoutMs / 1000} s: look at status before you start again`,
+            handedOff ? 'unknown' : 'refused',
+          ),
+          true,
+        );
+      }, this.timeoutDelayMs(timeoutMs));
+    }
+
+    const startOpts = {
+      canSend: () => {
+        if (finished) return false;
+        const refusal = checkStartPreSend();
+        if (refusal) {
+          finishErr(refusal, refusal.code !== 'closed' && refusal.code !== 'aborted');
+          return false;
+        }
+        return true;
+      },
+      onSend: () => {
+        handedOff = true;
+      },
+      signal: reqAc.signal,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
     const start = this.src.startRun
-      ? this.src.startRun(
-          request,
-          () => !this.disposed && !finished,
-          () => {
-            handedOff = true;
-          },
-        )
+      ? this.src.startRun(request, startOpts)
       : this.src.low.run.start(request);
     this.pendingStartNotify = null;
     start.then(
       (started) => {
         if (finished) return;
         finished = true;
-        if (this.activeStart === entry) {
-          this.activeStart = null;
-        }
-        this.setBusy('start', false);
-        if (!this.disposed && started) {
-          const currentInstance = this.src.low.session.currentInstance();
-          // Never overwrite current target from a late HTTP Ack after SessionFeed moved on.
-          if (
-            this.currentRunSwitchSeq() === startSwitchSeq &&
-            (currentInstance === null || currentInstance === started.instance) &&
-            this.src.low.session.session.get()?.id !== started.run_id
-          ) {
-            this.startedRunIdValue.set({ instance: started.instance, runId: started.run_id });
-          }
-          options.onStarted?.(started);
-        }
-        resolveStart();
+        options.onAck?.(started);
+        cleanup();
+        resolveStart(started);
       },
       (error: unknown) => {
         if (finished) return;
-        finished = true;
-        if (this.activeStart === entry) {
-          this.activeStart = null;
-        }
-        this.setBusy('start', false);
-        rejectStart(this.record(actionError(error)));
+        finishErr(actionError(error), true);
       },
     );
     return promise;
   }
 
-  currentStartedRunId(): string | null {
-    const started = this.startedRunIdValue.get();
-    if (!started) return null;
-    const currentInstance = this.src.low.session.currentInstance();
-    if (currentInstance !== null && currentInstance !== started.instance) return null;
-    return this.src.low.session.session.get()?.id === started.runId ? null : started.runId;
-  }
-
-  currentStartedTarget(): RunTarget | null {
-    const started = this.startedRunIdValue.get();
-    if (!started) return null;
-    const currentInstance = this.src.low.session.currentInstance();
-    if (currentInstance !== null && currentInstance !== started.instance) return null;
-    if (this.src.low.session.session.get()?.id === started.runId) return null;
-    return { instance: started.instance, run_id: started.runId };
-  }
-
-  isAwaitingRunSession(): boolean {
-    return this.currentStartedRunId() !== null;
-  }
-
   isStopConfirmed(): boolean {
-    const id = this.stopConfirmedForValue.get();
+    const confirmed = this.stopConfirmedForValue.get();
+    const currentTarget = this.src.low.session.currentTarget();
     const session = this.src.low.session.session.get();
-    return id !== null && session !== null && isRunActive(session) && session.id === id;
+    return (
+      confirmed !== null &&
+      currentTarget !== null &&
+      sameRunTarget(confirmed, currentTarget) &&
+      session !== null &&
+      isRunActive(session) &&
+      session.id === confirmed.run_id
+    );
   }
 
   /**
@@ -853,16 +1020,8 @@ export class FrontActions {
   private requestOf(intent: Intent, options: { file?: string }): RunRequest | ActionError {
     const file = options.file ?? this.src.initialFile();
     if (file === null) return noFileError();
-    // A field the client does not know (a misspelt `scenaro` from plain JavaScript) would be dropped and the run
-    // started without it: refuse it instead.
-    const unknown = Object.keys(intent).filter((k) => !INTENT_FIELDS.has(k));
-    if (unknown.length > 0) {
-      return new ActionError(
-        'unknown-field',
-        `the intent has ${unknown.join(', ')}, which start and check do not know: the fields are ${[...INTENT_FIELDS].join(', ')}`,
-        'refused',
-      );
-    }
+    const fieldError = this.validateIntentFields(intent);
+    if (fieldError) return fieldError;
     // The server takes the intent as the request file has it: a choice that is not made is not sent (no null)
     return {
       file,
@@ -980,6 +1139,7 @@ export class FrontActions {
       return Promise.resolve({
         pinned: entryTarget !== null || link === 'online' || pin.synced,
         target: entryTarget ?? this.snapshotTarget(),
+        instance: entryTarget?.instance ?? pin.instance,
       });
     }
 
@@ -1024,10 +1184,12 @@ export class FrontActions {
       const finishReady = () => {
         const link = linkOf(this.src.snapshot());
         const currentTarget = this.snapshotTarget();
+        const currentInstance = this.src.low.session.currentInstance();
         const pin = readSessionSyncedPin(this.src.low.session);
         const syncedTarget = pin.target
           ? { instance: pin.target.instance, run_id: pin.target.run_id }
           : null;
+        const syncedInstance = pin.instance;
         const syncedNow = link === 'online' || pin.synced;
         if (
           link !== 'rejected' &&
@@ -1035,7 +1197,8 @@ export class FrontActions {
           ((entryTarget !== null && !sameOptionalRunTarget(entryTarget, currentTarget)) ||
             (entryTarget === null &&
               syncedNow &&
-              !sameOptionalRunTarget(syncedTarget, currentTarget)))
+              (!sameOptionalRunTarget(syncedTarget, currentTarget) ||
+                (syncedInstance !== null && currentInstance !== syncedInstance))))
         ) {
           const err = new ActionError(
             'session-changed',
@@ -1048,6 +1211,7 @@ export class FrontActions {
         resolve({
           pinned: entryTarget !== null || syncedNow,
           target: entryTarget ?? (syncedNow ? syncedTarget : null),
+          instance: entryTarget?.instance ?? (syncedNow ? syncedInstance : null),
         });
       };
       const check = () => {
@@ -1124,7 +1288,6 @@ export class FrontActions {
         this.src.low.session.incompatible,
         this.src.low.session.ready,
         this.src.low.run.starting,
-        this.startedRunId,
       ];
       for (const source of watchSources) {
         unsubscribes.push(source.subscribe(check));
@@ -1148,19 +1311,11 @@ export class FrontActions {
     });
   }
 
-  private hasLocalStart(): boolean {
-    if (this.hasUnobservedStart() || this.currentStartedRunId() !== null) return true;
-    const active = this.src.activeTarget?.() ?? null;
-    return active !== null && !sameRunTarget(active, this.src.low.session.currentTarget());
-  }
-
   private needsSyncForStop(): boolean {
-    return !this.hasLocalStart() && linkOf(this.src.snapshot()) === 'connecting';
+    return !this.hasUnobservedStart() && linkOf(this.src.snapshot()) === 'connecting';
   }
 
   private isObservedControllableTarget(target: RunTarget): boolean {
-    const started = this.currentStartedTarget();
-    if (started !== null && !sameRunTarget(target, started)) return false;
     const current = this.src.low.session.currentTarget();
     if (!sameRunTarget(target, current)) return false;
     const session = this.src.low.session.session.get();
@@ -1171,16 +1326,10 @@ export class FrontActions {
 
   private isStoppable(s: Snapshot): boolean {
     const run = runOf(s);
-    const live = isRunActive(s.session) && run !== 'ended' && run !== 'crashed';
+    const live =
+      isRunActive(s.session) && s.session?.result === null && run !== 'ended' && run !== 'crashed';
     return (
-      this.hasLocalStart() ||
-      s.busy.has('start') ||
-      s.awaitingRunSession === true ||
-      live ||
-      run === 'starting' ||
-      run === 'stopping' ||
-      s.allowed?.stop.ok === true ||
-      s.allowed?.force.ok === true
+      live || run === 'stopping' || s.allowed?.stop.ok === true || s.allowed?.force.ok === true
     );
   }
 
@@ -1204,12 +1353,14 @@ export class FrontActions {
     if (explicitTarget && this.isObservedControllableTarget(explicitTarget)) {
       return null;
     }
-    const hasLocalStart = this.hasLocalStart();
-    if (!hasLocalStart && link === 'offline' && this.src.low.session.currentInstance() === null) {
+    if (link === 'offline' && this.src.low.session.currentInstance() === null) {
       const why = linkProblem(s);
       return new ActionError('offline', why?.message ?? 'offline', 'refused');
     }
-    if (!hasLocalStart && s.allowed?.start.reason === 'starting') {
+    const currentTarget = this.src.low.session.currentTarget();
+    const hasObservedCurrent =
+      currentTarget !== null && this.isObservedControllableTarget(currentTarget);
+    if (!hasObservedCurrent && s.allowed?.start.reason === 'starting') {
       return new ActionError('starting', 'wait until the new run can be identified', 'refused');
     }
     if (!this.isStoppable(s)) {
@@ -1219,173 +1370,110 @@ export class FrontActions {
           : 'no run is going: there is nothing to stop';
       return new ActionError('not-running', message, 'refused');
     }
-    if (!hasLocalStart && this.src.low.session.currentTarget() === null) {
+    if (currentTarget === null) {
       return new ActionError('not-running', 'no run is going: there is nothing to stop', 'refused');
     }
     return null;
   }
 
-  stop(target?: RunTarget): Promise<void> {
+  stop(options?: TimeActionOptions): Promise<void> {
+    return this.executeStop('stop', false, options);
+  }
+
+  forceStop(options?: TimeActionOptions): Promise<void> {
+    return this.executeStop('force_stop', true, options);
+  }
+
+  private executeStop(
+    opLabel: 'stop' | 'force_stop',
+    force: boolean,
+    rawOptions?: TimeActionOptions,
+  ): Promise<void> {
     if (this.disposed) {
       return Promise.reject(
-        new ActionError('closed', 'the client was closed before stop was sent', 'refused'),
+        new ActionError('closed', `the client was closed before ${opLabel} was sent`, 'refused'),
       );
     }
-    const explicitTarget = target
-      ? { instance: target.instance, run_id: target.run_id }
+    const validated = validateTimeActionOptions(rawOptions);
+    if (validated instanceof ActionError) return this.fail(validated);
+    const signal = validated.signal;
+    if (signal?.aborted) {
+      return Promise.reject(
+        abortedActionError(signal, `${opLabel} was aborted before it was sent`, 'refused'),
+      );
+    }
+    if (validated.target === null) {
+      const currentTarget = this.src.low.session.currentTarget();
+      return this.fail(
+        currentTarget !== null
+          ? new ActionError('session-changed', 'the confirmed run has changed', 'refused')
+          : new ActionError('not-running', 'no run is going: there is nothing to stop', 'refused'),
+      );
+    }
+    const deadline =
+      validated.timeoutMs !== undefined ? Date.now() + validated.timeoutMs : undefined;
+    const explicitTarget = validated.target
+      ? { instance: validated.target.instance, run_id: validated.target.run_id }
       : undefined;
-    // Explicit stop on an already-observed controllable T works immediately, even while a start Ack is pending.
-    if (
-      explicitTarget &&
-      !this.hasUnobservedStart() &&
-      this.isObservedControllableTarget(explicitTarget)
-    ) {
-      return this.stopReady(explicitTarget);
+    const observedExplicit =
+      explicitTarget !== undefined && this.isObservedControllableTarget(explicitTarget);
+
+    // Explicit stop/forceStop on an already-observed controllable T works immediately, even while start Ack is pending.
+    if (observedExplicit) {
+      return this.stopReady(opLabel, force, explicitTarget, signal, deadline);
+    }
+    // Never reserve an untargeted stop/forceStop onto a pending start whose target T is not yet observed.
+    if (!explicitTarget && this.hasUnobservedStart()) {
+      return this.fail(
+        new ActionError('starting', 'wait until the new run can be identified', 'refused'),
+      );
     }
     if (this.needsSyncForStop()) {
       const callStartEpoch = this.startEpoch;
       const entryTarget = explicitTarget ?? this.snapshotTarget();
       const entryKey = entryTarget ? JSON.stringify(entryTarget) : null;
+      const canCoalesce =
+        !explicitTarget && signal === undefined && validated.timeoutMs === undefined;
+      const existingSync = force ? this.syncingForceStop : this.syncingStop;
       if (
-        !explicitTarget &&
-        this.syncingStop &&
-        this.syncingStop.startEpoch === callStartEpoch &&
-        this.syncingStop.entryKey === entryKey
+        canCoalesce &&
+        existingSync &&
+        existingSync.startEpoch === callStartEpoch &&
+        existingSync.entryKey === entryKey
       ) {
-        return this.syncingStop.promise;
+        return existingSync.promise;
       }
-      // Untargeted stop before start must NOT wake up or future-reserve onto a subsequent start().
       const pending = this.waitForSync(
-        'stop',
+        opLabel,
         true,
         undefined,
-        undefined,
-        undefined,
+        signal,
+        validated.timeoutMs,
         entryTarget,
       ).then(
         (sync) => {
-          if (this.syncingStop?.promise === pending) this.syncingStop = null;
-          if (this.disposed) {
-            return Promise.reject(
-              new ActionError('closed', 'the client was closed before stop was sent', 'refused'),
-            );
+          if (force) {
+            if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
+          } else {
+            if (this.syncingStop?.promise === pending) this.syncingStop = null;
           }
-          const postSyncSnapshot = this.src.snapshot();
-          const postSyncLink = linkOf(postSyncSnapshot);
-          if (postSyncLink === 'rejected' || postSyncLink === 'incompatible') {
-            const why = linkProblem(postSyncSnapshot);
-            return this.fail(
-              new ActionError(postSyncLink, why?.message ?? postSyncLink, 'refused'),
-            );
-          }
-          if (!explicitTarget && this.startEpoch !== callStartEpoch) {
-            return this.fail(
-              new ActionError(
-                'not-running',
-                'no run was running when stop was requested (a later start is not stopped)',
-                'refused',
-              ),
-            );
-          }
-          const pinnedTarget = explicitTarget ?? sync.target;
-          if (
-            !explicitTarget &&
-            sync.pinned &&
-            pinnedTarget === null &&
-            this.snapshotTarget() !== null
-          ) {
-            return this.fail(
-              new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
-            );
-          }
-          return this.stopReady(pinnedTarget ?? undefined);
-        },
-        (error: unknown) => {
-          if (this.syncingStop?.promise === pending) this.syncingStop = null;
-          throw error;
-        },
-      );
-      if (!explicitTarget) {
-        this.syncingStop = { promise: pending, startEpoch: callStartEpoch, entryKey };
-      }
-      return pending;
-    }
-    return this.stopReady(explicitTarget);
-  }
-
-  private stopReady(target?: RunTarget): Promise<void> {
-    if (this.disposed) {
-      return Promise.reject(
-        new ActionError('closed', 'the client was closed before stop was sent', 'refused'),
-      );
-    }
-    if (target) {
-      const observedControllable = this.isObservedControllableTarget(target);
-      if (!observedControllable) {
-        const current = this.src.low.session.currentTarget();
-        const active = this.src.activeTarget?.() ?? current;
-        const started = this.startedRunIdValue.get();
-        const effectiveRunId = started?.runId ?? active?.run_id ?? null;
-        const effectiveInstance = started?.instance ?? active?.instance ?? current?.instance;
-        if (effectiveRunId !== target.run_id || effectiveInstance !== target.instance) {
-          return this.fail(
-            new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
-          );
-        }
-      }
-    }
-    const refusal = this.refusalBeforeStop(this.src.snapshot(), 'stop', target);
-    if (refusal) return refusal.code === 'closed' ? Promise.reject(refusal) : this.fail(refusal);
-    return this.once('stop', false, target);
-  }
-
-  forceStop(target?: RunTarget): Promise<void> {
-    if (this.disposed) {
-      return Promise.reject(
-        new ActionError('closed', 'the client was closed before force_stop was sent', 'refused'),
-      );
-    }
-    // If the target is already an observed controllable T (including 'stopping'), allow forceStop even while Ack is pending
-    // once SessionFeed has observed the run (hasUnobservedStart() is false).
-    if (this.hasUnobservedStart()) {
-      return this.fail(
-        new ActionError('starting', 'wait until the new run can be identified', 'refused'),
-      );
-    }
-    const explicitTarget = target
-      ? { instance: target.instance, run_id: target.run_id }
-      : undefined;
-    const observedExplicit =
-      explicitTarget !== undefined && this.isObservedControllableTarget(explicitTarget);
-    if (!observedExplicit && this.needsSyncForStop()) {
-      const callStartEpoch = this.startEpoch;
-      const entryTarget = explicitTarget ?? this.snapshotTarget();
-      const entryKey = entryTarget ? JSON.stringify(entryTarget) : null;
-      if (
-        !explicitTarget &&
-        this.syncingForceStop &&
-        this.syncingForceStop.startEpoch === callStartEpoch &&
-        this.syncingForceStop.entryKey === entryKey
-      ) {
-        return this.syncingForceStop.promise;
-      }
-      const pending = this.waitForSync(
-        'force_stop',
-        true,
-        undefined,
-        undefined,
-        undefined,
-        entryTarget,
-      ).then(
-        (sync) => {
-          if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
           if (this.disposed) {
             return Promise.reject(
               new ActionError(
                 'closed',
-                'the client was closed before force_stop was sent',
+                `the client was closed before ${opLabel} was sent`,
                 'refused',
               ),
+            );
+          }
+          if (signal?.aborted) {
+            return Promise.reject(
+              abortedActionError(signal, `${opLabel} was aborted before it was sent`, 'refused'),
+            );
+          }
+          if (deadline !== undefined && Date.now() >= deadline) {
+            return this.fail(
+              new ActionError('timeout', `${opLabel} timed out before it was sent`, 'refused'),
             );
           }
           const postSyncSnapshot = this.src.snapshot();
@@ -1400,7 +1488,7 @@ export class FrontActions {
             return this.fail(
               new ActionError(
                 'not-running',
-                'no run was running when force_stop was requested (a later start is not stopped)',
+                `no run was running when ${opLabel} was requested (a later start is not stopped)`,
                 'refused',
               ),
             );
@@ -1416,48 +1504,70 @@ export class FrontActions {
               new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
             );
           }
-          return this.forceStopReady(pinnedTarget ?? undefined);
+          return this.stopReady(opLabel, force, pinnedTarget ?? undefined, signal, deadline);
         },
         (error: unknown) => {
-          if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
+          if (force) {
+            if (this.syncingForceStop?.promise === pending) this.syncingForceStop = null;
+          } else {
+            if (this.syncingStop?.promise === pending) this.syncingStop = null;
+          }
           throw error;
         },
       );
-      if (!explicitTarget) {
-        this.syncingForceStop = { promise: pending, startEpoch: callStartEpoch, entryKey };
+      if (canCoalesce) {
+        const record = { promise: pending, startEpoch: callStartEpoch, entryKey };
+        if (force) this.syncingForceStop = record;
+        else this.syncingStop = record;
       }
       return pending;
     }
-    return this.forceStopReady(explicitTarget);
+    return this.stopReady(opLabel, force, explicitTarget, signal, deadline);
   }
 
-  private forceStopReady(target?: RunTarget): Promise<void> {
+  private stopReady(
+    opLabel: 'stop' | 'force_stop',
+    force: boolean,
+    target: RunTarget | undefined,
+    signal: AbortSignalLike | undefined,
+    deadline: number | undefined,
+  ): Promise<void> {
     if (this.disposed) {
       return Promise.reject(
-        new ActionError('closed', 'the client was closed before force_stop was sent', 'refused'),
+        new ActionError('closed', `the client was closed before ${opLabel} was sent`, 'refused'),
       );
     }
-    if (this.hasUnobservedStart()) {
+    if (signal?.aborted) {
+      return Promise.reject(
+        abortedActionError(signal, `${opLabel} was aborted before it was sent`, 'refused'),
+      );
+    }
+    if (deadline !== undefined && Date.now() >= deadline) {
+      return this.fail(
+        new ActionError('timeout', `${opLabel} timed out before it was sent`, 'refused'),
+      );
+    }
+    const observedExplicit = target !== undefined && this.isObservedControllableTarget(target);
+    if (!target && this.hasUnobservedStart()) {
       return this.fail(
         new ActionError('starting', 'wait until the new run can be identified', 'refused'),
       );
     }
-    const observedExplicit = target !== undefined && this.isObservedControllableTarget(target);
     if (target && !observedExplicit) {
       const current = this.src.low.session.currentTarget();
-      const active = this.src.activeTarget?.() ?? current;
-      const started = this.startedRunIdValue.get();
-      const effectiveRunId = started?.runId ?? active?.run_id ?? null;
-      const effectiveInstance = started?.instance ?? active?.instance ?? current?.instance;
-      if (effectiveRunId !== target.run_id || effectiveInstance !== target.instance) {
+      if (!sameRunTarget(current, target)) {
         return this.fail(
           new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
         );
       }
+      return this.fail(
+        new ActionError('not-running', 'no run is going: there is nothing to stop', 'refused'),
+      );
     }
-    const refusal = this.refusalBeforeStop(this.src.snapshot(), 'force_stop', target);
+    const refusal = this.refusalBeforeStop(this.src.snapshot(), opLabel, target);
     if (refusal) return refusal.code === 'closed' ? Promise.reject(refusal) : this.fail(refusal);
-    return this.once('force_stop', true, target);
+    const remainingMs = deadline !== undefined ? Math.max(1, deadline - Date.now()) : undefined;
+    return this.once(opLabel, force, target, signal, remainingMs);
   }
 
   /** Pending stop only affects controls of the run it was sent for. */
@@ -1474,64 +1584,226 @@ export class FrontActions {
     return this.src.captureStop().key;
   }
 
-  /** Repeated requests for the same run share one operation. */
+  /** Repeated requests for the same run share one operation, while honoring per-caller signal/timeoutMs. */
   private once(
     name: 'stop' | 'force_stop',
     force: boolean,
     explicitTarget?: RunTarget,
+    signal?: AbortSignalLike,
+    timeoutMs?: number,
   ): Promise<void> {
     const capture = this.src.captureStop(explicitTarget);
     const key = capture.key;
     const running = this.inFlight.get(name);
-    if (running?.key === key) return running.promise;
+    if (running?.key === key) {
+      return running.addWaiter(signal, timeoutMs);
+    }
     this.failureValue.set(null);
-    // Final synchronous pre-send re-check right after failureValue notification (before registering
-    // inFlight) so synchronous front.close() inside a status/failure subscriber causes zero unhandled
-    // rejections, zero physical sends, and outcome: 'refused'.
     if (this.disposed) {
       return Promise.reject(
         new ActionError('closed', `the client was closed before ${name} was sent`, 'refused'),
       );
     }
-    let resolve!: () => void;
-    let reject!: (reason: unknown) => void;
-    const promise = new Promise<void>((ok, fail) => {
-      resolve = ok;
-      reject = fail;
+    if (signal?.aborted) {
+      return Promise.reject(
+        abortedActionError(signal, `${name} was aborted before it was sent`, 'refused'),
+      );
+    }
+
+    let resolveBase!: () => void;
+    let rejectBase!: (reason: unknown) => void;
+    const basePromise = new Promise<void>((ok, fail) => {
+      resolveBase = ok;
+      rejectBase = fail;
     });
+    // Prevent unhandled rejection if all waiters leave before base settles.
+    basePromise.catch(() => undefined);
+
     let finished = false;
     let handedOff = false;
-    const entry = {
+    const reqAc = new AbortController();
+    let activeWaiters = 0;
+
+    const finishEntry = () => {
+      if (this.inFlight.get(name) === entry) {
+        this.inFlight.delete(name);
+        this.setBusy(name, false);
+      }
+    };
+
+    const addWaiter = (
+      waiterSignal: AbortSignalLike | undefined,
+      waiterTimeoutMs: number | undefined,
+    ): Promise<void> => {
+      if (waiterSignal?.aborted) {
+        return Promise.reject(
+          abortedActionError(
+            waiterSignal,
+            `${name} was aborted before it was sent`,
+            handedOff ? 'unknown' : 'refused',
+          ),
+        );
+      }
+      if (waiterSignal === undefined && waiterTimeoutMs === undefined) {
+        activeWaiters += 1;
+        return basePromise.finally(() => {
+          activeWaiters -= 1;
+        });
+      }
+      activeWaiters += 1;
+      return new Promise<void>((resolve, reject) => {
+        let waiterDone = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const leave = () => {
+          if (waiterDone) return false;
+          waiterDone = true;
+          clearTimeout(timer);
+          timer = undefined;
+          if (waiterSignal) {
+            try {
+              waiterSignal.removeEventListener('abort', onAbort);
+            } catch {
+              // Ignore removeEventListener errors during cleanup.
+            }
+          }
+          activeWaiters -= 1;
+          if (activeWaiters <= 0 && !finished) {
+            finished = true;
+            finishEntry();
+            try {
+              reqAc.abort(new Error(`${name} cancelled`));
+            } catch {
+              // Ignore abort hook errors.
+            }
+          }
+          return true;
+        };
+        const onAbort = () => {
+          if (leave()) {
+            reject(
+              abortedActionError(
+                waiterSignal,
+                handedOff
+                  ? `${name} was aborted after being sent`
+                  : `${name} was aborted before it was sent`,
+                handedOff ? 'unknown' : 'refused',
+              ),
+            );
+          }
+        };
+        try {
+          waiterSignal?.addEventListener('abort', onAbort, { once: true });
+        } catch (err) {
+          leave();
+          reject(err);
+          return;
+        }
+        if (waiterDone) return;
+        if (waiterSignal?.aborted) {
+          onAbort();
+          return;
+        }
+        if (waiterTimeoutMs !== undefined) {
+          timer = setTimeout(() => {
+            if (leave()) {
+              reject(
+                this.record(
+                  new ActionError(
+                    'timeout',
+                    `${name} did not complete within ${waiterTimeoutMs / 1000} s: look at status before you send it again`,
+                    handedOff ? 'unknown' : 'refused',
+                  ),
+                ),
+              );
+            }
+          }, this.timeoutDelayMs(waiterTimeoutMs));
+        }
+        basePromise.then(
+          () => {
+            if (leave()) resolve();
+          },
+          (err: unknown) => {
+            if (leave()) reject(err);
+          },
+        );
+      });
+    };
+
+    const entry: StopInFlightEntry = {
       key,
-      promise,
+      promise: basePromise,
+      isHandedOff: () => handedOff,
+      addWaiter,
       cancel: () => {
         if (finished) return;
         finished = true;
-        if (this.inFlight.get(name) === entry) {
-          this.inFlight.delete(name);
-          this.setBusy(name, false);
+        finishEntry();
+        try {
+          reqAc.abort(new Error('the client was closed'));
+        } catch {
+          // Ignore transport abort hook errors during dispose.
         }
         if (handedOff) {
-          reject(
+          rejectBase(
             this.record(
               new ActionError('closed', `the client was closed before ${name} was done`, 'unknown'),
             ),
           );
         } else {
-          reject(
+          rejectBase(
             new ActionError('closed', `the client was closed before ${name} was sent`, 'refused'),
           );
         }
       },
     };
     this.inFlight.set(name, entry);
-    // The low-level method snapshots the target before any Front busy notification.
+    // Attach the first caller's signal/timeout BEFORE physical send so synchronous abort inside
+    // signal.addEventListener prevents any physical HTTP dispatch.
+    const callerPromise = addWaiter(signal, timeoutMs);
+    if (finished || this.disposed) {
+      return callerPromise;
+    }
     const operation = capture.send(
       force,
-      () => !this.disposed && !finished,
+      () => {
+        if (this.disposed || finished) return false;
+        if (this.src.low.session.rejected.get()) {
+          finished = true;
+          finishEntry();
+          const why = linkProblem(this.src.snapshot());
+          rejectBase(
+            this.record(new ActionError('rejected', why?.message ?? 'rejected', 'refused')),
+          );
+          return false;
+        }
+        if (this.src.low.session.incompatible.get()) {
+          finished = true;
+          finishEntry();
+          const why = linkProblem(this.src.snapshot());
+          rejectBase(
+            this.record(new ActionError('incompatible', why?.message ?? 'incompatible', 'refused')),
+          );
+          return false;
+        }
+        if (
+          capture.target !== null &&
+          !sameRunTarget(this.src.low.session.currentTarget(), capture.target)
+        ) {
+          finished = true;
+          finishEntry();
+          rejectBase(
+            this.record(
+              new ActionError('session-changed', 'the confirmed run has changed', 'refused'),
+            ),
+          );
+          return false;
+        }
+        return true;
+      },
       () => {
         handedOff = true;
       },
+      { signal: reqAc.signal },
     );
     if (!finished) {
       if (this.busyValue.get().has(name)) this.busyValue.set(new Set(this.busyValue.get()));
@@ -1541,24 +1813,18 @@ export class FrontActions {
       (ack) => {
         if (finished) return;
         finished = true;
-        this.stopConfirmedForValue.set(ack.run_id);
-        if (this.inFlight.get(name) === entry) {
-          this.inFlight.delete(name);
-          this.setBusy(name, false);
-        }
-        resolve();
+        this.stopConfirmedForValue.set({ instance: ack.instance, run_id: ack.run_id });
+        finishEntry();
+        resolveBase();
       },
       (error: unknown) => {
         if (finished) return;
         finished = true;
-        if (this.inFlight.get(name) === entry) {
-          this.inFlight.delete(name);
-          this.setBusy(name, false);
-        }
-        reject(this.record(actionError(error)));
+        finishEntry();
+        rejectBase(this.record(actionError(error)));
       },
     );
-    return promise;
+    return callerPromise;
   }
 
   // --- time (Candidate 1: POST /api/time with wait: true + if_time_epoch CAS) --------------------
@@ -1646,7 +1912,7 @@ export class FrontActions {
     const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
     const currentLink = linkOf(this.src.snapshot());
 
-    if (currentLink === 'connecting') {
+    if (currentLink === 'connecting' && options.target !== null) {
       return this.waitForSync(op, true, undefined, signal, options.timeoutMs, entryTarget).then(
         (sync) => this.executeTimeReady<R>(op, baseBody, options, sync, deadline),
       );
@@ -1705,6 +1971,13 @@ export class FrontActions {
           `the previous ${op} has not been answered yet: wait for it`,
           'refused',
         ),
+      );
+    }
+    if (options.target === null) {
+      return this.fail(
+        currentTarget !== null
+          ? new ActionError('session-changed', 'the displayed run has changed', 'refused')
+          : new ActionError('not-running', 'there is no identified run', 'refused'),
       );
     }
     if (options.target !== undefined && !sameRunTarget(options.target, currentTarget)) {
@@ -2427,23 +2700,6 @@ export class FrontActions {
     if (on) next.add(name);
     else next.delete(name);
     this.busyValue.set(next);
-  }
-
-  private onMessages(batch: readonly ServerMessage[]): void {
-    for (const message of batch) {
-      const started = this.startedRunIdValue.get();
-      if (started !== null) {
-        if (message.type === 'hello') {
-          if (message.instance !== started.instance || message.session?.id !== started.runId) {
-            this.startedRunIdValue.set(null);
-          }
-        } else if (message.type === 'session') {
-          this.startedRunIdValue.set(null);
-        } else if (message.type === 'allowed' && message.allowed.start.ok) {
-          this.startedRunIdValue.set(null);
-        }
-      }
-    }
   }
 
   // --- bookkeeping -------------------------------------------------------------------------------

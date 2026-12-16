@@ -4,9 +4,11 @@
 export { Connection, backoffMs } from './connection';
 export type { ConnectionOptions } from './connection';
 export { SessionFeed, MAX_NOTICES, STALE_EVENTS_NOTICE } from './session';
+export type { CommittedRunTransition, SupersededSession } from './session';
 export { RunControl } from './run';
 export { TimeControl } from './time';
 export { defaultOrigin, isNode } from './client';
+export { createFrontFromClient } from './front';
 export { webSocketUrl } from './urls';
 export { Writable, callEach, derived, rethrowLater, shallowEqual } from './values';
 export type { ErrorSink } from './values';

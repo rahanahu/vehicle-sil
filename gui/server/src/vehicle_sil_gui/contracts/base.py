@@ -59,6 +59,7 @@ REQUEST_FIELDS: tuple[str, ...] = (
     "stop_at_ms",
     "late_tolerance_ms",
 )
+RUN_FIELDS: tuple[str, ...] = (*REQUEST_FIELDS, "if_current")
 CHECK_FIELDS: tuple[str, ...] = (*REQUEST_FIELDS, "text")
 
 DEFAULT_WRITES_PER_REQUEST: int = 256

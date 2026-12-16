@@ -2221,6 +2221,23 @@ def test_protocol_contract_schemas_catch_drift() -> None:
             with pytest.raises(jsonschema.ValidationError):
                 validators[route_key].validate({"file": "simulation.yaml", field: ["A", "A"]})
 
+    # POST /api/run accepts `if_current: {instance, run_id: str | null}` while POST /api/check forbids it.
+    run_v = validators["req:POST /api/run"]
+    check_v = validators["req:POST /api/check"]
+    run_v.validate({"file": "simulation.yaml", "if_current": {"instance": "abc", "run_id": None}})
+    run_v.validate({"file": "simulation.yaml", "if_current": {"instance": "abc", "run_id": "abc-1"}})
+    for bad_run in (
+        {"file": "simulation.yaml", "if_current": None},
+        {"file": "simulation.yaml", "if_current": {"instance": "abc"}},
+        {"file": "simulation.yaml", "if_current": {"instance": "", "run_id": None}},
+        {"file": "simulation.yaml", "if_current": {"instance": "abc", "run_id": ""}},
+        {"file": "simulation.yaml", "if_current": {"instance": "abc", "run_id": None, "extra": 1}},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            run_v.validate(bad_run)
+    with pytest.raises(jsonschema.ValidationError):
+        check_v.validate({"file": "simulation.yaml", "if_current": {"instance": "abc", "run_id": None}})
+
     # WS server schema precision: seq/t_ms on all launcher events, tightened summaries, non-empty availability, float scenario ms
     ws_srv_v = validators["WsServerMessage"]
     for bad_ev_frame in (

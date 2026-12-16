@@ -98,15 +98,13 @@ async function main() {
   const { start } = front.controls.get();
   if (!start.ok) finish(1, `cannot start: ${start.reason.code}: ${start.reason.message}`);
 
-  await front.run.start(stopAtMs === undefined ? {} : { stop_at_ms: stopAtMs }, { file });
-  // start() resolves when the server took the request; whether the run began is status.run. Wait for the end of the run
-  // (ended, or crashed when the launcher died without a result)
-  const status = await until(
-    front.status,
-    (s) => s.run === "ended" || s.run === "crashed",
-    { timeoutMs: timeoutS * 1000 },
+  const run = await front.run.start(
+    stopAtMs === undefined ? {} : { stop_at_ms: stopAtMs },
+    { file },
   );
-  const { result } = status;
+  // start() resolves with a RunHandle pinned to this run; wait for the end of the run
+  // (ended, or crashed when the launcher died without a result)
+  const result = await run.done({ timeoutMs: timeoutS * 1000 });
   finish(
     result.ok ? 0 : 1,
     `result: ${result.end}, ok ${result.ok}: ${result.message}`,

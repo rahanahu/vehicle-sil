@@ -480,12 +480,22 @@ export const readScenarioSaveResponse = (value: unknown): ScenarioSaveResponse =
 export const readCheckResponse = (value: unknown): CheckResult =>
   field(object(value, 'response'), 'response', 'check', readCheckResult);
 
+/** Conditional start precondition (`if_current`) for `POST api/run` (GUI-only; never in `CheckRequest` or `Intent`). */
+export interface RunStartCondition {
+  /** Expected server instance. */
+  instance: string;
+  /** Expected current/most-recent registered run_id (`null` only before any run has been registered). */
+  run_id: string | null;
+}
+
 /** Body of POST api/run. */
 export interface RunRequest extends CheckRequest {
   /** Simulation seconds per wall-clock second, or `max`; left out: as the configuration file says. */
   speed?: number | 'max';
   /** true: stand still at 0 until a resume or step; left out: no. */
   start_paused?: boolean;
+  /** Optional GUI-only conditional start precondition checked atomically against current registration. */
+  if_current?: RunStartCondition;
 }
 
 export interface PrepareRequest {

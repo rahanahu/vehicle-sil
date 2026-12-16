@@ -25,6 +25,7 @@ import type {
   SessionView,
   SubscribeOptions,
   VariableGroupSnapshot,
+  VariablePeer,
   VariableRef,
   VariableRefMap,
   VariableSubscribeOptions,
@@ -165,8 +166,9 @@ export interface FakeFront extends Front {
     clock: Cell<FrontClock>;
     controls: Cell<FrontControls>;
     scenario: Cell<FrontScenario | null>;
-    timelineUrl: Cell<string | null>;
+    timeline_url: Cell<string | null>;
     timelines: Cell<readonly RetainedTimelineSummary[]>;
+    peers: Cell<readonly VariablePeer[]>;
     session: Cell<SessionView | null>;
     outside: Cell<readonly Outside[]>;
     limits: Cell<{ speed_min: number; speed_max: number; speed_default: number }>;
@@ -211,6 +213,7 @@ export function fakeFront(): FakeFront {
     link: 'online',
     run: 'none',
     run_id: null,
+    target: null,
     file: 'simulation.yaml',
     result: null,
     problem: null,
@@ -234,9 +237,9 @@ export function fakeFront(): FakeFront {
     save: ok(),
   });
   const scenario = new Cell<FrontScenario | null>(null);
-  const timelineUrl = new Cell<string | null>(null);
+  const timeline_url = new Cell<string | null>(null);
   const timelines = new Cell<readonly RetainedTimelineSummary[]>([]);
-  const stagedParameters = new Cell<ReadonlyMap<string, number | boolean | string>>(new Map());
+  const peers = new Cell<readonly VariablePeer[]>([]);
   const session = new Cell<SessionView | null>(null);
   const outside = new Cell<readonly Outside[]>([]);
   const limits = new Cell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
@@ -396,12 +399,10 @@ export function fakeFront(): FakeFront {
     clock,
     controls,
     scenario,
-    timelineUrl,
+    timeline_url,
     timelines,
-    stagedParameters,
+    peers,
     outside,
-    stageParameters: vi.fn(),
-    clearStagedParameters: vi.fn(),
     sweep: vi.fn(async () => []),
     waitCanMonitorReady: vi.fn(async () => ({ instance: '1', monitor: null })),
     saveScenario: vi.fn(async () => ({ file: 'scenarios/saved.yaml', stamp: '0'.repeat(64) })),
@@ -413,10 +414,11 @@ export function fakeFront(): FakeFront {
     synced: spies.synced,
     run: {
       start: spies.start,
+      ensurePaused: vi.fn(async () => undefined),
+      current: () => null,
+      attach: vi.fn(),
       stop: spies.stop,
       forceStop: spies.forceStop,
-      ready: spies.ready,
-      done: spies.done,
     },
     time: {
       pause: spies.pause,
@@ -568,8 +570,9 @@ export function fakeFront(): FakeFront {
       clock,
       controls,
       scenario,
-      timelineUrl,
+      timeline_url,
       timelines,
+      peers,
       session,
       outside,
       limits,
@@ -586,8 +589,9 @@ export function fakeFront(): FakeFront {
         clock,
         controls,
         scenario,
-        timelineUrl,
+        timeline_url,
         timelines,
+        peers,
         session,
         outside,
         limits,

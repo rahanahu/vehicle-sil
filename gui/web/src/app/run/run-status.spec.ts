@@ -101,6 +101,7 @@ class FakeRunStatusBackend {
         link: 'online',
         run,
         run_id: session?.id ?? null,
+        target: null,
         file: session?.file ?? null,
         result: r ? { end: r.end, scenario: null, ok: r.ok, message: r.message } : null,
         problem: null,

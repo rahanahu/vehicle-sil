@@ -48,15 +48,19 @@ describe('launcherStderr', () => {
 });
 
 describe('extractCrashAlert', () => {
-  const statusOf = (partial: Partial<FrontStatus> = {}): FrontStatus => ({
-    link: 'online',
-    run: 'ended',
-    run_id: 'r1',
-    file: 'sim.yaml',
-    result: null,
-    problem: null,
-    ...partial,
-  });
+  const statusOf = (partial: Partial<FrontStatus> = {}): FrontStatus => {
+    const { target = null, ...rest } = partial;
+    return {
+      link: 'online',
+      run: 'ended',
+      run_id: 'r1',
+      target,
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+      ...rest,
+    };
+  };
 
   const exitedLauncher = (exitCode: number) => ({
     running: false,

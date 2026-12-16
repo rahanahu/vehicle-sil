@@ -439,6 +439,7 @@ describe('PR2 regressions', () => {
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: spiedTransport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -470,12 +471,13 @@ describe('PR2 regressions', () => {
 
       const start = front.run.start({}, { file: 'sim.yaml' });
       start.catch(() => undefined);
+      // PR4a: untargeted stop() during unobserved start rejects starting/refused immediately (0 reservation, 0 sends).
       const stop = front.run.stop();
-      stop.catch(() => undefined);
+      await expect(stop).rejects.toMatchObject({ code: 'starting', outcome: 'refused' });
       expect(stopSends).toBe(0);
 
       front.close();
-      await expect(stop).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+      await expect(start).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
 
       http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
       await Promise.resolve();
@@ -495,6 +497,7 @@ describe('PR2 regressions', () => {
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: spiedTransport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,
@@ -911,6 +914,7 @@ describe('PR2 regressions', () => {
       const connectPromise = connect({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
+        waitForSync: false,
         http: http.transport,
         socket: fake.factory,
         answerTimeoutMs: ANSWER_MS,

@@ -77,6 +77,7 @@ from .run_state import (
     no_timeline_refusal,
     should_record_timeline,
     validate_control_started,
+    validate_run_start_condition,
     validate_stop_target,
     validate_time_command,
     validate_time_command_with_options,
@@ -1056,6 +1057,11 @@ class RunManager:
 
     async def start_run(self, req: RunRequest, body: dict) -> dict:
         self.not_closing()
+        validate_run_start_condition(
+            req.if_current,
+            instance=self.instance,
+            current_run_id=self.current.session.id if self.current is not None else None,
+        )
         start = allowed_start(self.facts(), self.run_facts().running)
         if start["reason"] in ("already-running", "starting", "can-monitor-active"):
             raise Refused(409, start["reason"], start["message"])

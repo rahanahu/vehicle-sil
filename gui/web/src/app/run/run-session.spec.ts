@@ -64,12 +64,17 @@ describe('RunSession', () => {
     return { ...msg.session, id };
   }
 
-  async function deliverSession(id = '1', streamSeq = 1): Promise<void> {
+  async function syncConnection(): Promise<void> {
     if (fake.sockets.length > 0 && fake.last().greeting.length === 0) {
       fake.last().open();
       fake.last().send((wsExamples.get('ws-pass') ?? [])[0]);
       fake.last().send((wsExamples.get('ws-pass') ?? [])[1]);
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
     }
+  }
+
+  async function deliverSession(id = '1', streamSeq = 1): Promise<void> {
+    await syncConnection();
     fake.last().send({
       type: 'session',
       stream_seq: streamSeq,
@@ -79,6 +84,7 @@ describe('RunSession', () => {
   }
 
   it('starts, and shows the new session from the answer at once', async () => {
+    await syncConnection();
     run.start({ disable: ['B'], speed: 'max', start_paused: false }, 'a.yaml');
     expect(run.starting()).toBe(true);
     const request = http.expectOne('api/run');
@@ -87,6 +93,7 @@ describe('RunSession', () => {
       file: 'a.yaml',
       disable: ['B'],
       speed: 'max',
+      if_current: { instance: '0123456789abcdef', run_id: null },
     });
     request.flush(runResponse());
     expect(run.starting()).toBe(false);
@@ -98,10 +105,10 @@ describe('RunSession', () => {
   });
 
   it('does not show a pending stop of the previous run on the next run', async () => {
+    await syncConnection();
     run.start({}, 'a.yaml');
     flushRun({ instance: '0123456789abcdef' });
-    await Promise.resolve();
-    await Promise.resolve();
+    await deliverSession('1', 1);
     run.stop();
     const oldStop = http.expectOne('api/stop-session');
     expect(run.stopping()).toBe('stop');
@@ -112,8 +119,10 @@ describe('RunSession', () => {
   });
 
   it('shows why the server refused', async () => {
+    await syncConnection();
     run.start({}, 'a.yaml');
     flushRun({ instance: '0123456789abcdef' });
+    await deliverSession('1', 1);
     run.forceStop();
     expect(run.stopping()).toBe('force');
     http
@@ -131,6 +140,7 @@ describe('RunSession', () => {
   });
 
   it('leaves the failure of a time command to the time card', async () => {
+    await syncConnection();
     run.start({}, 'a.yaml');
     flushRun({ instance: '0123456789abcdef' });
     await deliverSession('1', 1);
@@ -158,7 +168,8 @@ describe('RunSession', () => {
     expect(run.failure()).toBeNull();
   });
 
-  it('strips scenario fields when freeRunOverride is enabled and preserves it across start', () => {
+  it('strips scenario fields when freeRunOverride is enabled and preserves it across start', async () => {
+    await syncConnection();
     run.toggleFreeRunOverride();
     expect(run.freeRunOverride()).toBe(true);
     run.start(
@@ -178,12 +189,14 @@ describe('RunSession', () => {
       file: 'a.yaml',
       disable: ['B'],
       variant: 'small',
+      if_current: { instance: '0123456789abcdef', run_id: null },
     });
     expect(run.freeRunOverride()).toBe(true);
     freeReq.flush(runResponse());
   });
 
-  it('leaves scenario fields untouched when preserveScenario is set even with freeRunOverride on', () => {
+  it('leaves scenario fields untouched when preserveScenario is set even with freeRunOverride on', async () => {
+    await syncConnection();
     run.setFreeRunOverride(true);
     run.start(
       {
@@ -199,11 +212,13 @@ describe('RunSession', () => {
       disable: [],
       scenario: 'scenarios/a.yaml',
       case: 'c1',
+      if_current: { instance: '0123456789abcdef', run_id: null },
     });
     preserveReq.flush(runResponse());
   });
 
-  it('overrides an existing intent.speed with draftSpeed on start and clears draftSpeed', () => {
+  it('overrides an existing intent.speed with draftSpeed on start and clears draftSpeed', async () => {
+    await syncConnection();
     run.setDraftSpeed('max');
     run.start({ variant: 'small', speed: 1 }, 'a.yaml');
     const req = http.expectOne('api/run');
@@ -212,12 +227,14 @@ describe('RunSession', () => {
       disable: [],
       variant: 'small',
       speed: 'max',
+      if_current: { instance: '0123456789abcdef', run_id: null },
     });
     expect(run.draftSpeed()).toBeUndefined();
     req.flush(runResponse());
   });
 
-  it('preserves intent.speed and leaves draftSpeed intact when preserveIntentSpeed is set', () => {
+  it('preserves intent.speed and leaves draftSpeed intact when preserveIntentSpeed is set', async () => {
+    await syncConnection();
     run.setDraftSpeed(5);
     run.setFreeRunOverride(true);
     run.start(
@@ -234,6 +251,7 @@ describe('RunSession', () => {
       disable: [],
       scenario: 'scenarios/a.yaml',
       speed: 1,
+      if_current: { instance: '0123456789abcdef', run_id: null },
     });
     expect(run.draftSpeed()).toBe(5);
     req.flush(runResponse());

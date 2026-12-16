@@ -52,14 +52,16 @@ export function idleControls(): FakeControls {
 }
 
 export function onlineStatus(fields: Partial<FrontStatus> = {}): FrontStatus {
+  const { target = null, ...rest } = fields;
   return {
     link: 'online',
     run: 'none',
     run_id: null,
+    target,
     file: null,
     result: null,
     problem: null,
-    ...fields,
+    ...rest,
   };
 }
 

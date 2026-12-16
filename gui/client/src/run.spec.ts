@@ -548,4 +548,112 @@ describe('RunControl', () => {
     expect(built.runControl.starting.get()).toBe(false);
     expect(built.runControl.hasUnobservedStart()).toBe(false);
   });
+
+  it('F4: RunControl.send registers signal listener before onSend and blocks transport on synchronous abort, dispose, or canSend flip', async () => {
+    // 1. Synchronous abort inside signal.addEventListener -> 0 onSend, 0 transport sends.
+    {
+      let sends = 0;
+      let onSendCalls = 0;
+      const built = buildClient({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: () => {
+          sends += 1;
+        },
+        socket: new FakeWebSockets().factory,
+      });
+      let aborted = false;
+      const reentrantAbortSignal = {
+        get aborted() {
+          return aborted;
+        },
+        addEventListener: (_type: 'abort', listener: () => void) => {
+          aborted = true;
+          listener();
+        },
+        removeEventListener: () => undefined,
+      };
+      const p = built.runControl.start(
+        { file: 'a.yaml', disable: [] },
+        {
+          signal: reentrantAbortSignal,
+          onSend: () => {
+            onSendCalls += 1;
+          },
+        },
+      );
+      await expect(p).rejects.toMatchObject({
+        status: 0,
+        message: expect.stringContaining('aborted'),
+      });
+      expect(onSendCalls).toBe(0);
+      expect(sends).toBe(0);
+      expect(built.runControl.starting.get()).toBe(false);
+      built.client.close();
+    }
+
+    // 2. Synchronous dispose / canSend flip inside signal.addEventListener -> 0 onSend, 0 transport sends.
+    {
+      let sends = 0;
+      let onSendCalls = 0;
+      const built = buildClient({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: () => {
+          sends += 1;
+        },
+        socket: new FakeWebSockets().factory,
+      });
+      let canSend = true;
+      const flipCanSendSignal = {
+        aborted: false,
+        addEventListener: () => {
+          canSend = false;
+        },
+        removeEventListener: () => undefined,
+      };
+      const p = built.runControl.start(
+        { file: 'a.yaml', disable: [] },
+        {
+          signal: flipCanSendSignal,
+          canSend: () => canSend,
+          onSend: () => {
+            onSendCalls += 1;
+          },
+        },
+      );
+      await expect(p).rejects.toThrow('closed before the request was sent');
+      expect(onSendCalls).toBe(0);
+      expect(sends).toBe(0);
+      expect(built.runControl.starting.get()).toBe(false);
+      built.client.close();
+    }
+
+    // 3. Normal control: non-aborting signal invokes onSend once and sends 1 request.
+    {
+      const http = new FakeHttp();
+      let onSendCalls = 0;
+      const built = buildClient({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        http: http.transport,
+        socket: new FakeWebSockets().factory,
+      });
+      const ac = new AbortController();
+      const p = built.runControl.start(
+        { file: 'a.yaml', disable: [] },
+        {
+          signal: ac.signal,
+          onSend: () => {
+            onSendCalls += 1;
+          },
+        },
+      );
+      expect(onSendCalls).toBe(1);
+      const req = http.expectOne('api/run');
+      req.flush({ instance: 'i1', run_id: 'r1' });
+      await expect(p).resolves.toEqual({ instance: 'i1', run_id: 'r1' });
+      built.client.close();
+    }
+  });
 });
