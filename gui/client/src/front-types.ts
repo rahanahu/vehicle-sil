@@ -1288,7 +1288,7 @@ export interface Front {
     manual?: string[];
   }): Promise<RuntimeStatus | null>;
   /** Lists the configuration files under the server root (`GET api/configs`). */
-  configs(): Promise<ConfigList>;
+  configs(options?: { readonly signal?: AbortSignal | undefined }): Promise<ConfigList>;
   /** Returns applied writes recorded in the current or last run as scenario YAML (`GET api/recording`). */
   recording(): Promise<Recording | null>;
   /** Returns current or last standalone external CAN monitor summary (`GET api/can-monitor`). */

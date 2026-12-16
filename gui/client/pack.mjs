@@ -90,23 +90,66 @@ document.body.append(timeline);
 const ELEMENTS_EXAMPLE = `
 import '@vehicle-sil/gui-client/elements';
 import '@vehicle-sil/gui-client/elements.css';
-import { pageIntent, setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
+import {
+  DEFAULT_UI_TEXT,
+  intentFor,
+  pageIntent,
+  setReasonText,
+  setUiText,
+} from '@vehicle-sil/gui-client/elements';
 import type {
+  IntentPatch,
+  IntentStore,
   VsilBusGatesElement,
   VsilCaseSelectElement,
+  VsilConfigSelectElement,
+  VsilConfigSelectEventMap,
   VsilElementContracts,
+  VsilMeterElement,
   VsilMomentaryElement,
   VsilNumberElement,
+  VsilPartElement,
   VsilRunControlsElement,
   VsilSelectElement,
+  VsilSessionElement,
+  VsilSessionEventMap,
   VsilSwitchElement,
   VsilVariantSelectElement,
 } from '@vehicle-sil/gui-client/elements';
 setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
-setUiText({ start: 'Run' });
+setUiText({ start: 'Run', 'no-configs': '(none)' });
 setUiText(null);
-pageIntent.update({ scenario: 'scenarios/a.yaml', case: 'nominal' });
+const noConfigsLabel: '(no configurations)' = DEFAULT_UI_TEXT['no-configs'];
+const defaultIntent: IntentStore = intentFor();
+const patchSample: IntentPatch = { scenario: 'scenarios/a.yaml', case: '' };
+pageIntent.update(patchSample);
+pageIntent.setFile('simulation.yaml');
+const chosenFile: string | null = pageIntent.getFile();
 pageIntent.reset();
+const sessionEl: VsilSessionElement = document.createElement('vsil-session');
+sessionEl.url = 'http://127.0.0.1:8765/';
+sessionEl.token = 'tok';
+sessionEl.watchPeriodMs = 100;
+sessionEl.addEventListener('vsil-status', (ev) => {
+  const runState: string = ev.detail.run;
+  void runState;
+});
+const configSelect: VsilConfigSelectElement = document.createElement('vsil-config-select');
+configSelect.value = 'simulation.yaml';
+configSelect.addEventListener('vsil-config-change', (ev) => {
+  const f: string | null = ev.detail.file;
+  void f;
+});
+const meterEl: VsilMeterElement = document.createElement('vsil-meter');
+meterEl.variable = 'Engine.engine.speed';
+meterEl.min = 0;
+meterEl.max = 4000;
+meterEl.low = 500;
+meterEl.high = 3500;
+meterEl.optimum = 2000;
+meterEl.noUnit = false;
+meterEl.quiet = 'waiting';
+const partBaseCheck: VsilPartElement = meterEl;
 const controls: VsilRunControlsElement | null = document.querySelector('vsil-run-controls');
 if (controls) {
   controls.intent = { speed: 'max' };
@@ -149,6 +192,9 @@ busGates.peer = 'Engine';
 busGates.network = 'CAN1';
 busGates.periodMs = 50;
 const _contractChecks: (keyof VsilElementContracts)[] = [
+  'vsil-session',
+  'vsil-config-select',
+  'vsil-meter',
   'vsil-bus-gates',
   'vsil-case-select',
   'vsil-momentary',
@@ -157,7 +203,25 @@ const _contractChecks: (keyof VsilElementContracts)[] = [
   'vsil-switch',
   'vsil-variant-select',
 ];
-void [_contractChecks, busGates, caseSelect, variantSelect, num, sel, sw, mom];
+const _eventMapChecks: [VsilSessionEventMap?, VsilConfigSelectEventMap?] = [];
+void [
+  _contractChecks,
+  _eventMapChecks,
+  noConfigsLabel,
+  defaultIntent,
+  chosenFile,
+  sessionEl,
+  configSelect,
+  meterEl,
+  partBaseCheck,
+  busGates,
+  caseSelect,
+  variantSelect,
+  num,
+  sel,
+  sw,
+  mom,
+];
 document.body.append(write);
 `;
 
@@ -258,18 +322,19 @@ const EMPTY_MODULE =
 const ELEMENTS_CSS_DTS =
   '// Side-effect stylesheet entry for @vehicle-sil/gui-client/elements.css.\nexport {};\n';
 
-const ALL_CONTRACTS_DTS = `// Single source of truth combining all 18 vsil-* parts and <vehicle-sil-timeline>.
+const ALL_CONTRACTS_DTS = `// Single source of truth combining all 21 vsil-* parts and <vehicle-sil-timeline>.
 import type { VsilElementContracts } from '../elements/contracts.js';
 import type { VehicleSilTimelineContract } from '../../timeline/vehicle-sil-timeline.js';
 
-/** Combined contract map for all 19 vehicle-sil custom elements. */
+/** Combined contract map for all 22 vehicle-sil custom elements. */
 export type AllElementContracts = VsilElementContracts & VehicleSilTimelineContract;
 
-/** Per-key union of HTML attributes and JS properties (avoids intersection collapse on union types). */
+/** Per-key union of HTML attributes and JS properties (\`| undefined\` included for \`--exactOptionalPropertyTypes\`). */
 export type MergeBindings<A, P> = {
   [K in keyof A | keyof P]?:
     | (K extends keyof A ? A[K] : never)
-    | (K extends keyof P ? P[K] : never);
+    | (K extends keyof P ? P[K] : never)
+    | undefined;
 };
 
 /** Converts kebab-case event names (e.g. 'vsil-write-result') to camelCase ('vsilWriteResult'). */
@@ -285,13 +350,13 @@ import type { DetailedHTMLProps, HTMLAttributes } from 'react';
 import type { AllElementContracts, MergeBindings } from './all-contracts.js';
 
 export type ReactEventProps<E> = {
-  [K in keyof E & string as \`on\${K}\`]?: (event: E[K]) => void;
+  [K in keyof E & string as \`on\${K}\`]?: ((event: E[K]) => void) | undefined;
 };
 
 // Omit React's PascalCase synthetic handlers (e.g. onLoad/onError) for custom events declared on the element:
 // React 19 intercepts PascalCase onLoad/onError as synthetic events that never fire for custom element CustomEvents.
 type ReactSyntheticConflicts<E> = {
-  [K in keyof E & string as \`on\${Capitalize<K>}\`]: never;
+  [K in keyof E & string as \`on\${Capitalize<K>}\`]?: never;
 };
 
 export type ReactElementProps<C extends AllElementContracts[keyof AllElementContracts]> = Omit<
@@ -301,7 +366,8 @@ export type ReactElementProps<C extends AllElementContracts[keyof AllElementCont
   | keyof ReactSyntheticConflicts<C['events']>
 > &
   MergeBindings<C['attrs'], C['props']> &
-  ReactEventProps<C['events']>;
+  ReactEventProps<C['events']> &
+  ReactSyntheticConflicts<C['events']>;
 
 export type VehicleSilReactIntrinsicElements = {
   [Tag in keyof AllElementContracts]: ReactElementProps<AllElementContracts[Tag]>;
@@ -330,9 +396,9 @@ import type {
 import type { AllElementContracts, CamelCase, MergeBindings } from './all-contracts.js';
 
 export type VueEventProps<E> = {
-  [K in keyof E & string as \`on\${Capitalize<K>}\`]?: (event: E[K]) => void;
+  [K in keyof E & string as \`on\${Capitalize<K>}\`]?: ((event: E[K]) => void) | undefined;
 } & {
-  [K in keyof E & string as \`on\${Capitalize<CamelCase<K>>}\`]?: (event: E[K]) => void;
+  [K in keyof E & string as \`on\${Capitalize<CamelCase<K>>}\`]?: ((event: E[K]) => void) | undefined;
 };
 
 export type VueElementProps<C extends AllElementContracts[keyof AllElementContracts]> = Omit<
@@ -362,7 +428,7 @@ import type { HTMLAttributes } from 'svelte/elements';
 import type { AllElementContracts, MergeBindings } from './all-contracts.js';
 
 export type SvelteEventProps<E> = {
-  [K in keyof E & string as \`on\${K}\`]?: (event: E[K]) => void;
+  [K in keyof E & string as \`on\${K}\`]?: ((event: E[K]) => void) | undefined;
 };
 
 export type SvelteElementProps<C extends AllElementContracts[keyof AllElementContracts]> = Omit<

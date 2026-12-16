@@ -11,7 +11,6 @@ import type {
   Intent,
   Outside,
 } from '../index';
-import { pageIntent } from './page-intent';
 import { Part, h, setData } from './part';
 
 let ids = 0;
@@ -111,6 +110,7 @@ export class VsilConnectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
+    const intentStore = this.intentStore();
     const network = this.getAttribute('network');
     if (!network) {
       throw new Error(
@@ -124,8 +124,12 @@ export class VsilConnectElement extends Part {
     root.append(select, notes, findings);
     setData(this, 'network', network);
 
-    const file = () => this.getAttribute('file') ?? client.status.get().file ?? undefined;
-    const chosen = () => pageIntent.get().connect?.[network] ?? 'none';
+    const file = () =>
+      (this.getAttribute('file') || null) ??
+      intentStore.getFile() ??
+      client.status.get().file ??
+      undefined;
+    const chosen = () => intentStore.get().connect?.[network] ?? 'none';
     const say = (list: HTMLElement, lines: readonly string[]) =>
       list.replaceChildren(...lines.map((line) => h('li', {}, line)));
 
@@ -134,12 +138,12 @@ export class VsilConnectElement extends Part {
     let reverted: string | null = null;
     const sayNotes = () => say(notes, reverted === null ? listNotes : [...listNotes, reverted]);
 
-    /** Writes the choice into the page intent (`none`: the network is left out of `connect`). */
+    /** Writes the choice into the active intent store (`none`: the network is left out of `connect`). */
     const write = (value: string) => {
-      const connect = { ...pageIntent.get().connect };
+      const connect = { ...intentStore.get().connect };
       if (value === 'none') delete connect[network];
       else connect[network] = value;
-      pageIntent.update({ connect: Object.keys(connect).length > 0 ? connect : undefined });
+      intentStore.update({ connect: Object.keys(connect).length > 0 ? connect : undefined });
     };
 
     /** The option of a choice that the list does not have, shown as written (the page put it into the intent). */
@@ -234,7 +238,7 @@ export class VsilConnectElement extends Part {
       asking = null;
     };
     const check = () => {
-      const intent = pageIntent.get();
+      const intent = intentStore.get();
       const asked = ++checks;
       checked = keyOf(intent, file());
       stopAsking();
@@ -282,7 +286,7 @@ export class VsilConnectElement extends Part {
         findings.replaceChildren();
         return;
       }
-      if (keyOf(pageIntent.get(), file()) === checked) return;
+      if (keyOf(intentStore.get(), file()) === checked) return;
       stopAsking(); // the check of the intent before is not wanted any more
       timer = setTimeout(check, CHECK_DELAY_MS);
     };
@@ -302,7 +306,7 @@ export class VsilConnectElement extends Part {
       sayNotes();
       write(select.value);
     });
-    this.own(pageIntent.subscribe(changed));
+    this.own(intentStore.subscribe(changed));
     this.own(
       onUiTextChange(() => {
         const noneOption = [...select.options].find((o) => o.value === 'none');

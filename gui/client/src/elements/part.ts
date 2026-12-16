@@ -1,18 +1,44 @@
-// The base of the parts: a light-DOM element that binds to the page's connection while it is in the document.
+// The base of the parts: a light-DOM element that binds to its explicit `.client`, an ancestor `<vsil-session>`, or
+// the page's shared connection (`connect()`) while it is in the document.
 import { connect, watch } from '../index';
 import type { Front, FrontControls, OperationName } from '../index';
+import { pageIntent } from './page-intent';
+import type { IntentStore } from './page-intent';
 import { onReasonTextChange, reasonText } from './reasons';
 
 let ids = 0;
 
+/** Internal host interface implemented by `<vsil-session>` to supply a `Front` and `IntentStore` to descendants. */
+export interface SessionHost extends HTMLElement {
+  readonly front: Front;
+  readonly intent: IntentStore;
+  _registerBorrower(part: VsilPartElement): () => void;
+}
+
+/** Finds the nearest enclosing `<vsil-session>`, traversing across Shadow DOM boundaries if present. */
+function findSessionHost(element: HTMLElement): SessionHost | null {
+  let node: Node | null = element.parentNode;
+  while (node) {
+    if (
+      node instanceof HTMLElement &&
+      node.localName === 'vsil-session' &&
+      typeof (node as Partial<SessionHost>)._registerBorrower === 'function'
+    ) {
+      return node as SessionHost;
+    }
+    node = node instanceof ShadowRoot ? node.host : node.parentNode;
+  }
+  return null;
+}
+
 /** Parts whose bind failed on the page's connection and that are still in a document: one of them tells it. */
-const failed = new Map<Part, (speaking: boolean) => void>();
+const failed = new Map<VsilPartElement, (speaking: boolean) => void>();
 let reconciling = false;
 
 /** The part that shows the sentence of a failed connection in `document`: the first `<vsil-status>`, else the first part. */
-function speaker(document: Document): Part | null {
-  let chosen: Part | null = null;
-  const rank = (part: Part) => (part.localName === 'vsil-status' ? 0 : 1);
+function speaker(document: Document): VsilPartElement | null {
+  let chosen: VsilPartElement | null = null;
+  const rank = (part: VsilPartElement) => (part.localName === 'vsil-status' ? 0 : 1);
   for (const part of failed.keys()) {
     if (part.ownerDocument !== document) continue;
     if (
@@ -33,7 +59,7 @@ function reconcile(): void {
   reconciling = true;
   queueMicrotask(() => {
     reconciling = false;
-    const speakers = new Set<Part>();
+    const speakers = new Set<VsilPartElement>();
     for (const part of failed.keys()) {
       const chosen = speaker(part.ownerDocument);
       if (chosen) speakers.add(chosen);
@@ -69,7 +95,10 @@ export async function quietly(operation: () => Promise<unknown>): Promise<void> 
   }
 }
 
-/** Reasons that only say there is nothing to do yet or a state is already self-evident: their sentence is in the description, hidden. */
+/**
+ * Reasons that only say there is nothing to do yet or a state is already self-evident: their sentence is in the
+ * description, hidden. Intentionally excludes `can-monitor-active` so external CAN monitor blocking remains visible.
+ */
 const QUIET = new Set([
   'not-running',
   'offline',
@@ -106,23 +135,28 @@ export function parseQuietAttr(raw: string | null): ((code: string) => boolean) 
 }
 
 /**
- * The base of the parts. Subclasses draw into `root` in `draw()` and register what to stop with `own()`.
+ * Shared base class of `<vsil-*>` custom elements. Subclasses draw into `root` in `draw()` and register cleanup
+ * callbacks with `own()`.
  *
- * - The part draws into one `<span class="vsil">` that it adds; children the page put in the element stay.
- * - It binds when it enters the document, unbinds when it leaves, and binds again when one of
- *   `observedAttributes` changes or `client` is set.
+ * - Draws into one `<span class="vsil">` that it appends; children the page put in the element stay.
+ * - Resolves its `Front` in strict priority order: explicit `.client`, nearest ancestor `<vsil-session>`, else shared
+ *   `connect()`. Never calls `close()` on a borrowed or injected `Front`.
+ * - Binds when entering the document, unbinds when leaving, and rebinds when an observed attribute, `.client`, or
+ *   ancestor `<vsil-session>` changes.
  */
-export abstract class Part extends HTMLElement {
+export abstract class VsilPartElement extends HTMLElement {
   static observedAttributes: string[] = [];
 
   #stops: (() => void)[] = [];
   #client: Front | null = null;
+  #session: SessionHost | null = null;
+  #boundIntent: IntentStore | null = null;
   #bindings = 0;
   #bindScheduled = false;
   #root: HTMLElement | null = null;
   #sentence: string | null = null;
 
-  /** Another connection than the page's (`connect()`). Setting it while the part is in the document binds it again. */
+  /** Explicit connection overriding any ancestor `<vsil-session>` or shared `connect()`. Setting while connected rebinds. */
   get client(): Front | null {
     return this.#client;
   }
@@ -163,6 +197,16 @@ export abstract class Part extends HTMLElement {
     else this.setAttribute(name, String(value));
   }
 
+  /**
+   * Returns the `IntentStore` active for this part: the enclosing `<vsil-session>`'s isolated store when borrowing
+   * from a session, or the default `pageIntent` outside any session (or when using an explicit `.client`).
+   */
+  protected intentStore(): IntentStore {
+    if (this.#boundIntent !== null) return this.#boundIntent;
+    if (this.#client !== null) return pageIntent;
+    return findSessionHost(this)?.intent ?? pageIntent;
+  }
+
   /** Draws and subscribes. `alive()` turns false when the part has left the document or was bound again. */
   protected abstract draw(
     client: Front,
@@ -178,6 +222,20 @@ export abstract class Part extends HTMLElement {
   /** The attribute `name`, or `fallback` when it is not there. */
   protected text(name: string, fallback: string): string {
     return this.getAttribute(name) ?? fallback;
+  }
+
+  /**
+   * @internal Called synchronously by an ancestor `<vsil-session>` when its provided `Front` is replaced,
+   * recreated, or disconnected. Tears down only parts currently borrowing from `session`; parts with an explicit
+   * `.client` or borrowing from a different session are unaffected.
+   */
+  _invalidateSession(session: SessionHost): void {
+    if (this.#client !== null) return;
+    if (this.#session !== session) return;
+    this.#bindings++;
+    this.#bindScheduled = false;
+    this.#clear();
+    if (this.isConnected) this.#scheduleBind();
   }
 
   connectedCallback(): void {
@@ -235,6 +293,8 @@ export abstract class Part extends HTMLElement {
 
   #clear(): void {
     this.#sentence = null;
+    this.#session = null;
+    this.#boundIntent = null;
     setData(this, 'error', null);
     if (failed.delete(this)) reconcile();
     for (const stop of this.#stops.splice(0)) stop();
@@ -249,12 +309,22 @@ export abstract class Part extends HTMLElement {
     let shared = false;
     try {
       let client = this.#client;
+      let intent: IntentStore = pageIntent;
       if (!client) {
-        shared = true;
-        client = await connect();
-        shared = false;
+        const session = findSessionHost(this);
+        if (session) {
+          this.#session = session;
+          this.own(session._registerBorrower(this));
+          client = session.front;
+          intent = session.intent;
+        } else {
+          shared = true;
+          client = await connect();
+          shared = false;
+        }
       }
       if (!alive()) return;
+      this.#boundIntent = intent;
       this.#root = this.appendChild(h('span', { class: 'vsil' }));
       await this.draw(client, this.#root, alive);
     } catch (error) {
@@ -311,3 +381,5 @@ export abstract class Part extends HTMLElement {
     return [button, why];
   }
 }
+
+export { VsilPartElement as Part };

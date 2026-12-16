@@ -26,7 +26,13 @@ function infoOf(fields: Partial<VariableInfo> = {}): VariableInfo {
 
 async function mount<
   K extends
-    'vsil-value' | 'vsil-slider' | 'vsil-number' | 'vsil-select' | 'vsil-switch' | 'vsil-write',
+    | 'vsil-value'
+    | 'vsil-meter'
+    | 'vsil-slider'
+    | 'vsil-number'
+    | 'vsil-select'
+    | 'vsil-switch'
+    | 'vsil-write',
 >(tag: K, front: FakeFront, attributes: Record<string, string>): Promise<HTMLElementTagNameMap[K]> {
   const part = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
@@ -2093,5 +2099,124 @@ describe('<vsil-write>', () => {
       expect(r.error.outcome).toBe('unknown');
       expect(r.error.operation).toMatchObject({ run_id: 'r1', seq: 55 });
     }
+  });
+});
+
+describe('<vsil-meter>', () => {
+  it('renders <meter> and <output>, prefers explicit min/max/low/high/optimum over catalog range, and supports no-unit', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-meter', front, { variable: 'Engine.engine.speed' });
+    const cell = front.variableMap.get('Engine.engine.speed')!.cell;
+    cell.set(
+      viewOf({
+        value: 1500,
+        text: '1500',
+        unit: 'rpm',
+        min: 0,
+        max: 6000,
+        stale: false,
+        peer_connected: true,
+      }),
+    );
+
+    const meter = part.querySelector('meter')!;
+    const output = part.querySelector('output')!;
+    expect(meter.min).toBe(0);
+    expect(meter.max).toBe(6000);
+    expect(meter.value).toBe(1500);
+    expect(output.textContent).toBe('1500 rpm');
+    expect(part.dataset['stale']).toBe('false');
+
+    // Explicit attributes override catalog min/max and pass low/high/optimum through.
+    const explicit = await mount('vsil-meter', front, {
+      variable: 'Engine.engine.speed',
+      min: '100',
+      max: '4000',
+      low: '500',
+      high: '3500',
+      optimum: '2000',
+      'no-unit': '',
+    });
+    const m2 = explicit.querySelector('meter')!;
+    const o2 = explicit.querySelector('output')!;
+    expect([m2.min, m2.max, m2.low, m2.high, m2.optimum, m2.value]).toEqual([
+      100, 4000, 500, 3500, 2000, 1500,
+    ]);
+    expect(o2.textContent).toBe('1500');
+  });
+
+  it('shows data-stale="true" and reason on stale view or peer_connected === false, respects quiet, and clears value when run resets to waiting', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-meter', front, {
+      variable: 'Dashboard.dashboard.engine_speed',
+      min: '0',
+      max: '4000',
+    });
+    const cell = front.variableMap.get('Dashboard.dashboard.engine_speed')!.cell;
+    const note = part.querySelector<HTMLElement>('.vsil-note')!;
+
+    // Peer disconnected with stale reading.
+    cell.set(
+      viewOf({
+        value: 1200,
+        text: '1200',
+        unit: 'rpm',
+        stale: true,
+        peer_connected: false,
+        condition: {
+          kind: 'stale',
+          reading: { value: 1200, sampleMs: 100, simMs: 100, paused: false },
+          why: 'peer',
+        },
+        note: 'Dashboard is disconnected',
+      }),
+    );
+    expect(part.dataset['stale']).toBe('true');
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toBe('Dashboard is disconnected');
+
+    // Peer disconnected even if stale flag was not separately raised.
+    cell.set(
+      viewOf({
+        value: 1200,
+        text: '1200',
+        unit: 'rpm',
+        stale: false,
+        peer_connected: false,
+        condition: {
+          kind: 'live',
+          reading: { value: 1200, sampleMs: 100, simMs: 100, paused: false },
+        },
+        note: null,
+      }),
+    );
+    expect(part.dataset['stale']).toBe('true');
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toBe('ECU disconnected');
+
+    // Quiet suppresses matching reason code visually while keeping accessible text.
+    const quietPart = await mount('vsil-meter', front, {
+      variable: 'Dashboard.dashboard.engine_speed',
+      quiet: 'stale-peer',
+    });
+    const quietNote = quietPart.querySelector<HTMLElement>('.vsil-note')!;
+    expect(quietNote.hidden).toBe(true);
+    expect(quietNote.textContent).toBe('ECU disconnected');
+
+    // Switching to a new run resets view to waiting (null): meter must not display previous run's value.
+    cell.set(
+      viewOf({
+        value: null,
+        text: '',
+        unit: 'rpm',
+        stale: false,
+        peer_connected: true,
+        condition: { kind: 'waiting' },
+        note: 'Waiting for first sample.',
+      }),
+    );
+    expect(part.dataset['stale']).toBe('false');
+    expect(part.querySelector('output')!.textContent).toBe('-');
+    expect(part.querySelector('meter')!.hasAttribute('value')).toBe(false);
   });
 });

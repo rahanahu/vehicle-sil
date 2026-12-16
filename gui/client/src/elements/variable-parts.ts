@@ -109,7 +109,7 @@ interface VariableDrawContext {
 }
 
 /** A part that shows or sets the variable of its `variable` attribute (`"ECU.variable"`). */
-abstract class VariablePart extends Part {
+export abstract class VsilVariablePartElement extends Part {
   static override observedAttributes = ['variable', 'period-ms', 'quiet'];
 
   /** Whether the part writes (so that it says why it cannot and tracks `data-write-status`). */
@@ -367,7 +367,7 @@ abstract class VariablePart extends Part {
 }
 
 /** Shared base for variable parts that write and emit write lifecycle DOM events. */
-abstract class WritingVariablePart extends VariablePart {
+export abstract class VsilWritingVariablePartElement extends VsilVariablePartElement {
   protected override readonly writes = true;
 
   override addEventListener<K extends keyof VsilWriteEventMap>(
@@ -458,7 +458,7 @@ abstract class WritingVariablePart extends VariablePart {
 }
 
 /** `<vsil-value variable="ECU.variable" [on="LOST" off="ok"] [no-unit] [quiet="..."]>`: the value and its unit; a bool shows as the `on` and `off` text. */
-export class VsilValueElement extends VariablePart {
+export class VsilValueElement extends VsilVariablePartElement {
   static override observedAttributes = ['variable', 'period-ms', 'on', 'off', 'no-unit', 'quiet'];
 
   get on(): string {
@@ -527,8 +527,144 @@ export class VsilValueElement extends VariablePart {
   }
 }
 
+/** `<vsil-meter variable="ECU.variable" [min="0"] [max="4000"] [low] [high] [optimum] [no-unit] [quiet="..."]>`: accessible `<meter>` + `<output>` reflecting explicit attributes and catalog range/unit. */
+export class VsilMeterElement extends VsilVariablePartElement {
+  static override observedAttributes = [
+    'variable',
+    'period-ms',
+    'min',
+    'max',
+    'low',
+    'high',
+    'optimum',
+    'no-unit',
+    'quiet',
+  ];
+
+  get min(): string {
+    return this.getAttribute('min') ?? '';
+  }
+  set min(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('min');
+    else this.setAttribute('min', String(value));
+  }
+
+  get max(): string {
+    return this.getAttribute('max') ?? '';
+  }
+  set max(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('max');
+    else this.setAttribute('max', String(value));
+  }
+
+  get low(): string {
+    return this.getAttribute('low') ?? '';
+  }
+  set low(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('low');
+    else this.setAttribute('low', String(value));
+  }
+
+  get high(): string {
+    return this.getAttribute('high') ?? '';
+  }
+  set high(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('high');
+    else this.setAttribute('high', String(value));
+  }
+
+  get optimum(): string {
+    return this.getAttribute('optimum') ?? '';
+  }
+  set optimum(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('optimum');
+    else this.setAttribute('optimum', String(value));
+  }
+
+  get noUnit(): boolean {
+    const raw = this.getAttribute('no-unit');
+    return raw !== null && raw.toLowerCase() !== 'false';
+  }
+  set noUnit(value: boolean) {
+    this.toggleAttribute('no-unit', Boolean(value));
+  }
+
+  constructor() {
+    super();
+    this.upgrade('min', 'max', 'low', 'high', 'optimum', 'noUnit');
+  }
+
+  protected build({ root, note }: VariableDrawContext) {
+    const attrMin = parseFiniteAttr(this.getAttribute('min'));
+    const attrMax = parseFiniteAttr(this.getAttribute('max'));
+    const attrLow = parseFiniteAttr(this.getAttribute('low'));
+    const attrHigh = parseFiniteAttr(this.getAttribute('high'));
+    const attrOptimum = parseFiniteAttr(this.getAttribute('optimum'));
+
+    const meter = root.appendChild(h('meter', { 'aria-describedby': note.id }));
+    const output = root.appendChild(h('output'));
+    let lastView: VariableView | null = null;
+
+    const syncNumericAttr = (name: string, val: number | null) => {
+      if (val === null) meter.removeAttribute(name);
+      else meter.setAttribute(name, String(val));
+    };
+
+    syncNumericAttr('low', attrLow);
+    syncNumericAttr('high', attrHigh);
+    syncNumericAttr('optimum', attrOptimum);
+
+    const renderNote = (v: VariableView): void => {
+      let reason = valueNoteReason(v);
+      if (reason === null && v.peer_connected === false) {
+        reason = { code: 'stale-peer', message: 'ECU disconnected' };
+      }
+      const text = reason ? reasonText(reason) : '';
+      note.textContent = text;
+      note.hidden = text === '' || (reason !== null && this.isReasonSuppressed(reason.code, false));
+    };
+
+    const renderValue = (v: VariableView): void => {
+      const min = attrMin ?? v.min;
+      const max = attrMax ?? v.max;
+      syncNumericAttr('min', min);
+      syncNumericAttr('max', max);
+      setData(this, 'stale', String(v.stale || v.peer_connected === false));
+      if (typeof v.value === 'number' && Number.isFinite(v.value)) {
+        meter.setAttribute('value', String(v.value));
+        meter.value = v.value;
+        const unit = this.noUnit || !v.unit ? '' : ` ${v.unit}`;
+        output.textContent = `${v.text}${unit}`;
+      } else if (typeof v.value === 'boolean') {
+        meter.setAttribute('value', v.value ? '1' : '0');
+        meter.value = v.value ? 1 : 0;
+        output.textContent = v.value ? uiText('on') : uiText('off');
+      } else {
+        meter.removeAttribute('value');
+        output.textContent = '-';
+      }
+    };
+
+    this.own(
+      onReasonTextChange(() => {
+        if (lastView) renderNote(lastView);
+      }),
+    );
+    this.own(
+      onUiTextChange(() => {
+        if (lastView) renderValue(lastView);
+      }),
+    );
+    return (v: VariableView) => {
+      lastView = v;
+      renderValue(v);
+      renderNote(v);
+    };
+  }
+}
+
 /** `<vsil-slider variable="ECU.variable">`: a number in the variable's range; it is written when the knob is released. */
-export class VsilSliderElement extends WritingVariablePart {
+export class VsilSliderElement extends VsilWritingVariablePartElement {
   static override observedAttributes = ['variable', 'period-ms', 'step', 'min', 'max', 'quiet'];
 
   get step(): string {
@@ -723,7 +859,7 @@ const target = (text: string | null): number | boolean | string => {
 };
 
 /** `<vsil-write variable="ECU.variable" value="false" label="Cut">`: writes one value when pressed (not when it already is that value). */
-export class VsilWriteElement extends WritingVariablePart {
+export class VsilWriteElement extends VsilWritingVariablePartElement {
   static override observedAttributes = ['variable', 'period-ms', 'value', 'label'];
 
   get value(): string | number | boolean | null {
@@ -807,7 +943,7 @@ export class VsilWriteElement extends WritingVariablePart {
 }
 
 /** `<vsil-number variable="ECU.variable" [step="1"] [min="0"] [max="100"] [label="Apply"] [quiet="..."]>`: numeric input with draft preservation and explicit submit. */
-export class VsilNumberElement extends WritingVariablePart {
+export class VsilNumberElement extends VsilWritingVariablePartElement {
   static override observedAttributes = [
     'variable',
     'period-ms',
@@ -1049,7 +1185,7 @@ export class VsilNumberElement extends WritingVariablePart {
 }
 
 /** `<vsil-select variable="ECU.variable" [quiet="..."]>`: chooses an enum variable's value from its declared enum options. */
-export class VsilSelectElement extends WritingVariablePart {
+export class VsilSelectElement extends VsilWritingVariablePartElement {
   static override observedAttributes = ['variable', 'period-ms', 'quiet'];
 
   protected build(ctx: VariableDrawContext) {
@@ -1155,7 +1291,7 @@ export class VsilSelectElement extends WritingVariablePart {
 }
 
 /** `<vsil-switch variable="ECU.variable" [on="ON" off="OFF"] [quiet="..."]>`: toggles a boolean variable. */
-export class VsilSwitchElement extends WritingVariablePart {
+export class VsilSwitchElement extends VsilWritingVariablePartElement {
   static override observedAttributes = ['variable', 'period-ms', 'on', 'off', 'quiet'];
 
   get on(): string {

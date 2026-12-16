@@ -1,12 +1,29 @@
-// What the choosing parts of the page selected for the next run. The start button reads it. Not in the client: a
-// draft is not the truth, and each tab may have its own.
-import type { Intent } from '../index';
+// What the choosing parts of a page or `<vsil-session>` selected for the next run.
+// Not in the client: a draft is not the truth, and each `<vsil-session>` (or tab) has its own isolated store.
+import type { Front, Intent, SubscribeOptions } from '../index';
 
 type Listener = (intent: Intent) => void;
-type IntentPatch = Intent | { [K in keyof Intent]?: Intent[K] | '' };
 
-let intent: Intent = {};
-const listeners = new Set<Listener>();
+/** Patch accepted by `IntentStore.update()`. */
+export type IntentPatch = Intent | { readonly [K in keyof Intent]?: Intent[K] | '' | undefined };
+
+/** Session-scoped draft `Intent` + selected `file` shared by `<vsil-*>` selection and run controls. */
+export interface IntentStore {
+  readonly get: () => Intent;
+  readonly getFile: () => string | null;
+  readonly setFile: (file: string | null) => void;
+  readonly subscribe: (
+    listener: (intent: Intent) => void,
+    options?: SubscribeOptions,
+  ) => () => void;
+  update(patch: IntentPatch): void;
+  reset(next?: Intent): void;
+}
+
+interface ListenerEntry {
+  readonly fn: Listener;
+  active: boolean;
+}
 
 function sanitize(raw: IntentPatch): Intent {
   const next: Record<string, unknown> = { ...raw };
@@ -15,21 +32,88 @@ function sanitize(raw: IntentPatch): Intent {
   return next as Intent;
 }
 
-/** The page's selection for the next run (`<vsil-scenario-select>`, `<vsil-variant-select>`, and `<vsil-case-select>` write it, `<vsil-run-controls>` starts with it). */
-export const pageIntent = {
-  get: (): Intent => intent,
-  subscribe(listener: Listener): () => void {
-    listeners.add(listener);
-    return () => listeners.delete(listener);
-  },
-  /** Merges `patch`; a field that is undefined or an empty string is removed. */
-  update(patch: IntentPatch): void {
-    intent = sanitize({ ...intent, ...patch });
-    for (const listener of [...listeners]) listener(intent);
-  },
-  /** Replaces the entire page intent with `next` (default `{}`); undefined and empty-string fields are removed. */
-  reset(next: Intent = {}): void {
-    intent = sanitize(next);
-    for (const listener of [...listeners]) listener(intent);
-  },
-};
+function normalizeFile(raw: string | null | undefined): string | null {
+  return raw === null || raw === undefined || raw === '' ? null : raw;
+}
+
+function createIntentStore(): IntentStore {
+  let intent: Intent = {};
+  let file: string | null = null;
+  let version = 0;
+  const entries = new Set<ListenerEntry>();
+
+  const notify = (): void => {
+    const currentVersion = ++version;
+    const snapshot = intent;
+    for (const entry of [...entries]) {
+      if (version !== currentVersion) return;
+      if (!entry.active) continue;
+      entry.fn(snapshot);
+    }
+  };
+
+  return {
+    get: (): Intent => intent,
+    getFile: (): string | null => file,
+    setFile(nextFile: string | null): void {
+      const normalized = normalizeFile(nextFile);
+      if (normalized === file) return;
+      file = normalized;
+      notify();
+    },
+    subscribe(listener: Listener, options?: SubscribeOptions): () => void {
+      const signal = options?.signal;
+      if (signal?.aborted) return () => undefined;
+      const entry: ListenerEntry = { fn: listener, active: true };
+      const onAbort = () => unsub();
+      const unsub = (): void => {
+        if (!entry.active) return;
+        entry.active = false;
+        entries.delete(entry);
+        if (signal) {
+          try {
+            signal.removeEventListener('abort', onAbort);
+          } catch {
+            // Ignore removeEventListener errors during cleanup.
+          }
+        }
+      };
+      entries.add(entry);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (options?.immediate) {
+        try {
+          if (entry.active) listener(intent);
+        } catch (error) {
+          unsub();
+          throw error;
+        }
+      }
+      return unsub;
+    },
+    update(patch: IntentPatch): void {
+      intent = sanitize({ ...intent, ...patch });
+      notify();
+    },
+    reset(next: Intent = {}): void {
+      intent = sanitize(next);
+      file = null;
+      notify();
+    },
+  };
+}
+
+/** Default page-level `IntentStore` used by `<vsil-*>` elements outside any `<vsil-session>`. */
+export const pageIntent: IntentStore = createIntentStore();
+
+const storesByFront = new WeakMap<Front, IntentStore>();
+
+/** Returns the isolated `IntentStore` scoped to `front` (`WeakMap<Front, IntentStore>`), or `pageIntent` when omitted. */
+export function intentFor(front?: Front | null): IntentStore {
+  if (!front) return pageIntent;
+  let store = storesByFront.get(front);
+  if (!store) {
+    store = createIntentStore();
+    storesByFront.set(front, store);
+  }
+  return store;
+}

@@ -196,6 +196,7 @@ export interface FakeFront extends Front {
     | 'step'
     | 'setSpeed'
     | 'runUntil'
+    | 'configs'
     | 'scenarios'
     | 'connections'
     | 'check'
@@ -306,6 +307,10 @@ export function fakeFront(): FakeFront {
     step: vi.fn(async () => undefined),
     setSpeed: vi.fn(async () => undefined),
     runUntil: vi.fn(async () => undefined),
+    configs: vi.fn(async () => ({
+      files: [{ path: 'simulation.yaml', simulation: true }],
+      truncated: false,
+    })),
     scenarios: vi.fn(async () => [{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }]),
     connections: vi.fn(async () => []),
     check: vi.fn(async () => ({ findings: [] }) as unknown as CheckResult),
@@ -406,6 +411,7 @@ export function fakeFront(): FakeFront {
     sweep: vi.fn(async () => []),
     waitCanMonitorReady: vi.fn(async () => ({ instance: '1', monitor: null })),
     saveScenario: vi.fn(async () => ({ file: 'scenarios/saved.yaml', stamp: '0'.repeat(64) })),
+    configs: spies.configs,
     scenarios: spies.scenarios,
     connections: spies.connections,
     check: spies.check,

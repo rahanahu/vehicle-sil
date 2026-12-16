@@ -237,7 +237,7 @@ export interface GuiClient {
   /** Reads `GET api/app` into app. */
   loadApp(): Promise<AppInfo>;
   /** `GET api/configs`: the configuration files to choose from. */
-  configs(): Promise<ConfigList>;
+  configs(options?: { readonly signal?: AbortSignal | undefined }): Promise<ConfigList>;
   /**
    * `POST api/check`: checks a configuration file (a failed check still gets a successful answer; its result is then
    * not passed). Waits twice the server's check limit (limits.check_timeout_s; waiting its turn, then checking) plus
@@ -830,7 +830,15 @@ export function buildClient(options: ClientOptions): ClientParts {
       can.dispose();
     },
     loadApp: () => call({ method: 'GET', path: 'api/app' }, readAppInfo, (info) => app.set(info)),
-    configs: () => call({ method: 'GET', path: 'api/configs' }, readConfigList),
+    configs: (reqOptions) =>
+      call(
+        {
+          method: 'GET',
+          path: 'api/configs',
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+        readConfigList,
+      ),
     config: (file) =>
       call({ method: 'GET', path: `api/config?file=${encodeURIComponent(file)}` }, readConfigText),
     describe: (body, reqOptions) =>

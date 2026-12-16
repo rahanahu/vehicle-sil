@@ -1,6 +1,16 @@
 import { settle } from '../testing/elements-harness';
+import { FakeHttp } from '../testing/fake-http';
+import { FakeWebSockets } from '../testing/fake-web-socket';
+import {
+  alreadyRunning,
+  helloMsg,
+  serverAllowed,
+  stateEvent,
+  summary,
+} from '../testing/front-harness';
+import { buildProtocolExample } from '../testing/protocol-fixtures';
 import { userEvent } from 'vitest/browser';
-import { ActionError } from '../index';
+import { ActionError, createFront } from '../index';
 import { fakeFront, ok, refused } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { pageIntent, setReasonText } from './index';
@@ -509,5 +519,308 @@ describe('<vsil-time-controls>', () => {
       'label-run-until': 'U',
     });
     expect(buttons(part).map((b) => b.textContent)).toEqual(['P', 'R', 'S', 'U']);
+  });
+});
+
+describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
+  const TARGET_A = { instance: 'inst-1', run_id: 'run-A' } as const;
+  const TARGET_B = { instance: 'inst-1', run_id: 'run-B' } as const;
+  const TARGET_A_OTHER_INST = { instance: 'inst-2', run_id: 'run-A' } as const;
+
+  it('keeps can-monitor-active visible on <vsil-run-controls> when run is none (never in QUIET)', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'none', target: null });
+    front.cells.controls.patch({
+      start: refused(
+        'can-monitor-active',
+        'External CAN monitor is active; stop it before starting a run.',
+      ),
+    });
+    const part = await mount('vsil-run-controls', front);
+    const start = button(part, 'Start');
+    const why = described(start);
+    expect(start.getAttribute('aria-disabled')).toBe('true');
+    expect(start.dataset['reason']).toBe('can-monitor-active');
+    expect(why.hidden).toBe(false);
+    expect(why.textContent).toContain('External CAN monitor is active');
+  });
+
+  it('pins stop and forceStop to Run A on pointerdown / Space / Enter and sends 0 calls if Run B replaces A before click, while allowing stopping A forceStop and fresh B actions', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.controls.patch({ stop: ok(), force_stop: ok() });
+    const part = await mount('vsil-run-controls', front);
+    const stopBtn = button(part, 'Stop');
+    const forceBtn = button(part, 'Force stop');
+
+    // 1. Pointerdown on Run A -> switch to Run B -> pointerup + click => 0 calls to B!
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).not.toHaveBeenCalled();
+
+    // 2. Next valid operation: fresh press + click on Run B succeeds with target B!
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).toHaveBeenCalledTimes(1);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+    // 3. Non-repeat Space keydown on Run A -> switch to same run_id on different instance -> keyup + click => 0 calls!
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    stopBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', repeat: false, bubbles: true }));
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A_OTHER_INST });
+    stopBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).toHaveBeenCalledTimes(1);
+
+    // 4. forceStop during stopping of same Run A succeeds with target A.
+    front.cells.status.patch({ run: 'stopping', run_id: 'run-A', target: TARGET_A });
+    forceBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    forceBtn.click();
+    await settle();
+    expect(front.spies.forceStop).toHaveBeenCalledTimes(1);
+    expect(front.spies.forceStop).toHaveBeenLastCalledWith({ target: TARGET_A });
+
+    // 5. forceStop pressed on stopping Run A -> replaced by stopping Run B -> click => 0 calls to B!
+    forceBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    front.cells.status.patch({ run: 'stopping', run_id: 'run-B', target: TARGET_B });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    forceBtn.click();
+    await settle();
+    expect(front.spies.forceStop).toHaveBeenCalledTimes(1);
+
+    // 6. Pressed when no target exists (target: null) -> Run B starts -> click => NEVER revives!
+    front.cells.status.patch({ run: 'none', run_id: null, target: null });
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).toHaveBeenCalledTimes(1);
+
+    // 7. Standalone assistive click while idle on Run B works and passes target B.
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).toHaveBeenCalledTimes(2);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
+  });
+
+  it('pins start button against intervening run lifecycle changes while preserving legitimate fresh starts', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'none', run_id: null, target: null });
+    const part = await mount('vsil-run-controls', front);
+    const startBtn = button(part, 'Start');
+
+    // Legitimate start from none (target: null).
+    startBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+
+    // Press while none -> another tab runs & ends Run A -> click => must NOT accidentally restart!
+    startBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.status.patch({ run: 'ended', run_id: 'run-A', target: TARGET_A });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+
+    // Fresh press after Run A ended succeeds.
+    startBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+  });
+
+  it('pins <vsil-time-controls> buttons and speed select to Run A, discarding Run B / reconnect mismatches with 0 calls and restoring speed display', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    const part = await mount('vsil-time-controls', front, {
+      speeds: '0.5 1 5 max',
+      'step-ms': '20',
+    });
+    const pauseBtn = button(part, 'Pause');
+    const resumeBtn = button(part, 'Resume');
+    const stepBtn = button(part, 'Step');
+    const untilBtn = button(part, 'Run until');
+    const speedSel = part.querySelector('select')!;
+
+    // Pause: pressed on A -> switched to B -> click => 0 calls.
+    pauseBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    pauseBtn.click();
+    expect(front.spies.pause).not.toHaveBeenCalled();
+
+    // Fresh Pause on B succeeds with target B.
+    pauseBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    pauseBtn.click();
+    expect(front.spies.pause).toHaveBeenCalledTimes(1);
+    expect(front.spies.pause).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+    // Step: pressed on B -> reconnect (link offline -> online) -> click => 0 calls!
+    stepBtn.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', repeat: false, bubbles: true }),
+    );
+    front.cells.status.patch({ link: 'offline' });
+    front.cells.status.patch({ link: 'online' });
+    stepBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+    stepBtn.click();
+    expect(front.spies.step).not.toHaveBeenCalled();
+
+    // Fresh Step on B succeeds with target B.
+    stepBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    stepBtn.click();
+    expect(front.spies.step).toHaveBeenCalledTimes(1);
+    expect(front.spies.step).toHaveBeenLastCalledWith(20, { target: TARGET_B });
+
+    // Resume & Run until: pressed on B -> switched to A -> click => 0 calls.
+    resumeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    untilBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    front.cells.status.patch({ run: 'running', run_id: 'run-A', target: TARGET_A });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    resumeBtn.click();
+    untilBtn.click();
+    expect(front.spies.resume).not.toHaveBeenCalled();
+    expect(front.spies.runUntil).not.toHaveBeenCalled();
+
+    // Speed select: opened on A -> switched to B (clock speed 0.5) -> change to 5 => 0 calls + display restored to 0.5!
+    front.cells.clock.patch({ speed: 1 });
+    speedSel.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
+    front.cells.clock.patch({ speed: 0.5 });
+    speedSel.value = '5';
+    speedSel.dispatchEvent(new Event('change'));
+    expect(front.spies.setSpeed).not.toHaveBeenCalled();
+    expect(speedSel.value).toBe('0.5');
+
+    // Fresh speed selection on B succeeds with target B.
+    speedSel.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    speedSel.value = '5';
+    speedSel.dispatchEvent(new Event('change'));
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+  });
+
+  it('replays real Front + fake HTTP/WS transport: A->B switch mid-press sends 0 HTTP requests to B, and fresh press sends 1 HTTP request to B', async () => {
+    const http = new FakeHttp();
+    const sockets = new FakeWebSockets();
+    const front = createFront({
+      baseUrl: 'http://test.invalid/',
+      token: 'tok',
+      http: http.transport,
+      socket: sockets.factory,
+      batchMs: 0,
+    });
+    const sessionEl = document.createElement('vsil-session');
+    sessionEl.client = front;
+    const runEl = document.createElement('vsil-run-controls');
+    const timeEl = document.createElement('vsil-time-controls');
+    sessionEl.append(runEl, timeEl);
+    document.body.append(sessionEl);
+    await settle();
+
+    // Answer initial /api/app and deliver WS hello + Run A (id='1', instance='inst-1').
+    http
+      .expectOne('api/app')
+      .flush((buildProtocolExample('app') as { response: unknown }).response);
+    const ws = sockets.last();
+    ws.open();
+    ws.send({
+      ...helloMsg({
+        instance: 'inst-1',
+        allowed: serverAllowed(1, alreadyRunning),
+        session: summary({ launcher_state: stateEvent(1) }, 1),
+      }),
+      stream_seq: 1,
+    });
+    ws.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 11 });
+    await settle();
+
+    expect(front.status.get().target).toEqual({ instance: 'inst-1', run_id: '1' });
+
+    const stopBtn = button(runEl, 'Stop');
+    const pauseBtn = button(timeEl, 'Pause');
+
+    // Press Stop and Pause on Run A ('1').
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    pauseBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+
+    // Server switches to Run B ('2') before click!
+    ws.send({
+      type: 'session',
+      stream_seq: 3,
+      session: summary({ launcher_state: stateEvent(1) }, 2),
+    });
+    await settle();
+    expect(front.status.get().target).toEqual({ instance: 'inst-1', run_id: '2' });
+
+    // Release + click on Stop and Pause => ZERO HTTP requests to B!
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    stopBtn.click();
+    pauseBtn.click();
+    await settle();
+    http.expectNone('api/stop-session');
+    http.expectNone('api/time');
+
+    // Next valid operation: fresh press + click on Stop for Run B sends 1 HTTP POST targeting Run B ('2')!
+    stopBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0 }));
+    stopBtn.click();
+    await settle();
+    const stopReq = http.expectOne('api/stop-session');
+    expect(stopReq.request.body).toEqual({ force: false, instance: 'inst-1', run_id: '2' });
+    stopReq.flush({ instance: 'inst-1', run_id: '2' });
+    await settle();
+
+    front.close();
   });
 });

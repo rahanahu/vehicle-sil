@@ -1,7 +1,6 @@
 // The parts of the scenario: choose the one of the next run, choose its variant and case, show the result and timeline.
 import { caseOptionsFor, onUiTextChange, uiText, watch } from '../index';
 import type { Front, ScenarioParamValue } from '../index';
-import { pageIntent } from './page-intent';
 import { Part, h, setData } from './part';
 
 function formatParamValue(value: ScenarioParamValue): string {
@@ -25,41 +24,45 @@ export class VsilScenarioSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
+    const intentStore = this.intentStore();
     const select = h('select', {}, new Option(uiText('no-scenario'), ''));
     root.append(select);
     select.addEventListener('change', () =>
-      pageIntent.update({ scenario: select.value, case: '' }),
+      intentStore.update({ scenario: select.value, case: '' }),
     );
-    this.own(pageIntent.subscribe((intent) => (select.value = intent.scenario ?? '')));
+    let file: string | null | undefined;
+    let requestSeq = 0;
+    const refresh = () => {
+      const nextFile =
+        (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
+      if (nextFile === file) {
+        select.value = intentStore.get().scenario ?? '';
+        return;
+      }
+      file = nextFile;
+      const asked = file;
+      const seq = ++requestSeq;
+      const options = asked === null ? Promise.resolve([]) : client.scenarios({ file: asked });
+      options.then(
+        (scenarios) => {
+          if (!alive() || file !== asked || seq !== requestSeq) return;
+          select.replaceChildren(new Option(uiText('no-scenario'), ''));
+          for (const scenario of scenarios) select.add(new Option(scenario.name, scenario.path));
+          select.value = intentStore.get().scenario ?? '';
+          if (select.value !== (intentStore.get().scenario ?? ''))
+            intentStore.update({ scenario: '', case: '' });
+        },
+        () => undefined, // no list: the select keeps what it has
+      );
+    };
+    this.own(intentStore.subscribe(refresh));
     this.own(
       onUiTextChange(() => {
         const first = select.options[0];
         if (first && first.value === '') first.textContent = uiText('no-scenario');
       }),
     );
-    let file: string | null | undefined;
-    let requestSeq = 0;
-    this.own(
-      watch(client.status, (status) => {
-        const nextFile = (this.getAttribute('file') || null) ?? status.file;
-        if (nextFile === file) return;
-        file = nextFile;
-        const asked = file;
-        const seq = ++requestSeq;
-        const options = asked === null ? Promise.resolve([]) : client.scenarios({ file: asked });
-        options.then(
-          (scenarios) => {
-            if (!alive() || file !== asked || seq !== requestSeq) return;
-            select.replaceChildren(new Option(uiText('no-scenario'), ''));
-            for (const scenario of scenarios) select.add(new Option(scenario.name, scenario.path));
-            select.value = pageIntent.get().scenario ?? '';
-            if (select.value !== (pageIntent.get().scenario ?? ''))
-              pageIntent.update({ scenario: '', case: '' });
-          },
-          () => undefined, // no list: the select keeps what it has
-        );
-      }),
-    );
+    this.own(watch(client.status, refresh));
   }
 }
 
@@ -80,10 +83,11 @@ export class VsilVariantSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
+    const intentStore = this.intentStore();
     const select = h('select', { disabled: '' }, new Option(uiText('no-variants'), ''));
     root.append(select);
     setData(this, 'variants', 'none');
-    select.addEventListener('change', () => pageIntent.update({ variant: select.value }));
+    select.addEventListener('change', () => intentStore.update({ variant: select.value }));
 
     let lastFile: string | null | undefined;
     let loaded = false;
@@ -100,18 +104,19 @@ export class VsilVariantSelectElement extends Part {
     };
     const clear = () => {
       resetDom();
-      if (pageIntent.get().variant) pageIntent.update({ variant: '' });
+      if (intentStore.get().variant) intentStore.update({ variant: '' });
     };
     const refresh = () => {
-      const file = (this.getAttribute('file') || null) ?? client.status.get().file;
+      const file =
+        (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
       if (file === lastFile) {
-        const wanted = pageIntent.get().variant ?? '';
+        const wanted = intentStore.get().variant ?? '';
         const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
         if (valid) {
           select.value = wanted;
         } else if (loaded) {
           select.value = '';
-          if (wanted !== '') pageIntent.update({ variant: '' });
+          if (wanted !== '') intentStore.update({ variant: '' });
         }
         return;
       }
@@ -138,10 +143,10 @@ export class VsilVariantSelectElement extends Part {
           select.disabled = false;
           loaded = true;
           setData(this, 'variants', 'available');
-          const wanted = pageIntent.get().variant ?? '';
+          const wanted = intentStore.get().variant ?? '';
           const valid = wanted === '' || variants.includes(wanted);
           select.value = valid ? wanted : '';
-          if (!valid) pageIntent.update({ variant: '' });
+          if (!valid) intentStore.update({ variant: '' });
         },
         () => {
           if (!alive() || lastFile !== file || nextController.signal.aborted) return;
@@ -151,7 +156,7 @@ export class VsilVariantSelectElement extends Part {
       );
     };
 
-    this.own(pageIntent.subscribe(refresh));
+    this.own(intentStore.subscribe(refresh));
     this.own(watch(client.status, refresh));
     this.own(
       onUiTextChange(() => {
@@ -185,10 +190,11 @@ export class VsilCaseSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
+    const intentStore = this.intentStore();
     const select = h('select', { disabled: '' }, new Option(uiText('no-cases'), ''));
     root.append(select);
     setData(this, 'cases', 'none');
-    select.addEventListener('change', () => pageIntent.update({ case: select.value }));
+    select.addEventListener('change', () => intentStore.update({ case: select.value }));
 
     let key: string | null = null;
     let loaded = false;
@@ -205,11 +211,12 @@ export class VsilCaseSelectElement extends Part {
     };
     const clear = () => {
       resetDom();
-      if (pageIntent.get().case) pageIntent.update({ case: '' });
+      if (intentStore.get().case) intentStore.update({ case: '' });
     };
     const refresh = () => {
-      const file = (this.getAttribute('file') || null) ?? client.status.get().file;
-      const intent = pageIntent.get();
+      const file =
+        (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
+      const intent = intentStore.get();
       const scenario = intent.scenario ?? '';
       const variant = intent.variant ?? '';
       const nextKey = `${file ?? ''}\u0000${scenario}\u0000${variant}`;
@@ -220,7 +227,7 @@ export class VsilCaseSelectElement extends Part {
           select.value = wanted;
         } else if (loaded) {
           select.value = '';
-          if (wanted !== '') pageIntent.update({ case: '' });
+          if (wanted !== '') intentStore.update({ case: '' });
         }
         return;
       }
@@ -256,22 +263,22 @@ export class VsilCaseSelectElement extends Part {
           select.disabled = false;
           loaded = true;
           setData(this, 'cases', 'available');
-          const wanted = pageIntent.get().case ?? '';
+          const wanted = intentStore.get().case ?? '';
           const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
           select.value = valid ? wanted : '';
-          if (!valid && wanted !== '') pageIntent.update({ case: '' });
+          if (!valid && wanted !== '') intentStore.update({ case: '' });
         },
         () => {
           if (!alive() || key !== nextKey || nextController.signal.aborted) return;
           clear();
-          // Clear key after clear() so clearing pageIntent.case does not immediately re-trigger a retry loop,
+          // Clear key after clear() so clearing intentStore.case does not immediately re-trigger a retry loop,
           // while allowing a subsequent status or intent transition to recover cleanly.
           key = null;
         },
       );
     };
 
-    this.own(pageIntent.subscribe(refresh));
+    this.own(intentStore.subscribe(refresh));
     this.own(watch(client.status, refresh));
     this.own(
       onUiTextChange(() => {

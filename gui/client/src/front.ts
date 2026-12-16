@@ -505,8 +505,8 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
           },
         );
     },
-    configs: () =>
-      low.configs().catch((error: unknown) => {
+    configs: (options) =>
+      (options !== undefined ? low.configs(options) : low.configs()).catch((error: unknown) => {
         throw actionError(error);
       }),
     recording: () =>

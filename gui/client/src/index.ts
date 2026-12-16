@@ -688,6 +688,7 @@ export const DEFAULT_UI_TEXT = {
   writing: 'writing…',
   on: 'on',
   off: 'off',
+  'no-configs': '(no configurations)',
   'no-options': '(no options)',
   'no-scenario': '(no scenario)',
   'no-variants': '(no variants)',
