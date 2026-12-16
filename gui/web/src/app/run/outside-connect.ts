@@ -277,12 +277,18 @@ export class OutsideChoice {
     );
   });
 
+  private previousFile: string | null = null;
   private previousNetworkNames: ReadonlySet<string> = new Set();
 
   constructor() {
     effect(() => {
+      const nextFile = this.file();
       const nextNames = new Set(this.networks().map((n) => n.name));
-      const removed = [...this.previousNetworkNames].filter((name) => !nextNames.has(name));
+      const fileChanged = this.previousFile !== null && nextFile !== this.previousFile;
+      const removed = fileChanged
+        ? [...this.previousNetworkNames]
+        : [...this.previousNetworkNames].filter((name) => !nextNames.has(name));
+      this.previousFile = nextFile;
       this.previousNetworkNames = nextNames;
       if (removed.length === 0) return;
       const current = pageIntent.get().connect;

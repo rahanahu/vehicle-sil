@@ -80,6 +80,7 @@ export class VsilScenarioSelectElement extends Part {
       if (snap.scenarios.status === 'idle' && requestedIdleFile !== snap.file) {
         requestedIdleFile = snap.file;
         void draft.reloadScenarios().catch(() => undefined);
+        if (!alive() || draft.get() !== snap) return;
       }
 
       const items = snap.scenarios.status === 'loaded' ? snap.scenarios.items : [];
@@ -422,6 +423,7 @@ export class VsilCaseSelectElement extends Part {
       ) {
         requestedScenariosFile = snap.file;
         void draft.reloadScenarios().catch(() => undefined);
+        if (!alive() || draft.get() !== snap) return;
       } else if (snap.file === null) {
         requestedScenariosFile = null;
       }

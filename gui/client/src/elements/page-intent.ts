@@ -144,6 +144,7 @@ interface ListenerEntry {
 
 let coreState: LaunchDraftCoreState = createInitialLaunchDraftState();
 let compatSpeed: DraftSpeed | null = null;
+let compatSpeedSeq = 0;
 const explicitEmptyArrays = new Set<ArrayIntentKey>();
 const explicitFalseBooleans = new Set<BoolIntentKey>();
 let explicitAfterScenarioStop = false;
@@ -288,7 +289,10 @@ export const pageIntent: IntentStore = {
   update(patch: IntentPatch): void {
     const { draftPatch, hasSpeed, speed } = intentPatchToLaunchDraftPatch(patch);
     trackExplicitCompatFields(patch);
-    if (hasSpeed) compatSpeed = speed;
+    if (hasSpeed) {
+      compatSpeed = speed;
+      compatSpeedSeq += 1;
+    }
     const reduced = reduceLaunchDraft(coreState, { type: 'update', patch: draftPatch });
     coreState = reduced.state;
     notifyAll();
@@ -299,6 +303,7 @@ export const pageIntent: IntentStore = {
     explicitAfterScenarioStop = false;
     rawConnectExtras = {};
     compatSpeed = null;
+    compatSpeedSeq += 1;
     coreState = reduceLaunchDraft(coreState, {
       type: 'reset',
       keepFile: Object.freeze({ kind: 'unset' } as const),
@@ -306,7 +311,10 @@ export const pageIntent: IntentStore = {
     if (next && Object.keys(next).length > 0) {
       const { draftPatch, hasSpeed, speed } = intentPatchToLaunchDraftPatch(next);
       trackExplicitCompatFields(next);
-      if (hasSpeed) compatSpeed = speed;
+      if (hasSpeed) {
+        compatSpeed = speed;
+        compatSpeedSeq += 1;
+      }
       coreState = reduceLaunchDraft(coreState, { type: 'update', patch: draftPatch }).state;
     }
     notifyAll();
@@ -455,18 +463,26 @@ function createBridge(
   options: {
     readonly fixedFile: string | null;
     readonly selectorMode: boolean;
-    readonly bridgePageIntent: boolean;
     readonly loadScenarios: 'auto' | 'on-demand';
   },
 ): ActivePageBridge {
+  const fixedFile = options.fixedFile;
+  const pageMatchesFixed = (): boolean => {
+    if (fixedFile === null) return true;
+    const selFile = coreState.selection.file;
+    if (selFile.kind === 'unset') return true;
+    return selFile.kind === 'explicit' && selFile.file === fixedFile;
+  };
+  let detachedFromPage = !pageMatchesFixed();
+  let seenCompatSpeedSeq = compatSpeedSeq;
+
   const speedPreference = createSpeedPreference(front, {
-    initialPreferred: options.bridgePageIntent ? compatSpeed : null,
+    initialPreferred: !detachedFromPage ? compatSpeed : null,
   });
-  const mode =
-    options.fixedFile !== null ? 'fixed' : options.selectorMode ? 'selector' : 'server-default';
+  const mode = fixedFile !== null ? 'fixed' : options.selectorMode ? 'selector' : 'server-default';
   const draft = createLaunchDraft(front, {
     mode,
-    ...(options.fixedFile !== null ? { file: options.fixedFile } : {}),
+    ...(fixedFile !== null ? { file: fixedFile } : {}),
     ...(mode === 'selector' ? { initialFilePolicy: 'default' } : {}),
     loadScenarios: options.loadScenarios,
     preferredSpeed: speedPreference.preferred,
@@ -476,46 +492,74 @@ function createBridge(
   let syncing = false;
   const stops: (() => void)[] = [];
 
-  if (options.bridgePageIntent) {
-    // Seed draft from pre-mount pageIntent state atomically.
+  if (!detachedFromPage) {
+    // Seed draft from pre-mount pageIntent state atomically when aligned with the target file.
     syncing = true;
     try {
       applyCoreStateToDraft(draft, coreState);
     } finally {
       syncing = false;
     }
+  }
 
-    const onPageIntentChange = () => {
-      if (syncing) return;
-      syncing = true;
-      try {
-        applyCoreStateToDraft(draft, coreState);
-        if (compatSpeed !== null && speedPreference.get().preferred !== compatSpeed) {
-          void speedPreference.set(compatSpeed).catch(() => undefined);
-        } else if (compatSpeed === null && speedPreference.get().preferred !== null) {
+  const onPageIntentChange = () => {
+    if (syncing) return;
+    syncing = true;
+    try {
+      if (fixedFile !== null) {
+        const matches = pageMatchesFixed();
+        if (!matches) {
+          // pageIntent now targets a different file: isolate this fixed-file draft immediately so
+          // conditions from the other file NEVER contaminate it.
+          if (!detachedFromPage) {
+            detachedFromPage = true;
+            draft.reset();
+          }
+          seenCompatSpeedSeq = compatSpeedSeq;
+          return;
+        }
+        if (detachedFromPage) {
+          detachedFromPage = false;
+        }
+      }
+
+      applyCoreStateToDraft(draft, coreState);
+      // Only sync compatSpeed onto SpeedPreference when pageIntent.update({ speed }) or reset() ran;
+      // unrelated pageIntent edits/setFile() must NEVER clear or revert SpeedPreference.
+      if (compatSpeedSeq !== seenCompatSpeedSeq) {
+        seenCompatSpeedSeq = compatSpeedSeq;
+        if (compatSpeed !== null) {
+          if (speedPreference.get().preferred !== compatSpeed) {
+            void speedPreference.set(compatSpeed).catch(() => undefined);
+          }
+        } else if (speedPreference.get().preferred !== null) {
           speedPreference.clear();
         }
-        // Mirror back any synchronous refinements made by draft subscribers during applyCoreStateToDraft.
-        mirrorDraftSelectionToPageIntent(draft, options.fixedFile === null);
+      }
+      // Mirror back any synchronous refinements made by draft subscribers during applyCoreStateToDraft.
+      mirrorDraftSelectionToPageIntent(draft, fixedFile === null);
+    } finally {
+      syncing = false;
+    }
+  };
+  internalListeners.add(onPageIntentChange);
+  stops.push(() => internalListeners.delete(onPageIntentChange));
+
+  stops.push(
+    draft.subscribe(() => {
+      if (syncing || detachedFromPage) return;
+      if (fixedFile !== null && !pageMatchesFixed()) {
+        detachedFromPage = true;
+        return;
+      }
+      syncing = true;
+      try {
+        mirrorDraftSelectionToPageIntent(draft, fixedFile === null);
       } finally {
         syncing = false;
       }
-    };
-    internalListeners.add(onPageIntentChange);
-    stops.push(() => internalListeners.delete(onPageIntentChange));
-
-    stops.push(
-      draft.subscribe(() => {
-        if (syncing) return;
-        syncing = true;
-        try {
-          mirrorDraftSelectionToPageIntent(draft, options.fixedFile === null);
-        } finally {
-          syncing = false;
-        }
-      }),
-    );
-  }
+    }),
+  );
 
   let disposed = false;
   const dispose = (): void => {
@@ -553,23 +597,20 @@ export function borrowPageBridge(
 
   if (explicitFile !== null) {
     const pageFile = pageIntent.getFile();
-    // Isolate if pageIntent already targets a different file; bridge to pageIntent only when unset or matching.
-    const bridgeToPage = pageFile === null || pageFile === explicitFile;
+    const alignedWithPage = pageFile === null || pageFile === explicitFile;
     let byFile = activeFixedBridges.get(front);
     if (!byFile) {
       byFile = new Map();
       activeFixedBridges.set(front, byFile);
     }
-    const cacheKey = `${bridgeToPage ? '1' : '0'}\u0000${explicitFile}`;
-    let entry = byFile.get(cacheKey);
+    let entry = byFile.get(explicitFile);
     if (!entry) {
       entry = createBridge(front, {
         fixedFile: explicitFile,
         selectorMode: false,
-        bridgePageIntent: bridgeToPage,
         loadScenarios,
       });
-      byFile.set(cacheKey, entry);
+      byFile.set(explicitFile, entry);
     } else if (loadScenarios === 'auto') {
       const snap = entry.draft.get();
       if (snap.file !== null && snap.scenarios.status === 'idle') {
@@ -581,13 +622,13 @@ export function borrowPageBridge(
     return {
       draft: entry.draft,
       speedPreference: entry.speedPreference,
-      isPageBridge: bridgeToPage,
+      isPageBridge: alignedWithPage,
       release: () => {
         if (released) return;
         released = true;
         entry!.refs -= 1;
         if (entry!.refs <= 0) {
-          byFile?.delete(cacheKey);
+          byFile?.delete(explicitFile);
           if (byFile && byFile.size === 0) activeFixedBridges.delete(front);
           entry!.dispose();
         }
@@ -600,7 +641,6 @@ export function borrowPageBridge(
     entry = createBridge(front, {
       fixedFile: null,
       selectorMode,
-      bridgePageIntent: true,
       loadScenarios,
     });
     activeBridges.set(front, entry);

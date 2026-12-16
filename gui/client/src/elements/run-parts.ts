@@ -344,6 +344,7 @@ export class VsilRunControlsElement extends Part {
     setData(startBtn, 'action', 'start');
 
     let requestedScenariosFile: string | null = null;
+    let intentStartInFlight = false;
     const syncStart = () => {
       if (!alive()) return;
       const snap = draft.get();
@@ -356,6 +357,8 @@ export class VsilRunControlsElement extends Part {
       ) {
         requestedScenariosFile = snap.file;
         void draft.reloadScenarios().catch(() => undefined);
+        // reloadScenarios() synchronously commits 'loading' and re-enters syncStart(); bail out if superseded.
+        if (!alive() || draft.get() !== snap) return;
       } else if (snap.file === null) {
         requestedScenariosFile = null;
       }
@@ -369,13 +372,18 @@ export class VsilRunControlsElement extends Part {
         draftRefusal = evaluated.refusal;
         effectiveRequest = evaluated.startRequest;
       }
-      const effectiveReason = !ctrl.ok ? ctrl.reason : draftRefusal;
+      const busyReason: Reason | null = intentStartInFlight
+        ? { code: 'busy', message: 'a launch start is already in progress on this draft' }
+        : null;
+      const effectiveReason = !ctrl.ok ? ctrl.reason : (draftRefusal ?? busyReason);
       const ok =
         ctrl.ok &&
         draftRefusal === null &&
         effectiveRequest !== null &&
         !snap.disposed &&
-        !snap.disconnectingMonitor;
+        !snap.disconnectingMonitor &&
+        !intentStartInFlight &&
+        (this.#intent !== null || snap.canStart);
       const caution = ok ? ctrl.caution : null;
 
       startBtn.setAttribute('aria-disabled', String(!ok));
@@ -402,6 +410,15 @@ export class VsilRunControlsElement extends Part {
           if (this.#intent === null) {
             return draft.start().then(() => undefined);
           }
+          if (intentStartInFlight) {
+            return Promise.reject(
+              new ActionError(
+                'busy',
+                'a launch start is already in progress on this draft',
+                'refused',
+              ),
+            );
+          }
           const snap = draft.get();
           const evaluated = evaluateStartWithIntentOverride(client, snap, this.#intent);
           if (evaluated.refusal !== null || evaluated.startRequest === null) {
@@ -422,14 +439,32 @@ export class VsilRunControlsElement extends Part {
             );
           }
           const req = evaluated.startRequest;
-          return client.run
-            .start(req.intent, {
+          intentStartInFlight = true;
+          syncStart();
+          let startPromise: Promise<unknown>;
+          try {
+            startPromise = client.run.start(req.intent, {
               file: req.file,
               ...(req.parameters && req.parameters.length > 0
                 ? { parameters: req.parameters }
                 : {}),
-            })
-            .then(() => undefined);
+            });
+          } catch (error) {
+            intentStartInFlight = false;
+            syncStart();
+            return Promise.reject(error);
+          }
+          return startPromise
+            .then(
+              () => undefined,
+              (error) => {
+                throw error;
+              },
+            )
+            .finally(() => {
+              intentStartInFlight = false;
+              syncStart();
+            });
         },
       }),
     );

@@ -818,3 +818,256 @@ describe('D7: running-edit deferred check & SpeedPreference isolation/locking', 
     }
   });
 });
+
+describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
+  it('CE-1: parentless <vsil-time-controls> preserves preferred speed across unrelated pageIntent updates and file switches', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
+    front.cells.controls.patch({
+      start: ok(),
+      speed: { ...ok(), min: 0.1, max: 100, fastest: true },
+    });
+
+    const time = document.createElement('vsil-time-controls');
+    time.speeds = '0.5 1 2 5 max';
+    time.client = front;
+    const run = document.createElement('vsil-run-controls');
+    run.client = front;
+    document.body.append(time, run);
+    await settle();
+
+    // Pick speed 5 via <vsil-time-controls> (compatSpeed stays null).
+    const speedSel = time.querySelector('select')!;
+    speedSel.value = '5';
+    speedSel.dispatchEvent(new Event('change'));
+    await settle();
+    expect(speedSel.value).toBe('5');
+    expect(speedSel.dataset['preferred']).toBe('5');
+
+    // Unrelated pageIntent.update(...) and setFile(...) MUST NOT clear preferred speed.
+    pageIntent.update({ record_can: true });
+    expect(speedSel.value).toBe('5');
+    expect(speedSel.dataset['preferred']).toBe('5');
+
+    pageIntent.setFile('sim-b.yaml');
+    expect(speedSel.value).toBe('5');
+    expect(speedSel.dataset['preferred']).toBe('5');
+
+    // Next valid operation: Start sends speed: 5 alongside non-file-scoped record_can: true.
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { record_can: true, speed: 5 },
+      { file: 'sim-b.yaml' },
+    );
+
+    // Adjacent path: explicit pageIntent.update({ speed: 2 }) -> user changes to 5 -> unrelated update while running
+    // MUST NOT revert back to 2 or call front.time.setSpeed(2).
+    pageIntent.update({ speed: 2 });
+    await settle();
+    expect(speedSel.dataset['preferred']).toBe('2');
+
+    front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
+    front.cells.clock.patch({ speed: 2 });
+    speedSel.value = '5';
+    speedSel.dispatchEvent(new Event('change'));
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
+
+    pageIntent.update({ variant: 'v1' });
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+    expect(speedSel.dataset['preferred']).toBe('5');
+
+    // Explicit pageIntent.update({ speed: undefined }) clears preferred speed back to default.
+    front.cells.status.patch({ run: 'none', run_id: null, target: null });
+    pageIntent.update({ speed: undefined });
+    await settle();
+    expect(speedSel.dataset['preferred']).toBeUndefined();
+    expect(speedSel.value).toBe('1');
+  });
+
+  it('CE-2: parentless fixed-file <vsil-run-controls file="B.yaml"> isolates immediately when pageIntent switches to A.yaml', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'A.yaml' });
+    const pendingConfigs = deferred<ConfigList>();
+    front.spies.configs.mockReturnValueOnce(pendingConfigs.promise);
+    front.spies.scenarios.mockImplementation(async (file?: string) => {
+      if (file === 'A.yaml') {
+        return [{ name: 'a.yaml', path: 'scenarios/a.yaml', title: null }];
+      }
+      return [];
+    });
+
+    // Mount both before configs resolve (pageIntent.getFile() is still null).
+    const cfg = document.createElement('vsil-config-select');
+    cfg.client = front;
+    const runB = document.createElement('vsil-run-controls');
+    runB.setAttribute('file', 'B.yaml');
+    runB.client = front;
+    document.body.append(cfg, runB);
+    await settle();
+
+    // Configs resolve -> <vsil-config-select> selects A.yaml in pageIntent.
+    pendingConfigs.resolve({
+      files: [
+        { path: 'A.yaml', simulation: true },
+        { path: 'B.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    await settle();
+    expect(pageIntent.getFile()).toBe('A.yaml');
+
+    // Selecting scenario & variant on A.yaml MUST NEVER leak into runB (fixed B.yaml).
+    pageIntent.update({ scenario: 'scenarios/a.yaml', variant: 'vA' });
+    await settle();
+
+    const startB = runB.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    expect(startB.getAttribute('aria-disabled')).toBe('false');
+    startB.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'B.yaml' });
+
+    // Adjacent path: switching pageIntent to B.yaml re-attaches cleanly and propagates B's fields.
+    pageIntent.setFile('B.yaml');
+    pageIntent.update({ record_can: true });
+    await settle();
+    startB.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    expect(front.spies.start).toHaveBeenLastCalledWith({ record_can: true }, { file: 'B.yaml' });
+  });
+
+  it('CE-3: <vsil-run-controls> with .intent enforces single-flight Start and recovers after resolve or sync throw', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
+    const pendingStart = deferred<void>();
+    front.spies.start.mockReturnValueOnce(pendingStart.promise);
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const run = document.createElement('vsil-run-controls');
+    run.intent = { record_can: true };
+    session.append(run);
+    document.body.append(session);
+    await settle();
+
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+
+    // Two synchronous clicks while Start is in flight dispatch only ONE front.run.start.
+    startBtn.click();
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('busy');
+    startBtn.click();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+
+    // Resolving releases the in-flight lock so the next Start succeeds.
+    pendingStart.resolve(undefined);
+    await settle();
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+
+    // Adjacent path: synchronous throw from front.run.start releases the in-flight lock too.
+    front.spies.start.mockImplementationOnce(() => {
+      throw new Error('sync start failure');
+    });
+    startBtn.click();
+    await settle();
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(4);
+  });
+
+  it('CE-4: <vsil-run-controls> keeps scenarios-loading reason after synchronous reloadScenarios transition', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
+    const pendingScenarios = deferred<ScenarioList>();
+    front.spies.lowScenarios.mockReturnValueOnce(pendingScenarios.promise);
+
+    const session = document.createElement('vsil-session');
+    session.setAttribute('file', 'sim-a.yaml');
+    session.client = front;
+    const run = document.createElement('vsil-run-controls');
+    session.append(run);
+    document.body.append(session);
+    await settle();
+
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    // Draft starts with scenarios.status === 'idle'. Setting scenario triggers reloadScenarios() synchronously.
+    session.draft.update({ scenario: 'scenarios/a.yaml' });
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('scenarios-loading');
+
+    // Once scenarios resolve, Start becomes eligible and sends the selected scenario.
+    pendingScenarios.resolve({
+      file: 'sim-a.yaml',
+      directory: 'scenarios',
+      found: true,
+      scenarios: [{ name: 'a.yaml', path: 'scenarios/a.yaml', title: null }],
+      truncated: false,
+    });
+    await settle();
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/a.yaml' },
+      { file: 'sim-a.yaml' },
+    );
+  });
+
+  it('CE-5: injecting a shared external SpeedPreference into two <vsil-session> hosts never clobbers or leaks bindIdleCheck', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
+
+    const sharedSpeed = createSpeedPreference(front);
+    const sharedDraft = createLaunchDraft(front, {
+      mode: 'fixed',
+      file: 'sim-a.yaml',
+      loadScenarios: 'on-demand',
+      preferredSpeed: sharedSpeed.preferred,
+    });
+    const callerUnbind = sharedSpeed.bindIdleCheck(sharedDraft);
+
+    try {
+      const s1 = document.createElement('vsil-session');
+      s1.client = front;
+      s1.draft = sharedDraft;
+      s1.speedPreference = sharedSpeed;
+
+      const s2 = document.createElement('vsil-session');
+      s2.client = front;
+      s2.draft = sharedDraft;
+      s2.speedPreference = sharedSpeed;
+
+      document.body.append(s1, s2);
+      await settle();
+
+      // Detaching s1 must NEVER unbind the caller's idleCheck wiring used by s2.
+      s1.remove();
+      await settle();
+
+      sharedDraft.setConnect('ETH_EXT', 'eth0');
+      expect(sharedSpeed.get().realTimeLock?.reason?.code).toBe('outside-real-time');
+
+      // Detaching s2 leaves caller-owned wiring intact until caller unbinds and disposes.
+      s2.remove();
+      await settle();
+      expect(sharedSpeed.get().realTimeLock?.reason?.code).toBe('outside-real-time');
+    } finally {
+      callerUnbind();
+      sharedDraft.dispose();
+      sharedSpeed.dispose();
+    }
+
+    // Zero leaked Front subscriptions after caller disposes both external stores.
+    expect(front.subscriptions()).toBe(0);
+  });
+});

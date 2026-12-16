@@ -595,10 +595,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
 
   #syncIdleCheckBinding(): void {
     this.#unbindIdleCheck();
-    const activePref = this.#injectedSpeedPref ?? this.#ownedSpeedPref;
+    // Never overwrite or unbind caller-owned idleCheck wiring on an externally injected SpeedPreference.
+    if (this.#injectedSpeedPref !== null) return;
+    const ownedPref = this.#ownedSpeedPref;
     const activeDraft = this.#injectedDraft ?? this.#ownedDraft;
-    if (activePref && !activePref.get().disposed && activeDraft && !activeDraft.get().disposed) {
-      this.#idleCheckUnbind = activePref.bindIdleCheck(activeDraft);
+    if (ownedPref && !ownedPref.get().disposed && activeDraft && !activeDraft.get().disposed) {
+      this.#idleCheckUnbind = ownedPref.bindIdleCheck(activeDraft);
     }
   }
 

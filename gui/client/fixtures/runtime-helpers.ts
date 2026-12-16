@@ -468,8 +468,25 @@ export function createSmokeFront(smoke: SmokeState): Front {
     };
   };
 
+  const lowApp = makeCell({
+    app: 'vehicle-sil',
+    version: '0.0.0',
+    initial_file: 'simulation.yaml',
+    features: [],
+    limits: { speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 },
+  });
+  const lowLimits = makeCell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
   const front = {
     low: {
+      app: lowApp,
+      limits: lowLimits,
+      scenarios: async (file: string) => ({
+        file,
+        directory: 'scenarios',
+        found: true,
+        scenarios: [],
+        truncated: false,
+      }),
       session: { session: lowSession },
       variables: {
         state: variablesState,
@@ -552,6 +569,11 @@ export function createSmokeFront(smoke: SmokeState): Front {
     runtime,
     outside,
     synced: async () => status.get(),
+    configs: async () => ({
+      files: [{ path: 'simulation.yaml', simulation: true }],
+      truncated: false,
+    }),
+    stopCanMonitor: async () => undefined,
     timeline: async () => SAMPLE_TIMELINE,
     dashboard: async () => ({ file: null, sections: [], panels: [], errors: [] }),
     scenarios: async () => [],
