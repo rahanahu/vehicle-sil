@@ -3,7 +3,7 @@
 import { createFront, onUiTextChange, uiText, watch } from '../index';
 import type { CreateFrontOptions, Front, FrontStatus } from '../index';
 import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts';
-import { intentFor } from './page-intent';
+import { intentFileEpoch, intentFor } from './page-intent';
 import type { IntentStore } from './page-intent';
 import { Part, h, setData } from './part';
 import type { SessionHost, VsilPartElement } from './part';
@@ -25,6 +25,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #activeFront: Front | null = null;
   #statusStop: (() => void) | null = null;
   #statusGen = 0;
+  #frontGen = 0;
+  #clientGen = 0;
   #closeGen = 0;
   readonly #borrowers = new Set<VsilPartElement>();
 
@@ -53,8 +55,10 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   set client(value: Front | null) {
     const next = value ?? null;
     if (next === this.#injectedClient) return;
+    const clientGen = ++this.#clientGen;
     if (next !== null) {
       this.#closeGen++;
+      this.#frontGen++;
       this.#stopOwnedAutoConnect();
       this.#injectedClient = next;
       const oldOwned = this.#ownedFront;
@@ -64,7 +68,21 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       if (oldOwned !== null && oldOwned !== next) oldOwned.close();
     } else if (this.isConnected) {
       const created = this.#createOwnedFront(true);
+      if (this.#clientGen !== clientGen) {
+        created.close();
+        return;
+      }
+      if (!this.isConnected) {
+        this.#closeGen++;
+        this.#frontGen++;
+        this.#stopOwnedAutoConnect();
+        this.#injectedClient = null;
+        this.#switchActiveFront(null);
+        created.close();
+        return;
+      }
       this.#closeGen++;
+      this.#frontGen++;
       this.#stopOwnedAutoConnect();
       this.#injectedClient = null;
       this.#ownedFront = created;
@@ -72,6 +90,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       this.#switchActiveFront(created);
     } else {
       this.#closeGen++;
+      this.#frontGen++;
       this.#injectedClient = null;
       this.#switchActiveFront(null);
     }
@@ -155,6 +174,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     super.removeEventListener(type, listener, options);
   }
 
+  /** @internal Returns this session's `IntentStore` without lazily creating a `Front`. */
+  _peekIntent(): IntentStore | null {
+    const existing = this.#injectedClient ?? this.#ownedFront;
+    return existing !== null ? intentFor(existing) : null;
+  }
+
   /** @internal Registers a descendant `VsilPartElement` borrowing this session's `Front`. */
   _registerBorrower(part: VsilPartElement): () => void {
     this.#borrowers.add(part);
@@ -165,6 +190,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
 
   connectedCallback(): void {
     this.#closeGen++;
+    const gen = ++this.#frontGen;
     let target: Front;
     if (this.#injectedClient !== null) {
       target = this.#injectedClient;
@@ -172,21 +198,34 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       target = this.#ownedFront;
       if (!this.#ownedStarted) {
         this.#startOwnedFront(target);
+        if (
+          this.#frontGen !== gen ||
+          !this.isConnected ||
+          this.#injectedClient !== null ||
+          this.#ownedFront !== target
+        ) {
+          return;
+        }
       }
     } else {
       target = this.#createOwnedFront(true);
+      if (this.#frontGen !== gen || !this.isConnected || this.#injectedClient !== null) {
+        target.close();
+        return;
+      }
       this.#ownedFront = target;
       this.#ownedStarted = true;
     }
     const changed = target !== this.#activeFront;
     this.#activeFront = target;
     this.#bindStatus(target);
-    if (changed) {
+    if (changed && this.#frontGen === gen && this.isConnected && this.#activeFront === target) {
       this.#invalidateBorrowers();
     }
   }
 
   disconnectedCallback(): void {
+    this.#frontGen++;
     this.#stopStatus();
     this.#invalidateBorrowers();
     if (this.#ownedFront !== null) {
@@ -211,6 +250,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (!this.isConnected) {
       if (this.#ownedFront === null) return;
       this.#closeGen++;
+      this.#frontGen++;
       this.#stopOwnedAutoConnect();
       const oldOwned = this.#ownedFront;
       this.#ownedFront = null;
@@ -221,7 +261,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     }
     // Validate and construct the replacement before mutating `#ownedFront` so an invalid attribute
     // never orphans the previous owned Front or wedges subsequent valid attribute updates.
+    const gen = ++this.#frontGen;
     const nextOwned = this.#createOwnedFront(true);
+    if (this.#frontGen !== gen || !this.isConnected || this.#injectedClient !== null) {
+      nextOwned.close();
+      return;
+    }
     this.#closeGen++;
     this.#stopOwnedAutoConnect();
     const oldOwned = this.#ownedFront;
@@ -277,7 +322,15 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     let appLoading = false;
     let stopped = false;
     const ensureAppLoaded = () => {
-      if (stopped || appLoading || low.app?.get() !== null) return;
+      if (
+        stopped ||
+        appLoading ||
+        !this.isConnected ||
+        this.#ownedFront !== front ||
+        low.app?.get() !== null
+      ) {
+        return;
+      }
       if (typeof low.loadApp !== 'function') return;
       appLoading = true;
       void low.loadApp().then(
@@ -339,14 +392,174 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
 
   #switchActiveFront(next: Front | null): void {
     if (next === this.#activeFront) return;
+    const gen = this.#frontGen;
     this.#stopStatus();
     this.#activeFront = next;
     // Synchronously invalidate all borrowing children before exposing the new Front or closing the old one.
     this.#invalidateBorrowers();
-    if (this.isConnected && next !== null) {
+    if (this.#frontGen === gen && this.isConnected && next !== null && this.#activeFront === next) {
       this.#bindStatus(next);
     }
   }
+}
+
+interface ConfigPickerHandle {
+  readonly applyOptions: (paths: readonly string[]) => void;
+  readonly syncDisplay: () => void;
+}
+
+interface FrontConfigListState {
+  readonly client: Front;
+  readonly pickers: Set<ConfigPickerHandle>;
+  requestSeq: number;
+  appliedSeq: number;
+  loaded: boolean;
+  availablePaths: readonly string[];
+  lastValidFile: string | null;
+}
+
+/**
+ * Single authoritative owner of simulation config lists and unlisted-file reconciliation per `IntentStore`.
+ * Individual `<vsil-config-select>` instances render from this owner and never write back to `IntentStore`
+ * inside display-sync subscribers, preventing mutual oscillation when multiple pickers share a session.
+ */
+class ConfigListOwner {
+  readonly #store: IntentStore;
+  readonly #fronts = new Map<Front, FrontConfigListState>();
+  #activeFront: FrontConfigListState | null = null;
+  #unsub: (() => void) | null = null;
+
+  constructor(store: IntentStore) {
+    this.#store = store;
+    this.#unsub = store.subscribe(() => this.#reconcileIntent());
+  }
+
+  register(client: Front, picker: ConfigPickerHandle): FrontConfigListState {
+    let state = this.#fronts.get(client);
+    if (!state) {
+      state = {
+        client,
+        pickers: new Set(),
+        requestSeq: 0,
+        appliedSeq: 0,
+        loaded: false,
+        availablePaths: [],
+        lastValidFile: null,
+      };
+      this.#fronts.set(client, state);
+    }
+    state.pickers.add(picker);
+    return state;
+  }
+
+  unregister(client: Front, picker: ConfigPickerHandle): void {
+    const state = this.#fronts.get(client);
+    if (!state) return;
+    state.pickers.delete(picker);
+    let activeChanged = false;
+    if (state.pickers.size === 0) {
+      this.#fronts.delete(client);
+      if (this.#activeFront === state) {
+        this.#activeFront = null;
+        for (const candidate of this.#fronts.values()) {
+          if (candidate.loaded) {
+            this.#activeFront = candidate;
+            activeChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    if (this.#fronts.size === 0) {
+      this.#unsub?.();
+      this.#unsub = null;
+      configOwnersByStore.delete(this.#store);
+      return;
+    }
+    if (activeChanged) {
+      this.#reconcileIntent();
+    }
+  }
+
+  applyResponse(
+    state: FrontConfigListState,
+    seq: number,
+    availablePaths: readonly string[],
+    explicitAttr: string | null,
+  ): void {
+    if (this.#fronts.get(state.client) !== state) return;
+    if (seq < state.appliedSeq) return;
+    state.appliedSeq = seq;
+    state.loaded = true;
+    state.availablePaths = availablePaths;
+    this.#activeFront = state;
+
+    for (const picker of [...state.pickers]) {
+      picker.applyOptions(availablePaths);
+    }
+
+    if (availablePaths.length === 0) {
+      state.lastValidFile = null;
+      if (this.#store.getFile() !== null) {
+        this.#store.setFile(null);
+      }
+      for (const picker of [...state.pickers]) {
+        picker.syncDisplay();
+      }
+      return;
+    }
+
+    const intentFile = this.#store.getFile();
+    const statusFile = state.client.status.get().file;
+    const chosen =
+      (explicitAttr !== null && availablePaths.includes(explicitAttr) ? explicitAttr : null) ??
+      (intentFile !== null && availablePaths.includes(intentFile) ? intentFile : null) ??
+      (statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null) ??
+      availablePaths[0]!;
+    state.lastValidFile = chosen;
+    if (this.#store.getFile() !== chosen) {
+      this.#store.setFile(chosen);
+    }
+    for (const picker of [...state.pickers]) {
+      picker.syncDisplay();
+    }
+  }
+
+  #reconcileIntent(): void {
+    const state = this.#activeFront;
+    if (!state || !state.loaded) return;
+    const currentFile = this.#store.getFile();
+    if (currentFile === null) return;
+    if (state.availablePaths.length === 0) {
+      state.lastValidFile = null;
+      this.#store.setFile(null);
+      return;
+    }
+    if (state.availablePaths.includes(currentFile)) {
+      state.lastValidFile = currentFile;
+      return;
+    }
+    const statusFile = state.client.status.get().file;
+    const reconciled =
+      (state.lastValidFile !== null && state.availablePaths.includes(state.lastValidFile)
+        ? state.lastValidFile
+        : null) ??
+      (statusFile !== null && state.availablePaths.includes(statusFile) ? statusFile : null) ??
+      state.availablePaths[0]!;
+    state.lastValidFile = reconciled;
+    this.#store.setFile(reconciled);
+  }
+}
+
+const configOwnersByStore = new WeakMap<IntentStore, ConfigListOwner>();
+
+function configOwnerFor(store: IntentStore): ConfigListOwner {
+  let owner = configOwnersByStore.get(store);
+  if (!owner) {
+    owner = new ConfigListOwner(store);
+    configOwnersByStore.set(store, owner);
+  }
+  return owner;
 }
 
 /**
@@ -361,8 +574,24 @@ export class VsilConfigSelectElement extends Part {
   #syncingValue = false;
   #authoredValue: string | null = null;
   #pendingValueUpdate: string | null | undefined = undefined;
+  #pendingTargetStore: IntentStore | null = null;
+  #pendingTargetEpoch = 0;
+  #connectStore: IntentStore | null = null;
+  #connectEpoch = 0;
   readonly #seededIntents = new WeakSet<IntentStore>();
   #applyValueAttr: ((file: string | null) => boolean) | null = null;
+
+  #recordPendingValue(next: string | null): void {
+    this.#pendingValueUpdate = next;
+    if (this.isConnected) {
+      const store = this.peekIntentStore();
+      this.#pendingTargetStore = store;
+      this.#pendingTargetEpoch = store !== null ? intentFileEpoch(store) : 0;
+    } else {
+      this.#pendingTargetStore = null;
+      this.#pendingTargetEpoch = 0;
+    }
+  }
 
   get value(): string {
     return this.getAttribute('value') ?? '';
@@ -370,19 +599,33 @@ export class VsilConfigSelectElement extends Part {
   set value(file: string | null) {
     const next = file || null;
     this.#authoredValue = next;
-    const prevAttr = this.getAttribute('value');
-    this.reflectNonEmpty('value', file);
+    this.#syncingValue = true;
+    try {
+      this.reflectNonEmpty('value', file);
+    } finally {
+      this.#syncingValue = false;
+    }
     if (!this.isConnected) {
-      this.#pendingValueUpdate = next;
-    } else if (prevAttr === this.getAttribute('value')) {
+      this.#recordPendingValue(next);
+    } else {
       const applied = this.#applyValueAttr?.(next) ?? false;
-      if (!applied) this.#pendingValueUpdate = next;
+      if (!applied) this.#recordPendingValue(next);
     }
   }
 
   constructor() {
     super();
     this.upgrade('value');
+  }
+
+  protected override onScheduleBind(): void {
+    const store = this.peekIntentStore();
+    this.#connectStore = store;
+    this.#connectEpoch = store !== null ? intentFileEpoch(store) : 0;
+    if (this.#pendingValueUpdate !== undefined && this.#pendingTargetStore !== store) {
+      this.#pendingTargetStore = store;
+      this.#pendingTargetEpoch = this.#connectEpoch;
+    }
   }
 
   override addEventListener<K extends keyof VsilConfigSelectEventMap>(
@@ -432,10 +675,20 @@ export class VsilConfigSelectElement extends Part {
   }
 
   override removeAttribute(qualifiedName: string): void {
-    if (!this.#syncingValue && qualifiedName.toLowerCase() === 'value') {
+    const isValueAttr = !this.#syncingValue && qualifiedName.toLowerCase() === 'value';
+    if (isValueAttr) {
       this.#authoredValue = null;
     }
+    const hadAttr = this.hasAttribute(qualifiedName);
     super.removeAttribute(qualifiedName);
+    if (isValueAttr && !hadAttr) {
+      if (!this.isConnected) {
+        this.#recordPendingValue(null);
+      } else {
+        const applied = this.#applyValueAttr?.(null) ?? false;
+        if (!applied) this.#recordPendingValue(null);
+      }
+    }
   }
 
   override attributeChangedCallback(
@@ -448,11 +701,11 @@ export class VsilConfigSelectElement extends Part {
       this.#authoredValue = after || null;
       if (before === after) return;
       if (!this.isConnected) {
-        this.#pendingValueUpdate = this.#authoredValue;
+        this.#recordPendingValue(this.#authoredValue);
         return;
       }
       const applied = this.#applyValueAttr?.(this.#authoredValue) ?? false;
-      if (!applied) this.#pendingValueUpdate = this.#authoredValue;
+      if (!applied) this.#recordPendingValue(this.#authoredValue);
       return;
     }
     super.attributeChangedCallback(name, before, after);
@@ -460,21 +713,47 @@ export class VsilConfigSelectElement extends Part {
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
     const intentStore = this.intentStore();
-    let pendingValue = this.#pendingValueUpdate;
+    const rawPending = this.#pendingValueUpdate;
+    const pendingStore = this.#pendingTargetStore;
+    const pendingSnapEpoch = this.#pendingTargetEpoch;
     this.#pendingValueUpdate = undefined;
+    this.#pendingTargetStore = null;
+    this.#pendingTargetEpoch = 0;
+
+    const currentEpochNow = intentFileEpoch(intentStore);
+    const pendingSuperseded =
+      rawPending !== undefined &&
+      pendingStore === intentStore &&
+      pendingSnapEpoch !== currentEpochNow;
+    let pendingValue = pendingSuperseded ? undefined : rawPending;
+    let pendingEpoch =
+      pendingValue !== undefined
+        ? pendingStore === intentStore
+          ? pendingSnapEpoch
+          : currentEpochNow
+        : currentEpochNow;
+    const bindEpoch = this.#connectStore === intentStore ? this.#connectEpoch : currentEpochNow;
+
+    if (pendingValue === null) {
+      pendingEpoch = intentFileEpoch(intentStore) + 1;
+      intentStore.setFile(null);
+      if (!alive()) return;
+    }
+
     const select = h('select', { disabled: '' }, new Option(uiText('no-configs'), ''));
     root.append(select);
     setData(this, 'configs', 'none');
 
-    let requestSeq = 0;
     let controller: AbortController | null = null;
     let loaded = false;
     let loading = false;
-    let availablePaths: string[] = [];
+    let localSeq = 0;
+    let availablePaths: readonly string[] = [];
 
     const abort = () => {
-      controller?.abort();
+      const prev = controller;
       controller = null;
+      prev?.abort();
     };
 
     const syncValueAttr = (file: string | null) => {
@@ -486,12 +765,12 @@ export class VsilConfigSelectElement extends Part {
       }
     };
 
+    // Display-only projection: never writes back to `intentStore` so multiple pickers cannot oscillate.
     const syncDisplay = () => {
       if (!alive() || !loaded) return;
       if (availablePaths.length === 0) {
         if (select.value !== '') select.value = '';
         if (this.hasAttribute('value')) syncValueAttr(null);
-        if (intentStore.getFile() !== null) intentStore.setFile(null);
         return;
       }
       const currentFile = intentStore.getFile();
@@ -502,15 +781,12 @@ export class VsilConfigSelectElement extends Part {
           if (this.getAttribute('value') !== currentFile) syncValueAttr(currentFile);
           return;
         }
-        // Reconcile unlisted intentStore files back to the valid displayed/fallback choice so display,
-        // value attribute, intentStore.getFile(), and POST api/run never diverge.
-        const reconciled =
+        const displayed =
           (select.value && availablePaths.includes(select.value) ? select.value : null) ??
           (statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null) ??
           availablePaths[0]!;
-        if (select.value !== reconciled) select.value = reconciled;
-        if (this.getAttribute('value') !== reconciled) syncValueAttr(reconciled);
-        intentStore.setFile(reconciled);
+        if (select.value !== displayed) select.value = displayed;
+        if (this.getAttribute('value') !== displayed) syncValueAttr(displayed);
         return;
       }
       const fallback =
@@ -524,56 +800,57 @@ export class VsilConfigSelectElement extends Part {
       }
     };
 
+    const applyOptions = (paths: readonly string[]) => {
+      if (!alive()) return;
+      loaded = true;
+      availablePaths = paths;
+      if (availablePaths.length === 0) {
+        pendingValue = undefined;
+        select.replaceChildren(new Option(uiText('no-configs'), ''));
+        select.disabled = true;
+        syncValueAttr(null);
+        setData(this, 'configs', 'none');
+        return;
+      }
+      select.replaceChildren(...availablePaths.map((path) => new Option(path, path)));
+      select.disabled = false;
+      setData(this, 'configs', 'available');
+    };
+
+    const owner = configOwnerFor(intentStore);
+    const handle: ConfigPickerHandle = { applyOptions, syncDisplay };
+    const frontState = owner.register(client, handle);
+
     const loadConfigs = () => {
       abort();
       const nextController = new AbortController();
       controller = nextController;
-      const seq = ++requestSeq;
+      const myLocalSeq = ++localSeq;
+      const sharedSeq = ++frontState.requestSeq;
       loading = true;
       client.configs({ signal: nextController.signal }).then(
         (list) => {
-          if (!alive() || seq !== requestSeq || nextController.signal.aborted) return;
+          if (!alive() || myLocalSeq !== localSeq || nextController.signal.aborted) return;
           loading = false;
-          loaded = true;
-          const simFiles = list.files.filter((entry) => entry.simulation);
-          availablePaths = simFiles.map((entry) => entry.path);
-          if (availablePaths.length === 0) {
-            pendingValue = undefined;
-            select.replaceChildren(new Option(uiText('no-configs'), ''));
-            select.disabled = true;
-            syncValueAttr(null);
-            setData(this, 'configs', 'none');
-            intentStore.setFile(null);
-            return;
-          }
-          select.replaceChildren(...availablePaths.map((path) => new Option(path, path)));
-          select.disabled = false;
-          setData(this, 'configs', 'available');
-
+          const simPaths = list.files
+            .filter((entry) => entry.simulation)
+            .map((entry) => entry.path);
           const isFirstBindForStore = !this.#seededIntents.has(intentStore);
           this.#seededIntents.add(intentStore);
+          const currentEpoch = intentFileEpoch(intentStore);
           const explicitAttr =
             pendingValue !== undefined
-              ? pendingValue
-              : isFirstBindForStore
+              ? pendingEpoch === currentEpoch
+                ? pendingValue
+                : null
+              : !pendingSuperseded && isFirstBindForStore && bindEpoch === currentEpoch
                 ? this.#authoredValue
                 : null;
           pendingValue = undefined;
-          const intentFile = intentStore.getFile();
-          const statusFile = client.status.get().file;
-          const chosen =
-            (explicitAttr !== null && availablePaths.includes(explicitAttr)
-              ? explicitAttr
-              : null) ??
-            (intentFile !== null && availablePaths.includes(intentFile) ? intentFile : null) ??
-            (statusFile !== null && availablePaths.includes(statusFile) ? statusFile : null) ??
-            availablePaths[0]!;
-          select.value = chosen;
-          syncValueAttr(chosen);
-          intentStore.setFile(chosen);
+          owner.applyResponse(frontState, sharedSeq, simPaths, explicitAttr);
         },
         () => {
-          if (!alive() || seq !== requestSeq || nextController.signal.aborted) return;
+          if (!alive() || myLocalSeq !== localSeq || nextController.signal.aborted) return;
           loading = false;
         },
       );
@@ -610,7 +887,9 @@ export class VsilConfigSelectElement extends Part {
         }
       } else {
         pendingValue = nextFile;
+        pendingEpoch = intentFileEpoch(intentStore) + 1;
         intentStore.setFile(nextFile);
+        if (!alive()) return true;
       }
       return true;
     };
@@ -639,8 +918,9 @@ export class VsilConfigSelectElement extends Part {
     );
 
     this.own(() => {
-      requestSeq++;
+      localSeq++;
       abort();
+      owner.unregister(client, handle);
       this.#applyValueAttr = null;
       syncValueAttr(this.#authoredValue);
       setData(this, 'configs', null);

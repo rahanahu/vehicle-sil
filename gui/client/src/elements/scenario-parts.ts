@@ -1,6 +1,8 @@
 // The parts of the scenario: choose the one of the next run, choose its variant and case, show the result and timeline.
 import { caseOptionsFor, onUiTextChange, uiText, watch } from '../index';
 import type { Front, ScenarioParamValue } from '../index';
+import { invalidateIntentForEffectiveFileChange, registerFileInvalidator } from './page-intent';
+import type { IntentPatch } from './page-intent';
 import { Part, h, setData } from './part';
 
 function formatParamValue(value: ScenarioParamValue): string {
@@ -30,48 +32,78 @@ export class VsilScenarioSelectElement extends Part {
     select.addEventListener('change', () =>
       intentStore.update({ scenario: select.value, case: '' }),
     );
-    let file: string | null | undefined;
+    let lastFile: string | null | undefined;
+    let fetchedFile: string | null | undefined;
     let lastScenario = intentStore.get().scenario ?? '';
     let requestSeq = 0;
+    const effectiveFile = () =>
+      (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
     const resetDom = () => {
       select.replaceChildren(new Option(uiText('no-scenario'), ''));
       select.value = '';
     };
-    const refresh = () => {
-      if (!alive()) return;
-      const nextFile =
-        (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
-      if (nextFile === file) {
-        const wanted = intentStore.get().scenario ?? '';
-        lastScenario = wanted;
-        select.value = wanted;
-        return;
-      }
-      const prevFile = file;
+    const invalidateForFileChange = (
+      nextFile: string | null,
+      prevFile: string | null | undefined,
+      apply: (patch: IntentPatch) => void,
+    ) => {
       const prevScenario = lastScenario;
-      file = nextFile;
-      const asked = file;
-      const seq = ++requestSeq;
+      lastFile = nextFile;
+      fetchedFile = undefined;
+      requestSeq++;
       const switchedFromFile = prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
       resetDom();
       const currentScenario = intentStore.get().scenario ?? '';
       if (switchedFromFile && currentScenario !== '' && currentScenario === prevScenario) {
         lastScenario = '';
-        intentStore.update({ scenario: '', case: '' });
-        if (!alive() || file !== asked || seq !== requestSeq) return;
+        apply({ scenario: '', case: '' });
+      } else if (nextFile === null && (intentStore.get().scenario || intentStore.get().case)) {
+        lastScenario = '';
+        apply({ scenario: '', case: '' });
       } else {
         lastScenario = currentScenario;
       }
+    };
+    this.own(
+      registerFileInvalidator(intentStore, (silentUpdate) => {
+        if (!alive()) return;
+        const nextFile = effectiveFile();
+        if (nextFile === lastFile) return;
+        invalidateForFileChange(nextFile, lastFile, silentUpdate);
+      }),
+    );
+    const refresh = () => {
+      if (!alive()) return;
+      const nextFile = effectiveFile();
+      if (nextFile !== lastFile) {
+        if (lastFile !== undefined) {
+          invalidateIntentForEffectiveFileChange(intentStore);
+        } else {
+          invalidateForFileChange(nextFile, lastFile, (patch) => intentStore.update(patch));
+        }
+        if (!alive() || effectiveFile() !== nextFile) return;
+      }
+      if (nextFile === fetchedFile) {
+        const wanted = intentStore.get().scenario ?? '';
+        lastScenario = wanted;
+        select.value = wanted;
+        return;
+      }
+      fetchedFile = nextFile;
+      const asked = nextFile;
+      const seq = ++requestSeq;
       if (asked === null) {
+        resetDom();
         if (intentStore.get().scenario || intentStore.get().case) {
           lastScenario = '';
           intentStore.update({ scenario: '', case: '' });
         }
         return;
       }
+      lastScenario = intentStore.get().scenario ?? '';
       client.scenarios({ file: asked }).then(
         (scenarios) => {
-          if (!alive() || file !== asked || seq !== requestSeq) return;
+          if (!alive() || lastFile !== asked || seq !== requestSeq) return;
           select.replaceChildren(new Option(uiText('no-scenario'), ''));
           for (const scenario of scenarios) select.add(new Option(scenario.name, scenario.path));
           const wanted = intentStore.get().scenario ?? '';
@@ -84,15 +116,15 @@ export class VsilScenarioSelectElement extends Part {
           }
         },
         () => {
-          if (!alive() || file !== asked || seq !== requestSeq) return;
+          if (!alive() || lastFile !== asked || seq !== requestSeq) return;
           resetDom();
           if (intentStore.get().scenario || intentStore.get().case) {
             lastScenario = '';
             intentStore.update({ scenario: '', case: '' });
-            if (!alive() || file !== asked || seq !== requestSeq) return;
+            if (!alive() || lastFile !== asked || seq !== requestSeq) return;
           }
-          // Reset `file` after clearing so a subsequent status transition can retry without looping immediately.
-          file = undefined;
+          // Reset `fetchedFile` after clearing so a subsequent status transition can retry without looping immediately.
+          fetchedFile = undefined;
         },
       );
     };
@@ -131,12 +163,16 @@ export class VsilVariantSelectElement extends Part {
     select.addEventListener('change', () => intentStore.update({ variant: select.value }));
 
     let lastFile: string | null | undefined;
+    let fetchedFile: string | null | undefined;
     let lastVariant = intentStore.get().variant ?? '';
     let loaded = false;
     let controller: AbortController | null = null;
+    const effectiveFile = () =>
+      (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
     const abort = () => {
-      controller?.abort();
+      const prev = controller;
       controller = null;
+      prev?.abort();
     };
     const resetDom = () => {
       loaded = false;
@@ -149,11 +185,52 @@ export class VsilVariantSelectElement extends Part {
       lastVariant = '';
       if (intentStore.get().variant) intentStore.update({ variant: '' });
     };
+    const invalidateForFileChange = (
+      nextFile: string | null,
+      prevFile: string | null | undefined,
+      apply: (patch: IntentPatch) => void,
+    ) => {
+      const prevVariant = lastVariant;
+      lastFile = nextFile;
+      fetchedFile = undefined;
+      resetDom();
+      if (!nextFile) {
+        lastVariant = '';
+        if (intentStore.get().variant) apply({ variant: '' });
+      } else {
+        const switchedFromFile =
+          prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
+        const currentVariant = intentStore.get().variant ?? '';
+        if (switchedFromFile && currentVariant !== '' && currentVariant === prevVariant) {
+          lastVariant = '';
+          apply({ variant: '' });
+        } else {
+          lastVariant = currentVariant;
+        }
+      }
+      // Abort last so synchronous abort listeners reentering `setFile()`/`reset()` are never clobbered.
+      abort();
+    };
+    this.own(
+      registerFileInvalidator(intentStore, (silentUpdate) => {
+        if (!alive()) return;
+        const nextFile = effectiveFile();
+        if (nextFile === lastFile) return;
+        invalidateForFileChange(nextFile, lastFile, silentUpdate);
+      }),
+    );
     const refresh = () => {
       if (!alive()) return;
-      const file =
-        (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
-      if (file === lastFile) {
+      const file = effectiveFile();
+      if (file !== lastFile) {
+        if (lastFile !== undefined) {
+          invalidateIntentForEffectiveFileChange(intentStore);
+        } else {
+          invalidateForFileChange(file, lastFile, (patch) => intentStore.update(patch));
+        }
+        if (!alive() || lastFile !== file) return;
+      }
+      if (file === fetchedFile) {
         const wanted = intentStore.get().variant ?? '';
         const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
         if (valid) {
@@ -168,24 +245,14 @@ export class VsilVariantSelectElement extends Part {
         }
         return;
       }
-      const prevFile = lastFile;
-      const prevVariant = lastVariant;
-      lastFile = file;
+      fetchedFile = file;
       abort();
       if (!file) {
         clear();
         return;
       }
       resetDom();
-      const switchedFromFile = prevFile !== undefined && prevFile !== null && file !== prevFile;
-      const currentVariant = intentStore.get().variant ?? '';
-      if (switchedFromFile && currentVariant !== '' && currentVariant === prevVariant) {
-        lastVariant = '';
-        intentStore.update({ variant: '' });
-        if (!alive() || lastFile !== file) return;
-      } else {
-        lastVariant = currentVariant;
-      }
+      lastVariant = intentStore.get().variant ?? '';
       const nextController = new AbortController();
       controller = nextController;
       client.check({}, { file, signal: nextController.signal }).then(
@@ -213,7 +280,7 @@ export class VsilVariantSelectElement extends Part {
           if (!alive() || lastFile !== file || nextController.signal.aborted) return;
           clear();
           if (!alive() || lastFile !== file || nextController.signal.aborted) return;
-          lastFile = undefined;
+          fetchedFile = undefined;
         },
       );
     };
@@ -263,9 +330,12 @@ export class VsilCaseSelectElement extends Part {
     let lastCase = intentStore.get().case ?? '';
     let loaded = false;
     let controller: AbortController | null = null;
+    const effectiveFile = () =>
+      (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
     const abort = () => {
-      controller?.abort();
+      const prev = controller;
       controller = null;
+      prev?.abort();
     };
     const resetDom = () => {
       loaded = false;
@@ -278,10 +348,51 @@ export class VsilCaseSelectElement extends Part {
       lastCase = '';
       if (intentStore.get().case) intentStore.update({ case: '' });
     };
+    const invalidateForFileChange = (
+      nextFile: string | null,
+      prevFile: string | null | undefined,
+      apply: (patch: IntentPatch) => void,
+    ) => {
+      const prevCase = lastCase;
+      lastFile = nextFile;
+      key = null;
+      resetDom();
+      if (!nextFile) {
+        lastCase = '';
+        if (intentStore.get().case) apply({ case: '' });
+      } else {
+        const switchedFromFile =
+          prevFile !== undefined && prevFile !== null && nextFile !== prevFile;
+        const currentCase = intentStore.get().case ?? '';
+        if (switchedFromFile && currentCase !== '' && currentCase === prevCase) {
+          lastCase = '';
+          apply({ case: '' });
+        } else {
+          lastCase = currentCase;
+        }
+      }
+      // Abort last so synchronous abort listeners reentering `setFile()`/`reset()` are never clobbered.
+      abort();
+    };
+    this.own(
+      registerFileInvalidator(intentStore, (silentUpdate) => {
+        if (!alive()) return;
+        const nextFile = effectiveFile();
+        if (nextFile === lastFile) return;
+        invalidateForFileChange(nextFile, lastFile, silentUpdate);
+      }),
+    );
     const refresh = () => {
       if (!alive()) return;
-      const file =
-        (this.getAttribute('file') || null) ?? intentStore.getFile() ?? client.status.get().file;
+      const file = effectiveFile();
+      if (file !== lastFile) {
+        if (lastFile !== undefined) {
+          invalidateIntentForEffectiveFileChange(intentStore);
+        } else {
+          invalidateForFileChange(file, lastFile, (patch) => intentStore.update(patch));
+        }
+        if (!alive() || lastFile !== file) return;
+      }
       const intent = intentStore.get();
       const scenario = intent.scenario ?? '';
       const variant = intent.variant ?? '';
@@ -301,9 +412,6 @@ export class VsilCaseSelectElement extends Part {
         }
         return;
       }
-      const prevFile = lastFile;
-      const prevCase = lastCase;
-      lastFile = file;
       key = nextKey;
       abort();
       if (!file || !scenario) {
@@ -311,15 +419,7 @@ export class VsilCaseSelectElement extends Part {
         return;
       }
       resetDom();
-      const switchedFromFile = prevFile !== undefined && prevFile !== null && file !== prevFile;
-      const currentCase = intent.case ?? '';
-      if (switchedFromFile && currentCase !== '' && currentCase === prevCase) {
-        lastCase = '';
-        intentStore.update({ case: '' });
-        if (!alive() || key !== nextKey) return;
-      } else {
-        lastCase = currentCase;
-      }
+      lastCase = intent.case ?? '';
       const nextController = new AbortController();
       controller = nextController;
       const checkIntent = variant ? { scenario, variant } : { scenario };
@@ -475,8 +575,9 @@ export class VsilTimelineElement extends Part {
     let waitingForDefine = false;
 
     const abort = () => {
-      controller?.abort();
+      const prev = controller;
       controller = null;
+      prev?.abort();
     };
 
     const markTimelineState = () => {

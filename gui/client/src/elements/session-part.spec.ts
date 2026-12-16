@@ -1,4 +1,8 @@
 import { settle } from '../testing/elements-harness';
+import { FakeHttp } from '../testing/fake-http';
+import { FakeWebSockets } from '../testing/fake-web-socket';
+import { helloMsg } from '../testing/front-harness';
+import { buildProtocolExample } from '../testing/protocol-fixtures';
 import { ActionError } from '../index';
 import type { ConfigList, CreateFrontOptions, FrontStatus } from '../index';
 import { fakeFront } from './fake-front';
@@ -416,6 +420,242 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
     session2.remove();
     await settle();
     expect(owned3.close).toHaveBeenCalledTimes(1);
+  });
+
+  for (const inside of [false, true]) {
+    it(
+      'tracks the active client after replacement ' +
+        (inside ? 'inside' : 'after') +
+        ' the first connecting notification without owning the replacement or keeping the old status subscription',
+      async () => {
+        const real = await vi.importActual<typeof import('../index')>('../index');
+        created.factory = (opts) => real.createFront(opts) as unknown as FakeFront;
+        const appResp = (buildProtocolExample('app') as { response: Record<string, unknown> })
+          .response;
+
+        let wsOpened = 0;
+        let wsClosed = 0;
+        vi.stubGlobal(
+          'WebSocket',
+          class {
+            constructor() {
+              wsOpened++;
+            }
+            close() {
+              wsClosed++;
+            }
+          },
+        );
+        vi.stubGlobal('fetch', async () => Response.json(appResp));
+
+        const cleanups: (() => void)[] = [];
+        try {
+          const s = document.createElement('vsil-session');
+          s.url = 'http://test.invalid/';
+          s.token = 'tok';
+          const replacement = fakeFront();
+          replacement.cells.status.patch({ file: 'other.yaml' });
+          const events: (string | null)[] = [];
+          s.addEventListener('vsil-status', (e) => events.push(e.detail.file));
+          const owned = s.front;
+          cleanups.push(
+            owned.status.subscribe((status) => {
+              if (inside && status.link === 'connecting') s.client = replacement;
+            }),
+          );
+          document.body.append(s);
+          await settle();
+          if (!inside) s.client = replacement;
+
+          expect(s.front).toBe(replacement);
+          expect(wsOpened).toBe(inside ? 0 : 1);
+          expect(wsClosed).toBe(wsOpened);
+          expect(owned.low.connection.state.get()).toBe('closed');
+          replacement.cells.status.patch({ file: 'new.yaml' });
+          await settle();
+          expect(events.slice(-2)).toEqual(['other.yaml', 'new.yaml']);
+
+          // Disconnecting must release replacement's status watch without ever closing external replacement.
+          s.remove();
+          await settle();
+          expect(replacement.subscriptions()).toBe(0);
+          expect(replacement.close).not.toHaveBeenCalled();
+
+          // Adjacent path: reentrant remove() inside connecting notification releases status watch, closes owned Front, and fires 0 GET api/app.
+          if (inside) {
+            let appFetches = 0;
+            vi.stubGlobal('fetch', async () => {
+              appFetches++;
+              return Response.json(appResp);
+            });
+            const s2 = document.createElement('vsil-session');
+            s2.url = 'http://test.invalid/';
+            s2.token = 'tok';
+            const events2: (string | null)[] = [];
+            s2.addEventListener('vsil-status', (e) => events2.push(e.detail.file));
+            const owned2 = s2.front;
+            cleanups.push(
+              owned2.status.subscribe((status) => {
+                if (status.link === 'connecting') s2.remove();
+              }),
+            );
+            document.body.append(s2);
+            await settle();
+            expect(s2.isConnected).toBe(false);
+            expect(events2).toEqual([]);
+            expect(appFetches).toBe(0);
+            expect(wsClosed).toBe(wsOpened);
+            expect(owned2.low.connection.state.get()).toBe('closed');
+          }
+        } finally {
+          for (const fn of cleanups.splice(0)) fn();
+          vi.unstubAllGlobals();
+        }
+      },
+    );
+  }
+
+  it('preserves front3 status subscription on reentrant client swap inside borrower teardown, and detaches external client on reentrant remove inside client=null', async () => {
+    // 1. #switchActiveFront reentrancy: s.client = front2 -> <vsil-connect> teardown -> intentStore subscriber sets s.client = front3.
+    const front1 = fakeFront();
+    const front2 = fakeFront();
+    const front3 = fakeFront();
+    front3.cells.status.patch({ file: 'third.yaml' });
+
+    const session = document.createElement('vsil-session');
+    session.client = front1;
+    const bridge = document.createElement('vsil-connect');
+    bridge.network = 'ETH_EXT';
+    session.append(bridge);
+    const seen: (string | null)[] = [];
+    session.addEventListener('vsil-status', (e) => seen.push(e.detail.file));
+    document.body.append(session);
+    await settle();
+
+    session.intent.update({ connect: { ETH_EXT: 'eth0' } });
+    let swappedToFront3 = false;
+    const off = intentFor(front1).subscribe(() => {
+      if (!swappedToFront3 && intentFor(front1).get().connect === undefined) {
+        swappedToFront3 = true;
+        session.client = front3;
+      }
+    });
+    session.client = front2;
+    off();
+
+    expect(swappedToFront3).toBe(true);
+    expect(session.front).toBe(front3);
+    expect(front1.subscriptions()).toBe(0);
+    expect(front2.subscriptions()).toBe(0);
+    expect(front3.subscriptions()).toBe(1);
+    front3.cells.status.patch({ file: 'third-next.yaml' });
+    expect(seen.slice(-2)).toEqual(['third.yaml', 'third-next.yaml']);
+    session.remove();
+    await settle();
+    expect(front3.subscriptions()).toBe(0);
+
+    // 2. set client(null) reentrancy: remove() inside new owned Front's connecting still clears session.client without closing ext1.
+    const real = await vi.importActual<typeof import('../index')>('../index');
+    const appResp = (buildProtocolExample('app') as { response: Record<string, unknown> }).response;
+    let opened = 0;
+    let closed = 0;
+    let activeSessionForRemove: HTMLElement | null = null;
+    vi.stubGlobal(
+      'WebSocket',
+      class {
+        constructor() {
+          opened++;
+          if (activeSessionForRemove) {
+            const target = activeSessionForRemove;
+            activeSessionForRemove = null;
+            target.remove();
+          }
+        }
+        close() {
+          closed++;
+        }
+      },
+    );
+    vi.stubGlobal('fetch', async () => Response.json(appResp));
+    created.factory = (opts) => real.createFront(opts) as unknown as FakeFront;
+
+    try {
+      const ext1 = fakeFront();
+      const s = document.createElement('vsil-session');
+      s.url = 'http://test.invalid/';
+      s.token = 'tok';
+      s.client = ext1;
+      document.body.append(s);
+      await settle();
+
+      activeSessionForRemove = s;
+      s.client = null;
+      await settle();
+
+      expect(s.isConnected).toBe(false);
+      expect(s.client).toBeNull();
+      expect(ext1.close).not.toHaveBeenCalled();
+      expect(ext1.subscriptions()).toBe(0);
+      expect(opened).toBe(1);
+      expect(closed).toBe(1);
+
+      // Next valid operation: re-appending creates a fresh owned Front instead of resurrecting ext1.
+      document.body.append(s);
+      await settle();
+      expect(s.client).toBeNull();
+      expect(s.front).not.toBe(ext1);
+      expect(opened).toBe(2);
+      s.remove();
+      await settle();
+      expect(closed).toBe(2);
+
+      // 3. set client(null) ABA reentrancy: connecting assigns ext2 -> ext1 while staying connected -> ext1 stays active.
+      const extA = fakeFront();
+      extA.cells.status.patch({ file: 'extA.yaml' });
+      const extB = fakeFront();
+      let abaSession: (HTMLElement & { client: FakeFront | null }) | null = null;
+      vi.stubGlobal(
+        'WebSocket',
+        class {
+          constructor() {
+            opened++;
+            if (abaSession) {
+              const target = abaSession;
+              abaSession = null;
+              target.client = extB;
+              target.client = extA;
+            }
+          }
+          close() {
+            closed++;
+          }
+        },
+      );
+      const sAba = document.createElement('vsil-session');
+      sAba.url = 'http://test.invalid/';
+      sAba.token = 'tok';
+      sAba.client = extA;
+      const abaEvents: (string | null)[] = [];
+      sAba.addEventListener('vsil-status', (e) => abaEvents.push(e.detail.file));
+      document.body.append(sAba);
+      await settle();
+
+      abaSession = sAba as HTMLElement & { client: FakeFront | null };
+      sAba.client = null;
+      await settle();
+
+      expect(sAba.client).toBe(extA);
+      expect(sAba.front).toBe(extA);
+      expect(extA.close).not.toHaveBeenCalled();
+      expect(extB.close).not.toHaveBeenCalled();
+      expect(closed).toBe(opened);
+      extA.cells.status.patch({ file: 'extA-next.yaml' });
+      expect(abaEvents.slice(-2)).toEqual(['extA.yaml', 'extA-next.yaml']);
+      sAba.remove();
+      await settle();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -1144,5 +1384,466 @@ describe('<vsil-config-select>', () => {
     expect(session.intent.getFile()).toBe('c.yaml');
     run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'c.yaml' });
+  });
+
+  it('prevents mutual writeback oscillation across two pickers (equal, disjoint, partial overlap, reverse arrival, speed updates, and removal)', async () => {
+    const real = await vi.importActual<typeof import('../index')>('../index');
+    const example = (name: string) =>
+      (buildProtocolExample(name) as { response: Record<string, unknown> }).response;
+    const only = (...files: string[]) => {
+      const list = example('configs');
+      return {
+        ...list,
+        files: (list['files'] as { path: string }[]).filter((item) => files.includes(item.path)),
+      };
+    };
+    const fileA = 'connect.yaml';
+    const fileB = 'simulation.yaml';
+
+    // 1. Equal & disjoint lists with real Front + FakeHttp + FakeWebSockets.
+    for (const secondFile of [fileA, fileB]) {
+      const http = new FakeHttp();
+      const sockets = new FakeWebSockets();
+      const front = real.createFront({
+        baseUrl: 'http://test.invalid/',
+        token: 'tok',
+        http: http.transport,
+        socket: sockets.factory,
+        batchMs: 0,
+      });
+      try {
+        const session = document.createElement('vsil-session');
+        session.client = front;
+        const first = document.createElement('vsil-config-select');
+        const run = document.createElement('vsil-run-controls');
+        session.append(first, run);
+        document.body.append(session);
+        await settle();
+        http.expectOne('api/app').flush({ ...example('app'), initial_file: fileA });
+        const ws = sockets.last();
+        ws.open();
+        ws.send({ ...helloMsg(), stream_seq: 1 });
+        ws.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+        await settle();
+        http.expectOne('api/configs').flush(only(fileA));
+        await settle();
+
+        const second = document.createElement('vsil-config-select');
+        const writes: string[] = [];
+        const store = session.intent;
+        const original = store.setFile;
+        const guard = vi.spyOn(store, 'setFile').mockImplementation((file) => {
+          if (file !== null) writes.push(file);
+          if (writes.length > 12) return;
+          original(file);
+        });
+        try {
+          session.append(second);
+          await settle();
+          http.expectOne('api/configs').flush(only(secondFile));
+          await settle();
+
+          expect(first.isConnected && second.isConnected).toBe(true);
+          expect(writes.length, JSON.stringify(writes)).toBeLessThanOrEqual(1);
+          const count = writes.length;
+          session.intent.update({ speed: 1 });
+          expect(writes.length).toBe(count);
+
+          // Display on both pickers and POST api/run agree on the authoritative file.
+          expect(first.querySelector('select')!.value).toBe(secondFile);
+          expect(second.querySelector('select')!.value).toBe(secondFile);
+          expect(session.intent.getFile()).toBe(secondFile);
+          run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+          const sent = http.expectOne('api/run').request.body as { file: string };
+          expect(sent.file).toBe(secondFile);
+        } finally {
+          second.remove();
+          guard.mockRestore();
+        }
+        session.remove();
+        await settle();
+      } finally {
+        front.close();
+      }
+    }
+
+    // 2. Reverse response order, partial overlap, and valid selection after removing one picker.
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'a.yaml' });
+    const req1 = deferred<ConfigList>();
+    const req2 = deferred<ConfigList>();
+    front.spies.configs.mockReturnValueOnce(req1.promise).mockReturnValueOnce(req2.promise);
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const p1 = document.createElement('vsil-config-select');
+    const p2 = document.createElement('vsil-config-select');
+    const run = document.createElement('vsil-run-controls');
+    session.append(p1, p2, run);
+    document.body.append(session);
+    await settle();
+
+    // Newer request (p2) arrives BEFORE older request (p1): late older [a.yaml] must NOT overwrite [b.yaml, c.yaml].
+    req2.resolve({
+      files: [
+        { path: 'b.yaml', simulation: true },
+        { path: 'c.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    await settle();
+    expect(p1.querySelector('select')!.value).toBe('b.yaml');
+    expect(p2.querySelector('select')!.value).toBe('b.yaml');
+    expect(session.intent.getFile()).toBe('b.yaml');
+
+    req1.resolve({
+      files: [{ path: 'a.yaml', simulation: true }],
+      truncated: false,
+    });
+    await settle();
+    expect(p1.querySelector('select')!.value).toBe('b.yaml');
+    expect(p2.querySelector('select')!.value).toBe('b.yaml');
+    expect(session.intent.getFile()).toBe('b.yaml');
+
+    // Partial overlap: add p3 with [c.yaml, d.yaml] while 'c.yaml' is selected -> keeps 'c.yaml' with 0 writes.
+    const sel1 = p1.querySelector('select')!;
+    sel1.value = 'c.yaml';
+    sel1.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(session.intent.getFile()).toBe('c.yaml');
+
+    front.spies.configs.mockResolvedValueOnce({
+      files: [
+        { path: 'c.yaml', simulation: true },
+        { path: 'd.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    const setFileSpy = vi.spyOn(session.intent, 'setFile');
+    const p3 = document.createElement('vsil-config-select');
+    session.append(p3);
+    await settle();
+    expect(setFileSpy).not.toHaveBeenCalled();
+    expect(p1.querySelector('select')!.value).toBe('c.yaml');
+    expect(p3.querySelector('select')!.value).toBe('c.yaml');
+    setFileSpy.mockRestore();
+
+    // Removing p2 & p3 leaves p1 able to pick 'd.yaml' and start it cleanly.
+    p2.remove();
+    p3.remove();
+    await settle();
+    const selAfter = p1.querySelector('select')!;
+    selAfter.value = 'd.yaml';
+    selAfter.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(session.intent.getFile()).toBe('d.yaml');
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'd.yaml' });
+    session.remove();
+    await settle();
+
+    // 3. Shared pageIntent with two pickers bound to distinct Fronts: removing p2 reconciles pageIntent back to p1's list.
+    const fA = fakeFront();
+    fA.spies.configs.mockResolvedValue({
+      files: [{ path: 'a.yaml', simulation: true }],
+      truncated: false,
+    });
+    const fB = fakeFront();
+    fB.spies.configs.mockResolvedValue({
+      files: [{ path: 'b.yaml', simulation: true }],
+      truncated: false,
+    });
+    const sharedP1 = document.createElement('vsil-config-select');
+    sharedP1.client = fA;
+    const sharedRun1 = document.createElement('vsil-run-controls');
+    sharedRun1.client = fA;
+    document.body.append(sharedP1, sharedRun1);
+    await settle();
+    expect(pageIntent.getFile()).toBe('a.yaml');
+
+    const sharedP2 = document.createElement('vsil-config-select');
+    sharedP2.client = fB;
+    document.body.append(sharedP2);
+    await settle();
+    expect(pageIntent.getFile()).toBe('b.yaml');
+
+    sharedP2.remove();
+    expect(pageIntent.getFile()).toBe('a.yaml');
+    expect(sharedP1.querySelector('select')!.value).toBe('a.yaml');
+    sharedRun1.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(fA.spies.start).toHaveBeenLastCalledWith({}, { file: 'a.yaml' });
+  });
+
+  it('honors later setFile(A)/reset() over earlier pending value=B during loading, reverse order, and detached value=null / removeAttribute("value") vs detached no-op', async () => {
+    const fileA = 'connect.yaml';
+    const fileB = 'simulation.yaml';
+    const bothConfigs: ConfigList = {
+      files: [
+        { path: fileA, simulation: true },
+        { path: fileB, simulation: true },
+      ],
+      truncated: false,
+    };
+
+    const mountSession = async () => {
+      const front = fakeFront();
+      front.cells.status.patch({ file: fileA });
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      const session = document.createElement('vsil-session');
+      session.client = front;
+      const config = document.createElement('vsil-config-select');
+      const run = document.createElement('vsil-run-controls');
+      session.append(config, run);
+      document.body.append(session);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      const startFile = () => {
+        run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+        return (front.spies.start.mock.lastCall?.[1] as { file?: string } | undefined)?.file;
+      };
+      return { front, session, config, run, startFile };
+    };
+
+    // 1. During list loading: value=B followed by reset() or setFile(A) -> A wins on arrival.
+    for (const reset of [true, false]) {
+      const { front, session, config, startFile } = await mountSession();
+      const pending = deferred<ConfigList>();
+      front.spies.configs.mockReturnValueOnce(pending.promise);
+      config.remove();
+      session.prepend(config);
+      await settle();
+
+      config.value = fileB;
+      if (reset) session.intent.reset();
+      else session.intent.setFile(fileA);
+      expect(session.intent.getFile()).toBe(reset ? null : fileA);
+
+      pending.resolve(bothConfigs);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(startFile()).toBe(fileA);
+      session.remove();
+      await settle();
+    }
+
+    // 2. Reverse order during list loading: reset() or setFile(A) followed by value=B (and unrelated speed update) -> B wins.
+    for (const reset of [true, false]) {
+      const { front, session, config, startFile } = await mountSession();
+      const pending = deferred<ConfigList>();
+      front.spies.configs.mockReturnValueOnce(pending.promise);
+      config.remove();
+      session.prepend(config);
+      await settle();
+
+      if (reset) session.intent.reset();
+      else session.intent.setFile(fileA);
+      config.value = fileB;
+      session.intent.update({ speed: 2 });
+
+      pending.resolve(bothConfigs);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileB);
+      expect(startFile()).toBe(fileB);
+      session.remove();
+      await settle();
+    }
+
+    // 3. Detached value=B followed by reconnect + setFile(A) (same as current file A) -> A wins.
+    {
+      const { front, session, config, startFile } = await mountSession();
+      const pending = deferred<ConfigList>();
+      front.spies.configs.mockReturnValueOnce(pending.promise);
+      config.remove();
+      config.value = fileB;
+      session.prepend(config);
+      await settle();
+      session.intent.setFile(fileA);
+
+      pending.resolve(bothConfigs);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(startFile()).toBe(fileA);
+      session.remove();
+      await settle();
+    }
+
+    // 4. Detached no-op keeps B, while detached value=null and detached removeAttribute('value') revert to initial A.
+    for (const mode of ['noop', 'value=null', 'removeAttribute'] as const) {
+      const { front, session, config, startFile } = await mountSession();
+      const sel = config.querySelector('select')!;
+      sel.value = fileB;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(session.intent.getFile()).toBe(fileB);
+
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      if (mode === 'value=null') config.value = null;
+      else if (mode === 'removeAttribute') config.removeAttribute('value');
+      session.prepend(config);
+      await settle();
+
+      const expected = mode === 'noop' ? fileB : fileA;
+      expect(config.querySelector('select')!.value).toBe(expected);
+      expect(startFile()).toBe(expected);
+      session.remove();
+      await settle();
+    }
+
+    // 5. Same-turn before microtask draw(): later setFile/reset wins over earlier config.value = B or null, and reverse wins.
+    for (const reset of [true, false]) {
+      const { front, session, config, startFile } = await mountSession();
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      session.prepend(config);
+      config.value = fileB;
+      if (reset) session.intent.reset();
+      else session.intent.setFile(fileA);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(startFile()).toBe(fileA);
+      session.remove();
+      await settle();
+    }
+    {
+      const { front, session, config, startFile } = await mountSession();
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      config.value = fileB;
+      session.prepend(config);
+      session.intent.setFile(fileA);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(startFile()).toBe(fileA);
+      session.remove();
+      await settle();
+    }
+    {
+      const { front, session, config, startFile } = await mountSession();
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      config.value = null;
+      session.prepend(config);
+      session.intent.setFile(fileB);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileB);
+      expect(startFile()).toBe(fileB);
+      session.remove();
+      await settle();
+    }
+    {
+      const { front, session, config, startFile } = await mountSession();
+      front.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.remove();
+      session.prepend(config);
+      session.intent.setFile(fileA);
+      config.value = fileB;
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileB);
+      expect(startFile()).toBe(fileB);
+      session.remove();
+      await settle();
+    }
+
+    // 6. Synchronous intentStore.subscribe overwrite during config.value = B while configs() is pending does not rewind to B.
+    for (const reset of [true, false]) {
+      const { front, session, config, startFile } = await mountSession();
+      const pending = deferred<ConfigList>();
+      front.spies.configs.mockReturnValueOnce(pending.promise);
+      config.remove();
+      session.prepend(config);
+      await settle();
+
+      let overrode = false;
+      const off = session.intent.subscribe(() => {
+        if (!overrode && session.intent.getFile() === fileB) {
+          overrode = true;
+          if (reset) session.intent.reset();
+          else session.intent.setFile(fileA);
+        }
+      });
+      config.value = fileB;
+      off();
+      expect(overrode).toBe(true);
+
+      pending.resolve(bothConfigs);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(startFile()).toBe(fileA);
+      session.remove();
+      await settle();
+    }
+
+    // 7. Same-turn rebind (cfg.client = front2, session.client = front3, and session1 -> session2 move):
+    // later setFile(A) wins over earlier cfg.value = B / authored value / value = null, and reverse wins.
+    {
+      // 7A: cfg.client = front2; cfg.value = fileB; pageIntent.setFile(fileA);
+      const { session, config } = await mountSession();
+      const front2 = fakeFront();
+      front2.cells.status.patch({ file: fileA });
+      front2.spies.configs.mockResolvedValueOnce(bothConfigs);
+      config.client = front2;
+      config.value = fileB;
+      pageIntent.setFile(fileA);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(pageIntent.getFile()).toBe(fileA);
+      session.remove();
+      pageIntent.reset();
+      await settle();
+    }
+    {
+      // 7B: session.client = front3; cfg.value = fileB; session.intent.setFile(fileA);
+      const { session, config } = await mountSession();
+      const front3 = fakeFront();
+      front3.cells.status.patch({ file: fileA });
+      front3.spies.configs.mockResolvedValueOnce(bothConfigs);
+      session.client = front3;
+      config.value = fileB;
+      session.intent.setFile(fileA);
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileA);
+      expect(session.intent.getFile()).toBe(fileA);
+
+      // Reverse order on next rebind: setFile(A) then cfg.value = B -> B wins.
+      const front4 = fakeFront();
+      front4.cells.status.patch({ file: fileA });
+      front4.spies.configs.mockResolvedValueOnce(bothConfigs);
+      session.client = front4;
+      session.intent.setFile(fileA);
+      config.value = fileB;
+      await settle();
+      expect(config.querySelector('select')!.value).toBe(fileB);
+      expect(session.intent.getFile()).toBe(fileB);
+      session.remove();
+      await settle();
+    }
+    {
+      // 7C: cross-session move before microtask draw(): session1.append(cfg); cfg.value = B|null; session2.append(cfg); session2.intent.setFile(...)
+      for (const mode of ['value=B', 'value=null'] as const) {
+        const front1 = fakeFront();
+        front1.spies.configs.mockResolvedValue(bothConfigs);
+        const front2 = fakeFront();
+        front2.cells.status.patch({ file: fileA });
+        front2.spies.configs.mockResolvedValue(bothConfigs);
+        const s1 = document.createElement('vsil-session');
+        s1.client = front1;
+        const s2 = document.createElement('vsil-session');
+        s2.client = front2;
+        document.body.append(s1, s2);
+        await settle();
+
+        const cfg = document.createElement('vsil-config-select');
+        s1.append(cfg);
+        cfg.value = mode === 'value=B' ? fileB : null;
+        s2.append(cfg);
+        const target = mode === 'value=B' ? fileA : fileB;
+        s2.intent.setFile(target);
+        await settle();
+
+        expect(cfg.querySelector('select')!.value).toBe(target);
+        expect(s2.intent.getFile()).toBe(target);
+        s1.remove();
+        s2.remove();
+        await settle();
+      }
+    }
   });
 });
