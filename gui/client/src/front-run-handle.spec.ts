@@ -2037,4 +2037,350 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       }
     });
   });
+
+  describe('Round 2 regressions (R2-B1, R2-B2, R2-B3, R2-NB1)', () => {
+    it('R2-B1: waitPausedAndCatalogReady rejects WS offline with outcome refused on 0-HTTP join and unknown after pause HTTP', async () => {
+      // 1) Joining an existing paused run (0 HTTP sent) -> WS offline must reject with outcome 'refused'.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', run_id: 'r1', last_seq: 1 },
+        );
+        const p = rig.front.run.ensurePaused({}).catch((e: unknown) => e as ActionError);
+        rig.http.expectNone('api/time');
+        rig.socket.fail();
+        expect(await p).toMatchObject({
+          code: 'offline',
+          outcome: 'refused',
+          detail: { target: { instance: 'inst-1', run_id: 'r1' }, stage: 'wait-paused' },
+        });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+      }
+
+      // 2) Joining a running run after pause HTTP (pauseSent === true) -> WS offline rejects with outcome 'unknown'.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', run_id: 'r1', last_seq: 1 },
+        );
+        const p = rig.front.run.ensurePaused({}).catch((e: unknown) => e as ActionError);
+        rig.http.expectOne('api/time').flush({
+          run_id: 'r1',
+          command: { command: 'pause' },
+          decision: {
+            accepted: true,
+            command: 'pause',
+            id: 1,
+            seq: 2,
+            reason: null,
+            message: null,
+            time_epoch: 1,
+          },
+        });
+        await rig.deliver(event(pausedAt(2, 50, 1), 'r1'));
+        rig.socket.fail();
+        expect(await p).toMatchObject({
+          code: 'offline',
+          outcome: 'unknown',
+          detail: { target: { instance: 'inst-1', run_id: 'r1' }, stage: 'wait-paused' },
+        });
+        rig.http.expectNone('api/stop-session');
+      }
+
+      // 3) Normal control: joining an existing paused run succeeds once catalog is ready.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', run_id: 'r1', last_seq: 1 },
+        );
+        const p = rig.front.run.ensurePaused({});
+        rig.http.expectNone('api/time');
+        await rig.deliver(varsMsg('r1', 'ready'));
+        const handle = await p;
+        expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+      }
+    });
+
+    it('R2-B2: joinExistingPaused rejects immediately with interrupted/unknown (0 auto-stop) when another actor resumes right after pause confirmation before waitPausedAndCatalogReady enters', async () => {
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          instance: 'inst-1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        { type: 'synced', run_id: 'r1', last_seq: 1 },
+      );
+
+      const p = rig.front.run
+        .ensurePaused({}, { timeoutMs: 30_000 })
+        .catch((e: unknown) => e as ActionError);
+      const pauseReq = rig.http.expectOne('api/time');
+      expect(pauseReq.request.body).toMatchObject({ command: 'pause', run_id: 'r1' });
+      pauseReq.flush({
+        run_id: 'r1',
+        command: { command: 'pause' },
+        decision: {
+          accepted: true,
+          command: 'pause',
+          id: 1,
+          seq: 2,
+          reason: null,
+          message: null,
+          time_epoch: 1,
+        },
+      });
+
+      // Deliver pause confirmation and an immediate external resume in the same WS batch so
+      // actions.pause() resolves on frame 1 while launcherState.paused is already false before
+      // joinExistingPaused resumes into waitPausedAndCatalogReady().
+      await rig.deliver(
+        event(pausedAt(2, 50, 1), 'r1'),
+        event(
+          stateEvent(3, {
+            paused: false,
+            paused_at_ms: null,
+            paused_at_ns: null,
+            time_epoch: 2,
+          }),
+          'r1',
+        ),
+      );
+
+      // Must reject immediately without waiting for timeoutMs, and send 0 second pause / 0 stop.
+      expect(await p).toMatchObject({
+        code: 'interrupted',
+        outcome: 'unknown',
+        detail: { target: { instance: 'inst-1', run_id: 'r1' }, stage: 'wait-paused' },
+      });
+      rig.http.expectNone('api/time');
+      rig.http.expectNone('api/stop-session');
+
+      // Normal control: a subsequent ensurePaused when nobody resumes succeeds cleanly.
+      const p2 = rig.front.run.ensurePaused({});
+      rig.http.expectOne('api/time').flush({
+        run_id: 'r1',
+        command: { command: 'pause' },
+        decision: {
+          accepted: true,
+          command: 'pause',
+          id: 2,
+          seq: 3,
+          reason: null,
+          message: null,
+          time_epoch: 2,
+        },
+      });
+      await rig.deliver(event(pausedAt(4, 120, 2), 'r1'), varsMsg('r1', 'ready'));
+      const handle = await p2;
+      expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+    });
+
+    it('R2-B3: FrontActions.once() does not deadlock when Caller 2 joins inside Caller 1 signal.addEventListener and Caller 1 aborts synchronously', async () => {
+      // 1) Re-entrant join + synchronous abort of Caller 1: Caller 1 aborts/refused, Caller 2 and follow-up stop() complete cleanly.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', run_id: 'r1', last_seq: 1 },
+        );
+
+        let caller2Promise: Promise<void> | null = null;
+        const listeners = new Set<() => void>();
+        const sig1 = {
+          aborted: false,
+          reason: new Error('caller-1-sync-abort'),
+          addEventListener(_type: 'abort', fn: () => void) {
+            listeners.add(fn);
+            // Re-entrantly join the same in-flight stop entry as Caller 2, then synchronously abort Caller 1.
+            caller2Promise = rig.front.run.stop();
+            sig1.aborted = true;
+            fn();
+          },
+          removeEventListener(_type: 'abort', fn: () => void) {
+            listeners.delete(fn);
+          },
+        };
+
+        const caller1Promise = rig.front.run
+          .stop({ signal: sig1 })
+          .catch((e: unknown) => e as ActionError);
+        expect(caller2Promise).not.toBeNull();
+        expect(await caller1Promise).toMatchObject({ code: 'aborted', outcome: 'refused' });
+
+        // Caller 2 must NOT deadlock: physical POST /api/stop-session is dispatched for the remaining waiter.
+        const stopReq = rig.http.expectOne('api/stop-session');
+        stopReq.flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await expect(caller2Promise!).resolves.toBeUndefined();
+
+        // Subsequent stop() after completion also dispatches and terminates cleanly (inFlight cleared).
+        const followUpStop = rig.front.run.stop();
+        const stopReq2 = rig.http.expectOne('api/stop-session');
+        stopReq2.flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await expect(followUpStop).resolves.toBeUndefined();
+      }
+
+      // 2) Control: sole waiter synchronous abort inside signal.addEventListener still sends 0 HTTP and clears inFlight.
+      {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', run_id: 'r1', last_seq: 1 },
+        );
+
+        const sigSole = {
+          aborted: false,
+          reason: new Error('sole-sync-abort'),
+          addEventListener(_type: 'abort', fn: () => void) {
+            sigSole.aborted = true;
+            fn();
+          },
+          removeEventListener() {
+            // no-op
+          },
+        };
+
+        const err = await rig.front.run
+          .stop({ signal: sigSole })
+          .catch((e: unknown) => e as ActionError);
+        expect(err).toMatchObject({ code: 'aborted', outcome: 'refused' });
+        rig.http.expectNone('api/stop-session');
+
+        // Next legitimate stop() still works cleanly.
+        const nextStop = rig.front.run.stop();
+        rig.http
+          .expectOne('api/stop-session')
+          .flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await expect(nextStop).resolves.toBeUndefined();
+      }
+    });
+
+    it('R2-NB1: RunVariable.subscribe notifies can_write true -> false on running -> stopping and cleans up status listener without leaks', async () => {
+      const rig = await open();
+      await rig.deliver(
+        helloMsg({
+          instance: 'inst-1',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        varsMsg('r1', 'ready'),
+        { type: 'synced', run_id: 'r1', last_seq: 1 },
+      );
+
+      let activeStatusSubs = 0;
+      const origStatusSubscribe = rig.front.status.subscribe.bind(rig.front.status);
+      const statusSubSpy = vi.spyOn(rig.front.status, 'subscribe').mockImplementation((fn) => {
+        activeStatusSubs += 1;
+        const off = origStatusSubscribe(fn);
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          activeStatusSubs -= 1;
+          off();
+        };
+      });
+
+      const run1 = rig.front.run.current()!;
+      const throttle = run1.variable('Engine.throttle');
+      expect(throttle.get().can_write).toBe(true);
+
+      const seenImmediate: { can_write: boolean; whyCode: string | null }[] = [];
+      const seenLazy: { can_write: boolean; whyCode: string | null }[] = [];
+      const offImmediate = throttle.subscribe(
+        (v) => seenImmediate.push({ can_write: v.can_write, whyCode: v.why?.code ?? null }),
+        { immediate: true },
+      );
+      const offLazy = throttle.subscribe((v) =>
+        seenLazy.push({ can_write: v.can_write, whyCode: v.why?.code ?? null }),
+      );
+      expect(activeStatusSubs).toBe(2);
+      expect(seenImmediate).toEqual([{ can_write: true, whyCode: null }]);
+      expect(seenLazy).toEqual([]);
+
+      // Unrelated status change (e.g., busy toggle during pause check or no-op session rev) does not spuriously fire lazy subscriber.
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', launcher_state: stateEvent(2) }, 'r1'),
+      });
+      expect(seenImmediate).toHaveLength(1);
+      expect(seenLazy).toHaveLength(0);
+
+      // Transition running -> stopping: BOTH subscribers must immediately observe can_write: false!
+      await rig.deliver({
+        type: 'session',
+        session: summary(
+          { stop: 'requested', phase: 'running', launcher_state: stateEvent(3) },
+          'r1',
+        ),
+      });
+      expect(run1.status.get().state).toBe('stopping');
+      expect(seenImmediate.at(-1)).toEqual({ can_write: false, whyCode: 'not-running' });
+      expect(seenLazy.at(-1)).toEqual({ can_write: false, whyCode: 'not-running' });
+
+      // Unsubscribing releases all status subscriptions (0 leaks).
+      offImmediate();
+      offLazy();
+      expect(activeStatusSubs).toBe(0);
+
+      // Replacement path also detaches status listener cleanly and next run's variable works normally.
+      const seenUntilReplaced: (string | null)[] = [];
+      const offReplaced = throttle.subscribe((v) => seenUntilReplaced.push(v.why?.code ?? null));
+      expect(activeStatusSubs).toBe(1);
+
+      await rig.deliver(
+        {
+          type: 'session',
+          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r2'),
+        },
+        varsMsg('r2', 'ready'),
+      );
+      expect(seenUntilReplaced).toContain('session-changed');
+      expect(activeStatusSubs).toBe(0);
+      offReplaced();
+
+      // Normal control: new RunHandle r2 variable is writable and receives live updates.
+      const run2 = rig.front.run.current()!;
+      const throttle2 = run2.variable('Engine.throttle');
+      const seen2: (number | boolean | string | null)[] = [];
+      const off2 = throttle2.subscribe((v) => seen2.push(v.value), { immediate: true });
+      expect(throttle2.get().can_write).toBe(true);
+      await rig.deliver({
+        type: 'values',
+        watch_id: 2,
+        run_id: 'r2',
+        sim_ms: 100,
+        paused: false,
+        peers: { Engine: { sample_ms: 100, values: { throttle: 42 } } },
+      });
+      expect(seen2.at(-1)).toBe(42);
+      off2();
+      expect(activeStatusSubs).toBe(0);
+      statusSubSpy.mockRestore();
+    });
+  });
 });

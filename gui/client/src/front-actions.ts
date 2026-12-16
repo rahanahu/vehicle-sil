@@ -1754,7 +1754,7 @@ export class FrontActions {
     // Attach the first caller's signal/timeout BEFORE physical send so synchronous abort inside
     // signal.addEventListener prevents any physical HTTP dispatch.
     const callerPromise = addWaiter(signal, timeoutMs);
-    if (finished || this.disposed || signal?.aborted) {
+    if (finished || this.disposed) {
       return callerPromise;
     }
     const operation = capture.send(

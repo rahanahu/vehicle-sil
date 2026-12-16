@@ -1534,6 +1534,7 @@ class RunHandleImpl implements RunHandle {
         let unsubbed = false;
         let baseUnsub: (() => void) | null = null;
         let revUnsub: (() => void) | null = null;
+        let statusUnsub: (() => void) | null = null;
         const sig = validated.signal;
         let lastEmitted: VariableView | null = null;
 
@@ -1544,6 +1545,9 @@ class RunHandleImpl implements RunHandle {
           const r = revUnsub;
           revUnsub = null;
           r?.();
+          const st = statusUnsub;
+          statusUnsub = null;
+          st?.();
         };
 
         const cleanup = () => {
@@ -1586,16 +1590,33 @@ class RunHandleImpl implements RunHandle {
           }
         };
 
+        const onStatusChange = () => {
+          if (unsubbed) return;
+          if (this.replacedFlag || !isReadingAllowed()) {
+            teardownUpstream();
+            emit(readPinnedView());
+            return;
+          }
+          emit(readPinnedView());
+        };
+
         sig?.addEventListener('abort', onAbort, { once: true });
         try {
-          revUnsub = this.registry.revision.subscribe(onRegistryChange);
+          if (!unsubbed) {
+            revUnsub = this.registry.revision.subscribe(onRegistryChange);
+            statusUnsub = this.registry.deps.status.subscribe(onStatusChange);
+          }
           if (!unsubbed && isReadingAllowed()) {
             baseUnsub = baseVar().subscribe(onBaseChange, {
               ...(validated.periodMs !== undefined ? { periodMs: validated.periodMs } : {}),
             });
           }
-          if (!unsubbed && validated.immediate) {
-            emit(readPinnedView());
+          if (!unsubbed) {
+            if (validated.immediate) {
+              emit(readPinnedView());
+            } else if (lastEmitted === null) {
+              lastEmitted = readPinnedView();
+            }
           }
         } catch (err) {
           cleanup();
@@ -2427,7 +2448,7 @@ export class RunHandleRegistry {
       signal,
       deadline,
       sideEffectOccurred: pauseSent,
-      allowPrePausedTransition: true,
+      allowPrePausedTransition: false,
     });
 
     // 6. Final check immediately before completion (same T, same L, real stop point, requireWritable).
@@ -3397,11 +3418,11 @@ export class RunHandleRegistry {
     },
   ): Promise<void> {
     const outcomeOnErr: 'refused' | 'unknown' = opts.sideEffectOccurred ? 'unknown' : 'refused';
-    const failWith = (code: string, message: string, forceOutcome?: 'refused' | 'unknown') =>
+    const failWith = (code: string, message: string) =>
       new ActionError(
         code,
         message,
-        forceOutcome ?? outcomeOnErr,
+        outcomeOnErr,
         [],
         makeLifecycleDetail(T, 'wait-paused', opts.stagedSeq),
         opts.stagedSeq !== undefined ? unknownOperationView(T.run_id, opts.stagedSeq) : null,
@@ -3469,7 +3490,6 @@ export class RunHandleRegistry {
               failWith(
                 'offline',
                 s.problem?.message ?? 'the connection dropped before ensurePaused completed',
-                'unknown',
               ),
             ),
           );
