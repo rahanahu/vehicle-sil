@@ -295,7 +295,9 @@ export class VsilConfigSelectElement extends Part {
 
   #syncingValue = false;
   #authoredValue: string | null = null;
-  #applyValueAttr: ((file: string | null) => void) | null = null;
+  #pendingValueUpdate: string | null | undefined = undefined;
+  readonly #seededIntents = new WeakSet<IntentStore>();
+  #applyValueAttr: ((file: string | null) => boolean) | null = null;
 
   get value(): string {
     return this.getAttribute('value') ?? '';
@@ -356,6 +358,13 @@ export class VsilConfigSelectElement extends Part {
     super.removeEventListener(type, listener, options);
   }
 
+  override removeAttribute(qualifiedName: string): void {
+    if (!this.#syncingValue && qualifiedName.toLowerCase() === 'value') {
+      this.#authoredValue = null;
+    }
+    super.removeAttribute(qualifiedName);
+  }
+
   override attributeChangedCallback(
     name: string,
     before: string | null,
@@ -365,7 +374,8 @@ export class VsilConfigSelectElement extends Part {
       if (this.#syncingValue) return;
       this.#authoredValue = after || null;
       if (before === after || !this.isConnected) return;
-      this.#applyValueAttr?.(this.#authoredValue);
+      const applied = this.#applyValueAttr?.(this.#authoredValue) ?? false;
+      if (!applied) this.#pendingValueUpdate = this.#authoredValue;
       return;
     }
     super.attributeChangedCallback(name, before, after);
@@ -373,6 +383,8 @@ export class VsilConfigSelectElement extends Part {
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
     const intentStore = this.intentStore();
+    let pendingValue = this.#pendingValueUpdate;
+    this.#pendingValueUpdate = undefined;
     const select = h('select', { disabled: '' }, new Option(uiText('no-configs'), ''));
     root.append(select);
     setData(this, 'configs', 'none');
@@ -421,7 +433,15 @@ export class VsilConfigSelectElement extends Part {
           select.disabled = false;
           setData(this, 'configs', 'available');
 
-          const explicitAttr = this.#authoredValue;
+          const isFirstBindForStore = !this.#seededIntents.has(intentStore);
+          this.#seededIntents.add(intentStore);
+          const explicitAttr =
+            pendingValue !== undefined
+              ? pendingValue
+              : isFirstBindForStore
+                ? this.#authoredValue
+                : null;
+          pendingValue = undefined;
           const intentFile = intentStore.getFile();
           const statusFile = client.status.get().file;
           const chosen =
@@ -458,8 +478,8 @@ export class VsilConfigSelectElement extends Part {
       }
     });
 
-    this.#applyValueAttr = (nextFile: string | null) => {
-      if (!alive()) return;
+    this.#applyValueAttr = (nextFile: string | null): boolean => {
+      if (!alive()) return false;
       if (loaded) {
         if (nextFile !== null && availablePaths.includes(nextFile)) {
           select.value = nextFile;
@@ -470,6 +490,7 @@ export class VsilConfigSelectElement extends Part {
       } else {
         intentStore.setFile(nextFile);
       }
+      return true;
     };
 
     loadConfigs();

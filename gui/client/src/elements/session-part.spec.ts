@@ -721,4 +721,121 @@ describe('<vsil-config-select>', () => {
       runAuthored.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!.checked,
     ).toBe(false);
   });
+
+  it('prevents same-turn client+option mutation on old front, syncs removeAttribute after runtime removal, and preserves per-front config selection across switches', async () => {
+    // 3A: Same-turn `run.client = explicitFront; run.startPaused = true;` must NOT contaminate intentFor(front1).
+    const front1 = fakeFront();
+    const explicitFront = fakeFront();
+    const session = document.createElement('vsil-session');
+    session.client = front1;
+    const run = document.createElement('vsil-run-controls');
+    session.append(run);
+    document.body.append(session);
+    await settle();
+
+    run.client = explicitFront;
+    run.startPaused = true;
+    expect(intentFor(front1).get().start_paused).toBeUndefined();
+    await settle();
+    expect(intentFor(front1).get().start_paused).toBeUndefined();
+    expect(pageIntent.get().start_paused).toBe(true);
+    expect(run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!.checked).toBe(
+      true,
+    );
+
+    // 3B: Calling removeAttribute after runtime reflection already removed the attribute clears authored defaults.
+    const frontA = fakeFront();
+    frontA.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    const frontEmpty = fakeFront();
+    frontEmpty.spies.configs.mockResolvedValue({ files: [], truncated: false });
+    const frontB = fakeFront();
+    frontB.cells.status.patch({ file: 'b.yaml' });
+    frontB.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const sessionB = document.createElement('vsil-session');
+    sessionB.client = frontA;
+    const cfgB = document.createElement('vsil-config-select');
+    cfgB.setAttribute('value', 'a.yaml');
+    const runB = document.createElement('vsil-run-controls');
+    runB.setAttribute('start-paused', '');
+    sessionB.append(cfgB, runB);
+    document.body.append(sessionB);
+    await settle();
+
+    // User unchecks start-paused (runtime reflection removes host attr), then host explicitly calls removeAttribute.
+    const cbA = runB.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    cbA.checked = false;
+    cbA.dispatchEvent(new Event('change'));
+    expect(runB.hasAttribute('start-paused')).toBe(false);
+    runB.removeAttribute('start-paused');
+
+    // Switch to frontEmpty (runtime reflection removes value attr), then host explicitly calls removeAttribute('value').
+    sessionB.client = frontEmpty;
+    await settle();
+    expect(cfgB.hasAttribute('value')).toBe(false);
+    cfgB.removeAttribute('value');
+
+    // Switch to frontB: neither removed authored default should re-apply to frontB!
+    sessionB.client = frontB;
+    await settle();
+    expect(intentFor(frontB).get().start_paused).toBeUndefined();
+    expect(runB.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!.checked).toBe(
+      false,
+    );
+    expect(intentFor(frontB).getFile()).toBe('b.yaml');
+    expect(cfgB.value).toBe('b.yaml');
+
+    // 3C: Authored <vsil-config-select value="a.yaml"> preserves user selection on front1 across front1 -> front2 -> front1.
+    const f1 = fakeFront();
+    f1.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    const f2 = fakeFront();
+    f2.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const sessionC = document.createElement('vsil-session');
+    sessionC.client = f1;
+    const cfgC = document.createElement('vsil-config-select');
+    cfgC.setAttribute('value', 'a.yaml');
+    sessionC.append(cfgC);
+    document.body.append(sessionC);
+    await settle();
+    expect(intentFor(f1).getFile()).toBe('a.yaml');
+
+    const sel1 = cfgC.querySelector('select')!;
+    sel1.value = 'b.yaml';
+    sel1.dispatchEvent(new Event('change'));
+    expect(intentFor(f1).getFile()).toBe('b.yaml');
+
+    sessionC.client = f2;
+    await settle();
+    expect(intentFor(f2).getFile()).toBe('a.yaml');
+
+    sessionC.client = f1;
+    await settle();
+    expect(intentFor(f1).getFile()).toBe('b.yaml');
+    expect(cfgC.value).toBe('b.yaml');
+  });
 });

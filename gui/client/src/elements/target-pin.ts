@@ -82,7 +82,6 @@ export function bindPinnedRunButton(options: {
   let pin: RunButtonPin = undefined;
   let activePointerId: number | null = null;
   const heldKeys = new Set<string>();
-  let consumedWhileHeld = false;
   let expireTimer: ReturnType<typeof setTimeout> | undefined;
 
   const clearExpire = () => {
@@ -100,7 +99,6 @@ export function bindPinnedRunButton(options: {
 
   const capturePress = () => {
     clearExpire();
-    consumedWhileHeld = false;
     if (button.getAttribute('aria-disabled') === 'true') {
       pin = { kind: 'invalidated' };
       return;
@@ -134,21 +132,12 @@ export function bindPinnedRunButton(options: {
   const onPointerUp = (ev: PointerEvent) => {
     if (activePointerId === null || pointerIdOf(ev) !== activePointerId) return;
     activePointerId = null;
-    if (heldKeys.size === 0) {
-      if (consumedWhileHeld) {
-        consumedWhileHeld = false;
-        clearExpire();
-        pin = undefined;
-      } else {
-        scheduleExpire();
-      }
-    }
+    if (heldKeys.size === 0) scheduleExpire();
   };
 
   const onPointerCancel = (ev: PointerEvent) => {
     if (activePointerId === null || pointerIdOf(ev) !== activePointerId) return;
     activePointerId = null;
-    consumedWhileHeld = false;
     pin = { kind: 'invalidated' };
     if (heldKeys.size === 0) scheduleExpire();
   };
@@ -171,21 +160,12 @@ export function bindPinnedRunButton(options: {
   const onKeyUp = (ev: KeyboardEvent) => {
     if (!isActivationKey(ev.key)) return;
     if (!heldKeys.delete(ev.key)) return;
-    if (activePointerId === null && heldKeys.size === 0) {
-      if (consumedWhileHeld) {
-        consumedWhileHeld = false;
-        clearExpire();
-        pin = undefined;
-      } else {
-        scheduleExpire();
-      }
-    }
+    if (activePointerId === null && heldKeys.size === 0) scheduleExpire();
   };
 
   const onBlur = () => {
     if (heldKeys.size > 0) {
       heldKeys.clear();
-      consumedWhileHeld = false;
       if (activePointerId === null && pin !== undefined) {
         pin = { kind: 'invalidated' };
         scheduleExpire();
@@ -198,13 +178,7 @@ export function bindPinnedRunButton(options: {
   const onClick = () => {
     clearExpire();
     const currentPin = pin;
-    if (activePointerId === null && heldKeys.size === 0) {
-      pin = undefined;
-      consumedWhileHeld = false;
-    } else {
-      pin = { kind: 'invalidated' };
-      consumedWhileHeld = true;
-    }
+    pin = activePointerId === null && heldKeys.size === 0 ? undefined : { kind: 'invalidated' };
     if (!alive() || button.getAttribute('aria-disabled') === 'true') return;
     if (currentPin?.kind === 'invalidated') return;
     if (currentPin?.kind === 'pinned') {
@@ -236,7 +210,6 @@ export function bindPinnedRunButton(options: {
     pin = undefined;
     activePointerId = null;
     heldKeys.clear();
-    consumedWhileHeld = false;
     unsubStatus();
     button.removeEventListener('pointerdown', onPointerDown);
     button.removeEventListener('pointercancel', onPointerCancel);
@@ -277,7 +250,6 @@ export function bindPinnedStartButton(options: {
   let pin: StartButtonPin = undefined;
   let activePointerId: number | null = null;
   const heldKeys = new Set<string>();
-  let consumedWhileHeld = false;
   let expireTimer: ReturnType<typeof setTimeout> | undefined;
 
   const clearExpire = () => {
@@ -295,7 +267,6 @@ export function bindPinnedStartButton(options: {
 
   const capturePress = () => {
     clearExpire();
-    consumedWhileHeld = false;
     const status = client.status.get();
     if (button.getAttribute('aria-disabled') === 'true' || !IDLE_RUNS.has(status.run)) {
       pin = { kind: 'invalidated' };
@@ -333,21 +304,12 @@ export function bindPinnedStartButton(options: {
   const onPointerUp = (ev: PointerEvent) => {
     if (activePointerId === null || pointerIdOf(ev) !== activePointerId) return;
     activePointerId = null;
-    if (heldKeys.size === 0) {
-      if (consumedWhileHeld) {
-        consumedWhileHeld = false;
-        clearExpire();
-        pin = undefined;
-      } else {
-        scheduleExpire();
-      }
-    }
+    if (heldKeys.size === 0) scheduleExpire();
   };
 
   const onPointerCancel = (ev: PointerEvent) => {
     if (activePointerId === null || pointerIdOf(ev) !== activePointerId) return;
     activePointerId = null;
-    consumedWhileHeld = false;
     pin = { kind: 'invalidated' };
     if (heldKeys.size === 0) scheduleExpire();
   };
@@ -370,21 +332,12 @@ export function bindPinnedStartButton(options: {
   const onKeyUp = (ev: KeyboardEvent) => {
     if (!isActivationKey(ev.key)) return;
     if (!heldKeys.delete(ev.key)) return;
-    if (activePointerId === null && heldKeys.size === 0) {
-      if (consumedWhileHeld) {
-        consumedWhileHeld = false;
-        clearExpire();
-        pin = undefined;
-      } else {
-        scheduleExpire();
-      }
-    }
+    if (activePointerId === null && heldKeys.size === 0) scheduleExpire();
   };
 
   const onBlur = () => {
     if (heldKeys.size > 0) {
       heldKeys.clear();
-      consumedWhileHeld = false;
       if (activePointerId === null && pin !== undefined) {
         pin = { kind: 'invalidated' };
         scheduleExpire();
@@ -397,13 +350,7 @@ export function bindPinnedStartButton(options: {
   const onClick = () => {
     clearExpire();
     const currentPin = pin;
-    if (activePointerId === null && heldKeys.size === 0) {
-      pin = undefined;
-      consumedWhileHeld = false;
-    } else {
-      pin = { kind: 'invalidated' };
-      consumedWhileHeld = true;
-    }
+    pin = activePointerId === null && heldKeys.size === 0 ? undefined : { kind: 'invalidated' };
     if (!alive() || button.getAttribute('aria-disabled') === 'true') return;
     if (currentPin?.kind === 'invalidated') return;
     if (currentPin?.kind === 'pinned') {
@@ -436,7 +383,6 @@ export function bindPinnedStartButton(options: {
     pin = undefined;
     activePointerId = null;
     heldKeys.clear();
-    consumedWhileHeld = false;
     unsubStatus();
     button.removeEventListener('pointerdown', onPointerDown);
     button.removeEventListener('pointercancel', onPointerCancel);
@@ -472,6 +418,8 @@ export function bindPinnedSpeedSelect(options: {
   const { client, select, tracker, alive, isIdle, onIdleChoice, onRunChoice, onRestore } = options;
 
   let pin: SpeedSelectPin = undefined;
+  const heldKeys = new Set<string>();
+  let changedWhileHeld = false;
 
   const captureOpen = () => {
     if (isIdle()) {
@@ -512,33 +460,69 @@ export function bindPinnedSpeedSelect(options: {
 
   const onPointerDown = (ev: PointerEvent) => {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    heldKeys.clear();
+    changedWhileHeld = false;
     captureOpen();
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
     if (ev.key === 'Escape') {
       pin = undefined;
+      heldKeys.clear();
+      changedWhileHeld = false;
       return;
     }
-    if (ev.repeat || SELECT_PASSING_KEYS.has(ev.key)) return;
-    if (pin === undefined) captureOpen();
+    if (SELECT_PASSING_KEYS.has(ev.key)) return;
+    // Space / Alt+Arrow open Chromium's native `<select>` popup and their `keyup` is swallowed by the popup widget;
+    // do not track popup-opening keys in `heldKeys` so closing the popup never leaves a stuck key.
+    const isPopupOpenKey =
+      ev.key === ' ' || (ev.altKey && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp'));
+    if (ev.repeat) {
+      if (!isPopupOpenKey) heldKeys.add(ev.key);
+      if (pin === undefined) {
+        pin = { kind: 'invalidated' };
+        changedWhileHeld = true;
+      }
+      return;
+    }
+    if (!isPopupOpenKey) heldKeys.add(ev.key);
+    if (pin === undefined) {
+      changedWhileHeld = false;
+      captureOpen();
+    }
   };
 
-  // Native `<select>` popups in Chromium consume `keydown('Escape')` while closing and only
-  // dispatch `keyup('Escape')` to the element; reset `pin` on `keyup('Escape')` as well.
+  // Native `<select>` popups in Chromium consume `keydown('Escape')`/`keydown('Enter')` while closing
+  // and only dispatch `keyup` (after any `change` event). Reset `pin` on `Escape`/`Enter` release, and
+  // release held-navigation pins once the final key that triggered `change` is lifted.
   const onKeyUp = (ev: KeyboardEvent) => {
-    if (ev.key === 'Escape') {
+    heldKeys.delete(ev.key);
+    if (ev.key === 'Escape' || ev.key === 'Enter') {
       pin = undefined;
+      heldKeys.clear();
+      changedWhileHeld = false;
+      return;
+    }
+    if (heldKeys.size === 0 && changedWhileHeld) {
+      pin = undefined;
+      changedWhileHeld = false;
     }
   };
 
   const onBlur = () => {
     pin = undefined;
+    heldKeys.clear();
+    changedWhileHeld = false;
   };
 
   const onChange = () => {
     const currentPin = pin;
-    pin = undefined;
+    if (heldKeys.size > 0) {
+      changedWhileHeld = true;
+    } else {
+      pin = undefined;
+      changedWhileHeld = false;
+    }
     if (!alive()) return;
     if (currentPin?.kind === 'invalidated') {
       onRestore();
@@ -587,6 +571,8 @@ export function bindPinnedSpeedSelect(options: {
 
   return () => {
     pin = undefined;
+    heldKeys.clear();
+    changedWhileHeld = false;
     unsubStatus();
     select.removeEventListener('pointerdown', onPointerDown);
     select.removeEventListener('keydown', onKeyDown);

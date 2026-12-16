@@ -104,7 +104,8 @@ export class VsilRunControlsElement extends Part {
   #syncingAttr = false;
   readonly #authoredOptions = new Set<RunOptionAttr>();
   readonly #seededIntents = new WeakSet<IntentStore>();
-  #syncOptionsDom: (() => void) | null = null;
+  readonly #pendingOptionUpdates = new Map<RunOptionAttr, boolean>();
+  #applyOptionAttr: ((attr: RunOptionAttr, enabled: boolean) => boolean) | null = null;
 
   get labelStart(): string {
     return this.getAttribute('label-start') ?? '';
@@ -178,6 +179,28 @@ export class VsilRunControlsElement extends Part {
     );
   }
 
+  override removeAttribute(qualifiedName: string): void {
+    if (!this.#syncingAttr) {
+      const lower = qualifiedName.toLowerCase();
+      if (RUN_OPTION_ATTRS.has(lower)) {
+        this.#authoredOptions.delete(lower as RunOptionAttr);
+      }
+    }
+    super.removeAttribute(qualifiedName);
+  }
+
+  override toggleAttribute(qualifiedName: string, force?: boolean): boolean {
+    const result = super.toggleAttribute(qualifiedName, force);
+    if (!this.#syncingAttr) {
+      const lower = qualifiedName.toLowerCase();
+      if (RUN_OPTION_ATTRS.has(lower)) {
+        if (result) this.#authoredOptions.add(lower as RunOptionAttr);
+        else this.#authoredOptions.delete(lower as RunOptionAttr);
+      }
+    }
+    return result;
+  }
+
   override attributeChangedCallback(
     name: string,
     before: string | null,
@@ -190,8 +213,8 @@ export class VsilRunControlsElement extends Part {
       if (enabled) this.#authoredOptions.add(attr);
       else this.#authoredOptions.delete(attr);
       if (before === after || !this.isConnected) return;
-      this.intentStore().update({ [RUN_OPTION_KEY[attr]]: enabled ? true : undefined });
-      this.#syncOptionsDom?.();
+      const applied = this.#applyOptionAttr?.(attr, enabled) ?? false;
+      if (!applied) this.#pendingOptionUpdates.set(attr, enabled);
       return;
     }
     super.attributeChangedCallback(name, before, after);
@@ -263,16 +286,22 @@ export class VsilRunControlsElement extends Part {
     const force = h('span', { class: 'vsil-force' }, forceBtn, forceWhy);
 
     // Seed authored host run-option attributes once per IntentStore so runtime-reflected checkbox state
-    // on an earlier Front never contaminates a newly bound Front's IntentStore.
+    // on an earlier Front never contaminates a newly bound Front's IntentStore, then flush any
+    // same-turn option changes made while a rebind was pending.
+    const pendingOptions = [...this.#pendingOptionUpdates.entries()];
+    this.#pendingOptionUpdates.clear();
+    const initialPatch: Partial<Intent> = {};
     if (!this.#seededIntents.has(intentStore)) {
       this.#seededIntents.add(intentStore);
-      const initialPatch: Partial<Intent> = {};
       if (this.#authoredOptions.has('start-paused')) initialPatch.start_paused = true;
       if (this.#authoredOptions.has('record-can')) initialPatch.record_can = true;
       if (this.#authoredOptions.has('record-events')) initialPatch.record_events = true;
-      if (Object.keys(initialPatch).length > 0) {
-        intentStore.update(initialPatch);
-      }
+    }
+    for (const [attr, enabled] of pendingOptions) {
+      initialPatch[RUN_OPTION_KEY[attr]] = enabled ? true : undefined;
+    }
+    if (Object.keys(initialPatch).length > 0) {
+      intentStore.update(initialPatch);
     }
 
     const makeOption = (
@@ -320,7 +349,12 @@ export class VsilRunControlsElement extends Part {
         this.#syncingAttr = false;
       }
     };
-    this.#syncOptionsDom = syncOptionsFromIntent;
+    this.#applyOptionAttr = (attr, enabled) => {
+      if (!alive()) return false;
+      intentStore.update({ [RUN_OPTION_KEY[attr]]: enabled ? true : undefined });
+      syncOptionsFromIntent();
+      return true;
+    };
     syncOptionsFromIntent();
 
     const syncLabels = () => {
@@ -336,7 +370,7 @@ export class VsilRunControlsElement extends Part {
     this.own(intentStore.subscribe(syncOptionsFromIntent));
     this.own(onUiTextChange(syncLabels));
     this.own(() => {
-      this.#syncOptionsDom = null;
+      this.#applyOptionAttr = null;
       this.#syncingAttr = true;
       try {
         for (const opt of allOptions) {
