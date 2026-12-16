@@ -291,6 +291,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   const mutationListeners = new Set<(cause: 'draft-changed' | 'closed') => void>();
 
   let lastObservedConfirmedFile: string | null = null;
+  let priorServerDefaultFile: string | null = null;
   let lastObservedLink = front.status.get().link;
 
   const notifyInternalAbort = (cause: 'draft-changed' | 'closed'): void => {
@@ -872,6 +873,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     const confirmedChanged = nextFile !== lastObservedConfirmedFile;
 
     if (confirmedChanged || forceClearCheck) {
+      if (confirmedChanged && checkInFlightKey !== null) {
+        notifyInternalAbort('draft-changed');
+      }
       clearCheckForFileChange();
     }
 
@@ -963,13 +967,12 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           !initialDefaultApplied &&
           coreState.selection.file.kind === 'unset'
         ) {
+          const previousFile = priorServerDefaultFile ?? lastObservedConfirmedFile;
+          priorServerDefaultFile = null;
           initialDefaultApplied = true;
           const resolved = resolveDefaultFileSelection(configsState, currentStatusFile());
           if (resolved !== null && resolved.selection.kind === 'explicit') {
-            if (
-              lastObservedConfirmedFile !== null &&
-              lastObservedConfirmedFile !== resolved.selection.file
-            ) {
+            if (previousFile !== null && previousFile !== resolved.selection.file) {
               // File changed from prior server-default file: reset all FILE_SCOPED_FIELDS atomically.
               coreState = reduceLaunchDraft(coreState, {
                 type: 'set-file',
@@ -1029,6 +1032,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     notifyInternalAbort('draft-changed');
     cancelAutoCheckTimer();
     if (reduced.fileChanged) {
+      priorServerDefaultFile = null;
       clearCheckForFileChange();
     } else if (checkInFlightKey !== null) {
       abortInFlightCheck(
@@ -1238,6 +1242,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       readonly initialFilePolicy?: 'none' | 'default' | undefined;
     }): void => {
       if (disposed || mode !== 'server-default') return;
+      priorServerDefaultFile = lastObservedConfirmedFile;
       mode = 'selector';
       if (enableOptions?.initialFilePolicy !== undefined) {
         initialFilePolicy = enableOptions.initialFilePolicy;
@@ -1371,7 +1376,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         startPromise = dispatchFrontStart(snap.startRequest, startOptions);
       } catch (error) {
         startInFlight = false;
-        snapshotWritable.set(buildSnapshot());
+        if (!disposed) commit();
         return Promise.reject(actionError(error));
       }
       notifyStarted();
@@ -1612,7 +1617,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           startPromise = dispatchFrontStart(finalSnap.startRequest, disconnectOptions);
         } catch (error) {
           startInFlight = false;
-          notifyCleared();
+          if (!disposed) commit();
           throw actionError(error);
         }
         notifyCleared();

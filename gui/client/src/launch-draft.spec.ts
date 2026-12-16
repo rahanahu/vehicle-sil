@@ -1235,4 +1235,90 @@ describe('createLaunchDraft', () => {
     expect(draft.get().selection.start_paused).toBe(true);
     draft.dispose();
   });
+
+  it('resets FILE_SCOPED_FIELDS after enableSelectorMode even across an intermediate WS update and failed config retry', async () => {
+    const appWithInitial = {
+      ...(harness.app() as Record<string, unknown>),
+      initial_file: 'old.yaml',
+    };
+    const rig = await harness.open(appWithInitial);
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'server-default',
+      loadScenarios: 'on-demand',
+    });
+    expect(draft.get().file).toBe('old.yaml');
+    draft.update({ variant: 'v1', scenario: 'scenarios/old.yaml', start_paused: true });
+    draft.setConnect('CAN1', 'vcan0');
+    draft.stageParameters([{ peer: 'ecu.a', name: 'k', value: 1 }]);
+
+    draft.enableSelectorMode({ initialFilePolicy: 'default' });
+    const req1 = rig.http.expectOne('api/configs');
+
+    // Intermediate WS update while configs are loading, followed by transient HTTP error on req1
+    await rig.deliver({ type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) });
+    req1.fail(new HttpError(500, 'Transient Error', null));
+    await rig.turn();
+    expect(draft.get().fileStatus).toBe('error');
+
+    // Retry reloadConfigs resolves to new.yaml -> old.yaml's FILE_SCOPED_FIELDS MUST be reset
+    const retryP = draft.reloadConfigs();
+    rig.http.expectOne('api/configs').flush(makeConfigsResponse(['new.yaml'], false));
+    await retryP;
+
+    expect(draft.get().file).toBe('new.yaml');
+    expect(draft.get().fileStatus).toBe('confirmed');
+    expect(draft.get().selection.variant).toBeNull();
+    expect(draft.get().selection.scenario).toBeNull();
+    expect(draft.get().selection.connect).toEqual({});
+    expect(draft.get().selection.parameters).toEqual([]);
+    expect(draft.get().selection.start_paused).toBe(true);
+    draft.dispose();
+  });
+
+  it('restores canStart cleanly when front.run.start() throws synchronously inside disconnectMonitorAndStart()', async () => {
+    const rig = await harness.open();
+    const monitorBlocked = refusal('can-monitor-active', 'external CAN monitor is active');
+    await rig.deliver(helloMsg({ allowed: serverAllowed(1, monitorBlocked) }), {
+      type: 'synced',
+      run_id: null,
+      last_seq: 0,
+    });
+
+    let shouldThrow = true;
+    const wrappedFront = {
+      ...rig.front,
+      run: {
+        ...rig.front.run,
+        start: () => {
+          if (shouldThrow) {
+            throw new ActionError('boom', 'sync start failure', 'refused');
+          }
+          return Promise.resolve({ run_id: '55' } as never);
+        },
+      },
+    };
+
+    const draft = createLaunchDraft(wrappedFront, {
+      mode: 'fixed',
+      file: 'a.yaml',
+      loadScenarios: 'on-demand',
+    });
+
+    const p1 = draft.disconnectMonitorAndStart({ monitorTimeoutMs: 1000 }).catch((e: unknown) => e);
+    rig.http.expectOne('api/can-monitor/stop').flush({ instance: 'x', monitor: null });
+    await rig.turn();
+    await rig.deliver({ type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) });
+    await expect(p1).resolves.toMatchObject({ code: 'boom', outcome: 'refused' });
+
+    // Snapshot MUST recover canStart === true and disconnectingMonitor === false
+    expect(draft.get().disconnectingMonitor).toBe(false);
+    expect(draft.get().canStart).toBe(true);
+
+    // Next valid start() works immediately
+    shouldThrow = false;
+    await expect(draft.start()).resolves.toMatchObject({ run_id: '55' });
+    draft.dispose();
+  });
 });
