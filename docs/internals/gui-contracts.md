@@ -9,7 +9,7 @@ If the client knows the [instance and run ID](../../gui/protocol/README.md#run-t
 ## Writes to one variable
 
 - For the same variable, the client lets `enqueue` supersede an older **unsent** `writeLatest` value. [Once a send starts](../../gui/client/src/front-variable.spec.ts), `enqueue` waits its turn and a later `writeLatest` cannot overtake it.
-- An older completion can settle its own operation but cannot [clear or replace a newer error](../../gui/client/src/variable-binding.spec.ts) in the view.
+- An older result cannot replace [a newer write's settled `write_status`](../../gui/client/src/variable-binding.spec.ts). A failed wait can still update `problem`. Aborting the wait alone does not cancel the write.
 - If [waiting for application](../../gui/client/README.md#one-variable-clientvariableref) times out after queueing, the outcome is [`unknown`](../../gui/client/src/front-variable.spec.ts). Retrying can repeat the write.
 
 ## Time commands and readings
