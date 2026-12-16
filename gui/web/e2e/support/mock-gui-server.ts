@@ -3,7 +3,7 @@
 // Serves the real built bundles from `build/gui-client/` under `/vsil/*`.
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { REPOSITORY } from './gui-server';
@@ -127,6 +127,9 @@ export class MockGuiServer {
 
   private readonly server: Server;
   private readonly wss: WebSocketServer;
+  private readonly tcpSockets = new Set<Socket>();
+  private stopping = false;
+  private stopPromise: Promise<void> | null = null;
   private port = 0;
 
   constructor(options: MockServerOptions = {}) {
@@ -212,10 +215,30 @@ export class MockGuiServer {
     }
 
     this.server = createServer((req, res) => {
-      void this.handleHttp(req, res);
+      void this.handleHttp(req, res).catch(() => {
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(500).end();
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+    });
+    this.server.on('connection', (socket) => {
+      if (this.stopping) {
+        socket.destroy();
+        return;
+      }
+      this.tcpSockets.add(socket);
+      socket.on('close', () => {
+        this.tcpSockets.delete(socket);
+      });
     });
     this.wss = new WebSocketServer({ noServer: true });
     this.server.on('upgrade', (req, socket, head) => {
+      if (this.stopping) {
+        socket.destroy();
+        return;
+      }
       const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (parsed.pathname !== '/ws') {
         socket.destroy();
@@ -246,16 +269,30 @@ export class MockGuiServer {
   }
 
   async stop(): Promise<void> {
-    for (const ws of [...this.sockets]) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
+    if (this.stopPromise) return this.stopPromise;
+    this.stopping = true;
+    this.stopPromise = (async () => {
+      const serverClose = new Promise<void>((resolve) => this.server.close(() => resolve()));
+      for (const ws of new Set([...this.sockets, ...this.wss.clients])) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
       }
-    }
-    this.sockets.clear();
-    await new Promise<void>((resolve) => this.wss.close(() => resolve()));
-    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+      this.sockets.clear();
+      this.activeWatches.clear();
+      // Destroy idle keep-alive, held HTTP, and Chromium preconnect TCP sockets so
+      // http.Server.close() never waits up to requestTimeout (5 minutes).
+      this.server.closeAllConnections();
+      for (const socket of [...this.tcpSockets]) {
+        socket.destroy();
+      }
+      this.tcpSockets.clear();
+      await new Promise<void>((resolve) => this.wss.close(() => resolve()));
+      await serverClose;
+    })();
+    return this.stopPromise;
   }
 
   waitForHeldWrite(timeoutMs = 5000): Promise<HeldWrite> {
