@@ -291,4 +291,163 @@ describe('createSpeedPreference', () => {
     await innerPromise;
     pref2.dispose();
   });
+
+  it('surfaces active real-time lock when speed.ok=true (min=max=1) and pause/step/run_until are refused outside-real-time, and clears on time_policy free or ended', async () => {
+    const locked = refusal('outside-real-time', 'this run keeps to real time');
+    const rig = await harness.running(
+      stateEvent(
+        1,
+        { speed: 1 },
+        {
+          pause: locked,
+          step: { ...locked, min_ms: 10, max_ms: 5000 },
+          run_until: locked,
+          speed: { ok: true, reason: null, message: null, caution: null, min: 1, max: 1 },
+        },
+      ),
+    );
+    const pref = createSpeedPreference(rig.front, { initialPreferred: 4 });
+    expect(pref.get().realTimeLock).toEqual({
+      locked: true,
+      because: [],
+      reason: { code: 'outside-real-time', message: 'this run keeps to real time' },
+    });
+    expect(pref.get().effective).toBe(1);
+    expect(pref.get().preferred).toBe(4);
+
+    // Free time policy caution (outside-not-real-time) is NOT reported as locked
+    const caution = { code: 'outside-not-real-time', message: 'free time with external bridge' };
+    await rig.deliver(
+      harness.event(
+        stateEvent(
+          2,
+          { speed: 2 },
+          {
+            pause: { ok: true, reason: null, message: null, caution },
+            step: { ok: true, reason: null, message: null, caution, min_ms: 1, max_ms: 5000 },
+            run_until: { ok: true, reason: null, message: null, caution },
+            speed: { ok: true, reason: null, message: null, caution, min: 0.5, max: 100 },
+          },
+        ),
+      ),
+    );
+    expect(pref.get().realTimeLock).toBeNull();
+    expect(pref.get().effective).toBe(2);
+
+    // Run ends -> active lock cleared, idle effective restores preferred (4)
+    await rig.deliver({
+      type: 'session',
+      session: summary({
+        state: 'ended',
+        launcher: {
+          pid: 1,
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        result: { result: 'stopped', end: 'stopped', ok: true, message: 'stopped', scenario: null },
+      }),
+      allowed: serverAllowed(3, startOk),
+    });
+    expect(pref.get().realTimeLock).toBeNull();
+    expect(pref.get().effective).toBe(4);
+    pref.dispose();
+  });
+
+  it('ignores stale unbind from an earlier bindIdleCheck() on the same source without leaking subscriptions', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const pref = createSpeedPreference(rig.front, { initialPreferred: 4 });
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'fixed',
+      file: 'a.yaml',
+      loadScenarios: 'on-demand',
+      preferredSpeed: pref.preferred,
+    });
+    draft.setConnect('CAN1', 'vcan0');
+
+    const unbindA = pref.bindIdleCheck(draft);
+    const unbindB = pref.bindIdleCheck(draft);
+    expect(pref.get().effective).toBe(1);
+    expect(pref.get().realTimeLock?.locked).toBe(true);
+
+    // Calling stale unbindA must NOT detach binding B or drop the lock display
+    unbindA();
+    expect(pref.get().effective).toBe(1);
+    expect(pref.get().realTimeLock?.locked).toBe(true);
+
+    // Binding B still reacts to draft updates
+    draft.setConnect('CAN1', 'none');
+    expect(pref.get().effective).toBe(4);
+    expect(pref.get().realTimeLock).toBeNull();
+    draft.setConnect('CAN1', 'vcan0');
+    expect(pref.get().effective).toBe(1);
+
+    // Calling active unbindB cleanly unsubscribes and clears lock display
+    unbindB();
+    expect(pref.get().effective).toBe(4);
+    expect(pref.get().realTimeLock).toBeNull();
+
+    draft.dispose();
+    pref.dispose();
+  });
+
+  it('separates setPreferred() persistence (0 POST /api/time even while active or locked) from explicit live set()', async () => {
+    const locked = refusal('outside-real-time', 'only 1x');
+    const rig = await harness.running(
+      stateEvent(
+        1,
+        { speed: 1 },
+        {
+          pause: locked,
+          step: { ...locked, min_ms: 10, max_ms: 5000 },
+          run_until: locked,
+          speed: { ok: true, reason: null, message: null, caution: null, min: 1, max: 1 },
+        },
+      ),
+    );
+    const pref = createSpeedPreference(rig.front);
+
+    // Restoring or saving next-run preferred speed while a locked run is active sends 0 POST /api/time
+    // and preserves live effective speed (1)
+    pref.setPreferred(5);
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
+    expect(pref.get().preferred).toBe(5);
+    expect(pref.preferred.get()).toBe(5);
+    expect(pref.get().effective).toBe(1);
+
+    pref.setPreferred(null);
+    expect(pref.get().preferred).toBeNull();
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
+
+    expect(() => pref.setPreferred(-2)).toThrow(ActionError);
+
+    // Setting preferred=2, then run ends -> idle effective reflects saved preference (2) with 0 POST /api/time
+    pref.setPreferred(2);
+    await rig.deliver({
+      type: 'session',
+      session: summary({
+        state: 'ended',
+        launcher: {
+          pid: 1,
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        result: { result: 'stopped', end: 'stopped', ok: true, message: 'stopped', scenario: null },
+      }),
+      allowed: serverAllowed(3, startOk),
+    });
+    expect(pref.get().effective).toBe(2);
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
+
+    pref.dispose();
+  });
 });

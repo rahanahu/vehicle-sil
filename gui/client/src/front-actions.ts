@@ -760,7 +760,12 @@ export class FrontActions {
     const going =
       key === null
         ? undefined
-        : this.checks.find((c) => c.key === key && !(options.fresh && c === this.checks[0]));
+        : this.checks.find(
+            (c) =>
+              c.key === key &&
+              !(options.fresh && c === this.checks[0]) &&
+              !(c.callers.length > 0 && c.callers.every((s) => s?.aborted)),
+          );
     if (going) {
       return going.addCaller(signal);
     }

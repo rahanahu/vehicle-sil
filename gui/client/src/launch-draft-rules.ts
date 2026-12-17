@@ -134,6 +134,7 @@ export interface LaunchDraftPatch {
 export type LaunchDraftAction =
   | { readonly type: 'set-file'; readonly file: string }
   | { readonly type: 'clear-file' }
+  | { readonly type: 'clear-file-scoped' }
   | { readonly type: 'update'; readonly patch: LaunchDraftPatch }
   | { readonly type: 'set-free-run'; readonly enabled: boolean }
   | { readonly type: 'set-connect'; readonly network: string; readonly target: string | 'none' }
@@ -545,6 +546,15 @@ export function reduceLaunchDraft(
       }
       fileChanged = true;
       nextSelection = resetFileScopedFields(prevSelection, nextFile);
+      nextValidation = Object.freeze({
+        ...prevValidation,
+        paramInvalid: false,
+        recordAfterFailInvalid: false,
+      });
+      break;
+    }
+    case 'clear-file-scoped': {
+      nextSelection = resetFileScopedFields(prevSelection, prevSelection.file);
       nextValidation = Object.freeze({
         ...prevValidation,
         paramInvalid: false,
@@ -976,16 +986,6 @@ export function resolveEffectiveTimeLock(
 ): RealTimeLockInfo | null {
   const checkLock = extractTimeLock(checkResult);
   const activeConnectNetworks = Object.keys(selection.connect).sort();
-  if (selection.time_policy === 'free') {
-    if (checkLock && checkLock.because.length > 0) {
-      return Object.freeze({ locked: false, because: checkLock.because });
-    }
-    if (activeConnectNetworks.length > 0) {
-      return Object.freeze({ locked: false, because: Object.freeze(activeConnectNetworks) });
-    }
-    return checkLock ? Object.freeze({ locked: false, because: checkLock.because }) : null;
-  }
-
   const removedConnect = new Set(
     Object.keys(lastCheckedConnect).filter((net) => !Object.hasOwn(selection.connect, net)),
   );
@@ -993,14 +993,16 @@ export function resolveEffectiveTimeLock(
   // (including a role: bridge observed under a prior time_policy: 'free' check) re-locks immediately.
   const remainingFromCheck =
     checkLock !== null ? checkLock.because.filter((entry) => !removedConnect.has(entry)) : [];
+  const mergedBecause = [...new Set<string>([...remainingFromCheck, ...activeConnectNetworks])];
 
-  if (
-    activeConnectNetworks.length > 0 ||
-    remainingFromCheck.length > 0 ||
-    (checkLock?.locked === true && checkLock.because.length === 0)
-  ) {
-    const because = new Set<string>([...remainingFromCheck, ...activeConnectNetworks]);
-    return Object.freeze({ locked: true, because: Object.freeze([...because]) });
+  if (selection.time_policy === 'free') {
+    return mergedBecause.length > 0
+      ? Object.freeze({ locked: false, because: Object.freeze(mergedBecause) })
+      : null;
+  }
+
+  if (mergedBecause.length > 0 || (checkLock?.locked === true && checkLock.because.length === 0)) {
+    return Object.freeze({ locked: true, because: Object.freeze(mergedBecause) });
   }
   return null;
 }
@@ -1112,8 +1114,32 @@ export function buildCanonicalLaunchRequest(
     ctx.statusFile,
     ctx.fixedFile,
   );
-  const scenarioEval = evaluateScenarioStatus(selection.freeRun, ctx.scenarios, selection.scenario);
+  const scenariosForFile: ScenariosListState =
+    fileEval.file !== null &&
+    ctx.scenarios.status !== 'idle' &&
+    ctx.scenarios.file !== fileEval.file
+      ? Object.freeze({
+          status: 'idle',
+          file: null,
+          items: Object.freeze([]),
+          truncated: false,
+          error: null,
+        })
+      : ctx.scenarios;
+  const scenarioEval = evaluateScenarioStatus(
+    selection.freeRun,
+    scenariosForFile,
+    selection.scenario,
+  );
   const effectiveScenario = scenarioEval.scenario;
+  const hasStaticCheckScenario =
+    !selection.freeRun &&
+    effectiveScenario === null &&
+    selection.scenario === null &&
+    (ctx.checkResultScenario === undefined || ctx.checkResultScenario === null) &&
+    ctx.checkResult?.scenario !== null &&
+    ctx.checkResult?.scenario !== undefined;
+  const hasActiveScenario = effectiveScenario !== null || hasStaticCheckScenario;
   const effectiveTimeLock = resolveEffectiveTimeLock(
     selection,
     ctx.checkResult,
@@ -1157,8 +1183,16 @@ export function buildCanonicalLaunchRequest(
     }
   }
 
+  // Mutual exclusion: a scenario run cannot start paused (libs/launch/src/request/request.cpp)
+  if (hasActiveScenario && selection.start_paused) {
+    blockingReasons.push({
+      code: 'start-paused-with-scenario',
+      message: 'a scenario run cannot start paused',
+    });
+  }
+
   // Mutual exclusion: Step-0 parameters cannot be staged when running a scenario
-  if (effectiveScenario !== null && selection.parameters.length > 0) {
+  if (hasActiveScenario && selection.parameters.length > 0) {
     blockingReasons.push({
       code: 'staged-parameters-with-scenario',
       message: 'Step-0 parameters cannot be staged when running a scenario',
@@ -1227,7 +1261,7 @@ export function buildCanonicalLaunchRequest(
     if (selection.can_max_bytes !== null) rawIntent['can_max_bytes'] = selection.can_max_bytes;
   }
   if (speedForIntent !== undefined) rawIntent['speed'] = speedForIntent;
-  if (effectiveScenario === null && selection.start_paused) rawIntent['start_paused'] = true;
+  if (selection.start_paused) rawIntent['start_paused'] = true;
   if (!pauseAfter && selection.stop_at_ms !== null) rawIntent['stop_at_ms'] = selection.stop_at_ms;
   if (selection.late_tolerance_ms !== null) {
     rawIntent['late_tolerance_ms'] = selection.late_tolerance_ms;
@@ -1259,7 +1293,7 @@ export function buildCanonicalLaunchRequest(
       ? Object.freeze({
           file: checkRequest.file,
           intent: checkRequest.intent,
-          ...(effectiveScenario === null && selection.parameters.length > 0
+          ...(!hasActiveScenario && selection.parameters.length > 0
             ? { parameters: selection.parameters }
             : {}),
           key: checkRequest.key,

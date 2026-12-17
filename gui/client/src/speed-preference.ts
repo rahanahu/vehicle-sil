@@ -9,12 +9,14 @@ import {
   type TimeActionOptions,
 } from './front-types';
 import {
+  extractTimeLock,
   isSpeedWithinLimits,
   type DraftSpeed,
   type RealTimeLockInfo,
   type SpeedLimitsInfo,
 } from './launch-draft-rules';
 import type { Speed } from './protocol';
+import { isRunActive } from './session-state';
 import { type ErrorSink, type Readable, Writable, rethrowLater } from './values';
 
 /** Real-time lock view surfaced by `SpeedPreference`. */
@@ -59,6 +61,11 @@ export interface SpeedPreference extends Readable<SpeedPreferenceView> {
    * When a run is active, also calls `front.time.setSpeed(value, options)`.
    */
   set(value: DraftSpeed, options?: TimeActionOptions): Promise<void>;
+  /**
+   * Saves or restores `preferred` for future runs without sending `POST /api/time` to any active run.
+   * Passing `null` clears `preferred`.
+   */
+  setPreferred(value: DraftSpeed | null): void;
   /** Explicit clear only (never invoked by draft edits, start, or rerun). */
   clear(): void;
   /**
@@ -150,6 +157,7 @@ export function createSpeedPreference(
 
   let preferredValue: DraftSpeed | null = initialPreferred;
   let setSeq = 0;
+  let idleBindSeq = 0;
   let idleSource: IdleTimeLockSource | null = null;
   let idleUnsub: (() => void) | null = null;
   let disposed = false;
@@ -176,21 +184,45 @@ export function createSpeedPreference(
   const computeView = (): SpeedPreferenceView => {
     const active = isRunActiveForSpeed(front.status.get().run);
     const limits = computeLimits(active);
+    const session = front.low.session.session.get();
+    const liveSession = session !== null && isRunActive(session) ? session : null;
 
     let realTimeLock: SpeedPreferenceRealTimeLock | null = null;
     if (active) {
-      const speedCtrl = front.controls.get().speed;
-      if (!speedCtrl.ok && speedCtrl.reason?.code === 'outside-real-time') {
+      const controls = front.controls.get();
+      const sessionLock =
+        liveSession !== null && liveSession.result === null
+          ? extractTimeLock(liveSession.check)
+          : null;
+      const lockReasons = [
+        controls.speed.reason,
+        controls.speed.caution,
+        controls.pause.reason,
+        controls.pause.caution,
+        controls.step.reason,
+        controls.step.caution,
+        controls.run_until.reason,
+        controls.run_until.caution,
+      ].filter((r): r is Reason => r?.code === 'outside-real-time');
+
+      if (lockReasons.length > 0 || sessionLock?.locked === true) {
+        const because = sessionLock?.because ?? Object.freeze([]);
+        const fallbackMessage =
+          because.length > 0
+            ? `real-time lock active (${because.join(', ')})`
+            : 'real-time lock active';
         realTimeLock = Object.freeze({
           locked: true,
-          because: Object.freeze([]),
-          reason: speedCtrl.reason,
+          because,
+          reason:
+            lockReasons[0] ??
+            Object.freeze({ code: 'outside-real-time', message: fallbackMessage }),
         });
-      } else if (speedCtrl.caution?.code === 'outside-real-time') {
+      } else if (sessionLock && sessionLock.because.length > 0) {
         realTimeLock = Object.freeze({
-          locked: true,
-          because: Object.freeze([]),
-          reason: speedCtrl.caution,
+          locked: false,
+          because: sessionLock.because,
+          reason: null,
         });
       }
     } else {
@@ -214,9 +246,13 @@ export function createSpeedPreference(
       }
     }
 
-    // Active: authoritative live clock speed. Idle: NEVER read front.clock.speed.
+    // Active: authoritative live clock speed (never leak a prior ended session's clock speed during 'starting').
+    // Idle: NEVER read front.clock.speed.
+    const endedPriorSession = session !== null && !isRunActive(session);
     const effective: Speed = active
-      ? front.clock.get().speed
+      ? endedPriorSession
+        ? null
+        : front.clock.get().speed
       : realTimeLock?.locked
         ? 1
         : (preferredValue ?? limits.defaultSpeed);
@@ -249,6 +285,7 @@ export function createSpeedPreference(
     front.status.subscribe(recompute),
     front.controls.subscribe(recompute),
     front.low.limits.subscribe(recompute),
+    front.low.session.session.subscribe(recompute),
     front.clock.subscribe(() => {
       if (disposed) return;
       // Never read or react to clock speed while idle.
@@ -313,6 +350,21 @@ export function createSpeedPreference(
       return Promise.resolve();
     },
 
+    setPreferred: (value: DraftSpeed | null): void => {
+      if (disposed) return;
+      if (value !== null && !isValidDraftSpeedType(value)) {
+        throw new ActionError(
+          'invalid-argument',
+          'speed must be "max", a positive finite number, or null',
+          'refused',
+        );
+      }
+      if (Object.is(preferredValue, value)) return;
+      setSeq += 1;
+      preferredValue = value;
+      commitAll();
+    },
+
     clear: (): void => {
       if (disposed || preferredValue === null) return;
       setSeq += 1;
@@ -321,41 +373,45 @@ export function createSpeedPreference(
     },
 
     bindIdleCheck: (source: IdleTimeLockSource | null): (() => void) => {
+      const token = ++idleBindSeq;
       const stopPrev = idleUnsub;
       idleUnsub = null;
       idleSource = null;
       stopPrev?.();
 
-      if (disposed || source === null) {
-        if (!disposed) recompute();
+      if (disposed || source === null || idleBindSeq !== token) {
+        if (!disposed && idleBindSeq === token) recompute();
         return () => undefined;
       }
 
       idleSource = source;
       const stop = source.subscribe(() => {
-        if (disposed) return;
+        if (disposed || idleBindSeq !== token) return;
         if (isRunActiveForSpeed(front.status.get().run)) return;
         viewWritable.set(computeView());
       });
+      if (disposed || idleBindSeq !== token) {
+        stop();
+        return () => undefined;
+      }
       idleUnsub = stop;
       recompute();
 
-      let active = true;
       return () => {
-        if (!active) return;
-        active = false;
-        if (idleSource === source) {
-          idleSource = null;
-          idleUnsub = null;
-          stop();
-          if (!disposed) recompute();
-        }
+        if (idleBindSeq !== token) return;
+        idleBindSeq += 1;
+        idleSource = null;
+        const currentStop = idleUnsub;
+        idleUnsub = null;
+        currentStop?.();
+        if (!disposed) recompute();
       };
     },
 
     dispose: (): void => {
       if (disposed) return;
       disposed = true;
+      idleBindSeq += 1;
       const stopIdle = idleUnsub;
       idleUnsub = null;
       idleSource = null;

@@ -1698,4 +1698,92 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
       ctrl3.close();
     }
   });
+
+  it('ignores stale same-run keepalive OFF settlement after a newer press/release failure while preserving normal keepalive and OFF recovery', async () => {
+    await deliver(hello(1), synced(1));
+    const ctrl = createMomentary(front, 'Cab.cab.horn');
+
+    // 1. Normal keepalive OFF without any intervening press confirms and clears release_unconfirmed.
+    ctrl.press('p1');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    ctrl.releaseAll({ keepalive: true });
+    const normalKeepalive = http.expectOne('api/write');
+    expect(normalKeepalive.request.keepalive).toBe(true);
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
+    normalKeepalive.flush({ run_id: '1', operation: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().release_unconfirmed).toBe(false);
+
+    // 2. Stale keepalive OFF resolving 200 after a newer same-run release failed 409 must NOT clear release_unconfirmed.
+    ctrl.press('p2');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    ctrl.releaseAll({ keepalive: true });
+    const staleKeepalive = http.expectOne('api/write');
+    expect(staleKeepalive.request.keepalive).toBe(true);
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
+    ctrl.press('p3');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 4 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    ctrl.release('p3');
+    http
+      .expectOne('api/write')
+      .flush({ error: 'rejected' }, { status: 409, statusText: 'Conflict' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
+    staleKeepalive.flush({ run_id: '1', operation: 5 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
+    // 3. Adjacent path: newer same-run press with unknown ON (500) -> release -> earlier keepalive OFF 200 still ignored.
+    ctrl.press('p4');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 6 });
+    await Promise.resolve();
+    await Promise.resolve();
+    ctrl.releaseAll({ keepalive: true });
+    const staleKeepalive2 = http.expectOne('api/write');
+    expect(staleKeepalive2.request.keepalive).toBe(true);
+
+    ctrl.press('p5');
+    http
+      .expectOne('api/write')
+      .flush(
+        { error: { code: 'internal', message: 'boom' } },
+        { status: 500, statusText: 'Internal Server Error' },
+      );
+    await Promise.resolve();
+    await Promise.resolve();
+    ctrl.release('p5');
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
+    staleKeepalive2.flush({ run_id: '1', operation: 7 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().release_unconfirmed).toBe(true);
+
+    // 4. Subsequent normal press + release OFF 200 clears release_unconfirmed cleanly.
+    ctrl.press('p6');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 8 });
+    await Promise.resolve();
+    await Promise.resolve();
+    ctrl.release('p6');
+    http.expectOne('api/write').flush({ run_id: '1', operation: 9 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.state.get().release_unconfirmed).toBe(false);
+
+    ctrl.close();
+  });
 });

@@ -878,10 +878,12 @@ export class VsilWriteElement extends VsilWritingVariablePartElement {
       { type: 'button', 'aria-describedby': note.id },
       this.text('label', `${this.getAttribute('variable')} = ${String(value)}`),
     );
+    root.append(button);
     this.own(
       bindPinnedWriteButton({
         client,
         button,
+        root,
         tracker: tracker!,
         alive,
         onInvoke: (pinnedTarget) => {
@@ -889,7 +891,6 @@ export class VsilWriteElement extends VsilWritingVariablePartElement {
         },
       }),
     );
-    root.append(button);
     return (v: VariableView) => {
       const already = v.can_write && v.value === value;
       button.setAttribute('aria-disabled', String(!v.can_write || already));
@@ -1483,6 +1484,7 @@ export class VsilSwitchElement extends VsilWritingVariablePartElement {
       bindPinnedWriteButton({
         client,
         button,
+        root,
         tracker: tracker!,
         alive,
         onInvoke: (pinnedTarget) => {

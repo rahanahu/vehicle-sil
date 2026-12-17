@@ -131,6 +131,7 @@ export class VsilConnectElement extends Part {
       loadScenarios: 'on-demand',
     });
     const draft = resolved?.draft ?? null;
+    const frontMismatch = resolved?.frontMismatch ?? false;
 
     const network = this.getAttribute('network');
     if (!network) {
@@ -145,6 +146,21 @@ export class VsilConnectElement extends Part {
     root.append(select, notes, findings);
     setData(this, 'network', network);
 
+    if (frontMismatch) {
+      select.disabled = true;
+      select.value = 'none';
+      setData(this, 'chosen', 'none');
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'network', null);
+        setData(this, 'chosen', null);
+        setData(this, 'reverted', null);
+        setData(this, 'error', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
+
     const activeFile = (): string | null => {
       if (draft !== null) return draft.get().file;
       return explicitFile ?? pageIntent.getFile() ?? client.status.get().file ?? null;
@@ -156,13 +172,14 @@ export class VsilConnectElement extends Part {
     };
 
     const currentCheckTarget = (): { readonly file: string; readonly intent: Intent } | null => {
+      if (draft !== null) {
+        if (frontMismatch) return null;
+        const req = draft.get().checkRequest;
+        return req !== null ? { file: req.file, intent: req.intent } : null;
+      }
       const f = activeFile();
       if (f === null) return null;
-      if (resolved === null || resolved.isPageBridge()) {
-        return { file: f, intent: pageIntent.get() };
-      }
-      const req = draft!.get().checkRequest;
-      return req !== null ? { file: req.file, intent: req.intent } : null;
+      return { file: f, intent: pageIntent.get() };
     };
 
     const say = (list: HTMLElement, lines: readonly string[]) =>
@@ -308,8 +325,7 @@ export class VsilConnectElement extends Part {
       prev?.abort();
     };
 
-    const isRealDraft = (): boolean =>
-      draft !== null && resolved !== null && !resolved.isPageBridge();
+    const isRealDraft = (): boolean => draft !== null;
 
     const renderFindingsFromCheck = (result: CheckResult, intent: Intent) => {
       findings.replaceChildren(
@@ -382,6 +398,20 @@ export class VsilConnectElement extends Part {
 
     const sync = () => {
       if (!alive()) return;
+      if (draft !== null && !frontMismatch) {
+        const snap = draft.get();
+        if (
+          !snap.disposed &&
+          snap.file !== null &&
+          snap.scenarios.status === 'idle' &&
+          !snap.selection.freeRun &&
+          snap.selection.scenario !== null &&
+          chosen() !== 'none'
+        ) {
+          void draft.reloadScenarios().catch(() => undefined);
+          if (!alive() || draft.get() !== snap) return;
+        }
+      }
       const nextFile = activeFile();
       if (nextFile !== observedFile) {
         resetUiForFileChange(nextFile);
@@ -449,11 +479,8 @@ export class VsilConnectElement extends Part {
 
     if (draft !== null) {
       this.own(draft.subscribe(sync));
-    }
-    if (resolved === null || resolved.fromPageBridge) {
+    } else {
       this.own(pageIntent.subscribe(sync));
-    }
-    if (draft === null) {
       this.own(
         watch(client.status, () => {
           if (activeFile() !== observedFile) sync();

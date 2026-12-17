@@ -645,11 +645,14 @@ describe('D6: Free-Run toggle & restore', () => {
     session.draft.stageParameters({ 'Engine.gain': 2 });
 
     const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    const startPausedCb = run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
     const freeRunCb = run.querySelector<HTMLInputElement>('input[data-option="free-run"]')!;
 
-    // With scenario active + staged parameters -> refused!
+    // With scenario active + start_paused + staged parameters -> refused, keeping start_paused checkbox interactive!
     expect(startBtn.getAttribute('aria-disabled')).toBe('true');
-    expect(startBtn.dataset['reason']).toBe('staged-parameters-with-scenario');
+    expect(startBtn.dataset['reason']).toBe('start-paused-with-scenario');
+    expect(startPausedCb.checked).toBe(true);
+    expect(startPausedCb.disabled).toBe(false);
 
     // Toggle Free-Run ON: preserves scenario in selection, strips SCENARIO_SCOPED_FIELDS, allows start_paused & parameters!
     freeRunCb.checked = true;
@@ -666,14 +669,22 @@ describe('D6: Free-Run toggle & restore', () => {
       { file: 'sim-a.yaml', parameters: [{ peer: 'Engine', name: 'gain', value: 2 }] },
     );
 
-    // Toggle Free-Run OFF: restores scenario; staged parameters again block Start until cleared.
+    // Toggle Free-Run OFF: restores scenario; start_paused and staged parameters block Start until explicitly resolved.
     freeRunCb.checked = false;
     freeRunCb.dispatchEvent(new Event('change'));
     expect(session.draft.get().scenario).toBe('scenarios/brake.yaml');
     expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('start-paused-with-scenario');
+    expect(startPausedCb.checked).toBe(true);
+    expect(startPausedCb.disabled).toBe(false);
+
+    // Unchecking start_paused resolves start-paused-with-scenario; staged parameters still block until cleared.
+    startPausedCb.checked = false;
+    startPausedCb.dispatchEvent(new Event('change'));
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
     expect(startBtn.dataset['reason']).toBe('staged-parameters-with-scenario');
 
-    // Clearing staged parameters lets Start succeed with restored scenario (and omits start_paused per mutual exclusion).
+    // Clearing staged parameters lets Start succeed with restored scenario (and no start_paused).
     session.draft.clearStagedParameters();
     expect(startBtn.getAttribute('aria-disabled')).toBe('false');
     startBtn.click();
@@ -1366,5 +1377,404 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('refuses scenario + start_paused across both orders, explicit .intent, and parentless mode while keeping checkbox interactive', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
+    front.spies.scenarios.mockResolvedValue([
+      { name: 'brake.yaml', path: 'scenarios/brake.yaml', title: null },
+    ]);
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const scen = document.createElement('vsil-scenario-select');
+    const run = document.createElement('vsil-run-controls');
+    session.append(scen, run);
+    document.body.append(session);
+    await settle();
+
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    const box = run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    const pick = scen.querySelector('select')!;
+
+    // 1. Reverse order: start_paused ON first -> scenario selected -> refused with 0 starts, checkbox interactive.
+    box.click();
+    pick.value = 'scenarios/brake.yaml';
+    pick.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    expect(box.checked).toBe(true);
+    expect(box.disabled).toBe(false);
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('start-paused-with-scenario');
+    startBtn.click();
+    expect(front.spies.start).not.toHaveBeenCalled();
+
+    // Explicit .intent clearing start_paused resolves conflict canonically.
+    run.intent = { start_paused: false };
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    startBtn.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/brake.yaml' },
+      { file: 'sim-a.yaml' },
+    );
+
+    // 2. Explicit .intent adding scenario while start_paused ON -> refused with 0 starts.
+    run.intent = null;
+    pick.value = '';
+    pick.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    run.intent = { scenario: 'scenarios/brake.yaml' };
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('start-paused-with-scenario');
+    startBtn.click();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+
+    // 3. Parentless mode uses the same canonical refusal and resolves when unchecked.
+    session.remove();
+    run.intent = null;
+    const pScen = document.createElement('vsil-scenario-select');
+    pScen.client = front;
+    const pRun = document.createElement('vsil-run-controls');
+    pRun.client = front;
+    document.body.append(pScen, pRun);
+    await settle();
+
+    const pPick = pScen.querySelector('select')!;
+    const pBox = pRun.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    const pStart = pRun.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    pPick.value = 'scenarios/brake.yaml';
+    pPick.dispatchEvent(new Event('change', { bubbles: true }));
+    pBox.click();
+    await settle();
+    expect(pStart.dataset['reason']).toBe('start-paused-with-scenario');
+    pStart.click();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    pBox.click();
+    await settle();
+    pStart.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/brake.yaml' },
+      { file: 'sim-a.yaml' },
+    );
+  });
+
+  it('reloads scenarios regardless of subscriber order on re-entrant A -> B -> A return without scenario picker', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    front.spies.scenarios.mockImplementation(async (opts?: { file?: string }) => {
+      if (opts?.file === 'sim-a.yaml') {
+        return [{ name: 's.yaml', path: 'scenarios/s.yaml', title: null }];
+      }
+      return [];
+    });
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    session.fileMode = 'selector';
+    const run = document.createElement('vsil-run-controls');
+    session.append(run);
+
+    // Register subscriber BEFORE session mounts (earlier than <vsil-run-controls>'s subscription).
+    const off = session.draft.subscribe((snap) => {
+      if (snap.file === 'sim-b.yaml') {
+        session.draft.setFile('sim-a.yaml');
+        session.draft.update({ scenario: 'scenarios/s.yaml' });
+      }
+    });
+    document.body.append(session);
+    await settle();
+
+    session.draft.setFile('sim-a.yaml');
+    session.draft.update({ scenario: 'scenarios/s.yaml' });
+    await settle();
+    expect(session.draft.get().scenarios.status).toBe('loaded');
+
+    session.draft.setFile('sim-b.yaml');
+    await settle();
+    expect(session.draft.get().file).toBe('sim-a.yaml');
+    expect(session.draft.get().scenarios.status).toBe('loaded');
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/s.yaml' },
+      { file: 'sim-a.yaml' },
+    );
+    off();
+  });
+
+  it('parentless pageIntent handles re-entrant setFile+Start, isolates unset fixed files, never sends setSpeed on active run, shares preferred speed with fixed-file run, and strips Free-Run check fields', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'sim-a.yaml', simulation: true },
+        { path: 'sim-b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    front.spies.scenarios.mockResolvedValue([
+      { name: 's.yaml', path: 'scenarios/s.yaml', title: null },
+    ]);
+
+    // 1. Re-entrant pageIntent.setFile(B) + Start inside scenario-selection notification sends B (never A + S).
+    const cfg = document.createElement('vsil-config-select');
+    cfg.client = front;
+    const sc = document.createElement('vsil-scenario-select');
+    sc.client = front;
+    const run = document.createElement('vsil-run-controls');
+    run.client = front;
+    document.body.append(cfg, sc, run);
+    await settle();
+    let fired = false;
+    const off = pageIntent.subscribe((intent) => {
+      if (!fired && intent.scenario === 'scenarios/s.yaml') {
+        fired = true;
+        pageIntent.setFile('sim-b.yaml');
+        run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+      }
+    });
+    const scSel = sc.querySelector('select')!;
+    scSel.value = 'scenarios/s.yaml';
+    scSel.dispatchEvent(new Event('change', { bubbles: true }));
+    off();
+    expect(fired).toBe(true);
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'sim-b.yaml' });
+    cfg.remove();
+    sc.remove();
+    run.remove();
+    pageIntent.reset();
+
+    // 2. Parentless fixed-file A scenario picker + fixed-file B run controls when pageIntent file is unset.
+    const scA = document.createElement('vsil-scenario-select');
+    scA.client = front;
+    scA.file = 'sim-a.yaml';
+    const runB = document.createElement('vsil-run-controls');
+    runB.client = front;
+    runB.file = 'sim-b.yaml';
+    const runA = document.createElement('vsil-run-controls');
+    runA.client = front;
+    runA.file = 'sim-a.yaml';
+    document.body.append(scA, runB, runA);
+    await settle();
+    const scASel = scA.querySelector('select')!;
+    scASel.value = 'scenarios/s.yaml';
+    scASel.dispatchEvent(new Event('change', { bubbles: true }));
+    runB.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'sim-b.yaml' });
+    // Adjacent path: same-file runA shares sim-a.yaml's fixed draft.
+    runA.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/s.yaml' },
+      { file: 'sim-a.yaml' },
+    );
+
+    // 3. Parentless <vsil-time-controls> preferred speed propagates to fixed-file <vsil-run-controls file="...">.
+    const time = document.createElement('vsil-time-controls');
+    time.client = front;
+    time.speeds = '1 2 5';
+    document.body.append(time);
+    await settle();
+    const speedSel = time.querySelector('select')!;
+    speedSel.value = '5';
+    speedSel.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    runB.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({ speed: 5 }, { file: 'sim-b.yaml' });
+
+    // 4. pageIntent.update({ speed }) / reset({ speed }) while running sends 0 setSpeed calls.
+    front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
+    pageIntent.update({ speed: 2 });
+    pageIntent.reset({ speed: 2 });
+    await settle();
+    expect(front.spies.setSpeed).not.toHaveBeenCalled();
+
+    scA.remove();
+    runB.remove();
+    runA.remove();
+    time.remove();
+    await settle();
+    expect(front.subscriptions()).toBe(0);
+
+    // 5. Parentless <vsil-connect> in Free-Run strips SCENARIO_SCOPED_FIELDS from check() identically to start().
+    vi.useFakeTimers();
+    try {
+      front.cells.status.patch({
+        link: 'online',
+        run: 'none',
+        file: 'sim-b.yaml',
+        run_id: null,
+        target: null,
+      });
+      pageIntent.reset();
+      pageIntent.setFile('sim-b.yaml');
+      pageIntent.update({
+        connect: { ETH_EXT: 'eth0' },
+        scenario: 'scenarios/s.yaml',
+        case: 'c1',
+        params: { a: 1 },
+        record_after_fail_ms: 10,
+      });
+      const con = document.createElement('vsil-connect');
+      con.client = front;
+      con.network = 'ETH_EXT';
+      const freeRunCtrl = document.createElement('vsil-run-controls');
+      freeRunCtrl.client = front;
+      document.body.append(con, freeRunCtrl);
+      await vi.advanceTimersByTimeAsync(0);
+      freeRunCtrl.freeRun = true;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(front.spies.check).toHaveBeenCalledTimes(1);
+      expect(front.spies.check).toHaveBeenLastCalledWith(
+        { connect: { ETH_EXT: 'eth0' } },
+        expect.objectContaining({ file: 'sim-b.yaml' }),
+      );
+      freeRunCtrl.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+      expect(front.spies.start).toHaveBeenLastCalledWith(
+        { connect: { ETH_EXT: 'eth0' } },
+        { file: 'sim-b.yaml' },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('guards all 6 draft-consuming elements against cross-client external .draft mismatch (0 HTTP, 0 draftX mutation) and recovers cleanly', async () => {
+    const frontX = fakeFront();
+    const frontY = fakeFront();
+    frontX.cells.status.patch({ link: 'online', run: 'none', file: 'x.yaml' });
+    frontY.cells.status.patch({ link: 'online', run: 'none', file: 'y.yaml' });
+    frontY.spies.configs.mockResolvedValue({
+      files: [{ path: 'y.yaml', simulation: true }],
+      truncated: false,
+    });
+    frontY.spies.scenarios.mockResolvedValue([
+      { name: 'y-scen.yaml', path: 'scenarios/y-scen.yaml', title: null },
+    ]);
+    frontY.spies.check.mockResolvedValue({
+      result: 'usage',
+      findings: [],
+      variants: ['vY'],
+      scenario: {
+        file: 'scenarios/y-scen.yaml',
+        name: 'y-scen',
+        case: null,
+        cases: [{ name: 'cY', only: null }],
+        steps: 0,
+      },
+    });
+    frontY.spies.connections.mockResolvedValue([
+      { backend: 'packet', value: 'ethY', label: 'ethY', detail: 'up', usable: true, reason: null },
+    ]);
+
+    const draftX = createLaunchDraft(frontX, {
+      mode: 'server-default',
+      loadScenarios: 'on-demand',
+    });
+    draftX.update({ scenario: 'scenarios/x.yaml' });
+    const revBefore = draftX.get().revision;
+
+    const session = document.createElement('vsil-session');
+    session.client = frontY;
+    session.draft = draftX;
+
+    const cfg = document.createElement('vsil-config-select');
+    const scen = document.createElement('vsil-scenario-select');
+    const variant = document.createElement('vsil-variant-select');
+    const kase = document.createElement('vsil-case-select');
+    const conn = document.createElement('vsil-connect');
+    conn.network = 'ETH_EXT';
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, scen, variant, kase, conn, run);
+    document.body.append(session);
+    await settle();
+
+    // All 6 elements mark client-mismatch, disable controls, emit 0 HTTP to X or Y, and do NOT promote/mutate draftX.
+    for (const el of [cfg, scen, variant, kase, conn]) {
+      expect(el.dataset['reason']).toBe('client-mismatch');
+      expect(el.querySelector('select')!.disabled).toBe(true);
+    }
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('client-mismatch');
+    for (const cb of run.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+      expect(cb.disabled).toBe(true);
+    }
+
+    // Attempt every user interaction & reconnect while mismatched: 0 HTTP to X or Y, 0 mutations to draftX.
+    conn.querySelector('select')!.dispatchEvent(new Event('pointerdown'));
+    conn.querySelector('select')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    for (const el of [cfg, scen, variant, kase, conn]) {
+      el.querySelector('select')!.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    const pausedCb = run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    pausedCb.checked = true;
+    pausedCb.dispatchEvent(new Event('change'));
+    run.recordCan = true;
+    startBtn.click();
+    frontY.cells.status.patch({ link: 'offline' });
+    frontY.cells.status.patch({ link: 'online' });
+    await settle();
+
+    expect(draftX.get().mode).toBe('server-default');
+    expect(draftX.get().revision).toBe(revBefore);
+    expect(draftX.get().disposed).toBe(false);
+    expect(frontX.spies.configs).not.toHaveBeenCalled();
+    expect(frontX.spies.scenarios).not.toHaveBeenCalled();
+    expect(frontX.spies.check).not.toHaveBeenCalled();
+    expect(frontX.spies.connections).not.toHaveBeenCalled();
+    expect(frontX.spies.start).not.toHaveBeenCalled();
+    expect(frontY.spies.configs).not.toHaveBeenCalled();
+    expect(frontY.spies.scenarios).not.toHaveBeenCalled();
+    expect(frontY.spies.check).not.toHaveBeenCalled();
+    expect(frontY.spies.connections).not.toHaveBeenCalled();
+    expect(frontY.spies.start).not.toHaveBeenCalled();
+
+    // Re-aligning session.draft to a draft owned by frontY restores all 6 elements cleanly on frontY.
+    const draftY = createLaunchDraft(frontY, {
+      mode: 'server-default',
+      loadScenarios: 'on-demand',
+    });
+    session.draft = draftY;
+    await settle();
+    await settle();
+
+    for (const el of [cfg, scen, variant, kase, conn]) {
+      expect(el.dataset['reason']).toBeUndefined();
+    }
+    expect(cfg.querySelector('select')!.disabled).toBe(false);
+    expect(cfg.querySelector('select')!.value).toBe('y.yaml');
+    expect(scen.querySelector('select')!.disabled).toBe(false);
+    expect(variant.querySelector('select')!.disabled).toBe(false);
+    expect(conn.querySelector('select')!.disabled).toBe(false);
+    expect(frontY.spies.configs).toHaveBeenCalledTimes(1);
+    expect(frontY.spies.scenarios).toHaveBeenCalledTimes(1);
+    expect(frontY.spies.check).toHaveBeenCalledTimes(1);
+    conn.querySelector('select')!.dispatchEvent(new Event('pointerdown'));
+    await settle();
+    expect(frontY.spies.connections).toHaveBeenCalledTimes(1);
+
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(frontY.spies.start).toHaveBeenCalledTimes(1);
+    expect(frontX.spies.start).not.toHaveBeenCalled();
+
+    session.remove();
+    await settle();
+    draftX.dispose();
+    draftY.dispose();
   });
 });

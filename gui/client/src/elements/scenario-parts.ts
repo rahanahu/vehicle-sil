@@ -44,11 +44,23 @@ export class VsilScenarioSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', {}, new Option(uiText('no-scenario'), ''));
     root.append(select);
+
+    if (frontMismatch) {
+      select.disabled = true;
+      select.value = '';
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'scenarioStatus', null);
+        setData(this, 'freeRun', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
 
     select.addEventListener('change', () => {
       if (!alive()) return;
@@ -56,7 +68,6 @@ export class VsilScenarioSelectElement extends Part {
     });
 
     let renderedItems: readonly ScenarioFile[] = [];
-    let requestedIdleFile: string | null = null;
 
     const sameItems = (a: readonly ScenarioFile[], b: readonly ScenarioFile[]): boolean =>
       a.length === b.length &&
@@ -68,7 +79,6 @@ export class VsilScenarioSelectElement extends Part {
       setData(this, 'freeRun', snap.selection.freeRun ? 'true' : null);
 
       if (snap.file === null) {
-        requestedIdleFile = null;
         if (renderedItems.length > 0 || select.options.length !== 1) {
           renderedItems = [];
           select.replaceChildren(new Option(uiText('no-scenario'), ''));
@@ -77,8 +87,7 @@ export class VsilScenarioSelectElement extends Part {
         return;
       }
 
-      if (snap.scenarios.status === 'idle' && requestedIdleFile !== snap.file) {
-        requestedIdleFile = snap.file;
+      if (!snap.disposed && snap.scenarios.status === 'idle') {
         void draft.reloadScenarios().catch(() => undefined);
         if (!alive() || draft.get() !== snap) return;
       }
@@ -161,12 +170,21 @@ export class VsilVariantSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', { disabled: '' }, new Option(uiText('no-variants'), ''));
     root.append(select);
     setData(this, 'variants', 'none');
+
+    if (frontMismatch) {
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'variants', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
 
     select.addEventListener('change', () => {
       if (!alive()) return;
@@ -338,12 +356,21 @@ export class VsilCaseSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', { disabled: '' }, new Option(uiText('no-cases'), ''));
     root.append(select);
     setData(this, 'cases', 'none');
+
+    if (frontMismatch) {
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'cases', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
 
     select.addEventListener('change', () => {
       if (!alive()) return;
@@ -353,7 +380,6 @@ export class VsilCaseSelectElement extends Part {
     let activeKey: string | null = null;
     let loadedKey: string | null = null;
     let failedKey: string | null = null;
-    let requestedScenariosFile: string | null = null;
     let fetchSeq = 0;
     let controller: AbortController | null = null;
 
@@ -415,17 +441,14 @@ export class VsilCaseSelectElement extends Part {
     const syncFromDraft = (snap: LaunchDraftSnapshot) => {
       if (!alive()) return;
       if (
+        !snap.disposed &&
         snap.file !== null &&
         snap.scenarios.status === 'idle' &&
         !snap.selection.freeRun &&
-        snap.selection.scenario !== null &&
-        requestedScenariosFile !== snap.file
+        snap.selection.scenario !== null
       ) {
-        requestedScenariosFile = snap.file;
         void draft.reloadScenarios().catch(() => undefined);
         if (!alive() || draft.get() !== snap) return;
-      } else if (snap.file !== requestedScenariosFile) {
-        requestedScenariosFile = null;
       }
 
       const nextKey = keyFor(snap);

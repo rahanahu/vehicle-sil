@@ -2,8 +2,16 @@
 // the page's shared connection (`connect()`) while it is in the document.
 import { connect, watch } from '../index';
 import type { Front, FrontControls, LaunchDraft, OperationName, SpeedPreference } from '../index';
-import { borrowPageBridge, isDraftCapableFront } from './page-intent';
+import { borrowPageBridge, borrowPageSpeedPreference, isDraftCapableFront } from './page-intent';
 import { onReasonTextChange, reasonText } from './reasons';
+
+const LAUNCH_DRAFT_FRONT_SYMBOL = Symbol.for('vehicle-sil.launch-draft.front');
+
+/** @internal Returns the owning `Front` attached by `createLaunchDraft()`, or `null` for custom stubs. */
+export function draftFrontOf(draft: LaunchDraft): Front | null {
+  const owner: unknown = Reflect.get(draft as object, LAUNCH_DRAFT_FRONT_SYMBOL);
+  return owner !== null && typeof owner === 'object' ? (owner as Front) : null;
+}
 
 let ids = 0;
 
@@ -26,10 +34,8 @@ export interface SessionHost extends HTMLElement {
 /** Resolved `LaunchDraft` handle for a part's current binding. */
 export interface ResolvedDraft {
   readonly draft: LaunchDraft;
-  /** True when backed by a parentless `pageIntent` compatibility bridge (not `<vsil-session>` or explicit `.draft`). */
-  readonly fromPageBridge: boolean;
-  /** Live check: true when this draft is currently aligned with `pageIntent`. */
-  readonly isPageBridge: () => boolean;
+  /** True when an externally injected `LaunchDraft` belongs to a different `Front` than this element's active `client`. */
+  readonly frontMismatch: boolean;
 }
 
 /** Finds the nearest enclosing `<vsil-session>`, traversing across Shadow DOM boundaries if present. */
@@ -245,30 +251,34 @@ export abstract class VsilPartElement extends HTMLElement {
     },
   ): ResolvedDraft | null {
     if (explicitDraft !== null) {
-      if (options?.selectorMode) {
+      const owner = draftFrontOf(explicitDraft);
+      const frontMismatch = owner !== null && owner !== client;
+      if (!frontMismatch && options?.selectorMode) {
         explicitDraft.enableSelectorMode({ initialFilePolicy: 'default' });
       }
-      return { draft: explicitDraft, fromPageBridge: false, isPageBridge: () => false };
+      return { draft: explicitDraft, frontMismatch };
     }
 
     const explicitFile = options?.explicitFile || null;
     const session = this.#session;
     if (session !== null) {
       this.#borrowedSessionDraft = true;
-      if (options?.selectorMode) {
-        session._enableSelectorMode();
-      }
       const parentDraft = session.draft;
+      const parentOwner = draftFrontOf(parentDraft);
+      const parentMismatch = parentOwner !== null && parentOwner !== client;
       if (explicitFile !== null) {
         const snap = parentDraft.get();
-        if (snap.mode === 'fixed' && snap.file === explicitFile) {
-          return { draft: parentDraft, fromPageBridge: false, isPageBridge: () => false };
+        if (snap.mode === 'fixed' && snap.file === explicitFile && !parentMismatch) {
+          return { draft: parentDraft, frontMismatch: false };
         }
         const borrowed = session._borrowFixedDraft(explicitFile);
         this.own(borrowed.release);
-        return { draft: borrowed.draft, fromPageBridge: false, isPageBridge: () => false };
+        return { draft: borrowed.draft, frontMismatch: false };
       }
-      return { draft: parentDraft, fromPageBridge: false, isPageBridge: () => false };
+      if (options?.selectorMode) {
+        session._enableSelectorMode();
+      }
+      return { draft: parentDraft, frontMismatch: parentMismatch };
     }
 
     if (!isDraftCapableFront(client)) return null;
@@ -278,7 +288,7 @@ export abstract class VsilPartElement extends HTMLElement {
       ...(options?.loadScenarios !== undefined ? { loadScenarios: options.loadScenarios } : {}),
     });
     this.own(bridged.release);
-    return { draft: bridged.draft, fromPageBridge: true, isPageBridge: bridged.isPageBridge };
+    return { draft: bridged.draft, frontMismatch: false };
   }
 
   /** Resolves the `LaunchDraft` for this part (assumes a draft-capable `Front`). */
@@ -307,7 +317,7 @@ export abstract class VsilPartElement extends HTMLElement {
       this.#borrowedSessionSpeed = true;
       return this.#session.speedPreference;
     }
-    const bridged = borrowPageBridge(client);
+    const bridged = borrowPageSpeedPreference(client);
     this.own(bridged.release);
     return bridged.speedPreference;
   }

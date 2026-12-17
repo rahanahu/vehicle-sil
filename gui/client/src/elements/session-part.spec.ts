@@ -3,7 +3,7 @@ import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
 import { helloMsg } from '../testing/front-harness';
 import { buildProtocolExample } from '../testing/protocol-fixtures';
-import { ActionError, createLaunchDraft } from '../index';
+import { ActionError, createLaunchDraft, createSpeedPreference } from '../index';
 import type { ConfigList, CreateFrontOptions, FrontStatus } from '../index';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
@@ -1398,5 +1398,133 @@ describe('<vsil-config-select>', () => {
       sharedDraft.dispose();
       realFront.close();
     }
+  });
+
+  it('keeps fixed-file launch speed aligned on re-entrant speedPreference replacement (draft and dispose notifications)', async () => {
+    for (const reentry of ['draft', 'dispose'] as const) {
+      const front = fakeFront();
+      const session = document.createElement('vsil-session');
+      session.client = front;
+      session.file = 'a.yaml';
+      const run = document.createElement('vsil-run-controls');
+      run.file = 'b.yaml';
+      const time = document.createElement('vsil-time-controls');
+      time.speeds = '0.5 1 2 5';
+      session.append(run, time);
+      document.body.append(session);
+      await settle();
+
+      const oldPref = session.speedPreference;
+      const two = createSpeedPreference(front, { initialPreferred: 2 });
+      const five = createSpeedPreference(front, { initialPreferred: 5 });
+      const off =
+        reentry === 'dispose'
+          ? oldPref.subscribe((v) => {
+              if (v.disposed) session.speedPreference = five;
+            })
+          : session.draft.subscribe((v) => {
+              if (v.startRequest?.intent.speed === 2 && session.speedPreference === two) {
+                session.speedPreference = five;
+              }
+            });
+      try {
+        session.speedPreference = two;
+        await settle();
+        const select = time.querySelector('select')!;
+        expect(session.speedPreference).toBe(five);
+        expect(select.value).toBe('5');
+        run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+        await settle();
+        select.value = '0.5';
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        await settle();
+        run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+        await settle();
+        expect(front.spies.setSpeed).not.toHaveBeenCalled();
+        expect(front.spies.start.mock.calls).toEqual([
+          [{ speed: 5 }, { file: 'b.yaml' }],
+          [{ speed: 0.5 }, { file: 'b.yaml' }],
+        ]);
+      } finally {
+        off();
+        session.remove();
+        await settle();
+        two.dispose();
+        five.dispose();
+      }
+    }
+  });
+
+  it('preserves external .draft ownership and refuses Start when session.client mismatches .draft front, recovering once cleared or replaced', async () => {
+    const frontX = fakeFront();
+    const frontY = fakeFront();
+    frontX.cells.status.patch({ link: 'online', run: 'none', file: 'a.yaml' });
+    frontY.cells.status.patch({ link: 'online', run: 'none', file: 'b.yaml' });
+
+    const externalDraft = createLaunchDraft(frontX, { mode: 'fixed', file: 'a.yaml' });
+    const session = document.createElement('vsil-session');
+    session.client = frontX;
+    session.draft = externalDraft;
+    const run = document.createElement('vsil-run-controls');
+    session.append(run);
+    document.body.append(session);
+    await settle();
+
+    // Switch session.client to frontY while externalDraft belongs to frontX.
+    session.client = frontY;
+    await settle();
+    expect(session.front).toBe(frontY);
+    expect(session.draft).toBe(externalDraft);
+    expect(externalDraft.get().disposed).toBe(false);
+
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('client-mismatch');
+    startBtn.click();
+    await settle();
+    expect(frontX.spies.start).not.toHaveBeenCalled();
+    expect(frontY.spies.start).not.toHaveBeenCalled();
+
+    // Clearing .draft restores owned draft on frontY and sends 1 clean start to frontY.
+    session.draft = null;
+    await settle();
+    expect(externalDraft.get().disposed).toBe(false);
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(frontX.spies.start).not.toHaveBeenCalled();
+    expect(frontY.spies.start).toHaveBeenCalledTimes(1);
+    expect(frontY.spies.start).toHaveBeenLastCalledWith({}, { file: 'b.yaml' });
+
+    externalDraft.dispose();
+  });
+
+  it('preserves same-turn session.draft.setFile(A) over pre-mount config.value=B even before first draft access', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'a.yaml' });
+    front.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'a.yaml', simulation: true },
+        { path: 'b.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const cfg = document.createElement('vsil-config-select');
+    const run = document.createElement('vsil-run-controls');
+    cfg.value = 'b.yaml';
+    session.append(cfg, run);
+    document.body.append(session);
+    // Same-turn explicit file selection after mount without prior session.draft access.
+    session.draft.setFile('a.yaml');
+    await settle();
+
+    expect(session.draft.get().file).toBe('a.yaml');
+    expect(cfg.querySelector('select')!.value).toBe('a.yaml');
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'a.yaml' });
   });
 });

@@ -382,16 +382,19 @@ describe('launch-draft-rules (pure core)', () => {
     }).state;
 
     // With scenario active:
-    // - start_paused omitted, stop_at_ms omitted (because after_scenario='pause'), can_max_bytes omitted (record_can=false)
-    // - stopAtInvalid is masked by pauseAfter; staged-parameters-with-scenario, paramInvalid, recordAfterFailInvalid block start
+    // - start_paused is NOT silently stripped and blocks start with start-paused-with-scenario
+    // - stop_at_ms omitted (because after_scenario='pause'), can_max_bytes omitted (record_can=false)
+    // - stopAtInvalid is masked by pauseAfter; start-paused-with-scenario, staged-parameters-with-scenario,
+    //   paramInvalid, recordAfterFailInvalid block start
     const withScenario = buildCanonicalLaunchRequest(state, baseCtx());
     expect(withScenario.checkRequest).not.toBeNull();
     expect(withScenario.checkRequest?.intent.scenario).toBe('scenarios/brake.yaml');
     expect(withScenario.checkRequest?.intent.after_scenario).toBe('pause');
-    expect(withScenario.checkRequest?.intent.start_paused).toBeUndefined();
+    expect(withScenario.checkRequest?.intent.start_paused).toBe(true);
     expect(withScenario.checkRequest?.intent.stop_at_ms).toBeUndefined();
     expect(withScenario.checkRequest?.intent.can_max_bytes).toBeUndefined();
     expect(withScenario.blockingReasons.map((r) => r.code)).toEqual([
+      'start-paused-with-scenario',
       'staged-parameters-with-scenario',
       'invalid-record-after-fail',
       'invalid-scenario-param',
@@ -662,5 +665,124 @@ describe('launch-draft-rules (pure core)', () => {
     expect(built.effectiveTimeLock).toEqual({ locked: true, because: ['CanBridge'] });
     expect(built.checkRequest?.intent.speed).toBeUndefined();
     expect(built.startRequest?.intent.speed).toBeUndefined();
+  });
+
+  it('refuses start_paused and staged parameters on config static check.scenario, ignores stale cross-scenario check, and cleans time_policy free connect causes', () => {
+    const staticCheck = makeCheckResult({
+      scenario: { file: 'scenarios/embedded.yaml', name: 'Embedded', steps: 2, end_ms: null },
+    });
+
+    let state = createInitialLaunchDraftState(undefined, 'sim-a.yaml');
+    state = reduceLaunchDraft(state, { type: 'update', patch: { start_paused: true } }).state;
+    state = reduceLaunchDraft(state, {
+      type: 'stage-parameters',
+      writes: [{ peer: 'ecu.a', name: 'gain', value: 1 }],
+    }).state;
+
+    // Static scenario in checkResult (checkResultScenario === null) blocks both start_paused and staged parameters
+    const staticBlocked = buildCanonicalLaunchRequest(
+      state,
+      baseCtx({ checkResult: staticCheck, checkResultScenario: null }),
+    );
+    expect(staticBlocked.blockingReasons.map((r) => r.code)).toEqual([
+      'start-paused-with-scenario',
+      'staged-parameters-with-scenario',
+    ]);
+    expect(staticBlocked.startRequest).toBeNull();
+
+    // Toggling FreeRun ON lifts both static-scenario refusals
+    const staticFree = buildCanonicalLaunchRequest(
+      reduceLaunchDraft(state, { type: 'set-free-run', enabled: true }).state,
+      baseCtx({ checkResult: staticCheck, checkResultScenario: null }),
+    );
+    expect(staticFree.startRefusal).toBeNull();
+    expect(staticFree.startRequest?.intent.start_paused).toBe(true);
+    expect(staticFree.startRequest?.parameters).toEqual([
+      { peer: 'ecu.a', name: 'gain', value: 1 },
+    ]);
+
+    // Stale checkResult from a previously selected explicit scenario does NOT falsely block after clearing scenario
+    const staleAfterClear = buildCanonicalLaunchRequest(
+      state,
+      baseCtx({ checkResult: staticCheck, checkResultScenario: 'scenarios/brake.yaml' }),
+    );
+    expect(staleAfterClear.startRefusal).toBeNull();
+    expect(staleAfterClear.startRequest?.intent.start_paused).toBe(true);
+
+    // clear-file-scoped resets FILE_SCOPED_FIELDS while preserving file: unset and independent fields
+    let serverDefaultState = createInitialLaunchDraftState({
+      variant: 'v1',
+      scenario: 'scenarios/brake.yaml',
+      case: 'nominal',
+      params: { k: 1 },
+      after_scenario: 'pause',
+      connect: { CAN1: 'vcan0' },
+      start_paused: true,
+      record_after_fail_ms: 500,
+      parameters: [{ peer: 'ecu.a', name: 'gain', value: 2 }],
+    });
+    serverDefaultState = reduceLaunchDraft(serverDefaultState, {
+      type: 'set-validation',
+      validation: { stopAtInvalid: true, paramInvalid: true, recordAfterFailInvalid: true },
+    }).state;
+    const cleared = reduceLaunchDraft(serverDefaultState, { type: 'clear-file-scoped' });
+    expect(cleared.changed).toBe(true);
+    expect(cleared.fileChanged).toBe(false);
+    expect(cleared.state.selection.file).toEqual({ kind: 'unset' });
+    for (const field of FILE_SCOPED_FIELDS) {
+      expect(cleared.state.selection[field]).toEqual(DEFAULT_LAUNCH_DRAFT_SELECTION[field]);
+    }
+    expect(cleared.state.selection.start_paused).toBe(true);
+    expect(cleared.state.selection.record_after_fail_ms).toBe(500);
+    expect(cleared.state.validation).toEqual({
+      stopAtInvalid: true,
+      paramInvalid: false,
+      recordAfterFailInvalid: false,
+    });
+
+    // resolveEffectiveTimeLock under time_policy: 'free' drops removed connect and merges new connect with bridge
+    const freeState = reduceLaunchDraft(createInitialLaunchDraftState(undefined, 'sim-a.yaml'), {
+      type: 'update',
+      patch: { time_policy: 'free' },
+    }).state;
+    expect(
+      resolveEffectiveTimeLock(
+        freeState.selection,
+        makeCheckResult({ raw: { time_lock: { locked: false, because: ['CAN1'] } } }),
+        { CAN1: 'vcan0' },
+      ),
+    ).toBeNull();
+    const freeWithConnect = reduceLaunchDraft(freeState, {
+      type: 'set-connect',
+      network: 'CAN1',
+      target: 'vcan0',
+    }).state;
+    expect(
+      resolveEffectiveTimeLock(
+        freeWithConnect.selection,
+        makeCheckResult({ raw: { time_lock: { locked: false, because: ['CanBridge'] } } }),
+        {},
+      ),
+    ).toEqual({ locked: false, because: ['CanBridge', 'CAN1'] });
+
+    // Stale scenarios list belonging to sim-a.yaml must NEVER confirm a scenario for sim-b.yaml
+    const bWithScenario = reduceLaunchDraft(
+      createInitialLaunchDraftState(undefined, 'sim-b.yaml'),
+      {
+        type: 'update',
+        patch: { scenario: 'scenarios/brake.yaml' },
+      },
+    ).state;
+    const crossFileBuilt = buildCanonicalLaunchRequest(
+      bWithScenario,
+      baseCtx({
+        scenarios: loadedScenarios('sim-a.yaml', ['scenarios/brake.yaml']),
+      }),
+    );
+    expect(crossFileBuilt.file).toBe('sim-b.yaml');
+    expect(crossFileBuilt.scenario).toBeNull();
+    expect(crossFileBuilt.scenarioStatus).toBe('idle');
+    expect(crossFileBuilt.startRefusal?.code).toBe('scenarios-not-loaded');
+    expect(crossFileBuilt.startRequest).toBeNull();
   });
 });
