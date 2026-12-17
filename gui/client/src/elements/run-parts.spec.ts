@@ -32,6 +32,8 @@ const buttons = (part: HTMLElement) => [...part.querySelectorAll('button')];
 const button = (part: HTMLElement, name: string) =>
   buttons(part).find((b) => b.textContent === name)!;
 const described = (b: HTMLElement) => document.getElementById(b.getAttribute('aria-describedby')!)!;
+const touch = (element: EventTarget, type: string, pointerId: number) =>
+  element.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId, pointerType: 'touch' }));
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -919,7 +921,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     front.cells.status.patch({ run: 'running', run_id: 'run-B', target: TARGET_B });
     window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'touch' }));
-    stopBtn.click();
+    touch(stopBtn, 'click', 1);
     await settle();
     expect(front.spies.stop).not.toHaveBeenCalled();
 
@@ -933,7 +935,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
       }),
     );
     window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 3, pointerType: 'touch' }));
-    stopBtn.click();
+    touch(stopBtn, 'click', 3);
     await settle();
     expect(front.spies.stop).not.toHaveBeenCalled();
 
@@ -946,7 +948,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
       }),
     );
     window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 4, pointerType: 'touch' }));
-    stopBtn.click();
+    touch(stopBtn, 'click', 4);
     await settle();
     expect(front.spies.stop).toHaveBeenCalledTimes(1);
     expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
@@ -1016,7 +1018,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     front.cells.status.patch({ run: 'starting', run_id: null, target: null });
     front.cells.status.patch({ run: 'none', run_id: null, target: null });
     window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 10, pointerType: 'touch' }));
-    startBtn.click();
+    touch(startBtn, 'click', 10);
     await settle();
     expect(front.spies.start).not.toHaveBeenCalled();
 
@@ -1030,9 +1032,114 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
       }),
     );
     window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 12, pointerType: 'touch' }));
-    startBtn.click();
+    touch(startBtn, 'click', 12);
     await settle();
     expect(front.spies.start).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['direct', 'label', 'link to label', 'recreated label control'])(
+    'keeps a %s tap pinned across release and delayed compatibility events',
+    async (path) => {
+      const front = fakeFront();
+      front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
+      front.cells.controls.patch({ pause: ok() });
+      const part = await mount('vsil-time-controls', front);
+      const original = button(part, 'Pause');
+      const label = document.createElement('label');
+      const link = document.createElement('a');
+      link.href = '#help';
+      link.textContent = 'Help';
+      label.textContent = 'Pause';
+      label.append(link, part);
+      document.body.append(label);
+      await settle();
+
+      vi.useFakeTimers();
+      try {
+        const surface = path === 'direct' ? original : label;
+        touch(path === 'link to label' ? link : surface, 'pointerdown', 42);
+        front.cells.status.patch({ target: TARGET_A_OTHER_INST });
+        if (path === 'recreated label control') {
+          part.setAttribute('label-pause', 'Halt');
+          await Promise.resolve();
+          expect(label.control).not.toBe(original);
+        }
+        const live = label.control as HTMLButtonElement;
+        touch(surface, 'pointerup', 42);
+        vi.runOnlyPendingTimers();
+
+        // Browser mousedown belongs to the old tap despite the task boundary.
+        const compat = new MouseEvent('mousedown', { bubbles: true, button: 0 });
+        Object.defineProperty(compat, 'sourceCapabilities', {
+          value: { firesTouchEvents: true },
+        });
+        surface.dispatchEvent(compat);
+        touch(surface, 'click', 42);
+        expect(front.spies.pause).not.toHaveBeenCalled();
+
+        // A fresh tap, including label forwarding, commits exactly once.
+        const nextSurface = path === 'direct' ? live : label;
+        touch(nextSurface, 'pointerdown', 43);
+        touch(nextSurface, 'pointerup', 43);
+        vi.runOnlyPendingTimers();
+        touch(nextSurface, 'click', 43);
+        expect(front.spies.pause).toHaveBeenCalledExactlyOnceWith({ target: TARGET_A_OTHER_INST });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('allows independent clicks after a touch without a click or a canceled touch', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
+    front.cells.controls.patch({ stop: ok() });
+    const stop = button(await mount('vsil-run-controls', front), 'Stop');
+
+    touch(stop, 'pointerdown', 42);
+    front.cells.status.patch({ run_id: TARGET_B.run_id, target: TARGET_B });
+    touch(stop, 'pointerup', 42);
+    stop.click();
+    touch(stop, 'click', 42);
+    expect(front.spies.stop).toHaveBeenCalledExactlyOnceWith({ target: TARGET_B });
+
+    touch(stop, 'pointerdown', 43);
+    touch(stop, 'pointercancel', 43);
+    touch(stop, 'click', 43);
+    stop.click();
+    expect(front.spies.stop).toHaveBeenCalledTimes(2);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+    // Mouse-only input still pins at mousedown, including with no capabilities.
+    touch(stop, 'pointerdown', 44);
+    touch(stop, 'pointerup', 44);
+    stop.dispatchEvent(new MouseEvent('mousedown', { button: 0 }));
+    front.cells.status.patch({ run_id: TARGET_A.run_id, target: TARGET_A });
+    stop.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+    stop.click();
+    expect(front.spies.stop).toHaveBeenCalledTimes(2);
+    stop.click();
+    expect(front.spies.stop).toHaveBeenCalledTimes(3);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_A });
+
+    touch(stop, 'pointerdown', 45);
+    front.cells.status.patch({ run_id: TARGET_B.run_id, target: TARGET_B });
+    touch(stop, 'pointerup', 45);
+    stop.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
+    stop.dispatchEvent(new KeyboardEvent('keyup', { key: ' ' }));
+    stop.click();
+    touch(stop, 'click', 45);
+    expect(front.spies.stop).toHaveBeenCalledTimes(4);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+    touch(stop, 'pointerdown', 46);
+    stop.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
+    front.cells.status.patch({ run_id: TARGET_A.run_id, target: TARGET_A });
+    touch(stop, 'pointerup', 46);
+    stop.dispatchEvent(new KeyboardEvent('keyup', { key: ' ' }));
+    stop.click();
+    touch(stop, 'click', 46);
+    expect(front.spies.stop).toHaveBeenCalledTimes(4);
   });
 
   it('resets speed select pin on Escape (real Chromium keyboard) so next Run B change is not dropped', async () => {

@@ -706,3 +706,83 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
     }
   });
 });
+
+test.describe('U1 touch activation', () => {
+  test.use({ hasTouch: true });
+
+  for (const [surface, control, endpoint, recovery] of [
+    ['[data-action=stop]', '[data-action=stop]', /\/api\/(stop-session|run\/stop|stop)$/, 'tap'],
+    ['vsil-time-controls button', 'vsil-time-controls button', /\/api\/time$/, 'keyboard'],
+    ['vsil-switch button', 'vsil-switch button', /\/api\/write$/, 'mouse'],
+    ['#enable-label', 'vsil-switch button', /\/api\/write$/, 'tap'],
+  ] as const) {
+    test(`pins a tap on ${surface} through a run replacement`, async ({ context, page }) => {
+      const server = new MockGuiServer({
+        initialRun: { runId: '1' },
+        routes: {
+          '/': {
+            contentType: 'text/html',
+            body: `<!doctype html><vsil-session>
+              <label><span id="enable-label" style="font-size: 24px">Engine</span>
+                <vsil-switch variable="Engine.engine.enable"></vsil-switch>
+              </label>
+              <div><vsil-time-controls></vsil-time-controls></div>
+              <div><vsil-run-controls></vsil-run-controls></div>
+              </vsil-session><script type="module" src="/vsil/vehicle-sil-gui-elements.mjs"></script>`,
+          },
+        },
+      });
+      await server.start();
+      try {
+        await page.goto(server.urlFor('/'));
+        const button = page.locator(control).first();
+        await expect(button).toHaveAttribute('aria-disabled', 'false');
+        const cdp = await context.newCDPSession(page);
+        const box = (await page.locator(surface).first().boundingBox())!;
+        const touchPoints = [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }];
+        const requests: unknown[] = [];
+        page.on('request', (request) => {
+          if (request.method() === 'POST' && endpoint.test(request.url())) {
+            requests.push(request.postDataJSON());
+          }
+        });
+        await button.evaluate((element) => {
+          element.addEventListener('click', (ev) => {
+            if (ev.isTrusted && ev instanceof PointerEvent && ev.pointerType === 'touch') {
+              element.setAttribute('data-touch-clicked', 'true');
+            }
+          });
+        });
+
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints });
+        server.switchTarget({ runId: '2', values: { Engine: { 'engine.enable': false } } });
+        await page.waitForFunction(() => {
+          const session = document.querySelector('vsil-session') as HTMLElement & {
+            front: { status: { get: () => { target: { run_id: string } | null } } };
+          };
+          return session.front.status.get().target?.run_id === '2';
+        });
+        await expect(button).toHaveAttribute('aria-disabled', 'false');
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+
+        // Ensure the browser really generated a click, including label forwarding.
+        await expect(button).toHaveAttribute('data-touch-clicked', 'true');
+        expect(requests).toHaveLength(0);
+
+        if (recovery === 'tap') {
+          await page.locator(surface).first().tap();
+        } else {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints });
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+          if (recovery === 'keyboard') await button.press('Space');
+          else await button.click();
+        }
+        await expect
+          .poll(() => requests)
+          .toEqual([expect.objectContaining({ instance: 'inst-a', run_id: '2' })]);
+      } finally {
+        await server.stop();
+      }
+    });
+  }
+});

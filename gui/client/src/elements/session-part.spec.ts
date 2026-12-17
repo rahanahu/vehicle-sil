@@ -49,6 +49,63 @@ afterEach(() => {
 });
 
 describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () => {
+  it.each(['draft', 'speed', 'switch', 'null'] as const)(
+    'retires resources read during detached disposal: %s',
+    async (mode) => {
+      const a = fakeFront();
+      const b = fakeFront();
+      const session = document.createElement('vsil-session');
+      session.client = a;
+      document.body.append(session);
+      const old = session.draft;
+      let replacement = old;
+      old.subscribe((state) => {
+        if (!state.disposed) return;
+        if (mode === 'switch') session.client = b;
+        if (mode === 'speed') session.speedPreference.get();
+        else replacement = session.draft;
+      });
+      session.remove();
+      if (mode === 'null') session.client = null;
+      else if (mode !== 'switch') session.client = b;
+      await settle();
+      if (mode === 'switch') expect(replacement).not.toBe(old);
+      expect(replacement.get().disposed).toBe(true);
+      expect(a.subscriptions()).toBe(0);
+      expect(b.subscriptions()).toBe(0);
+      expect(a.close).not.toHaveBeenCalled();
+      expect(b.close).not.toHaveBeenCalled();
+      document.body.append(session);
+      const fresh = session.draft;
+      expect(fresh).not.toBe(old);
+      expect(fresh.get().disposed).toBe(false);
+      session.remove();
+      await settle();
+      expect(a.subscriptions() + b.subscriptions()).toBe(0);
+    },
+  );
+
+  it('preserves the replacement during a same-turn move and retires it on final removal', async () => {
+    const a = fakeFront();
+    const b = fakeFront();
+    const session = document.createElement('vsil-session');
+    session.client = a;
+    document.body.append(session);
+    const old = session.draft;
+    session.remove();
+    session.client = b;
+    const replacement = session.draft;
+    replacement.update({ start_paused: true });
+    document.body.append(session);
+    await settle();
+    expect(old.get().disposed).toBe(true);
+    expect(session.draft).toBe(replacement);
+    expect(replacement.get().selection.start_paused).toBe(true);
+    session.remove();
+    await settle();
+    expect(b.subscriptions()).toBe(0);
+  });
+
   it('creates an owned Front once at connectedCallback after attributes/properties are set, and closes only after microtask if still disconnected', async () => {
     const session = document.createElement('vsil-session');
     session.url = 'http://127.0.0.1:8765/';
