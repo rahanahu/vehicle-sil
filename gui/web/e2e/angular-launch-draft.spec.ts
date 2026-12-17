@@ -502,7 +502,7 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
   test('regressions: hex 0x10 typing, deferred-check isolation, invalid stop-at across routes, and WS-first language reload speed isolation', async ({
     page,
   }) => {
-    // 1. Key-by-key hex 0x10 integer parameter editing keeps '0x10' and submits throttle: 16
+    // 1. Key-by-key hex 0x10 immediately after case selection (before case check settles) survives interim check arrival at '0x' and submits throttle: 16
     await openRunOnServer(page);
     await selectOption(
       page,
@@ -515,11 +515,23 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     await selectOption(page, page.getByTestId('scenario-select'), /cases_typed\.yaml/);
     await selectOption(page, page.getByTestId('case-select'), /normal/);
     const throttleInput = page.getByTestId('param-input-throttle');
-    await expect(throttleInput).toHaveValue('55');
+    await expect(throttleInput).toBeEditable();
     await throttleInput.selectText();
-    for (const k of '0x10') {
-      await page.keyboard.press(k);
-    }
+    const interimCheck = page.waitForResponse(
+      (res) =>
+        res.url().endsWith('/api/check') &&
+        (res.request().postDataJSON() as { params?: { throttle?: number } })?.params?.throttle ===
+          0,
+      { timeout: scaled(10_000) },
+    );
+    await page.keyboard.press('0');
+    await page.keyboard.press('x');
+    expect((await interimCheck).status()).toBe(200);
+    await expect(throttleInput).toHaveValue('0x');
+    await expect(throttleInput).toBeFocused();
+    await expect(startButton(page)).toHaveAttribute('aria-disabled', 'true');
+    await page.keyboard.press('1');
+    await page.keyboard.press('0');
     await expect(throttleInput).toHaveValue('0x10');
     await expect(startButton(page)).toHaveAttribute('data-armed', 'true');
     const hexRunReq = page.waitForRequest(

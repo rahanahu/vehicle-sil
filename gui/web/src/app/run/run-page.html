@@ -628,6 +628,9 @@
                 }
                 <app-scenario-params
                   [scenario]="editableScenario()"
+                  [configFile]="selected()"
+                  [scenarioFile]="effectiveScenario()"
+                  [selectedCase]="caseChoice()"
                   [overrides]="paramOverrides()"
                   (overridesChange)="setParamOverrides($event)"
                   [locked]="false"

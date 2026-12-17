@@ -1000,6 +1000,104 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       expect(body(await harness.startRun(fixture))['params']).toEqual({ throttle: 16 });
     });
 
+    it('preserves 0x draft, focus, start refusal, and sibling invalid field when case check arrives mid-typing, and clears on genuine switch', async () => {
+      const scenario = harness.scenarioPath();
+      const checkCase = (scCase: string | null, throttle = 40, rpm = 40) =>
+        checkWith({
+          result: scCase ? 'passed' : 'usage',
+          errors: scCase ? 0 : 1,
+          scenario: {
+            file: scenario,
+            name: 'cases',
+            case: scCase,
+            cases: [
+              { name: 'normal', only: null },
+              { name: 'fast', only: null },
+            ],
+            steps: 1,
+            params: [
+              {
+                name: 'throttle',
+                value: throttle,
+                from: scCase ? (throttle === 55 ? 'case' : 'request') : 'scenario',
+              },
+              { name: 'rpm', value: rpm, from: 'scenario' },
+            ],
+            param_meta: [
+              { name: 'throttle', type: 'integer' },
+              { name: 'rpm', type: 'integer' },
+            ],
+          },
+        });
+
+      const fixture = await openWithFiles();
+      await passCheck();
+      const page = harness.runPage<
+        Page & { selectCase(c: string | null): void; selectFile(f: string): void }
+      >(fixture);
+      page.selectScenario(scenario);
+      await passCheck(checkCase(null));
+
+      // Select case and immediately type 0, x before the case check response arrives
+      page.selectCase('normal');
+      await settle();
+      const input = () => element<HTMLInputElement>(fixture, 'param-input-throttle');
+      const rpmInput = () => element<HTMLInputElement>(fixture, 'param-input-rpm');
+      input().focus();
+      input().select();
+      expect(document.execCommand('insertText', false, '0')).toBe(true);
+      await settle();
+      expect(document.execCommand('insertText', false, 'x')).toBe(true);
+      await settle();
+
+      // Also put an invalid draft in a sibling parameter before the interim check arrives
+      harness.type(rpmInput(), 'bad');
+      input().focus();
+
+      // Check response transitions scenario.case null -> 'normal' while input holds '0x'
+      const interim = await checkRequest();
+      expect(body(interim)['case']).toBe('normal');
+      expect(body(interim)['params']).toEqual({ throttle: 0 });
+      interim.flush(checkCase('normal', 0, 40));
+      await settle();
+
+      // Drafts, focus, and Start refusal MUST survive the check arrival
+      expect(input().value).toBe('0x');
+      expect(document.activeElement).toBe(input());
+      expect(rpmInput().value).toBe('bad');
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+      button(fixture, 'start').click();
+      harness.http.expectNone('api/run');
+
+      // Finish typing 1, 0 -> '0x10' (16) and fix sibling rpm -> Start sends { throttle: 16, rpm: 88 }
+      expect(document.execCommand('insertText', false, '1')).toBe(true);
+      await settle();
+      expect(document.execCommand('insertText', false, '0')).toBe(true);
+      await settle();
+      expect(input().value).toBe('0x10');
+      harness.type(rpmInput(), '88');
+      const finalCheck = await checkRequest();
+      expect(body(finalCheck)['params']).toEqual({ throttle: 16, rpm: 88 });
+      finalCheck.flush(checkCase('normal', 16, 88));
+      await advance(1);
+      await settle();
+      const runReq = await harness.startRun(fixture);
+      expect(body(runReq)['params']).toEqual({ throttle: 16, rpm: 88 });
+      runReq.flush(response('run'));
+      await harness.sendSession(harness.endedSession(), 10);
+      await settle();
+
+      // Genuine case switch clears an invalid draft cleanly
+      harness.type(input(), '0x');
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+      page.selectCase('fast');
+      await passCheck(checkCase('fast', 85, 40));
+      await advance(1);
+      await settle();
+      expect(input().value).toBe('85');
+      expect(disabled(button(fixture, 'start'))).toBe(false);
+    });
+
     it('preserves sibling invalid parameter input when another parameter is updated', async () => {
       const scenario = harness.scenarioPath();
       const checkParams = (rpm = 40, throttle = 40) =>
