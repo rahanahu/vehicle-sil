@@ -288,8 +288,9 @@ export abstract class VsilVariablePartElement extends Part {
       const submit = async () => {
         try {
           await variable.enqueue(value, opts);
+          pendingFallbacks.delete(callId);
         } catch (error) {
-          if (!pendingFallbacks.has(callId) || !alive() || !this.isConnected) return;
+          if (!pendingFallbacks.delete(callId) || !alive() || !this.isConnected) return;
           const actionErr = toActionError(error);
           if (
             actionErr.code === 'closed' ||
@@ -310,8 +311,6 @@ export abstract class VsilVariablePartElement extends Part {
             ...(actionErr.operation ? { seq: actionErr.operation.seq } : {}),
           };
           dispatchWriteEvent('vsil-write-result', detail);
-        } finally {
-          pendingFallbacks.delete(callId);
         }
       };
       void submit();
