@@ -489,7 +489,6 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     const detached = () => this.#closing === closing && !this.isConnected;
     queueMicrotask(() => {
       if (!detached()) return;
-      const candidateFront = this.#ownedFront;
       try {
         this.#disposeAllFixedDrafts();
         // Reads during disposal see the retiring value. A listener can also
@@ -506,7 +505,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         }
         if (!detached()) return;
         this.#unbindIdleCheck();
-        if (candidateFront !== null && this.#ownedFront === candidateFront) {
+        const candidateFront = this.#ownedFront;
+        if (candidateFront !== null) {
           this.#stopOwnedAutoConnect();
           this.#ownedFront = null;
           this.#ownedStarted = false;

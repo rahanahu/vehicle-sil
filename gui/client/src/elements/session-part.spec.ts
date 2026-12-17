@@ -49,6 +49,41 @@ afterEach(() => {
 });
 
 describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () => {
+  it.each([false, true])(
+    'closes a front created during teardown (reinsert: %s)',
+    async (reinsert) => {
+      const borrowed = fakeFront();
+      const session = document.createElement('vsil-session');
+      session.client = borrowed;
+      document.body.append(session);
+      const old = session.draft;
+      old.subscribe((state) => {
+        if (!state.disposed) return;
+        session.client = null;
+        session.draft.get();
+        session.speedPreference.get();
+        void session.front;
+        if (reinsert) document.body.append(session);
+      });
+      session.remove();
+      await settle();
+      const owned = created.fronts[0]!;
+      expect(owned.close).toHaveBeenCalledTimes(reinsert ? 0 : 1);
+      expect(borrowed.close).not.toHaveBeenCalled();
+      if (!reinsert) {
+        document.body.append(session);
+        expect(session.front).not.toBe(owned);
+      } else {
+        expect(session.front).toBe(owned);
+      }
+      expect(session.draft.get().disposed).toBe(false);
+      const remounted = session.front;
+      session.remove();
+      await settle();
+      expect(remounted.close).toHaveBeenCalledTimes(1);
+      expect(borrowed.close).not.toHaveBeenCalled();
+    },
+  );
   it.each(['draft', 'speed', 'switch', 'null'] as const)(
     'retires resources read during detached disposal: %s',
     async (mode) => {
