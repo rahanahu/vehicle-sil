@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import copy
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import Enum
 import json  # noqa: F401 - kept for callers/tests inspecting runtime.json
 import logging
 from pathlib import Path
@@ -78,6 +80,26 @@ DEFAULT_FINISH_TIMEOUT_S = process.OUTPUT_GRACE_S + 1 + 3.0
 RESIDENT_READY_TIMEOUT_S = 10.0
 RUN_START_TIMEOUT_S = 10.0
 _FILE_ONLY_EXIT_CODES = frozenset({0, 1, 3, 4})
+
+
+class _RunStartStatus(Enum):
+    """Structured outcome of attempting to dispatch one `run` command on a launcher process."""
+
+    STARTED = "started"
+    NOT_SENT = "not-sent"
+    REFUSED = "refused"
+    TIMEOUT = "timeout"
+    UNKNOWN_OUTCOME = "unknown-outcome"
+
+
+@dataclass(frozen=True)
+class _RunStartResult:
+    """Typed result returned by `ServeRuntime._start_run_on_resident`."""
+
+    status: _RunStartStatus
+    handle: ServeRunHandle | None = None
+    message: str = ""
+    reason: str | None = None
 
 
 class ServeRuntime:
@@ -512,31 +534,79 @@ class ServeRuntime:
             self._cold_status = None
             await self._reset_resident(self._resident, None)
 
-    async def _start_run_on_resident(self, resident: _Resident, spec: RunSpec) -> tuple[ServeRunHandle | None, str]:
+    @staticmethod
+    def _refusal_for_run_start(outcome: _RunStartResult) -> Refused:
+        if outcome.status is _RunStartStatus.TIMEOUT:
+            return Refused(
+                504,
+                "command-timeout",
+                outcome.message,
+                {"mutated": True, "command": "run", "reason": outcome.reason or "command-timeout"},
+            )
+        if outcome.status is _RunStartStatus.REFUSED:
+            return Refused(
+                502,
+                "launcher-output",
+                outcome.message,
+                {"mutated": False, "command": "run", "reason": outcome.reason or "refused"},
+            )
+        if outcome.status is _RunStartStatus.NOT_SENT:
+            return Refused(
+                502,
+                "launcher-output",
+                outcome.message,
+                {"mutated": False, "command": "run", "reason": outcome.reason or "not-sent"},
+            )
+        return Refused(
+            502,
+            "launcher-output",
+            outcome.message,
+            {"mutated": True, "command": "run", "reason": outcome.reason or "unknown-outcome"},
+        )
+
+    async def _start_run_on_resident(self, resident: _Resident, spec: RunSpec) -> _RunStartResult:
+        if not resident.can_accept_command():
+            return _RunStartResult(
+                _RunStartStatus.NOT_SENT,
+                message="the launcher closed before the run command was sent",
+                reason="not-sent",
+            )
+        assert resident.proc.stdin is not None
         handle = ServeRunHandle(
             resident,
             command_id=resident.next_command_id(),
             on_finished=self._on_run_finished,
         )
+        payload = serve_run_command(spec.request, spec.timeline, handle._command_id)
         resident.pending_run = handle
-        wrote = False
-        if resident.can_accept_command():
-            assert resident.proc.stdin is not None
-            try:
-                resident.proc.stdin.write(serve_run_command(spec.request, spec.timeline, handle._command_id))
-                wrote = True
-            except (BrokenPipeError, ConnectionResetError, RuntimeError, OSError):
-                wrote = False
-        if not wrote:
-            resident.pending_run = None
-            return None, "the launcher closed unexpectedly before starting the run"
+        try:
+            resident.proc.stdin.write(payload)
+        except (BrokenPipeError, ConnectionResetError, RuntimeError, OSError) as exc:
+            if resident.pending_run is handle:
+                resident.pending_run = None
+            return _RunStartResult(
+                _RunStartStatus.UNKNOWN_OUTCOME,
+                message=(
+                    f"sending the run command to the launcher failed ({exc}): "
+                    "the start outcome could not be confirmed"
+                ),
+                reason="write-failed",
+            )
 
         try:
             async with asyncio.timeout(RUN_START_TIMEOUT_S):
                 await handle._started_event.wait()
         except TimeoutError:
-            resident.pending_run = None
-            return None, "the launcher did not answer run_start in time"
+            if resident.pending_run is handle:
+                resident.pending_run = None
+            return _RunStartResult(
+                _RunStartStatus.TIMEOUT,
+                message=(
+                    "the launcher did not confirm run_start in time: "
+                    "the start outcome could not be confirmed"
+                ),
+                reason="command-timeout",
+            )
         except BaseException:
             if resident.pending_run is handle:
                 resident.pending_run = None
@@ -546,18 +616,49 @@ class ServeRuntime:
             raise
 
         if self._closing:
+            if resident.pending_run is handle:
+                resident.pending_run = None
             await self._close_resident_shielded(resident)
             raise Refused(503, "shutting-down", "the GUI server is stopping")
 
-        if handle._run_id is None:
+        if handle._run_id is not None:
+            return _RunStartResult(_RunStartStatus.STARTED, handle=handle)
+
+        if resident.pending_run is handle:
             resident.pending_run = None
-            reason_msg = (
-                handle._startup_refusal
-                or resident.startup_error
-                or "the launcher could not start the run"
+        if handle._startup_refused:
+            reason = handle._startup_refusal_reason
+            detail_msg = handle._startup_refusal_message or reason
+            msg = (
+                f"the launcher refused the run command: {detail_msg}"
+                if detail_msg
+                else "the launcher refused the run command"
             )
-            return None, reason_msg
-        return handle, ""
+            return _RunStartResult(_RunStartStatus.REFUSED, message=msg, reason=reason)
+        if resident.startup_error:
+            return _RunStartResult(
+                _RunStartStatus.UNKNOWN_OUTCOME,
+                message=(
+                    f"the launcher ended before confirming run_start ({resident.startup_error}): "
+                    "the start outcome could not be confirmed"
+                ),
+                reason="launcher-ended",
+            )
+        if resident.exited:
+            exit_info = f" (exit code {resident.exit_code})" if resident.exit_code is not None else ""
+            return _RunStartResult(
+                _RunStartStatus.UNKNOWN_OUTCOME,
+                message=(
+                    f"the launcher exited{exit_info} before confirming run_start: "
+                    "the start outcome could not be confirmed"
+                ),
+                reason="launcher-exited",
+            )
+        return _RunStartResult(
+            _RunStartStatus.UNKNOWN_OUTCOME,
+            message="the launcher did not confirm run_start: the start outcome could not be confirmed",
+            reason="missing-run-start",
+        )
 
     async def _start_once(self, spec: RunSpec) -> RunHandle:
         resident = await self._spawn_process(
@@ -568,12 +669,15 @@ class ServeRuntime:
         )
         assert resident is not None
         try:
-            handle, err_msg = await self._start_run_on_resident(resident, spec)
-            if handle is None:
+            outcome = await self._start_run_on_resident(resident, spec)
+            if outcome.status is not _RunStartStatus.STARTED:
                 to_close, resident = resident, None
                 await self._close_resident_shielded(to_close)
-                raise Refused(502, "launcher-output", err_msg)
-            return handle
+                if self._closing:
+                    raise Refused(503, "shutting-down", "the GUI server is stopping")
+                raise self._refusal_for_run_start(outcome)
+            assert outcome.handle is not None
+            return outcome.handle
         except BaseException:
             if resident is not None and resident in self._residents and resident.current_run is None:
                 await self._close_resident_shielded(resident)
@@ -603,6 +707,8 @@ class ServeRuntime:
                 self._cold_status = (spec.config, decision.reason, decision.message)
                 if self._resident is not None:
                     await self._reset_resident(self._resident, spec.config)
+                if self._closing:
+                    raise Refused(503, "shutting-down", "the GUI server is stopping")
                 self._sync_status()
                 return await self._start_once(spec)
 
@@ -613,15 +719,24 @@ class ServeRuntime:
             if resident is None:
                 return await self._start_once(spec)
 
-            handle, err_msg = await self._start_run_on_resident(resident, spec)
-            if handle is None:
-                self._cold_status = (spec.config, "resident-failed", err_msg)
+            outcome = await self._start_run_on_resident(resident, spec)
+            if outcome.status is _RunStartStatus.NOT_SENT:
+                self._cold_status = (spec.config, "resident-failed", outcome.message)
                 await self._close_resident_shielded(resident)
+                if self._closing:
+                    raise Refused(503, "shutting-down", "the GUI server is stopping")
                 self._sync_status()
                 return await self._start_once(spec)
+            if outcome.status is not _RunStartStatus.STARTED:
+                await self._close_resident_shielded(resident)
+                if self._closing:
+                    raise Refused(503, "shutting-down", "the GUI server is stopping")
+                self._sync_status()
+                raise self._refusal_for_run_start(outcome)
 
+            assert outcome.handle is not None
             self._sync_status()
-            return handle
+            return outcome.handle
 
     async def _ensure_resident(self, config: str, *, want_control: bool) -> _Resident | None:
         resident = self._resident

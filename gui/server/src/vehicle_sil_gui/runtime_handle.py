@@ -113,7 +113,9 @@ class ServeRunHandle:
         self._on_finished = on_finished
         self._run_id: str | None = None
         self._started_event = asyncio.Event()
-        self._startup_refusal: str | None = None
+        self._startup_refused: bool = False
+        self._startup_refusal_reason: str | None = None
+        self._startup_refusal_message: str | None = None
         self._queue: asyncio.Queue[tuple] = asyncio.Queue()
         self._sink: RunSink | None = None
         self._task: asyncio.Task | None = None
@@ -384,9 +386,10 @@ def _on_unscoped_command(
         and ev.get("id") == pending._command_id
         and ev.get("accepted") is False
     ):
-        pending._startup_refusal = (
-            ev.get("message") if isinstance(ev.get("message"), str) else ev.get("reason")
-        )
+        resident.pending_run = None
+        pending._startup_refused = True
+        pending._startup_refusal_reason = ev.get("reason") if isinstance(ev.get("reason"), str) else None
+        pending._startup_refusal_message = ev.get("message") if isinstance(ev.get("message"), str) else None
         pending._started_event.set()
 
 
@@ -395,6 +398,7 @@ def _on_startup_result(resident: _Resident, ev: dict) -> None:
     resident.ending = True
     resident.ready_or_ended.set()
     if (pending := resident.pending_run) is not None:
+        resident.pending_run = None
         pending._started_event.set()
     if (prep := resident.pending_prepare) is not None:
         resident.pending_prepare = None

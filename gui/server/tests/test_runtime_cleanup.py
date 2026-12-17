@@ -11,7 +11,15 @@ import pytest
 from vehicle_sil_gui import control, process, runtime as runtime_mod
 from vehicle_sil_gui.launcher import Launcher
 from vehicle_sil_gui.refusal import Refused
-from vehicle_sil_gui.runtime import ConfigInspection, HotDecision, RunSpec, ServeRuntime, _Resident
+from vehicle_sil_gui.runtime import (
+    ConfigInspection,
+    HotDecision,
+    RunSpec,
+    ServeRuntime,
+    _Resident,
+    _RunStartResult,
+    _RunStartStatus,
+)
 
 
 def _sleep_proc_argv() -> list[str]:
@@ -225,8 +233,12 @@ def test_prepare_fallback_close_resident_survives_cancellation(
     asyncio.run(main())
 
 
+@pytest.mark.parametrize(
+    "status",
+    [_RunStartStatus.NOT_SENT, _RunStartStatus.UNKNOWN_OUTCOME, _RunStartStatus.REFUSED],
+)
 def test_start_run_fallback_close_resident_survives_cancellation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: _RunStartStatus,
 ) -> None:
     req = tmp_path / "req.json"
     req.write_text("{}", encoding="utf-8")
@@ -242,7 +254,7 @@ def test_start_run_fallback_close_resident_survives_cancellation(
             return resident
 
         async def fake_start_on_resident(*args, **kwargs):
-            return None, "refused"
+            return _RunStartResult(status, message="failed")
 
         entered = asyncio.Event()
         release = asyncio.Event()
