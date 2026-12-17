@@ -1576,6 +1576,61 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     }
   }
 
+  it('pins a press starting on a link even when Chromium forwards the click from adjacent label text', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A.run_id,
+      target: TARGET_A,
+    });
+    front.cells.controls.patch({ stop: ok() });
+    const part = await mount('vsil-run-controls', front);
+    const stop = button(part, 'Stop');
+    stop.id = 'stop-run';
+    const label = document.createElement('label');
+    label.htmlFor = stop.id;
+    const link = document.createElement('a');
+    link.href = '#help';
+    link.textContent = 'Help';
+    label.append(link, 'Stop');
+    document.body.prepend(label);
+    const box = link.getBoundingClientRect();
+    const down = { x: Math.floor(box.right) - 1, y: box.top + box.height / 2 };
+    const up = { x: Math.ceil(box.right) + 1, y: down.y };
+    const forwarded = vi.fn();
+    stop.addEventListener('click', forwarded);
+
+    await userEvent.pointer([{ coords: down, keys: '[MouseLeft>]' }]);
+    front.cells.status.patch({ run_id: TARGET_B.run_id, target: TARGET_B });
+    await userEvent.pointer([{ coords: up, keys: '[/MouseLeft]' }]);
+    expect(forwarded).toHaveBeenCalledTimes(1);
+    expect(front.spies.stop).not.toHaveBeenCalled();
+
+    await userEvent.pointer([
+      { coords: down, keys: '[MouseLeft>]' },
+      { coords: up, keys: '[/MouseLeft]' },
+    ]);
+    expect(front.spies.stop).toHaveBeenCalledTimes(1);
+    expect(front.spies.stop).toHaveBeenCalledWith({ target: TARGET_B });
+
+    // No forwarded click on the link itself. A standalone click is independent
+    // even before timers advance, including when only the instance changed.
+    vi.useFakeTimers();
+    try {
+      const next = { ...TARGET_B, instance: 'inst-2' };
+      await userEvent.pointer([{ coords: down, keys: '[MouseLeft>]' }]);
+      front.cells.status.patch({ target: next });
+      await userEvent.pointer([{ coords: down, keys: '[/MouseLeft]' }]);
+      expect(front.spies.stop).toHaveBeenCalledTimes(1);
+      stop.click();
+      expect(front.spies.stop).toHaveBeenCalledTimes(2);
+      expect(front.spies.stop).toHaveBeenLastCalledWith({ target: next });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('pins associated <label> press inside a closed ShadowRoot for Stop and Pause across run swaps', async () => {
     const front = fakeFront();
     front.cells.status.patch({
