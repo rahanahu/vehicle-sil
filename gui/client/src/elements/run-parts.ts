@@ -15,11 +15,12 @@ import type {
   FrontStatus,
   Intent,
   LaunchDraft,
+  LaunchDraftPatch,
   Reason,
   RunTarget,
   SpeedPreference,
 } from '../index';
-import { intentPatchToLaunchDraftPatch } from './page-intent';
+import { copyIntent, intentPatchToLaunchDraftPatch } from './page-intent';
 import { Part, h, isQuietReason, setData, syncDraftServerDefault } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
@@ -211,12 +212,12 @@ export class VsilRunControlsElement extends Part {
     this.requestRebind();
   }
 
-  /** Optional canonical override intent routed through `LaunchDraft` rules (never bypasses file/scenario confirmation). */
+  /** Override snapshot subject to LaunchDraft rules. Reassign to update, or set null to clear. */
   get intent(): Intent | null {
-    return this.#intent;
+    return copyIntent(this.#intent);
   }
   set intent(value: Intent | null) {
-    this.#intent = value ?? null;
+    this.#intent = copyIntent(value);
     this.#syncOptionsControl?.();
     this.#syncStartControl?.();
   }
@@ -556,14 +557,8 @@ export class VsilRunControlsElement extends Part {
       }
     }
 
-    const intentOptionOverride = (key: RunOptionKey): boolean | undefined => {
-      if (this.#intent === null || key === 'freeRun') return undefined;
-      const { draftPatch } = intentPatchToLaunchDraftPatch(this.#intent);
-      if (key in draftPatch && draftPatch[key] !== undefined) {
-        return draftPatch[key] === true;
-      }
-      return undefined;
-    };
+    const optionOverrides = (): LaunchDraftPatch =>
+      this.#intent === null ? {} : intentPatchToLaunchDraftPatch(this.#intent).draftPatch;
 
     const makeOption = (attr: RunOptionAttr, key: RunOptionKey) => {
       const input = h('input', { type: 'checkbox', 'data-option': attr });
@@ -575,7 +570,7 @@ export class VsilRunControlsElement extends Part {
       const label = h('label', { class: 'vsil-run-option' }, input, text);
       input.addEventListener('change', () => {
         if (!alive() || frontMismatch) return;
-        if (intentOptionOverride(key) !== undefined) {
+        if (optionOverrides()[key] !== undefined) {
           syncOptionsFromDraft();
           return;
         }
@@ -606,17 +601,13 @@ export class VsilRunControlsElement extends Part {
     const syncOptionsFromDraft = () => {
       if (!alive() || frontMismatch) return;
       const sel = draft.get().selection;
-      const overridePatch =
-        this.#intent !== null ? intentPatchToLaunchDraftPatch(this.#intent).draftPatch : null;
+      const overrides = optionOverrides();
       this.#syncingAttr = true;
       try {
         for (const opt of allOptions) {
-          const locked =
-            overridePatch !== null &&
-            opt.key !== 'freeRun' &&
-            opt.key in overridePatch &&
-            overridePatch[opt.key] !== undefined;
-          const on = locked ? overridePatch[opt.key] === true : sel[opt.key] === true;
+          const override = overrides[opt.key];
+          const locked = override !== undefined;
+          const on = override ?? sel[opt.key];
           opt.input.checked = on;
           opt.input.disabled = locked;
           setData(opt.input, 'reason', locked ? 'intent-override' : null);

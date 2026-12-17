@@ -51,6 +51,19 @@ const BOOL_KEYS: readonly BoolIntentKey[] = [
 ];
 const FILE_SCOPED_SET = new Set<string>(FILE_SCOPED_FIELDS);
 
+// Intent contains scalars, lists of strings and two dictionaries of scalars.
+// Copy the containers without freezing the caller or requiring cloneable framework proxies.
+export function copyIntent(value: Intent | null): Intent | null {
+  if (value == null) return null;
+  const copy = { ...value };
+  for (const key of ARRAY_KEYS) {
+    if (Array.isArray(copy[key])) copy[key] = [...copy[key]];
+  }
+  if (copy.params) copy.params = { ...copy.params };
+  if (copy.connect) copy.connect = { ...copy.connect };
+  return copy;
+}
+
 function normalizeFile(raw: string | null | undefined): string | null {
   return raw === null || raw === undefined || raw === '' ? null : raw;
 }

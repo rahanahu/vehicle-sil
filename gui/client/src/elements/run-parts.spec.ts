@@ -292,6 +292,40 @@ describe('the buttons', () => {
     expect(front.spies.start).toHaveBeenCalledTimes(beforeRefused);
   });
 
+  it('uses the assigned intent for both the locked checkbox and Start until reassigned', async () => {
+    const part = await mount('vsil-run-controls', front);
+    const paused = part.querySelector<HTMLInputElement>('[data-option="start-paused"]')!;
+    const start = button(part, 'Start');
+    const options = { start_paused: true, record: ['ECU.speed'], connect: { CAN: 'vcan0' } };
+    part.intent = options;
+    const copy = part.intent!;
+    options.start_paused = false;
+    options.record.push('ECU.mode');
+    options.connect.CAN = 'vcan1';
+    copy.start_paused = false;
+    copy.record!.push('ECU.rpm');
+    copy.connect!['CAN'] = 'vcan2';
+
+    expect(paused.checked).toBe(true);
+    expect(paused.disabled).toBe(true);
+    await userEvent.click(start);
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenCalledWith(
+      { start_paused: true, record: ['ECU.speed'], connect: { CAN: 'vcan0' } },
+      { file: 'simulation.yaml' },
+    );
+
+    part.intent = options;
+    expect(paused.checked).toBe(false);
+    expect(paused.disabled).toBe(true);
+    await userEvent.click(start);
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { record: ['ECU.speed', 'ECU.mode'], connect: { CAN: 'vcan1' } },
+      { file: 'simulation.yaml' },
+    );
+  });
+
   it('starts the file that the status names, and refuses when no file is confirmed', async () => {
     front.cells.status.patch({ file: 'other/b.yaml' });
     const part = await mount('vsil-run-controls', front);

@@ -586,6 +586,8 @@ if (controls) {
 
 `<vsil-session>` 配下（または明示的な `.draft` / `.speedPreference` 指定時）では、起動条件の状態は `LaunchDraft`（`session.draft`）が所有し、希望再生速度は分離された `SpeedPreference`（`session.speedPreference`）が所有します。`<vsil-config-select>` や `session.draft.setFile(...)` で構成ファイルを切り替えると、DOM マウント順やセレクターの脱着・未マウントに関係なく、購読者通知の前にすべての `FILE_SCOPED_FIELDS`（`variant`、`scenario`、`case`、`params`、`after_scenario`、`record_after_fail_ms`、`disable`、`enable`、`manual`、`record`、`connect`、`parameters`）が原子的に無効化され、ファイルまたはシナリオの確認が未完了の間は `<vsil-run-controls>` が `POST /api/run` 0 回で開始を拒否します。`free-run` を切り替えると `LaunchDraft` 内のシナリオ選択を保持したまま正規化リクエストから `SCENARIO_SCOPED_FIELDS` を除外します。`<vsil-session>` も明示 `.draft` も使わないページでは、`pageIntent`（`get()`、`getFile()`、`setFile(file)`、`subscribe(fn)`、`update(patch)`、`reset(next?)`）が**次の**実行の意図を保持する互換ストアとして機能します（`update(patch)` はフィールドをマージし `undefined` と `""` は削除、`reset(next = {})` は意図全体を置き換え）。
 
+`controls.intent` は代入時に配列・辞書を含めて値をコピーします。読み出した値もコピーです。変更するときは `controls.intent = { ...controls.intent, start_paused: false }` のように再代入してください。`controls.intent = null` で上書きを解除し、ドラフトの値に戻せます。
+
 `<vsil-run-controls>` は、有効な `SpeedPreference`（または `controls.intent.speed`）に希望速度があり、実時間固定でないときだけ `speed` を送ります。指定がないと、GUI サーバーは実時間（`limits.speed_default`、`1`）で始めます（コマンドラインと Python の既定は `max`）。`<vsil-time-controls>` は `SpeedPreference`（`<vsil-session>` 内では `session.speedPreference`、明示的な `.speedPreference`、または親なし画面の共有 `SpeedPreference` ブリッジ）に結び付き、**`pageIntent.speed` は書き換えません**。「Start」の前は次の実行の実効速度（`preferred`、実時間固定中は `1`、未設定なら `limits.speed_default`）を表示して選択を `SpeedPreference` に保存し、実行中は `SpeedPreference` を更新しつつその実行へ `POST /api/time` を送ります。`pageIntent.update({ speed: 'max' })` や `pageIntent.reset({ speed: 'max' })` は次回実行の希望速度だけを更新し、実行中の Run へは送信しません。
 
 ### 部品でネットワークを外につなぐ
