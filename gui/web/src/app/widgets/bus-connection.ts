@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { VariableRef, isWriteError } from '@vehicle-sil/gui-client';
+import { RunAction } from '../core/session/run-action';
 import { blockText, busToggleLabel, writeText } from './labels';
 import { bindVariable } from './variable-binding';
 
@@ -12,7 +13,7 @@ import { bindVariable } from './variable-binding';
 @Component({
   selector: 'app-bus-connection',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatSlideToggleModule],
+  imports: [RunAction, MatSlideToggleModule],
   host: {
     '[attr.data-connected]': 'connected()',
     '[attr.data-variable]': "ref().peer + '/' + ref().name",
@@ -25,6 +26,8 @@ import { bindVariable } from './variable-binding';
     <mat-slide-toggle
       data-testid="bus-toggle"
       [checked]="checked()"
+      appRunAction
+      [appRunActionContext]="variable.editContext"
       [disabled]="variable.block() !== null"
       disabledInteractive
       [aria-label]="toggleLabel()"

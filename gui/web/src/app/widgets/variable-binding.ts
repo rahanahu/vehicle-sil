@@ -26,6 +26,7 @@ import {
   WriteValue,
   VariableBinding as ClientBinding,
   hasRange,
+  sameEditableSchema,
 } from '@vehicle-sil/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT } from '../core/session/gui-client';
@@ -70,6 +71,8 @@ export interface VariableBinding {
   readonly condition: Signal<ValueCondition>;
   /** いま書けない理由（書けるなら null）。 */
   readonly block: Signal<WriteBlock | null>;
+  /** Stable identity for the editable variable and, when staging, its configuration. */
+  readonly editContext: Signal<EditContext>;
   /** block が launcher のとき、ランチャーの理由（`state.allowed.write` の code と英語の文）。ほかは null。 */
   readonly launcherReason: Signal<Reason | null>;
   /** この変数への最後の書き込みの様子（いまの実行の）。 */
@@ -102,6 +105,36 @@ export interface VariableBinding {
   clearInvalid(): void;
   /** Clears the staged Step-0 value for this variable, if any. */
   unstage(): void;
+}
+
+interface EditContext {
+  readonly ref: VariableRef;
+  readonly info: VariableInfo | undefined;
+  readonly blocked: boolean;
+  readonly staging: boolean;
+  readonly file: string | null;
+}
+
+function sameEditContext(a: EditContext, b: EditContext): boolean {
+  if (
+    a.ref !== b.ref ||
+    a.blocked !== b.blocked ||
+    a.staging !== b.staging ||
+    a.file !== b.file ||
+    !sameEditableSchema(a.info, b.info)
+  )
+    return false;
+  const left = a.info?.enum;
+  const right = b.info?.enum;
+  if (left === right) return true;
+  return (
+    !!left &&
+    !!right &&
+    left.length === right.length &&
+    left.every(
+      (item, index) => item.name === right[index].name && item.value === right[index].value,
+    )
+  );
 }
 
 let nextId = 0;
@@ -184,6 +217,30 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     computation: () => null as string | null,
   });
 
+  const block = computed(() => {
+    if (stagingMode()) {
+      const meta = info();
+      if (options.needsRange && (!meta || !hasRange(meta))) return 'no-range';
+      return null;
+    }
+    if (showingOtherConfig()) return 'not-ready';
+    const now = state();
+    return now ? now.block : 'not-ready';
+  });
+  const editContext = computed<EditContext>(
+    () => {
+      const staging = stagingMode() === true;
+      return {
+        ref: current(),
+        info: info(),
+        blocked: block() !== null,
+        staging,
+        file: staging ? ecuVariables.activeConfigFile() : null,
+      };
+    },
+    { equal: sameEditContext },
+  );
+
   return {
     ref: current,
     info,
@@ -197,16 +254,8 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
       return historyAsked() ? (bound()?.history() ?? []) : [];
     }),
     condition: computed(() => (showingOtherConfig() ? UNKNOWN : (state()?.condition ?? UNKNOWN))),
-    block: computed(() => {
-      if (stagingMode()) {
-        const meta = info();
-        if (options.needsRange && (!meta || !hasRange(meta))) return 'no-range';
-        return null;
-      }
-      if (showingOtherConfig()) return 'not-ready';
-      const now = state();
-      return now ? now.block : 'not-ready';
-    }),
+    block,
+    editContext,
     launcherReason: computed(() =>
       stagingMode() || showingOtherConfig() ? null : (state()?.launcherReason ?? null),
     ),

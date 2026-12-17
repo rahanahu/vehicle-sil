@@ -587,6 +587,27 @@ describe('VariablesPage', () => {
       expect(runCommands.stagedParameterCount()).toBe(0);
       expect(q(tid('variables-staged-count'))).toBeNull();
       expect(paramFrame.querySelector(tid('widget-staged'))).toBeNull();
+
+      // A disconnected server still permits new local edits to the checked Step-0 draft.
+      fake.last().close(1006);
+      await flush(0);
+      const offlineInput = rowOf('Engine/engine.gain').querySelector<HTMLInputElement>(
+        tid('slider-number-input'),
+      )!;
+      expect(offlineInput.disabled).toBe(false);
+      typeInto(offlineInput, '5.5');
+      // A retry that never synchronizes must not discard a local edit.
+      await flush(1000);
+      const attempt = fake.last();
+      attempt.open();
+      attempt.close(1006);
+      await flush(1000);
+      expect(fake.last()).not.toBe(attempt);
+      expect(offlineInput.value).toBe('5.5');
+      offlineInput.form!.querySelector<HTMLButtonElement>(tid('slider-number-submit'))!.click();
+      TestBed.tick();
+      expect(runCommands.stagedParameters().get('Engine.engine.gain')).toBe(5.5);
+      http.expectNone('api/write');
     });
 
     it('switches from ended Config A variables to newly checked Config B parameters and clears data-changed on Workbench unstage', async () => {
