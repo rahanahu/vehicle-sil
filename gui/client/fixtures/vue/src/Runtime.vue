@@ -116,6 +116,9 @@ function onCursor(e: CustomEvent<{ cursor: number | null }>) {
       @vsil-write-queued="(e) => onQueued('bg', e)"
       @vsil-write-result="(e) => onResult('bg', e)"
     />
+    <vsil-meter id="mtr" :client="front" variable="E.e.speed" :min="0" :max="200" />
+    <vsil-config-select id="cfg" :client="front" />
+    <vsil-momentary id="mom" :client="front" variable="E.e.horn" label="Horn" />
     <vehicle-sil-timeline
       id="tl"
       style="display: block; width: 700px"

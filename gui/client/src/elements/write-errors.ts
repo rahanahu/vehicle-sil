@@ -2,7 +2,112 @@
 // Kept inside `src/elements/` so custom elements import runtime values solely from `../index`
 // (externalized as `./index.js` by `build-elements.mjs`) without leaking internals in `src/index.ts`.
 import { ActionError, WriteError } from '../index';
-import type { OperationPeer, OperationView } from '../index';
+import type {
+  Front,
+  FrontQueuedOperation,
+  FrontWriteOptions,
+  OperationPeer,
+  OperationView,
+  QueuedOperation,
+  VariableView,
+  WriteOutcomePhase,
+  WriteValue,
+} from '../index';
+
+/** Well-known symbol keys shared with `VariableBinder` / `front-range` across bundle boundaries. */
+export const WRITE_INITIATOR_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-initiator');
+export const WRITE_VIEW_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-view-meta');
+export const BIND_RANGE_INTERNAL_SYMBOL = Symbol.for('vehicle-sil.gui-client.bind-range-internal');
+export const FRONT_ELEMENT_WRITE_SYMBOL = Symbol.for('vehicle-sil.gui-client.front-element-write');
+export const QUEUED_ON_SETTLED_SYMBOL = Symbol.for('vehicle-sil.gui-client.queued-on-settled');
+
+/** Internal `Front` bridge for grouped multi-variable element writes (e.g. `<vsil-bus-gates>`). */
+export interface FrontElementWriteBridge {
+  readonly enqueueGrouped: (
+    grouped: Record<string, Record<string, WriteValue>>,
+    options?: FrontWriteOptions,
+  ) => Promise<FrontQueuedOperation>;
+  readonly isCompoundStepActive: () => boolean;
+  readonly onCompoundChange: (listener: () => void) => () => void;
+}
+
+/** Reads the internal write bridge attached to a real `Front`, or `null` on plain mocks. */
+export function readFrontElementWriteBridge(client: Front): FrontElementWriteBridge | null {
+  const raw = (client as unknown as Record<symbol, unknown>)[FRONT_ELEMENT_WRITE_SYMBOL];
+  return typeof raw === 'object' && raw !== null ? (raw as FrontElementWriteBridge) : null;
+}
+
+/** Passive settlement listener attached to real queued operations (WS/disconnect/run-boundary driven, no timeout). */
+export type QueuedSettledSubscribe = (
+  listener: (outcome: OperationView | ActionError | WriteError) => void,
+) => () => void;
+
+/** Reads the passive `ON_SETTLED` subscriber from a real queued operation, or `null` on mocks. */
+export function readQueuedOnSettled(
+  queued: FrontQueuedOperation | QueuedOperation,
+): QueuedSettledSubscribe | null {
+  const raw = (queued as unknown as Record<symbol, unknown>)[QUEUED_ON_SETTLED_SYMBOL];
+  return typeof raw === 'function' ? (raw as QueuedSettledSubscribe) : null;
+}
+
+/** Coordinator-authored write transition read from non-enumerable `VariableView` metadata. */
+export interface ElementWriteTransition {
+  readonly transitionSeq: number;
+  readonly kind: 'queued' | 'applied' | 'not-applied' | 'unknown';
+  readonly initiator: symbol | null;
+  readonly callId: symbol | null;
+  readonly run_id: string;
+  readonly seq: number | null;
+  readonly peer: string;
+  readonly name: string;
+  readonly value: WriteValue;
+  readonly at_ms: number | null;
+  readonly late: boolean;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly operation: OperationView | null;
+  readonly error: ActionError | null;
+}
+
+/** Non-enumerable coordinator metadata attached to `VariableView` by `front-variable.ts`. */
+export interface ElementViewWriteMeta {
+  readonly run_id: string | null;
+  readonly transitionSeq: number;
+  readonly transitions: readonly ElementWriteTransition[];
+  readonly reject?: (message: string, initiator?: symbol | null, value?: WriteValue) => void;
+  readonly clearInvalid?: () => void;
+}
+
+/** Reads non-enumerable coordinator write metadata from a `VariableView`, or `null` if absent. */
+export function readElementViewMeta(
+  view: VariableView | null | undefined,
+): ElementViewWriteMeta | null {
+  if (!view || typeof view !== 'object') return null;
+  const raw = (view as unknown as Record<symbol, unknown>)[WRITE_VIEW_META_SYMBOL];
+  return typeof raw === 'object' && raw !== null ? (raw as ElementViewWriteMeta) : null;
+}
+
+/** Attaches non-enumerable initiator attribution to a write options object without adding enumerable keys. */
+export function attachWriteInitiator<T extends object>(
+  options: T,
+  element: symbol,
+  callId?: symbol,
+): T {
+  Object.defineProperty(options, WRITE_INITIATOR_SYMBOL, {
+    value: callId ? { element, callId } : element,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  return options;
+}
+
+/** Maps a write failure `ActionError` to the 2-way `WriteFailure.phase` (`'not-applied' | 'unknown'`). */
+export function failurePhaseOf(
+  error: ActionError,
+): Extract<WriteOutcomePhase, 'not-applied' | 'unknown'> {
+  return error.outcome === 'unknown' ? 'unknown' : 'not-applied';
+}
 
 const DEFINITIVELY_ZERO_APPLIED_PEER_STATES: ReadonlySet<string> = new Set([
   'late',
@@ -122,8 +227,14 @@ export function toActionError(error: unknown): ActionError {
       error.operation,
     );
   }
-  const message = error instanceof Error ? error.message : String(error);
   const obj = error !== null && typeof error === 'object' ? error : null;
+  const rawMessage: unknown = obj ? Reflect.get(obj, 'message') : undefined;
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof rawMessage === 'string' && rawMessage !== ''
+        ? rawMessage
+        : String(error);
   const code: unknown = obj ? Reflect.get(obj, 'code') : undefined;
   const kind: unknown = obj ? Reflect.get(obj, 'kind') : undefined;
   const outcome: unknown = obj ? Reflect.get(obj, 'outcome') : undefined;

@@ -1,7 +1,15 @@
 // A small stand-in for the front door, for the tests of the parts: each state is a cell that the test sets, and each
 // operation is a spy. The count of subscriptions shows whether a part cleaned up.
 import { ActionError, WriteError } from '../index';
-import { failedOutcome } from './write-errors';
+import {
+  BIND_RANGE_INTERNAL_SYMBOL,
+  WRITE_INITIATOR_SYMBOL,
+  WRITE_VIEW_META_SYMBOL,
+  failedOutcome,
+  toActionError,
+  type ElementViewWriteMeta,
+  type ElementWriteTransition,
+} from './write-errors';
 import type {
   AppInfo,
   BindRangeOptions,
@@ -41,6 +49,43 @@ import type {
   WriteOptions,
   WriteResult,
 } from '../index';
+
+function attachFakeViewMeta(view: VariableView, meta: ElementViewWriteMeta): VariableView {
+  Object.defineProperty(view, WRITE_VIEW_META_SYMBOL, {
+    value: meta,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  return view;
+}
+
+function extractFakeInitiator(options: unknown): {
+  readonly initiator: symbol | null;
+  readonly callId: symbol | null;
+} {
+  if (typeof options !== 'object' || options === null) return { initiator: null, callId: null };
+  const raw = (options as Record<symbol, unknown>)[WRITE_INITIATOR_SYMBOL];
+  if (typeof raw === 'symbol') return { initiator: raw, callId: null };
+  if (typeof raw === 'object' && raw !== null) {
+    const tag = raw as { element?: unknown; callId?: unknown };
+    return {
+      initiator: typeof tag.element === 'symbol' ? tag.element : null,
+      callId: typeof tag.callId === 'symbol' ? tag.callId : null,
+    };
+  }
+  return { initiator: null, callId: null };
+}
+
+function fakeHasRange(r: { min: number | null; max: number | null }): boolean {
+  return (
+    r.min !== null &&
+    r.max !== null &&
+    Number.isFinite(r.min) &&
+    Number.isFinite(r.max) &&
+    r.min < r.max
+  );
+}
 
 function subscribeFake<T>(
   get: () => T,
@@ -474,6 +519,57 @@ export function fakeFront(): FakeFront {
           name = ref.name;
         }
         let nextSeq = 0;
+        let fakeTransitionSeq = 0;
+        const fakeTransitions: ElementWriteTransition[] = [];
+        const withMeta = (v: VariableView): VariableView =>
+          attachFakeViewMeta(v, {
+            run_id: status.get().run_id ?? '1',
+            transitionSeq: fakeTransitionSeq,
+            transitions: fakeTransitions,
+            reject: (message, initiator = null, value = '') => {
+              const tSeq = ++fakeTransitionSeq;
+              fakeTransitions.push({
+                transitionSeq: tSeq,
+                kind: 'not-applied',
+                initiator,
+                callId: null,
+                run_id: status.get().run_id ?? '1',
+                seq: null,
+                peer,
+                name,
+                value,
+                at_ms: null,
+                late: false,
+                code: 'invalid-argument',
+                message,
+                operation: null,
+                error: new ActionError('invalid-argument', message, 'refused'),
+              });
+              cell.set(
+                withMeta({
+                  ...cell.get(),
+                  write_phase: 'not-applied',
+                  write_status: { kind: 'invalid', message },
+                }),
+              );
+            },
+            clearInvalid: () => {
+              if (cell.get().write_status.kind === 'invalid') {
+                cell.set(
+                  withMeta({
+                    ...cell.get(),
+                    write_phase: 'idle',
+                    write_status: { kind: 'idle' },
+                  }),
+                );
+              }
+            },
+          });
+        cell.set(withMeta(cell.get()));
+        const origSet = cell.set.bind(cell);
+        cell.set = (next: VariableView) => {
+          origSet(withMeta(next));
+        };
         const makeResult = (value: number | boolean | string, seq: number): WriteResult => ({
           run_id: '1',
           seq,
@@ -483,6 +579,114 @@ export function fakeFront(): FakeFront {
           applied_at_ms: seq * 10,
           late: false,
         });
+        const enqueueFn = vi.fn(
+          async (
+            value: number | boolean | string,
+            options?: FrontWriteOptions,
+          ): Promise<QueuedWrite> => {
+            const { initiator, callId } = extractFakeInitiator(options);
+            const seq = ++nextSeq;
+            const runId = status.get().run_id ?? '1';
+            const res = makeResult(value, seq);
+            const queued: QueuedWrite = {
+              run_id: runId,
+              seq,
+              peer,
+              name,
+              value,
+              applied: async () => res,
+            };
+            if (initiator !== null) {
+              const qSeq = ++fakeTransitionSeq;
+              fakeTransitions.push({
+                transitionSeq: qSeq,
+                kind: 'queued',
+                initiator,
+                callId,
+                run_id: runId,
+                seq,
+                peer,
+                name,
+                value,
+                at_ms: null,
+                late: false,
+                code: null,
+                message: null,
+                operation: null,
+                error: null,
+              });
+              cell.set({
+                ...cell.get(),
+                writing: true,
+                write_phase: 'queued',
+                write_status: { kind: 'queued', seq, value },
+                display_value: typeof value === 'string' ? cell.get().display_value : value,
+              });
+              queueMicrotask(() => {
+                const aSeq = ++fakeTransitionSeq;
+                fakeTransitions.push({
+                  transitionSeq: aSeq,
+                  kind: 'applied',
+                  initiator,
+                  callId,
+                  run_id: runId,
+                  seq,
+                  peer,
+                  name,
+                  value,
+                  at_ms: res.applied_at_ms,
+                  late: res.late,
+                  code: null,
+                  message: null,
+                  operation: null,
+                  error: null,
+                });
+                cell.set({
+                  ...cell.get(),
+                  writing: false,
+                  write_phase: 'applied',
+                  write_status: { kind: 'applied', at_ms: res.applied_at_ms, seq, value },
+                });
+              });
+            }
+            return queued;
+          },
+        );
+        const writeLatestFn = vi.fn(
+          (value: number | boolean | string, options?: VariableWriteLatestOptions) => {
+            void enqueueFn(value, options as FrontWriteOptions).catch((error: unknown) => {
+              const { initiator, callId } = extractFakeInitiator(options);
+              if (initiator !== null) {
+                const actionErr = toActionError(error);
+                const phase = actionErr.outcome === 'unknown' ? 'unknown' : 'not-applied';
+                const eSeq = ++fakeTransitionSeq;
+                fakeTransitions.push({
+                  transitionSeq: eSeq,
+                  kind: phase,
+                  initiator,
+                  callId,
+                  run_id: status.get().run_id ?? '1',
+                  seq: actionErr.operation?.seq ?? null,
+                  peer,
+                  name,
+                  value,
+                  at_ms: null,
+                  late: false,
+                  code: actionErr.code,
+                  message: actionErr.message,
+                  operation: actionErr.operation,
+                  error: actionErr,
+                });
+                cell.set({
+                  ...cell.get(),
+                  writing: false,
+                  write_phase: phase,
+                  problem: { code: actionErr.code, message: actionErr.message },
+                });
+              }
+            });
+          },
+        );
         variable = {
           cell,
           subscribeOptions,
@@ -491,19 +695,144 @@ export function fakeFront(): FakeFront {
             subscribeOptions.push(options);
             return cell.subscribe(listener, options);
           },
-          writeLatest: vi.fn(() => undefined),
-          bindRange: vi.fn(() => () => undefined),
-          enqueue: vi.fn(async (value: number | boolean | string): Promise<QueuedWrite> => {
-            const seq = ++nextSeq;
-            return {
-              run_id: '1',
-              seq,
-              peer,
-              name,
-              value,
-              applied: async () => makeResult(value, seq),
+          writeLatest: writeLatestFn,
+          bindRange: vi.fn((input: RangeInputLike, bindOptions?: BindRangeOptions) => {
+            const internal =
+              bindOptions && typeof bindOptions === 'object'
+                ? ((bindOptions as Record<symbol, unknown>)[BIND_RANGE_INTERNAL_SYMBOL] as
+                    | {
+                        initiator?: symbol | null;
+                        alive?: () => boolean;
+                        attrMin?: number | null;
+                        attrMax?: number | null;
+                        attrStep?: string | null;
+                        requireRange?: boolean;
+                        onSync?: (v: VariableView, locked: boolean, ranged: boolean) => void;
+                      }
+                    | undefined)
+                : undefined;
+            const commitOn = bindOptions?.commitOn ?? 'input';
+            const win = input.ownerDocument?.defaultView ?? null;
+            let unbound = false;
+            let locked = false;
+            let activePointerId: number | null = null;
+            let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+            const clearPending = () => {
+              clearTimeout(pendingTimer);
+              pendingTimer = undefined;
+            };
+            const effectiveRange = (v: VariableView) => {
+              const min =
+                internal?.attrMin !== undefined && internal.attrMin !== null
+                  ? internal.attrMin
+                  : v.min;
+              const max =
+                internal?.attrMax !== undefined && internal.attrMax !== null
+                  ? internal.attrMax
+                  : v.max;
+              return { min, max, ranged: fakeHasRange({ min, max }) };
+            };
+            const sync = (v: VariableView) => {
+              if (unbound) return;
+              const { min, max, ranged } = effectiveRange(v);
+              input.disabled = !v.can_write || (internal?.requireRange === true && !ranged);
+              if (!v.can_write) {
+                locked = false;
+                clearPending();
+              }
+              if (!locked && activePointerId === null && pendingTimer === undefined) {
+                if (ranged) {
+                  input.min = String(min);
+                  input.max = String(max);
+                  input.step =
+                    internal?.attrStep !== undefined && internal.attrStep !== null
+                      ? internal.attrStep
+                      : v.step === null
+                        ? 'any'
+                        : String(v.step);
+                }
+                if (typeof v.display_value === 'number' && Number.isFinite(v.display_value)) {
+                  input.value = String(v.display_value);
+                }
+              }
+              internal?.onSync?.(v, locked || activePointerId !== null, ranged);
+            };
+            const sendVal = (val: number) => {
+              if (internal?.alive && !internal.alive()) return;
+              const target = status.get().target ?? {
+                instance: 'fake',
+                run_id: status.get().run_id ?? '1',
+              };
+              const opts: VariableWriteLatestOptions = { target };
+              if (internal?.initiator) {
+                Object.defineProperty(opts, WRITE_INITIATOR_SYMBOL, {
+                  value: internal.initiator,
+                  enumerable: false,
+                  configurable: true,
+                  writable: false,
+                });
+              }
+              variable!.writeLatest(val, opts);
+            };
+            const onPointerDown = (e: unknown) => {
+              const pid = (e as { pointerId?: number })?.pointerId ?? 0;
+              activePointerId = pid;
+              locked = true;
+              clearPending();
+            };
+            const onPointerUp = (e: unknown) => {
+              const pid = (e as { pointerId?: number })?.pointerId ?? 0;
+              if (activePointerId === null || pid !== activePointerId) return;
+              activePointerId = null;
+              locked = false;
+              clearPending();
+              pendingTimer = setTimeout(() => {
+                pendingTimer = undefined;
+                if (!unbound) sync(cell.get());
+              }, 0);
+            };
+            const onInput = () => {
+              const val = input.valueAsNumber;
+              if (!Number.isFinite(val)) return;
+              const v = cell.get();
+              const { ranged } = effectiveRange(v);
+              if (internal?.requireRange && !ranged) return;
+              locked = true;
+              internal?.onSync?.(v, true, ranged);
+              if (commitOn === 'input') sendVal(val);
+            };
+            const onChange = () => {
+              clearPending();
+              locked = false;
+              const val = input.valueAsNumber;
+              const v = cell.get();
+              const { ranged } = effectiveRange(v);
+              if (Number.isFinite(val) && !(internal?.requireRange && !ranged)) {
+                sendVal(val);
+              }
+              if (!unbound) sync(cell.get());
+            };
+            input.addEventListener('pointerdown', onPointerDown);
+            input.addEventListener('pointerup', onPointerUp);
+            input.addEventListener('input', onInput);
+            input.addEventListener('change', onChange);
+            win?.addEventListener?.('pointerup', onPointerUp);
+            const unsub = variable!.subscribe(sync, {
+              ...(bindOptions?.periodMs !== undefined ? { periodMs: bindOptions.periodMs } : {}),
+              immediate: true,
+            });
+            return () => {
+              unbound = true;
+              clearPending();
+              input.removeEventListener('pointerdown', onPointerDown);
+              input.removeEventListener('pointerup', onPointerUp);
+              input.removeEventListener('input', onInput);
+              input.removeEventListener('change', onChange);
+              win?.removeEventListener?.('pointerup', onPointerUp);
+              unsub();
             };
           }),
+          enqueue: enqueueFn,
           write: vi.fn(async (value: number | boolean | string) => makeResult(value, ++nextSeq)),
         };
         variableMap.set(key, variable);

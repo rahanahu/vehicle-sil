@@ -2,9 +2,14 @@ import { CUSTOM_ELEMENTS_SCHEMA, Component, ElementRef, signal, viewChild } from
 import type { Front, Intent } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
 import type {
+  SliderCommitMode,
   VsilBusGatesElement,
+  VsilConfigSelectElement,
+  VsilMeterElement,
+  VsilMomentaryElement,
   VsilNumberElement,
   VsilSelectElement,
+  VsilSessionElement,
   VsilSliderElement,
   VsilSwitchElement,
   VsilWriteElement,
@@ -24,7 +29,10 @@ import type {
   standalone: true,
   schemas: [CUSTOM_ELEMENTS_SCHEMA],
   template: `
-    <vsil-status [client]="front"></vsil-status>
+    <vsil-session #sessionRef url="http://127.0.0.1:8080/" token="tok" [watchPeriodMs]="50">
+      <vsil-config-select #configRef [client]="front" value="simulation.yaml"></vsil-config-select>
+      <vsil-status [client]="front"></vsil-status>
+    </vsil-session>
     <vsil-run-controls
       [client]="front"
       [intent]="intent"
@@ -41,6 +49,19 @@ import type {
       on="ON"
       off="off"
     ></vsil-value>
+    <vsil-meter
+      #meterRef
+      [client]="front"
+      variable="Dash.d.speed"
+      [periodMs]="20"
+      [min]="0"
+      [max]="4000"
+      [low]="500"
+      [high]="3500"
+      [optimum]="2000"
+      [noUnit]="false"
+      quiet="stale-peer"
+    ></vsil-meter>
     <vsil-slider
       #sliderRef
       [client]="front"
@@ -49,6 +70,7 @@ import type {
       [step]="5"
       [min]="0"
       [max]="100"
+      commit-on="input"
       (vsil-write-queued)="onWriteQueued($event)"
       (vsil-write-result)="onWriteResult($event)"
     ></vsil-slider>
@@ -82,12 +104,23 @@ import type {
       (vsil-write-queued)="onWriteQueued($event)"
       (vsil-write-result)="onWriteResult($event)"
     ></vsil-switch>
+    <vsil-momentary
+      #momentaryRef
+      [client]="front"
+      variable="Engine.e.horn"
+      on="1"
+      off="0"
+      [allowWhilePaused]="true"
+      label="Horn"
+      quiet="paused"
+    ></vsil-momentary>
     <vsil-write
       #writeRef
       [client]="front"
       variable="Engine.e.flag"
       [value]="false"
       label="Cut"
+      quiet="already"
       (vsil-write-queued)="onWriteQueued($event)"
       (vsil-write-result)="onWriteResult($event)"
     ></vsil-write>
@@ -135,10 +168,14 @@ export class AngularConsumerComponent {
   readonly varName = signal('Dash.d.speed');
   readonly noUnit = signal(true);
   readonly vars = signal<string[]>(['Body.*']);
+  readonly sessionRef = viewChild<ElementRef<VsilSessionElement>>('sessionRef');
+  readonly configRef = viewChild<ElementRef<VsilConfigSelectElement>>('configRef');
+  readonly meterRef = viewChild<ElementRef<VsilMeterElement>>('meterRef');
   readonly sliderRef = viewChild<ElementRef<VsilSliderElement>>('sliderRef');
   readonly numberRef = viewChild<ElementRef<VsilNumberElement>>('numberRef');
   readonly selectRef = viewChild<ElementRef<VsilSelectElement>>('selectRef');
   readonly switchRef = viewChild<ElementRef<VsilSwitchElement>>('switchRef');
+  readonly momentaryRef = viewChild<ElementRef<VsilMomentaryElement>>('momentaryRef');
   readonly writeRef = viewChild<ElementRef<VsilWriteElement>>('writeRef');
   readonly busGatesRef = viewChild<ElementRef<VsilBusGatesElement>>('busGatesRef');
   readonly tlRef = viewChild<ElementRef<VehicleSilTimelineElement>>('tlRef');
@@ -156,7 +193,8 @@ export class AngularConsumerComponent {
       void at;
     } else {
       const code: string = detail.error.code;
-      void code;
+      const phase: 'not-applied' | 'unknown' = detail.phase;
+      void [code, phase];
     }
   }
 
@@ -181,12 +219,47 @@ export class AngularConsumerComponent {
       const model = buildModel(read.timeline);
       void valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
     }
+    const session = this.sessionRef()?.nativeElement;
+    if (session) {
+      session.url = 'http://127.0.0.1:8080/';
+      session.watchPeriodMs = 50;
+      session.addEventListener('vsil-status', (e) => {
+        const run: string = e.detail.run;
+        void run;
+      });
+      const f: Front | null = session.front;
+      void f;
+    }
+    const cfg = this.configRef()?.nativeElement;
+    if (cfg) {
+      cfg.value = 'simulation.yaml';
+      cfg.addEventListener('vsil-config-change', (e) => {
+        const file: string | null = e.detail.file;
+        void file;
+      });
+    }
+    const meter = this.meterRef()?.nativeElement;
+    if (meter) {
+      meter.min = 0;
+      meter.max = 4000;
+      meter.noUnit = false;
+      meter.quiet = 'stale-peer';
+    }
+    const mom = this.momentaryRef()?.nativeElement;
+    if (mom) {
+      mom.on = 1;
+      mom.off = 0;
+      mom.allowWhilePaused = true;
+      mom.quiet = 'paused';
+    }
     const slider = this.sliderRef()?.nativeElement;
     if (slider) {
       slider.step = 5;
       slider.min = 0;
       slider.max = 100;
       slider.periodMs = 20;
+      const cm: SliderCommitMode = 'input';
+      slider.commitOn = cm;
       slider.addEventListener('vsil-write-queued', (e) => {
         const seq: number = e.detail.seq;
         // @ts-expect-error seq is number, not string
@@ -238,6 +311,7 @@ export class AngularConsumerComponent {
     if (write) {
       write.value = false;
       write.value = 0;
+      write.quiet = 'already';
       write.addEventListener('vsil-write-queued', (e) => {
         const runId: string = e.detail.run_id;
         void runId;

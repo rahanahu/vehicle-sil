@@ -12,7 +12,13 @@ import {
   onUiTextChange,
   uiText,
 } from '../index';
-import { toActionError } from './write-errors';
+import {
+  failedOutcome,
+  failurePhaseOf,
+  readFrontElementWriteBridge,
+  readQueuedOnSettled,
+  toActionError,
+} from './write-errors';
 import type {
   BusGateNetwork,
   BusGateTargetMode,
@@ -24,16 +30,19 @@ import type {
   QueuedOperation,
   Reason,
   RunState,
+  RunTarget,
   SessionView,
   VariableRef,
   VariableWatch,
   VariablesState,
   VariablesStatus,
   WatchValues,
+  WriteOutcomePhase,
 } from '../index';
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
 import { Part, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
+import { bindPinnedWriteButton, createStatusPinTracker } from './target-pin';
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
@@ -59,8 +68,6 @@ const OVERRIDE_WARNING_TEXT =
   'ECU disconnected (ecu.connected = false): overrides bus gates (TX and RX blocked)';
 
 let busIds = 0;
-
-type LocalWriteStatus = 'idle' | 'sending' | 'queued' | 'applied' | 'failed';
 
 function readBoolValue(
   values: WatchValues | null,
@@ -119,13 +126,14 @@ interface RowDom {
   readonly network: string;
   readonly li: HTMLLIElement;
   readonly buttons: ReadonlyMap<BusGateTargetMode, HTMLButtonElement>;
+  readonly unbindPins: (() => void)[];
   readonly effective: HTMLSpanElement;
   readonly overrideNote: HTMLElement;
   readonly note: HTMLElement;
   sending: PendingWrite | null;
   queued: PendingWrite[];
   shownToken: number;
-  shownStatus: LocalWriteStatus;
+  shownStatus: WriteOutcomePhase;
   problem: Reason | null;
 }
 
@@ -259,13 +267,19 @@ export class VsilBusGatesElement extends Part {
     emptyNote.hidden = true;
     root.append(list, emptyNote);
 
+    const tracker = createStatusPinTracker(client);
+    this.own(tracker.stop);
+    const writeBridge = readFrontElementWriteBridge(client);
+    const pendingSettledUnsubs = new Set<() => void>();
+
     const varsApi = client.low?.variables;
     const sessionApi = client.low?.session;
     const sessionReadable = sessionApi?.session;
     const currentInstance = (): string | null =>
-      sessionApi && typeof sessionApi.currentTarget === 'function'
+      client.status.get().target?.instance ??
+      (sessionApi && typeof sessionApi.currentTarget === 'function'
         ? (sessionApi.currentTarget()?.instance ?? null)
-        : null;
+        : null);
 
     let activeWatch: VariableWatch | null = null;
     let stopWatchValues: (() => void) | null = null;
@@ -277,7 +291,7 @@ export class VsilBusGatesElement extends Part {
     let nextToken = 0;
     let boundaryGen = 0;
     let shownToken = 0;
-    let shownStatus: LocalWriteStatus = 'idle';
+    let shownStatus: WriteOutcomePhase = 'idle';
     const rowMap = new Map<string, RowDom>();
     let currentRows: BusGateNetwork[] = [];
 
@@ -298,6 +312,8 @@ export class VsilBusGatesElement extends Part {
       staleWatchValues = null;
       latestValues = null;
     };
+
+    const isUnknownPhase = (phase: WriteOutcomePhase): boolean => phase === 'unknown';
 
     const syncHostWriteStatus = (): void => {
       if (!alive()) return;
@@ -321,6 +337,25 @@ export class VsilBusGatesElement extends Part {
       syncHostWriteStatus();
     };
 
+    const markDisconnectedUnknown = (): void => {
+      if (latestValues !== null) staleWatchValues = latestValues;
+      watchNeedsSeed = true;
+      latestValues = null;
+      let anyUnknown = false;
+      for (const row of rowMap.values()) {
+        const hadInFlight = row.sending !== null || row.queued.length > 0;
+        row.sending = null;
+        row.queued.length = 0;
+        if (hadInFlight || row.shownStatus === 'sending' || row.shownStatus === 'queued') {
+          row.shownStatus = 'unknown';
+          anyUnknown = true;
+        }
+      }
+      if (anyUnknown || shownStatus === 'sending' || shownStatus === 'queued') {
+        shownStatus = 'unknown';
+      }
+      syncHostWriteStatus();
+    };
     const blockReasonFor = (
       row: BusGateNetwork,
       s: FrontStatus,
@@ -362,6 +397,17 @@ export class VsilBusGatesElement extends Part {
           message: 'the ECU is not connected to the Control Server now',
         };
       }
+      if (writeBridge?.isCompoundStepActive()) {
+        return {
+          code: 'step-in-progress',
+          message:
+            'a step-and-read operation is in progress: wait until it finishes before writing',
+        };
+      }
+      const controlWrite = client.controls.get().write;
+      if (!controlWrite.ok && controlWrite.reason) {
+        return controlWrite.reason;
+      }
       if (sessionView !== null) {
         const answer = launcherAnswer(sessionView.launcherState ?? null, 'write');
         if (answer.reason) return answer.reason;
@@ -380,7 +426,11 @@ export class VsilBusGatesElement extends Part {
       return varsState.status === 'ready';
     };
 
-    const switchMode = (rowDom: RowDom, targetMode: BusGateTargetMode): void => {
+    const switchMode = (
+      rowDom: RowDom,
+      targetMode: BusGateTargetMode,
+      pinnedTarget: RunTarget | null,
+    ): void => {
       if (!alive() || !varsApi) return;
       if (rowDom.sending !== null) return;
       const btn = rowDom.buttons.get(targetMode);
@@ -425,51 +475,99 @@ export class VsilBusGatesElement extends Part {
       if (!alive() || gen !== boundaryGen) return;
 
       const eventName = `ecu.bus.${net.network}`;
+      const handleApplied = (operation: OperationView): void => {
+        if (!alive()) return;
+        if (gen === boundaryGen) {
+          removeQueued(rowDom, token);
+          if (rowDom.shownToken === token && !isUnknownPhase(rowDom.shownStatus)) {
+            rowDom.shownStatus = 'applied';
+            rowDom.problem = null;
+          }
+          if (shownToken === token && !isUnknownPhase(shownStatus)) {
+            shownStatus = 'applied';
+          }
+          render();
+        }
+        const peerResult = Object.hasOwn(operation.peers, net.peer)
+          ? operation.peers[net.peer]
+          : undefined;
+        const okDetail: WriteOutcome = {
+          ok: true,
+          run_id: operation.run_id,
+          seq: operation.seq,
+          peer: net.peer,
+          name: eventName,
+          value: targetMode,
+          applied_at_ms: peerResult?.applied_at_ms ?? null,
+          late: peerResult?.late ?? false,
+        };
+        this.#emitWriteEvent('vsil-write-result', okDetail, alive);
+      };
+
+      const handleFailed = (error: unknown, seq?: number): void => {
+        if (!alive()) return;
+        const actionErr = toActionError(error);
+        const phase = failurePhaseOf(actionErr);
+        if (gen === boundaryGen) {
+          removeQueued(rowDom, token);
+          if (rowDom.shownToken === token) {
+            rowDom.shownStatus = phase;
+            rowDom.problem = { code: actionErr.code, message: actionErr.message };
+          }
+          if (shownToken === token) shownStatus = phase;
+          render();
+        }
+        const resolvedSeq = seq ?? actionErr.operation?.seq;
+        const errDetail: WriteOutcome = {
+          ok: false,
+          peer: net.peer,
+          name: eventName,
+          value: targetMode,
+          error: actionErr,
+          phase,
+          ...(resolvedSeq !== undefined ? { seq: resolvedSeq } : {}),
+        };
+        this.#emitWriteEvent('vsil-write-result', errDetail, alive);
+      };
+
       void (async () => {
         let queued: FrontQueuedOperation | QueuedOperation;
-        let awaitApplied: () => Promise<OperationView>;
         try {
-          if (typeof client.enqueueVariables === 'function' && !net.peer.includes('.')) {
+          if (writeBridge) {
+            queued =
+              pinnedTarget !== null
+                ? await writeBridge.enqueueGrouped({ [net.peer]: writes }, { target: pinnedTarget })
+                : await writeBridge.enqueueGrouped({ [net.peer]: writes });
+          } else if (typeof client.enqueueVariables === 'function' && !net.peer.includes('.')) {
             const flat: Record<string, boolean> = {};
             for (const [varName, val] of Object.entries(writes)) {
               flat[`${net.peer}.${varName}`] = val;
             }
-            const frontQueued = await client.enqueueVariables(flat);
-            queued = frontQueued;
-            awaitApplied = () => frontQueued.applied({ allowPausedWait: true });
+            queued =
+              pinnedTarget !== null
+                ? await client.enqueueVariables(flat, { target: pinnedTarget })
+                : await client.enqueueVariables(flat);
           } else {
-            const lowQueued = await varsApi.enqueue({ [net.peer]: writes });
-            queued = lowQueued;
-            awaitApplied = () => lowQueued.applied();
+            queued =
+              pinnedTarget !== null
+                ? await varsApi.enqueue({ [net.peer]: writes }, { instance: pinnedTarget.instance })
+                : await varsApi.enqueue({ [net.peer]: writes });
           }
         } catch (error: unknown) {
           if (rowDom.sending?.token === token) rowDom.sending = null;
-          if (!alive()) return;
-          const actionErr = toActionError(error);
-          if (gen === boundaryGen) {
-            if (rowDom.shownToken === token) {
-              rowDom.shownStatus = 'failed';
-              rowDom.problem = { code: actionErr.code, message: actionErr.message };
-            }
-            if (shownToken === token) shownStatus = 'failed';
-            render();
-          }
-          const detail: WriteOutcome = {
-            ok: false,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            error: actionErr,
-          };
-          this.#emitWriteEvent('vsil-write-result', detail, alive);
+          handleFailed(error);
           return;
         }
         if (rowDom.sending?.token === token) rowDom.sending = null;
         if (!alive()) return;
         if (gen === boundaryGen) {
           rowDom.queued.push({ token, mode: targetMode });
-          if (rowDom.shownToken === token) rowDom.shownStatus = 'queued';
-          if (shownToken === token) shownStatus = 'queued';
+          if (rowDom.shownToken === token && !isUnknownPhase(rowDom.shownStatus)) {
+            rowDom.shownStatus = 'queued';
+          }
+          if (shownToken === token && !isUnknownPhase(shownStatus)) {
+            shownStatus = 'queued';
+          }
           render();
         }
 
@@ -483,53 +581,54 @@ export class VsilBusGatesElement extends Part {
         this.#emitWriteEvent('vsil-write-queued', queuedDetail, alive);
         if (!alive()) return;
 
+        // Subscribe passively to WS operations / disconnect / run-boundary settlement (no wall-clock
+        // `applied()` timeout) so writes stay `queued` indefinitely while paused and settle on progress or drop.
+        const onSettled = readQueuedOnSettled(queued);
+        if (onSettled) {
+          let unsub: (() => void) | null = null;
+          let settled = false;
+          const cleanupSub = () => {
+            settled = true;
+            if (unsub) {
+              pendingSettledUnsubs.delete(unsub);
+              unsub();
+              unsub = null;
+            }
+          };
+          unsub = onSettled((outcome) => {
+            cleanupSub();
+            if (outcome instanceof Error) {
+              handleFailed(outcome, queued.seq);
+            } else if (outcome.state === 'applied') {
+              handleApplied(outcome);
+            } else {
+              handleFailed(
+                new ActionError(
+                  outcome.state,
+                  `the write (operation ${outcome.seq}) did not apply: ${outcome.state}`,
+                  failedOutcome(outcome),
+                  [],
+                  undefined,
+                  outcome,
+                ),
+                queued.seq,
+              );
+            }
+          });
+          if (settled) {
+            unsub();
+            unsub = null;
+          } else {
+            pendingSettledUnsubs.add(unsub);
+          }
+          return;
+        }
+
         try {
-          const operation = await awaitApplied();
-          if (!alive()) return;
-          if (gen === boundaryGen) {
-            removeQueued(rowDom, token);
-            if (rowDom.shownToken === token) {
-              rowDom.shownStatus = 'applied';
-              rowDom.problem = null;
-            }
-            if (shownToken === token) shownStatus = 'applied';
-            render();
-          }
-          const peerResult = Object.hasOwn(operation.peers, net.peer)
-            ? operation.peers[net.peer]
-            : undefined;
-          const okDetail: WriteOutcome = {
-            ok: true,
-            run_id: operation.run_id,
-            seq: operation.seq,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            applied_at_ms: peerResult?.applied_at_ms ?? null,
-            late: peerResult?.late ?? false,
-          };
-          this.#emitWriteEvent('vsil-write-result', okDetail, alive);
+          const operation = await queued.applied();
+          handleApplied(operation);
         } catch (error: unknown) {
-          if (!alive()) return;
-          const actionErr = toActionError(error);
-          if (gen === boundaryGen) {
-            removeQueued(rowDom, token);
-            if (rowDom.shownToken === token) {
-              rowDom.shownStatus = 'failed';
-              rowDom.problem = { code: actionErr.code, message: actionErr.message };
-            }
-            if (shownToken === token) shownStatus = 'failed';
-            render();
-          }
-          const errDetail: WriteOutcome = {
-            ok: false,
-            peer: net.peer,
-            name: eventName,
-            value: targetMode,
-            error: actionErr,
-            seq: queued.seq,
-          };
-          this.#emitWriteEvent('vsil-write-result', errDetail, alive);
+          handleFailed(error, queued.seq);
         }
       })();
     };
@@ -579,6 +678,7 @@ export class VsilBusGatesElement extends Part {
         network: row.network,
         li,
         buttons,
+        unbindPins: [],
         effective,
         overrideNote,
         note,
@@ -603,7 +703,16 @@ export class VsilBusGatesElement extends Part {
           },
           label,
         );
-        btn.addEventListener('click', () => switchMode(rowDom, mode));
+        rowDom.unbindPins.push(
+          bindPinnedWriteButton({
+            client,
+            button: btn,
+            root,
+            tracker,
+            alive,
+            onInvoke: (target) => switchMode(rowDom, mode, target),
+          }),
+        );
         buttons.set(mode, btn);
         group.append(btn);
       }
@@ -666,15 +775,10 @@ export class VsilBusGatesElement extends Part {
       const varsInactive =
         varsState.status !== lastVarsStatus && INACTIVE_VAR_STATUSES.has(varsState.status);
 
-      if (
-        instanceChanged ||
-        sessionChanged ||
-        runBoundary ||
-        sessionBoundary ||
-        disconnected ||
-        varsInactive
-      ) {
+      if (instanceChanged || sessionChanged || runBoundary || sessionBoundary || varsInactive) {
         resetPendingAndDisplayed();
+      } else if (disconnected) {
+        markDisconnectedUnknown();
       }
       lastInstance = instance;
       lastSession = varsState.run_id;
@@ -700,6 +804,8 @@ export class VsilBusGatesElement extends Part {
       const keepKeys = new Set(rows.map((r) => rowKeyOf(r.peer, r.network)));
       for (const [key, dom] of rowMap) {
         if (!keepKeys.has(key)) {
+          for (const stopPin of dom.unbindPins) stopPin();
+          dom.unbindPins.length = 0;
           dom.li.remove();
           rowMap.delete(key);
         }
@@ -782,6 +888,12 @@ export class VsilBusGatesElement extends Part {
 
     this.own(() => {
       closeWatch();
+      for (const unsub of [...pendingSettledUnsubs]) unsub();
+      pendingSettledUnsubs.clear();
+      for (const dom of rowMap.values()) {
+        for (const stopPin of dom.unbindPins) stopPin();
+        dom.unbindPins.length = 0;
+      }
       rowMap.clear();
       setData(this, 'empty', null);
       setData(this, 'canWrite', null);
@@ -792,6 +904,10 @@ export class VsilBusGatesElement extends Part {
       this.own(varsApi.state.subscribe(() => render()));
     }
     this.own(client.status.subscribe(() => render()));
+    this.own(client.controls.subscribe(() => render()));
+    if (writeBridge) {
+      this.own(writeBridge.onCompoundChange(() => render()));
+    }
     if (sessionReadable) {
       this.own(sessionReadable.subscribe(() => render()));
     }

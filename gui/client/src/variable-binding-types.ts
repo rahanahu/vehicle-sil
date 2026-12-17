@@ -1,5 +1,5 @@
 import type { ConnectionState } from './connection';
-import type { AbortSignalLike, ActionError } from './front-types';
+import type { AbortSignalLike, ActionError, VariableView } from './front-types';
 import type { VariableAvailability } from './protocol';
 import type { RunTarget } from './session';
 import type { Reason, SessionView } from './session-state';
@@ -14,6 +14,7 @@ import type {
 import type {
   HistoryPoint,
   InternalQueuedOperation,
+  OperationView,
   QueuedOperation,
   VariableInfo,
   VariableReading,
@@ -23,6 +24,130 @@ import type {
   WatchOptions,
   WriteOptions,
 } from './variables';
+
+/** Well-known symbol keys shared across `index` and `elements` bundles without adding public exports. */
+export const WRITE_INITIATOR_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-initiator');
+export const WRITE_VIEW_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-view-meta');
+export const WRITE_STATUS_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-status-meta');
+export const BIND_RANGE_INTERNAL_SYMBOL = Symbol.for('vehicle-sil.gui-client.bind-range-internal');
+export const FRONT_ELEMENT_WRITE_SYMBOL = Symbol.for('vehicle-sil.gui-client.front-element-write');
+export const QUEUED_ON_SETTLED_SYMBOL = Symbol.for('vehicle-sil.gui-client.queued-on-settled');
+
+/** Internal initiator tag passed non-enumerably on write options by custom elements. */
+export type WriteInitiatorTag =
+  symbol | { readonly element: symbol; readonly callId?: symbol | undefined };
+
+/** One coordinator-authored write lifecycle transition recorded per variable entry. */
+export interface WriteTransitionRecord {
+  readonly transitionSeq: number;
+  readonly kind: 'queued' | 'applied' | 'not-applied' | 'unknown';
+  readonly initiator: symbol | null;
+  readonly callId: symbol | null;
+  readonly run_id: string;
+  readonly seq: number | null;
+  readonly peer: string;
+  readonly name: string;
+  readonly value: WriteValue;
+  readonly at_ms: number | null;
+  readonly late: boolean;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly operation: OperationView | null;
+  readonly error: ActionError | null;
+}
+
+/** Non-enumerable metadata attached to `WriteStatus` objects created by `VariableBinder`. */
+export interface WriteStatusMeta {
+  readonly transitionSeq: number;
+  readonly run_id: string | null;
+  readonly late: boolean;
+  readonly operation: OperationView | null;
+  readonly initiator: symbol | null;
+}
+
+/** Non-enumerable metadata attached to `VariableView` snapshots built from `VariableBinder`. */
+export interface VariableViewWriteMeta {
+  readonly run_id: string | null;
+  readonly transitionSeq: number;
+  readonly transitions: readonly WriteTransitionRecord[];
+  readonly reject?: (message: string, initiator?: symbol | null, value?: WriteValue) => void;
+  readonly clearInvalid?: () => void;
+}
+
+export const EMPTY_WRITE_TRANSITIONS: readonly WriteTransitionRecord[] = Object.freeze([]);
+export const MAX_ENTRY_TRANSITIONS = 64;
+
+/** Extracts internal initiator attribution from an options object without exposing enumerable keys. */
+export function extractWriteInitiator(options: unknown): {
+  readonly initiator: symbol | null;
+  readonly callId: symbol | null;
+} {
+  if (typeof options !== 'object' || options === null) {
+    return { initiator: null, callId: null };
+  }
+  const raw = (options as Record<symbol, unknown>)[WRITE_INITIATOR_SYMBOL];
+  if (typeof raw === 'symbol') {
+    return { initiator: raw, callId: null };
+  }
+  if (typeof raw === 'object' && raw !== null) {
+    const tag = raw as { element?: unknown; callId?: unknown };
+    return {
+      initiator: typeof tag.element === 'symbol' ? tag.element : null,
+      callId: typeof tag.callId === 'symbol' ? tag.callId : null,
+    };
+  }
+  return { initiator: null, callId: null };
+}
+
+/** Copies non-enumerable `WRITE_INITIATOR_SYMBOL` from `source` onto `dest` when present. */
+export function preserveWriteInitiator<T extends object>(source: unknown, dest: T): T {
+  if (typeof source === 'object' && source !== null) {
+    const raw = (source as Record<symbol, unknown>)[WRITE_INITIATOR_SYMBOL];
+    if (raw !== undefined) {
+      Object.defineProperty(dest, WRITE_INITIATOR_SYMBOL, {
+        value: raw,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+    }
+  }
+  return dest;
+}
+
+/** Attaches non-enumerable `WriteStatusMeta` without changing `Object.keys` or structural equality. */
+export function attachWriteStatusMeta<T extends WriteStatus>(status: T, meta: WriteStatusMeta): T {
+  Object.defineProperty(status, WRITE_STATUS_META_SYMBOL, {
+    value: meta,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  return status;
+}
+
+/** Attaches non-enumerable `VariableViewWriteMeta` without changing public `VariableView` keys. */
+export function attachVariableViewMeta(
+  view: VariableView,
+  meta: VariableViewWriteMeta,
+): VariableView {
+  Object.defineProperty(view, WRITE_VIEW_META_SYMBOL, {
+    value: meta,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  return view;
+}
+
+/** Reads non-enumerable coordinator write metadata from a `VariableView`, or `null` if absent. */
+export function readVariableViewMeta(
+  view: VariableView | null | undefined,
+): VariableViewWriteMeta | null {
+  if (!view || typeof view !== 'object') return null;
+  const raw = (view as unknown as Record<symbol, unknown>)[WRITE_VIEW_META_SYMBOL];
+  return typeof raw === 'object' && raw !== null ? (raw as VariableViewWriteMeta) : null;
+}
 
 /** Options of client.variables.bind. */
 export interface BindOptions {
@@ -174,6 +299,10 @@ export interface BinderEnqueueOptions {
   readonly toActionError?: (error: unknown) => ActionError;
   /** When true (e.g. `createMomentary`), participates in admission/serialization/gating without mutating `VariableView.problem`/`write_status`. */
   readonly silentView?: boolean;
+  /** Internal element initiator token for deduplicating DOM write lifecycle events across sibling widgets. */
+  readonly initiator?: symbol | null;
+  /** Internal per-call token so initiating elements avoid duplicate error events on pre-send rejections. */
+  readonly callId?: symbol | null;
 }
 
 /** Options for single-slot fire-and-coalesce writes (`FrontVariable.writeLatest` / `VariableBinder.writeLatest`). */
@@ -182,6 +311,8 @@ export interface BinderWriteLatestOptions {
   readonly atMs?: number;
   readonly late?: 'reject' | 'apply';
   readonly signal?: AbortSignalLike;
+  readonly initiator?: symbol | null;
+  readonly callId?: symbol | null;
 }
 
 export interface WriteOwner {
@@ -193,6 +324,8 @@ export interface WriteOwner {
   readonly value?: WriteValue;
   readonly valuesByKey?: ReadonlyMap<string, WriteValue>;
   readonly silentView?: boolean;
+  readonly initiator?: symbol | null;
+  readonly callId?: symbol | null;
 }
 
 export interface PendingLatestSlot {
@@ -202,6 +335,8 @@ export interface PendingLatestSlot {
   readonly atMs: number | undefined;
   readonly late: 'reject' | 'apply' | undefined;
   readonly signal: AbortSignalLike | undefined;
+  readonly initiator: symbol | null;
+  readonly callId: symbol | null;
   onAbort: (() => void) | null;
 }
 
@@ -222,6 +357,8 @@ export interface ExplicitAdmission {
   readonly checkGate: () => ActionError | null;
   readonly toActionError: ((error: unknown) => ActionError) | undefined;
   readonly silentView: boolean;
+  readonly initiator: symbol | null;
+  readonly callId: symbol | null;
   readonly resolve: (queued: InternalQueuedOperation) => void;
   readonly reject: (error: unknown) => void;
   onAbort: (() => void) | null;
@@ -265,6 +402,8 @@ export interface Entry {
   shownOwnerId: number | null;
   problem: Reason | null;
   settledBehind: SettledViewSnapshot | null;
+  transitionSeq: number;
+  transitions: WriteTransitionRecord[];
 }
 
 export const keyOf = (ref: VariableRef): string => `${ref.peer}\u0000${ref.name}`;

@@ -114,6 +114,7 @@ const _writableVsil: CheckWritable = {
     el.step = p.step;
     el.min = p.min;
     el.max = p.max;
+    el.commitOn = p.commitOn;
     el.quiet = p.quiet;
   },
   'vsil-number': (el, p) => {
@@ -156,6 +157,7 @@ const _writableVsil: CheckWritable = {
     el.periodMs = p.periodMs;
     el.value = p.value;
     el.label = p.label;
+    el.quiet = p.quiet;
   },
   'vsil-scenario-select': (el, p) => {
     el.client = p.client;
@@ -274,7 +276,8 @@ const _typedWriteListeners = (
       void at;
     } else {
       const code: string = e.detail.error.code;
-      void code;
+      const phase: 'not-applied' | 'unknown' = e.detail.phase;
+      void [code, phase];
     }
   };
   slider.addEventListener('vsil-write-queued', onQueued);
@@ -363,7 +366,7 @@ describe('vsil-* element contracts and property reflection', () => {
         expect(hasAccessor(el, prop), `${tag}.${prop} (from ${attr})`).toBe(true);
       }
     }
-    expect(totalObserved).toBe(75);
+    expect(totalObserved).toBe(77);
   });
 
   it('reflects vsil-session, vsil-config-select, and vsil-meter properties to attributes', async () => {
@@ -581,7 +584,7 @@ describe('vsil-* element contracts and property reflection', () => {
     expect(el.label).toBe('Off');
     front.variableMap.get('Engine.e.flag')!.cell.set(viewOf({ value: true }));
     el.querySelector('button')!.click();
-    expect(front.variableMap.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(false);
+    expect(front.variableMap.get('Engine.e.flag')!.enqueue.mock.calls.at(-1)?.[0]).toBe(false);
 
     el.value = 0;
     el.label = null;
@@ -590,14 +593,14 @@ describe('vsil-* element contracts and property reflection', () => {
     expect(el.value).toBe(0);
     expect(el.querySelector('button')!.textContent).toBe('Engine.e.flag = 0');
     el.querySelector('button')!.click();
-    expect(front.variableMap.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(0);
+    expect(front.variableMap.get('Engine.e.flag')!.enqueue.mock.calls.at(-1)?.[0]).toBe(0);
 
     el.value = '';
     await settle();
     expect(el.getAttribute('value')).toBe('');
     expect(el.value).toBe('');
     el.querySelector('button')!.click();
-    expect(front.variableMap.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith('');
+    expect(front.variableMap.get('Engine.e.flag')!.enqueue.mock.calls.at(-1)?.[0]).toBe('');
 
     el.value = null;
     await settle();
@@ -605,7 +608,13 @@ describe('vsil-* element contracts and property reflection', () => {
     expect(el.value).toBeNull();
     front.variableMap.get('Engine.e.flag')!.cell.set(viewOf({ value: false }));
     el.querySelector('button')!.click();
-    expect(front.variableMap.get('Engine.e.flag')!.enqueue).toHaveBeenLastCalledWith(true);
+    expect(front.variableMap.get('Engine.e.flag')!.enqueue.mock.calls.at(-1)?.[0]).toBe(true);
+
+    el.quiet = 'read-only';
+    expect(el.quiet).toBe('read-only');
+    expect(el.getAttribute('quiet')).toBe('read-only');
+    el.quiet = null;
+    expect(el.hasAttribute('quiet')).toBe(false);
   });
 
   it('reflects vsil-connect network and file properties', async () => {
@@ -639,16 +648,22 @@ describe('vsil-* element contracts and property reflection', () => {
     slider.min = 0;
     slider.max = 100;
     slider.step = 0.5;
+    slider.commitOn = 'input';
     document.body.append(slider);
     await settle();
     expect(slider.periodMs).toBe('50');
     expect(slider.min).toBe('0');
     expect(slider.max).toBe('100');
     expect(slider.step).toBe('0.5');
+    expect(slider.commitOn).toBe('input');
+    expect(slider.getAttribute('commit-on')).toBe('input');
     slider.periodMs = null;
     slider.step = 'any';
+    slider.commitOn = null;
     expect(slider.hasAttribute('period-ms')).toBe(false);
     expect(slider.step).toBe('any');
+    expect(slider.hasAttribute('commit-on')).toBe(false);
+    expect(slider.commitOn).toBe('change');
 
     const num = document.createElement('vsil-number');
     num.client = front;

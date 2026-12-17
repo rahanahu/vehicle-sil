@@ -829,3 +829,98 @@ export function bindPinnedSpeedSelect(options: {
     },
   });
 }
+
+/**
+ * Pins a variable/bus-gate write button (`<vsil-switch>`, `<vsil-write>`, `<vsil-bus-gates>`) from press start
+ * (`pointerdown` / `mousedown` on the button or an associated `<label>`, or non-repeat `Enter`/`Space` `keydown`)
+ * through `click` to the active `(instance, run_id)` and connection generation, while permitting idle standalone
+ * assistive/programmatic clicks.
+ */
+export function bindPinnedWriteButton(options: {
+  readonly client: Front;
+  readonly button: HTMLButtonElement;
+  readonly root?: Node;
+  readonly tracker: StatusPinTracker;
+  readonly alive: () => boolean;
+  readonly onInvoke: (target: RunTarget | null) => void;
+}): () => void {
+  const { client, button, root, tracker, alive, onInvoke } = options;
+  const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
+
+  return bindPinnedButtonGesture<{
+    readonly kind: 'pinned';
+    readonly target: RunTarget | null;
+    readonly linkGen: number;
+  }>({
+    client,
+    button,
+    root,
+    tracker,
+    alive,
+    isDisabled,
+    capture: () =>
+      isDisabled()
+        ? { kind: 'invalidated' }
+        : { kind: 'pinned', target: snapshotRunTarget(client), linkGen: tracker.linkGen() },
+    isValid: (pin) =>
+      sameRunTarget(pin.target, snapshotRunTarget(client)) && tracker.linkGen() === pin.linkGen,
+    onCommit: (pin) => {
+      onInvoke(pin ? pin.target : snapshotRunTarget(client));
+    },
+  });
+}
+
+/**
+ * Pins `<vsil-select>` across native popup open (`pointerdown` / non-repeat `keydown`) -> `change`
+ * without relying on `pointerup` (native select popups do not emit `pointerup`), handles `Escape`/`Enter`
+ * dismiss and held auto-repeat arrow keys, while permitting idle standalone assistive/programmatic `change`.
+ */
+export function bindPinnedWriteSelect(options: {
+  readonly client: Front;
+  readonly select: HTMLSelectElement;
+  readonly tracker: StatusPinTracker;
+  readonly alive: () => boolean;
+  readonly onSelect: (target: RunTarget | null) => void;
+  readonly onRestore: () => void;
+}): () => void {
+  const { client, select, tracker, alive, onSelect, onRestore } = options;
+  const isDisabled = () => select.disabled || select.getAttribute('aria-disabled') === 'true';
+
+  const isPinValid = (pin: {
+    readonly kind: 'pinned';
+    readonly target: RunTarget | null;
+    readonly linkGen: number;
+  }): boolean =>
+    sameRunTarget(pin.target, snapshotRunTarget(client)) && tracker.linkGen() === pin.linkGen;
+
+  return bindPinnedSelectGesture<{
+    readonly kind: 'pinned';
+    readonly target: RunTarget | null;
+    readonly linkGen: number;
+  }>({
+    select,
+    tracker,
+    alive,
+    capture: () =>
+      isDisabled()
+        ? { kind: 'invalidated' }
+        : { kind: 'pinned', target: snapshotRunTarget(client), linkGen: tracker.linkGen() },
+    isValid: isPinValid,
+    onChange: (currentPin) => {
+      if (currentPin?.kind === 'invalidated' || isDisabled()) {
+        onRestore();
+        return;
+      }
+      if (currentPin?.kind === 'pinned') {
+        if (!isPinValid(currentPin)) {
+          onRestore();
+          return;
+        }
+        onSelect(currentPin.target);
+        return;
+      }
+      // Idle standalone `change` (assistive technology or programmatic dispatch).
+      onSelect(snapshotRunTarget(client));
+    },
+  });
+}

@@ -25,6 +25,12 @@ import { bindRangeControl } from './front-range';
 import type { RunTarget } from './session';
 import { isHolding, isRunActive, type SessionView } from './session-state';
 import type { BoundVariable } from './variable-binding';
+import {
+  QUEUED_ON_SETTLED_SYMBOL,
+  attachVariableViewMeta,
+  extractWriteInitiator,
+  readVariableViewMeta,
+} from './variable-binding-types';
 import type {
   ValueCondition,
   WriteBlock,
@@ -743,6 +749,8 @@ export function toLowWriteOptions(options?: FrontWriteAppliedOptions): WriteOpti
 export interface MakeVariableOptions {
   /** Called synchronously whenever the variable drops to 0 active subscribers. */
   readonly onIdle?: () => void;
+  /** Monotonic WebSocket connection generation getter for `bindRange()`. */
+  readonly connectionEpoch?: () => number;
 }
 
 function setOwnField<T>(target: Record<string, T>, key: string, value: T): void {
@@ -899,16 +907,36 @@ export function enqueueFrontVariables(
       }) as Promise<InternalQueuedOperation>);
 
   return enqueuePromise.then(
-    (queuedOp): InternalFrontQueuedOperation => ({
-      run_id: queuedOp.run_id,
-      seq: queuedOp.seq,
-      applied: (waitOptions?: WriteAppliedWaitOptions): Promise<OperationView> =>
-        waitFrontApplied(low, queuedOp, waitOptions),
-      appliedWithDeadline: (
-        waitDeadline: number,
-        waitOptions?: WriteAppliedWaitOptions,
-      ): Promise<OperationView> => waitFrontApplied(low, queuedOp, waitOptions, waitDeadline),
-    }),
+    (queuedOp): InternalFrontQueuedOperation => {
+      const frontQueued: InternalFrontQueuedOperation = {
+        run_id: queuedOp.run_id,
+        seq: queuedOp.seq,
+        applied: (waitOptions?: WriteAppliedWaitOptions): Promise<OperationView> =>
+          waitFrontApplied(low, queuedOp, waitOptions),
+        appliedWithDeadline: (
+          waitDeadline: number,
+          waitOptions?: WriteAppliedWaitOptions,
+        ): Promise<OperationView> => waitFrontApplied(low, queuedOp, waitOptions, waitDeadline),
+      };
+      if (typeof queuedOp[ON_SETTLED] === 'function') {
+        Object.defineProperty(frontQueued, QUEUED_ON_SETTLED_SYMBOL, {
+          value: (listener: (outcome: OperationView | ActionError) => void): (() => void) =>
+            queuedOp[ON_SETTLED]!((outcome) => {
+              if (outcome instanceof WriteError) {
+                listener(writeFailure(outcome));
+              } else if (outcome.state === 'applied') {
+                listener(outcome);
+              } else {
+                listener(writeFailure(failedWriteError(outcome)));
+              }
+            }),
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
+      }
+      return frontQueued;
+    },
     (error: unknown) => {
       throw writeFailure(error);
     },
@@ -941,6 +969,7 @@ export function enqueueFrontSingleVariable(
   if (own) return Promise.reject(own);
 
   const binder = clientVariableBinder(low);
+  const { initiator, callId } = extractWriteInitiator(options);
   const writeRunEpoch = currentRunEpoch(low);
   const grouped: Record<string, Record<string, WriteValue>> = {
     [ref.peer]: { [ref.name]: value },
@@ -954,6 +983,8 @@ export function enqueueFrontSingleVariable(
         signal: options?.signal,
         checkGate: refuse,
         toActionError: writeFailure,
+        initiator,
+        callId,
       })
     : (low.variables.enqueue(grouped, {
         ...(toLowWriteOptions(options) ?? {}),
@@ -1019,7 +1050,15 @@ export function makeVariable(
 ): FrontVariable {
   const onError = clientErrorSink(low) ?? rethrowLater;
   const binder = clientVariableBinder(low);
-  const view = new Writable<VariableView | null>(null, sameData, onError);
+  const sameVariableView = (a: VariableView | null, b: VariableView | null): boolean => {
+    if (!sameData(a, b)) return false;
+    if (a === null || b === null) return true;
+    return (
+      (readVariableViewMeta(a)?.transitionSeq ?? 0) ===
+      (readVariableViewMeta(b)?.transitionSeq ?? 0)
+    );
+  };
+  const view = new Writable<VariableView | null>(null, sameVariableView, onError);
 
   let count = 0;
   let activeWatch: VariableWatch | null = null;
@@ -1045,10 +1084,23 @@ export function makeVariable(
   const buildView = (reading?: ReturnType<VariableWatch['value']>): VariableView => {
     if (binder) {
       const bound = binder.snapshotFor(ref, reading);
-      return viewOf(bound, binder.hasActiveWrite(ref), binder.problem(ref), launcher.get(), {
-        writePhase: binder.phase(ref),
-        pendingValue: binder.pendingLatestValue(ref),
-        peerConnected: binder.peerConnectedStatus(ref.peer),
+      const nextView = viewOf(
+        bound,
+        binder.hasActiveWrite(ref),
+        binder.problem(ref),
+        launcher.get(),
+        {
+          writePhase: binder.phase(ref),
+          pendingValue: binder.pendingLatestValue(ref),
+          peerConnected: binder.peerConnectedStatus(ref.peer),
+        },
+      );
+      return attachVariableViewMeta(nextView, {
+        run_id: binder.currentRunId(),
+        transitionSeq: binder.transitionSeq(ref),
+        transitions: binder.transitions(ref),
+        reject: (message, initiator, value) => binder.reject(ref, message, initiator, value),
+        clearInvalid: () => binder.clearInvalid(ref),
       });
     }
     const once = low.variables.bind(ref, { visible: false });
@@ -1074,7 +1126,7 @@ export function makeVariable(
   /** Zero-allocation, side-effect-free unsubscribed read; reference-stable (`Object.is`) when unchanged. */
   const peek = (): VariableView => {
     const next = buildView(undefined);
-    if (!peeked || !sameData(peeked, next)) peeked = next;
+    if (!peeked || !sameVariableView(peeked, next)) peeked = next;
     return peeked;
   };
 
@@ -1197,11 +1249,14 @@ export function makeVariable(
       explicitTarget ?? (current ? { instance: current.instance, run_id: current.run_id } : null);
     if (target === null) return;
     if (binder) {
+      const { initiator, callId } = extractWriteInitiator(latestOptions);
       binder.writeLatest(ref, value, {
         target,
         atMs: validated.atMs,
         late: validated.late,
         signal: validated.signal,
+        initiator,
+        callId,
       });
     }
   };
@@ -1258,7 +1313,14 @@ export function makeVariable(
     enqueue,
     write,
     bindRange: (input: RangeInputLike, bindOptions?: BindRangeOptions): (() => void) =>
-      bindRangeControl(handle, () => low.session.currentTarget(), input, bindOptions, onError),
+      bindRangeControl(
+        handle,
+        () => low.session.currentTarget(),
+        input,
+        bindOptions,
+        onError,
+        options?.connectionEpoch,
+      ),
   };
 
   return handle;

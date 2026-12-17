@@ -106,6 +106,9 @@ function App() {
         onvsil-write-queued={(e) => recordQueued(smoke, 'bg', e.detail)}
         onvsil-write-result={(e) => recordResult(smoke, 'bg', e.detail)}
       />
+      <vsil-meter id="mtr" client={front} variable="E.e.speed" min={0} max={200} />
+      <vsil-config-select id="cfg" client={front} />
+      <vsil-momentary id="mom" client={front} variable="E.e.horn" label="Horn" />
       <vehicle-sil-timeline
         id="tl"
         style={{ display: 'block', width: '700px' }}

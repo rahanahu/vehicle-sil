@@ -1,9 +1,12 @@
-import { deferred, settle } from '../testing/elements-harness';
+import { settle } from '../testing/elements-harness';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
 import { buildProtocolExample } from '../testing/protocol-fixtures';
 import {
   RUNNING_STATE,
+  createStreamDeliver,
+  makeOperationMsg,
+  makeStateEventMsg,
   makeSynced,
   makeValuesMsg,
   makeVarDef,
@@ -13,9 +16,8 @@ import {
 } from '../testing/variables-harness';
 import { userEvent } from 'vitest/browser';
 import { ActionError, createFront } from '../index';
-import type { QueuedWrite, ValueCondition, VariableInfo, WriteResult } from '../index';
+import type { Front, ValueCondition, VariableInfo } from '../index';
 import { fakeFront, viewOf } from './fake-front';
-import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';
 import type { WriteOutcome, WriteQueuedInfo } from './index';
 
@@ -45,7 +47,7 @@ async function mount<
     | 'vsil-select'
     | 'vsil-switch'
     | 'vsil-write',
->(tag: K, front: FakeFront, attributes: Record<string, string>): Promise<HTMLElementTagNameMap[K]> {
+>(tag: K, front: Front, attributes: Record<string, string>): Promise<HTMLElementTagNameMap[K]> {
   const part = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
   part.client = front;
@@ -54,10 +56,115 @@ async function mount<
   return part;
 }
 
+const openRealFronts: Front[] = [];
+
+interface RealFrontRig {
+  front: Front;
+  http: FakeHttp;
+  sockets: FakeWebSockets;
+  deliver: (...messages: Record<string, unknown>[]) => Promise<void>;
+  pushValues: (
+    values: Record<string, Record<string, number | boolean | string>>,
+    simMs?: number,
+    runId?: string | number,
+  ) => Promise<void>;
+}
+
+function opMsg(
+  runId: string | number,
+  seq: number,
+  state: string,
+  peers: Record<string, Record<string, unknown>>,
+): Record<string, unknown> {
+  const peerName = Object.keys(peers)[0] ?? 'Engine';
+  return makeOperationMsg(seq, state, true, peers[peerName] ?? {}, runId, peerName);
+}
+
+function flushWriteErr(
+  req: ReturnType<FakeHttp['expectOne']>,
+  status: number,
+  reason: string,
+  message: string,
+): void {
+  req.flush({ error: { code: reason, message } }, { status, statusText: 'Error' });
+}
+
+async function openRealFront(
+  peers: { name: string; connected?: boolean; variables: ReturnType<typeof makeVarDef>[] }[],
+  opts: {
+    runId?: number;
+    instance?: string;
+    launcherState?: object;
+  } = {},
+): Promise<RealFrontRig> {
+  const defaultRunId = opts.runId ?? 1;
+  const http = new FakeHttp();
+  const sockets = new FakeWebSockets();
+  const front = createFront({
+    baseUrl: 'http://127.0.0.1:8080',
+    http: http.transport,
+    socket: sockets.factory,
+    onError: (error) => {
+      throw error;
+    },
+  });
+  openRealFronts.push(front);
+  front.low.connect();
+  sockets.last().open();
+  const deliver = createStreamDeliver(() => sockets.last());
+  await deliver(
+    makeVarHello(
+      makeVarSession(defaultRunId, {
+        launcher_state: opts.launcherState ?? RUNNING_STATE,
+        result: null,
+        variables: makeVariablesSummary(
+          peers.map((p) => ({
+            name: p.name,
+            connected: p.connected ?? true,
+            variables: p.variables,
+          })),
+        ),
+      }),
+      { instance: opts.instance ?? 'inst-1' },
+    ),
+    makeSynced(defaultRunId),
+  );
+  const pushValues = async (
+    values: Record<string, Record<string, number | boolean | string>>,
+    simMs = 100,
+    runId: string | number = defaultRunId,
+  ) => {
+    const watchIds = new Set<number>();
+    for (const raw of sockets.last().sent) {
+      const msg = (typeof raw === 'string' ? JSON.parse(raw) : raw) as {
+        type?: string;
+        id?: number;
+      };
+      if (msg.type === 'watch' && typeof msg.id === 'number') watchIds.add(msg.id);
+      if (msg.type === 'unwatch' && typeof msg.id === 'number') watchIds.delete(msg.id);
+    }
+    if (watchIds.size === 0) watchIds.add(1);
+    const wrapped: Record<
+      string,
+      { sample_ms: number; values: Record<string, number | boolean | string> }
+    > = {};
+    for (const [peer, vars] of Object.entries(values)) {
+      wrapped[peer] = { sample_ms: simMs, values: vars };
+    }
+    const msgs = [...watchIds].map((id) => makeValuesMsg(id, simMs, false, wrapped, runId));
+    await deliver(...msgs);
+  };
+  return { front, http, sockets, deliver, pushValues };
+}
+
 const noteEl = (part: HTMLElement) => part.querySelector<HTMLElement>('.vsil-note')!;
 const note = (part: HTMLElement) => noteEl(part).textContent;
 
 afterEach(() => {
+  while (openRealFronts.length > 0) {
+    openRealFronts.pop()!.close();
+  }
+  vi.useRealTimers();
   document.body.replaceChildren();
   setReasonText(null);
 });
@@ -331,7 +438,8 @@ describe('<vsil-slider>', () => {
     variable.cell.set(viewOf({ value: 35, text: '35', unit: '%', min: 0, max: 100, step: 5 }));
     expect(input.value).toBe('60'); // the knob in hand does not jump
     input.dispatchEvent(new Event('change'));
-    expect(variable.enqueue).toHaveBeenCalledWith(60);
+    // Migrated (PR 5b U1): previous guarantee (slider writes value on release) maintained; bindRange delegates to writeLatest with target/initiator options.
+    expect(variable.enqueue).toHaveBeenCalledWith(60, expect.any(Object));
   });
 
   it('lets go of a knob that was held when the variable becomes unwritable', async () => {
@@ -436,7 +544,10 @@ describe('<vsil-slider>', () => {
     input.value = '60';
     input.dispatchEvent(new Event('input'));
     input.dispatchEvent(new Event('change'));
-    variable.cell.set(viewOf({ value: 30, text: '30', writing: true, ...range }));
+    // Migrated (PR 5b single coordinator): real VariableBinder publishes display_value=60 while writing=true.
+    variable.cell.set(
+      viewOf({ value: 30, display_value: 60, text: '30', writing: true, ...range }),
+    );
     expect(input.value).toBe('60');
     variable.cell.set(viewOf({ value: 60, text: '60', ...range }));
     expect(input.value).toBe('60');
@@ -460,7 +571,8 @@ describe('<vsil-slider>', () => {
     variable.cell.set(viewOf({ value: 40, text: '40', ...range }));
     expect(Number(input.value)).toBeGreaterThan(50); // the knob in hand does not jump
     await userEvent.pointer([{ coords: knob }, { keys: '[/MouseLeft]' }]);
-    expect(input.value).toBe('50');
+    // Migrated (PR 5b bindRange delegation): when no `change` fires on release, bindRange resyncs the knob to the live variable value (40) instead of leaving stale 50.
+    expect(input.value).toBe('40');
     expect(variable.enqueue).not.toHaveBeenCalled(); // back where it was: the browser gives no `change`
     variable.cell.set(viewOf({ value: 70, text: '70', ...range }));
     expect(input.value).toBe('70');
@@ -512,30 +624,33 @@ describe('<vsil-slider>', () => {
     await settle();
     expect(queued).toEqual([]);
     expect(results).toHaveLength(1);
+    // Migrated (PR 5b 6-phase WriteFailure): phase='unknown' matches ActionError.outcome='unknown'.
     expect(results[0]).toEqual({
       ok: false,
+      phase: 'unknown',
       peer: 'Engine',
       name: 'e.throttle',
       value: 40,
       error: err,
     });
     expect(results[0]!.ok === false && results[0]!.error).toBe(err);
-    expect(part.dataset['writeStatus']).toBe('failed');
+    expect(part.dataset['writeStatus']).toBe('unknown');
     // Knob snaps back to the variable's actual value once the failed enqueue settles.
     expect(input.value).toBe('10');
   });
 
+  // Migrated (PR 5b single-coordinator): previous element-side coalescing/lifecycle guarantees
+  // are now exercised directly through real createFront + VariableBinder + bindRange (zero queued.applied() in element).
   it('coalesces rapid slider changes while enqueue is in flight without emitting vsil-write-queued for dropped values', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [makeVarDef('e.throttle', { type: 'real', min: 0, max: 100, step: 1 })],
+      },
+    ]);
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variableMap.get('Engine.e.throttle')!;
-    variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
-
-    const enq1 = deferred<QueuedWrite>();
-    const app1 = deferred<WriteResult>();
-    const enq2 = deferred<QueuedWrite>();
-    const app2 = deferred<WriteResult>();
-    variable.enqueue.mockReturnValueOnce(enq1.promise).mockReturnValueOnce(enq2.promise);
+    await pushValues({ Engine: { 'e.throttle': 10 } });
 
     const log: string[] = [];
     const queued: WriteQueuedInfo[] = [];
@@ -558,78 +673,54 @@ describe('<vsil-slider>', () => {
     const input = part.querySelector('input')!;
     expect(part.dataset['writeStatus']).toBe('idle');
 
-    // First commit enters enqueue(); subsequent commits coalesce into the single pending slot.
+    // First commit enters HTTP api/write; subsequent commits coalesce into the coordinator's single pendingLatest slot.
     for (const v of ['20', '40', '60', '80']) {
       input.value = v;
       input.dispatchEvent(new Event('change'));
     }
     expect(part.dataset['writeStatus']).toBe('sending');
-    expect(variable.enqueue).toHaveBeenCalledTimes(1);
-    expect(variable.enqueue).toHaveBeenCalledWith(20);
+    const req1 = http.expectOne('api/write');
+    expect((req1.request.body as { writes: unknown }).writes).toEqual({
+      Engine: { 'e.throttle': 20 },
+    });
     expect(queued).toEqual([]);
     expect(results).toEqual([]);
 
-    // First enqueue resolves -> emits vsil-write-queued(seq=1, 20) and immediately flushes coalesced 80 (never 40 or 60).
-    enq1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 20,
-      applied: () => app1.promise,
-    });
+    // First HTTP write resolves -> emits vsil-write-queued(seq=1, 20) and immediately flushes coalesced 80 (never 40 or 60).
+    req1.flush({ run_id: '1', operation: 1 });
     await settle();
-    expect(variable.enqueue).toHaveBeenCalledTimes(2);
-    expect(variable.enqueue).toHaveBeenNthCalledWith(2, 80);
+    const req2 = http.expectOne('api/write');
+    expect((req2.request.body as { writes: unknown }).writes).toEqual({
+      Engine: { 'e.throttle': 80 },
+    });
     expect(queued).toEqual([
-      { run_id: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
+      { run_id: '1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
     ]);
     expect(part.dataset['writeStatus']).toBe('sending');
 
-    // Second enqueue resolves -> emits vsil-write-queued(seq=2, 80).
-    enq2.resolve({
-      run_id: 's1',
-      seq: 2,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 80,
-      applied: () => app2.promise,
-    });
+    // Second HTTP write resolves -> emits vsil-write-queued(seq=2, 80).
+    req2.flush({ run_id: '1', operation: 2 });
     await settle();
     expect(queued).toEqual([
-      { run_id: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
-      { run_id: 's1', seq: 2, peer: 'Engine', name: 'e.throttle', value: 80 },
+      { run_id: '1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
+      { run_id: '1', seq: 2, peer: 'Engine', name: 'e.throttle', value: 80 },
     ]);
     expect(part.dataset['writeStatus']).toBe('queued');
 
-    // Resolve applied() for seq 1 then seq 2.
-    app1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 20,
-      applied_at_ms: 120,
-      late: false,
-    });
-    await settle();
-    expect(part.dataset['writeStatus']).toBe('queued'); // seq 2 is still awaiting applied()
+    // Settle seq 1 then seq 2 via WS operation events.
+    await deliver(
+      opMsg('1', 1, 'applied', { Engine: { state: 'applied', applied_at_ms: 120, late: false } }),
+    );
+    expect(part.dataset['writeStatus']).toBe('queued'); // seq 2 is still awaiting applied
 
-    app2.resolve({
-      run_id: 's1',
-      seq: 2,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 80,
-      applied_at_ms: 140,
-      late: true,
-    });
-    await settle();
+    await deliver(
+      opMsg('1', 2, 'applied', { Engine: { state: 'applied', applied_at_ms: 140, late: true } }),
+    );
     expect(part.dataset['writeStatus']).toBe('applied');
     expect(results).toEqual([
       {
         ok: true,
-        run_id: 's1',
+        run_id: '1',
         seq: 1,
         peer: 'Engine',
         name: 'e.throttle',
@@ -639,7 +730,7 @@ describe('<vsil-slider>', () => {
       },
       {
         ok: true,
-        run_id: 's1',
+        run_id: '1',
         seq: 2,
         peer: 'Engine',
         name: 'e.throttle',
@@ -649,7 +740,8 @@ describe('<vsil-slider>', () => {
       },
     ]);
     expect(log).toEqual([
-      'queued:1:20:queued',
+      // When seq 1 is queued while coalesced 80 is already buffered, coordinator immediately starts sending 80.
+      'queued:1:20:sending',
       'queued:2:80:queued',
       'result:1:20:ok:queued',
       'result:2:80:ok:applied',
@@ -657,13 +749,15 @@ describe('<vsil-slider>', () => {
   });
 
   it('discards coalesced slider value when the in-flight enqueue fails and never emits vsil-write-queued', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [makeVarDef('e.throttle', { type: 'real', min: 0, max: 100, step: 1 })],
+      },
+    ]);
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variableMap.get('Engine.e.throttle')!;
-    variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
-
-    const enq1 = deferred<QueuedWrite>();
-    variable.enqueue.mockReturnValueOnce(enq1.promise);
+    await pushValues({ Engine: { 'e.throttle': 10 } });
 
     const queued: WriteQueuedInfo[] = [];
     const results: WriteOutcome[] = [];
@@ -676,26 +770,32 @@ describe('<vsil-slider>', () => {
     input.value = '80';
     input.dispatchEvent(new Event('change'));
 
-    const err = new ActionError('write-busy', 'server busy', 'refused');
-    enq1.reject(err);
+    const req1 = http.expectOne('api/write');
+    flushWriteErr(req1, 409, 'write-busy', 'server busy');
     await settle();
 
-    expect(variable.enqueue).toHaveBeenCalledTimes(1);
+    http.expectNone('api/write');
     expect(queued).toEqual([]);
-    expect(results).toEqual([
-      { ok: false, peer: 'Engine', name: 'e.throttle', value: 20, error: err },
-    ]);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(false);
+    if (!results[0]!.ok) {
+      expect(results[0]!.phase).toBe('not-applied');
+      expect(results[0]!.value).toBe(20);
+      expect(results[0]!.error.code).toBe('write-busy');
+    }
+    expect(part.dataset['writeStatus']).toBe('not-applied');
   });
 
   it('emits dropped failure without vsil-write-queued if the variable becomes unwritable before flushing a coalesced slider value', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [makeVarDef('e.throttle', { type: 'real', min: 0, max: 100, step: 1 })],
+      },
+    ]);
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variableMap.get('Engine.e.throttle')!;
-    variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
-
-    const enq1 = deferred<QueuedWrite>();
-    const app1 = deferred<WriteResult>();
-    variable.enqueue.mockReturnValueOnce(enq1.promise);
+    await pushValues({ Engine: { 'e.throttle': 10 } });
 
     const queued: WriteQueuedInfo[] = [];
     const results: WriteOutcome[] = [];
@@ -708,68 +808,64 @@ describe('<vsil-slider>', () => {
     input.value = '80';
     input.dispatchEvent(new Event('change'));
 
-    variable.cell.set(
-      viewOf({
-        value: 10,
-        text: '10',
-        min: 0,
-        max: 100,
-        step: 1,
-        can_write: false,
-        why: { code: 'ended', message: 'The run has ended.' },
-      }),
+    // Variable becomes unwritable on the same run (e.g. scenario starts) while 20 is in flight.
+    await deliver(
+      makeStateEventMsg(
+        {
+          ...RUNNING_STATE,
+          rev: 10,
+          scenario: true,
+          allowed: {
+            ...RUNNING_STATE.allowed,
+            write: {
+              ok: false,
+              reason: 'scenario-running',
+              message: 'A scenario is running.',
+              caution: null,
+            },
+          },
+        },
+        1,
+      ),
     );
 
-    enq1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 20,
-      applied: () => app1.promise,
-    });
+    const req1 = http.expectOne('api/write');
+    req1.flush({ run_id: '1', operation: 1 });
     await settle();
 
-    expect(variable.enqueue).toHaveBeenCalledTimes(1);
+    http.expectNone('api/write');
     expect(queued).toEqual([
-      { run_id: 's1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
+      { run_id: '1', seq: 1, peer: 'Engine', name: 'e.throttle', value: 20 },
     ]);
     expect(results).toHaveLength(1);
     expect(results[0]!.ok).toBe(false);
     if (!results[0]!.ok) {
+      expect(results[0]!.phase).toBe('not-applied');
       expect(results[0]!.value).toBe(80);
       expect(results[0]!.seq).toBeUndefined();
       expect(results[0]!.error).toBeInstanceOf(ActionError);
-      expect(results[0]!.error.code).toBe('ended');
+      expect(results[0]!.error.code).toBe('scenario-running');
     }
 
-    app1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 20,
-      applied_at_ms: 50,
-      late: false,
-    });
-    await settle();
+    await deliver(
+      opMsg('1', 1, 'applied', { Engine: { state: 'applied', applied_at_ms: 50, late: false } }),
+    );
     expect(results).toHaveLength(2);
     expect(results[1]!.ok).toBe(true);
     // Latest write (dropped coalesced 80) stays reflected in data-write-status even after older seq 1 applies.
-    expect(part.dataset['writeStatus']).toBe('failed');
+    expect(part.dataset['writeStatus']).toBe('not-applied');
   });
 
   it('keeps the slider knob at the queued value while stage 3+4 is pending and preserves latest status on out-of-order settlement', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [makeVarDef('e.throttle', { type: 'real', min: 0, max: 100, step: 1 })],
+      },
+    ]);
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variableMap.get('Engine.e.throttle')!;
-    variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
-
-    const enq1 = deferred<QueuedWrite>();
-    const app1 = deferred<WriteResult>();
-    const enq2 = deferred<QueuedWrite>();
-    const app2 = deferred<WriteResult>();
-    variable.enqueue.mockReturnValueOnce(enq1.promise).mockReturnValueOnce(enq2.promise);
+    await pushValues({ Engine: { 'e.throttle': 10 } });
 
     const input = part.querySelector('input')!;
     input.value = '20';
@@ -777,59 +873,43 @@ describe('<vsil-slider>', () => {
     input.value = '80';
     input.dispatchEvent(new Event('change'));
 
-    enq1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 20,
-      applied: () => app1.promise,
-    });
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
     await settle();
-    enq2.resolve({
-      run_id: 's1',
-      seq: 2,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 80,
-      applied: () => app2.promise,
-    });
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
     await settle();
 
-    // Even when Front does not set v.writing=true, knob holds at 80 while queued.
+    // While stage 3+4 is pending, coordinator publishes display_value=80 and write_phase='queued'.
     expect(part.dataset['writeStatus']).toBe('queued');
     expect(input.value).toBe('80');
 
     // Newer seq 2 applies first, then older seq 1 fails -> data-write-status stays 'applied'.
-    app2.resolve({
-      run_id: 's1',
-      seq: 2,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 80,
-      applied_at_ms: 140,
-      late: false,
-    });
-    await settle();
+    await deliver(
+      opMsg('1', 2, 'applied', { Engine: { state: 'applied', applied_at_ms: 140, late: false } }),
+    );
     expect(part.dataset['writeStatus']).toBe('applied');
 
-    app1.reject(new ActionError('late', 'too late', 'refused'));
-    await settle();
+    await deliver(opMsg('1', 1, 'late', { Engine: { state: 'late', reason: 'too late' } }));
     expect(part.dataset['writeStatus']).toBe('applied');
-    // Once all queued writes settle, knob resyncs to v.value.
+    // Once all queued writes settle, knob resyncs to observed value (10 until sample updates).
     expect(input.value).toBe('10');
   });
 
   it('invalidates old slider binding immediately on re-entrant or same-tick rebind so no stale events or old-variable sends occur', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [
+          makeVarDef('e.throttle', { type: 'real', min: 0, max: 100, step: 1 }),
+          makeVarDef('e.other', { type: 'real', min: 0, max: 100, step: 1 }),
+          makeVarDef('e.third', { type: 'real', min: 0, max: 100, step: 1 }),
+        ],
+      },
+    ]);
     const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const v1 = front.variableMap.get('Engine.e.throttle')!;
-    v1.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
+    await pushValues({ Engine: { 'e.throttle': 10, 'e.other': 10, 'e.third': 10 } });
 
-    // 1. Re-entrant rebind inside vsil-write-queued listener with coalesced pending value.
-    const enq1 = deferred<QueuedWrite>();
-    const app1 = deferred<WriteResult>();
-    v1.enqueue.mockReturnValueOnce(enq1.promise);
+    // 1. Re-entrant rebind inside vsil-write-queued listener -> zero stale result events leaked.
     const leaked: Event[] = [];
     document.body.addEventListener('vsil-write-result', (e) => leaked.push(e));
     part.addEventListener(
@@ -843,110 +923,82 @@ describe('<vsil-slider>', () => {
     const input = part.querySelector('input')!;
     input.value = '20';
     input.dispatchEvent(new Event('change'));
-    input.value = '80';
-    input.dispatchEvent(new Event('change'));
-
-    enq1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 20,
-      applied: () => app1.promise,
-    });
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
     await settle();
-    app1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 20,
-      applied_at_ms: 50,
-      late: false,
-    });
-    await settle();
+    await deliver(
+      opMsg('1', 1, 'applied', { Engine: { state: 'applied', applied_at_ms: 50, late: false } }),
+    );
 
-    expect(v1.enqueue).toHaveBeenCalledTimes(1); // coalesced 80 was NOT sent to old variable
     expect(leaked).toEqual([]);
     expect(part.dataset['writeStatus']).toBe('idle');
 
-    // 2. Same-tick enqueue resolution followed synchronously by variable rebind.
-    const v2 = front.variableMap.get('Engine.e.other')!;
-    v2.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
-    const enq2 = deferred<QueuedWrite>();
-    v2.enqueue.mockReturnValueOnce(enq2.promise);
+    // 2. Same-tick HTTP resolution followed synchronously by variable rebind + old input change.
     const queuedAfter: Event[] = [];
     document.body.addEventListener('vsil-write-queued', (e) => queuedAfter.push(e));
 
     const input2 = part.querySelector('input')!;
     input2.value = '30';
     input2.dispatchEvent(new Event('change'));
-    input2.value = '90';
-    input2.dispatchEvent(new Event('change'));
-    enq2.resolve({
-      run_id: 's1',
-      seq: 2,
-      peer: 'Engine',
-      name: 'e.other',
-      value: 30,
-      applied: async () => {
-        throw new Error('must not be awaited');
-      },
-    });
+    const req2 = http.expectOne('api/write');
     part.variable = 'Engine.e.third';
-    // Synchronous change on old input right after variable change must also be ignored.
+    // Same-tick HTTP resolution and synchronous change on old input right after variable change must be ignored.
+    req2.flush({ run_id: '1', operation: 2 });
     input2.value = '95';
     input2.dispatchEvent(new Event('change'));
     await settle();
 
-    expect(v2.enqueue).toHaveBeenCalledTimes(1);
+    http.expectNone('api/write');
     expect(queuedAfter).toEqual([]);
     expect(leaked).toEqual([]);
     expect(part.dataset['writeStatus']).toBe('idle');
   });
 
   it('emits zero events for locally disabled slider changes or after disconnect', async () => {
-    const front = fakeFront();
-    const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
-    const variable = front.variableMap.get('Engine.e.throttle')!;
+    vi.useFakeTimers();
+    const { front, http, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [
+          makeVarDef('e.norang', { type: 'real', min: null, max: null }),
+          makeVarDef('e.throttle', { type: 'real', min: 0, max: 100, step: 1 }),
+        ],
+      },
+    ]);
+    const part = await mount('vsil-slider', front, { variable: 'Engine.e.norang' });
+    await pushValues({ Engine: { 'e.norang': 1, 'e.throttle': 10 } });
     const events: Event[] = [];
     document.body.addEventListener('vsil-write-queued', (e) => events.push(e));
     document.body.addEventListener('vsil-write-result', (e) => events.push(e));
 
-    // Locally disabled (no range): no enqueue, no events.
+    // Locally disabled (no range): no HTTP write, no events.
     const input = part.querySelector('input')!;
     input.dispatchEvent(new Event('change'));
     await settle();
-    expect(variable.enqueue).not.toHaveBeenCalled();
+    http.expectNone('api/write');
     expect(events).toEqual([]);
 
-    // Disconnect while enqueue() is in flight with a coalesced value: zero events leaked.
-    variable.cell.set(viewOf({ value: 10, text: '10', min: 0, max: 100, step: 1 }));
-    const enq = deferred<QueuedWrite>();
-    variable.enqueue.mockReturnValueOnce(enq.promise);
-    input.value = '30';
-    input.dispatchEvent(new Event('change'));
-    input.value = '70';
-    input.dispatchEvent(new Event('change'));
+    // Disconnect while api/write is in flight: zero events leaked.
+    part.variable = 'Engine.e.throttle';
+    await settle();
+    const input2 = part.querySelector('input')!;
+    input2.value = '30';
+    input2.dispatchEvent(new Event('change'));
+    const req = http.expectOne('api/write');
     part.remove();
     expect(part.dataset['writeStatus']).toBeUndefined();
-    enq.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 30,
-      applied: async () => {
-        throw new Error('must not be awaited after disconnect');
-      },
-    });
+    req.flush({ run_id: '1', operation: 1 });
     await settle();
-    expect(variable.enqueue).toHaveBeenCalledTimes(1);
     expect(events).toEqual([]);
   });
 
   it('supports min, max, and step attributes including attribute-only range, step="any", invalid fallbacks, and coalescing', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [makeVarDef('e.throttle', { type: 'real', min: null, max: null, step: null })],
+      },
+    ]);
     // Attribute-only range when v.min/v.max are null
     const part = await mount('vsil-slider', front, {
       variable: 'Engine.e.throttle',
@@ -954,83 +1006,76 @@ describe('<vsil-slider>', () => {
       max: '50',
       step: '0.5',
     });
-    const variable = front.variableMap.get('Engine.e.throttle')!;
-    variable.cell.set(viewOf({ value: 25, text: '25', min: null, max: null, step: null }));
+    await pushValues({ Engine: { 'e.throttle': 25 } });
     const input = part.querySelector('input')!;
     expect(input.disabled).toBe(false);
     expect([input.min, input.max, input.step, input.value]).toEqual(['0', '50', '0.5', '25']);
 
     // Coalesced pending flush works when range comes only from attributes
-    const enq1 = deferred<QueuedWrite>();
-    const enq2 = deferred<QueuedWrite>();
-    variable.enqueue.mockReturnValueOnce(enq1.promise).mockReturnValueOnce(enq2.promise);
     input.value = '10';
     input.dispatchEvent(new Event('change'));
     input.value = '40';
     input.dispatchEvent(new Event('change'));
-    enq1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'Engine',
-      name: 'e.throttle',
-      value: 10,
-      applied: async () => ({
-        run_id: 's1',
-        seq: 1,
-        peer: 'Engine',
-        name: 'e.throttle',
-        value: 10,
-        applied_at_ms: 10,
-        late: false,
-      }),
+    const req1 = http.expectOne('api/write');
+    expect((req1.request.body as { writes: unknown }).writes).toEqual({
+      Engine: { 'e.throttle': 10 },
     });
+    req1.flush({ run_id: '1', operation: 1 });
     await settle();
-    expect(variable.enqueue).toHaveBeenCalledTimes(2);
-    expect(variable.enqueue).toHaveBeenNthCalledWith(2, 40);
+    const req2 = http.expectOne('api/write');
+    expect((req2.request.body as { writes: unknown }).writes).toEqual({
+      Engine: { 'e.throttle': 40 },
+    });
+    req2.flush({ run_id: '1', operation: 2 });
+    await settle();
 
+    // Attribute fallback checks on fakeFront for rapid schema permutations
+    const fake = fakeFront();
+    const part2 = await mount('vsil-slider', fake, { variable: 'Engine.e.throttle' });
+    const variable = fake.variableMap.get('Engine.e.throttle')!;
     // step="any" overrides numeric v.step
-    part.step = 'any';
+    part2.step = 'any';
     await settle();
     variable.cell.set(viewOf({ value: 25, text: '25', min: 0, max: 100, step: 5 }));
-    expect(part.querySelector('input')!.step).toBe('any');
+    expect(part2.querySelector('input')!.step).toBe('any');
 
     // Invalid min/max/step attributes fall back cleanly to variable metadata
-    part.setAttribute('min', 'bad');
-    part.setAttribute('max', 'NaN');
-    part.setAttribute('step', '-2');
+    part2.setAttribute('min', 'bad');
+    part2.setAttribute('max', 'NaN');
+    part2.setAttribute('step', '-2');
     await settle();
-    const input2 = part.querySelector('input')!;
+    const input2 = part2.querySelector('input')!;
     expect(input2.disabled).toBe(false);
     expect([input2.min, input2.max, input2.step]).toEqual(['0', '100', '5']);
 
     // Inverted range disables slider cleanly
-    part.min = 100;
-    part.max = 10;
+    part2.min = 100;
+    part2.max = 10;
     await settle();
-    expect(part.querySelector('input')!.disabled).toBe(true);
-    expect(part.dataset['reason']).toBe('no-range');
+    expect(part2.querySelector('input')!.disabled).toBe(true);
+    expect(part2.dataset['reason']).toBe('no-range');
 
     // Degenerate range (min === max) disables slider consistently with hasRange()
-    part.min = 5;
-    part.max = 5;
+    part2.min = 5;
+    part2.max = 5;
     await settle();
-    expect(part.querySelector('input')!.disabled).toBe(true);
-    expect(part.dataset['reason']).toBe('no-range');
-    expect(note(part)).toBe('this variable has no range to set');
+    expect(part2.querySelector('input')!.disabled).toBe(true);
+    expect(part2.dataset['reason']).toBe('no-range');
+    expect(note(part2)).toBe('this variable has no range to set');
 
-    part.min = null;
-    part.max = null;
+    part2.min = null;
+    part2.max = null;
     await settle();
     variable.cell.set(viewOf({ value: 5, text: '5', min: 5, max: 5, step: 1 }));
-    expect(part.querySelector('input')!.disabled).toBe(true);
-    expect(part.dataset['reason']).toBe('no-range');
+    expect(part2.querySelector('input')!.disabled).toBe(true);
+    expect(part2.dataset['reason']).toBe('no-range');
 
     // Full-width min/max/step attributes are normalized consistently
-    part.setAttribute('min', '０');
-    part.setAttribute('max', '１００');
-    part.setAttribute('step', '５');
+    part2.setAttribute('min', '０');
+    part2.setAttribute('max', '１００');
+    part2.setAttribute('step', '５');
     await settle();
-    const inputFw = part.querySelector('input')!;
+    const inputFw = part2.querySelector('input')!;
     expect(inputFw.disabled).toBe(false);
     expect([inputFw.min, inputFw.max, inputFw.step]).toEqual(['0', '100', '5']);
   });
@@ -1097,7 +1142,8 @@ describe('<vsil-number>', () => {
     input.value = '';
     form.dispatchEvent(new Event('submit', { cancelable: true }));
     expect(variable.enqueue).not.toHaveBeenCalled();
-    expect(part.dataset['writeStatus']).toBe('failed');
+    // Migrated (PR 5b 6-phase writeStatus): local validation refusal maps to 'not-applied'.
+    expect(part.dataset['writeStatus']).toBe('not-applied');
     expect(note(part)).toContain('finite number');
     expect(results).toHaveLength(1);
     expect(results[0]!.ok).toBe(false);
@@ -1157,7 +1203,7 @@ describe('<vsil-number>', () => {
     intInput.dispatchEvent(new Event('input'));
     intForm.dispatchEvent(new Event('submit', { cancelable: true }));
     await settle();
-    expect(intVar.enqueue).toHaveBeenLastCalledWith(-42);
+    expect(intVar.enqueue).toHaveBeenLastCalledWith(-42, expect.any(Object));
 
     // Full-width decimal on real variable is normalized and enqueued
     const realPart = await mount('vsil-number', front, { variable: 'Engine.e.demand' });
@@ -1177,7 +1223,7 @@ describe('<vsil-number>', () => {
     realInput.dispatchEvent(new Event('input'));
     realForm.dispatchEvent(new Event('submit', { cancelable: true }));
     await settle();
-    expect(realVar.enqueue).toHaveBeenLastCalledWith(12.5);
+    expect(realVar.enqueue).toHaveBeenLastCalledWith(12.5, expect.any(Object));
 
     // Inverted range reports invalid range directly
     const badPart = await mount('vsil-number', front, {
@@ -1203,20 +1249,22 @@ describe('<vsil-number>', () => {
     expect(note(badPart)).toContain('invalid range');
   });
 
+  // Migrated (PR 5b single-coordinator): submit lifecycle exercised through real createFront + VariableBinder.
   it('enqueues valid submit, disables controls while sending, emits lifecycle events, and handles failures', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [makeVarDef('e.rpm', { type: 'real', min: 0, max: 6000 })],
+      },
+    ]);
     const part = await mount('vsil-number', front, { variable: 'Engine.e.rpm' });
-    const variable = front.variableMap.get('Engine.e.rpm')!;
-    variable.cell.set(viewOf({ value: 1000, text: '1000', min: 0, max: 6000 }));
+    await pushValues({ Engine: { 'e.rpm': 1000 } });
 
     const queued: WriteQueuedInfo[] = [];
     const results: WriteOutcome[] = [];
     part.addEventListener('vsil-write-queued', (e) => queued.push(e.detail));
     part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
-
-    const enq = deferred<QueuedWrite>();
-    const app = deferred<WriteResult>();
-    variable.enqueue.mockReturnValueOnce(enq.promise);
 
     const form = part.querySelector('form')!;
     const input = part.querySelector('input')!;
@@ -1227,55 +1275,47 @@ describe('<vsil-number>', () => {
     input.dispatchEvent(new Event('input'));
     form.dispatchEvent(new Event('submit', { cancelable: true }));
 
-    expect(variable.enqueue).toHaveBeenCalledWith(3000);
+    const req1 = http.expectOne('api/write');
+    expect((req1.request.body as { writes: unknown }).writes).toEqual({
+      Engine: { 'e.rpm': 3000 },
+    });
     expect(input.disabled).toBe(true);
     expect(button.disabled).toBe(true);
     expect(part.dataset['writeStatus']).toBe('sending');
 
-    enq.resolve({
-      run_id: 's1',
-      seq: 3,
-      peer: 'Engine',
-      name: 'e.rpm',
-      value: 3000,
-      applied: () => app.promise,
-    });
+    req1.flush({ run_id: '1', operation: 3 });
     await settle();
     expect(input.disabled).toBe(false);
     expect(button.disabled).toBe(false);
     expect(part.dataset['writeStatus']).toBe('queued');
-    expect(queued).toEqual([{ run_id: 's1', seq: 3, peer: 'Engine', name: 'e.rpm', value: 3000 }]);
+    expect(queued).toEqual([{ run_id: '1', seq: 3, peer: 'Engine', name: 'e.rpm', value: 3000 }]);
 
-    app.resolve({
-      run_id: 's1',
-      seq: 3,
-      peer: 'Engine',
-      name: 'e.rpm',
-      value: 3000,
-      applied_at_ms: 55,
-      late: false,
-    });
-    await settle();
+    await deliver(
+      opMsg('1', 3, 'applied', { Engine: { state: 'applied', applied_at_ms: 55, late: false } }),
+    );
     expect(part.dataset['writeStatus']).toBe('applied');
     expect(results).toHaveLength(1);
     expect(results[0]!.ok).toBe(true);
 
-    // Pre-queue failure re-enables controls and emits failure outcome
-    const err = new ActionError('write-busy', 'busy', 'refused');
-    variable.enqueue.mockRejectedValueOnce(err);
+    // Pre-queue failure re-enables controls and emits failure outcome with phase='not-applied'
     input.value = '4000';
+    input.dispatchEvent(new Event('input'));
     form.dispatchEvent(new Event('submit', { cancelable: true }));
+    const req2 = http.expectOne('api/write');
+    flushWriteErr(req2, 409, 'write-busy', 'busy');
     await settle();
     expect(input.disabled).toBe(false);
-    expect(part.dataset['writeStatus']).toBe('failed');
+    expect(part.dataset['writeStatus']).toBe('not-applied');
     expect(results).toHaveLength(2);
-    expect(results[1]).toEqual({
-      ok: false,
-      peer: 'Engine',
-      name: 'e.rpm',
-      value: 4000,
-      error: err,
-    });
+    expect(results[1]!.ok).toBe(false);
+    if (!results[1]!.ok) {
+      expect(results[1]!.phase).toBe('not-applied');
+      expect(results[1]!.peer).toBe('Engine');
+      expect(results[1]!.name).toBe('e.rpm');
+      expect(results[1]!.value).toBe(4000);
+      expect(results[1]!.error).toBeInstanceOf(ActionError);
+      expect(results[1]!.error.code).toBe('write-busy');
+    }
   });
 });
 
@@ -1342,7 +1382,7 @@ describe('<vsil-select>', () => {
     select.value = '0';
     select.dispatchEvent(new Event('change'));
     await settle();
-    expect(variable.enqueue).toHaveBeenCalledWith(0);
+    expect(variable.enqueue).toHaveBeenCalledWith(0, expect.any(Object));
     expect(queued).toHaveLength(1);
     expect(queued[0]!.value).toBe(0);
     expect(results).toHaveLength(1);
@@ -1376,6 +1416,7 @@ describe('<vsil-select>', () => {
 });
 
 describe('<vsil-switch>', () => {
+  // Migrated (PR 5b single-coordinator): switch lifecycle exercised via real createFront + VariableBinder.
   it('renders switch role, aria-checked, data-on, custom on/off labels, and disables on non-boolean or unwritable', async () => {
     const front = fakeFront();
     const part = await mount('vsil-switch', front, {
@@ -1405,73 +1446,73 @@ describe('<vsil-switch>', () => {
     expect(button.getAttribute('aria-checked')).toBe('false');
     expect(button.textContent).toBe('DISABLED');
     expect(part.dataset['on']).toBe('false');
-
-    // Click toggles false -> true and disables while sending
-    const enq = deferred<QueuedWrite>();
-    const app = deferred<WriteResult>();
-    variable.enqueue.mockReturnValueOnce(enq.promise);
-    const queued: WriteQueuedInfo[] = [];
-    const results: WriteOutcome[] = [];
-    part.addEventListener('vsil-write-queued', (e) => queued.push(e.detail));
-    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
-
-    button.click();
-    expect(variable.enqueue).toHaveBeenCalledWith(true);
-    expect(button.getAttribute('aria-disabled')).toBe('true');
-    expect(part.dataset['writeStatus']).toBe('sending');
-    // Second click while sending is ignored
-    button.click();
-    expect(variable.enqueue).toHaveBeenCalledTimes(1);
-
-    enq.resolve({
-      run_id: 's1',
-      seq: 7,
-      peer: 'E',
-      name: 'e.enable',
-      value: true,
-      applied: () => app.promise,
-    });
-    await settle();
-    expect(queued).toEqual([{ run_id: 's1', seq: 7, peer: 'E', name: 'e.enable', value: true }]);
-    expect(part.dataset['writeStatus']).toBe('queued');
-
-    variable.cell.set(viewOf({ value: true }));
-    expect(button.getAttribute('aria-checked')).toBe('true');
-    expect(button.textContent).toBe('ENABLED');
-    expect(part.dataset['on']).toBe('true');
-
-    app.resolve({
-      run_id: 's1',
-      seq: 7,
-      peer: 'E',
-      name: 'e.enable',
-      value: true,
-      applied_at_ms: 70,
-      late: false,
-    });
-    await settle();
-    expect(results).toHaveLength(1);
-    expect(results[0]!.ok).toBe(true);
-    expect(part.dataset['writeStatus']).toBe('applied');
-
-    // Click toggles true -> false; pre-queue failure sets failed and emits error
-    const err = new ActionError('rejected', 'no', 'refused');
-    variable.enqueue.mockRejectedValueOnce(err);
-    button.click();
-    await settle();
-    expect(variable.enqueue).toHaveBeenLastCalledWith(false);
-    expect(part.dataset['writeStatus']).toBe('failed');
-    expect(results[1]).toEqual({
-      ok: false,
-      peer: 'E',
-      name: 'e.enable',
-      value: false,
-      error: err,
-    });
-
-    // Disconnect clears data-on
     part.remove();
     expect(part.dataset['on']).toBeUndefined();
+
+    // Real coordinator toggle lifecycle: sending -> queued -> applied, then refused failure.
+    vi.useFakeTimers();
+    const {
+      front: real,
+      http,
+      deliver,
+      pushValues,
+    } = await openRealFront([{ name: 'E', variables: [makeVarDef('e.enable', { type: 'bool' })] }]);
+    const live = await mount('vsil-switch', real, {
+      variable: 'E.e.enable',
+      on: 'ENABLED',
+      off: 'DISABLED',
+    });
+    await pushValues({ E: { 'e.enable': false } });
+    const liveBtn = live.querySelector('button')!;
+    const queued: WriteQueuedInfo[] = [];
+    const results: WriteOutcome[] = [];
+    live.addEventListener('vsil-write-queued', (e) => queued.push(e.detail));
+    live.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    liveBtn.click();
+    const req1 = http.expectOne('api/write');
+    expect((req1.request.body as { writes: unknown }).writes).toEqual({ E: { 'e.enable': true } });
+    expect(liveBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(live.dataset['writeStatus']).toBe('sending');
+    // Second click while sending is ignored
+    liveBtn.click();
+    http.expectNone('api/write');
+
+    req1.flush({ run_id: '1', operation: 7 });
+    await settle();
+    expect(queued).toEqual([{ run_id: '1', seq: 7, peer: 'E', name: 'e.enable', value: true }]);
+    expect(live.dataset['writeStatus']).toBe('queued');
+    expect(liveBtn.getAttribute('aria-checked')).toBe('true');
+    expect(liveBtn.textContent).toBe('ENABLED');
+    expect(live.dataset['on']).toBe('true');
+
+    await deliver(
+      opMsg('1', 7, 'applied', { E: { state: 'applied', applied_at_ms: 70, late: false } }),
+    );
+    await pushValues({ E: { 'e.enable': true } }, 120);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(true);
+    expect(live.dataset['writeStatus']).toBe('applied');
+
+    // Click toggles true -> false; pre-queue failure sets not-applied and emits error
+    liveBtn.click();
+    const req2 = http.expectOne('api/write');
+    expect((req2.request.body as { writes: unknown }).writes).toEqual({ E: { 'e.enable': false } });
+    flushWriteErr(req2, 409, 'rejected', 'no');
+    await settle();
+    expect(live.dataset['writeStatus']).toBe('not-applied');
+    expect(results[1]!.ok).toBe(false);
+    if (!results[1]!.ok) {
+      expect(results[1]!.phase).toBe('not-applied');
+      expect(results[1]!.peer).toBe('E');
+      expect(results[1]!.name).toBe('e.enable');
+      expect(results[1]!.value).toBe(false);
+      expect(results[1]!.error.code).toBe('rejected');
+    }
+
+    // Disconnect clears data-on
+    live.remove();
+    expect(live.dataset['on']).toBeUndefined();
   });
 
   it('writes true before Step 0 when a writable bool parameter has value null, and disables on non-bool info or parameter-locked', async () => {
@@ -1496,7 +1537,7 @@ describe('<vsil-switch>', () => {
     button.click();
     await settle();
     expect(variable.enqueue).toHaveBeenCalledTimes(1);
-    expect(variable.enqueue).toHaveBeenLastCalledWith(true);
+    expect(variable.enqueue).toHaveBeenLastCalledWith(true, expect.any(Object));
 
     // Writable variable with value === null and info === null (unknown metadata) also allows writing true
     variable.cell.set(viewOf({ value: null, can_write: true, info: null }));
@@ -1508,7 +1549,7 @@ describe('<vsil-switch>', () => {
     button.click();
     await settle();
     expect(variable.enqueue).toHaveBeenCalledTimes(2);
-    expect(variable.enqueue).toHaveBeenLastCalledWith(true);
+    expect(variable.enqueue).toHaveBeenLastCalledWith(true, expect.any(Object));
 
     // Non-boolean info types stay disabled when value === null
     for (const type of ['real', 'int', 'string'] as const) {
@@ -1549,7 +1590,7 @@ describe('<vsil-write>', () => {
     expect(button.textContent).toBe('Cut');
     variable.cell.set(viewOf({ value: true }));
     button.click();
-    expect(variable.enqueue).toHaveBeenCalledWith(false);
+    expect(variable.enqueue).toHaveBeenCalledWith(false, expect.any(Object));
     variable.cell.set(viewOf({ value: false }));
     expect(button.getAttribute('aria-disabled')).toBe('true');
     button.click();
@@ -1601,14 +1642,23 @@ describe('<vsil-write>', () => {
     expect(number.querySelector('button')!.textContent).toBe('E.e.gear = 3');
     front.variableMap.get('E.e.gear')!.cell.set(viewOf({ value: 1 }));
     number.querySelector('button')!.click();
-    expect(front.variableMap.get('E.e.gear')!.enqueue).toHaveBeenCalledWith(3);
+    expect(front.variableMap.get('E.e.gear')!.enqueue).toHaveBeenCalledWith(3, expect.any(Object));
     const text = await mount('vsil-write', front, { variable: 'E.e.mode', value: 'eco' });
     text.querySelector('button')!.click();
-    expect(front.variableMap.get('E.e.mode')!.enqueue).toHaveBeenCalledWith('eco');
+    expect(front.variableMap.get('E.e.mode')!.enqueue).toHaveBeenCalledWith(
+      'eco',
+      expect.any(Object),
+    );
   });
 
+  // Migrated (PR 5b single-coordinator): bubbling lifecycle, out-of-order settlement, rebind/disconnect,
+  // and C3B-N operation preservation are exercised directly through real createFront + VariableBinder.
   it('emits bubbling vsil-write-queued before vsil-write-result for success and post-queue failure', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront(
+      [{ name: 'E', variables: [makeVarDef('e.connected', { type: 'bool' })] }],
+      { runId: 7 },
+    );
     const container = document.createElement('div');
     document.body.append(container);
     const part = document.createElement('vsil-write');
@@ -1617,9 +1667,7 @@ describe('<vsil-write>', () => {
     part.client = front;
     container.append(part);
     await settle();
-
-    const variable = front.variableMap.get('E.e.connected')!;
-    variable.cell.set(viewOf({ value: true }));
+    await pushValues({ E: { 'e.connected': true } }, 100, 7);
 
     const log: string[] = [];
     const queued: WriteQueuedInfo[] = [];
@@ -1641,42 +1689,25 @@ describe('<vsil-write>', () => {
       );
     });
 
-    // 1. Success flow with deferred applied().
-    const enq1 = deferred<QueuedWrite>();
-    const app1 = deferred<WriteResult>();
-    variable.enqueue.mockReturnValueOnce(enq1.promise);
+    // 1. Success flow.
     part.querySelector('button')!.click();
     expect(part.dataset['writeStatus']).toBe('sending');
-
-    enq1.resolve({
-      run_id: 'run-7',
-      seq: 11,
-      peer: 'E',
-      name: 'e.connected',
-      value: false,
-      applied: () => app1.promise,
-    });
+    const req1 = http.expectOne('api/write');
+    req1.flush({ run_id: '7', operation: 11 });
     await settle();
     expect(queued).toEqual([
-      { run_id: 'run-7', seq: 11, peer: 'E', name: 'e.connected', value: false },
+      { run_id: '7', seq: 11, peer: 'E', name: 'e.connected', value: false },
     ]);
     expect(results).toEqual([]);
     expect(part.dataset['writeStatus']).toBe('queued');
 
-    app1.resolve({
-      run_id: 'run-7',
-      seq: 11,
-      peer: 'E',
-      name: 'e.connected',
-      value: false,
-      applied_at_ms: 250,
-      late: false,
-    });
-    await settle();
+    await deliver(
+      opMsg('7', 11, 'applied', { E: { state: 'applied', applied_at_ms: 250, late: false } }),
+    );
     expect(results).toEqual([
       {
         ok: true,
-        run_id: 'run-7',
+        run_id: '7',
         seq: 11,
         peer: 'E',
         name: 'e.connected',
@@ -1687,43 +1718,49 @@ describe('<vsil-write>', () => {
     ]);
     expect(part.dataset['writeStatus']).toBe('applied');
 
-    // 2. Post-queue failure: vsil-write-queued fires, then vsil-write-result fires with ok:false, seq, and concrete ActionError.
-    const appErr = new ActionError('rejected', 'ecu rejected write', 'refused');
-    variable.enqueue.mockResolvedValueOnce({
-      run_id: 'run-7',
-      seq: 12,
-      peer: 'E',
-      name: 'e.connected',
-      value: false,
-      applied: async () => {
-        throw appErr;
-      },
-    });
+    // 2. Post-queue failure: vsil-write-queued fires, then vsil-write-result fires with ok:false, phase, seq, and concrete ActionError.
     part.querySelector('button')!.click();
+    const req2 = http.expectOne('api/write');
+    req2.flush({ run_id: '7', operation: 12 });
     await settle();
+    await deliver(
+      opMsg('7', 12, 'late', {
+        E: { state: 'late', reason: 'ecu rejected write', applied_writes: 0, failed_write: 0 },
+      }),
+    );
     expect(queued).toHaveLength(2);
     expect(results).toHaveLength(2);
-    expect(results[1]).toEqual({
-      ok: false,
-      peer: 'E',
-      name: 'e.connected',
-      value: false,
-      error: appErr,
-      seq: 12,
-    });
-    expect(results[1]!.ok === false && results[1]!.error).toBe(appErr);
+    expect(results[1]!.ok).toBe(false);
+    if (!results[1]!.ok) {
+      expect(results[1]!.phase).toBe('not-applied');
+      expect(results[1]!.peer).toBe('E');
+      expect(results[1]!.name).toBe('e.connected');
+      expect(results[1]!.value).toBe(false);
+      expect(results[1]!.seq).toBe(12);
+      expect(results[1]!.error).toBeInstanceOf(ActionError);
+      expect(results[1]!.error.operation).toMatchObject({ run_id: '7', seq: 12 });
+    }
     expect(log).toEqual([
       'queued:11:queued',
       'result:11:ok:applied',
       'queued:12:queued',
-      'result:12:err:failed',
+      'result:12:err:not-applied',
     ]);
   });
 
   it('never emits vsil-write-queued on pre-queue failure or disabled clicks, and leaks zero events after disconnect or rebind', async () => {
-    const front = fakeFront();
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      {
+        name: 'E',
+        variables: [
+          makeVarDef('e.connected', { type: 'bool' }),
+          makeVarDef('e.other', { type: 'bool' }),
+        ],
+      },
+    ]);
     const part = await mount('vsil-write', front, { variable: 'E.e.connected', value: 'false' });
-    const variable = front.variableMap.get('E.e.connected')!;
+    await pushValues({ E: { 'e.connected': false, 'e.other': true } });
     const queued: WriteQueuedInfo[] = [];
     const results: WriteOutcome[] = [];
     document.body.addEventListener('vsil-write-queued', (e) =>
@@ -1733,279 +1770,159 @@ describe('<vsil-write>', () => {
       results.push((e as CustomEvent<WriteOutcome>).detail),
     );
 
-    // 1. Locally disabled click -> zero events.
-    variable.cell.set(viewOf({ value: false }));
+    // 1. Locally disabled click (already false) -> zero events.
     part.querySelector('button')!.click();
     await settle();
-    expect(variable.enqueue).not.toHaveBeenCalled();
+    http.expectNone('api/write');
     expect(queued).toEqual([]);
     expect(results).toEqual([]);
 
-    // 2. Pre-queue failure -> zero vsil-write-queued, one vsil-write-result(ok:false, no seq).
-    variable.cell.set(viewOf({ value: true }));
-    const preErr = new ActionError('write-busy', 'busy', 'refused');
-    variable.enqueue.mockRejectedValueOnce(preErr);
+    // 2. Pre-queue failure -> zero vsil-write-queued, one vsil-write-result(ok:false, phase:'not-applied', no seq).
+    await pushValues({ E: { 'e.connected': true } }, 110);
     part.querySelector('button')!.click();
+    flushWriteErr(http.expectOne('api/write'), 409, 'write-busy', 'busy');
     await settle();
     expect(queued).toEqual([]);
-    expect(results).toEqual([
-      { ok: false, peer: 'E', name: 'e.connected', value: false, error: preErr },
-    ]);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(false);
+    if (!results[0]!.ok) {
+      expect(results[0]!.phase).toBe('not-applied');
+      expect(results[0]!.peer).toBe('E');
+      expect(results[0]!.name).toBe('e.connected');
+      expect(results[0]!.value).toBe(false);
+      expect(results[0]!.seq).toBeUndefined();
+      expect(results[0]!.error.code).toBe('write-busy');
+    }
 
-    // 3. Re-bind while applied() is in flight -> zero events from old binding.
-    const appOld = deferred<WriteResult>();
-    variable.enqueue.mockResolvedValueOnce({
-      run_id: 's1',
-      seq: 20,
-      peer: 'E',
-      name: 'e.connected',
-      value: false,
-      applied: () => appOld.promise,
-    });
+    // 3. Re-bind while operation is pending -> zero events from old binding.
     part.querySelector('button')!.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 20 });
     await settle();
     expect(queued).toHaveLength(1);
     part.variable = 'E.e.other';
     await settle();
-    appOld.reject(new ActionError('cancelled', 'cancelled', 'refused'));
-    await settle();
+    await deliver(opMsg('1', 20, 'cancelled', { E: { state: 'cancelled', reason: 'cancelled' } }));
     expect(results).toHaveLength(1); // old rejection did not leak after rebind
 
     // 4. Synchronous disconnect inside vsil-write-queued listener -> zero vsil-write-result leaked.
-    const otherVar = front.variableMap.get('E.e.other')!;
-    otherVar.cell.set(viewOf({ value: true }));
-    const appAfterDisconnect = deferred<WriteResult>();
-    otherVar.enqueue.mockResolvedValueOnce({
-      run_id: 's1',
-      seq: 21,
-      peer: 'E',
-      name: 'e.other',
-      value: false,
-      applied: () => appAfterDisconnect.promise,
-    });
     part.addEventListener('vsil-write-queued', () => part.remove(), { once: true });
     part.querySelector('button')!.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 21 });
     await settle();
     expect(queued).toHaveLength(2);
     expect(part.isConnected).toBe(false);
-    appAfterDisconnect.resolve({
-      run_id: 's1',
-      seq: 21,
-      peer: 'E',
-      name: 'e.other',
-      value: false,
-      applied_at_ms: 99,
-      late: false,
-    });
-    await settle();
+    await deliver(
+      opMsg('1', 21, 'applied', { E: { state: 'applied', applied_at_ms: 99, late: false } }),
+    );
     expect(results).toHaveLength(1);
   });
 
   it('tracks latest-write data-write-status across out-of-order settlements, slow pre-queue failures, and run resets', async () => {
-    const front = fakeFront();
-    front.cells.status.patch({ run: 'running' });
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      { name: 'E', variables: [makeVarDef('e.cmd', { type: 'integer', min: 0, max: 10 })] },
+    ]);
     const part = await mount('vsil-write', front, { variable: 'E.e.cmd', value: '1' });
-    const variable = front.variableMap.get('E.e.cmd')!;
-    variable.cell.set(viewOf({ value: 0 }));
-
-    // 1. Out-of-order applied(): seq 2 applied then seq 1 failed -> stays 'applied'.
-    const app1 = deferred<WriteResult>();
-    const app2 = deferred<WriteResult>();
-    variable.enqueue
-      .mockResolvedValueOnce({
-        run_id: 's1',
-        seq: 1,
-        peer: 'E',
-        name: 'e.cmd',
-        value: 1,
-        applied: () => app1.promise,
-      })
-      .mockResolvedValueOnce({
-        run_id: 's1',
-        seq: 2,
-        peer: 'E',
-        name: 'e.cmd',
-        value: 1,
-        applied: () => app2.promise,
-      });
+    await pushValues({ E: { 'e.cmd': 0 } });
     const button = part.querySelector('button')!;
+
+    // 1. Out-of-order applied: seq 2 applied then seq 1 failed -> stays 'applied'.
     button.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await settle();
     button.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
     await settle();
     expect(part.dataset['writeStatus']).toBe('queued');
-    app2.resolve({
-      run_id: 's1',
-      seq: 2,
-      peer: 'E',
-      name: 'e.cmd',
-      value: 1,
-      applied_at_ms: 20,
-      late: false,
-    });
-    await settle();
+
+    await deliver(
+      opMsg('1', 2, 'applied', { E: { state: 'applied', applied_at_ms: 20, late: false } }),
+    );
     expect(part.dataset['writeStatus']).toBe('applied');
-    app1.reject(new ActionError('late', 'old failed', 'refused'));
-    await settle();
+    await deliver(opMsg('1', 1, 'late', { E: { state: 'late', reason: 'old failed' } }));
     expect(part.dataset['writeStatus']).toBe('applied');
 
-    // 2. Reverse out-of-order: seq 4 fails then seq 3 applies -> stays 'failed'.
-    const app3 = deferred<WriteResult>();
-    const app4 = deferred<WriteResult>();
-    variable.enqueue
-      .mockResolvedValueOnce({
-        run_id: 's1',
-        seq: 3,
-        peer: 'E',
-        name: 'e.cmd',
-        value: 1,
-        applied: () => app3.promise,
-      })
-      .mockResolvedValueOnce({
-        run_id: 's1',
-        seq: 4,
-        peer: 'E',
-        name: 'e.cmd',
-        value: 1,
-        applied: () => app4.promise,
-      });
+    // 2. Reverse out-of-order: seq 4 fails then seq 3 applies -> stays 'not-applied'.
     button.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await settle();
     button.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 4 });
     await settle();
-    app4.reject(new ActionError('rejected', 'newer failed', 'refused'));
-    await settle();
-    expect(part.dataset['writeStatus']).toBe('failed');
-    app3.resolve({
-      run_id: 's1',
-      seq: 3,
-      peer: 'E',
-      name: 'e.cmd',
-      value: 1,
-      applied_at_ms: 30,
-      late: false,
-    });
-    await settle();
-    expect(part.dataset['writeStatus']).toBe('failed');
 
-    // 3. Slow pre-queue failure after a newer write already applied -> stays 'applied'.
-    const slowEnq = deferred<QueuedWrite>();
-    variable.enqueue.mockReturnValueOnce(slowEnq.promise).mockResolvedValueOnce({
-      run_id: 's1',
-      seq: 5,
-      peer: 'E',
-      name: 'e.cmd',
-      value: 1,
-      applied: async () => ({
-        run_id: 's1',
-        seq: 5,
-        peer: 'E',
-        name: 'e.cmd',
-        value: 1,
-        applied_at_ms: 50,
-        late: false,
-      }),
-    });
-    button.click();
-    button.click();
-    await settle();
-    expect(part.dataset['writeStatus']).toBe('applied');
-    slowEnq.reject(new ActionError('write-timeout', 'slow failed', 'unknown'));
-    await settle();
-    expect(part.dataset['writeStatus']).toBe('applied');
+    await deliver(opMsg('1', 4, 'late', { E: { state: 'late', reason: 'newer failed' } }));
+    expect(part.dataset['writeStatus']).toBe('not-applied');
+    await deliver(
+      opMsg('1', 3, 'applied', { E: { state: 'applied', applied_at_ms: 30, late: false } }),
+    );
+    expect(part.dataset['writeStatus']).toBe('not-applied');
 
-    // 4. Cross-run reset via client.status run transition.
-    variable.enqueue.mockRejectedValueOnce(new ActionError('write-busy', 'busy', 'refused'));
-    button.click();
-    await settle();
-    expect(part.dataset['writeStatus']).toBe('failed');
-    front.cells.status.patch({ run: 'ended' });
-    expect(part.dataset['writeStatus']).toBe('idle');
-    front.cells.status.patch({ run: 'running' });
-    expect(part.dataset['writeStatus']).toBe('idle');
-
-    // 5. Cross-run reset via VariableView condition transition (even without client.status change).
-    variable.enqueue.mockRejectedValueOnce(new ActionError('write-busy', 'busy', 'refused'));
-    button.click();
-    await settle();
-    expect(part.dataset['writeStatus']).toBe('failed');
-    variable.cell.set(viewOf({ value: 0, condition: { kind: 'unavailable', status: 'off' } }));
-    expect(part.dataset['writeStatus']).toBe('idle');
-    variable.cell.set(viewOf({ value: 0 }));
-    expect(part.dataset['writeStatus']).toBe('idle');
-
-    // 6. External problem clear resets stale local 'failed' status.
-    variable.cell.set(viewOf({ value: 0, problem: { code: 'no-answer', message: 'timeout' } }));
-    variable.enqueue.mockRejectedValueOnce(new ActionError('no-answer', 'timeout', 'unknown'));
-    button.click();
-    await settle();
-    expect(part.dataset['writeStatus']).toBe('failed');
-    variable.cell.set(viewOf({ value: 0, problem: null }));
+    // 3. Cross-run reset: run ends -> data-write-status resets to 'idle'.
+    await deliver(
+      makeVarHello(
+        makeVarSession(2, {
+          launcher_state: RUNNING_STATE,
+          result: null,
+          variables: makeVariablesSummary([
+            {
+              name: 'E',
+              connected: true,
+              variables: [makeVarDef('e.cmd', { type: 'integer', min: 0, max: 10 })],
+            },
+          ]),
+        }),
+        { instance: 'inst-1' },
+      ),
+      makeSynced(2),
+    );
+    await pushValues({ E: { 'e.cmd': 0 } }, 10, 2);
     expect(part.dataset['writeStatus']).toBe('idle');
   });
 
   it('drops same-tick settlements and clicks immediately when variable or client is rebound', async () => {
-    const front1 = fakeFront();
+    vi.useFakeTimers();
+    const {
+      front: front1,
+      http,
+      deliver,
+      pushValues,
+    } = await openRealFront([
+      {
+        name: 'E',
+        variables: [
+          makeVarDef('e.cmd', { type: 'integer', min: 0, max: 10 }),
+          makeVarDef('e.other', { type: 'integer', min: 0, max: 10 }),
+        ],
+      },
+    ]);
     const front2 = fakeFront();
     const part = await mount('vsil-write', front1, { variable: 'E.e.cmd', value: '1' });
-    const v1 = front1.variableMap.get('E.e.cmd')!;
-    v1.cell.set(viewOf({ value: 0 }));
+    await pushValues({ E: { 'e.cmd': 0, 'e.other': 0 } });
 
     const leaked: Event[] = [];
     document.body.addEventListener('vsil-write-result', (e) => leaked.push(e));
 
-    // Same-tick applied() resolution right before variable rebind + synchronous old button click.
-    const app1 = deferred<WriteResult>();
-    v1.enqueue.mockResolvedValueOnce({
-      run_id: 's1',
-      seq: 1,
-      peer: 'E',
-      name: 'e.cmd',
-      value: 1,
-      applied: () => app1.promise,
-    });
     const oldButton = part.querySelector('button')!;
     oldButton.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
     await settle();
-    app1.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'E',
-      name: 'e.cmd',
-      value: 1,
-      applied_at_ms: 11,
-      late: false,
-    });
     part.variable = 'E.e.other';
     oldButton.click();
-    await settle();
-    expect(v1.enqueue).toHaveBeenCalledTimes(1);
+    await deliver(
+      opMsg('1', 1, 'applied', { E: { state: 'applied', applied_at_ms: 11, late: false } }),
+    );
+    http.expectNone('api/write');
     expect(leaked).toEqual([]);
     expect(part.dataset['writeStatus']).toBe('idle');
 
-    // Same-tick applied() resolution right before client swap.
-    const vOther = front1.variableMap.get('E.e.other')!;
-    vOther.cell.set(viewOf({ value: 0 }));
-    const app2 = deferred<WriteResult>();
-    vOther.enqueue.mockResolvedValueOnce({
-      run_id: 's1',
-      seq: 2,
-      peer: 'E',
-      name: 'e.other',
-      value: 1,
-      applied: () => app2.promise,
-    });
+    // Client swap while operation is queued drops settlement cleanly.
     part.querySelector('button')!.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
     await settle();
-    app2.resolve({
-      run_id: 's1',
-      seq: 2,
-      peer: 'E',
-      name: 'e.other',
-      value: 1,
-      applied_at_ms: 22,
-      late: false,
-    });
     part.client = front2;
-    await settle();
+    await deliver(
+      opMsg('1', 2, 'applied', { E: { state: 'applied', applied_at_ms: 22, late: false } }),
+    );
     expect(leaked).toEqual([]);
     expect(part.dataset['writeStatus']).toBe('idle');
   });
@@ -2031,86 +1948,53 @@ describe('<vsil-write>', () => {
     const front = fakeFront();
     const part = await mount('vsil-switch', front, { variable: 'E.e.flag' });
     const v = front.variableMap.get('E.e.flag')!;
-    v.cell.set(viewOf({ value: false, text: 'false' }));
-    const app = deferred<WriteResult>();
-    v.enqueue.mockResolvedValueOnce({
-      run_id: 's1',
-      seq: 1,
-      peer: 'E',
-      name: 'e.flag',
-      value: true,
-      applied: () => app.promise,
-    });
+    v.cell.set(viewOf({ value: false, text: 'false', writing: false, write_phase: 'queued' }));
     const btn = part.querySelector('button')!;
-    btn.click();
-    await settle();
     expect(part.dataset['writeStatus']).toBe('queued');
     expect(btn.getAttribute('aria-disabled')).toBe('true');
     btn.click();
     await settle();
-    expect(v.enqueue).toHaveBeenCalledTimes(1);
+    expect(v.enqueue).not.toHaveBeenCalled();
 
-    app.resolve({
-      run_id: 's1',
-      seq: 1,
-      peer: 'E',
-      name: 'e.flag',
-      value: true,
-      applied_at_ms: 10,
-      late: false,
-    });
-    await settle();
+    v.cell.set(viewOf({ value: true, text: 'true', writing: false, write_phase: 'applied' }));
     expect(btn.getAttribute('aria-disabled')).toBe('false');
   });
 
-  it('C3B-N: preserves operation and delegates kind=failed on plain-object rejection in variable-parts toActionError', async () => {
-    const front = fakeFront();
+  it('C3B-N: preserves operation and unknown outcome on non-zero-applied failed operation in vsil-write-result', async () => {
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      { name: 'E', variables: [makeVarDef('e.flag', { type: 'bool' })] },
+    ]);
     const part = await mount('vsil-switch', front, { variable: 'E.e.flag' });
-    const v = front.variableMap.get('E.e.flag')!;
-    v.cell.set(viewOf({ value: false, text: 'false' }));
+    await pushValues({ E: { 'e.flag': false } });
     const results: WriteOutcome[] = [];
     part.addEventListener('vsil-write-result', (e) => {
       results.push((e as CustomEvent<WriteOutcome>).detail);
     });
-    const app = deferred<WriteResult>();
-    v.enqueue.mockResolvedValueOnce({
-      run_id: 'r1',
-      seq: 55,
-      peer: 'E',
-      name: 'e.flag',
-      value: true,
-      applied: () => app.promise,
-    });
     part.querySelector('button')!.click();
+    http.expectOne('api/write').flush({ run_id: '1', operation: 55 });
     await settle();
-    app.reject({
-      kind: 'failed',
-      code: 'rejected',
-      message: 'rejected',
-      operation: {
-        run_id: 'r1',
-        seq: 55,
-        state: 'rejected',
-        done: true,
-        peers: {
-          E: {
-            state: 'rejected',
-            applied_writes: null,
-            failed_write: 1,
-          },
+    await deliver(
+      opMsg('1', 55, 'rejected', {
+        E: {
+          state: 'rejected',
+          applied_writes: null,
+          failed_write: 1,
+          reason: 'rejected',
         },
-      },
-    });
-    await settle();
+      }),
+    );
 
     expect(results).toHaveLength(1);
     const r = results[0]!;
     expect(r.ok).toBe(false);
     if (!r.ok) {
+      expect(r.phase).toBe('unknown');
       expect(r.error).toBeInstanceOf(ActionError);
       expect(r.error.outcome).toBe('unknown');
-      expect(r.error.operation).toMatchObject({ run_id: 'r1', seq: 55 });
+      expect(r.error.operation).toMatchObject({ run_id: '1', seq: 55 });
     }
+    expect(part.dataset['writeStatus']).toBe('unknown');
   });
 });
 

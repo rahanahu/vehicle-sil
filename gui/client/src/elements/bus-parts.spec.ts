@@ -12,6 +12,7 @@ import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';
 import type { WriteOutcome, WriteQueuedInfo } from './index';
+import { QUEUED_ON_SETTLED_SYMBOL } from './write-errors';
 
 function boolVar(name: string, overrides: Partial<VariableInfo> = {}): VariableInfo {
   return {
@@ -317,11 +318,13 @@ describe('<vsil-bus-gates>', () => {
       expect(results[0]!.error).toBeInstanceOf(ActionError);
       expect(results[0]!.error.code).toBe('write-busy');
       expect(results[0]!.error.outcome).toBe('refused');
+      expect(results[0]!.phase).toBe('not-applied');
       expect(results[0]!.peer).toBe('Engine');
       expect(results[0]!.name).toBe('ecu.bus.CAN1');
       expect(results[0]!.value).toBe('disconnected');
     }
-    expect(part.dataset['writeStatus']).toBe('failed');
+    // Migrated (PR 5b 6-phase writeStatus): previous guarantee ('failed' on refused WriteError) replaced by 'not-applied' | 'unknown'.
+    expect(part.dataset['writeStatus']).toBe('not-applied');
     expect(part.querySelector<HTMLElement>('.vsil-note')!.textContent).toBe('server busy');
   });
 
@@ -574,9 +577,10 @@ describe('<vsil-bus-gates>', () => {
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('false');
 
     // Failure clears pendingMode so aria-pressed reverts to observed mode.
+    // Migrated (PR 5b 6-phase writeStatus): WriteError('failed') with null operation is conservatively 'unknown' per C3B-N.
     app.reject(new WriteError('failed', 'step rejected', 'invalid'));
     await settle();
-    expect(row.dataset['writeStatus']).toBe('failed');
+    expect(row.dataset['writeStatus']).toBe('unknown');
     expect(rxCutBtn.getAttribute('aria-pressed')).toBe('false');
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
   });
@@ -664,7 +668,8 @@ describe('<vsil-bus-gates>', () => {
     expect(discBtn.getAttribute('aria-pressed')).toBe('true');
     enq3.reject(new WriteError('refused', 'busy', 'write-busy'));
     await settle();
-    expect(row.dataset['writeStatus']).toBe('failed');
+    // Migrated (PR 5b 6-phase writeStatus): refused WriteError maps to 'not-applied'.
+    expect(row.dataset['writeStatus']).toBe('not-applied');
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
     expect(discBtn.getAttribute('aria-pressed')).toBe('false');
 
@@ -987,8 +992,77 @@ describe('<vsil-bus-gates>', () => {
     expect(r.ok).toBe(false);
     if (!r.ok) {
       expect(r.error).toBeInstanceOf(ActionError);
+      expect(r.error.message).toBe('rejected');
       expect(r.error.outcome).toBe('unknown');
       expect(r.error.operation).toMatchObject({ run_id: 'r1', seq: 51 });
+    }
+  });
+
+  it('produces a clean ActionError message when QUEUED_ON_SETTLED_SYMBOL settles with a plain non-applied OperationView', async () => {
+    const front = fakeFront();
+    (front as { enqueueVariables?: unknown }).enqueueVariables = undefined;
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+    const part = await mount(front);
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-result', (e) => {
+      results.push((e as CustomEvent<WriteOutcome>).detail);
+    });
+
+    let notifySettled: ((outcome: OperationView) => void) | null = null;
+    const queuedOp: QueuedOperation = {
+      run_id: 'r1',
+      seq: 52,
+      applied: () => new Promise<OperationView>(() => undefined),
+    };
+    Object.defineProperty(queuedOp, QUEUED_ON_SETTLED_SYMBOL, {
+      value: (listener: (outcome: OperationView) => void) => {
+        notifySettled = listener;
+        return () => {
+          notifySettled = null;
+        };
+      },
+      enumerable: false,
+    });
+    front.enqueueBatch.mockResolvedValueOnce(queuedOp);
+    part.querySelector<HTMLButtonElement>('button[data-mode="tx-cut"]')!.click();
+    await settle();
+    expect(notifySettled).not.toBeNull();
+
+    notifySettled!({
+      run_id: 'r1',
+      seq: 52,
+      state: 'late',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'late',
+          applied_at_ms: null,
+          late: true,
+          reason: 'past sim time',
+          applied_writes: 0,
+          failed_write: null,
+        },
+      },
+    });
+    await settle();
+
+    expect(results).toHaveLength(1);
+    const r = results[0]!;
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBeInstanceOf(ActionError);
+      expect(r.error.code).toBe('late');
+      expect(r.error.outcome).toBe('refused');
+      expect(r.error.message).toBe('the write (operation 52) did not apply: late');
+      expect(r.error.message).not.toContain('[object Object]');
+      expect(r.error.operation).toMatchObject({ run_id: 'r1', seq: 52, state: 'late' });
     }
   });
 });

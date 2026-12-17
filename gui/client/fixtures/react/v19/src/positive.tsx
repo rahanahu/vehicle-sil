@@ -21,7 +21,26 @@ export function PositiveReact19({ front }: { front: Front }) {
   }
   return (
     <div>
-      <vsil-status client={front} />
+      <vsil-session
+        url="http://127.0.0.1:8080/"
+        token="tok"
+        watch-period-ms={50}
+        watchPeriodMs={50}
+        onvsil-status={(e) => {
+          const link: string = e.detail.link;
+          void link;
+        }}
+      >
+        <vsil-config-select
+          client={front}
+          value="simulation.yaml"
+          onvsil-config-change={(e) => {
+            const file: string | null = e.detail.file;
+            void file;
+          }}
+        />
+        <vsil-status client={front} />
+      </vsil-session>
       <vsil-run-controls
         client={front}
         intent={{ speed: 'max' }}
@@ -53,6 +72,19 @@ export function PositiveReact19({ front }: { front: Front }) {
         no-unit
         noUnit={true}
       />
+      <vsil-meter
+        client={front}
+        variable="Dash.d.speed"
+        period-ms={20}
+        min={0}
+        max={4000}
+        low={500}
+        high={3500}
+        optimum={2000}
+        no-unit
+        noUnit={false}
+        quiet="stale-peer"
+      />
       <vsil-slider
         client={front}
         variable="Engine.e.throttle"
@@ -60,6 +92,8 @@ export function PositiveReact19({ front }: { front: Front }) {
         step={5}
         min={0}
         max={100}
+        commit-on="input"
+        commitOn="change"
         onvsil-write-queued={(e) => {
           const seq: number = e.detail.seq;
           void seq;
@@ -70,7 +104,8 @@ export function PositiveReact19({ front }: { front: Front }) {
             void at;
           } else {
             const code: string = e.detail.error.code;
-            void code;
+            const phase: 'not-applied' | 'unknown' = e.detail.phase;
+            void [code, phase];
           }
         }}
       />
@@ -150,6 +185,7 @@ export function PositiveReact19({ front }: { front: Front }) {
         periodMs={50}
         value={false}
         label="Cut"
+        quiet="already"
         onvsil-write-queued={(e) => {
           const runId: string = e.detail.run_id;
           void runId;

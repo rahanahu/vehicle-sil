@@ -10,6 +10,7 @@ import {
 } from './front-actions';
 import { Snapshot, linkOf, linkProblem, resultFor, sameData, simMsOf } from './front-compose';
 import { bindRangeControl } from './front-range';
+import { preserveWriteInitiator } from './variable-binding-types';
 import {
   runQueryCanWindow,
   runReadSnapshot,
@@ -1709,7 +1710,10 @@ class RunHandleImpl implements RunHandle {
         if (badTarget) throw badTarget;
         const validated = validateWriteLatestOptions(writeOptions);
         if (this.guardActiveMutation() !== null) return;
-        baseVar().writeLatest(value, { ...validated, target });
+        baseVar().writeLatest(
+          value,
+          preserveWriteInitiator(writeOptions, { ...validated, target }),
+        );
       },
       enqueue: (value: WriteValue, writeOptions?: RunWriteOptions): Promise<QueuedWrite> => {
         const badTarget = rejectTargetOnRunWriteOptions(writeOptions, 'run.variable.enqueue');
@@ -1718,7 +1722,10 @@ class RunHandleImpl implements RunHandle {
         if (bad) return Promise.reject(bad);
         const guardErr = this.guardActiveMutation();
         if (guardErr) return Promise.reject(guardErr);
-        return baseVar().enqueue(value, { ...writeOptions, target });
+        return baseVar().enqueue(
+          value,
+          preserveWriteInitiator(writeOptions, { ...writeOptions, target }),
+        );
       },
       write: (value: WriteValue, writeOptions?: RunWriteAppliedOptions): Promise<WriteResult> => {
         const badTarget = rejectTargetOnRunWriteOptions(writeOptions, 'run.variable.write');
@@ -1727,7 +1734,10 @@ class RunHandleImpl implements RunHandle {
         if (bad) return Promise.reject(bad);
         const guardErr = this.guardActiveMutation();
         if (guardErr) return Promise.reject(guardErr);
-        return baseVar().write(value, { ...writeOptions, target });
+        return baseVar().write(
+          value,
+          preserveWriteInitiator(writeOptions, { ...writeOptions, target }),
+        );
       },
       bindRange: (input: RangeInputLike, bindOptions?: BindRangeOptions): (() => void) => {
         const adapter: Pick<FrontVariable, 'get' | 'subscribe' | 'writeLatest'> = {
@@ -1735,11 +1745,14 @@ class RunHandleImpl implements RunHandle {
           subscribe: runVar.subscribe,
           writeLatest: (val, opts) => {
             if (opts?.target && !sameRunTarget(opts.target, target)) return;
-            runVar.writeLatest(val, {
-              ...(opts?.atMs !== undefined ? { atMs: opts.atMs } : {}),
-              ...(opts?.late !== undefined ? { late: opts.late } : {}),
-              ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
-            });
+            runVar.writeLatest(
+              val,
+              preserveWriteInitiator(opts, {
+                ...(opts?.atMs !== undefined ? { atMs: opts.atMs } : {}),
+                ...(opts?.late !== undefined ? { late: opts.late } : {}),
+                ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
+              }),
+            );
           },
         };
         return bindRangeControl(
@@ -1748,6 +1761,7 @@ class RunHandleImpl implements RunHandle {
           input,
           bindOptions,
           this.registry.deps.onError,
+          () => this.registry.deps.connectionEpoch.get(),
         );
       },
     };

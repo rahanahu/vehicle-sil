@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Front, Intent } from '@vehicle-sil/gui-client';
+  import type { Front, FrontStatus, Intent } from '@vehicle-sil/gui-client';
   import '@vehicle-sil/gui-client/elements';
   import type { WriteOutcome, WriteQueuedInfo } from '@vehicle-sil/gui-client/elements';
   import '@vehicle-sil/gui-client/svelte';
@@ -27,6 +27,16 @@
     void valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
   }
 
+  function onSessionStatus(event: CustomEvent<FrontStatus>) {
+    const link: string = event.detail.link;
+    void link;
+  }
+
+  function onConfigChange(event: CustomEvent<{ readonly file: string | null }>) {
+    const file: string | null = event.detail.file;
+    void file;
+  }
+
   function onWriteQueued(event: CustomEvent<WriteQueuedInfo>) {
     const seq: number = event.detail.seq;
     void seq;
@@ -38,7 +48,8 @@
       void at;
     } else {
       const code: string = event.detail.error.code;
-      void code;
+      const phase: 'not-applied' | 'unknown' = event.detail.phase;
+      void [code, phase];
     }
   }
 
@@ -68,7 +79,20 @@
   }
 </script>
 
-<vsil-status client={front}></vsil-status>
+<vsil-session
+  url="http://127.0.0.1:8080/"
+  token="tok"
+  watch-period-ms={50}
+  watchPeriodMs={50}
+  onvsil-status={onSessionStatus}
+>
+  <vsil-config-select
+    client={front}
+    value="simulation.yaml"
+    onvsil-config-change={onConfigChange}
+  ></vsil-config-select>
+  <vsil-status client={front}></vsil-status>
+</vsil-session>
 <vsil-run-controls
   client={front}
   {intent}
@@ -90,6 +114,18 @@
   no-unit
   noUnit={true}
 ></vsil-value>
+<vsil-meter
+  client={front}
+  variable="Dash.d.speed"
+  period-ms={20}
+  min={0}
+  max={4000}
+  low={500}
+  high={3500}
+  optimum={2000}
+  noUnit={false}
+  quiet="stale-peer"
+></vsil-meter>
 <vsil-slider
   client={front}
   variable="Engine.e.throttle"
@@ -97,6 +133,8 @@
   step={5}
   min={0}
   max={100}
+  commit-on="input"
+  commitOn="change"
   onvsil-write-queued={onWriteQueued}
   onvsil-write-result={onWriteResult}
 ></vsil-slider>
@@ -143,6 +181,7 @@
   periodMs={50}
   value={false}
   label="Cut"
+  quiet="already"
   onvsil-write-queued={onWriteQueued}
   onvsil-write-result={onWriteResult}
 ></vsil-write>

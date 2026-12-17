@@ -10,6 +10,7 @@ import {
   type GuiClient,
   buildClient,
   clientPartsOf,
+  clientVariableBinder,
   validateClientOptions,
 } from './client';
 import { HttpError } from './http';
@@ -25,7 +26,9 @@ import {
   FrontScenario,
   FrontStatus,
   FrontVariable,
+  type FrontQueuedOperation,
   type FrontWriteAppliedOptions,
+  type FrontWriteOptions,
   type OperationName,
   type VariableWriteLatestOptions,
 } from './front-types';
@@ -70,6 +73,8 @@ import {
   validateWriteLatestOptions,
 } from './front-variable';
 import { bindRangeControl } from './front-range';
+import { FRONT_ELEMENT_WRITE_SYMBOL, preserveWriteInitiator } from './variable-binding-types';
+import type { WriteValue } from './variable-state';
 import { createVariableGroup } from './watch-variables';
 import { sameOptionalRunTarget, type RunTarget } from './session';
 import { type CloseWaitHook, TIMER_MAX_MS, waitUntil } from './front-wait';
@@ -602,7 +607,9 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
       const key = `${named.peer}\u0000${named.name}`;
       let variable = lookupVariable(named.peer, named.name);
       if (!variable) {
-        const base = makeVariable(low, named, refuseWriteForLink, writeControl);
+        const base = makeVariable(low, named, refuseWriteForLink, writeControl, {
+          connectionEpoch: () => connectionEpoch.get(),
+        });
         let strongEntry: { variable: FrontVariable; refs: number } | null = null;
         const retain = () => {
           if (!strongEntry) {
@@ -761,7 +768,10 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
             const explicitTarget = copyWriteTarget(validated);
             const target = explicitTarget ?? snapshotWriteTarget();
             if (target === null) return;
-            base.writeLatest(value, { ...validated, target });
+            base.writeLatest(
+              value,
+              preserveWriteInitiator(latestOptions, { ...validated, target }),
+            );
           },
           enqueue: (value, writeOptions) => enqueueWithSync(value, writeOptions),
           write: (value, writeOptions) => {
@@ -790,6 +800,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
               input,
               bindOptions,
               onError,
+              () => connectionEpoch.get(),
             ),
         };
         variable = wrapped;
@@ -818,17 +829,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
       } catch (error) {
         return Promise.reject(actionError(error));
       }
-      const linkErr = refuseWriteForLink();
-      if (linkErr) return Promise.reject(linkErr);
-      const explicitTarget = copyWriteTarget(writeOptions);
-      const entryTarget = explicitTarget ?? snapshotWriteTarget();
-      const send = (pin: WaitSyncResult) => {
-        const gate = checkPostSyncWriteGate(pin, writeOptions?.signal);
-        if ('error' in gate) return Promise.reject(gate.error);
-        return enqueueFrontVariables(low, grouped, refuseWriteForLink, writeOptions, gate.target);
-      };
-      if (linkOf(snapshot()) !== 'connecting') return send({ pinned: true, target: entryTarget });
-      return waitWriteSync(entryTarget, writeOptions?.signal).then((sync) => send(sync));
+      return enqueueGroupedVariables(grouped, writeOptions);
     },
     writeVariables: (writes, writeOptions) => {
       if (closed) {
@@ -930,6 +931,49 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
       onClose();
     },
   };
+
+  const enqueueGroupedVariables = (
+    grouped: Record<string, Record<string, WriteValue>>,
+    writeOptions?: FrontWriteOptions,
+  ): Promise<FrontQueuedOperation> => {
+    if (closed) {
+      return Promise.reject(
+        new ActionError('closed', 'the client was closed before the write was sent', 'refused'),
+      );
+    }
+    const bad = validateFrontWriteOptions(writeOptions);
+    if (bad) return Promise.reject(bad);
+    if (writeOptions?.signal?.aborted) {
+      return Promise.reject(
+        new ActionError('aborted', 'the write was aborted before it was sent', 'refused'),
+      );
+    }
+    const linkErr = refuseWriteForLink();
+    if (linkErr) return Promise.reject(linkErr);
+    const explicitTarget = copyWriteTarget(writeOptions);
+    const entryTarget = explicitTarget ?? snapshotWriteTarget();
+    const send = (pin: WaitSyncResult) => {
+      const gate = checkPostSyncWriteGate(pin, writeOptions?.signal);
+      if ('error' in gate) return Promise.reject(gate.error);
+      return enqueueFrontVariables(low, grouped, refuseWriteForLink, writeOptions, gate.target);
+    };
+    if (linkOf(snapshot()) !== 'connecting') return send({ pinned: true, target: entryTarget });
+    return waitWriteSync(entryTarget, writeOptions?.signal).then((sync) => send(sync));
+  };
+
+  const binder = clientVariableBinder(low);
+  Object.defineProperty(front, FRONT_ELEMENT_WRITE_SYMBOL, {
+    value: {
+      enqueueGrouped: enqueueGroupedVariables,
+      isCompoundStepActive: () => binder?.isCompoundStepActive() ?? false,
+      onCompoundChange: (listener: () => void) =>
+        binder ? binder.onCompoundChange(listener) : () => undefined,
+    },
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+
   return front;
 }
 

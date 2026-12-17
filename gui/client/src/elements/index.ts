@@ -12,6 +12,7 @@ import type { ReasonText } from './reasons';
 import type {
   BooleanAttr,
   ElementContract,
+  SliderCommitMode,
   VsilConfigSelectEventMap,
   VsilElementContracts,
   VsilPartProps,
@@ -53,6 +54,7 @@ export type {
   IntentPatch,
   IntentStore,
   ReasonText,
+  SliderCommitMode,
   UiTextDictionary,
   UiTextInput,
   UiTextKey,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { Front, Intent } from '@vehicle-sil/gui-client';
+import type { Front, FrontStatus, Intent } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
 import type { WriteOutcome, WriteQueuedInfo } from '@vehicle-sil/gui-client/elements';
 import { buildModel, readTimeline, valueAt } from '@vehicle-sil/gui-client/timeline';
@@ -28,6 +28,16 @@ if (read.timeline) {
   void valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
 }
 
+function onSessionStatus(event: CustomEvent<FrontStatus>) {
+  const link: string = event.detail.link;
+  void link;
+}
+
+function onConfigChange(event: CustomEvent<{ readonly file: string | null }>) {
+  const file: string | null = event.detail.file;
+  void file;
+}
+
 function onWriteQueued(event: CustomEvent<WriteQueuedInfo>) {
   const seq: number = event.detail.seq;
   void seq;
@@ -39,7 +49,8 @@ function onWriteResult(event: CustomEvent<WriteOutcome>) {
     void at;
   } else {
     const code: string = event.detail.error.code;
-    void code;
+    const phase: 'not-applied' | 'unknown' = event.detail.phase;
+    void [code, phase];
   }
 }
 
@@ -85,7 +96,20 @@ void hyphenCheck;
 
 <template>
   <div>
-    <vsil-status :client="front" />
+    <vsil-session
+      url="http://127.0.0.1:8080/"
+      token="tok"
+      :watch-period-ms="50"
+      :watchPeriodMs="50"
+      @vsil-status="onSessionStatus"
+    >
+      <vsil-config-select
+        :client="front"
+        value="simulation.yaml"
+        @vsil-config-change="onConfigChange"
+      />
+      <vsil-status :client="front" />
+    </vsil-session>
     <vsil-run-controls
       :client="front"
       :intent="intent"
@@ -101,6 +125,18 @@ void hyphenCheck;
     <vsil-value :client="front" variable="Dash.d.speed" :period-ms="20" on="HI" off="lo" no-unit />
     <vsil-value :client="front" variable="Dash.d.speed" :periodMs="50" :noUnit="true" />
     <vsil-value :client="front" variable="Dash.d.speed" :noUnit="false" />
+    <vsil-meter
+      :client="front"
+      variable="Dash.d.speed"
+      :period-ms="20"
+      :min="0"
+      :max="4000"
+      :low="500"
+      :high="3500"
+      :optimum="2000"
+      :noUnit="false"
+      quiet="stale-peer"
+    />
     <vsil-slider
       :client="front"
       variable="Engine.e.throttle"
@@ -108,6 +144,8 @@ void hyphenCheck;
       :step="5"
       :min="0"
       :max="100"
+      commit-on="input"
+      commitOn="change"
       @vsil-write-queued="onWriteQueued"
       @vsil-write-result="onWriteResult"
     />
@@ -154,6 +192,7 @@ void hyphenCheck;
       :periodMs="50"
       :value="false"
       label="Cut"
+      quiet="already"
       @vsil-write-queued="onWriteQueued"
       @vsil-write-result="onWriteResult"
     />

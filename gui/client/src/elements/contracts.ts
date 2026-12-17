@@ -8,7 +8,9 @@ import type {
   Intent,
   LaunchDraft,
   SpeedPreference,
+  WriteOutcomePhase,
   WriteResult,
+  WriteValue,
 } from '../index';
 import type { VsilBusGatesElement } from './bus-parts';
 import type { VsilConnectElement, VsilOutsideElement } from './outside-parts';
@@ -52,6 +54,9 @@ export interface ElementContract<
 /** HTML boolean attribute value accepted in markup (`<el attr>`, `attr=""`, `attr={true}`). Use the camelCase JS property for dynamic boolean `false` bindings. */
 export type BooleanAttr = true | '';
 
+/** Commit trigger mode for `<vsil-slider commit-on="change" | "input">`. */
+export type SliderCommitMode = 'change' | 'input';
+
 /** Properties common to every `VsilPartElement` custom element (`exactOptionalPropertyTypes`-safe). */
 export interface VsilPartProps {
   client?: Front | null | undefined;
@@ -63,7 +68,7 @@ export interface WriteQueuedInfo {
   readonly seq: number;
   readonly peer: string;
   readonly name: string;
-  readonly value: number | boolean | string;
+  readonly value: WriteValue;
 }
 
 /** Detail of the `vsil-write-result` event when the ECU applied the write. */
@@ -76,8 +81,9 @@ export interface WriteFailure {
   readonly ok: false;
   readonly peer: string;
   readonly name: string;
-  readonly value: number | boolean | string;
+  readonly value: WriteValue;
   readonly error: ActionError;
+  readonly phase: Extract<WriteOutcomePhase, 'not-applied' | 'unknown'>;
   readonly seq?: number | undefined;
 }
 
@@ -231,6 +237,7 @@ export interface VsilElementContracts {
       step?: string | number | undefined;
       min?: string | number | undefined;
       max?: string | number | undefined;
+      'commit-on'?: SliderCommitMode | undefined;
       quiet?: string | undefined;
     },
     VsilPartProps & {
@@ -239,6 +246,7 @@ export interface VsilElementContracts {
       step?: number | string | null | undefined;
       min?: number | string | null | undefined;
       max?: number | string | null | undefined;
+      commitOn?: SliderCommitMode | null | undefined;
       quiet?: string | null | undefined;
     },
     VsilWriteEventMap
@@ -325,12 +333,14 @@ export interface VsilElementContracts {
       'period-ms'?: string | number | undefined;
       value?: string | undefined;
       label?: string | undefined;
+      quiet?: string | undefined;
     },
     VsilPartProps & {
       variable?: string | null | undefined;
       periodMs?: number | string | null | undefined;
       value?: string | number | boolean | null | undefined;
       label?: string | null | undefined;
+      quiet?: string | null | undefined;
     },
     VsilWriteEventMap
   >;

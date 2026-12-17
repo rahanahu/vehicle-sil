@@ -3,6 +3,7 @@ import { onItsWay, simMsOf, standsAt } from './front-compose';
 import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
 import { isHolding, isRunActive, type SessionView } from './session-state';
 import type { ErrorSink } from './values';
+import { QUEUED_ON_SETTLED_SYMBOL } from './variable-binding-types';
 import {
   DEFAULT_TIMEOUT_MS,
   ENQUEUE_CLOCK,
@@ -935,26 +936,33 @@ export class WriteTracker {
         if (initialSettled === null) {
           this.trackers.add(tracker);
         }
+        const onSettled = (listener: (outcome: OperationView | WriteError) => void) => {
+          if (tracker.settled !== null) {
+            listener(tracker.settled);
+            return () => undefined;
+          }
+          tracker.doneListeners.add(listener);
+          return () => {
+            tracker.doneListeners.delete(listener);
+          };
+        };
         const queued: InternalQueuedOperation = {
           run_id: tracker.session,
           seq: tracker.seq,
           applied: (waitOptions?: WriteWaitOptions) => this.waitForApplied(tracker, waitOptions),
-          [ON_SETTLED]: (listener: (outcome: OperationView | WriteError) => void) => {
-            if (tracker.settled !== null) {
-              listener(tracker.settled);
-              return () => undefined;
-            }
-            tracker.doneListeners.add(listener);
-            return () => {
-              tracker.doneListeners.delete(listener);
-            };
-          },
+          [ON_SETTLED]: onSettled,
           [GET_SETTLED]: () => tracker.settled,
           [GET_LAST_OPERATION]: () => this.knownOperationFor(tracker),
           [ENQUEUE_CLOCK]: tracker.enqueueClock,
           [REQUESTED_AT_MS]: tracker.requestedAtMs,
           [DEFAULT_TIMEOUT_MS]: tracker.defaultTimeoutMs,
         };
+        Object.defineProperty(queued, QUEUED_ON_SETTLED_SYMBOL, {
+          value: onSettled,
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
         if (onQueuedSync) {
           try {
             onQueuedSync(opSeq, queued);
