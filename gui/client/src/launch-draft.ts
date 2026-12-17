@@ -229,6 +229,8 @@ function validateCheckGate(
   return null;
 }
 
+const LAUNCH_DRAFT_FRONT_SYMBOL = Symbol.for('vehicle-sil.launch-draft.front');
+
 /** Creates an independent `LaunchDraft` instance bound to `front` (never closes `front` on `dispose()`). */
 export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): LaunchDraft {
   const onError = options?.onError ?? rethrowLater;
@@ -1302,7 +1304,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
   const readonlySnap = snapshotWritable.readonly();
 
-  return {
+  const draft: LaunchDraft = {
     get: readonlySnap.get,
     subscribe: readonlySnap.subscribe,
 
@@ -1824,4 +1826,6 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       commit();
     },
   };
+  Object.defineProperty(draft, LAUNCH_DRAFT_FRONT_SYMBOL, { value: front });
+  return draft;
 }

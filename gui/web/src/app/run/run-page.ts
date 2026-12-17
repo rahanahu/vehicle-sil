@@ -1076,7 +1076,12 @@ export class RunPage {
       { equal: sameIntent },
     );
     effect(() => {
-      if (!this.running()) pageIntent.update(own());
+      if (this.running()) return;
+      const file = this.selected();
+      if (file !== null && pageIntent.getFile() !== file) {
+        pageIntent.setFile(file);
+      }
+      pageIntent.update(own());
     });
     effect(() => {
       if (!this.run.starting()) return;

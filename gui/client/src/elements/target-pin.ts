@@ -473,11 +473,13 @@ export function bindPinnedSpeedSelect(options: {
       return;
     }
     if (SELECT_PASSING_KEYS.has(ev.key)) return;
-    // Space / F4 / Alt+Arrow open Chromium's native `<select>` popup and their `keyup` is swallowed by the popup
-    // widget; track `popupOpen` instead of keeping them in `heldKeys` so closing the popup never leaves a stuck key.
+    // Space / F4 / Alt+Arrow / Enter (on a closed select) open Chromium's native `<select>` popup and their `keyup`
+    // is swallowed by the popup widget; track `popupOpen` instead of keeping them in `heldKeys` so closing the popup
+    // never leaves a stuck key.
     const isPopupOpenKey =
       ev.key === ' ' ||
       ev.key === 'F4' ||
+      ev.key === 'Enter' ||
       (ev.altKey && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp'));
     if (ev.repeat) {
       if (!isPopupOpenKey) heldKeys.add(ev.key);
@@ -487,9 +489,10 @@ export function bindPinnedSpeedSelect(options: {
       }
       return;
     }
-    // `Enter` confirms/closes an open popup without starting a new direct navigation gesture; keep the popup's pin
-    // intact until `change` / `keyup('Enter')` clears it.
-    if (ev.key === 'Enter') return;
+    // Synthetic tests may dispatch `keydown('Enter')` directly while `popupOpen` is true to commit an open popup;
+    // keep the popup's pin intact until `change` / `keyup('Enter')` clears it. In real browsers, native `<select>`
+    // popups swallow `keydown` while open, so any trusted `keydown('Enter')` opens a fresh popup and must pin.
+    if (ev.key === 'Enter' && popupOpen && !ev.isTrusted) return;
     // Native `<select>` popups swallow `keydown` while open. Receiving a fresh non-repeat `keydown` with no held
     // keys therefore proves any prior popup was already dismissed without `change`/`blur`/`Escape`/`Enter`
     // (e.g. same-option click, double-click close, `Space`+click, `F4` toggle, or `Alt+ArrowUp`).

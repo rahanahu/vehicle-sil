@@ -1408,4 +1408,74 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     expect(front.spies.setSpeed).toHaveBeenCalledTimes(11);
     expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
   });
+
+  it('pins speed select on Enter-to-open across run swap, instance swap, and reconnect while allowing fresh Enter choices', async () => {
+    const front = fakeFront();
+    const TARGET_A_INST2 = { instance: 'inst-2', run_id: TARGET_A.run_id };
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A.run_id,
+      target: TARGET_A,
+    });
+    front.cells.clock.patch({ speed: 1 });
+    const part = await mount('vsil-time-controls', front, { speeds: '0.5 1 5 max' });
+    const speedSel = part.querySelector('select')!;
+
+    // 1. Enter opens native popup on Run A -> switch to Run B -> ArrowDown + Enter sends 0 setSpeed calls.
+    speedSel.focus();
+    await userEvent.keyboard('{Enter}');
+    front.cells.status.patch({ run: 'running', run_id: TARGET_B.run_id, target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(0);
+    expect(speedSel.value).toBe('1');
+
+    // 2. Fresh Enter -> ArrowDown -> Enter on Run B sends 1 setSpeed call to Run B.
+    await userEvent.keyboard('{Enter}');
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+
+    // 3. Enter opens popup on Run A (inst-1) -> same run_id new instance (inst-2) -> ArrowDown + Enter sends 0 calls.
+    front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{Enter}');
+    front.cells.status.patch({
+      run: 'running',
+      run_id: TARGET_A_INST2.run_id,
+      target: TARGET_A_INST2,
+    });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+
+    // 4. Enter opens popup -> reconnect (link transition) -> ArrowDown + Enter sends 0 calls.
+    await userEvent.keyboard('{Enter}');
+    front.cells.status.patch({ link: 'connecting' });
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A_INST2.run_id,
+      target: TARGET_A_INST2,
+    });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+
+    // 5. Adjacent path: Enter -> Escape -> run swap -> Enter -> ArrowDown -> Enter succeeds on new run.
+    await userEvent.keyboard('{Enter}');
+    await userEvent.keyboard('{Escape}');
+    front.cells.status.patch({ run: 'running', run_id: TARGET_B.run_id, target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{Enter}');
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(2);
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
+  });
 });

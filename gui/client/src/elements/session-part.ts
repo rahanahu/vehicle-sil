@@ -20,7 +20,7 @@ import type {
   SubscribeOptions,
 } from '../index';
 import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts';
-import { Part, findSessionHost, h, setData } from './part';
+import { Part, draftFrontOf, findSessionHost, h, setData } from './part';
 import type { SessionHost, SessionInvalidationScope, VsilPartElement } from './part';
 
 interface FixedDraftEntry {
@@ -130,10 +130,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #injectedDraft: LaunchDraft | null = null;
   #ownedDraft: LaunchDraft | null = null;
   #ownedDraftFront: Front | null = null;
+  #draftGen = 0;
 
   #injectedSpeedPref: SpeedPreference | null = null;
   #ownedSpeedPref: SpeedPreference | null = null;
   #ownedSpeedPrefFront: Front | null = null;
+  #speedPrefGen = 0;
   #idleCheckUnbind: (() => void) | null = null;
 
   /** Persists across `.client` swaps and attribute updates once enabled by `<vsil-config-select>` or `file-mode="selector"`. */
@@ -168,9 +170,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   set draft(value: LaunchDraft | null) {
     const next = value ?? null;
     if (next === this.#injectedDraft) return;
+    const gen = ++this.#draftGen;
     this.#injectedDraft = next;
     this.#disposeOwnedDraft();
+    if (this.#draftGen !== gen) return;
     this.#syncIdleCheckBinding();
+    if (this.#draftGen !== gen) return;
     this.#invalidateBorrowers('draft');
   }
 
@@ -185,10 +190,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   set speedPreference(value: SpeedPreference | null) {
     const next = value ?? null;
     if (next === this.#injectedSpeedPref) return;
+    const gen = ++this.#speedPrefGen;
     this.#injectedSpeedPref = next;
     this.#disposeOwnedSpeedPref();
-    this.#preferredSpeedProxy.setSource(next);
+    if (this.#speedPrefGen !== gen) return;
     this.#syncIdleCheckBinding();
+    if (this.#speedPrefGen !== gen) return;
     this.#invalidateBorrowers('speed');
   }
 
@@ -544,6 +551,10 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       return this.#ownedSpeedPref;
     }
     this.#disposeOwnedSpeedPref();
+    if (this.#injectedSpeedPref !== null) {
+      this.#preferredSpeedProxy.setSource(this.#injectedSpeedPref);
+      return this.#injectedSpeedPref;
+    }
     const created = createSpeedPreference(front);
     this.#ownedSpeedPref = created;
     this.#ownedSpeedPrefFront = front;
@@ -599,7 +610,13 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (this.#injectedSpeedPref !== null) return;
     const ownedPref = this.#ownedSpeedPref;
     const activeDraft = this.#injectedDraft ?? this.#ownedDraft;
-    if (ownedPref && !ownedPref.get().disposed && activeDraft && !activeDraft.get().disposed) {
+    if (
+      ownedPref &&
+      !ownedPref.get().disposed &&
+      activeDraft &&
+      !activeDraft.get().disposed &&
+      (draftFrontOf(activeDraft) ?? this.#ownedSpeedPrefFront) === this.#ownedSpeedPrefFront
+    ) {
       this.#idleCheckUnbind = ownedPref.bindIdleCheck(activeDraft);
     }
   }
@@ -952,8 +969,9 @@ export class VsilConfigSelectElement extends Part {
     this.#pendingTargetRevision = 0;
     const pendingSuperseded =
       rawPending !== undefined &&
-      pendingDraft === draft &&
-      pendingRevision !== draft.get().revision;
+      (pendingDraft === draft
+        ? pendingRevision !== draft.get().revision
+        : pendingDraft === null && draft.get().selection.file.kind !== 'unset');
     const pending = pendingSuperseded ? undefined : rawPending;
     const isFirstBindForDraft = !this.#seededDrafts.has(draft);
     this.#seededDrafts.add(draft);

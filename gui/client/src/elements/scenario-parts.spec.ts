@@ -395,6 +395,7 @@ describe('<vsil-case-select>', () => {
         steps: 0,
       },
     });
+    pageIntent.setFile('override.yaml');
     pageIntent.update({ scenario: 'scenarios/a.yaml' });
     await mount('vsil-case-select', front, { file: 'override.yaml' });
     expect(front.spies.check).toHaveBeenCalledWith(

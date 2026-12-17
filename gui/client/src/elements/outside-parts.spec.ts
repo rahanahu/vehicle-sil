@@ -208,6 +208,7 @@ describe('<vsil-connect>', () => {
         ['ETH_EXT'],
       ),
     );
+    front.spies.scenarios.mockResolvedValue([{ name: 's.yaml', path: 's.yaml', title: null }]);
     pageIntent.update({ scenario: 's.yaml', connect: { CAN1: 'can0', CAN9: 'none' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
     const select = part.querySelector('select')!;
@@ -220,7 +221,7 @@ describe('<vsil-connect>', () => {
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(1);
     expect(front.spies.check).toHaveBeenCalledWith(
-      { scenario: 's.yaml', connect: { CAN1: 'can0', CAN9: 'none', ETH_EXT: 'eth0' } },
+      { scenario: 's.yaml', connect: { CAN1: 'can0', ETH_EXT: 'eth0' } },
       { file: 'simulation.yaml', signal: expect.any(AbortSignal) },
     );
     expect(lines(part, 'vsil-findings')).toEqual(['shared.', 'real time.', 'CAN1: a loop.']);
@@ -311,7 +312,7 @@ describe('<vsil-connect>', () => {
     await settleCheck();
     expect(signal(0).aborted).toBe(false);
     // The screen changed the intent: the check of the intent before is not wanted
-    pageIntent.update({ speed: 2 });
+    pageIntent.update({ time_policy: 'free' });
     expect(signal(0).aborted).toBe(true);
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(2);
@@ -327,7 +328,7 @@ describe('<vsil-connect>', () => {
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(3);
     expect(lines(part, 'vsil-findings')).toEqual([]);
-    pageIntent.update({ speed: undefined });
+    pageIntent.update({ time_policy: undefined });
   });
 
   it('drops the answer of a check that a newer choice has overtaken', async () => {
