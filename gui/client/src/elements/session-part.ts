@@ -219,7 +219,6 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (next === this.#injectedClient) return;
     const clientGen = ++this.#clientGen;
     if (next !== null) {
-      this.#closing = null;
       this.#frontGen++;
       this.#stopOwnedAutoConnect();
       this.#injectedClient = next;
@@ -235,7 +234,6 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         return;
       }
       if (!this.isConnected) {
-        this.#closing = null;
         this.#frontGen++;
         this.#stopOwnedAutoConnect();
         this.#injectedClient = null;
@@ -243,7 +241,6 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         created.close();
         return;
       }
-      this.#closing = null;
       this.#frontGen++;
       this.#stopOwnedAutoConnect();
       this.#injectedClient = null;
@@ -251,7 +248,6 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       this.#ownedStarted = true;
       this.#switchActiveFront(created);
     } else {
-      this.#closing = null;
       this.#frontGen++;
       this.#injectedClient = null;
       this.#switchActiveFront(null);
@@ -547,7 +543,6 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (this.#injectedClient !== null) return;
     if (!this.isConnected) {
       if (this.#ownedFront === null) return;
-      this.#closing = null;
       this.#frontGen++;
       this.#stopOwnedAutoConnect();
       const oldOwned = this.#ownedFront;
@@ -565,7 +560,6 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       nextOwned.close();
       return;
     }
-    this.#closing = null;
     this.#stopOwnedAutoConnect();
     const oldOwned = this.#ownedFront;
     this.#ownedFront = nextOwned;
@@ -806,6 +800,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
 
   #switchActiveFront(next: Front | null): void {
     if (next === this.#activeFront) return;
+    // Keep a pending disconnect retirement, but never expose its old values
+    // to a listener that changes the connection during disposal.
+    if (this.#closing) {
+      this.#closing.draft = null;
+      this.#closing.speed = null;
+    }
     const gen = this.#frontGen;
     this.#stopStatus();
     this.#activeFront = next;
