@@ -795,15 +795,22 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     const gen = this.#frontGen;
     this.#stopStatus();
     this.#activeFront = next;
-    this.#disposeOwnedDraft();
-    if (this.#frontGen !== gen) return;
-    // A draft disposal listener can already have created the new Front's preference.
-    if (next === null || this.#ownedSpeedPrefFront !== next) this.#disposeOwnedSpeedPref();
-    if (this.#frontGen !== gen) return;
-    this.#disposeAllFixedDrafts();
-    if (this.#frontGen !== gen) return;
-    // Synchronously invalidate all borrowing children before exposing the new Front or closing the old one.
+    // Detach the whole previous scope before disposal can synchronously move
+    // the host or create a replacement. No old callback owns the new scope.
+    const draft = this.#ownedDraft;
+    const speed = this.#ownedSpeedPref;
+    const fixed = [...this.#fixedDrafts.values()];
+    this.#ownedDraft = null;
+    this.#ownedDraftFront = null;
+    this.#ownedSpeedPref = null;
+    this.#ownedSpeedPrefFront = null;
+    this.#fixedDrafts.clear();
+    this.#unbindIdleCheck();
     this.#invalidateBorrowers();
+    this.#syncPreferredSpeedProxy();
+    draft?.dispose();
+    speed?.dispose();
+    for (const entry of fixed) entry.draft.dispose();
     if (this.#frontGen === gen && this.isConnected && next !== null && this.#activeFront === next) {
       this.#bindStatus(next);
     }

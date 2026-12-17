@@ -259,7 +259,11 @@ it('keeps the next client preference installed during previous draft disposal', 
   host.append(run);
   document.body.append(host);
   await settle();
+  const previous = host.speedPreference;
   old.subscribe((s) => {
+    if (s.disposed) void host.speedPreference;
+  });
+  previous.subscribe((s) => {
     if (s.disposed) {
       const next = host.speedPreference;
       next.setPreferred(2);
