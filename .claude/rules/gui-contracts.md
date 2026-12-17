@@ -1,5 +1,11 @@
 ---
 paths:
+  - "gui/client/src/elements/**/*.ts"
+  - "gui/client/src/front-range*.ts"
+  - "gui/client/src/momentary*.ts"
+  - "gui/web/src/app/**/*.ts"
+  - "gui/web/src/app/**/*.html"
+  - "gui/web/e2e/**/*.spec.ts"
   - "gui/client/src/front-actions.ts"
   - "gui/client/src/front-run.spec.ts"
   - "gui/client/src/front-time.spec.ts"
