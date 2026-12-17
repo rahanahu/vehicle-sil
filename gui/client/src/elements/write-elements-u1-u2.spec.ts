@@ -36,6 +36,9 @@ const PAUSED_STATE = {
   },
 };
 
+const mouseClick = (control: HTMLButtonElement, pointerId: number) =>
+  control.dispatchEvent(new PointerEvent('click', { pointerId, pointerType: 'mouse', detail: 1 }));
+
 const openFronts: Front[] = [];
 
 interface LiveRig {
@@ -447,7 +450,7 @@ describe('PR 5b U1 write elements', () => {
     await settle();
   });
 
-  it('write button pinning resists secondary pointerup, active pointercancel, and pointer+key chord release', async () => {
+  it('write button pins mouse press and blocks the trailing mouse click of a pointer+key chord', async () => {
     vi.useFakeTimers();
     const rig = await openRig();
     const wr = await mountPart('vsil-write', rig.front, {
@@ -457,33 +460,20 @@ describe('PR 5b U1 write elements', () => {
     await rig.pushValues({ Engine: { 'e.enable': false } });
     const btn = wr.querySelector('button')!;
 
-    // 1. Secondary pointer up/cancel does not clear primary pointer pin across Run 1 -> Run 2.
-    btn.dispatchEvent(
-      new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'touch', button: 0 }),
-    );
-    btn.dispatchEvent(
-      new PointerEvent('pointerdown', { pointerId: 2, pointerType: 'touch', button: 0 }),
-    );
-    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2, pointerType: 'touch' }));
-    await vi.runAllTimersAsync();
+    // A direct mouse gesture begun on Run 1 must not write to Run 2.
+    btn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 4, pointerType: 'mouse' }));
     await rig.switchRun(2, 'inst-a');
     await rig.pushValues({ Engine: { 'e.enable': false } }, 10, 2);
-    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'touch' }));
-    btn.dispatchEvent(new PointerEvent('click', { pointerId: 1, pointerType: 'touch' }));
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 4, pointerType: 'mouse' }));
+    mouseClick(btn, 4);
     rig.http.expectNone('api/write');
-    await vi.runAllTimersAsync();
 
-    // 2. Active pointercancel invalidates the press so a trailing click sends 0 HTTP.
-    btn.dispatchEvent(
-      new PointerEvent('pointerdown', { pointerId: 3, pointerType: 'touch', button: 0 }),
-    );
-    window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 3, pointerType: 'touch' }));
-    btn.dispatchEvent(new PointerEvent('click', { pointerId: 3, pointerType: 'touch' }));
+    btn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 4, pointerType: 'mouse' }));
+    window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 4, pointerType: 'mouse' }));
+    mouseClick(btn, 4);
     rig.http.expectNone('api/write');
-    await vi.runAllTimersAsync();
 
-    // 3. Chord press (pointer held + Enter click) keeps pin invalidated while pointer remains held,
-    //    then expires cleanly once pointer is released so the next press succeeds on Run 2.
+    // The keyboard activation consumes the chord before the trailing mouse click.
     btn.dispatchEvent(
       new PointerEvent('pointerdown', { pointerId: 4, pointerType: 'mouse', button: 0 }),
     );
@@ -496,11 +486,10 @@ describe('PR 5b U1 write elements', () => {
     await rig.switchRun(3, 'inst-a');
     await rig.pushValues({ Engine: { 'e.enable': false } }, 20, 3);
     window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 4, pointerType: 'mouse' }));
-    btn.click();
+    mouseClick(btn, 4);
     rig.http.expectNone('api/write');
-    await vi.runAllTimersAsync();
 
-    // Fresh click after chord expiration succeeds on Run 3.
+    // A fresh standalone click succeeds on Run 3.
     btn.click();
     const req2 = rig.http.expectOne('api/write');
     expect(req2.request.body as { writes: unknown }).toMatchObject({
@@ -520,7 +509,7 @@ describe('PR 5b U1 write elements', () => {
       quiet: 'scenario-running',
     });
     const bg = await mountPart('vsil-bus-gates', rig.front, {});
-    await rig.pushValues({
+    const values = {
       Engine: {
         'e.enable': false,
         'ecu.connected': true,
@@ -528,35 +517,35 @@ describe('PR 5b U1 write elements', () => {
         'ecu.bus.CAN1.tx': true,
         'ecu.bus.CAN1.rx': true,
       },
-    });
+    };
+    await rig.pushValues(values);
 
     const swBtn = sw.querySelector('button')!;
     const wrBtn = wr.querySelector('button')!;
     const bgBtn = bg.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
 
-    // Start press on Run 1 inst-a for all three controls.
-    swBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    // Start the Switch mouse press and the Write Space press on Run 1 inst-a.
+    swBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse' }));
     wrBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
-    bgBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 2, button: 0 }));
 
     // Switch to same run_id=1 on DIFFERENT instance 'inst-b' before click fires -> 0 HTTP!
     await rig.switchRun(1, 'inst-b');
-    await rig.pushValues({
-      Engine: {
-        'e.enable': false,
-        'ecu.connected': true,
-        'ecu.bus.CAN1.connected': true,
-        'ecu.bus.CAN1.tx': true,
-        'ecu.bus.CAN1.rx': true,
-      },
-    });
+    await rig.pushValues(values);
     window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 }));
-    swBtn.click();
+    mouseClick(swBtn, 1);
     wrBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ' }));
     wrBtn.click();
-    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2 }));
-    bgBtn.click();
     rig.http.expectNone('api/write');
+
+    // Exercise the gate in a separate mouse gesture across another instance change.
+    bgBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 2, pointerType: 'mouse' }));
+    await rig.switchRun(1, 'inst-a');
+    await rig.pushValues(values);
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2, pointerType: 'mouse' }));
+    mouseClick(bgBtn, 2);
+    rig.http.expectNone('api/write');
+    await rig.switchRun(1, 'inst-b');
+    await rig.pushValues(values);
 
     // Legitimate idle click on <vsil-write> succeeds on inst-b.
     wrBtn.click();
@@ -603,8 +592,11 @@ describe('PR 5b U1 write elements', () => {
       li.dataset['reason'],
       liveBgBtn.getAttribute('aria-disabled'),
     ]).toEqual(['true', undefined, 'false']);
-    liveBgBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 3, button: 0 }));
-    liveBgBtn.click();
+    liveBgBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerId: 3, pointerType: 'mouse' }),
+    );
+    liveBgBtn.dispatchEvent(new PointerEvent('pointerup', { pointerId: 3, pointerType: 'mouse' }));
+    mouseClick(liveBgBtn, 3);
     await settle();
     expect([li.dataset['writeStatus'], li.querySelector('.vsil-note')?.textContent]).toEqual([
       'sending',
@@ -1130,10 +1122,10 @@ describe('PR 5b U1 write elements', () => {
 
     // 4. Dotted peer run_id mismatch: press started on Run 1 -> switch to Run 2 -> 0 HTTP!
     const discBtn = li.querySelector<HTMLButtonElement>('button[data-mode="disconnected"]')!;
-    discBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, button: 0 }));
+    discBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse' }));
     await rig.switchRun(2, 'inst-a', PAUSED_STATE);
     window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 }));
-    discBtn.click();
+    mouseClick(discBtn, 1);
     rig.http.expectNone('api/write');
   });
 

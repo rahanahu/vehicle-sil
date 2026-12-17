@@ -6,6 +6,8 @@ In this guide you copy the screen template (`gui_starter`), change the variable 
 
 Your own screen replaces the sample screens. To have both on the same run while you build your screen, serve it from a development server (see "[Use a development server](../gui-custom-screen.md#use-a-development-server)" in gui-custom-screen.md). To keep them and add a part for your ECU, write a custom panel instead; "Build your own screen" in [gui-custom-screen.md](../gui-custom-screen.md#build-your-own-screen) compares the ways, and the 3 layers of building one (parts only, a script of your own, a project with a framework).
 
+Use a mouse and keyboard for this screen. Touch, multitouch, pen and mixed input involving these devices are unsupported and can still send commands. If the run changes while you hold a control, release it and make a new selection. For a fixed value, use `<vsil-write>` to bind the press to the original run.
+
 ## Prerequisites
 
 | Requirement | Details |

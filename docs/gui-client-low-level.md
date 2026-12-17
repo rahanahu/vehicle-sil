@@ -67,7 +67,7 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 
 | Kind | Name |
 | --- | --- |
-| Type | `ClientConnection` (`state`, `failures`, `lastClose`, `tryAgainReason`, `onBatch`, `onUnreadable`) |
+| Type | `ClientConnection` (`state`, `epoch`, `failures`, `lastClose`, `tryAgainReason`, `onBatch`, `onUnreadable`) |
 | Type | `ConnectionState`, `CloseInfo` |
 | Constant | `BATCH_MS` (`100`), `TRY_AGAIN_LATER` |
 
@@ -75,7 +75,7 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 
 | Kind | Name |
 | --- | --- |
-| Type | `ClientSession` (`session`, `currentTarget`, `currentInstance`, `ready`, `allowed`, `runtime`, `timelines`, `lastEventAt`, `notices`, `rejected`, `incompatible`, `onMessages`, `report`, `dismissNotice`) |
+| Type | `ClientSession` (`session`, `currentTarget`, `runSwitchSeq`, `currentInstance`, `ready`, `allowed`, `runtime`, `timelines`, `lastEventAt`, `notices`, `rejected`, `incompatible`, `onMessages`, `report`, `dismissNotice`) |
 | Type | `Notice`, `SessionView`, `ParticipantView`, `LauncherView`, `LogLine`, `LogSource`, `TimeView`, `CommandView`, `RunOutcome`, `LauncherAnswer` |
 | Function | `runOutcome`, `phaseIndex`, `isHolding`, `isLauncherAlive`, `isLauncherFinishing`, `isRunActive`, `isSessionRunning`, `isScenarioHandedOver`, `isScenarioRunning`, `launcherAnswer` |
 
@@ -84,6 +84,8 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 Ordered notifications (`session`, `event`, `allowed`, `runtime`, `variables`, `availability`, `operation`, `can_status`, `error`, `synced`) arrive over the single WebSocket stream ordered by `(instance, run_id, stream_seq)` (`can_frames` batches arrive out of band outside `stream_seq`). Control frames (`synced`, `operation`, `error`, and launcher `command` events) flush immediately on a microtask without waiting for `batchMs`. HTTP mutation endpoints (`api/run`, `api/stop-session`, `api/prepare`, `api/time`, `api/write`) return acknowledgements while state updates arrive on the WebSocket stream.
 
 `currentTarget()` returns the current `{ run_id, instance }` pair, or `null` when unknown. `currentInstance()` returns the last authenticated server instance even if no run exists, and retains it while disconnected. On reconnect to the same instance and run, the client sends `{ instance, run_id, after_stream_seq }` so the server resends only log events after that cursor; when the server instance changes, it starts fresh from the new `hello`.
+
+Compare generations within one client to check whether an input is still current. `session.runSwitchSeq()` changes when the run or server changes, even if a batch ends back at the original target or both servers have no run. `connection.epoch.get()` changes even on reconnect to the same run. Neither value identifies a request destination or carries over to another client.
 
 ### Run control
 
