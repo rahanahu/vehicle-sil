@@ -1,4 +1,5 @@
 // Comprehensive browser Vitest coverage for PR #809 LaunchDraft & SpeedPreference Web Component migration (D1–D7).
+import { userEvent } from 'vitest/browser';
 import { settle } from '../testing/elements-harness';
 import { createLaunchDraft, createSpeedPreference } from '../index';
 import type { ConfigList, ConnectEntry, RunTarget, ScenarioList } from '../index';
@@ -1776,5 +1777,238 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     await settle();
     draftX.dispose();
     draftY.dispose();
+  });
+
+  it('locks and reflects overridden option checkboxes under explicit .intent and recovers on clear or Free-Run', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
+    front.spies.scenarios.mockResolvedValue([
+      { name: 'brake.yaml', path: 'scenarios/brake.yaml', title: null },
+    ]);
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const scen = document.createElement('vsil-scenario-select');
+    const run = document.createElement('vsil-run-controls');
+    run.intent = { start_paused: false, record_can: true };
+    session.append(scen, run);
+    document.body.append(session);
+    await settle();
+
+    const pick = scen.querySelector('select')!;
+    const pausedBox = run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    const canBox = run.querySelector<HTMLInputElement>('input[data-option="record-can"]')!;
+    const freeRunBox = run.querySelector<HTMLInputElement>('input[data-option="free-run"]')!;
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+
+    // Scenario selected while .intent forces start_paused=false and record_can=true.
+    pick.value = 'scenarios/brake.yaml';
+    pick.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+
+    expect(pausedBox.checked).toBe(false);
+    expect(pausedBox.disabled).toBe(true);
+    expect(pausedBox.dataset['reason']).toBe('intent-override');
+    expect(canBox.checked).toBe(true);
+    expect(canBox.disabled).toBe(true);
+    expect(canBox.dataset['reason']).toBe('intent-override');
+    expect(freeRunBox.disabled).toBe(false);
+
+    // Synthetic change on locked checkbox must not mutate draft or show stale state.
+    pausedBox.checked = true;
+    pausedBox.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(pausedBox.checked).toBe(false);
+    expect(session.draft.get().selection.start_paused).toBe(false);
+
+    // Start sends the displayed effective values (scenario + record_can, no start_paused).
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    await userEvent.click(startBtn);
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/brake.yaml', record_can: true },
+      { file: 'sim-a.yaml' },
+    );
+
+    // Clearing .intent unlocks checkboxes and restores draft values; toggling start-paused ON now refuses start.
+    run.intent = null;
+    await settle();
+    expect(pausedBox.disabled).toBe(false);
+    expect(pausedBox.dataset['reason']).toBeUndefined();
+    expect(pausedBox.checked).toBe(false);
+    expect(canBox.disabled).toBe(false);
+    expect(canBox.checked).toBe(false);
+
+    await userEvent.click(pausedBox);
+    await settle();
+    expect(pausedBox.checked).toBe(true);
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('start-paused-with-scenario');
+    startBtn.click();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+
+    // Adjacent valid operation: toggling Free-Run ON strips scenario and allows Start with start_paused=true.
+    await userEvent.click(freeRunBox);
+    await settle();
+    expect(startBtn.getAttribute('aria-disabled')).toBe('false');
+    await userEvent.click(startBtn);
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { start_paused: true },
+      { file: 'sim-a.yaml' },
+    );
+  });
+
+  it('syncs server-default file shifts before .intent-override Start during early status notifications', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'online', run: 'none', file: 'a.yaml' });
+
+    let clickedOnB = false;
+    let clickedOnNull = false;
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const run = document.createElement('vsil-run-controls');
+    run.intent = { record_can: true };
+
+    // Register status observer BEFORE session mounts (earlier than LaunchDraft's subscription).
+    const stopEarly = front.status.subscribe((st) => {
+      if (st.file === 'b.yaml' && !clickedOnB) {
+        clickedOnB = true;
+        run.querySelector<HTMLButtonElement>('[data-action="start"]')?.click();
+      } else if (st.file === null && clickedOnB && !clickedOnNull) {
+        clickedOnNull = true;
+        run.querySelector<HTMLButtonElement>('[data-action="start"]')?.click();
+      }
+    });
+
+    try {
+      session.append(run);
+      document.body.append(session);
+      await settle();
+
+      session.draft.update({ variant: 'oldVariant', connect: { CAN1: 'vcan0' } });
+
+      // Shift A -> B: early subscriber clicks Start; A's variant/connect must NOT leak into B.
+      front.cells.status.patch({ file: 'b.yaml' });
+      await settle();
+      expect(clickedOnB).toBe(true);
+      expect(front.spies.start).toHaveBeenCalledTimes(1);
+      expect(front.spies.start).toHaveBeenLastCalledWith({ record_can: true }, { file: 'b.yaml' });
+
+      // Shift B -> null (unconfirmed): early subscriber clicks Start; 0 extra starts sent.
+      front.cells.status.patch({ file: null });
+      await settle();
+      expect(clickedOnNull).toBe(true);
+      expect(front.spies.start).toHaveBeenCalledTimes(1);
+    } finally {
+      stopEarly();
+    }
+  });
+
+  it('guards external SpeedPreference cross-client mismatch across idle, active, and same-run-id-different-instance, and recovers cleanly', async () => {
+    const frontX = fakeFront();
+    frontX.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: '1',
+      target: { instance: 'inst-X', run_id: '1' },
+      file: 'x.yaml',
+    });
+    frontX.cells.clock.patch({ speed: 1 });
+    frontX.cells.controls.patch({
+      speed: { ok: true, reason: null, caution: null, min: 0.1, max: 10, fastest: true },
+    });
+
+    const frontY = fakeFront();
+    frontY.cells.status.patch({ link: 'online', run: 'none', file: 'y.yaml' });
+
+    const prefX = createSpeedPreference(frontX, { initialPreferred: 5 });
+    const session = document.createElement('vsil-session');
+    session.client = frontX;
+    session.speedPreference = prefX;
+    const panel = document.createElement('vsil-time-controls');
+    session.append(panel);
+    document.body.append(session);
+    await settle();
+
+    // 1. X active -> swap session.client to idle Y while borrowed prefX stays attached.
+    session.client = frontY;
+    await settle();
+
+    const selectIdle = panel.querySelector('select')!;
+    expect(selectIdle.disabled).toBe(true);
+    expect(selectIdle.getAttribute('aria-disabled')).toBe('true');
+    expect(selectIdle.dataset['reason']).toBe('client-mismatch');
+    expect(selectIdle.value).toBe('1');
+    expect(session.draft.get().startRequest?.intent.speed).toBeUndefined();
+
+    // Neither keyboard nor synthetic change dispatches POST /api/time to X or Y or mutates/disposes prefX.
+    selectIdle.focus();
+    await userEvent.keyboard('{ArrowDown}');
+    selectIdle.value = '5';
+    selectIdle.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    expect(frontX.spies.setSpeed).not.toHaveBeenCalled();
+    expect(frontY.spies.setSpeed).not.toHaveBeenCalled();
+    expect(prefX.get().disposed).toBe(false);
+
+    // 2. X and Y both active with identical run_id ('1') but different instances ('inst-X' vs 'inst-Y').
+    frontY.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: '1',
+      target: { instance: 'inst-Y', run_id: '1' },
+    });
+    frontY.cells.clock.patch({ speed: 1 });
+    frontY.cells.controls.patch({
+      speed: { ok: true, reason: null, caution: null, min: 0.1, max: 10, fastest: true },
+    });
+    await settle();
+
+    expect(selectIdle.disabled).toBe(true);
+    expect(selectIdle.dataset['reason']).toBe('client-mismatch');
+    selectIdle.value = '5';
+    selectIdle.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    expect(frontX.spies.setSpeed).not.toHaveBeenCalled();
+    expect(frontY.spies.setSpeed).not.toHaveBeenCalled();
+
+    // 3. Clearing session.speedPreference recovers on Y cleanly; idle edit uses save-only setPreferred (0 POST /api/time).
+    frontY.cells.status.patch({ run: 'none', run_id: null, target: null });
+    session.speedPreference = null;
+    await settle();
+
+    const selectRecovered = panel.querySelector('select')!;
+    expect(selectRecovered.disabled).toBe(false);
+    expect(selectRecovered.dataset['reason']).toBeUndefined();
+    selectRecovered.focus();
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(session.speedPreference.get().preferred).toBe(5);
+    expect(frontX.spies.setSpeed).not.toHaveBeenCalled();
+    expect(frontY.spies.setSpeed).not.toHaveBeenCalled();
+    expect(prefX.get().disposed).toBe(false);
+
+    // 4. Active edit on Y after recovery targets Y with 1 call (0 calls to X).
+    frontY.cells.status.patch({
+      run: 'running',
+      run_id: '2',
+      target: { instance: 'inst-Y', run_id: '2' },
+    });
+    frontY.cells.clock.patch({ speed: 1 });
+    await settle();
+    selectRecovered.focus();
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(frontY.spies.setSpeed).toHaveBeenCalledTimes(1);
+    expect(frontY.spies.setSpeed).toHaveBeenLastCalledWith(5, {
+      target: { instance: 'inst-Y', run_id: '2' },
+    });
+    expect(frontX.spies.setSpeed).not.toHaveBeenCalled();
+
+    session.remove();
+    await settle();
+    prefX.dispose();
   });
 });

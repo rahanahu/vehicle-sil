@@ -1784,4 +1784,118 @@ describe('PR 5b U2 momentary', () => {
     freshPause.flush({ ok: true });
     await settle();
   });
+
+  it.each([
+    ['vsil-write', 'rebind'] as const,
+    ['vsil-write', 'move'] as const,
+    ['vsil-switch', 'rebind'] as const,
+    ['vsil-switch', 'move'] as const,
+  ])(
+    'drops forwarded <label> click across Run 1 -> Run 2 when %s rebuilds mid-press (%s), then allows fresh click',
+    async (tag, mutation) => {
+      vi.useFakeTimers();
+      const rig = await openRig();
+
+      const label = document.createElement('label');
+      label.append('Enable ');
+      const part = document.createElement(tag);
+      part.setAttribute('variable', 'Engine.e.enable');
+      if (tag === 'vsil-write') part.setAttribute('value', 'true');
+      part.client = rig.front;
+      label.append(part);
+      document.body.append(label);
+      await settle();
+      await rig.pushValues({ Engine: { 'e.enable': false } });
+
+      const firstBtn = part.querySelector<HTMLButtonElement>('button')!;
+      expect(label.control).toBe(firstBtn);
+
+      const box = label.getBoundingClientRect();
+      const pt = { x: box.left + 5, y: box.top + box.height / 2 };
+      await userEvent.pointer([{ coords: pt, keys: '[MouseLeft>]' }]);
+
+      if (mutation === 'rebind') {
+        part.setAttribute(tag === 'vsil-write' ? 'label' : 'on', 'Enabled');
+      } else {
+        label.append(part);
+      }
+
+      await rig.switchRun(2, 'inst-a');
+      await rig.pushValues({ Engine: { 'e.enable': false } }, 20, 2);
+
+      const nextBtn = part.querySelector<HTMLButtonElement>('button')!;
+      expect(nextBtn).not.toBe(firstBtn);
+      expect(label.control).toBe(nextBtn);
+
+      await userEvent.pointer([{ coords: pt, keys: '[/MouseLeft]' }]);
+      await settle();
+      rig.http.expectNone('api/write');
+
+      // Next valid operation: fresh click on recreated button writes once to Run 2.
+      await userEvent.click(nextBtn);
+      const freshWrite = rig.http.expectOne('api/write');
+      expect(freshWrite.request.body).toMatchObject({
+        run_id: '2',
+        instance: 'inst-a',
+        writes: { Engine: { 'e.enable': true } },
+      });
+      freshWrite.flush({ run_id: '2', operation: 1 });
+      await settle();
+    },
+  );
+
+  it.each([
+    ['vsil-write', 'open-shadow-icon'] as const,
+    ['vsil-write', 'contenteditable'] as const,
+    ['vsil-switch', 'open-shadow-icon'] as const,
+    ['vsil-switch', 'contenteditable'] as const,
+  ])(
+    'pins <label> press starting inside %s (%s) across Run 1 -> Run 2, then allows fresh click',
+    async (tag, descendant) => {
+      vi.useFakeTimers();
+      const rig = await openRig();
+
+      const label = document.createElement('label');
+      const inner = document.createElement('span');
+      if (descendant === 'open-shadow-icon') {
+        inner.attachShadow({ mode: 'open' }).innerHTML = '<span>Icon</span>';
+      } else {
+        inner.contentEditable = 'true';
+        inner.textContent = 'Editable';
+      }
+      label.append(inner, ' ');
+
+      const part = document.createElement(tag);
+      part.setAttribute('variable', 'Engine.e.enable');
+      if (tag === 'vsil-write') part.setAttribute('value', 'true');
+      part.client = rig.front;
+      label.append(part);
+      document.body.append(label);
+      await settle();
+      await rig.pushValues({ Engine: { 'e.enable': false } });
+
+      const btn = part.querySelector<HTMLButtonElement>('button')!;
+      expect(label.control).toBe(btn);
+
+      const box = inner.getBoundingClientRect();
+      const pt = { x: box.left + 5, y: box.top + box.height / 2 };
+      await userEvent.pointer([{ coords: pt, keys: '[MouseLeft>]' }]);
+      await rig.switchRun(2, 'inst-a');
+      await rig.pushValues({ Engine: { 'e.enable': false } }, 20, 2);
+      await userEvent.pointer([{ coords: pt, keys: '[/MouseLeft]' }]);
+      await settle();
+      rig.http.expectNone('api/write');
+
+      // Next valid operation: fresh click dispatches once to Run 2.
+      await userEvent.click(btn);
+      const freshWrite = rig.http.expectOne('api/write');
+      expect(freshWrite.request.body).toMatchObject({
+        run_id: '2',
+        instance: 'inst-a',
+        writes: { Engine: { 'e.enable': true } },
+      });
+      freshWrite.flush({ run_id: '2', operation: 1 });
+      await settle();
+    },
+  );
 });
