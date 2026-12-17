@@ -423,6 +423,5 @@ export function createSpeedPreference(
       viewWritable.set(computeView());
     },
   };
-  bindLaunchOwner(pref, front);
-  return pref;
+  return bindLaunchOwner(pref, front);
 }

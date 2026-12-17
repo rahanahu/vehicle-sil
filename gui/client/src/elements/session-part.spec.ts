@@ -1301,13 +1301,21 @@ describe('<vsil-config-select>', () => {
     expect(session.draft.get().file).toBe('b.yaml');
 
     // Selecting on cfg1 updates cfg2 with zero writeback oscillation.
-    const setFileSpy = vi.spyOn(session.draft, 'setFile');
+    const selections: string[] = [];
+    const stop = session.draft.subscribe(
+      ({ file }) => {
+        if (file !== null && selections.at(-1) !== file) selections.push(file);
+      },
+      { immediate: false },
+    );
+    const revision = session.draft.get().revision;
     const sel1 = cfg1.querySelector('select')!;
     sel1.value = 'a.yaml';
     sel1.dispatchEvent(new Event('change', { bubbles: true }));
-    expect(setFileSpy).toHaveBeenCalledTimes(1);
+    expect(selections).toEqual(['a.yaml']);
+    expect(session.draft.get().revision).toBe(revision + 1);
     expect(cfg2.querySelector('select')!.value).toBe('a.yaml');
-    setFileSpy.mockRestore();
+    stop();
 
     // Detached value update then reconnect to the same session applies 'c.yaml'.
     cfg1.remove();

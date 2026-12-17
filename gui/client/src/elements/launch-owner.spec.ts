@@ -83,3 +83,120 @@ for (const parent of [false, true]) {
     });
   }
 }
+
+it('pins a valid copy and ignores clicks re-entering from old draft disposal', async () => {
+  const a = fakeFront(),
+    b = fakeFront();
+  const host = document.createElement('vsil-session');
+  host.client = a;
+  const old = host.draft;
+  const speed = host.speedPreference;
+  host.draft = { ...old };
+  host.speedPreference = { ...speed };
+  expect(host.draft).toBe(old);
+  expect(host.speedPreference).toBe(speed);
+  const own = createLaunchDraft(a, { mode: 'fixed', file: 'a.yaml' });
+  const pref = createSpeedPreference(a);
+  const other = createLaunchDraft(b, { mode: 'fixed', file: 'b.yaml' });
+  const next = createSpeedPreference(b);
+  const run = document.createElement('vsil-run-controls');
+  const time = document.createElement('vsil-time-controls');
+  const copy = { ...own },
+    speedCopy = { ...pref };
+  run.draft = copy;
+  time.speedPreference = speedCopy;
+  host.append(run, time);
+  document.body.append(host);
+  await settle();
+  const start = run.querySelector<HTMLButtonElement>('[data-action=start]')!;
+  const select = time.querySelector('select')!;
+  const choose = (value: string) => {
+    select.value = value;
+    select.dispatchEvent(new Event('change'));
+  };
+  Object.assign(copy, other);
+  Object.assign(speedCopy, next);
+  choose('5');
+  start.click();
+  await settle();
+  expect(a.spies.start.mock.calls).toEqual([[{}, { file: 'a.yaml' }]]);
+  expect(pref.get().preferred).toBe(5);
+  let reentered = false;
+  old.subscribe((s) => {
+    if (s.disposed) {
+      reentered = true;
+      start.click();
+      choose('1');
+    }
+  });
+  host.client = b;
+  await settle();
+  expect(reentered).toBe(true);
+  expect(pref.get().preferred).toBe(5);
+  expect(next.get().preferred).toBeNull();
+  expect(a.spies.start).toHaveBeenCalledTimes(1);
+  expect(b.spies.start).not.toHaveBeenCalled();
+  run.draft = other;
+  await settle();
+  run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+  await settle();
+  expect(b.spies.start.mock.calls).toEqual([[{}, { file: 'b.yaml' }]]);
+  host.remove();
+  for (const handle of [own, pref, other, next]) handle.dispose();
+});
+
+it('invalidates a fixed borrower before disposing the parent draft', async () => {
+  const a = fakeFront(),
+    b = fakeFront();
+  const host = document.createElement('vsil-session');
+  host.client = a;
+  const run = document.createElement('vsil-run-controls');
+  run.file = 'fixed.yaml';
+  host.append(run);
+  document.body.append(host);
+  const old = host.draft;
+  const other = createLaunchDraft(b);
+  await settle();
+  const start = run.querySelector<HTMLButtonElement>('[data-action=start]')!;
+  old.subscribe((s) => {
+    if (s.disposed) start.click();
+  });
+  host.draft = { ...other };
+  await settle();
+  expect(a.spies.start).not.toHaveBeenCalled();
+  expect(b.spies.start).not.toHaveBeenCalled();
+  host.draft = null;
+  await settle();
+  run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+  await settle();
+  expect(a.spies.start.mock.calls).toEqual([[{}, { file: 'fixed.yaml' }]]);
+  host.remove();
+  other.dispose();
+});
+
+it('never edits the previous draft when selector promotion re-enters value assignment', async () => {
+  const front = fakeFront();
+  const cfg = document.createElement('vsil-config-select');
+  const old = createLaunchDraft(front);
+  const next = createLaunchDraft(front, { mode: 'server-default' });
+  cfg.client = front;
+  cfg.draft = old;
+  document.body.append(cfg);
+  await settle();
+  const previous = old.get().revision;
+  let changed = false;
+  next.subscribe((s) => {
+    if (s.mode === 'selector' && !changed) {
+      changed = true;
+      cfg.value = 'simulation.yaml';
+    }
+  });
+  cfg.draft = { ...next };
+  await settle();
+  expect(changed).toBe(true);
+  expect(old.get().revision).toBe(previous);
+  expect(next.get().file).toBe('simulation.yaml');
+  cfg.remove();
+  old.dispose();
+  next.dispose();
+});

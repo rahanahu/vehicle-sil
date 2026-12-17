@@ -13,10 +13,28 @@ export function syncDraftServerDefault(draft: LaunchDraft): void {
   if (typeof sync === 'function') (sync as () => void)();
 }
 
-const owner = Symbol.for('vehicle-sil.launch-owner');
-export function launchOwner(handle: object): Front | null {
-  const check: unknown = Reflect.get(handle, owner);
-  return typeof check === 'function' ? (check as (h: object) => Front | null)(handle) : null;
+type LaunchHandle = LaunchDraft | SpeedPreference;
+function binding<T extends LaunchHandle>(value: T) {
+  const read: unknown = Reflect.get(value, Symbol.for('vehicle-sil.launch-owner'));
+  return typeof read === 'function' ? (read as () => { handle: T; front: Front })() : null;
+}
+
+// Preserve unverified inputs for the normal client-mismatch UI. Never treat a
+// missing binding as null injection (which would select a different draft).
+export function canonicalHandle<T extends LaunchHandle>(value: T | null): T | null {
+  if (value == null) return null;
+  const original = binding(value)?.handle;
+  if (!original || original === value) return value;
+  return Object.keys(original).every(
+    (key) => Reflect.get(value, key) === Reflect.get(original, key),
+  )
+    ? original
+    : value;
+}
+
+export function launchOwner(handle: LaunchHandle): Front | null {
+  const bound = binding(handle);
+  return bound?.handle === handle ? bound.front : null;
 }
 
 let ids = 0;
@@ -29,6 +47,9 @@ export interface SessionHost extends HTMLElement {
   readonly front: Front;
   readonly draft: LaunchDraft;
   readonly speedPreference: SpeedPreference;
+  _peekFront(): Front | null;
+  _peekDraft(): LaunchDraft | null;
+  _peekSpeedPreference(): SpeedPreference | null;
   _enableSelectorMode(): void;
   _borrowFixedDraft(file: string): {
     readonly draft: LaunchDraft;
@@ -186,8 +207,8 @@ export abstract class VsilPartElement extends HTMLElement {
   #stops: (() => void)[] = [];
   #client: Front | null = null;
   #session: SessionHost | null = null;
-  #borrowedSessionDraft = false;
-  #borrowedSessionSpeed = false;
+  #borrowedSessionDraft: LaunchDraft | null = null;
+  #borrowedSessionSpeed: SpeedPreference | null = null;
   #bindings = 0;
   #boundGen: number | null = null;
   #bindScheduled = false;
@@ -275,8 +296,8 @@ export abstract class VsilPartElement extends HTMLElement {
     const explicitFile = options?.explicitFile || null;
     const session = this.#session;
     if (session !== null) {
-      this.#borrowedSessionDraft = true;
       const parentDraft = session.draft;
+      this.#borrowedSessionDraft = parentDraft;
       const parentOwner = launchOwner(parentDraft);
       const parentMismatch = parentOwner !== client;
       if (parentMismatch) return { draft: parentDraft, frontMismatch: true };
@@ -331,8 +352,8 @@ export abstract class VsilPartElement extends HTMLElement {
       return { speedPreference: explicitPref, frontMismatch: owner !== client };
     }
     if (this.#session !== null) {
-      this.#borrowedSessionSpeed = true;
       const parentPref = this.#session.speedPreference;
+      this.#borrowedSessionSpeed = parentPref;
       const parentOwner = launchOwner(parentPref);
       return {
         speedPreference: parentPref,
@@ -446,8 +467,8 @@ export abstract class VsilPartElement extends HTMLElement {
     this.#boundGen = null;
     this.#sentence = null;
     this.#session = null;
-    this.#borrowedSessionDraft = false;
-    this.#borrowedSessionSpeed = false;
+    this.#borrowedSessionDraft = null;
+    this.#borrowedSessionSpeed = null;
     setData(this, 'error', null);
     if (failed.delete(this)) reconcile();
     for (const stop of this.#stops.splice(0)) stop();
@@ -459,10 +480,20 @@ export abstract class VsilPartElement extends HTMLElement {
     this.#clear();
     const binding = ++this.#bindings;
     this.#boundGen = binding;
-    const alive = () => binding === this.#bindings && !this.#bindScheduled && this.isConnected;
+    let client = this.#client;
+    const alive = () =>
+      binding === this.#bindings &&
+      !this.#bindScheduled &&
+      this.isConnected &&
+      // Disposal can notify synchronously, before invalidation reaches this borrower.
+      (this.#session === null ||
+        (this.#session._peekFront() === client &&
+          (!this.#borrowedSessionDraft ||
+            this.#session._peekDraft() === this.#borrowedSessionDraft) &&
+          (!this.#borrowedSessionSpeed ||
+            this.#session._peekSpeedPreference() === this.#borrowedSessionSpeed)));
     let shared = false;
     try {
-      let client = this.#client;
       if (!client) {
         const session = findSessionHost(this);
         if (session) {

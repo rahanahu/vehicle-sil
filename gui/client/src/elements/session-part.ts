@@ -20,7 +20,7 @@ import type {
   SubscribeOptions,
 } from '../index';
 import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts';
-import { Part, launchOwner, findSessionHost, h, setData } from './part';
+import { Part, canonicalHandle, launchOwner, findSessionHost, h, setData } from './part';
 import type { SessionHost, SessionInvalidationScope, VsilPartElement } from './part';
 
 interface FixedDraftEntry {
@@ -171,8 +171,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     return this.#ensureOwnedDraft(this.front);
   }
   set draft(value: LaunchDraft | null) {
-    const next = value ?? null;
-    if (next === this.#injectedDraft) return;
+    const next = canonicalHandle(value);
+    if (next === this.#injectedDraft || (next !== null && next === this.#ownedDraft)) return;
     const gen = ++this.#draftGen;
     this.#injectedDraft = next;
     this.#disposeOwnedDraft();
@@ -191,8 +191,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     return this.#ensureOwnedSpeedPref(this.front);
   }
   set speedPreference(value: SpeedPreference | null) {
-    const next = value ?? null;
-    if (next === this.#injectedSpeedPref) return;
+    const next = canonicalHandle(value);
+    if (next === this.#injectedSpeedPref || (next !== null && next === this.#ownedSpeedPref))
+      return;
     const gen = ++this.#speedPrefGen;
     this.#injectedSpeedPref = next;
     this.#disposeOwnedSpeedPref();
@@ -358,6 +359,11 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (this.#injectedDraft !== null) return this.#injectedDraft;
     if (this.#ownedDraft !== null && !this.#ownedDraft.get().disposed) return this.#ownedDraft;
     return null;
+  }
+
+  /** @internal Inspect the binding without creating a replacement during disposal. */
+  _peekSpeedPreference(): SpeedPreference | null {
+    return this.#injectedSpeedPref ?? this.#ownedSpeedPref;
   }
 
   /** @internal Returns the currently bound `Front` without lazily creating an owned `Front`. */
@@ -824,9 +830,7 @@ export class VsilConfigSelectElement extends Part {
   #peekTargetDraft(): LaunchDraft | null {
     if (this.#draft !== null) return this.#draft;
     if (this.client !== null) return null;
-    const host = findSessionHost(this) as
-      (SessionHost & { _peekDraft?: () => LaunchDraft | null }) | null;
-    return host?._peekDraft?.() ?? null;
+    return findSessionHost(this)?._peekDraft() ?? null;
   }
 
   #recordPendingValue(next: string | null): void {
@@ -846,13 +850,10 @@ export class VsilConfigSelectElement extends Part {
     return this.#draft;
   }
   set draft(value: LaunchDraft | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#draft) return;
     this.#draft = next;
-    if (this.isConnected) {
-      this.#notifySelectorModeSync();
-      this.requestRebind();
-    }
+    this.requestRebind();
   }
 
   get value(): string {
@@ -882,11 +883,8 @@ export class VsilConfigSelectElement extends Part {
 
   #notifySelectorModeSync(): void {
     if (this.#draft !== null) {
-      const host =
-        this.client === null
-          ? (findSessionHost(this) as (SessionHost & { _peekFront?: () => Front | null }) | null)
-          : null;
-      const targetFront = this.client ?? host?._peekFront?.() ?? null;
+      const host = this.client === null ? findSessionHost(this) : null;
+      const targetFront = this.client ?? host?._peekFront() ?? null;
       const draftOwner = launchOwner(this.#draft);
       if (targetFront === null || draftOwner !== targetFront) {
         return;

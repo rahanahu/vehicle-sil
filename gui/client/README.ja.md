@@ -561,7 +561,7 @@ if (controls) {
 
 ### 部品が約束すること
 
-`draft` / `speedPreference` には、使用中の `Front` で生成した実体を渡します。スプレッドによる未変更の浅いコピーも所属を保持します。所属が異なる場合や確認できない場合は `client-mismatch` で拒否します。正しい実体を再代入すると操作を再開できます。注入した実体は呼び出し側で破棄します。
+`draft` / `speedPreference` には、使用中の `Front` で生成した実体を渡します。未変更の浅いコピーは代入時に元の実体へ解決します。実体のメソッドは固定され、状態はメソッド経由で編集します。所属が異なる場合や確認できない場合は `client-mismatch` で拒否します。正しい実体を再代入すると操作を再開できます。注入した実体は呼び出し側で破棄します。
 
 - **ページ共有の接続**: 既定では各部品が引数なしの `connect()` を呼び、自分のスクリプトと 1 本の WebSocket を共有します。別の `Front` を使わせたいときは `element.client = front` を設定します。`/vsil/` のファイルとローカルコピーを混ぜないでください（ライブラリが二重になると接続が 2 本になります）。
 - **要素単位のポーリング周期（`period-ms` / `periodMs`）と `file` 指定**: 変数部品 7 種（`<vsil-value>`、`<vsil-meter>`、`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`）、`<vsil-momentary>`、および `<vsil-bus-gates>` は `period-ms` / `periodMs`（`20..60_000` ms）を受け取り、マウント中だけポーリング周期を短縮できます。`<vsil-bus-gates>` は表示対象を絞り込む任意の `peer` / `network` 属性・プロパティも受け付けます。`<vsil-run-controls>`、`<vsil-scenario-select>`、`<vsil-variant-select>`、`<vsil-case-select>`、`<vsil-connect>` は属性・プロパティの `file` で起動時・現在ファイル以外の構成ファイルを指定できます。`<vsil-slider>` と `<vsil-number>` は `step`・`min`・`max` の属性とプロパティで変数のメタデータを上書きできます（`<vsil-number>` は内部に `<input type="text" inputmode="decimal" autocomplete="off">` を描画します）。`<vsil-switch>` は boolean 値が確定している間ホスト要素に `data-on="true"` または `data-on="false"` を設定します（`null` の間は除去されます）。

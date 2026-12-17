@@ -1837,10 +1837,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       commit();
     },
   };
-  bindLaunchOwner(draft, front);
   Object.defineProperty(draft, LAUNCH_DRAFT_SYNC_SYMBOL, {
     value: ensureServerDefaultSynced,
-    enumerable: true,
   });
-  return draft;
+  return bindLaunchOwner(draft, front);
 }

@@ -21,7 +21,7 @@ import type {
   SpeedPreference,
 } from '../index';
 import { copyIntent, intentPatchToLaunchDraftPatch } from './page-intent';
-import { Part, h, isQuietReason, setData, syncDraftServerDefault } from './part';
+import { Part, canonicalHandle, h, isQuietReason, setData, syncDraftServerDefault } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
   bindPinnedRunButton,
@@ -206,7 +206,7 @@ export class VsilRunControlsElement extends Part {
     return this.#draft;
   }
   set draft(value: LaunchDraft | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#draft) return;
     this.#draft = next;
     this.requestRebind();
@@ -705,7 +705,7 @@ export class VsilTimeControlsElement extends Part {
     return this.#speedPreference;
   }
   set speedPreference(value: SpeedPreference | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#speedPreference) return;
     this.#speedPreference = next;
     this.requestRebind();
