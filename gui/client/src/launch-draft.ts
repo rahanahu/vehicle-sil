@@ -1,6 +1,7 @@
 // Stateful, DOM-independent launch draft coordinator (`createLaunchDraft`).
 // Owns config/scenario list loading, revision-guarded async checks, running-edit deferred checks,
 // and pre-send vs post-send abort-safe start / disconnectMonitorAndStart orchestration.
+import { bindLaunchOwner } from './launch-owner';
 import { actionError } from './front-actions';
 import {
   ActionError,
@@ -229,7 +230,6 @@ function validateCheckGate(
   return null;
 }
 
-const LAUNCH_DRAFT_FRONT_SYMBOL = Symbol.for('vehicle-sil.launch-draft.front');
 const LAUNCH_DRAFT_SYNC_SYMBOL = Symbol.for('vehicle-sil.launch-draft.sync');
 
 /** Creates an independent `LaunchDraft` instance bound to `front` (never closes `front` on `dispose()`). */
@@ -1837,7 +1837,10 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       commit();
     },
   };
-  Object.defineProperty(draft, LAUNCH_DRAFT_FRONT_SYMBOL, { value: front });
-  Object.defineProperty(draft, LAUNCH_DRAFT_SYNC_SYMBOL, { value: ensureServerDefaultSynced });
+  bindLaunchOwner(draft, front);
+  Object.defineProperty(draft, LAUNCH_DRAFT_SYNC_SYMBOL, {
+    value: ensureServerDefaultSynced,
+    enumerable: true,
+  });
   return draft;
 }

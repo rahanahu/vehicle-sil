@@ -5,15 +5,7 @@ import type { Front, FrontControls, LaunchDraft, OperationName, SpeedPreference 
 import { borrowPageBridge, borrowPageSpeedPreference, isDraftCapableFront } from './page-intent';
 import { onReasonTextChange, reasonText } from './reasons';
 
-const LAUNCH_DRAFT_FRONT_SYMBOL = Symbol.for('vehicle-sil.launch-draft.front');
 const LAUNCH_DRAFT_SYNC_SYMBOL = Symbol.for('vehicle-sil.launch-draft.sync');
-const SPEED_PREFERENCE_FRONT_SYMBOL = Symbol.for('vehicle-sil.speed-preference.front');
-
-/** @internal Returns the owning `Front` attached by `createLaunchDraft()`, or `null` for custom stubs. */
-export function draftFrontOf(draft: LaunchDraft): Front | null {
-  const owner: unknown = Reflect.get(draft as object, LAUNCH_DRAFT_FRONT_SYMBOL);
-  return owner !== null && typeof owner === 'object' ? (owner as Front) : null;
-}
 
 /** @internal Synchronizes any pending `server-default` effective-file shift on `draft` before reading its snapshot. */
 export function syncDraftServerDefault(draft: LaunchDraft): void {
@@ -21,10 +13,10 @@ export function syncDraftServerDefault(draft: LaunchDraft): void {
   if (typeof sync === 'function') (sync as () => void)();
 }
 
-/** @internal Returns the owning `Front` attached by `createSpeedPreference()`, or `null` for custom stubs. */
-export function speedPreferenceFrontOf(pref: SpeedPreference): Front | null {
-  const owner: unknown = Reflect.get(pref as object, SPEED_PREFERENCE_FRONT_SYMBOL);
-  return owner !== null && typeof owner === 'object' ? (owner as Front) : null;
+const owner = Symbol.for('vehicle-sil.launch-owner');
+export function launchOwner(handle: object): Front | null {
+  const check: unknown = Reflect.get(handle, owner);
+  return typeof check === 'function' ? (check as (h: object) => Front | null)(handle) : null;
 }
 
 let ids = 0;
@@ -272,8 +264,8 @@ export abstract class VsilPartElement extends HTMLElement {
     },
   ): ResolvedDraft | null {
     if (explicitDraft !== null) {
-      const owner = draftFrontOf(explicitDraft);
-      const frontMismatch = owner !== null && owner !== client;
+      const owner = launchOwner(explicitDraft);
+      const frontMismatch = owner !== client;
       if (!frontMismatch && options?.selectorMode) {
         explicitDraft.enableSelectorMode({ initialFilePolicy: 'default' });
       }
@@ -285,11 +277,12 @@ export abstract class VsilPartElement extends HTMLElement {
     if (session !== null) {
       this.#borrowedSessionDraft = true;
       const parentDraft = session.draft;
-      const parentOwner = draftFrontOf(parentDraft);
-      const parentMismatch = parentOwner !== null && parentOwner !== client;
+      const parentOwner = launchOwner(parentDraft);
+      const parentMismatch = parentOwner !== client;
+      if (parentMismatch) return { draft: parentDraft, frontMismatch: true };
       if (explicitFile !== null) {
         const snap = parentDraft.get();
-        if (snap.mode === 'fixed' && snap.file === explicitFile && !parentMismatch) {
+        if (snap.mode === 'fixed' && snap.file === explicitFile) {
           return { draft: parentDraft, frontMismatch: false };
         }
         const borrowed = session._borrowFixedDraft(explicitFile);
@@ -299,7 +292,7 @@ export abstract class VsilPartElement extends HTMLElement {
       if (options?.selectorMode) {
         session._enableSelectorMode();
       }
-      return { draft: parentDraft, frontMismatch: parentMismatch };
+      return { draft: parentDraft, frontMismatch: false };
     }
 
     if (!isDraftCapableFront(client)) return null;
@@ -334,16 +327,16 @@ export abstract class VsilPartElement extends HTMLElement {
     explicitPref: SpeedPreference | null,
   ): ResolvedSpeedPreference {
     if (explicitPref !== null) {
-      const owner = speedPreferenceFrontOf(explicitPref);
-      return { speedPreference: explicitPref, frontMismatch: owner !== null && owner !== client };
+      const owner = launchOwner(explicitPref);
+      return { speedPreference: explicitPref, frontMismatch: owner !== client };
     }
     if (this.#session !== null) {
       this.#borrowedSessionSpeed = true;
       const parentPref = this.#session.speedPreference;
-      const parentOwner = speedPreferenceFrontOf(parentPref);
+      const parentOwner = launchOwner(parentPref);
       return {
         speedPreference: parentPref,
-        frontMismatch: parentOwner !== null && parentOwner !== client,
+        frontMismatch: parentOwner !== client,
       };
     }
     const bridged = borrowPageSpeedPreference(client);

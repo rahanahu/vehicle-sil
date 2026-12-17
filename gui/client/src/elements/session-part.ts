@@ -20,7 +20,7 @@ import type {
   SubscribeOptions,
 } from '../index';
 import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts';
-import { Part, draftFrontOf, findSessionHost, h, setData, speedPreferenceFrontOf } from './part';
+import { Part, launchOwner, findSessionHost, h, setData } from './part';
 import type { SessionHost, SessionInvalidationScope, VsilPartElement } from './part';
 
 interface FixedDraftEntry {
@@ -370,8 +370,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#selectorModeEnabled = true;
     if (this.#injectedDraft !== null) {
       const currentFront = this._peekFront();
-      const draftOwner = draftFrontOf(this.#injectedDraft);
-      if (currentFront !== null && draftOwner !== null && draftOwner !== currentFront) {
+      const draftOwner = launchOwner(this.#injectedDraft);
+      if (currentFront === null || draftOwner !== currentFront) {
         return;
       }
       this.#injectedDraft.enableSelectorMode({ initialFilePolicy: 'default' });
@@ -554,8 +554,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #syncPreferredSpeedProxy(front: Front | null = this._peekFront()): void {
     const injected = this.#injectedSpeedPref;
     if (injected !== null) {
-      const owner = speedPreferenceFrontOf(injected);
-      const compatible = owner === null || front === null || owner === front;
+      const owner = launchOwner(injected);
+      const compatible = front !== null && owner === front;
       this.#preferredSpeedProxy.setSource(compatible ? injected : null);
       return;
     }
@@ -639,7 +639,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       !ownedPref.get().disposed &&
       activeDraft &&
       !activeDraft.get().disposed &&
-      (draftFrontOf(activeDraft) ?? this.#ownedSpeedPrefFront) === this.#ownedSpeedPrefFront
+      this.#ownedSpeedPrefFront !== null &&
+      launchOwner(activeDraft) === this.#ownedSpeedPrefFront
     ) {
       this.#idleCheckUnbind = ownedPref.bindIdleCheck(activeDraft);
     }
@@ -886,8 +887,8 @@ export class VsilConfigSelectElement extends Part {
           ? (findSessionHost(this) as (SessionHost & { _peekFront?: () => Front | null }) | null)
           : null;
       const targetFront = this.client ?? host?._peekFront?.() ?? null;
-      const draftOwner = draftFrontOf(this.#draft);
-      if (targetFront !== null && draftOwner !== null && draftOwner !== targetFront) {
+      const draftOwner = launchOwner(this.#draft);
+      if (targetFront === null || draftOwner !== targetFront) {
         return;
       }
       this.#draft.enableSelectorMode({ initialFilePolicy: 'default' });
