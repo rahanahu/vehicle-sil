@@ -1137,7 +1137,7 @@ export function bindMomentary(
 
   const onPointerDown = (event: Event): void => {
     const pe = event as PointerEvent;
-    if (pe.pointerType === 'mouse' && pe.button !== 0) return;
+    if (pe.button !== 0) return;
     if (!control.state.get().enabled) return;
     const pointerId = pe.pointerId;
     let token = pointerTokens.get(pointerId);
