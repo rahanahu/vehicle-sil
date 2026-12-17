@@ -434,7 +434,6 @@ describe('RunPage', () => {
     const commands = TestBed.inject(RunCommands);
     await passCheck();
     const page = harness.runPage<{
-      selectFile(file: string): void;
       running(): boolean;
     }>(fixture);
 
@@ -448,6 +447,8 @@ describe('RunPage', () => {
     // The panel stays locked, and a received target must not trigger a live check or start.
     expect(commands.draftSnapshot().canEdit).toBe(false);
     const file = commands.draftSnapshot().file;
+    // Start paused is the one launch toggle available for Reset during this run.
+    commands.draft.update({ start_paused: true });
     await advance(CHECK_DELAY_MS);
     TestBed.tick();
     harness.http.expectNone('api/check');
@@ -465,7 +466,7 @@ describe('RunPage', () => {
     expect(page.running()).toBe(false);
     const autoCheck = await checkRequest();
     expect(commands.draftSnapshot().canEdit).toBe(true);
-    expect(autoCheck.request.body).toEqual({ file, speed: 'max' });
+    expect(autoCheck.request.body).toEqual({ file, disable: [], speed: 'max', start_paused: true });
     autoCheck.flush(response('check-passed'));
     await settle();
     harness.http.expectNone('api/run');

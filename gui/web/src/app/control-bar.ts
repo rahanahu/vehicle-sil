@@ -624,12 +624,18 @@ class ControlBarAlerts {
               type="number"
               [attr.step]="'any'"
               data-testid="header-custom-speed"
+              [disabled]="!canEnterSpeed()"
               [attr.aria-describedby]="'header-speed-limits header-speed-reason'"
               (input)="editCustomSpeed(customSpeed)"
               (focus)="beginCustomSpeedFocus()"
               (pointerdown)="beginCustomSpeedFocus()"
             />
-            <button type="submit" data-testid="header-custom-speed-apply" i18n="@@applyCustomSpeed">
+            <button
+              type="submit"
+              [disabled]="!canEnterSpeed()"
+              data-testid="header-custom-speed-apply"
+              i18n="@@applyCustomSpeed"
+            >
               適用
             </button>
           </form>
@@ -1654,7 +1660,7 @@ export class ControlBar {
     this.timeButtonsShown() ? controlLine('speed', this.time.controls().speed) : null,
   );
   protected readonly speedLimitsText = computed(() => {
-    const limits = this.timeButtonsShown() ? this.time.controls().speed : this.speedView().limits;
+    const limits = this.speedLimits();
     return limits.fastest
       ? $localize`倍率は ${limits.min}:min: から ${limits.max}:max:、または Max`
       : $localize`倍率は ${limits.min}:min: から ${limits.max}:max:`;
@@ -1671,17 +1677,24 @@ export class ControlBar {
     return this.speedView().effective === value;
   }
 
+  private readonly speedLimits = computed(() =>
+    this.timeButtonsShown() ? this.time.controls().speed : this.speedView().limits,
+  );
+  private readonly canChangeSpeed = computed(() =>
+    this.timeButtonsShown()
+      ? this.time.controls().speed.ok
+      : this.runCommands.status().link === 'online' && !this.runCommands.starting(),
+  );
+  protected readonly canEnterSpeed = computed(
+    () => this.canChangeSpeed() && this.speedLimits().min !== this.speedLimits().max,
+  );
+
   protected isSpeedEnabled(value: DraftSpeed): boolean {
-    if (!this.timeButtonsShown()) {
-      if (this.runCommands.status().link !== 'online' || this.runCommands.starting()) return false;
-      const limits = this.speedView().limits;
-      if (value === 'max') return limits.fastest;
-      return value >= limits.min && value <= limits.max;
-    }
-    const control = this.time.controls().speed;
-    if (!control.ok) return false;
-    if (value === 'max') return control.fastest;
-    return value >= control.min && value <= control.max;
+    const limits = this.speedLimits();
+    return (
+      this.canChangeSpeed() &&
+      (value === 'max' ? limits.fastest : value >= limits.min && value <= limits.max)
+    );
   }
 
   protected beginCustomSpeedFocus(): void {

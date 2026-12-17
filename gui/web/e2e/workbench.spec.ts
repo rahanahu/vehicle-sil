@@ -828,6 +828,13 @@ test.describe('workbench replay UI (forever.yaml)', () => {
 
     send({ ...running, id: '2' });
     await expect(page.getByText('Stop at (ms): No limit', { exact: true })).toBeVisible();
+    const custom = page.getByRole('spinbutton', { name: 'Custom speed multiplier' });
+    await custom.fill('2.75');
+    const oldField = await custom.elementHandle();
+    send({ ...running, id: '3', check: null, stop_at_ms: 20000 });
+    await expect(page.getByText('Stop at (ms): 20000', { exact: true })).toBeVisible();
+    await expect(custom).toHaveValue('');
+    expect(await oldField!.evaluate((field) => field.isConnected)).toBe(false);
   });
 
   test('workbench shows the overall failure when the scenario passed', async ({ page }) => {
@@ -1414,6 +1421,31 @@ test.describe('workbench replay UI (forever.yaml)', () => {
       timeout: RUN_TIMEOUT,
     });
     expect(errors).toEqual([]);
+  });
+
+  test('workbench locks the running network file and allows another file to be edited', async ({
+    page,
+  }) => {
+    await page.goto(server.url);
+    await page.getByRole('checkbox', { name: 'Start paused' }).check();
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeEnabled({
+      timeout: RUN_TIMEOUT,
+    });
+
+    await page.getByRole('button', { name: 'Network Designer', exact: true }).click();
+    const yaml = page.getByRole('textbox', { name: 'Network YAML' });
+    await expect(yaml).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Save network' })).toBeDisabled();
+    await expect(page.getByText('This network file is in use by the active run.')).toBeVisible();
+
+    await page
+      .getByRole('combobox', { name: 'Network file', exact: true })
+      .selectOption('simulation.yaml');
+    await expect(yaml).toBeEnabled();
+    const content = await yaml.inputValue();
+    await yaml.fill(content + '\n# a local edit');
+    await expect(page.getByRole('button', { name: 'Save network' })).toBeEnabled();
   });
 });
 

@@ -86,9 +86,13 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     await expect(row).toHaveAttribute('data-network', 'ETH_EXT', { timeout: RUN_TIMEOUT });
     await expect(row).toContainText('fake0');
     await expect(page.getByTestId('pause')).toHaveAttribute('aria-disabled', 'true');
-    const card = page.getByTestId('time-card');
-    for (const name of ['最速', '倍率'])
-      await expect(card.getByRole('radio', { name })).toHaveAttribute('aria-disabled', 'true');
+    for (const control of [
+      'header-speed-max',
+      'header-speed-2',
+      'header-custom-speed',
+      'header-custom-speed-apply',
+    ])
+      await expect(page.getByTestId(control)).toBeDisabled();
     await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true');
     await selectRunTab(page, 'overview');
     // The selected connection remains visible and reflects the active configuration.

@@ -87,7 +87,6 @@ const viewport = new IntersectionObserver(
                   [disabled]="blocked()"
                   [title]="view()?.why?.message ?? ''"
                   (input)="edit($any($event.target).value)"
-                  (pointerdown)="beginEdit()"
                   (change)="send($any($event.target).valueAsNumber)"
                 />
               }
@@ -158,6 +157,7 @@ const viewport = new IntersectionObserver(
 export class IoRow {
   readonly front = input.required<Front>();
   readonly manual = input.required<ManualInputs>();
+  readonly operationPin = input.required<RunInputPin>();
   readonly peer = input.required<string>();
   readonly info = input.required<VariableInfo>();
   readonly pinned = input.required<boolean>();
@@ -174,7 +174,6 @@ export class IoRow {
   );
   private readonly manualRevision = signal(0);
   private readonly ref = computed(() => ({ peer: this.peer(), name: this.info().name }));
-  private editPin: RunInputPin | undefined;
   readonly pending = computed(() => {
     this.manualRevision();
     return this.manual().pending(this.ref());
@@ -261,22 +260,16 @@ export class IoRow {
     if (element.reportValidity()) void this.send(element.valueAsNumber);
   }
 
-  beginEdit() {
-    this.editPin = this.manual().capture();
-  }
-
   edit(value: string) {
-    this.editPin ??= this.manual().capture();
     this.draft.set(value);
   }
 
   clearEdit() {
-    this.editPin = undefined;
     this.draft.set(null);
   }
 
   send(value: WriteValue) {
-    const result = this.manual().stage(this.ref(), value, this.editPin);
+    const result = this.manual().stage(this.ref(), value, this.operationPin());
     if (result === 'staged' || (result === 'running' && this.editor()?.write(value))) {
       this.clearEdit();
     } else if (result === 'refused') {
