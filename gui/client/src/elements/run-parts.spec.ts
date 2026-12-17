@@ -1478,4 +1478,144 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     expect(front.spies.setSpeed).toHaveBeenCalledTimes(2);
     expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_B });
   });
+
+  for (const tag of ['vsil-run-controls', 'vsil-time-controls'] as const) {
+    const variants =
+      tag === 'vsil-time-controls'
+        ? (['plain', 'open-icon', 'closed-icon', 'editable', 'rebind', 'move'] as const)
+        : (['plain', 'open-icon', 'closed-icon', 'editable'] as const);
+    for (const variant of variants) {
+      it(`pins associated <label> press on <${tag}> (${variant}) across Run A -> Run B swap and recovers on next click`, async () => {
+        const front = fakeFront();
+        front.cells.status.patch({
+          link: 'online',
+          run: 'running',
+          run_id: TARGET_A.run_id,
+          target: TARGET_A,
+        });
+        front.cells.controls.patch({ stop: ok(), pause: ok() });
+
+        const wrapLabel =
+          tag === 'vsil-time-controls' &&
+          (variant === 'rebind' || variant === 'move' || variant === 'editable');
+        const label = document.createElement('label');
+        const part = document.createElement(tag);
+        part.client = front;
+
+        const selector = tag === 'vsil-run-controls' ? 'button[data-action="stop"]' : 'button';
+        const getBtn = () => part.querySelector<HTMLButtonElement>(selector)!;
+
+        if (wrapLabel) {
+          label.append('Action ', part);
+          document.body.append(label);
+        } else {
+          document.body.append(part);
+        }
+        await settle();
+
+        if (!wrapLabel) {
+          const btn = getBtn();
+          btn.id = `ext-label-${tag}-${variant}`;
+          label.htmlFor = btn.id;
+          label.textContent = 'Action';
+          document.body.prepend(label);
+        }
+        expect(label.control).toBe(getBtn());
+
+        if (variant === 'open-icon' || variant === 'closed-icon') {
+          const icon = document.createElement('span');
+          label.prepend(icon);
+          icon.attachShadow({ mode: variant === 'open-icon' ? 'open' : 'closed' }).innerHTML =
+            '<span>Sim</span>';
+        } else if (variant === 'editable') {
+          const editable = document.createElement('span');
+          editable.contentEditable = 'true';
+          editable.textContent = 'Sim';
+          label.prepend(editable);
+        }
+
+        const spy = tag === 'vsil-run-controls' ? front.spies.stop : front.spies.pause;
+        const box = label.getBoundingClientRect();
+        const coords = { x: box.left + 5, y: box.top + box.height / 2 };
+
+        await userEvent.pointer([{ coords, keys: '[MouseLeft>]' }]);
+        if (variant === 'rebind') {
+          part.setAttribute('label-pause', 'Halt');
+          await settle();
+        } else if (variant === 'move') {
+          label.append(part);
+          await settle();
+        }
+        front.cells.status.patch({
+          run: 'running',
+          run_id: TARGET_B.run_id,
+          target: TARGET_B,
+        });
+        await userEvent.pointer([{ coords, keys: '[/MouseLeft]' }]);
+        await settle();
+
+        // Stale press started on Run A MUST NOT fire on Run B (0 requests).
+        expect(spy).not.toHaveBeenCalled();
+
+        // Next fresh pointer click succeeds on Run B (1 request).
+        await userEvent.click(getBtn());
+        await settle();
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+        // Standalone assistive/programmatic click also remains functional on Run B.
+        getBtn().click();
+        await settle();
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(spy).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+        label.remove();
+        part.remove();
+        await settle();
+      });
+    }
+  }
+
+  it('pins associated <label> press inside a closed ShadowRoot for Stop and Pause across run swaps', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A.run_id,
+      target: TARGET_A,
+    });
+    front.cells.controls.patch({ stop: ok(), pause: ok() });
+
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const run = document.createElement('vsil-run-controls');
+    run.client = front;
+    const stopLabel = document.createElement('label');
+    stopLabel.textContent = 'Stop Run';
+    shadow.append(stopLabel, run);
+    document.body.append(host);
+    await settle();
+
+    const stopBtn = run.querySelector<HTMLButtonElement>('button[data-action="stop"]')!;
+    stopBtn.id = 'closed-shadow-stop';
+    stopLabel.htmlFor = stopBtn.id;
+    expect(stopLabel.control).toBe(stopBtn);
+
+    const box = stopLabel.getBoundingClientRect();
+    const coords = { x: box.left + 5, y: box.top + box.height / 2 };
+    await userEvent.pointer([{ coords, keys: '[MouseLeft>]' }]);
+    front.cells.status.patch({ run: 'running', run_id: TARGET_B.run_id, target: TARGET_B });
+    await userEvent.pointer([{ coords, keys: '[/MouseLeft]' }]);
+    await settle();
+    expect(front.spies.stop).not.toHaveBeenCalled();
+
+    // Fresh click on Stop inside closed ShadowRoot succeeds on Run B.
+    stopBtn.click();
+    await settle();
+    expect(front.spies.stop).toHaveBeenCalledTimes(1);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
+
+    host.remove();
+    await settle();
+  });
 });

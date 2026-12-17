@@ -230,6 +230,7 @@ function validateCheckGate(
 }
 
 const LAUNCH_DRAFT_FRONT_SYMBOL = Symbol.for('vehicle-sil.launch-draft.front');
+const LAUNCH_DRAFT_SYNC_SYMBOL = Symbol.for('vehicle-sil.launch-draft.sync');
 
 /** Creates an independent `LaunchDraft` instance bound to `front` (never closes `front` on `dispose()`). */
 export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): LaunchDraft {
@@ -351,8 +352,10 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     };
   };
 
-  const currentStatusFile = (): string | null =>
-    front.status.get().file ?? front.low.app.get()?.initial_file ?? null;
+  const currentStatusFile = (): string | null => {
+    const raw = front.status.get().file ?? front.low.app.get()?.initial_file ?? null;
+    return typeof raw === 'string' && raw.length > 0 ? raw : null;
+  };
 
   const buildSnapshot = (): LaunchDraftSnapshot => {
     // Always read front.status and front.controls fresh together inside one recompute.
@@ -1095,14 +1098,22 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     );
   };
 
+  let syncingServerDefault = false;
   const ensureServerDefaultSynced = (): void => {
     if (
-      !disposed &&
-      mode === 'server-default' &&
-      coreState.selection.file.kind === 'unset' &&
-      currentStatusFile() !== lastObservedConfirmedFile
+      syncingServerDefault ||
+      disposed ||
+      mode !== 'server-default' ||
+      coreState.selection.file.kind !== 'unset' ||
+      currentStatusFile() === lastObservedConfirmedFile
     ) {
+      return;
+    }
+    syncingServerDefault = true;
+    try {
       syncConfirmedFileAndCommit(false);
+    } finally {
+      syncingServerDefault = false;
     }
   };
 
@@ -1827,5 +1838,6 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     },
   };
   Object.defineProperty(draft, LAUNCH_DRAFT_FRONT_SYMBOL, { value: front });
+  Object.defineProperty(draft, LAUNCH_DRAFT_SYNC_SYMBOL, { value: ensureServerDefaultSynced });
   return draft;
 }

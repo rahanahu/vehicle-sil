@@ -15,13 +15,12 @@ import type {
   FrontStatus,
   Intent,
   LaunchDraft,
-  LaunchDraftSnapshot,
   Reason,
   RunTarget,
   SpeedPreference,
 } from '../index';
 import { intentPatchToLaunchDraftPatch } from './page-intent';
-import { Part, h, isQuietReason, setData } from './part';
+import { Part, h, isQuietReason, setData, syncDraftServerDefault } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
   bindPinnedRunButton,
@@ -114,13 +113,28 @@ const RUN_OPTION_KEY: Record<RunOptionAttr, RunOptionKey> = {
  */
 function evaluateStartWithIntentOverride(
   client: Front,
-  snap: LaunchDraftSnapshot,
+  draft: LaunchDraft,
   overrideIntent: Intent,
 ): { readonly startRequest: CanonicalStartRequest | null; readonly refusal: Reason | null } {
+  syncDraftServerDefault(draft);
+  const snap = draft.get();
   if (snap.disposed) {
     return {
       startRequest: null,
       refusal: { code: 'closed', message: 'the launch draft was disposed' },
+    };
+  }
+  const rawStatusFile = client.status.get().file ?? client.low.app.get()?.initial_file ?? null;
+  const liveStatusFile =
+    typeof rawStatusFile === 'string' && rawStatusFile.length > 0 ? rawStatusFile : null;
+  if (
+    snap.mode === 'server-default' &&
+    snap.selection.file.kind === 'unset' &&
+    snap.file !== liveStatusFile
+  ) {
+    return {
+      startRequest: null,
+      refusal: { code: 'file-unselected', message: 'configuration file is still updating' },
     };
   }
   const { draftPatch, hasSpeed, speed } = intentPatchToLaunchDraftPatch(overrideIntent);
@@ -134,7 +148,7 @@ function evaluateStartWithIntentOverride(
   const merged = reduceLaunchDraft(baseState, { type: 'update', patch: draftPatch }).state;
 
   const lowLimits = client.low.limits.get();
-  const statusFile = client.status.get().file ?? client.low.app.get()?.initial_file ?? null;
+  const statusFile = snap.mode === 'server-default' ? snap.file : liveStatusFile;
   const preferredSpeed: DraftSpeed | null = hasSpeed
     ? speed
     : (snap.checkRequest?.intent.speed ?? snap.startRequest?.intent.speed ?? null);
@@ -184,6 +198,7 @@ export class VsilRunControlsElement extends Part {
   readonly #pendingOptionUpdates = new Map<RunOptionAttr, boolean>();
   #applyOptionAttr: ((attr: RunOptionAttr, enabled: boolean) => boolean) | null = null;
   #syncStartControl: (() => void) | null = null;
+  #syncOptionsControl: (() => void) | null = null;
 
   /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
   get draft(): LaunchDraft | null {
@@ -202,6 +217,7 @@ export class VsilRunControlsElement extends Part {
   }
   set intent(value: Intent | null) {
     this.#intent = value ?? null;
+    this.#syncOptionsControl?.();
     this.#syncStartControl?.();
   }
 
@@ -353,6 +369,10 @@ export class VsilRunControlsElement extends Part {
     let intentStartInFlight = false;
     const syncStart = () => {
       if (!alive()) return;
+      if (!frontMismatch) {
+        syncDraftServerDefault(draft);
+        if (!alive()) return;
+      }
       const snap = draft.get();
       if (
         !frontMismatch &&
@@ -374,7 +394,7 @@ export class VsilRunControlsElement extends Part {
           : snap.startRefusal;
       let effectiveRequest: CanonicalStartRequest | null = frontMismatch ? null : snap.startRequest;
       if (!frontMismatch && this.#intent !== null) {
-        const evaluated = evaluateStartWithIntentOverride(client, snap, this.#intent);
+        const evaluated = evaluateStartWithIntentOverride(client, draft, this.#intent);
         draftRefusal = evaluated.refusal;
         effectiveRequest = evaluated.startRequest;
       }
@@ -411,6 +431,7 @@ export class VsilRunControlsElement extends Part {
       bindPinnedStartButton({
         client,
         button: startBtn,
+        root,
         tracker,
         alive,
         action: () => {
@@ -431,8 +452,7 @@ export class VsilRunControlsElement extends Part {
               ),
             );
           }
-          const snap = draft.get();
-          const evaluated = evaluateStartWithIntentOverride(client, snap, this.#intent);
+          const evaluated = evaluateStartWithIntentOverride(client, draft, this.#intent);
           if (evaluated.refusal !== null || evaluated.startRequest === null) {
             const refusal = evaluated.refusal ?? {
               code: 'file-unselected',
@@ -488,6 +508,7 @@ export class VsilRunControlsElement extends Part {
       bindPinnedRunButton({
         client,
         button: stopBtn,
+        root,
         tracker,
         alive,
         requireSameLink: false,
@@ -503,6 +524,7 @@ export class VsilRunControlsElement extends Part {
       bindPinnedRunButton({
         client,
         button: forceBtn,
+        root,
         tracker,
         alive,
         requireSameLink: false,
@@ -534,13 +556,29 @@ export class VsilRunControlsElement extends Part {
       }
     }
 
+    const intentOptionOverride = (key: RunOptionKey): boolean | undefined => {
+      if (this.#intent === null || key === 'freeRun') return undefined;
+      const { draftPatch } = intentPatchToLaunchDraftPatch(this.#intent);
+      if (key in draftPatch && draftPatch[key] !== undefined) {
+        return draftPatch[key] === true;
+      }
+      return undefined;
+    };
+
     const makeOption = (attr: RunOptionAttr, key: RunOptionKey) => {
       const input = h('input', { type: 'checkbox', 'data-option': attr });
-      if (frontMismatch) input.disabled = true;
+      if (frontMismatch) {
+        input.disabled = true;
+        setData(input, 'reason', mismatchReason.code);
+      }
       const text = document.createTextNode(uiText(attr));
       const label = h('label', { class: 'vsil-run-option' }, input, text);
       input.addEventListener('change', () => {
         if (!alive() || frontMismatch) return;
+        if (intentOptionOverride(key) !== undefined) {
+          syncOptionsFromDraft();
+          return;
+        }
         const checked = input.checked;
         this.#syncingAttr = true;
         try {
@@ -568,11 +606,20 @@ export class VsilRunControlsElement extends Part {
     const syncOptionsFromDraft = () => {
       if (!alive() || frontMismatch) return;
       const sel = draft.get().selection;
+      const overridePatch =
+        this.#intent !== null ? intentPatchToLaunchDraftPatch(this.#intent).draftPatch : null;
       this.#syncingAttr = true;
       try {
         for (const opt of allOptions) {
-          const on = sel[opt.key] === true;
+          const locked =
+            overridePatch !== null &&
+            opt.key !== 'freeRun' &&
+            opt.key in overridePatch &&
+            overridePatch[opt.key] !== undefined;
+          const on = locked ? overridePatch[opt.key] === true : sel[opt.key] === true;
           opt.input.checked = on;
+          opt.input.disabled = locked;
+          setData(opt.input, 'reason', locked ? 'intent-override' : null);
           if (this.hasAttribute(opt.attr) !== on) {
             this.toggleAttribute(opt.attr, on);
           }
@@ -581,6 +628,7 @@ export class VsilRunControlsElement extends Part {
         this.#syncingAttr = false;
       }
     };
+    this.#syncOptionsControl = syncOptionsFromDraft;
 
     this.#applyOptionAttr = (attr, enabled) => {
       if (!alive()) return false;
@@ -626,6 +674,7 @@ export class VsilRunControlsElement extends Part {
     this.own(() => {
       this.#applyOptionAttr = null;
       this.#syncStartControl = null;
+      this.#syncOptionsControl = null;
       this.#syncingAttr = true;
       try {
         for (const opt of allOptions) {
@@ -728,7 +777,12 @@ export class VsilTimeControlsElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const speedPref = this.resolveSpeedPreference(client, this.#speedPreference);
+    const { speedPreference: speedPref, frontMismatch: speedFrontMismatch } =
+      this.resolveSpeedPreference(client, this.#speedPreference);
+    const speedMismatchReason: Reason = {
+      code: 'client-mismatch',
+      message: 'speed preference belongs to a different client',
+    };
     const tracker = createStatusPinTracker(client);
     this.own(tracker.stop);
 
@@ -746,9 +800,28 @@ export class VsilTimeControlsElement extends Part {
 
     const idle = () => ['none', 'ended', 'crashed'].includes(client.status.get().run);
 
+    const ownSpeedLimits = () => {
+      const lowLimits = client.low.limits.get();
+      if (!idle()) {
+        const speedCtrl = client.controls.get().speed;
+        return {
+          min: speedCtrl.min,
+          max: speedCtrl.max,
+          defaultSpeed: lowLimits.speed_default,
+          fastest: speedCtrl.fastest,
+        };
+      }
+      return {
+        min: lowLimits.speed_min,
+        max: lowLimits.speed_max,
+        defaultSpeed: lowLimits.speed_default,
+        fastest: lowLimits.speed_min !== lowLimits.speed_max,
+      };
+    };
+
     // Option availability is governed strictly by `SpeedPreferenceView.limits` + `isSpeedWithinLimits()`.
     const markSpeeds = () => {
-      const { limits } = speedPref.get();
+      const limits = speedFrontMismatch ? ownSpeedLimits() : speedPref.get().limits;
       for (const option of speed.options) {
         if (option.value === '') continue;
         const parsed = speedValue(option.value);
@@ -759,6 +832,17 @@ export class VsilTimeControlsElement extends Part {
 
     // Displays authoritative `effective` speed and exposes `data-preferred` for operator preference visibility.
     const showSpeed = () => {
+      if (speedFrontMismatch) {
+        const ownSpeed = idle() ? client.low.limits.get().speed_default : client.clock.get().speed;
+        const text = ownSpeed === null ? '' : String(ownSpeed);
+        if (text !== '' && !speeds.includes(text)) {
+          addSpeed(text);
+          markSpeeds();
+        }
+        speed.value = text;
+        setData(speed, 'preferred', null);
+        return;
+      }
       const view = speedPref.get();
       const text = view.effective === null ? '' : String(view.effective);
       if (text !== '' && !speeds.includes(text)) {
@@ -777,22 +861,27 @@ export class VsilTimeControlsElement extends Part {
         alive,
         isIdle: idle,
         onIdleChoice: () => {
-          const value = speedValue(speed.value);
-          if (value === null) {
+          if (speedFrontMismatch) {
             showSpeed();
             return;
           }
-          void speedPref
-            .set(value)
-            .catch(() => undefined)
-            .finally(() => {
-              if (alive()) showSpeed();
-            });
+          const value = speedValue(speed.value);
+          if (value === null || !isSpeedWithinLimits(value, speedPref.get().limits)) {
+            showSpeed();
+            return;
+          }
+          speedPref.setPreferred(value);
+          if (alive()) showSpeed();
         },
         onRunChoice: (target) => {
+          if (speedFrontMismatch) {
+            showSpeed();
+            return;
+          }
           const value = speedValue(speed.value);
           if (
             value === null ||
+            speed.disabled ||
             speed.getAttribute('aria-disabled') === 'true' ||
             !isSpeedWithinLimits(value, speedPref.get().limits)
           ) {
@@ -827,6 +916,7 @@ export class VsilTimeControlsElement extends Part {
         bindPinnedRunButton({
           client,
           button: btn,
+          root,
           tracker,
           alive,
           requireSameLink: true,
@@ -888,7 +978,7 @@ export class VsilTimeControlsElement extends Part {
     const syncControls = () => {
       if (!alive()) return;
       const controls = client.controls.get();
-      const speedView = speedPref.get();
+      const speedView = speedFrontMismatch ? null : speedPref.get();
       const isIdle = idle();
 
       // Deduplicate identical blocking reasons across Pause, Step, and Run until into one shared `.vsil-why`.
@@ -988,10 +1078,20 @@ export class VsilTimeControlsElement extends Part {
 
       // Idle: the choice sets operator preferred speed for the next run, so "no run is going" does not apply.
       // When idle real-time lock is active (e.g. outside bridge in draft), surface `realTimeLock.reason` visibly.
-      if (isIdle) {
+      if (speedFrontMismatch) {
+        speed.disabled = true;
+        speed.setAttribute('aria-disabled', 'true');
+        setData(speed, 'reason', speedMismatchReason.code);
+        setData(speed, 'caution', null);
+        const text = reasonText(speedMismatchReason);
+        speedWhy.textContent = text;
+        speedWhy.hidden = text === '';
+        speed.setAttribute('aria-describedby', speedWhy.id);
+      } else if (isIdle) {
+        speed.disabled = false;
         speed.setAttribute('aria-disabled', 'false');
         setData(speed, 'caution', null);
-        const lockReason = speedView.realTimeLock?.locked ? speedView.realTimeLock.reason : null;
+        const lockReason = speedView?.realTimeLock?.locked ? speedView.realTimeLock.reason : null;
         if (lockReason) {
           const text = reasonText(lockReason);
           setData(speed, 'reason', lockReason.code);
@@ -1004,6 +1104,7 @@ export class VsilTimeControlsElement extends Part {
         }
         speed.setAttribute('aria-describedby', speedWhy.id);
       } else {
+        speed.disabled = false;
         applyControl(speed, speedWhy, controls.speed, false);
       }
     };
@@ -1028,17 +1129,30 @@ export class VsilTimeControlsElement extends Part {
         syncControls();
       }),
     );
-    this.own(
-      speedPref.subscribe(
-        () => {
-          markSpeeds();
-          showSpeed();
-          syncControls();
-        },
-        { immediate: true },
-      ),
-    );
-    this.own(watch(client.status, syncControls));
+    if (speedFrontMismatch) {
+      const syncMismatchSpeed = () => {
+        if (!alive()) return;
+        markSpeeds();
+        showSpeed();
+        syncControls();
+      };
+      syncMismatchSpeed();
+      this.own(watch(client.clock, syncMismatchSpeed));
+      this.own(watch(client.low.limits, syncMismatchSpeed));
+      this.own(watch(client.status, syncMismatchSpeed));
+    } else {
+      this.own(
+        speedPref.subscribe(
+          () => {
+            markSpeeds();
+            showSpeed();
+            syncControls();
+          },
+          { immediate: true },
+        ),
+      );
+      this.own(watch(client.status, syncControls));
+    }
     this.own(onReasonTextChange(syncControls));
     this.own(onUiTextChange(syncLabels));
     this.own(() => setData(this, 'caution', null));
