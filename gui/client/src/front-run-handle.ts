@@ -18,11 +18,7 @@ import {
   type RunOpsContext,
 } from './front-run-ops';
 import type { HttpTransport } from './http';
-import {
-  launchStartGuard,
-  type GuardedLaunchStartOptions,
-  type LaunchStartGuard,
-} from './launch-owner';
+import { launchStartGuard, type LaunchStartGuard } from './launch-owner';
 import {
   CheckMetadataCache,
   assertParameterMeta,
@@ -2268,13 +2264,16 @@ export class RunHandleRegistry {
       'start',
       intent,
       rawOptions,
-      (validatedIntent, options, deadline) =>
-        this.executeNewStart(validatedIntent, options, {
+      (validatedIntent, options, deadline) => {
+        const guard = Object.getOwnPropertyDescriptor(options, launchStartGuard)?.value as
+          LaunchStartGuard | undefined;
+        return this.executeNewStart(validatedIntent, options, {
           deadline,
           requireRealPausedStopPoint: false,
           requireWritable: false,
-          launchGuard: (options as GuardedLaunchStartOptions)[launchStartGuard],
-        }),
+          launchGuard: typeof guard === 'function' ? guard : undefined,
+        });
+      },
     );
   }
 

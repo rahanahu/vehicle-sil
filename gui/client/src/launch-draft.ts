@@ -1,7 +1,7 @@
 // Stateful, DOM-independent launch draft coordinator (`createLaunchDraft`).
 // Owns config/scenario list loading, revision-guarded async checks, running-edit deferred checks,
 // and pre-send vs post-send abort-safe start / disconnectMonitorAndStart orchestration.
-import { bindLaunchOwner, launchStartGuard, type GuardedLaunchStartOptions } from './launch-owner';
+import { bindLaunchOwner, launchStartGuard, type LaunchStartGuard } from './launch-owner';
 import { actionError } from './front-actions';
 import {
   ActionError,
@@ -18,10 +18,10 @@ import {
   buildCanonicalLaunchRequest,
   DEFAULT_LAUNCH_DRAFT_SELECTION,
   createInitialLaunchDraftState,
-  preferredSpeedRefusal,
   reduceLaunchDraft,
   resolveDefaultFileSelection,
   type CanonicalCheckRequest,
+  type CanonicalLaunchBuildContext,
   type CanonicalStartRequest,
   type ConfigsListState,
   type DraftCheckStatus,
@@ -40,8 +40,8 @@ import {
   type ScenariosListState,
   type SpeedLimitsInfo,
 } from './launch-draft-rules';
-import type { CheckResult, ScenarioFile } from './protocol';
-import { type ErrorSink, type Readable, Writable, rethrowLater } from './values';
+import type { AppInfo, CheckResult, ScenarioFile } from './protocol';
+import { type ErrorSink, type Readable, Writable, rethrowLater, shallowEqual } from './values';
 import type { VariableRef } from './variables';
 
 /** Check state projection inside `LaunchDraftSnapshot`. */
@@ -76,6 +76,16 @@ export interface LaunchDraftSnapshot {
   readonly canStart: boolean;
   readonly disconnectingMonitor: boolean;
   readonly disposed: boolean;
+}
+
+interface LaunchPlanInputs extends Omit<CanonicalLaunchBuildContext, 'speedLimits'> {
+  readonly limits: AppInfo['limits'];
+}
+
+interface LaunchDraftProjection {
+  readonly snapshot: LaunchDraftSnapshot;
+  readonly state: LaunchDraftCoreState;
+  readonly inputs: LaunchPlanInputs;
 }
 
 /** Options accepted by `createLaunchDraft()`. */
@@ -337,7 +347,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     checkErrorKey = null;
   };
 
-  const currentSpeedLimits = (lowLimits = front.low.limits.get()): SpeedLimitsInfo => {
+  const speedLimitsOf = (lowLimits: AppInfo['limits']): SpeedLimitsInfo => {
     return {
       min: lowLimits.speed_min,
       max: lowLimits.speed_max,
@@ -407,26 +417,36 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     return null;
   };
 
-  const buildSnapshot = (
+  const planInputs = (
+    preferredSpeed: DraftSpeed | null,
+    statusFile: string | null,
+    limits: AppInfo['limits'],
+  ): LaunchPlanInputs => ({
+    mode,
+    fixedFile,
+    configs: configsState,
+    scenarios: scenariosState,
+    statusFile,
+    preferredSpeed,
+    limits,
+    checkResult,
+    checkResultScenario,
+    lastCheckedConnect,
+  });
+
+  const planLaunch = (state: LaunchDraftCoreState, { limits, ...inputs }: LaunchPlanInputs) =>
+    buildCanonicalLaunchRequest(state, { ...inputs, speedLimits: speedLimitsOf(limits) });
+
+  const buildProjection = (
     preferredSpeed = readPreferredSpeed(),
     state = coreState,
-  ): LaunchDraftSnapshot => {
+  ): LaunchDraftProjection => {
     // Always read front.status and front.controls fresh together inside one recompute.
     const status = front.status.get();
     const controls = front.controls.get();
     const statusFile = status.file ?? front.low.app.get()?.initial_file ?? null;
-    const built = buildCanonicalLaunchRequest(state, {
-      mode,
-      fixedFile,
-      configs: configsState,
-      scenarios: scenariosState,
-      statusFile,
-      preferredSpeed,
-      speedLimits: currentSpeedLimits(),
-      checkResult,
-      checkResultScenario,
-      lastCheckedConnect,
-    });
+    const inputs = planInputs(preferredSpeed, statusFile, front.low.limits.get());
+    const built = planLaunch(state, inputs);
 
     const reqKey = built.checkRequest?.key ?? null;
     const matchesCurrent = checkResultFor(reqKey) !== null;
@@ -459,7 +479,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       checkStatus = 'idle';
     }
 
-    return Object.freeze({
+    const snapshot = Object.freeze({
       revision,
       mode,
       checkMode,
@@ -488,14 +508,18 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       disconnectingMonitor,
       disposed,
     });
+    return { snapshot, state, inputs };
   };
 
-  const snapshotWritable = new Writable<LaunchDraftSnapshot>(buildSnapshot(), Object.is, onError);
+  const buildSnapshot = (...args: Parameters<typeof buildProjection>) =>
+    buildProjection(...args).snapshot;
+  const snapshotWritable = new Writable(buildProjection(), Object.is, onError);
+  const currentSnapshot = () => snapshotWritable.get().snapshot;
 
   const commit = (): LaunchDraftSnapshot => {
-    const next = buildSnapshot();
+    const next = buildProjection();
     snapshotWritable.set(next);
-    return next;
+    return next.snapshot;
   };
 
   const runCheckInternal = (opts: {
@@ -617,7 +641,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       if (
         draftAbortCause === 'draft-changed' ||
         revision !== entryRevision ||
-        snapshotWritable.get().checkRequest?.key !== req.key
+        currentSnapshot().checkRequest?.key !== req.key
       ) {
         if (seq === checkSeq) {
           checkInFlightKey = null;
@@ -787,7 +811,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     }
     // Always read the latest committed snapshot so synchronous re-entry inside commit() never
     // lets an outer call cancel or overwrite the newer timer.
-    const snap = snapshotWritable.get();
+    const snap = currentSnapshot();
     const req = snap.checkRequest;
     if (req === null) {
       cancelAutoCheckTimer();
@@ -848,7 +872,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   const invalidateStaleInFlightCheck = (currentKey?: string | null): void => {
     if (checkInFlightKey === null) return;
     const key =
-      currentKey !== undefined ? currentKey : (snapshotWritable.get().checkRequest?.key ?? null);
+      currentKey !== undefined ? currentKey : (currentSnapshot().checkRequest?.key ?? null);
     if (key !== checkInFlightKey) {
       abortInFlightCheck(
         new ActionError(
@@ -1194,7 +1218,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
   const onExternalUpdate = (): void => {
     if (disposed) return;
-    const beforeStartKey = snapshotWritable.get().startRequest?.key ?? null;
+    const beforeStartKey = currentSnapshot().startRequest?.key ?? null;
     const nextLink = front.status.get().link;
     if (lastObservedLink !== 'online' && nextLink === 'online') {
       // Link came back online: clear transient check errors so auto-check can proceed.
@@ -1215,11 +1239,12 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     unsubs.push(
       preferredSpeedSource.subscribe(() => {
         if (disposed) return;
-        const prev = snapshotWritable.get();
+        const prev = currentSnapshot();
         const beforeKey = prev.checkRequest?.key ?? null;
         const beforeStartKey = prev.startRequest?.key ?? null;
         const beforeRefusal = prev.startRefusal?.code ?? null;
-        const nextSnap = buildSnapshot();
+        const next = buildProjection();
+        const nextSnap = next.snapshot;
         const afterKey = nextSnap.checkRequest?.key ?? null;
         const afterStartKey = nextSnap.startRequest?.key ?? null;
         const afterRefusal = nextSnap.startRefusal?.code ?? null;
@@ -1230,7 +1255,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         ) {
           // A button can temporarily remove the last real-time connection.
           // Its availability can change even while the base request stays locked.
-          snapshotWritable.set(nextSnap);
+          snapshotWritable.set(next);
           return;
         }
         revision += 1;
@@ -1342,50 +1367,64 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
   const dispatchFrontStart = (
     req: CanonicalStartRequest,
-    base: LaunchDraftSnapshot,
+    plan: LaunchDraftProjection,
+    base: LaunchDraftProjection,
     startOptions: LaunchDraftStartOptions,
+    overrideSpeed?: DraftSpeed | null,
   ): Promise<RunHandle> => {
-    const forward: GuardedLaunchStartOptions = {
+    const forward: RunStartOptions = {
       file: req.file,
       ...(req.parameters && req.parameters.length > 0 ? { parameters: req.parameters } : {}),
       ...(startOptions.waitUntil !== undefined ? { waitUntil: startOptions.waitUntil } : {}),
       ...(startOptions.signal !== undefined ? { signal: startOptions.signal } : {}),
       ...(startOptions.timeoutMs !== undefined ? { timeoutMs: startOptions.timeoutMs } : {}),
-      [launchStartGuard]: (limits) => {
-        if (disposed) {
-          return new ActionError(
-            'closed',
-            'the launch draft was disposed before start was sent',
-            'refused',
-          );
-        }
-        // Front can notify before POST, including controls that merely became
-        // busy for this start. Compare the plan inputs without rebuilding it.
-        const current = snapshotWritable.get();
-        if (revision === base.revision) {
-          const speed = req.intent.speed;
-          if (speed !== undefined) {
-            const refusal = preferredSpeedRefusal(speed, currentSpeedLimits(limits));
-            if (refusal) return new ActionError(refusal.code, refusal.message, 'refused');
-          }
-          if (current.startRequest?.key === base.startRequest?.key) {
-            return validateCheckGate(req.key, startOptions.requirePassingCheck);
-          }
-        }
+    };
+    let validatedInputs = plan.inputs;
+    const guard: LaunchStartGuard = (limits, statusFile) => {
+      if (disposed) {
+        return new ActionError(
+          'closed',
+          'the launch draft was disposed before start was sent',
+          'refused',
+        );
+      }
+      if (revision !== base.snapshot.revision) {
         return new ActionError(
           'draft-changed',
           'launch draft changed before start was sent',
           'refused',
         );
-      },
+      }
+      // Front can notify just before POST. Compare the actual plan's inputs,
+      // using the published preference and the normalized override without foreign reads.
+      const preferred =
+        overrideSpeed === undefined ? snapshotWritable.get().inputs.preferredSpeed : overrideSpeed;
+      const inputs = planInputs(preferred, statusFile, limits);
+      if (!shallowEqual(validatedInputs, inputs)) {
+        const latest = planLaunch(plan.state, inputs);
+        if (latest.startRefusal) {
+          return new ActionError(latest.startRefusal.code, latest.startRefusal.message, 'refused');
+        }
+        if (latest.startRequest?.key !== req.key) {
+          return new ActionError(
+            'draft-changed',
+            'launch draft changed before start was sent',
+            'refused',
+          );
+        }
+        validatedInputs = inputs;
+      }
+      return validateCheckGate(req.key, startOptions.requirePassingCheck);
     };
+    Object.defineProperty(forward, launchStartGuard, { value: guard });
 
     // Commit the busy view before handing off to Front. Defer this notification
     // across that call and let Writable drop it if Front published a newer view.
     startInFlight = true;
-    const notifyStarted = snapshotWritable.setDeferred(
-      Object.freeze({ ...base, canStart: false, disconnectingMonitor: false }),
-    );
+    const notifyStarted = snapshotWritable.setDeferred({
+      ...base,
+      snapshot: Object.freeze({ ...base.snapshot, canStart: false, disconnectingMonitor: false }),
+    });
     const finish = () => {
       startInFlight = false;
       refreshStartAvailability();
@@ -1408,9 +1447,15 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     // Only the operation's phase changed. Reactive inputs already publish their
     // own snapshots, and a speed getter must not replace a settled start result.
     const current = snapshotWritable.get();
-    snapshotWritable.set(
-      Object.freeze({ ...current, canStart: canStartWith(current, startOk), disconnectingMonitor }),
-    );
+    const snapshot = current.snapshot;
+    snapshotWritable.set({
+      ...current,
+      snapshot: Object.freeze({
+        ...snapshot,
+        canStart: canStartWith(snapshot, startOk),
+        disconnectingMonitor,
+      }),
+    });
   };
 
   const startBlock = (signal?: AbortSignalLike) => {
@@ -1427,11 +1472,10 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     return abort;
   };
 
-  const readonlySnap = snapshotWritable.readonly();
-
   const draft: LaunchDraft = {
-    get: readonlySnap.get,
-    subscribe: readonlySnap.subscribe,
+    get: currentSnapshot,
+    subscribe: (listener, options) =>
+      snapshotWritable.subscribe(({ snapshot }) => listener(snapshot), options),
 
     setFile: (file: string): void => {
       if (disposed || mode === 'fixed') return;
@@ -1560,10 +1604,11 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       ensureServerDefaultSynced();
       // Options and preferred speed may call back into the draft. Finish both
       // projections before deciding whether the request still belongs to this draft.
-      const before = snapshotWritable.get();
+      const before = currentSnapshot();
       const entryRevision = revision;
-      let snap: LaunchDraftSnapshot;
-      let base: LaunchDraftSnapshot;
+      let plan: LaunchDraftProjection;
+      let base: LaunchDraftProjection;
+      let overrideSpeed: DraftSpeed | null | undefined;
       let options: LaunchDraftStartOptions;
       try {
         const signal = startOptions?.signal;
@@ -1576,21 +1621,23 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           requirePassingCheck: startOptions?.requirePassingCheck,
         };
         const { state, speed } = startSelection(startOptions?.override);
+        overrideSpeed = speed;
         const preferred = readPreferredSpeed();
-        snap = buildSnapshot(speed === undefined ? preferred : speed, state);
+        plan = buildProjection(speed === undefined ? preferred : speed, state);
         base =
           state === coreState && (speed === undefined || speed === preferred)
-            ? snap
-            : buildSnapshot(preferred);
+            ? plan
+            : buildProjection(preferred);
       } catch (error) {
         throw actionError(error);
       }
       const startCtrl = front.controls.get().start;
       const currentBlock = startBlock(options.signal);
       if (currentBlock) throw currentBlock;
-      if (entryRevision !== revision || before !== snapshotWritable.get()) {
+      if (entryRevision !== revision || before !== currentSnapshot()) {
         throw new ActionError('draft-changed', 'launch draft changed before start', 'refused');
       }
+      const snap = plan.snapshot;
       if (snap.startRefusal !== null || snap.startRequest === null) {
         const refusal = snap.startRefusal ?? {
           code: 'file-unselected',
@@ -1607,7 +1654,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           'refused',
         );
       }
-      return dispatchFrontStart(snap.startRequest, base, options);
+      return dispatchFrontStart(snap.startRequest, plan, base, options, overrideSpeed);
     },
 
     disconnectMonitorAndStart: async (
@@ -1618,7 +1665,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       if (blocked) throw blocked;
 
       ensureServerDefaultSynced();
-      const before = snapshotWritable.get();
+      const before = currentSnapshot();
       const entryRevision = revision;
       const monitorTimeoutMs = disconnectOptions?.monitorTimeoutMs ?? DEFAULT_MONITOR_TIMEOUT_MS;
       if (!Number.isFinite(monitorTimeoutMs) || monitorTimeoutMs <= 0) {
@@ -1641,7 +1688,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       const entryRunId = front.low.session.session.get()?.id ?? null;
       const currentBlock = startBlock(signal);
       if (currentBlock) throw currentBlock;
-      if (entryRevision !== revision || before !== snapshotWritable.get()) {
+      if (entryRevision !== revision || before !== currentSnapshot()) {
         throw new ActionError('draft-changed', 'launch draft changed before start', 'refused');
       }
       if (initialSnap.startRefusal !== null || initialSnap.startRequest === null) {
@@ -1792,7 +1839,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
         // Re-check all pre-send guards after commit() before calling front.stopCanMonitor().
         checkPreSend();
-        if (snapshotWritable.get().startRequest?.key !== entryStartKey) {
+        if (currentSnapshot().startRequest?.key !== entryStartKey) {
           throw new ActionError(
             'draft-changed',
             'launch draft changed before start was sent',
@@ -1815,11 +1862,12 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           );
         }
 
-        const beforeFinal = snapshotWritable.get();
-        const finalSnap = buildSnapshot();
+        const beforeFinal = currentSnapshot();
+        const finalPlan = buildProjection();
+        const finalSnap = finalPlan.snapshot;
         const finalCtrl = front.controls.get().start;
         checkPreSend();
-        if (beforeFinal !== snapshotWritable.get()) {
+        if (beforeFinal !== currentSnapshot()) {
           throw new ActionError(
             'draft-changed',
             'launch draft changed before start was sent',
@@ -1859,7 +1907,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         // can reenter, so run it in finally after either refusal or handoff to Front.
         preStartInFlight = false;
         disconnectingMonitor = false;
-        return dispatchFrontStart(finalSnap.startRequest, finalSnap, startOptions);
+        return dispatchFrontStart(finalSnap.startRequest, finalPlan, finalPlan, startOptions);
       } finally {
         detachPreSendListeners();
         if (preStartInFlight || disconnectingMonitor) {

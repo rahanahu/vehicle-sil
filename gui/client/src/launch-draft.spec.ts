@@ -1888,6 +1888,44 @@ describe('createLaunchDraft', () => {
     draft.dispose();
   });
 
+  it('refuses a temporary scenario while its list reloads before HTTP transport', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+    const draft = createLaunchDraft(rig.front, fixedDraft);
+    const scenario = 'scenarios/a.yaml';
+    const options = { override: { scenario } };
+    const scenarioPath = 'api/scenarios?file=sim.yaml';
+    const response = makeScenariosResponse('sim.yaml', [scenario]);
+    const initial = draft.reloadScenarios();
+    rig.http.expectOne(scenarioPath).flush(response);
+    await initial;
+    let reload: ReturnType<LaunchDraft['reloadScenarios']> | undefined;
+    const unsubscribe = rig.front.low.run.starting.subscribe((starting) => {
+      if (!starting) return;
+      unsubscribe();
+      rig.http.expectNone('api/run');
+      reload = draft.reloadScenarios();
+    });
+
+    const start = draft.start(options);
+    rig.http.expectNone('api/run');
+    const reason = draft.previewStart(options.override).startRefusal;
+    expect(reason?.code).toBe('scenarios-loading');
+    await expect(start).rejects.toMatchObject({ ...reason, outcome: 'refused' });
+    rig.http.expectOne(scenarioPath).flush(response);
+    await expect(reload).resolves.toMatchObject([{ path: scenario }]);
+
+    const retry = draft.start(options);
+    const sent = rig.http.expectOne('api/run');
+    expect(sent.request.body).toMatchObject({ file: 'sim.yaml', scenario });
+    sent.flush({ instance: 'x', run_id: '55' });
+    await rig.deliver({ type: 'session', session: summary({ file: 'sim.yaml' }, '55') });
+    await expect(retry).resolves.toMatchObject({ run_id: '55' });
+    expect(draft.get().selection.scenario).toBeNull();
+    rig.http.expectNone('api/run');
+    draft.dispose();
+  });
+
   it('refuses static scenario + start_paused with 0 POST /api/run and recovers when start_paused is cleared or FreeRun is enabled', async () => {
     const rig = await harness.open();
     await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });

@@ -634,7 +634,9 @@ export class FrontActions {
           );
         }
       }
-      return options.launchGuard?.(snap.limits) ?? null;
+      return (
+        options.launchGuard?.(snap.limits, snap.session?.file ?? this.src.initialFile()) ?? null
+      );
     };
 
     const canSend = (): boolean => {
