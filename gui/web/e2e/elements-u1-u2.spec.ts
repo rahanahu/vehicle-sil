@@ -114,6 +114,7 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
         values: { Engine: { 'engine.throttle': 15 } },
       });
       // Release outside slider bounding box -> must NOT send Run 1's value to Run 2!
+      await expect(scInput).toHaveValue('15');
       await page.mouse.move(scBox.x + scBox.width + 60, scY + 60);
       await page.mouse.up();
       await expect(scInput).toHaveValue('15');
@@ -122,9 +123,14 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
       // 2. Legitimate single drag on Run 2 -> commits ONCE (vs continuous input coalescing), syncs data-write-status on BOTH slider & sibling number, emits events ONLY from initiator!
       await page.mouse.move(scBox.x + scBox.width * 0.15, scY);
       await page.mouse.down();
-      await page.mouse.move(scBox.x + scBox.width * 0.6, scY);
+      await page.mouse.move(scBox.x + scBox.width + 60, scY + 60);
       await page.mouse.up();
-      await serverA.waitForRecordedWrite(1);
+      const sliderWrite = await serverA.waitForRecordedWrite(1);
+      expect(sliderWrite.body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '2',
+        writes: { Engine: { 'engine.throttle': 100 } },
+      });
       expect(serverA.recordedWrites).toHaveLength(1);
       await expect(page.locator('#slider-change')).toHaveAttribute('data-write-status', 'applied');
       await expect(page.locator('#num-throttle')).toHaveAttribute('data-write-status', 'applied');
@@ -275,7 +281,11 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await page.mouse.down();
       const on1 = await server.waitForRecordedWrite(1);
-      expect(on1.body.writes).toEqual({ Engine: { 'engine.horn': true } });
+      expect(on1.body).toMatchObject({
+        instance: 'inst-m',
+        run_id: '1',
+        writes: { Engine: { 'engine.horn': true } },
+      });
       await expect(mom).toHaveAttribute('data-pressed', 'true');
 
       await btn.focus();
@@ -287,7 +297,11 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
 
       await page.keyboard.up('Space');
       const off1 = await server.waitForRecordedWrite(2);
-      expect(off1.body.writes).toEqual({ Engine: { 'engine.horn': false } });
+      expect(off1.body).toMatchObject({
+        instance: 'inst-m',
+        run_id: '1',
+        writes: { Engine: { 'engine.horn': false } },
+      });
       await expect(mom).toHaveAttribute('data-pressed', 'false');
 
       // 2. Early release BEFORE ON HTTP ack -> sends single OFF after ON ack; re-press refused until OFF ack!
@@ -295,12 +309,17 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await page.mouse.down();
       const heldOn = await server.waitForHeldWrite();
+      await page.mouse.move(box.x + box.width + 60, box.y + box.height + 60);
       await page.mouse.up();
       // Still waiting for ON ack -> no OFF sent yet.
       expect(server.recordedWrites).toHaveLength(3);
       heldOn.accept();
       const heldOff = await server.waitForHeldWrite();
-      expect(heldOff.record.body.writes).toEqual({ Engine: { 'engine.horn': false } });
+      expect(heldOff.record.body).toMatchObject({
+        instance: 'inst-m',
+        run_id: '1',
+        writes: { Engine: { 'engine.horn': false } },
+      });
       // Re-press while OFF is unacknowledged must be refused (0 extra writes).
       await page.mouse.down();
       await page.mouse.up();
@@ -334,14 +353,20 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await page.mouse.down();
       const onRun2 = await server.waitForRecordedWrite(6);
-      expect(onRun2.body.writes).toEqual({ Engine: { 'engine.horn': true } });
-      expect(onRun2.runId).toBe('2');
+      expect(onRun2.body).toMatchObject({
+        instance: 'inst-m',
+        run_id: '2',
+        writes: { Engine: { 'engine.horn': true } },
+      });
 
       // Navigate away -> triggers real browser `pagehide` -> best-effort keepalive OFF hits server!
       await page.goto('about:blank');
       const keepaliveOff = await server.waitForRecordedWrite(7);
-      expect(keepaliveOff.body.writes).toEqual({ Engine: { 'engine.horn': false } });
-      expect(keepaliveOff.runId).toBe('2');
+      expect(keepaliveOff.body).toMatchObject({
+        instance: 'inst-m',
+        run_id: '2',
+        writes: { Engine: { 'engine.horn': false } },
+      });
       expect(errors).toEqual([]);
     } finally {
       await server.stop();
@@ -701,6 +726,336 @@ test.describe('PR 5b Real-Browser U1 & U2 (6 write elements + <vsil-bus-gates> +
       expect(offWrite.body.writes).toEqual({ Engine: { 'engine.horn': false } });
       await expect(mom).toHaveAttribute('data-pressed', 'false');
       expect(errors).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+test.describe('U1 desktop button activation', () => {
+  for (const scenario of ['add association', 'replace association', 'number Apply'] as const) {
+    test(`drops a press across Run replacement and ${scenario}, then accepts one new press`, async ({
+      page,
+    }) => {
+      const number = scenario === 'number Apply';
+      const initialFor = scenario === 'add association' ? '' : number ? 'apply' : 'other';
+      const server = new MockGuiServer({
+        initialRun: { runId: '1' },
+        routes: {
+          '/': {
+            contentType: 'text/html',
+            body: `<!doctype html><vsil-session>
+              <vsil-number variable="Engine.engine.rpm_cmd"></vsil-number>
+              <vsil-switch variable="Engine.engine.enable"></vsil-switch>
+              <button id="other" type="button">Other</button>
+              <label for="${initialFor}">Activate</label>
+              </vsil-session><script type="module" src="/vsil/vehicle-sil-gui-elements.mjs"></script>`,
+          },
+        },
+      });
+      await server.start();
+      try {
+        await page.goto(server.urlFor('/'));
+        const button = page.locator(number ? 'vsil-number button' : 'vsil-switch button');
+        const input = page.locator('vsil-number input');
+        const label = page.locator('label');
+        await expect(input).toHaveValue('1000');
+        await expect(button).toBeEnabled();
+        await button.evaluate((element) => {
+          element.id = 'apply';
+          element.addEventListener('click', (event) => {
+            if (event.isTrusted) {
+              const count = Number(element.getAttribute('data-clicks') ?? '0');
+              element.setAttribute('data-clicks', String(count + 1));
+            }
+          });
+        });
+        const requests: unknown[] = [];
+        page.on('request', (request) => {
+          if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/write') {
+            requests.push(request.postDataJSON());
+          }
+        });
+
+        if (number) await input.fill('1230');
+        await label.hover();
+        await page.mouse.down();
+        server.switchTarget({
+          instance: number ? 'inst-b' : 'inst-a',
+          runId: number ? '1' : '2',
+          values: { Engine: { 'engine.enable': false, 'engine.rpm_cmd': 2200 } },
+        });
+        await expect(input).toHaveValue('2200');
+        await expect(button).toBeEnabled();
+        if (!number) await label.evaluate((element) => element.setAttribute('for', 'apply'));
+        await page.mouse.up();
+
+        // Browser-generated label forwarding must reach the button, but it must not write.
+        await expect(button).toHaveAttribute('data-clicks', '1');
+        await page.evaluate(() => fetch('/api/app'));
+        expect.soft(requests).toEqual([]);
+
+        await label.click();
+        await expect(button).toHaveAttribute('data-clicks', '2');
+        await expect
+          .poll(() => requests)
+          .toEqual([
+            expect.objectContaining(
+              number
+                ? {
+                    instance: 'inst-b',
+                    run_id: '1',
+                    writes: { Engine: { 'engine.rpm_cmd': 2200 } },
+                  }
+                : {
+                    instance: 'inst-a',
+                    run_id: '2',
+                    writes: { Engine: { 'engine.enable': true } },
+                  },
+            ),
+          ]);
+      } finally {
+        await server.stop();
+      }
+    });
+  }
+
+  test('keeps independent clicks, form Enter and selectOption after a canceled Space', async ({
+    page,
+  }) => {
+    const server = new MockGuiServer({
+      initialRun: { runId: '1' },
+      routes: { '/': { contentType: 'text/html', body: U1_U2_HTML } },
+    });
+    await server.start();
+    try {
+      await page.goto(server.urlFor('/'));
+      const part = page.locator('#sw-enable');
+      const button = part.locator('button');
+      await expect(button).toHaveAttribute('aria-disabled', 'false');
+      await button.evaluate((element) => {
+        element.id = 'enable-button';
+        const label = document.createElement('label');
+        label.htmlFor = element.id;
+        label.textContent = 'Enable engine';
+        element.after(label);
+        element.addEventListener(
+          'keyup',
+          (event) => {
+            if (event instanceof KeyboardEvent && event.key === ' ') event.preventDefault();
+          },
+          { once: true },
+        );
+        element.dispatchEvent(
+          new PointerEvent('click', { pointerId: 1, detail: 1, bubbles: true }),
+        );
+      });
+      await button.press('Space');
+      await page.evaluate(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await fetch('/api/app');
+      });
+      expect(server.recordedWrites).toHaveLength(0);
+
+      await button.evaluate((element) => element.click());
+      expect((await server.waitForRecordedWrite(1)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '1',
+        writes: { Engine: { 'engine.enable': expect.any(Boolean) } },
+      });
+      await expect(part).toHaveAttribute('data-write-status', 'applied');
+      await page
+        .locator('label[for="enable-button"]')
+        .evaluate((label) => (label as HTMLLabelElement).click());
+      expect((await server.waitForRecordedWrite(2)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '1',
+        writes: { Engine: { 'engine.enable': expect.any(Boolean) } },
+      });
+
+      const numberInput = page.locator('#num-rpm input');
+      await numberInput.fill('2370');
+      await numberInput.press('Enter');
+      expect((await server.waitForRecordedWrite(3)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '1',
+        writes: { Engine: { 'engine.rpm_cmd': 2370 } },
+      });
+
+      await page.locator('#sel-mode select').selectOption('2');
+      expect((await server.waitForRecordedWrite(4)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '1',
+        writes: { Engine: { 'engine.mode': 2 } },
+      });
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(4);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test('pins either mouse button chord and coalesces mouse plus Space; Enter repeat cannot retarget', async ({
+    page,
+  }) => {
+    const server = new MockGuiServer({
+      initialRun: { runId: '1' },
+      routes: { '/': { contentType: 'text/html', body: U1_U2_HTML } },
+    });
+    await server.start();
+    try {
+      await page.goto(server.urlFor('/'));
+      const part = page.locator('#sw-enable');
+      const button = part.locator('button');
+      const input = page.locator('#num-rpm input');
+      await expect(button).toHaveAttribute('aria-disabled', 'false');
+      await button.evaluate((element) => {
+        element.addEventListener('contextmenu', (event) => event.preventDefault());
+      });
+
+      for (const [first, second, runId, rpm] of [
+        ['right', 'left', '2', 2000],
+        ['left', 'right', '3', 3000],
+      ] as const) {
+        await button.hover();
+        await page.mouse.down({ button: first });
+        await page.mouse.down({ button: second });
+        server.switchTarget({
+          runId,
+          values: { Engine: { 'engine.enable': false, 'engine.rpm_cmd': rpm } },
+        });
+        await expect(input).toHaveValue(String(rpm));
+        await page.mouse.up({ button: 'left' });
+        await page.mouse.up({ button: 'right' });
+        await page.evaluate(() => fetch('/api/app'));
+        expect(server.recordedWrites).toHaveLength(Number(runId) - 2);
+        // The same chord begun on the new run proves each order can activate.
+        await page.mouse.down({ button: first });
+        await page.mouse.down({ button: second });
+        await page.mouse.up({ button: 'left' });
+        await page.mouse.up({ button: 'right' });
+        expect((await server.waitForRecordedWrite(Number(runId) - 1)).body).toMatchObject({
+          instance: 'inst-a',
+          run_id: runId,
+          writes: { Engine: { 'engine.enable': expect.any(Boolean) } },
+        });
+      }
+      await expect(part).toHaveAttribute('data-write-status', 'applied');
+
+      await button.focus();
+      await page.keyboard.down('Space');
+      await button.click();
+      await page.keyboard.up('Space');
+      expect((await server.waitForRecordedWrite(3)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '3',
+        writes: { Engine: { 'engine.enable': expect.any(Boolean) } },
+      });
+      await expect(part).toHaveAttribute('data-write-status', 'applied');
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(3);
+
+      await page.keyboard.down('Enter');
+      expect((await server.waitForRecordedWrite(4)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '3',
+        writes: { Engine: { 'engine.enable': expect.any(Boolean) } },
+      });
+      server.switchTarget({
+        runId: '4',
+        instance: 'inst-b',
+        values: { Engine: { 'engine.enable': false, 'engine.rpm_cmd': 4000 } },
+      });
+      await expect(input).toHaveValue('4000');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(4);
+
+      await button.press('Enter');
+      expect((await server.waitForRecordedWrite(5)).body).toMatchObject({
+        instance: 'inst-b',
+        run_id: '4',
+        writes: { Engine: { 'engine.enable': expect.any(Boolean) } },
+      });
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(5);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test('pins Space despite stopped keydown propagation and accepts a new Enter before Space is released', async ({
+    page,
+  }) => {
+    const server = new MockGuiServer({
+      initialRun: { runId: '1' },
+      routes: { '/': { contentType: 'text/html', body: U1_U2_HTML } },
+    });
+    await server.start();
+    try {
+      await page.goto(server.urlFor('/'));
+      const part = page.locator('#sw-enable');
+      const button = part.locator('button');
+      const input = page.locator('#num-rpm input');
+      await expect(button).toHaveAttribute('aria-disabled', 'false');
+      await page.evaluate(() => {
+        for (const type of ['keydown', 'keyup']) {
+          window.addEventListener(type, (event) => event.stopPropagation(), {
+            capture: true,
+            once: true,
+          });
+        }
+      });
+      await button.focus();
+      await page.keyboard.down('Space');
+      server.switchTarget({ runId: '2', values: { Engine: { 'engine.rpm_cmd': 2000 } } });
+      await expect(input).toHaveValue('2000');
+      await page.keyboard.up('Space');
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(0);
+
+      await button.press('Space');
+      expect((await server.waitForRecordedWrite(1)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '2',
+      });
+      await expect(button).toHaveAttribute('aria-disabled', 'false');
+
+      await page.keyboard.down('Space');
+      server.switchTarget({ runId: '3', values: { Engine: { 'engine.rpm_cmd': 3000 } } });
+      await expect(input).toHaveValue('3000');
+      await button.press('Enter');
+      expect((await server.waitForRecordedWrite(2)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '3',
+      });
+      await expect(button).toHaveAttribute('aria-disabled', 'false');
+      await page.keyboard.up('Space');
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(2);
+      await button.click();
+      expect((await server.waitForRecordedWrite(3)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '3',
+      });
+
+      await expect(button).toHaveAttribute('aria-disabled', 'false');
+      await button.focus();
+      await page.keyboard.down('Space');
+      await input.focus();
+      await button.focus();
+      await page.keyboard.up('Space');
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(3);
+
+      await button.press('Space');
+      expect((await server.waitForRecordedWrite(4)).body).toMatchObject({
+        instance: 'inst-a',
+        run_id: '3',
+      });
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(4);
     } finally {
       await server.stop();
     }

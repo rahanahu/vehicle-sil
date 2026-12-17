@@ -12,6 +12,8 @@ A screen of your own for the GUI server (`vehicle-sil-gui`) to serve, made of pa
 
 The parts, baseline CSS, and library are not in this directory: the page loads them from the GUI server (`/vsil/vehicle-sil-elements.css`, `/vsil/vehicle-sil-gui-elements.mjs`, and `/vsil/vehicle-sil-gui-client.mjs`).
 
+Use a mouse and keyboard for this screen. Touch, multitouch, pen and mixed input involving these devices are unsupported and can still send commands. If the run changes while you hold a control, release it and make a new selection. The custom **Throttle to 100 %** example demonstrates a direct API call. It selects a run on click. Use `<vsil-write>` to bind a value to the run at press time.
+
 ## Run it
 
 Pass this directory to the GUI server with `--web`.

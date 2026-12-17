@@ -6,6 +6,12 @@
 
 このページでは、導入手順、`connect()` と `createFront()` の使い分け、高水準レシピ、および 5 フレームワーク（Vanilla JS/TS・Angular・React・Vue・Svelte）での 21 種の `vsil-*` 部品の使い方を扱います。低水準の `createClient()` API、`variables.bind()`、公開エクスポート全一覧、プロトコルに近い詳細、開発者向けテストは [docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md) を参照してください。
 
+**対応する入力**　マウス、キーボード、両者の併用に対応します。タッチ、マルチタッチ、ペン、およびこれらを含む複合操作は保証対象外です。入力自体は遮断しないため、交代後の実行に書込みや停止要求が届くことがあります。
+
+組込みボタンは、ボタン本体、関連付け済みのラベル、または操作キーを押した時点で対象を記録します。対象が替わったら、いったん離してから押し直してください。単独の `.click()` は新しい操作です。API を直接呼ぶ場合は、対象を明示しない限り呼出時に対象が決まります。押下から解放までを扱う画面には組込み部品を推奨します。
+
+閉じた Shadow DOM では、キーイベントが部品に届くようにしてください。外側で押下と解放の両方を遮り、ブラウザーのクリックだけを通すと、単独操作と区別できず、交代後の実行に要求が届くことがあります。
+
 ## 目次
 
 - [入手とインポート](#入手とインポート)
@@ -416,7 +422,7 @@ const stop = (): void => {
 
 ### 6. モーメンタリ UI ボタン（`true -> false`）と `paused` / `running` 状態の扱い
 
-モーメンタリ UI ボタンは、押下中に `on`（既定 `true`）、離したときに `off`（既定 `false`）を書き込みます。これを手書きで安全に実装すると落とし穴が多く、高速タップで並行 `POST api/write` の順序が逆転して `true` が張り付く問題、ポインターキャプチャ無しでボタン外ドラッグしたときの `pointerup` 取りこぼし、タブ切替（`visibilitychange`）や `pagehide` での解放漏れ、`paused` 中に `await write(...)` を待って `applied()` が解決せずハングする問題などが起きます。次のどちらかの安全なパターンを選んでください。
+モーメンタリ UI ボタンは、押下中に `on`（既定 `true`）、離したときに `off`（既定 `false`）を書き込みます。これを手書きで安全に実装すると落とし穴が多く、素早い連打で並行 `POST api/write` の順序が逆転して `true` が張り付く問題、ポインターキャプチャ無しでボタン外ドラッグしたときの `pointerup` 取りこぼし、タブ切替（`visibilitychange`）や `pagehide` での解放漏れ、`paused` 中に `await write(...)` を待って `applied()` が解決せずハングする問題などが起きます。次のどちらかの安全なパターンを選んでください。
 
 - **`createMomentary()` + `bindMomentary()` を使う（ライブボタン・ペダル向け推奨）**: `enqueue()` を単一スロットで直列化して `on` による `off` 追い越しを防ぎ、複数入力ソース（ポインター＋キーボード）の参照カウント、ポインターキャプチャ、`blur` / `visibilitychange` / `pagehide`（`{ keepalive: true }`）および `running -> paused` 時のハングしない安全解放（一時停止中も操作したい場合は `{ allowWhilePaused: true }`）、オフライン解放や不明な `on` 後に自動補償 `off` を送らず `state.release_unconfirmed: true` として明示する処理を一括で扱います。
 - **一時停止中に明示的にステップ送りする**: `enqueue(true)` -> `client.time.step(stepMs)` -> `applied()` の後に `enqueue(false)` -> `client.time.step(stepMs)` -> `applied()` を実行します（またはレシピ 3 のように `atMs` + `runUntil()` で両エッジを予約します）。

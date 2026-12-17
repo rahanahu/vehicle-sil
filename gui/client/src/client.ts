@@ -759,6 +759,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   const client: ClientParts['client'] = {
     connection: {
       state: connection.state,
+      epoch: connection.epoch,
       failures: connection.failures,
       lastClose: connection.lastClose,
       tryAgainReason: connection.tryAgainReason,
@@ -769,6 +770,7 @@ export function buildClient(options: ClientOptions): ClientParts {
       session: session.session,
       currentTarget: () => session.currentTarget(),
       currentInstance: () => session.currentInstance(),
+      runSwitchSeq: () => session.runSwitchSeq(),
       ready: session.ready,
       allowed: session.allowed,
       runtime: session.runtime,

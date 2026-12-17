@@ -115,6 +115,7 @@ export class VsilRunControlsElement extends DraftPart {
   ];
 
   #intent: Intent | null = null;
+  #intentRevision = 0;
   #syncingAttr = false;
   readonly #authoredOptions = new Set<RunOptionAttr>();
   readonly #seededDrafts = new WeakSet<LaunchDraft>();
@@ -128,7 +129,9 @@ export class VsilRunControlsElement extends DraftPart {
     return copyIntent(this.#intent);
   }
   set intent(value: Intent | null) {
-    this.#intent = copyIntent(value);
+    const next = copyIntent(value);
+    if (next !== this.#intent) this.#intentRevision += 1;
+    this.#intent = next;
     this.#syncOptionsControl?.();
     this.#syncStartControl?.();
   }
@@ -335,6 +338,8 @@ export class VsilRunControlsElement extends DraftPart {
         root,
         tracker,
         alive,
+        // Both revisions are monotonic for this binding.
+        launchRevision: () => draft.get().revision + this.#intentRevision,
         action: () => {
           if (frontMismatch) {
             return Promise.reject(
@@ -357,8 +362,7 @@ export class VsilRunControlsElement extends DraftPart {
         tracker,
         alive,
         requireSameLink: false,
-        action: (target: RunTarget | null) =>
-          target !== null ? client.run.stop({ target }) : client.run.stop(),
+        action: (target) => client.run.stop({ target }),
       }),
     );
 
@@ -373,8 +377,7 @@ export class VsilRunControlsElement extends DraftPart {
         tracker,
         alive,
         requireSameLink: false,
-        action: (target: RunTarget | null) =>
-          target !== null ? client.run.forceStop({ target }) : client.run.forceStop(),
+        action: (target) => client.run.forceStop({ target }),
       }),
     );
     const force = h('span', { class: 'vsil-force' }, forceBtn, forceWhy);
@@ -741,10 +744,7 @@ export class VsilTimeControlsElement extends Part {
     const stepLabel = () => this.getAttribute('label-step') ?? uiText('step');
     const untilLabel = () => this.getAttribute('label-run-until') ?? uiText('run-until');
 
-    const makeTimeButton = (
-      label: string,
-      action: (target: RunTarget | null) => Promise<unknown>,
-    ) => {
+    const makeTimeButton = (label: string, action: (target: RunTarget) => Promise<unknown>) => {
       const btn = h('button', { type: 'button' }, label);
       const why = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
       why.hidden = true;
@@ -763,21 +763,13 @@ export class VsilTimeControlsElement extends Part {
       return { btn, why };
     };
 
-    const pause = makeTimeButton(pauseLabel(), (target) =>
-      target !== null ? client.time.pause({ target }) : client.time.pause(),
-    );
-    const resume = makeTimeButton(resumeLabel(), (target) =>
-      target !== null ? client.time.resume({ target }) : client.time.resume(),
-    );
+    const pause = makeTimeButton(pauseLabel(), (target) => client.time.pause({ target }));
+    const resume = makeTimeButton(resumeLabel(), (target) => client.time.resume({ target }));
     const step = makeTimeButton(stepLabel(), (target) =>
-      target !== null
-        ? client.time.step(Number(stepMs.value), { target })
-        : client.time.step(Number(stepMs.value)),
+      client.time.step(Number(stepMs.value), { target }),
     );
     const runUntil = makeTimeButton(untilLabel(), (target) =>
-      target !== null
-        ? client.time.runUntil(Number(untilMs.value), { target })
-        : client.time.runUntil(Number(untilMs.value)),
+      client.time.runUntil(Number(untilMs.value), { target }),
     );
     const speedWhy = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
     speedWhy.hidden = true;

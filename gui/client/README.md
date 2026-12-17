@@ -6,6 +6,12 @@ Zero-dependency TypeScript client library and custom elements for the `vehicle-s
 
 Use this page for onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and embedding the 21 `vsil-*` custom elements across Vanilla JS/TS, Angular, React, Vue, and Svelte. For the low-level `createClient()` API, `variables.bind()`, full export tables, wire-adjacent details, and contributor tests, see [docs/gui-client-low-level.md](../../docs/gui-client-low-level.md).
 
+**Desktop input.** Use a mouse, a keyboard, or both. Touch, multitouch, pen input and combinations involving them are unsupported. They can still trigger actions, including writes or a stop on a replacement run.
+
+The built-in buttons remember the target when you press the button, an associated label, or an activation key. If the target changes, release and press again. A standalone `.click()` starts its own action. A direct API call chooses its target when called unless you supply one. Prefer the built-in parts for interactions that span multiple events.
+
+In a closed shadow tree, let keyboard events reach the control. If a host hides both key events but allows the native click, it may look like a standalone activation and act on the replacement run.
+
 ## Contents
 
 - [Installing and importing](#installing-and-importing)
@@ -416,7 +422,7 @@ const stop = (): void => {
 
 ### 6. Momentary UI buttons (`true -> false`) and `paused` vs `running`
 
-A momentary UI button writes `on` (default `true`) while pressed and `off` (default `false`) on release. Writing this safely by hand is error-prone: fast taps can reorder concurrent `POST api/write` calls (`false` overtaken by `true`), dragging outside the button without pointer capture misses `pointerup`, tab switches (`visibilitychange`) or `pagehide` can leave the control stuck on, and awaiting `write(...)` while `paused` waits indefinitely for a virtual-time step (`applied()` does not settle while time is stopped). Choose one of two safe patterns:
+A momentary UI button writes `on` (default `true`) while pressed and `off` (default `false`) on release. Writing this safely by hand is error-prone: rapid presses can reorder concurrent `POST api/write` calls (`false` overtaken by `true`), dragging outside the button without pointer capture misses `pointerup`, tab switches (`visibilitychange`) or `pagehide` can leave the control stuck on, and awaiting `write(...)` while `paused` waits indefinitely for a virtual-time step (`applied()` does not settle while time is stopped). Choose one of two safe patterns:
 
 - **Use `createMomentary()` + `bindMomentary()` (recommended for live buttons and pedals)**: serializes `enqueue()` writes so `on` never overtakes `off`, tracks multi-source holds (pointer + keyboard), captures pointers, releases on `blur` / `visibilitychange` / `pagehide` (`{ keepalive: true }`) and on `running -> paused` without hanging (pass `{ allowWhilePaused: true }` to allow holding while paused), and surfaces `state.release_unconfirmed: true` (never sending an automatic compensating `off`) if released while offline or after an uncertain `on`.
 - **Step explicitly while paused**: use `enqueue(true)` -> `client.time.step(stepMs)` -> `applied()`, then `enqueue(false)` -> `client.time.step(stepMs)` -> `applied()` (or schedule both edges with `atMs` + `runUntil()` as in Recipe 3).

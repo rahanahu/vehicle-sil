@@ -67,7 +67,7 @@
 
 | 種類 | 名前 |
 | --- | --- |
-| 型 | `ClientConnection`（`state`、`failures`、`lastClose`、`tryAgainReason`、`onBatch`、`onUnreadable`） |
+| 型 | `ClientConnection`（`state`、`epoch`、`failures`、`lastClose`、`tryAgainReason`、`onBatch`、`onUnreadable`） |
 | 型 | `ConnectionState`、`CloseInfo` |
 | 定数 | `BATCH_MS`（`100`）、`TRY_AGAIN_LATER` |
 
@@ -75,7 +75,7 @@
 
 | 種類 | 名前 |
 | --- | --- |
-| 型 | `ClientSession`（`session`、`currentTarget`、`currentInstance`、`ready`、`allowed`、`runtime`、`timelines`、`lastEventAt`、`notices`、`rejected`、`incompatible`、`onMessages`、`report`、`dismissNotice`） |
+| 型 | `ClientSession`（`session`、`currentTarget`、`runSwitchSeq`、`currentInstance`、`ready`、`allowed`、`runtime`、`timelines`、`lastEventAt`、`notices`、`rejected`、`incompatible`、`onMessages`、`report`、`dismissNotice`） |
 | 型 | `Notice`、`SessionView`、`ParticipantView`、`LauncherView`、`LogLine`、`LogSource`、`TimeView`、`CommandView`、`RunOutcome`、`LauncherAnswer` |
 | 関数 | `runOutcome`、`phaseIndex`、`isHolding`、`isLauncherAlive`、`isLauncherFinishing`、`isRunActive`、`isSessionRunning`、`isScenarioHandedOver`、`isScenarioRunning`、`launcherAnswer` |
 
@@ -84,6 +84,8 @@
 順序付きの通知（`session`、`event`、`allowed`、`runtime`、`variables`、`availability`、`operation`、`can_status`、`error`、`synced`）は、`(instance, run_id, stream_seq)` で順序付けられた単一の WebSocket ストリームで届きます（`can_frames` バッチは `stream_seq` の対象外で帯域外に届きます）。制御フレーム（`synced`、`operation`、`error`、およびランチャーの `command` イベント）は `batchMs` を待たずマイクロタスクで即時フラッシュされます。HTTP の変更操作（`api/run`、`api/stop-session`、`api/prepare`、`api/time`、`api/write`）は受領応答を返し、状態の更新は WebSocket ストリームで届きます。
 
 `currentTarget()` は現在の `{ run_id, instance }` を返し、不明なら `null` を返します。`currentInstance()` は実行がなくても直近に認証したサーバーのインスタンスを返し、切断中も保持します。同じインスタンスと実行への再接続では `{ instance, run_id, after_stream_seq }` を送ってそのカーソル以後のログイベントだけを再送してもらい、サーバーのインスタンスが変わったときは新しい `hello` から取り直します。
+
+同じクライアント内で、操作の開始時と確定時に世代を比較できます。`session.runSwitchSeq()` は実行やサーバーの交代で変わります。一括通知の途中で元の対象に戻った場合や、実行のない状態でサーバーが交代した場合も検出できます。`connection.epoch.get()` は同じ実行への再接続でも変わります。値を保存して別のクライアントと比較したり、送信先の指定に使ったりしないでください。
 
 ### 実行の操作
 

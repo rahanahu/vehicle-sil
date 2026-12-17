@@ -49,6 +49,132 @@ afterEach(() => {
 });
 
 describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () => {
+  it.each(['read', 'remount', 'transfer'] as const)(
+    'handles front close notification during retirement: %s',
+    async (mode) => {
+      const session = document.createElement('vsil-session');
+      document.body.append(session);
+      const old = session.front as FakeFront;
+      const borrowed = fakeFront();
+      let readFront: typeof old | undefined;
+      let draft: ReturnType<typeof createLaunchDraft> | undefined;
+      let speed: ReturnType<typeof createSpeedPreference> | undefined;
+      vi.spyOn(old, 'close').mockImplementation(() => {
+        if (mode === 'remount') document.body.append(session);
+        if (mode === 'transfer') session.client = borrowed;
+        readFront = session.front as FakeFront;
+        draft = session.draft;
+        speed = session.speedPreference;
+      });
+      session.remove();
+      await settle();
+      expect(old.close).toHaveBeenCalledTimes(1);
+      expect(readFront).not.toBe(old);
+      if (mode === 'transfer') expect(readFront).toBe(borrowed);
+      if (mode === 'read') expect(readFront!.close).toHaveBeenCalledTimes(1);
+      if (mode === 'remount') expect(readFront).toBe(session.front);
+      expect(draft!.get().disposed).toBe(mode !== 'remount');
+      expect(speed!.get().disposed).toBe(mode !== 'remount');
+      expect(borrowed.close).not.toHaveBeenCalled();
+      if (mode === 'remount') {
+        expect(session.front).not.toBe(old);
+        session.remove();
+        await settle();
+      }
+      expect(borrowed.subscriptions()).toBe(0);
+    },
+  );
+  it.each([false, true])(
+    'closes a front created during teardown (reinsert: %s)',
+    async (reinsert) => {
+      const borrowed = fakeFront();
+      const session = document.createElement('vsil-session');
+      session.client = borrowed;
+      document.body.append(session);
+      const old = session.draft;
+      old.subscribe((state) => {
+        if (!state.disposed) return;
+        session.client = null;
+        session.draft.get();
+        session.speedPreference.get();
+        void session.front;
+        if (reinsert) document.body.append(session);
+      });
+      session.remove();
+      await settle();
+      const owned = created.fronts[0]!;
+      expect(owned.close).toHaveBeenCalledTimes(reinsert ? 0 : 1);
+      expect(borrowed.close).not.toHaveBeenCalled();
+      if (!reinsert) {
+        document.body.append(session);
+        expect(session.front).not.toBe(owned);
+      } else {
+        expect(session.front).toBe(owned);
+      }
+      expect(session.draft.get().disposed).toBe(false);
+      const remounted = session.front;
+      session.remove();
+      await settle();
+      expect(remounted.close).toHaveBeenCalledTimes(1);
+      expect(borrowed.close).not.toHaveBeenCalled();
+    },
+  );
+  it.each(['draft', 'speed', 'switch', 'null'] as const)(
+    'retires resources read during detached disposal: %s',
+    async (mode) => {
+      const a = fakeFront();
+      const b = fakeFront();
+      const session = document.createElement('vsil-session');
+      session.client = a;
+      document.body.append(session);
+      const old = session.draft;
+      let replacement = old;
+      old.subscribe((state) => {
+        if (!state.disposed) return;
+        if (mode === 'switch') session.client = b;
+        if (mode === 'speed') session.speedPreference.get();
+        else replacement = session.draft;
+      });
+      session.remove();
+      if (mode === 'null') session.client = null;
+      else if (mode !== 'switch') session.client = b;
+      await settle();
+      if (mode === 'switch') expect(replacement).not.toBe(old);
+      expect(replacement.get().disposed).toBe(true);
+      expect(a.subscriptions()).toBe(0);
+      expect(b.subscriptions()).toBe(0);
+      expect(a.close).not.toHaveBeenCalled();
+      expect(b.close).not.toHaveBeenCalled();
+      document.body.append(session);
+      const fresh = session.draft;
+      expect(fresh).not.toBe(old);
+      expect(fresh.get().disposed).toBe(false);
+      session.remove();
+      await settle();
+      expect(a.subscriptions() + b.subscriptions()).toBe(0);
+    },
+  );
+
+  it('preserves the replacement during a same-turn move and retires it on final removal', async () => {
+    const a = fakeFront();
+    const b = fakeFront();
+    const session = document.createElement('vsil-session');
+    session.client = a;
+    document.body.append(session);
+    const old = session.draft;
+    session.remove();
+    session.client = b;
+    const replacement = session.draft;
+    replacement.update({ start_paused: true });
+    document.body.append(session);
+    await settle();
+    expect(old.get().disposed).toBe(true);
+    expect(session.draft).toBe(replacement);
+    expect(replacement.get().selection.start_paused).toBe(true);
+    session.remove();
+    await settle();
+    expect(b.subscriptions()).toBe(0);
+  });
   it('creates an owned Front once at connectedCallback after attributes/properties are set, and closes only after microtask if still disconnected', async () => {
     const session = document.createElement('vsil-session');
     session.url = 'http://127.0.0.1:8765/';

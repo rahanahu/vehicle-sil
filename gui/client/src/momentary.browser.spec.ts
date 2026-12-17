@@ -102,15 +102,15 @@ describe('bindMomentary (Chromium real DOM)', () => {
     http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
     await flushMicrotasks();
 
-    // Touch press + pointercancel releases and calls releasePointerCapture
+    // Primary mouse press + pointercancel releases and calls releasePointerCapture
     button.dispatchEvent(
-      new PointerEvent('pointerdown', { pointerId: 4, pointerType: 'touch', button: 0 }),
+      new PointerEvent('pointerdown', { pointerId: 4, pointerType: 'mouse', button: 0 }),
     );
     expect(button.classList.contains('active')).toBe(true);
     http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
     await flushMicrotasks();
 
-    button.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 4, pointerType: 'touch' }));
+    button.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 4, pointerType: 'mouse' }));
     expect(hasCap).toHaveBeenCalledWith(4);
     expect(relCap).toHaveBeenCalledWith(4);
     expect(button.classList.contains('active')).toBe(false);
