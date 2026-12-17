@@ -279,6 +279,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   let checkInFlightIsAuto = false;
   let checkSeq = 0;
   let checkAbort: AbortController | null = null;
+  const abortedCheckCounts = new Map<string, number>();
 
   let autoCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let scheduledAutoCheckKey: string | null = null;
@@ -291,6 +292,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   const mutationListeners = new Set<(cause: 'draft-changed' | 'closed') => void>();
 
   let lastObservedConfirmedFile: string | null = null;
+  let lastServerDefaultFile: string | null = null;
   let priorServerDefaultFile: string | null = null;
   let lastObservedLink = front.status.get().link;
 
@@ -580,14 +582,38 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         return;
       }
 
+      const needsFresh = opts.fresh || (abortedCheckCounts.get(req.key) ?? 0) > 0;
       const checkOptions: { file: string; signal: AbortSignal; fresh?: boolean } = {
         file: req.file,
         signal: ac.signal,
-        ...(opts.fresh ? { fresh: true } : {}),
+        ...(needsFresh ? { fresh: true } : {}),
       };
+
+      let frontSettled = false;
+      let markedAbortedKey = false;
+      const markInFlightAborted = () => {
+        if (frontSettled || markedAbortedKey) return;
+        markedAbortedKey = true;
+        abortedCheckCounts.set(req.key, (abortedCheckCounts.get(req.key) ?? 0) + 1);
+      };
+      const clearInFlightAborted = () => {
+        frontSettled = true;
+        try {
+          ac.signal.removeEventListener('abort', markInFlightAborted);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        if (!markedAbortedKey) return;
+        markedAbortedKey = false;
+        const next = (abortedCheckCounts.get(req.key) ?? 1) - 1;
+        if (next <= 0) abortedCheckCounts.delete(req.key);
+        else abortedCheckCounts.set(req.key, next);
+      };
+      ac.signal.addEventListener('abort', markInFlightAborted, { once: true });
 
       front.check(req.intent, checkOptions).then(
         (result) => {
+          clearInFlightAborted();
           if (settled) return;
           settled = true;
           cleanupListeners();
@@ -644,6 +670,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           resolve(result);
         },
         (error: unknown) => {
+          clearInFlightAborted();
           if (settled) return;
           settled = true;
           cleanupListeners();
@@ -763,10 +790,11 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     }, checkDelayMs);
   };
 
-  const invalidateStaleInFlightCheck = (): void => {
+  const invalidateStaleInFlightCheck = (currentKey?: string | null): void => {
     if (checkInFlightKey === null) return;
-    const currentKey = snapshotWritable.get().checkRequest?.key ?? null;
-    if (currentKey !== checkInFlightKey) {
+    const key =
+      currentKey !== undefined ? currentKey : (snapshotWritable.get().checkRequest?.key ?? null);
+    if (key !== checkInFlightKey) {
       abortInFlightCheck(
         new ActionError(
           'draft-changed',
@@ -834,8 +862,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           truncated: list.truncated,
           error: null,
         });
+        invalidateStaleInFlightCheck(buildSnapshot().checkRequest?.key ?? null);
         commit();
-        invalidateStaleInFlightCheck();
         maybeScheduleAutoCheck();
         return items;
       },
@@ -859,21 +887,41 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           truncated: false,
           error: err,
         });
+        invalidateStaleInFlightCheck(buildSnapshot().checkRequest?.key ?? null);
         commit();
-        invalidateStaleInFlightCheck();
         maybeScheduleAutoCheck();
         throw err;
       },
     );
   };
 
-  const syncConfirmedFileAndCommit = (forceClearCheck = false): LaunchDraftSnapshot => {
+  const syncConfirmedFileAndCommit = (
+    forceClearCheck = false,
+    beforeStartKey?: string | null,
+  ): LaunchDraftSnapshot => {
     const pre = buildSnapshot();
     const nextFile = pre.file;
-    const confirmedChanged = nextFile !== lastObservedConfirmedFile;
+    const prevObservedFile = lastObservedConfirmedFile;
+    const confirmedChanged = nextFile !== prevObservedFile;
 
+    if (
+      confirmedChanged &&
+      mode === 'server-default' &&
+      coreState.selection.file.kind === 'unset' &&
+      (prevObservedFile !== null ||
+        (lastServerDefaultFile !== null && nextFile !== null && nextFile !== lastServerDefaultFile))
+    ) {
+      const cleared = reduceLaunchDraft(coreState, { type: 'clear-file-scoped' });
+      if (cleared.changed) {
+        coreState = cleared.state;
+        revision += 1;
+      }
+    }
+
+    let abortedInternal = false;
     if (confirmedChanged || forceClearCheck) {
-      if (confirmedChanged && checkInFlightKey !== null) {
+      if (confirmedChanged && (prevObservedFile !== null || checkInFlightKey !== null)) {
+        abortedInternal = true;
         notifyInternalAbort('draft-changed');
       }
       clearCheckForFileChange();
@@ -882,6 +930,13 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     let pendingScenarios: { file: string; seq: number; ac: AbortController } | null = null;
     if (confirmedChanged) {
       lastObservedConfirmedFile = nextFile;
+      if (
+        mode === 'server-default' &&
+        coreState.selection.file.kind === 'unset' &&
+        nextFile !== null
+      ) {
+        lastServerDefaultFile = nextFile;
+      }
       if (nextFile !== null) {
         if (loadScenarios === 'auto') {
           const prepared = prepareScenariosFetch(nextFile);
@@ -898,6 +953,20 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         );
         scenariosState = IDLE_SCENARIOS;
       }
+    }
+
+    if (!confirmedChanged && (beforeStartKey !== undefined || checkInFlightKey !== null)) {
+      const preCommit = buildSnapshot();
+      const preCommitStartKey = preCommit.startRequest?.key ?? null;
+      if (
+        !abortedInternal &&
+        beforeStartKey !== undefined &&
+        beforeStartKey !== null &&
+        preCommitStartKey !== beforeStartKey
+      ) {
+        notifyInternalAbort('draft-changed');
+      }
+      invalidateStaleInFlightCheck(preCommit.checkRequest?.key ?? null);
     }
 
     const snap = commit();
@@ -1033,6 +1102,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     cancelAutoCheckTimer();
     if (reduced.fileChanged) {
       priorServerDefaultFile = null;
+      lastServerDefaultFile = null;
       clearCheckForFileChange();
     } else if (checkInFlightKey !== null) {
       abortInFlightCheck(
@@ -1058,12 +1128,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       checkErrorKey = null;
     }
     lastObservedLink = nextLink;
-    syncConfirmedFileAndCommit(false);
-    const afterStartKey = snapshotWritable.get().startRequest?.key ?? null;
-    if (beforeStartKey !== null && afterStartKey !== beforeStartKey) {
-      notifyInternalAbort('draft-changed');
-    }
-    invalidateStaleInFlightCheck();
+    syncConfirmedFileAndCommit(false, beforeStartKey);
   };
 
   const unsubs: (() => void)[] = [
@@ -1242,7 +1307,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       readonly initialFilePolicy?: 'none' | 'default' | undefined;
     }): void => {
       if (disposed || mode !== 'server-default') return;
-      priorServerDefaultFile = lastObservedConfirmedFile;
+      priorServerDefaultFile = lastObservedConfirmedFile ?? lastServerDefaultFile;
+      lastServerDefaultFile = null;
       mode = 'selector';
       if (enableOptions?.initialFilePolicy !== undefined) {
         initialFilePolicy = enableOptions.initialFilePolicy;
@@ -1437,6 +1503,11 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
       const entryRevision = revision;
       const entryStartKey = initialSnap.startRequest.key;
+      const entryInstance = front.low.session.currentInstance();
+      const entryRunId = front.low.session.session.get()?.id ?? null;
+      const hasSessionDrifted = (): boolean =>
+        front.low.session.currentInstance() !== entryInstance ||
+        (front.low.session.session.get()?.id ?? null) !== entryRunId;
       const preSendAc = new AbortController();
       let preSendAbortError: ActionError | null = null;
 
@@ -1451,6 +1522,15 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         );
         preSendAc.abort(preSendAbortError);
       };
+      const onSessionDrift = () => {
+        if (preSendAbortError !== null || !hasSessionDrifted()) return;
+        preSendAbortError = new ActionError(
+          'draft-changed',
+          'the registered run changed before start was sent',
+          'refused',
+        );
+        preSendAc.abort(preSendAbortError);
+      };
       const onCallerAbort = () => {
         if (preSendAbortError !== null) return;
         preSendAbortError = abortedReason(
@@ -1460,8 +1540,16 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         preSendAc.abort(preSendAbortError);
       };
 
+      let stopSessionWatch: (() => void) | null = null;
+      let stopStatusWatch: (() => void) | null = null;
       const detachPreSendListeners = () => {
         mutationListeners.delete(onDraftAbort);
+        const unsubSession = stopSessionWatch;
+        stopSessionWatch = null;
+        unsubSession?.();
+        const unsubStatus = stopStatusWatch;
+        stopStatusWatch = null;
+        unsubStatus?.();
         if (disconnectOptions?.signal) {
           try {
             disconnectOptions.signal.removeEventListener('abort', onCallerAbort);
@@ -1519,6 +1607,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       try {
         // Attach abort listeners BEFORE commit() so synchronous re-entry inside subscribers is caught.
         mutationListeners.add(onDraftAbort);
+        stopSessionWatch = front.low.session.session.subscribe(onSessionDrift);
+        stopStatusWatch = front.status.subscribe(onSessionDrift);
         disconnectOptions?.signal?.addEventListener('abort', onCallerAbort, { once: true });
         commit();
 
@@ -1528,6 +1618,13 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           throw new ActionError(
             'closed',
             'the launch draft was disposed before start was sent',
+            'refused',
+          );
+        }
+        if (hasSessionDrifted()) {
+          throw new ActionError(
+            'draft-changed',
+            'the registered run changed before start was sent',
             'refused',
           );
         }
@@ -1563,6 +1660,13 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           throw new ActionError(
             'draft-changed',
             'launch draft changed before start was sent',
+            'refused',
+          );
+        }
+        if (hasSessionDrifted()) {
+          throw new ActionError(
+            'draft-changed',
+            'the registered run changed before start was sent',
             'refused',
           );
         }
