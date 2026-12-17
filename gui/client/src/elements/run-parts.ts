@@ -1020,6 +1020,10 @@ export class VsilTimeControlsElement extends Part {
         applyControl(entry.item.btn, entry.item.why, entry.ctrl, true);
       }
       applyControl(resume.btn, resume.why, controls.resume, false);
+      if (borrowed.manual.busy) {
+        step.btn.setAttribute('aria-disabled', 'true');
+        resume.btn.setAttribute('aria-disabled', 'true');
+      }
 
       // Idle: the choice sets operator preferred speed for the next run, so "no run is going" does not apply.
       // When idle real-time lock is active (e.g. outside bridge in draft), surface `realTimeLock.reason` visibly.
@@ -1069,6 +1073,7 @@ export class VsilTimeControlsElement extends Part {
       }
     };
 
+    this.own(borrowed.manual.changes.subscribe(syncControls));
     this.own(
       watch(client.controls, (controls) => {
         stepMs.min = String(controls.step.min_ms);

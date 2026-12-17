@@ -56,6 +56,7 @@ import {
 import { outsideRows } from './front-outside';
 import { RunHandleRegistry } from './front-run-handle';
 import { CheckMetadataCache } from './front-staged';
+import { ownedManualInputs } from './manual-inputs';
 import { runFrontSweep } from './front-sweep';
 import {
   computeWriteDeadline,
@@ -966,6 +967,9 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
     writable: false,
   });
 
+  Object.defineProperty(front, Symbol.for('vehicle-sil.manual-factory'), {
+    value: ownedManualInputs,
+  });
   return front;
 }
 

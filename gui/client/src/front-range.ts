@@ -207,7 +207,10 @@ export function bindRangeControl(
   const syncDomFromView = (view: VariableView): void => {
     if (unbound) return;
     const { min, max, ranged } = effectiveRangeOf(view);
-    input.disabled = !view.can_write || (internal?.requireRange === true && !ranged);
+    input.disabled =
+      !view.can_write ||
+      (manual?.busy === true && view.info?.role !== 'parameter') ||
+      (internal?.requireRange === true && !ranged);
     // Never overwrite input.min/max/step/value while a pointer/key gesture or pending trailing
     // `change` window is active: mutating min/max/step runs HTML <input type="range"> value
     // sanitization (§4.10.5.1.13) and clamps input.value mid-drag. Once unlocked, write

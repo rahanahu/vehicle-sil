@@ -1,3 +1,5 @@
+import { clientPartsOf } from './client';
+import { isAbortSignalLike } from './variables';
 import { isRunBusy } from './front-staged';
 // Stateful, DOM-independent launch draft coordinator (`createLaunchDraft`).
 // Owns config/scenario list loading, revision-guarded async checks, running-edit deferred checks,
@@ -364,6 +366,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     if (!file) return null;
     const session = front.low.session.session.get();
     const check = checkResult ?? (session?.file === file ? session.check : null);
+    if ((check?.variant ?? null) !== coreState.selection.variant) return null;
     return check?.file && check.file !== file ? null : check;
   };
 
@@ -1667,8 +1670,17 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           'refused',
         );
       }
+      if (signal !== undefined && !isAbortSignalLike(signal)) {
+        throw new ActionError('invalid-argument', 'invalid signal', 'refused');
+      }
+      const startInProgress = () =>
+        front.low.run.starting.get() || clientPartsOf(front.low)?.lifecycleGate.isActive();
+      if (startInProgress()) throw new ActionError('busy', 'start in progress', 'refused');
       const run = front.run.attach(pin.target);
-      if (run.staged_operation !== null) {
+      if (
+        run.staged_operation !== null ||
+        sameRunTarget(clientPartsOf(front.low)?.runControl.missingParameters ?? null, pin.target)
+      ) {
         throw new ActionError(
           'reset-parameters-unavailable',
           'this run used Step-0 parameters that are unavailable for reset',
@@ -1739,6 +1751,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       };
       mutationListeners.add(onDraftAbort);
       const subscriptions = [
+        front.low.run.starting.subscribe((busy) => {
+          if (busy) ac.abort(resetError('busy', 'concurrent start before handoff'));
+        }),
         sessionSource.subscribe(recheck),
         front.low.limits.subscribe(recheck),
         front.status.subscribe(recheck),
@@ -1781,6 +1796,12 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
             checked.findings,
           );
         }
+        if (startInProgress()) throw resetError('busy', 'start in progress');
+        if (
+          run.staged_operation !== null ||
+          sameRunTarget(clientPartsOf(front.low)?.runControl.missingParameters ?? null, pin.target)
+        )
+          throw resetError('reset-parameters-unavailable', 'cannot reproduce Step-0');
         if (isRunActive(sessionSource.get())) {
           stopped = true;
           if (front.status.get().run !== 'stopping') {
@@ -1798,7 +1819,10 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         detach();
         requireValid();
         const forward: RunStartOptions = { file: session.file, signal, waitUntil, timeoutMs };
-        const guard: LaunchStartGuard = (limits) => validatePin() ?? validateLimits(limits);
+        const guard: LaunchStartGuard = Object.assign(
+          (limits: AppInfo['limits']) => validatePin() ?? validateLimits(limits),
+          { reset: true },
+        );
         Object.defineProperty(forward, launchStartGuard, { value: guard });
         return await front.run.start(intent, forward);
       } catch (error) {

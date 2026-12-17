@@ -13,7 +13,7 @@ import {
 } from './launch-draft-rules';
 import type { Speed } from './protocol';
 import { isRunActive } from './session-state';
-import { type ErrorSink, type Readable, Writable, rethrowLater } from './values';
+import { type ErrorSink, type Readable, Writable, rethrowLater, subscribeReadable } from './values';
 
 /** Real-time lock view surfaced by `SpeedPreference`. */
 export interface SpeedPreferenceRealTimeLock extends RealTimeLockInfo {
@@ -163,6 +163,13 @@ export function createSpeedPreference(
       ? { pin: lifetime.capture(), confirmed: speed !== null }
       : null;
   let observed = observation(currentSpeed());
+  let last = lifetime.capture();
+  let epoch = front.low.connection.epoch.get();
+  const freshEnd = () =>
+    last.ready &&
+    epoch === front.low.connection.epoch.get() &&
+    !lifetime.isSameRun(last) &&
+    front.low.session.ready.get();
   const preferredWritable = new Writable<DraftSpeed | null>(
     currentSpeed() ?? initialPreferred,
     Object.is,
@@ -289,6 +296,9 @@ export function createSpeedPreference(
   };
   const onClockOrSessionChange = (): void => {
     if (disposed) return;
+    const fresh = freshEnd();
+    last = lifetime.capture();
+    epoch = front.low.connection.epoch.get();
     const sample = currentSpeed();
     const same = observed && lifetime.isCurrent(observed.pin);
     if (isRunBusy(front.status.get().run)) {
@@ -300,7 +310,7 @@ export function createSpeedPreference(
     // A WS batch can contain the first target report and the end of this
     // run. Only consume the final state once, never from a replay.
     const final =
-      same && front.status.get().link === 'online'
+      (same || fresh) && front.status.get().link === 'online'
         ? validTarget(front.low.session.session.get()?.launcherState?.speed)
         : null;
     observed = null;
@@ -316,7 +326,26 @@ export function createSpeedPreference(
   ];
 
   const readonlyView = viewWritable.readonly();
-  const readonlyPreferred = Object.freeze(preferredWritable.readonly());
+  const preferredNow = () => {
+    if (disposed || front.status.get().link !== 'online') return preferredWritable.get();
+    if (isRunBusy(front.status.get().run)) return currentSpeed() ?? preferredWritable.get();
+    return freshEnd() || (observed && lifetime.isCurrent(observed.pin))
+      ? (validTarget(front.low.session.session.get()?.launcherState?.speed) ??
+          preferredWritable.get())
+      : preferredWritable.get();
+  };
+  const readonlyPreferred: Readable<DraftSpeed | null> = Object.freeze({
+    get: preferredNow,
+    subscribe: (
+      listener: (value: DraftSpeed | null) => void,
+      options?: import('./values').SubscribeOptions,
+    ) =>
+      subscribeReadable(
+        { get: preferredNow, subscribeRaw: preferredWritable.readonly().subscribe },
+        listener,
+        options,
+      ),
+  });
 
   const pref: SpeedPreference = {
     get: readonlyView.get,
@@ -368,6 +397,10 @@ export function createSpeedPreference(
           'refused',
         );
       }
+      // An explicit idle edit wins even inside the notification ending this run.
+      observed = null;
+      last = lifetime.capture();
+      epoch = front.low.connection.epoch.get();
       if (!Object.is(preferredWritable.get(), value)) commitTarget(value);
     },
 

@@ -170,14 +170,15 @@ export function assertParameterMeta(
   return null;
 }
 
-/** Bounded per-file cache of variable role metadata observed from `front.check()`. */
+/** Bounded file/variant cache of variable role metadata observed from `front.check()`. */
 export class CheckMetadataCache {
   private readonly maxFiles = 16;
   private readonly byFile = new Map<string, Map<string, ParameterMeta>>();
 
   record(result: CheckResult, fallbackFile?: string | null): void {
-    const fileKey = result.file ?? fallbackFile ?? null;
-    if (!fileKey) return;
+    const file = result.file ?? fallbackFile;
+    if (!file) return;
+    const fileKey = JSON.stringify([file, result.variant ?? null]);
     const map = new Map<string, ParameterMeta>();
     let hasAny = false;
     for (const participant of result.participants) {
@@ -197,9 +198,13 @@ export class CheckMetadataCache {
     }
   }
 
-  lookup(file: string | null, ref: VariableRef): ParameterMeta | null {
+  lookup(file: string | null, variant: string | undefined, ref: VariableRef): ParameterMeta | null {
     if (!file) return null;
-    return this.byFile.get(file)?.get(`${ref.peer}\u0000${ref.name}`) ?? null;
+    return (
+      this.byFile
+        .get(JSON.stringify([file, variant ?? null]))
+        ?.get(`${ref.peer}\u0000${ref.name}`) ?? null
+    );
   }
 
   clear(): void {

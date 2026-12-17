@@ -1,3 +1,4 @@
+import { pauseStopPointOf, type PauseStopPoint } from './variable-state';
 import type { GuiClient } from './client';
 import { sameOptionalRunTarget, type ClientSession, type RunTarget } from './session';
 
@@ -9,8 +10,8 @@ export interface RunInputPin {
 
 export interface RunInputLifetime {
   capture(): RunInputPin;
-  /** Checks the original run or idle baseline and connection before committing. */
-  isCurrent(pin: RunInputPin | null): pin is RunInputPin;
+  /** Checks the original run or idle baseline and connection. Use 'point' for edits tied to a pause. */
+  isCurrent(pin: RunInputPin | null, scope?: 'run' | 'point'): pin is RunInputPin;
   /** Checks run identity across reconnects, for operations whose contract permits it. */
   isSameRun(pin: RunInputPin | null): pin is RunInputPin;
 }
@@ -20,9 +21,25 @@ interface Origin {
   readonly instance: string | null;
   readonly runSequence: number;
   readonly connectionEpoch: number;
+  readonly point: PauseStopPoint | null;
 }
 
-const origins = new WeakMap<RunInputPin, Origin>();
+const originKey = Symbol.for('vehicle-sil.input-origin');
+const originOf = (pin: RunInputPin): Origin | undefined =>
+  Object.getOwnPropertyDescriptor(pin, originKey)?.value;
+
+export function sameInputPoint(pin: RunInputPin): boolean {
+  const origin = originOf(pin);
+  if (!origin) return false;
+  const a = origin.point;
+  const b = pauseStopPointOf(origin.session.session.get());
+  return (
+    a?.paused === b?.paused &&
+    a?.timeEpoch === b?.timeEpoch &&
+    a?.pausedAtNs === b?.pausedAtNs &&
+    a?.holding === b?.holding
+  );
+}
 
 /** Creates a DOM-independent input lifetime on the same client as the eventual operation. */
 export function createRunInputLifetime({
@@ -31,22 +48,25 @@ export function createRunInputLifetime({
 }: Pick<GuiClient, 'session' | 'connection'>): RunInputLifetime {
   const capture = (): RunInputPin => {
     const target = session.currentTarget();
-    const pin = Object.freeze({
+    const pin = {
       target: target && Object.freeze({ ...target }),
       ready: session.ready.get(),
+    };
+    Object.defineProperty(pin, originKey, {
+      value: Object.freeze({
+        point: pauseStopPointOf(session.session.get()),
+        session,
+        instance: session.currentInstance(),
+        runSequence: session.runSwitchSeq(),
+        connectionEpoch: connection.epoch.get(),
+      }),
     });
-    origins.set(pin, {
-      session,
-      instance: session.currentInstance(),
-      runSequence: session.runSwitchSeq(),
-      connectionEpoch: connection.epoch.get(),
-    });
-    return pin;
+    return Object.freeze(pin);
   };
 
   const isSameRun = (pin: RunInputPin | null): pin is RunInputPin => {
     if (!pin) return false;
-    const origin = origins.get(pin);
+    const origin = originOf(pin);
     return (
       !!origin &&
       origin.session === session &&
@@ -59,9 +79,10 @@ export function createRunInputLifetime({
   return {
     capture,
     isSameRun,
-    isCurrent: (pin): pin is RunInputPin =>
+    isCurrent: (pin, scope = 'run'): pin is RunInputPin =>
       isSameRun(pin) &&
       pin.ready === session.ready.get() &&
-      origins.get(pin)?.connectionEpoch === connection.epoch.get(),
+      originOf(pin)?.connectionEpoch === connection.epoch.get() &&
+      (scope !== 'point' || sameInputPoint(pin)),
   };
 }

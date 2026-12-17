@@ -1114,6 +1114,16 @@ describe('<vsil-number>', () => {
     scope(front).append(part, brake, mode, time);
     await settle();
     const input = part.querySelector('input')!;
+    // A fresh click on Apply must not move an edit from the previous pause.
+    input.value = '81';
+    input.dispatchEvent(new Event('input'));
+    front.cells.session.set({
+      launcherState: { paused: true, paused_at_ns: 100n, time_epoch: 2, holding: false },
+    } as unknown as SessionView);
+    expect(input.value).toBe('10');
+    part.querySelector('button')!.click();
+    expect(part.dataset['unsent']).toBeUndefined();
+    expect(input.value).toBe('10');
     for (const value of ['20', '50', '80']) {
       input.value = value;
       input.dispatchEvent(new Event('input'));
@@ -1139,16 +1149,13 @@ describe('<vsil-number>', () => {
     expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
     expect(front.enqueueBatch.mock.calls[0]![0]).toEqual({ Engine: { throttle: 80, brake: true } });
     expect(front.spies['step']).not.toHaveBeenCalled();
-    // The batch has been consumed. Edits refused while awaiting acceptance must not stick.
-    input.value = '90';
-    input.dispatchEvent(new Event('input'));
-    part.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    // An editor must not accept a value that the in-flight batch cannot carry.
+    expect(input.disabled).toBe(true);
     expect(input.value).toBe('10');
     const select = mode.querySelector('select')!;
-    select.value = '1';
-    select.dispatchEvent(new Event('change'));
+    expect(select.disabled).toBe(true);
     expect(select.value).toBe('0');
-    brake.querySelector('button')!.click();
+    expect(brake.querySelector('button')!.getAttribute('aria-disabled')).toBe('true');
     expect(brake.querySelector('button')!.getAttribute('aria-checked')).toBe('false');
     expect(brake.dataset['unsent']).toBeUndefined();
     expect(modeVar.enqueue).not.toHaveBeenCalled();
@@ -1160,6 +1167,8 @@ describe('<vsil-number>', () => {
       },
     });
     await settle();
+    expect(input.disabled).toBe(false);
+    expect(select.disabled).toBe(false);
     expect(front.spies['step']).toHaveBeenCalledTimes(1);
   });
 

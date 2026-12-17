@@ -1,9 +1,15 @@
 import { clientErrorSink } from './client';
-import { guardedTimeOptions } from './front-actions';
+import { actionError, guardedTimeOptions } from './front-actions';
 import { onItsWay } from './front-compose';
-import { ActionError, type Front, type StepWindow, type TimeActionOptions } from './front-types';
+import {
+  ActionError,
+  type Front,
+  type FrontQueuedOperation,
+  type StepWindow,
+  type TimeActionOptions,
+} from './front-types';
 import { enqueueFrontVariables, refOf } from './front-variable';
-import { createRunInputLifetime, type RunInputPin } from './run-input-lifetime';
+import { sameInputPoint, createRunInputLifetime, type RunInputPin } from './run-input-lifetime';
 import { keyOf } from './variable-binding-types';
 import {
   pauseStopPointOf,
@@ -63,6 +69,12 @@ function acceptsValue(info: VariableInfo, value: WriteValue): boolean {
 
 /** Create one scope for a screen's ordinary inputs and its Step/Resume controls. */
 export function createManualInputs(front: Front): ManualInputs {
+  const factory = Object.getOwnPropertyDescriptor(front, Symbol.for('vehicle-sil.manual-factory'))
+    ?.value as typeof ownedManualInputs | undefined;
+  return (factory ?? ownedManualInputs)(front);
+}
+
+export function ownedManualInputs(front: Front): ManualInputs {
   const { low } = front;
   const lifetime = createRunInputLifetime(low);
   const changes = new Writable<number>(0, Object.is, clientErrorSink(low));
@@ -119,7 +131,7 @@ export function createManualInputs(front: Front): ManualInputs {
 
   const stage = (ref: VariableRef, value: WriteValue, pin: RunInputPin | null) => {
     reconcile();
-    if (state === 'advancing' || !active(pin)) return 'refused';
+    if (state === 'advancing' || !active(pin) || !sameInputPoint(pin)) return 'refused';
     const now = stopPoint();
     if (now?.paused === false) return 'running';
     const { info, can_write: canWrite } = front.variable(ref).get();
@@ -156,6 +168,8 @@ export function createManualInputs(front: Front): ManualInputs {
     const targetChanged = () =>
       new ActionError('session-changed', 'the target run or connection changed', 'refused');
     if (!active(pin)) throw targetChanged();
+    if (!sameInputPoint(pin))
+      throw new ActionError('epoch-mismatch', 'input point changed', 'refused');
     const target = pin.target;
     const batch = typeof state === 'object' ? state : null;
     const checkStep = () => {
@@ -172,7 +186,7 @@ export function createManualInputs(front: Front): ManualInputs {
     const checkScope = () => {
       if (closed()) return new ActionError('closed', 'this input screen was closed', 'refused');
       if (!active(pin)) return targetChanged();
-      if (batch !== null && !atSamePause(batch)) {
+      if (!sameInputPoint(pin) || (batch !== null && !atSamePause(batch))) {
         return new ActionError(
           'epoch-mismatch',
           'the simulation advanced from the edited pause point',
@@ -215,6 +229,7 @@ export function createManualInputs(front: Front): ManualInputs {
     const invalidStep = checkStep();
     if (invalidStep) throw invalidStep;
     // Consume once. An unsuccessful or missing reply can still mean some ECUs accepted a write.
+    let queued: FrontQueuedOperation | undefined;
     state = 'advancing';
     try {
       notify();
@@ -224,11 +239,34 @@ export function createManualInputs(front: Front): ManualInputs {
           writes[ref.peer] ??= Object.create(null) as Record<string, WriteValue>;
           writes[ref.peer]![ref.name] = value;
         }
-        await enqueueFrontVariables(low, writes, checkBatch, undefined, target, undefined, true);
+        queued = await enqueueFrontVariables(
+          low,
+          writes,
+          checkBatch,
+          undefined,
+          target,
+          undefined,
+          true,
+        );
       }
       const invalid = checkScope();
       if (invalid) throw invalid;
       return await command(guardedTimeOptions({ target }, checkScope));
+    } catch (cause) {
+      if (!queued) throw cause;
+      const err = actionError(cause);
+      const { run_id, seq } = queued;
+      const operation =
+        active(pin) &&
+        low.variables.operations.get().find((op) => op.run_id === run_id && op.seq === seq);
+      throw new ActionError(
+        err.code,
+        err.message,
+        'unknown',
+        err.findings,
+        err.detail,
+        operation || { run_id, seq, state: 'queued', done: false, peers: {} },
+      );
     } finally {
       if (!closed()) {
         state = 'idle';

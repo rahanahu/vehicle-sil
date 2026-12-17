@@ -503,6 +503,10 @@ export interface RunRequest extends CheckRequest {
   start_paused?: boolean;
   /** Optional GUI-only conditional start precondition checked atomically against current registration. */
   if_current?: RunStartCondition;
+  /** Replaying a pinned registration requires reproducible initial parameters. */
+  reset_from_current?: boolean;
+  /** Initial parameters will be supplied separately before the first step. */
+  requires_step0?: boolean;
 }
 
 export interface PrepareRequest {

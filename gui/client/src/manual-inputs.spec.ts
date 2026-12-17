@@ -168,6 +168,29 @@ describe('screen manual inputs', () => {
     },
   );
 
+  it('keeps the write receipt when a different screen advances before Step admission', async () => {
+    const rig = await start();
+    const manual = createManualInputs(rig.front);
+    manual.write(throttle, 80);
+    const advance = manual.step(10);
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 10, all_queued: true });
+    await rig.turn();
+    rig.http
+      .expectOne('api/time')
+      .flush(
+        { error: { code: 'epoch-mismatch', message: 'another step won' } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await expect(advance).rejects.toMatchObject({
+      code: 'epoch-mismatch',
+      outcome: 'unknown',
+      operation: { run_id: '1', seq: 10 },
+    });
+    expect(manual.pending(throttle)).toBeNull();
+    rig.http.verify();
+    manual.close();
+  });
+
   it('refuses an invalid Step before consuming or sending edits', async () => {
     const rig = await start();
     const manual = createManualInputs(rig.front);
@@ -187,7 +210,11 @@ describe('screen manual inputs', () => {
     const write = rig.http.expectOne('api/write');
     await rig.deliver(event(pausedAt(2, 2, 110)));
     write.flush({ run_id: '1', operation: 4, all_queued: true });
-    await expect(advance).rejects.toMatchObject({ code: 'epoch-mismatch' });
+    await expect(advance).rejects.toMatchObject({
+      code: 'epoch-mismatch',
+      outcome: 'unknown',
+      operation: { run_id: '1', seq: 4 },
+    });
     rig.http.verify();
 
     manual.write(throttle, 40);

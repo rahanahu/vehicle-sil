@@ -21,6 +21,31 @@ import { Writable } from './values';
 describe('createSpeedPreference', () => {
   const harness = useFrontHarness();
 
+  it('uses the first received speed even if the run ends in that same batch', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+    const pref = createSpeedPreference(rig.front, { initialPreferred: 2 });
+    await rig.deliver(
+      { type: 'session', session: summary({ launcher_state: stateEvent(1, { speed: 3 }) }) },
+      {
+        type: 'session',
+        session: summary({
+          state: 'ended',
+          result: {
+            result: 'stopped',
+            end: 'stopped',
+            ok: true,
+            message: 'stopped',
+            scenario: null,
+          },
+        }),
+        allowed: serverAllowed(3, startOk),
+      },
+    );
+    expect(pref.preferred.get()).toBe(3);
+    pref.dispose();
+  });
+
   it('retains the target speed across runs independently of observed speed', async () => {
     const rig = await harness.open();
     await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });

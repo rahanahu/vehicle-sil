@@ -101,6 +101,7 @@ export class EcuVariables {
     const snap = this.runCommands.draftSnapshot();
     if (!snap.file) return session?.check ?? null;
     const check = snap.check.result ?? (session?.file === snap.file ? session.check : null);
+    if ((check?.variant ?? null) !== snap.selection.variant) return null;
     return check?.file && check.file !== snap.file ? null : check;
   });
   /** Currently targeted configuration file (active session file, or newly selected idle/checked config). */

@@ -171,6 +171,7 @@ describe('createLaunchDraft', () => {
       const started = rig.http.expectOne('api/run');
       expect(started.request.body).toMatchObject({
         ...expected,
+        reset_from_current: true,
         if_current: { instance: 'x', run_id: '1' },
       });
       if (!paused) expect(started.request.body).not.toHaveProperty('start_paused');

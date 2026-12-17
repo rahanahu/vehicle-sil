@@ -66,6 +66,7 @@ class ErrorCode(StrEnum):
     INTERRUPTED = ("interrupted", 409)
     LAUNCHER_UNSUPPORTED = ("launcher-unsupported", 409)
     SCENARIO_RUNNING = ("scenario-running", 409)
+    RESET_PARAMETERS_UNAVAILABLE = ("reset-parameters-unavailable", 409)
     SESSION_CHANGED = ("session-changed", 409)
     CONFIG_CHANGED = ("config-changed", 409)
     CONFIG_BUSY = ("config-busy", 409)

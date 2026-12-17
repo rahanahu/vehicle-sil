@@ -27,6 +27,7 @@ import type {
   ManualInputs,
   MomentaryControl,
   Reason,
+  RunInputPin,
   RunState,
   RunTarget,
   VariableRef,
@@ -42,7 +43,6 @@ import type {
 } from './contracts';
 import { Part, h, isQuietReason, parseQuietAttr, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
-import type { RunInputPin } from '../run-input-lifetime';
 import { borrowManualInputs } from './manual-scope';
 import {
   bindPinnedWriteButton,
@@ -108,8 +108,13 @@ const RUN_BOUNDARY_STATES = new Set<RunState>(['none', 'starting', 'ended', 'cra
 const RUN_BOUNDARY_CONDITIONS = new Set(['unavailable', 'missing', 'waiting', 'ended']);
 const RUN_BOUNDARY_REASONS = new Set(['ended', 'not-ready', 'not-running']);
 
+function ordinaryBusy(ctx: VariableDrawContext, view: VariableView): boolean {
+  return ctx.manual?.busy === true && view.info?.role !== 'parameter';
+}
+
 /** Per-binding context passed from `VariablePart.draw()` to subclasses. */
 interface VariableDrawContext {
+  readonly client: Front;
   readonly variable: FrontVariable;
   readonly root: HTMLElement;
   readonly note: HTMLElement;
@@ -368,6 +373,7 @@ export abstract class VsilVariablePartElement extends Part {
     };
 
     const show = this.build({
+      client,
       variable,
       root,
       note,
@@ -1035,6 +1041,9 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     let inputEnterHeld = false;
     let blurExpireTimer: ReturnType<typeof setTimeout> | undefined;
     const pinTracker = tracker!;
+    // An Apply gesture can't move an older edit into the next pause.
+    const currentEdit = (pin: RunInputPin) =>
+      pinTracker.isCurrent(pin, ctx.manual ? 'point' : 'run');
     const clearBlurExpire = (): void => {
       clearTimeout(blurExpireTimer);
       blurExpireTimer = undefined;
@@ -1068,12 +1077,12 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       }
     };
 
-    this.own(
-      pinTracker.onChange(() => {
-        if (editPin?.kind === 'pinned' && !pinTracker.isCurrent(editPin.pin))
-          invalidateActiveEdit();
-      }),
-    );
+    const checkEdit = () => {
+      if (editPin?.kind === 'pinned' && !currentEdit(editPin.pin)) invalidateActiveEdit();
+    };
+    this.own(pinTracker.onChange(checkEdit));
+    // An epoch can change without a status change. Drop stale text before the next digit.
+    this.own(ctx.client.low.session.session.subscribe(checkEdit));
     ctx.onRunBoundary(invalidateActiveEdit);
     this.own(clearBlurExpire);
 
@@ -1098,7 +1107,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
 
     const syncControls = (v: VariableView): void => {
       const sending = v.write_phase === 'sending';
-      const disabled = !v.can_write || sending;
+      const disabled = !v.can_write || sending || ordinaryBusy(ctx, v);
       input.disabled = disabled;
       submit.disabled = disabled;
       if (!editing) {
@@ -1149,7 +1158,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     let held: { code: string; pin: RunInputPin } | undefined;
     input.addEventListener('keydown', (event) => {
       if (!event.repeat) held = { code: event.code, pin: pinTracker.capture() };
-      else if (held?.code !== event.code || !pinTracker.isCurrent(held.pin)) {
+      else if (held?.code !== event.code || !currentEdit(held.pin)) {
         event.preventDefault();
         return;
       }
@@ -1188,7 +1197,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       editing = true;
       validationError = null;
       clearInvalidInput();
-      if (editPin === undefined || editPin.kind === 'invalidated') {
+      if (editPin?.kind !== 'pinned' || !currentEdit(editPin.pin)) {
         captureEditPin();
       }
       syncNote(variable.get());
@@ -1204,8 +1213,8 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
 
       if (
         pin?.kind === 'invalidated' ||
-        (pin && !pinTracker.isCurrent(pin.pin)) ||
-        (submitPin && !pinTracker.isCurrent(submitPin))
+        (pin && !currentEdit(pin.pin)) ||
+        (submitPin && !currentEdit(submitPin))
       ) {
         editing = false;
         validationError = null;
@@ -1350,7 +1359,7 @@ export class VsilSelectElement extends VsilWritingVariablePartElement {
           setData(this, 'reason', 'no-enum');
         }
       } else {
-        select.disabled = !v.can_write;
+        select.disabled = !v.can_write || ordinaryBusy(ctx, v);
         syncSelection(v);
       }
     };
@@ -1397,7 +1406,10 @@ export class VsilSwitchElement extends VsilWritingVariablePartElement {
         (v.value === null && (v.info === null || v.info.type === 'bool')));
 
     const isBusy = (v: VariableView): boolean =>
-      v.writing || v.write_phase === 'sending' || v.write_phase === 'queued';
+      ordinaryBusy(ctx, v) ||
+      v.writing ||
+      v.write_phase === 'sending' ||
+      v.write_phase === 'queued';
 
     const syncButton = (v: VariableView): void => {
       const shown =

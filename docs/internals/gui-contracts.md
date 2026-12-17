@@ -20,7 +20,7 @@ Run identity includes both server instance and run ID. A turn away and back stil
 
 `front.run.start()` starts a new execution only. An observed active run is refused before transport. `if_current` protects the registered target at the server, which also excludes concurrent starts. Existing runs remain available through `current()` and explicit pinned operations.
 
-`start({ start_paused: true }, { waitUntil: 'ready' })` waits for the same run's launcher-reported stop point (`paused` and a populated `paused_at_ns`, including zero) and its variable catalog (`ready` or `off`). A replacement, disconnect, end or stop request invalidates the wait. The client rechecks at completion because a synchronous subscriber can change the state during notification. Step-0 parameters still require the initial hold and a ready catalog. Writability is checked for each pinned variable and again before a write is sent.
+`start({ start_paused: true }, { waitUntil: 'ready' })` waits for the same run's launcher-reported stop point (`paused`, `holding` and `paused_at_ns` equal to zero) and its variable catalog (`ready` or `off`). A replacement, disconnect, end or stop request invalidates the wait. The client rechecks at completion because a synchronous subscriber can change the state during notification. Step-0 parameters still require the initial hold and a ready catalog. Writability is checked for each pinned variable and again before a write is sent.
 
 ## Stop during reconnect
 

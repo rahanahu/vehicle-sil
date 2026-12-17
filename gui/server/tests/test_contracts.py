@@ -1449,7 +1449,7 @@ def test_contracts_constants_and_request_fields_stay_in_sync() -> None:
     assert C.TIME_COMMANDS == protocol.TIME_COMMANDS
     assert set(C.REQUEST_FIELDS) == set(C.model_allowed_fields(C.CheckFileRequest))
     assert set(C.RUN_FIELDS) == set(C.model_allowed_fields(C.RunRequest))
-    assert set(C.RUN_FIELDS) == set(C.REQUEST_FIELDS) | {"if_current"}
+    assert set(C.RUN_FIELDS) == set(C.REQUEST_FIELDS) | {"if_current", "reset_from_current", "requires_step0"}
     assert len(C.REQUEST_FIELDS) == len(set(C.REQUEST_FIELDS))
     assert len(C.RUN_FIELDS) == len(set(C.RUN_FIELDS))
     assert set(C.CHECK_FIELDS) == set(C.REQUEST_FIELDS) | {"text"}

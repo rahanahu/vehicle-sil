@@ -151,6 +151,9 @@ class Variables:
         self.limits = limits or Limits()
         self._emit = emit
         self._ending = ending
+        # Per registration, independent of operation history eviction.
+        self._written_inputs: set[tuple[str, str]] = set()
+        self.requires_step0 = False
         self._secret = secret
         self._expected_peers = max(0, expected_peers)
         self._on_before_end = on_before_end
@@ -377,6 +380,14 @@ class Variables:
             peer.step_ns = info.step_ns
             peer.sample_period_ns = info.sample_period_ns
             self._take_schema(peer, info.variables)
+            # A schema update can overtake the receipt. Only a name that was
+            # actually sent can make replay unsafe, not an unrelated ECU joining.
+            if self._written_inputs and any(
+                v.get("role") == "parameter" and isinstance(v.get("name"), str)
+                and (info.name, v["name"]) in self._written_inputs
+                for v in info.variables
+            ):
+                self.requires_step0 = True
             pure_sim_state_update = (
                 same_incarnation
                 and was_connected
@@ -1584,6 +1595,20 @@ class Variables:
                                                       f"than {timeout:g} s: this one was not sent")
                 if before_dispatch is not None:
                     before_dispatch()
+                # Keep the guard independent of bounded operation history.
+                # Remember unique targets, never values or individual commands.
+                if not self.requires_step0:
+                    for peer, name, _ in writes:
+                        key = (peer, name)
+                        if key in self._written_inputs:
+                            continue
+                        current = self.peers.get(peer)
+                        meta = current.index.get(name) if current else None
+                        if (not meta or meta.get("role") == "parameter"
+                                or len(self._written_inputs) >= self.limits.variables):
+                            self.requires_step0 = True
+                            break
+                        self._written_inputs.add(key)
                 try:
                     seq = await source.write(writes, at_ns, late, remaining)
                 except SourceError as e:

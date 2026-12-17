@@ -1,3 +1,4 @@
+import { clientPartsOf } from './client';
 // Run lifecycle registry, RunHandle, RunVariable, and start() (v0.13.0 PR4a).
 // Single-source-of-truth authority: SessionFeed commits transitions atomically (including superseded
 // same-batch sessions); HTTP Ack never overwrites current; bounded O(1) memory retention.
@@ -231,7 +232,7 @@ function extractSessionSnapshot(instance: string, session: SessionView): Observe
 function isRealPausedStopPoint(session: SessionView | null): boolean {
   if (!session || !isRunActive(session) || session.result !== null) return false;
   const ls = session.launcherState;
-  return ls?.paused === true && typeof ls.paused_at_ns === 'bigint';
+  return ls?.paused === true && ls.holding === true && ls.paused_at_ns === 0n;
 }
 
 function validateTargetArg(target: unknown): RunTarget {
@@ -2385,7 +2386,11 @@ export class RunHandleRegistry {
         s.result?.message ?? 'the run ended before the paused start completed',
       );
     }
-    if (s.run === 'stopping' || this.deps.low.run.currentStopping.get() !== null) {
+    if (
+      s.run === 'stopping' ||
+      this.deps.low.run.currentStopping.get() !== null ||
+      sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, T)
+    ) {
       throw failWith('stopping', 'the run is stopping before the paused start completed');
     }
     const curSession = this.deps.low.session.session.get();
@@ -2451,7 +2456,7 @@ export class RunHandleRegistry {
     const targetFile = options.file ?? this.deps.initialFile();
     if (hasParams && targetFile !== null) {
       for (const entry of parsedParams) {
-        const meta = this.deps.checkMetadata.lookup(targetFile, entry.ref);
+        const meta = this.deps.checkMetadata.lookup(targetFile, intent.variant, entry.ref);
         if (meta) {
           const problem = assertParameterMeta(entry.key, meta, 'refused');
           if (problem) return Promise.reject(this.deps.actions.record(problem));
@@ -2531,7 +2536,12 @@ export class RunHandleRegistry {
     if (baseRequest instanceof ActionError) {
       throw this.deps.actions.record(baseRequest);
     }
-    const requestWithCondition = { ...baseRequest, if_current: ifCurrent };
+    const requestWithCondition = {
+      ...baseRequest,
+      if_current: ifCurrent,
+      ...(cfg.launchGuard?.reset ? { reset_from_current: true } : {}),
+      ...(hasParams ? { requires_step0: true } : {}),
+    };
 
     // 5. Register pendingStart observation BEFORE physical POST api/run so pre-Ack WS sessions (including
     //    fast-finishing A + immediate B in a single batch) are captured cleanly without overwriting current.
@@ -2686,7 +2696,11 @@ export class RunHandleRegistry {
             'refused',
           );
         }
-        if (s.run === 'stopping' || this.deps.low.run.currentStopping.get() !== null) {
+        if (
+          s.run === 'stopping' ||
+          this.deps.low.run.currentStopping.get() !== null ||
+          sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, ackTarget)
+        ) {
           return new ActionError(
             'stopping',
             'the run is stopping before Step-0 parameters were sent',
@@ -2803,6 +2817,8 @@ export class RunHandleRegistry {
         );
       } catch (err) {
         const ae = actionError(err, ackTarget.run_id);
+        const ctl = clientPartsOf(this.deps.low)?.runControl;
+        if (ctl && ae.outcome === 'unknown') ctl.missingParameters = ackTarget;
         const wrapped = new ActionError(
           ae.code,
           ae.message,
@@ -2817,6 +2833,16 @@ export class RunHandleRegistry {
       }
 
       this.recordStagedOperation(ackTarget, queued, handle);
+      if (
+        sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, ackTarget)
+      )
+        throw new ActionError(
+          'stopping',
+          'stop sent during write',
+          'unknown',
+          [],
+          makeLifecycleDetail(ackTarget, 'stage', queued.seq),
+        );
 
       if (!keepPaused) {
         // Check same (T, L) before resuming — NEVER auto-resume after WS disconnect!
@@ -3286,7 +3312,11 @@ export class RunHandleRegistry {
           );
           return;
         }
-        if (s.run === 'stopping' || this.deps.low.run.currentStopping.get() !== null) {
+        if (
+          s.run === 'stopping' ||
+          this.deps.low.run.currentStopping.get() !== null ||
+          sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, T)
+        ) {
           finish(() =>
             reject(
               failWith('stopping', 'the run is stopping before Step-0 parameters could be staged'),
@@ -3508,7 +3538,11 @@ export class RunHandleRegistry {
           );
           return;
         }
-        if (s.run === 'stopping' || this.deps.low.run.currentStopping.get() !== null) {
+        if (
+          s.run === 'stopping' ||
+          this.deps.low.run.currentStopping.get() !== null ||
+          sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, T)
+        ) {
           finish(() =>
             reject(failWith('stopping', 'the run is stopping before the paused start completed')),
           );

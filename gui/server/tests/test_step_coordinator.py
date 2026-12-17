@@ -2390,3 +2390,32 @@ def test_step_and_read_variable_ref_dual_format_dotted_peer_and_all_unknown_zero
 
     asyncio.run(scenario())
 
+
+
+@pytest.mark.parametrize("parameter", [False, True])
+def test_reset_uses_run_wide_parameter_history(parameter: bool) -> None:
+    """A different tab can replay ordinary input runs, but cannot silently drop initial parameters."""
+    async def scenario() -> None:
+        sources: list[_StepSource] = []
+        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+            engine = PeerInfo("Controller", "c1", True, [
+                {"name": "gain", "type": "integer", "role": "parameter"},
+            ], virtual_time=True)
+            run_id, inst, old, src = await _setup_paused_run(env, sources, extra_peers=[engine])
+            target = {"instance": inst, "run_id": run_id}
+            writes = {"Controller": {"gain": 42}} if parameter else {"Engine": {"engine.throttle": 25}}
+            code, receipt = await env.client.post("api/write", {**target, "writes": writes})
+            assert code == 200 and receipt["all_queued"], receipt
+            # A new participant with parameters unrelated to the edited input must not block reset.
+            src.sink.on_peers([PeerInfo("Other", "o1", True, engine.variables, virtual_time=True)], [])
+            await old.finish()
+            request = {"file": "simulation.yaml", "if_current": target}
+            code, response = await env.client.post("api/run", {**request, "reset_from_current": True})
+            if parameter:
+                assert code == 409 and response["error"]["code"] == "reset-parameters-unavailable", response
+                assert len(env.runtime.runs) == 1
+                code, response = await env.client.post("api/run", request)
+            assert code == 200, response
+            await env.runtime.runs[-1].finish()
+
+    asyncio.run(scenario())

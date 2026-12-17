@@ -1,3 +1,4 @@
+import { createLaunchDraft } from './launch-draft';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
 import { connect, createFront } from './front';
@@ -732,7 +733,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       });
       req.flush({ instance: 'inst-1', run_id: 'r1' });
       await rig.deliver(
-        { type: 'session', session: summary({ launcher_state: pausedAt(1, 0) }, 'r1') },
+        {
+          type: 'session',
+          session: summary({ launcher_state: pausedAt(1, 0, 1, { holding: true }) }, 'r1'),
+        },
         varsMsg('r1'),
       );
       expect((await pending).target.run_id).toBe('r1');
@@ -766,6 +770,49 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         }
       },
     );
+
+    it('blocks a reset before ACK and never stages after an unanswered Stop', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      const draft = createLaunchDraft(rig.front, {
+        mode: 'fixed',
+        file: 'sim.yaml',
+        loadScenarios: 'on-demand',
+      });
+      const target = { instance: 'inst-1', run_id: 'r1' };
+      const start = rig.front.run
+        .start(
+          { start_paused: true },
+          { file: 'sim.yaml', waitUntil: 'ready', parameters: { 'Engine.k_p': 2.5 } },
+        )
+        .catch((e: unknown) => e);
+      const req = rig.http.expectOne('api/run');
+      expect(req.request.body).toMatchObject({ requires_step0: true });
+      await rig.deliver(
+        {
+          type: 'session',
+          session: summary({ launcher_state: pausedAt(1, 0, 1, { holding: true }) }, 'r1'),
+        },
+        varsMsg('r1'),
+      );
+      await expect(draft.resetRun(target)).rejects.toMatchObject({ code: 'busy' });
+      rig.http.verify();
+      const stop = rig.front.low.run.stop();
+      rig.http.expectOne('api/stop-session').flush(null, { status: 0, statusText: 'no answer' });
+      await expect(stop).rejects.toBeDefined();
+      // A second, rejected start cannot clear the first run's Stop.
+      const unsub = rig.front.low.run.starting.subscribe((busy) => {
+        if (busy) return;
+        unsub();
+        void rig.front.low.run.start({ file: 'other.yaml', disable: [] }).catch(() => undefined);
+        rig.http.expectOne('api/run').flush(null, { status: 409, statusText: 'Conflict' });
+      });
+      req.flush(target);
+      await rig.turn();
+      rig.http.expectNone('api/write');
+      expect(await start).toMatchObject({ code: 'stopping', outcome: 'unknown' });
+      draft.dispose();
+    });
 
     it('honors cancellation from a currentStopping observer before stop transport', async () => {
       const rig = await running();

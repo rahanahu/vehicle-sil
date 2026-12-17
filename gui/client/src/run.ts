@@ -101,6 +101,9 @@ export class RunControl implements ClientRun {
   }>();
   private readonly pendingRevision: Writable<number>;
   private readonly confirmedStop: Writable<RunTarget | null>;
+  // Retain the last targeted Stop even if a later start is refused before registration.
+  sentDuringStart: RunTarget | null = null;
+  missingParameters: RunTarget | null = null;
   readonly stopConfirmedFor: Readable<RunTarget | null>;
   private readonly startSending: Writable<boolean>;
   private readonly stopSending: Writable<StopAction | null>;
@@ -642,6 +645,10 @@ export class RunControl implements ClientRun {
       onSend?.();
       if (settled || this.disposed) return;
       try {
+        if (path === 'api/stop-session') {
+          const { instance, run_id } = body as RunTarget;
+          this.sentDuringStart = { instance, run_id };
+        }
         this.transport({ method: 'POST', path, body, timeoutMs, signal: ac.signal }, (outcome) => {
           if (settled || this.disposed) return;
           settled = true;

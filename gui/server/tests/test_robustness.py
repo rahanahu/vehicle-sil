@@ -212,7 +212,7 @@ def test_a_field_that_the_request_does_not_take_is_refused_not_ignored(tmp_path:
                  "manual, record, record_after_fail_ms, record_events, record_can, can_max_bytes, strict, connect, time_policy, speed, start_paused, stop_at_ms, late_tolerance_ms")
 
     async def main(c: Client) -> None:
-        for path, takes in (("api/check", takes_all + ", text"), ("api/run", takes_all + ", if_current")):
+        for path, takes in (("api/check", takes_all + ", text"), ("api/run", takes_all + ", if_current, reset_from_current, requires_step0")):
             status, body = await c.post(path, {"file": "simulation.yaml", "varient": "b"})
             assert (status, body["error"]["code"]) == (400, "invalid-field"), body
             assert body["error"]["message"] == f"{path} takes no 'varient': the fields it takes are {takes}"
