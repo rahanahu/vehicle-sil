@@ -468,7 +468,7 @@ describe('PR 5b U1 write elements', () => {
     await rig.switchRun(2, 'inst-a');
     await rig.pushValues({ Engine: { 'e.enable': false } }, 10, 2);
     window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'touch' }));
-    btn.click();
+    btn.dispatchEvent(new PointerEvent('click', { pointerId: 1, pointerType: 'touch' }));
     rig.http.expectNone('api/write');
     await vi.runAllTimersAsync();
 
@@ -477,7 +477,7 @@ describe('PR 5b U1 write elements', () => {
       new PointerEvent('pointerdown', { pointerId: 3, pointerType: 'touch', button: 0 }),
     );
     window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 3, pointerType: 'touch' }));
-    btn.click();
+    btn.dispatchEvent(new PointerEvent('click', { pointerId: 3, pointerType: 'touch' }));
     rig.http.expectNone('api/write');
     await vi.runAllTimersAsync();
 
