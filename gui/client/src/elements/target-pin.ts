@@ -17,9 +17,10 @@ export function sameRunTarget(a: RunTarget | null, b: RunTarget | null): boolean
   return a.instance === b.instance && a.run_id === b.run_id;
 }
 
-/** Tracks `client.status` link transitions (connection generation) and notifies pinned controls on status updates. */
+/** Notifies pinned controls on status updates and exposes current run and link generations. */
 export interface StatusPinTracker {
   readonly linkGen: () => number;
+  readonly runSeq: () => number;
   readonly onChange: (listener: () => void) => () => void;
   readonly stop: () => void;
 }
@@ -38,7 +39,9 @@ export function createStatusPinTracker(client: Front): StatusPinTracker {
     }
   });
   return {
-    linkGen: () => gen,
+    // Both counters advance monotonically, including epochs hidden by a coalesced status update.
+    linkGen: () => gen + client.low.connection.epoch.get(),
+    runSeq: () => client.low.session.runSwitchSeq(),
     onChange(listener: () => void): () => void {
       listeners.add(listener);
       return () => {
@@ -52,251 +55,20 @@ export function createStatusPinTracker(client: Front): StatusPinTracker {
   };
 }
 
-const isActivationKey = (key: string): boolean => key === 'Enter' || key === ' ';
+const isActivationKey = (key: string): key is 'Enter' | ' ' => key === 'Enter' || key === ' ';
 const SELECT_PASSING_KEYS = new Set(['Tab', 'Shift', 'Control', 'Alt', 'Meta']);
 const IDLE_RUNS = new Set<FrontStatus['run']>(['none', 'ended', 'crashed']);
 
-const pointerIdOf = (ev: PointerEvent): number =>
-  typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
-
-// HTML interactive content descendants that suppress `<label>` click forwarding (excludes `contenteditable`,
-// from which Chromium still forwards label activation clicks to `label.control`).
-const INTERACTIVE_LABEL_STOP_SELECTOR =
-  'a[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type="hidden"]),select,textarea,video[controls]';
-
-/**
- * Walks the event's composed path to locate the enclosing `HTMLLabelElement` associated with `control`
- * (`label.control === control`). Traverses across open Shadow DOM boundaries (e.g. icons inside `<label>`),
- * stops at `control` itself or any interactive descendant in `control`'s tree, and handles `contenteditable`.
- */
-function findAssociatedLabel(ev: Event, control: HTMLButtonElement): HTMLLabelElement | null {
-  const controlRoot = control.getRootNode();
-  let path: readonly EventTarget[];
-  if (typeof ev.composedPath === 'function') {
-    path = ev.composedPath();
-  } else {
-    path = [];
-  }
-
-  if (path.length === 0) {
-    const fallback: EventTarget[] = [];
-    let node: Node | null = ev.target instanceof Node ? ev.target : null;
-    while (node) {
-      fallback.push(node);
-      node = node instanceof ShadowRoot ? node.host : node.parentNode;
-    }
-    path = fallback;
-  }
-
-  for (const node of path) {
-    if (node === control) return null;
-    if (node instanceof HTMLLabelElement) {
-      if (node.control === control) return node;
-      if (node.getRootNode() === controlRoot) return null;
-      continue;
-    }
-    if (
-      node instanceof Element &&
-      node.getRootNode() === controlRoot &&
-      node.matches(INTERACTIVE_LABEL_STOP_SELECTOR)
-    ) {
-      return null;
-    }
-  }
-  return null;
-}
-
-interface ActiveLabelPress {
-  readonly button: HTMLButtonElement;
-  pointerId: number | null;
-  mousePressed: boolean;
-  invalidated: boolean;
-  expireTimer: ReturnType<typeof setTimeout> | undefined;
-  readonly invalidate: () => void;
-  readonly dispose: () => void;
-}
-
-/**
- * Tracks in-progress presses started on `<label>` elements so browser-forwarded clicks remain pinned/invalidated
- * even when the associated `<button>` is destroyed and recreated mid-press (attribute rebind or re-insertion).
- */
-const activeLabelPresses = new WeakMap<HTMLLabelElement, ActiveLabelPress>();
-
-function trackLabelPress(
-  label: HTMLLabelElement,
-  options: {
-    readonly client: Front;
-    readonly button: HTMLButtonElement;
-    readonly pointerId: number | null;
-    readonly mousePressed: boolean;
-    readonly initialInvalidated: boolean;
-    readonly isValid: () => boolean;
-  },
-): ActiveLabelPress {
-  const { client, button, pointerId, mousePressed, initialInvalidated, isValid } = options;
-  const existing = activeLabelPresses.get(label);
-  if (existing) {
-    // Ignore browser compatibility `mousedown` right after `pointerdown` on the same label/button press.
-    if (
-      existing.button === button &&
-      existing.pointerId !== null &&
-      mousePressed &&
-      pointerId === null
-    ) {
-      return existing;
-    }
-    existing.dispose();
-  }
-
-  const win = label.ownerDocument.defaultView;
-  let disposed = false;
-  let stopWatch: (() => void) | null = null;
-
-  const clearExpire = () => {
-    clearTimeout(entry.expireTimer);
-    entry.expireTimer = undefined;
-  };
-
-  const scheduleExpire = () => {
-    clearExpire();
-    entry.expireTimer = setTimeout(() => {
-      entry.expireTimer = undefined;
-      if (entry.pointerId === null && !entry.mousePressed) {
-        entry.dispose();
-      }
-    }, 0);
-  };
-
-  const invalidate = () => {
-    entry.invalidated = true;
-    const stop = stopWatch;
-    stopWatch = null;
-    stop?.();
-  };
-
-  const onWinPointerUp = (ev: PointerEvent) => {
-    if (entry.pointerId === null || pointerIdOf(ev) !== entry.pointerId) return;
-    entry.pointerId = null;
-    if (!entry.mousePressed) scheduleExpire();
-  };
-
-  const onWinPointerCancel = (ev: PointerEvent) => {
-    if (entry.pointerId === null || pointerIdOf(ev) !== entry.pointerId) return;
-    entry.pointerId = null;
-    invalidate();
-    if (!entry.mousePressed) scheduleExpire();
-  };
-
-  const onWinMouseUp = (ev: MouseEvent) => {
-    if (ev.button !== 0 || !entry.mousePressed) return;
-    entry.mousePressed = false;
-    if (entry.pointerId === null) scheduleExpire();
-  };
-
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    clearExpire();
-    const stop = stopWatch;
-    stopWatch = null;
-    stop?.();
-    win?.removeEventListener('pointerup', onWinPointerUp, true);
-    win?.removeEventListener('pointercancel', onWinPointerCancel, true);
-    win?.removeEventListener('mouseup', onWinMouseUp, true);
-    if (activeLabelPresses.get(label) === entry) {
-      activeLabelPresses.delete(label);
-    }
-  };
-
-  const entry: ActiveLabelPress = {
-    button,
-    pointerId,
-    mousePressed,
-    invalidated: initialInvalidated,
-    expireTimer: undefined,
-    invalidate,
-    dispose,
-  };
-
-  if (!entry.invalidated) {
-    stopWatch = watch(client.status, () => {
-      if (disposed || entry.invalidated) return;
-      if (!isValid()) invalidate();
-    });
-  }
-
-  win?.addEventListener('pointerup', onWinPointerUp, true);
-  win?.addEventListener('pointercancel', onWinPointerCancel, true);
-  win?.addEventListener('mouseup', onWinMouseUp, true);
-  activeLabelPresses.set(label, entry);
-  return entry;
-}
-
-function clearReleasedLabelPresses(button: HTMLButtonElement): void {
-  const labels = button.labels;
-  if (!labels) return;
-  for (const lbl of labels) {
-    const entry = activeLabelPresses.get(lbl);
-    if (entry && entry.pointerId === null && !entry.mousePressed) {
-      entry.dispose();
-    }
-  }
-}
-
-function consumeButtonLabelPresses(button: HTMLButtonElement): boolean {
-  const labels = button.labels;
-  if (!labels) return false;
-  let invalidated = false;
-  for (const lbl of labels) {
-    const entry = activeLabelPresses.get(lbl);
-    if (!entry) continue;
-    if (entry.invalidated || entry.button !== button) {
-      invalidated = true;
-    }
-    if (entry.pointerId === null && !entry.mousePressed) {
-      entry.dispose();
-    } else {
-      entry.invalidate();
-    }
-  }
-  return invalidated;
-}
-
-/**
- * Captures press starts on any `<label>` associated with `button` (wrapping `<label>` or `<label for="...">`)
- * so browser-forwarded clicks after a run swap, reconnect, or mid-press button recreation stay pinned to the
- * press-start target.
- */
-function bindAssociatedLabelPress(
+// The browser decides whether to forward the click. A press on a link can end
+// on adjacent label text, so capture the association at the press.
+function pressedLabel(
+  path: EventTarget[],
   button: HTMLButtonElement,
-  hostRoot: Node | undefined,
-  handlers: {
-    readonly onPointerDown: (ev: PointerEvent, label: HTMLLabelElement) => void;
-    readonly onMouseDown: (ev: MouseEvent, label: HTMLLabelElement) => void;
-  },
-): () => void {
-  const doc = button.ownerDocument;
-  const root = (hostRoot ?? button).getRootNode();
-  const labelRoot: EventTarget | null = root instanceof ShadowRoot ? root : doc;
-  if (!labelRoot) return () => undefined;
-
-  const handlePointerDown = (ev: Event) => {
-    const label = findAssociatedLabel(ev, button);
-    if (!label) return;
-    handlers.onPointerDown(ev as PointerEvent, label);
-  };
-  const handleMouseDown = (ev: Event) => {
-    const label = findAssociatedLabel(ev, button);
-    if (!label) return;
-    handlers.onMouseDown(ev as MouseEvent, label);
-  };
-
-  labelRoot.addEventListener('pointerdown', handlePointerDown, true);
-  labelRoot.addEventListener('mousedown', handleMouseDown, true);
-  return () => {
-    labelRoot.removeEventListener('pointerdown', handlePointerDown, true);
-    labelRoot.removeEventListener('mousedown', handleMouseDown, true);
-  };
+): HTMLLabelElement | undefined {
+  for (const node of path) {
+    if (node instanceof HTMLLabelElement && node.control === button) return node;
+  }
+  return undefined;
 }
 
 interface InvalidatedPin {
@@ -304,12 +76,11 @@ interface InvalidatedPin {
 }
 
 /**
- * Shared 3-state button gesture pinner (`undefined` / `invalidated` / active `TPin`) across direct press,
- * associated `<label>` press (surviving mid-press button replacement), keyboard `Enter`/`Space`, auto-repeat,
- * pointercancel, and standalone AT click.
+ * A physical click must match a press on the button or its then-associated
+ * label. Keyboard activation and independent zero-detail clicks have their own
+ * start points.
  */
 function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(options: {
-  readonly client: Front;
   readonly button: HTMLButtonElement;
   readonly root?: Node;
   readonly tracker: StatusPinTracker;
@@ -317,204 +88,143 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
   readonly isDisabled: () => boolean;
   readonly capture: () => TPin | InvalidatedPin;
   readonly isValid: (pin: TPin) => boolean;
-  readonly onCommit: (pin: TPin | undefined) => void;
+  readonly onCommit: (pin: TPin) => void;
 }): () => void {
-  const { client, button, root, tracker, alive, isDisabled, capture, isValid, onCommit } = options;
+  const { button, root, tracker, alive, isDisabled, capture, isValid, onCommit } = options;
   const win = button.ownerDocument.defaultView;
-
-  let pin: undefined | InvalidatedPin | TPin = undefined;
-  let activePointerId: number | null = null;
-  let mousePressed = false;
-  const heldKeys = new Set<string>();
-  let expireTimer: ReturnType<typeof setTimeout> | undefined;
-  const ownedLabelPresses = new Map<HTMLLabelElement, ActiveLabelPress>();
-
-  const clearExpire = () => {
-    clearTimeout(expireTimer);
-    expireTimer = undefined;
+  const tree = (root ?? button).getRootNode();
+  const scope = tree instanceof ShadowRoot ? tree : button.ownerDocument;
+  // Observe keys before host shortcuts stop propagation, at the outermost
+  // scope whose composedPath still exposes this button.
+  let visibleRoot = tree;
+  while (visibleRoot instanceof ShadowRoot && visibleRoot.mode === 'open') {
+    visibleRoot = visibleRoot.host.getRootNode();
+  }
+  const keyScope = visibleRoot instanceof ShadowRoot ? visibleRoot : (win ?? scope);
+  const invalid: InvalidatedPin = { kind: 'invalidated' };
+  interface Press {
+    readonly pin: TPin;
+    readonly runSeq: number;
+  }
+  type Pin = Press | InvalidatedPin;
+  const pinCurrent = (): Pin => {
+    const runSeq = tracker.runSeq();
+    const target = capture();
+    return target.kind === 'invalidated' ? invalid : { pin: target, runSeq };
   };
+  const stillValid = (pin: Pin | undefined): pin is Press =>
+    !!pin && !('kind' in pin) && pin.runSeq === tracker.runSeq() && isValid(pin.pin);
+  let pointer:
+    { pin: Pin; id: number | undefined; label: HTMLLabelElement | undefined } | undefined;
+  let key: { readonly source: 'Enter' | ' '; pin: Pin } | undefined;
+  let spaceHeld = false;
+  let keyExpiry: ReturnType<typeof setTimeout> | undefined;
 
-  const scheduleExpire = () => {
-    clearExpire();
-    expireTimer = setTimeout(() => {
-      expireTimer = undefined;
-      if (activePointerId === null && !mousePressed && heldKeys.size === 0) pin = undefined;
-    }, 0);
+  const clearKeyExpiry = () => {
+    clearTimeout(keyExpiry);
+    keyExpiry = undefined;
   };
-
-  const capturePress = () => {
-    clearExpire();
-    pin = capture();
-  };
-
-  const unsubStatus = tracker.onChange(() => {
-    if (pin?.kind !== 'pinned') return;
-    if (!isValid(pin)) {
-      pin = { kind: 'invalidated' };
-    }
+  const unsubscribe = tracker.onChange(() => {
+    if (pointer && !stillValid(pointer.pin)) pointer.pin = invalid;
+    if (key && !stillValid(key.pin)) key.pin = invalid;
   });
 
-  const recordLabelPress = (
-    label: HTMLLabelElement,
-    pointerId: number | null,
-    isMouse: boolean,
-  ) => {
-    const captured = pin;
-    const initialInvalidated = captured === undefined || captured.kind === 'invalidated';
-    const entry = trackLabelPress(label, {
-      client,
-      button,
-      pointerId,
-      mousePressed: isMouse,
-      initialInvalidated,
-      isValid: () => captured !== undefined && captured.kind === 'pinned' && isValid(captured),
-    });
-    ownedLabelPresses.set(label, entry);
+  const begin = (event: Event) => {
+    const e = event as MouseEvent;
+    if (e.button !== 0) return;
+    // A primary press normally arrives as pointerdown before mousedown.
+    // When a secondary button is already held, only mousedown arrives.
+    if (e.type === 'mousedown' && e.isTrusted && !(e.buttons & ~1)) return;
+    const path = e.composedPath();
+    const direct = path.includes(button);
+    const label = direct ? undefined : pressedLabel(path, button);
+    pointer =
+      direct || label
+        ? { pin: pinCurrent(), id: e instanceof PointerEvent ? e.pointerId : undefined, label }
+        : undefined;
   };
-
-  const onPointerDown = (ev: PointerEvent, label?: HTMLLabelElement) => {
-    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
-    if (activePointerId !== null) return;
-    if (!label) clearReleasedLabelPresses(button);
-    const wasIdle = !mousePressed && heldKeys.size === 0;
-    const pid = pointerIdOf(ev);
-    activePointerId = pid;
-    if (wasIdle) capturePress();
-    if (label) recordLabelPress(label, pid, false);
+  const cancel = (e: PointerEvent) => {
+    if (pointer && (pointer.id === undefined || pointer.id === e.pointerId)) pointer = undefined;
   };
-
-  const onMouseDown = (ev: MouseEvent, label?: HTMLLabelElement) => {
-    if (ev.button !== 0) return;
-    // Ignore browser compatibility `mousedown` after `pointerdown`/`pointerup`; only pin synthetic mouse-only flows.
-    if (activePointerId !== null || mousePressed || pin !== undefined) return;
-    if (!label) clearReleasedLabelPresses(button);
-    const wasIdle = heldKeys.size === 0;
-    mousePressed = true;
-    if (wasIdle) capturePress();
-    if (label) recordLabelPress(label, null, true);
-  };
-
-  const onPointerUp = (ev: PointerEvent) => {
-    if (activePointerId === null || pointerIdOf(ev) !== activePointerId) return;
-    activePointerId = null;
-    if (!mousePressed && heldKeys.size === 0) scheduleExpire();
-  };
-
-  const onMouseUp = (ev: MouseEvent) => {
-    if (ev.button !== 0 || !mousePressed) return;
-    mousePressed = false;
-    if (activePointerId === null && heldKeys.size === 0) scheduleExpire();
-  };
-
-  const onPointerCancel = (ev: PointerEvent) => {
-    if (activePointerId === null || pointerIdOf(ev) !== activePointerId) return;
-    activePointerId = null;
-    pin = { kind: 'invalidated' };
-    if (!mousePressed && heldKeys.size === 0) scheduleExpire();
-  };
-
-  const onKeyDown = (ev: KeyboardEvent) => {
-    if (!isActivationKey(ev.key)) return;
-    if (ev.repeat) {
-      heldKeys.add(ev.key);
-      if (pin === undefined) {
-        clearExpire();
-        pin = { kind: 'invalidated' };
-      }
+  const consumedSpace = () => (spaceHeld ? { source: ' ' as const, pin: invalid } : undefined);
+  const down = (event: Event) => {
+    const e = event as KeyboardEvent;
+    if (!isActivationKey(e.key) || !e.composedPath().includes(button)) return;
+    if (e.repeat) {
+      if (e.key === 'Enter') e.preventDefault();
+      else spaceHeld = true;
+      key ??= { source: e.key, pin: invalid };
       return;
     }
-    const wasIdle = activePointerId === null && !mousePressed && heldKeys.size === 0;
-    heldKeys.add(ev.key);
-    if (wasIdle) capturePress();
+    clearKeyExpiry();
+    key = { source: e.key, pin: pinCurrent() };
+    if (e.key === ' ') spaceHeld = true;
   };
-
-  const onKeyUp = (ev: KeyboardEvent) => {
-    if (!isActivationKey(ev.key)) return;
-    if (!heldKeys.delete(ev.key)) return;
-    if (activePointerId === null && !mousePressed && heldKeys.size === 0) scheduleExpire();
-  };
-
-  const onBlur = () => {
-    if (heldKeys.size > 0) {
-      heldKeys.clear();
-      if (activePointerId === null && !mousePressed && pin !== undefined) {
-        pin = { kind: 'invalidated' };
-        scheduleExpire();
-      }
-    } else if (activePointerId === null && !mousePressed && pin !== undefined) {
-      scheduleExpire();
+  const up = (event: Event) => {
+    const e = event as KeyboardEvent;
+    if (!isActivationKey(e.key) || !e.composedPath().includes(button)) return;
+    if (e.key === ' ') {
+      if (!spaceHeld || key?.source !== ' ') e.preventDefault();
+      spaceHeld = false;
+      if (key?.source !== ' ') return;
+      // Space activates after keyup. A canceled default has no click.
+      clearKeyExpiry();
+      keyExpiry = setTimeout(() => {
+        keyExpiry = undefined;
+        key = undefined;
+      }, 0);
+    } else if (key?.source === 'Enter') {
+      key = consumedSpace();
     }
   };
-
-  const onClick = () => {
-    clearExpire();
-    const currentPin = pin;
-    pin =
-      activePointerId === null && !mousePressed && heldKeys.size === 0
-        ? undefined
-        : { kind: 'invalidated' };
-    const labelInvalidated = consumeButtonLabelPresses(button);
-    if (!alive() || isDisabled()) return;
-    if (labelInvalidated || currentPin?.kind === 'invalidated') return;
-    if (currentPin?.kind === 'pinned') {
-      if (!isValid(currentPin)) return;
-      onCommit(currentPin);
-      return;
-    }
-    // Idle standalone click (assistive technology or programmatic `.click()`).
-    onCommit(undefined);
+  const blur = () => {
+    clearKeyExpiry();
+    spaceHeld = false;
+    key = undefined;
   };
-
-  const onDirectPointerDown = (ev: PointerEvent) => onPointerDown(ev);
-  const onDirectMouseDown = (ev: MouseEvent) => onMouseDown(ev);
-
-  const unbindLabel = bindAssociatedLabelPress(button, root, {
-    onPointerDown: (ev, label) => onPointerDown(ev, label),
-    onMouseDown: (ev, label) => onMouseDown(ev, label),
-  });
-  button.addEventListener('pointerdown', onDirectPointerDown);
-  button.addEventListener('mousedown', onDirectMouseDown);
-  button.addEventListener('pointercancel', onPointerCancel);
-  button.addEventListener('keydown', onKeyDown);
-  button.addEventListener('keyup', onKeyUp);
-  button.addEventListener('blur', onBlur);
-  button.addEventListener('click', onClick);
-  win?.addEventListener('pointerup', onPointerUp, true);
-  win?.addEventListener('pointercancel', onPointerCancel, true);
-  win?.addEventListener('mouseup', onMouseUp, true);
-
-  return () => {
-    clearExpire();
-    pin = undefined;
-    activePointerId = null;
-    mousePressed = false;
-    heldKeys.clear();
-    unsubStatus();
-    unbindLabel();
-    for (const [label, entry] of ownedLabelPresses) {
-      if (activeLabelPresses.get(label) !== entry) continue;
+  const click = (e: MouseEvent) => {
+    const id = e instanceof PointerEvent ? e.pointerId : -1;
+    const physical = e.detail > 0 || id >= 0;
+    let pin: Pin | undefined;
+    if (physical) {
+      const press = pointer;
+      pointer = undefined;
       if (
-        !label.isConnected ||
-        (entry.pointerId === null && !entry.mousePressed && entry.expireTimer === undefined)
+        press &&
+        (id < 0 || press.id === undefined || press.id === id) &&
+        (!press.label || press.label.control === button)
       ) {
-        entry.dispose();
-      } else {
-        // Keep the entry alive (with 0 Front subscriptions) until release+click/expire so a recreated
-        // `<button>` inside the still-connected `<label>` drops any browser-forwarded click.
-        entry.invalidate();
+        pin = press.pin;
       }
+    } else {
+      pin = key?.pin ?? pinCurrent();
+      clearKeyExpiry();
+      key = consumedSpace();
     }
-    ownedLabelPresses.clear();
-    button.removeEventListener('pointerdown', onDirectPointerDown);
-    button.removeEventListener('mousedown', onDirectMouseDown);
-    button.removeEventListener('pointercancel', onPointerCancel);
-    button.removeEventListener('keydown', onKeyDown);
-    button.removeEventListener('keyup', onKeyUp);
-    button.removeEventListener('blur', onBlur);
-    button.removeEventListener('click', onClick);
-    win?.removeEventListener('pointerup', onPointerUp, true);
-    win?.removeEventListener('pointercancel', onPointerCancel, true);
-    win?.removeEventListener('mouseup', onMouseUp, true);
+    if (!alive() || isDisabled() || !stillValid(pin)) return;
+    // Mouse and Space held on one control form a single activation.
+    if (physical && spaceHeld && key?.source === ' ') key.pin = invalid;
+    if (!physical) pointer = undefined;
+    onCommit(pin.pin);
+  };
+
+  scope.addEventListener('pointerdown', begin, true);
+  scope.addEventListener('mousedown', begin, true);
+  win?.addEventListener('pointercancel', cancel, true);
+  keyScope.addEventListener('keydown', down, true);
+  keyScope.addEventListener('keyup', up, true);
+  button.addEventListener('blur', blur);
+  button.addEventListener('click', click);
+  return () => {
+    clearKeyExpiry();
+    unsubscribe();
+    scope.removeEventListener('pointerdown', begin, true);
+    scope.removeEventListener('mousedown', begin, true);
+    win?.removeEventListener('pointercancel', cancel, true);
+    keyScope.removeEventListener('keydown', down, true);
+    keyScope.removeEventListener('keyup', up, true);
+    button.removeEventListener('blur', blur);
+    button.removeEventListener('click', click);
   };
 }
 
@@ -549,7 +259,7 @@ function bindPinnedSelectGesture<TPin extends { readonly kind: string }>(options
   });
 
   const onPointerDown = (ev: PointerEvent) => {
-    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (ev.button !== 0) return;
     heldKeys.clear();
     popupOpen = true;
     captureOpen();
@@ -663,7 +373,7 @@ export function bindPinnedRunButton(options: {
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly requireSameLink: boolean;
-  readonly action: (target: RunTarget | null) => Promise<unknown>;
+  readonly action: (target: RunTarget) => Promise<unknown>;
 }): () => void {
   const { client, button, root, tracker, alive, requireSameLink, action } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
@@ -673,7 +383,6 @@ export function bindPinnedRunButton(options: {
     readonly target: RunTarget;
     readonly linkGen: number;
   }>({
-    client,
     button,
     root,
     tracker,
@@ -690,7 +399,7 @@ export function bindPinnedRunButton(options: {
       sameRunTarget(pin.target, snapshotRunTarget(client)) &&
       (!requireSameLink || tracker.linkGen() === pin.linkGen),
     onCommit: (pin) => {
-      void quietly(() => action(pin ? pin.target : snapshotRunTarget(client)));
+      void quietly(() => action(pin.target));
     },
   });
 }
@@ -706,18 +415,19 @@ export function bindPinnedStartButton(options: {
   readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
+  readonly launchRevision: () => number;
   readonly action: () => Promise<unknown>;
 }): () => void {
-  const { client, button, root, tracker, alive, action } = options;
+  const { client, button, root, tracker, alive, launchRevision, action } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
 
   return bindPinnedButtonGesture<{
     readonly kind: 'pinned';
     readonly run: FrontStatus['run'];
+    readonly launchRev: number;
     readonly target: RunTarget | null;
     readonly linkGen: number;
   }>({
-    client,
     button,
     root,
     tracker,
@@ -729,6 +439,7 @@ export function bindPinnedStartButton(options: {
       return {
         kind: 'pinned',
         run: status.run,
+        launchRev: launchRevision(),
         target: snapshotRunTarget(client),
         linkGen: tracker.linkGen(),
       };
@@ -737,6 +448,7 @@ export function bindPinnedStartButton(options: {
       const nowRun = client.status.get().run;
       return (
         nowRun === pin.run &&
+        launchRevision() === pin.launchRev &&
         IDLE_RUNS.has(nowRun) &&
         sameRunTarget(pin.target, snapshotRunTarget(client)) &&
         tracker.linkGen() === pin.linkGen
@@ -749,8 +461,18 @@ export function bindPinnedStartButton(options: {
 }
 
 type SpeedSelectActivePin =
-  | { readonly kind: 'idle'; readonly target: RunTarget | null; readonly linkGen: number }
-  | { readonly kind: 'run'; readonly target: RunTarget; readonly linkGen: number };
+  | {
+      readonly kind: 'idle';
+      readonly target: RunTarget | null;
+      readonly linkGen: number;
+      readonly runSeq: number;
+    }
+  | {
+      readonly kind: 'run';
+      readonly target: RunTarget;
+      readonly linkGen: number;
+      readonly runSeq: number;
+    };
 
 /**
  * Pins `<vsil-time-controls>`'s speed `<select>` across native popup open → `change`, discarding mismatched
@@ -774,13 +496,15 @@ export function bindPinnedSpeedSelect(options: {
       return (
         !isIdle() &&
         sameRunTarget(pin.target, snapshotRunTarget(client)) &&
-        tracker.linkGen() === pin.linkGen
+        tracker.linkGen() === pin.linkGen &&
+        tracker.runSeq() === pin.runSeq
       );
     }
     return (
       isIdle() &&
       sameRunTarget(pin.target, snapshotRunTarget(client)) &&
-      tracker.linkGen() === pin.linkGen
+      tracker.linkGen() === pin.linkGen &&
+      tracker.runSeq() === pin.runSeq
     );
   };
 
@@ -791,11 +515,16 @@ export function bindPinnedSpeedSelect(options: {
     capture: () => {
       if (isDisabled()) return { kind: 'invalidated' };
       if (isIdle()) {
-        return { kind: 'idle', target: snapshotRunTarget(client), linkGen: tracker.linkGen() };
+        return {
+          kind: 'idle',
+          target: snapshotRunTarget(client),
+          linkGen: tracker.linkGen(),
+          runSeq: tracker.runSeq(),
+        };
       }
       const target = snapshotRunTarget(client);
       return target !== null
-        ? { kind: 'run', target, linkGen: tracker.linkGen() }
+        ? { kind: 'run', target, linkGen: tracker.linkGen(), runSeq: tracker.runSeq() }
         : { kind: 'invalidated' };
     },
     isValid: isPinValid,
@@ -852,7 +581,6 @@ export function bindPinnedWriteButton(options: {
     readonly target: RunTarget | null;
     readonly linkGen: number;
   }>({
-    client,
     button,
     root,
     tracker,
@@ -865,7 +593,7 @@ export function bindPinnedWriteButton(options: {
     isValid: (pin) =>
       sameRunTarget(pin.target, snapshotRunTarget(client)) && tracker.linkGen() === pin.linkGen,
     onCommit: (pin) => {
-      onInvoke(pin ? pin.target : snapshotRunTarget(client));
+      onInvoke(pin.target);
     },
   });
 }
@@ -890,13 +618,17 @@ export function bindPinnedWriteSelect(options: {
     readonly kind: 'pinned';
     readonly target: RunTarget | null;
     readonly linkGen: number;
+    readonly runSeq: number;
   }): boolean =>
-    sameRunTarget(pin.target, snapshotRunTarget(client)) && tracker.linkGen() === pin.linkGen;
+    sameRunTarget(pin.target, snapshotRunTarget(client)) &&
+    tracker.linkGen() === pin.linkGen &&
+    tracker.runSeq() === pin.runSeq;
 
   return bindPinnedSelectGesture<{
     readonly kind: 'pinned';
     readonly target: RunTarget | null;
     readonly linkGen: number;
+    readonly runSeq: number;
   }>({
     select,
     tracker,
@@ -904,7 +636,12 @@ export function bindPinnedWriteSelect(options: {
     capture: () =>
       isDisabled()
         ? { kind: 'invalidated' }
-        : { kind: 'pinned', target: snapshotRunTarget(client), linkGen: tracker.linkGen() },
+        : {
+            kind: 'pinned',
+            target: snapshotRunTarget(client),
+            linkGen: tracker.linkGen(),
+            runSeq: tracker.runSeq(),
+          },
     isValid: isPinValid,
     onChange: (currentPin) => {
       if (currentPin?.kind === 'invalidated' || isDisabled()) {

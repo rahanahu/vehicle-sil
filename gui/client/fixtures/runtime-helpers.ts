@@ -507,7 +507,8 @@ export function createSmokeFront(smoke: SmokeState): Front {
         scenarios: [],
         truncated: false,
       }),
-      session: { session: lowSession },
+      session: { session: lowSession, runSwitchSeq: () => 0 },
+      connection: { epoch: makeCell(0) },
       variables: {
         state: variablesState,
         watch: () => {

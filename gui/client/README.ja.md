@@ -6,6 +6,12 @@
 
 このページでは、導入手順、`connect()` と `createFront()` の使い分け、高水準レシピ、および 5 フレームワーク（Vanilla JS/TS・Angular・React・Vue・Svelte）での 21 種の `vsil-*` 部品の使い方を扱います。低水準の `createClient()` API、`variables.bind()`、公開エクスポート全一覧、プロトコルに近い詳細、開発者向けテストは [docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md) を参照してください。
 
+**対応する入力**　マウス、キーボード、両者の併用に対応します。タッチ、マルチタッチ、ペン、およびこれらを含む複合操作は保証対象外です。入力自体は遮断しないため、交代後の実行に書込みや停止要求が届くことがあります。
+
+組込みボタンは、ボタン本体、関連付け済みのラベル、または操作キーを押した時点で対象を記録します。対象が替わったら、いったん離してから押し直してください。単独の `.click()` は新しい操作です。API を直接呼ぶ場合は、対象を明示しない限り呼出時に対象が決まります。押下から解放までを扱う画面には組込み部品を推奨します。
+
+閉じた Shadow DOM では、キーイベントが部品に届くようにしてください。外側で押下と解放の両方を遮り、ブラウザーのクリックだけを通すと、単独操作と区別できず、交代後の実行に要求が届くことがあります。
+
 ## 目次
 
 - [入手とインポート](#入手とインポート)
@@ -415,7 +421,7 @@ const stop = (): void => {
 
 ### 6. モーメンタリ UI ボタン（`true -> false`）と `paused` / `running` 状態の扱い
 
-モーメンタリ UI ボタンは、押下中に `on`（既定 `true`）、離したときに `off`（既定 `false`）を書き込みます。これを手書きで安全に実装すると落とし穴が多く、高速タップで並行 `POST api/write` の順序が逆転して `true` が張り付く問題、ポインターキャプチャ無しでボタン外ドラッグしたときの `pointerup` 取りこぼし、タブ切替（`visibilitychange`）や `pagehide` での解放漏れ、`paused` 中に `await write(...)` を待って `applied()` が解決せずハングする問題などが起きます。次のどちらかの安全なパターンを選んでください。
+モーメンタリ UI ボタンは、押下中に `on`（既定 `true`）、離したときに `off`（既定 `false`）を書き込みます。これを手書きで安全に実装すると落とし穴が多く、素早い連打で並行 `POST api/write` の順序が逆転して `true` が張り付く問題、ポインターキャプチャ無しでボタン外ドラッグしたときの `pointerup` 取りこぼし、タブ切替（`visibilitychange`）や `pagehide` での解放漏れ、`paused` 中に `await write(...)` を待って `applied()` が解決せずハングする問題などが起きます。次のどちらかの安全なパターンを選んでください。
 
 - **`createMomentary()` + `bindMomentary()` を使う（ライブボタン・ペダル向け推奨）**: `enqueue()` を単一スロットで直列化して `on` による `off` 追い越しを防ぎ、複数入力ソース（ポインター＋キーボード）の参照カウント、ポインターキャプチャ、`blur` / `visibilitychange` / `pagehide`（`{ keepalive: true }`）および `running -> paused` 時のハングしない安全解放（一時停止中も操作したい場合は `{ allowWhilePaused: true }`）、オフライン解放や不明な `on` 後に自動補償 `off` を送らず `state.release_unconfirmed: true` として明示する処理を一括で扱います。
 - **一時停止中に明示的にステップ送りする**: `enqueue(true)` -> `client.time.step(stepMs)` -> `applied()` の後に `enqueue(false)` -> `client.time.step(stepMs)` -> `applied()` を実行します（またはレシピ 3 のように `atMs` + `runUntil()` で両エッジを予約します）。
@@ -585,6 +591,8 @@ if (controls) {
 | ワイルドカード                       | `all`（大文字小文字不問）または `*`                                                                                                                                                                    | 非バリデーション注記をすべて視覚的非表示                                               |
 
 `<vsil-session>` 配下（または明示的な `.draft` / `.speedPreference` 指定時）では、起動条件の状態は `LaunchDraft`（`session.draft`）が所有し、希望再生速度は分離された `SpeedPreference`（`session.speedPreference`）が所有します。`<vsil-config-select>` や `session.draft.setFile(...)` で構成ファイルを切り替えると、DOM マウント順やセレクターの脱着・未マウントに関係なく、購読者通知の前にすべての `FILE_SCOPED_FIELDS`（`variant`、`scenario`、`case`、`params`、`after_scenario`、`record_after_fail_ms`、`disable`、`enable`、`manual`、`record`、`connect`、`parameters`）が原子的に無効化され、ファイルまたはシナリオの確認が未完了の間は `<vsil-run-controls>` が `POST /api/run` 0 回で開始を拒否します。`free-run` を切り替えると `LaunchDraft` 内のシナリオ選択を保持したまま正規化リクエストから `SCENARIO_SCOPED_FIELDS` を除外します。`<vsil-session>` も明示 `.draft` も使わないページでは、`pageIntent`（`get()`、`getFile()`、`setFile(file)`、`subscribe(fn)`、`update(patch)`、`reset(next?)`）が**次の**実行の意図を保持する互換ストアとして機能します（`update(patch)` はフィールドをマージし `undefined` と `""` は削除、`reset(next = {})` は意図全体を置き換え）。
+
+`controls.intent` は代入時に配列・辞書を含めて値をコピーします。読み出した値もコピーです。変更するときは `controls.intent = { ...controls.intent, start_paused: false }` のように再代入してください。`controls.intent = null` で上書きを解除し、ドラフトの値に戻せます。
 
 `<vsil-run-controls>` は、有効な `SpeedPreference`（または `controls.intent.speed`）に希望速度があり、実時間固定でないときだけ `speed` を送ります。指定がないと、GUI サーバーは実時間（`limits.speed_default`、`1`）で始めます（コマンドラインと Python の既定は `max`）。`<vsil-time-controls>` は `SpeedPreference`（`<vsil-session>` 内では `session.speedPreference`、明示的な `.speedPreference`、または親なし画面の共有 `SpeedPreference` ブリッジ）に結び付き、**`pageIntent.speed` は書き換えません**。「Start」の前は次の実行の実効速度（`preferred`、実時間固定中は `1`、未設定なら `limits.speed_default`）を表示して選択を `SpeedPreference` に保存し、実行中は `SpeedPreference` を更新しつつその実行へ `POST /api/time` を送ります。`pageIntent.update({ speed: 'max' })` や `pageIntent.reset({ speed: 'max' })` は次回実行の希望速度だけを更新し、実行中の Run へは送信しません。
 

@@ -2,6 +2,20 @@
 
 This is a guide to the API and its regression tests. If they disagree, check the implementation and intended behavior. Update this guide only when a guarantee, its owner or a reference changes.
 
+## Desktop input and run identity
+
+### Scope for implementation and review
+
+- In Angular, Web Components and DOM bindings, protect ordinary mouse and keyboard use, including switching between them. A click, held key, drag, edit or confirmation can overlap a run change, reconnect or re-render. Even a rare timing race is in scope if an ordinary operation can reach it.
+- Unless explicitly supported, overlapping activations of the same control (such as pressing both mouse buttons or clicking while holding Space) and host code that hides or fabricates part of a gesture are outside this guarantee. Normal label activation, keyboard shortcuts and documented programmatic actions remain supported.
+- Treat findings that occur only with unsupported input as non-blocking. Avoid adding state, listeners or timers solely for that case. Block a merge if supported use exposes the same defect or the defect violates another contract. These limits apply only to interpreting UI input. All client core, GUI server and C++ guarantees still apply.
+
+### Target selection
+
+The DOM binding owns the interval from press to activation. [Built-in buttons](../../gui/client/src/elements/target-pin.ts) accept a physical click only for the button or its label associated at press time. Missing and invalidated presses are discarded. A later independent activation can start immediately. A standalone `.click()`, an implicit form submit and a standalone select change have their own entry points. A browser event without origin information can be indistinguishable from a standalone activation.
+
+Run identity includes both server instance and run ID. A turn away and back still invalidates a press. For link-sensitive actions, a reconnect also invalidates it. [Direct calls](../../gui/client/README.md) select their target once at invocation unless supplied explicitly. Queuing and validation before dispatch stay in the client. Touch, multitouch, pen and combinations involving them are outside the desktop contract and can still issue commands.
+
 ## Stop during reconnect
 
 If the client knows the [instance and run ID](../../gui/protocol/README.md#run-targeting-instance-and-run_id) when `stop()` or `forceStop()` is called during reconnect, it keeps that target. After sync it can send to the same run, but [never forwards the stop to a replacement](../../gui/client/src/front-run.spec.ts).

@@ -6,6 +6,12 @@ Zero-dependency TypeScript client library and custom elements for the `vehicle-s
 
 Use this page for onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and embedding the 21 `vsil-*` custom elements across Vanilla JS/TS, Angular, React, Vue, and Svelte. For the low-level `createClient()` API, `variables.bind()`, full export tables, wire-adjacent details, and contributor tests, see [docs/gui-client-low-level.md](../../docs/gui-client-low-level.md).
 
+**Desktop input.** Use a mouse, a keyboard, or both. Touch, multitouch, pen input and combinations involving them are unsupported. They can still trigger actions, including writes or a stop on a replacement run.
+
+The built-in buttons remember the target when you press the button, an associated label, or an activation key. If the target changes, release and press again. A standalone `.click()` starts its own action. A direct API call chooses its target when called unless you supply one. Prefer the built-in parts for interactions that span multiple events.
+
+In a closed shadow tree, let keyboard events reach the control. If a host hides both key events but allows the native click, it may look like a standalone activation and act on the replacement run.
+
 ## Contents
 
 - [Installing and importing](#installing-and-importing)
@@ -415,7 +421,7 @@ const stop = (): void => {
 
 ### 6. Momentary UI buttons (`true -> false`) and `paused` vs `running`
 
-A momentary UI button writes `on` (default `true`) while pressed and `off` (default `false`) on release. Writing this safely by hand is error-prone: fast taps can reorder concurrent `POST api/write` calls (`false` overtaken by `true`), dragging outside the button without pointer capture misses `pointerup`, tab switches (`visibilitychange`) or `pagehide` can leave the control stuck on, and awaiting `write(...)` while `paused` waits indefinitely for a virtual-time step (`applied()` does not settle while time is stopped). Choose one of two safe patterns:
+A momentary UI button writes `on` (default `true`) while pressed and `off` (default `false`) on release. Writing this safely by hand is error-prone: rapid presses can reorder concurrent `POST api/write` calls (`false` overtaken by `true`), dragging outside the button without pointer capture misses `pointerup`, tab switches (`visibilitychange`) or `pagehide` can leave the control stuck on, and awaiting `write(...)` while `paused` waits indefinitely for a virtual-time step (`applied()` does not settle while time is stopped). Choose one of two safe patterns:
 
 - **Use `createMomentary()` + `bindMomentary()` (recommended for live buttons and pedals)**: serializes `enqueue()` writes so `on` never overtakes `off`, tracks multi-source holds (pointer + keyboard), captures pointers, releases on `blur` / `visibilitychange` / `pagehide` (`{ keepalive: true }`) and on `running -> paused` without hanging (pass `{ allowWhilePaused: true }` to allow holding while paused), and surfaces `state.release_unconfirmed: true` (never sending an automatic compensating `off`) if released while offline or after an uncertain `on`.
 - **Step explicitly while paused**: use `enqueue(true)` -> `client.time.step(stepMs)` -> `applied()`, then `enqueue(false)` -> `client.time.step(stepMs)` -> `applied()` (or schedule both edges with `atMs` + `runUntil()` as in Recipe 3).
@@ -585,6 +591,8 @@ if (controls) {
 | Wildcards                                   | `all` (case-insensitive) or `*`                                                                                                                                                                        | Suppresses all non-validation notes visually                                              |
 
 Within `<vsil-session>` (or with an explicit `.draft` / `.speedPreference` prop), launch configuration state is owned by `LaunchDraft` (`session.draft`) and playback speed is owned separately by `SpeedPreference` (`session.speedPreference`). Switching files via `<vsil-config-select>` or `session.draft.setFile(...)` atomically invalidates all `FILE_SCOPED_FIELDS` (`variant`, `scenario`, `case`, `params`, `after_scenario`, `record_after_fail_ms`, `disable`, `enable`, `manual`, `record`, `connect`, `parameters`) before notifying subscribers—regardless of DOM mount order or detached/unmounted selectors—and `<vsil-run-controls>` refuses Start with 0 `POST /api/run` whenever file or scenario confirmation is incomplete. Toggling `free-run` preserves the selected scenario in `LaunchDraft` while stripping `SCENARIO_SCOPED_FIELDS` from the canonical start request. On pages without `<vsil-session>` or explicit `.draft`, `pageIntent` (`get()`, `getFile()`, `setFile(file)`, `subscribe(fn)`, `update(patch)`, `reset(next?)`) remains the compatibility store for the **next** run (`update(patch)` merges fields removing `undefined` or `""`; `reset(next = {})` replaces the entire intent).
+
+Assigning `controls.intent` takes a snapshot, including lists and dictionaries. Reading it returns a copy. To change an override, reassign it (for example, `controls.intent = { ...controls.intent, start_paused: false }`). Set `controls.intent = null` to return to the draft values.
 
 `<vsil-run-controls>` sends `speed` only when the active `SpeedPreference` (or `controls.intent.speed`) sets one and the run is not real-time locked. Without it the GUI server starts the run at real time (`limits.speed_default`, `1`); runs started from the command line or Python default to `max`. `<vsil-time-controls>` binds to `SpeedPreference` (`session.speedPreference` inside `<vsil-session>`, an explicit `.speedPreference`, or the parentless screen's `SpeedPreference` bridge — it does **not** write `pageIntent.speed`): before **Start** it shows the next run's effective speed (`preferred`, or `1` when real-time locked, else `limits.speed_default`) and saves your choice in `SpeedPreference`; once a run is active it updates `SpeedPreference` and sends `POST /api/time` to that run. Calling `pageIntent.update({ speed: 'max' })` or `pageIntent.reset({ speed: 'max' })` updates only the next-run preferred speed and never changes an active run.
 

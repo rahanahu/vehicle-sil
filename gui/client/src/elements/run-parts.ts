@@ -15,11 +15,12 @@ import type {
   FrontStatus,
   Intent,
   LaunchDraft,
+  LaunchDraftPatch,
   Reason,
   RunTarget,
   SpeedPreference,
 } from '../index';
-import { intentPatchToLaunchDraftPatch } from './page-intent';
+import { copyIntent, intentPatchToLaunchDraftPatch } from './page-intent';
 import { Part, h, isQuietReason, setData, syncDraftServerDefault } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
@@ -192,6 +193,7 @@ export class VsilRunControlsElement extends Part {
 
   #draft: LaunchDraft | null = null;
   #intent: Intent | null = null;
+  #intentRevision = 0;
   #syncingAttr = false;
   readonly #authoredOptions = new Set<RunOptionAttr>();
   readonly #seededDrafts = new WeakSet<LaunchDraft>();
@@ -211,12 +213,14 @@ export class VsilRunControlsElement extends Part {
     this.requestRebind();
   }
 
-  /** Optional canonical override intent routed through `LaunchDraft` rules (never bypasses file/scenario confirmation). */
+  /** Override snapshot subject to LaunchDraft rules. Reassign to update, or set null to clear. */
   get intent(): Intent | null {
-    return this.#intent;
+    return copyIntent(this.#intent);
   }
   set intent(value: Intent | null) {
-    this.#intent = value ?? null;
+    const next = copyIntent(value);
+    if (next !== this.#intent) this.#intentRevision += 1;
+    this.#intent = next;
     this.#syncOptionsControl?.();
     this.#syncStartControl?.();
   }
@@ -434,6 +438,8 @@ export class VsilRunControlsElement extends Part {
         root,
         tracker,
         alive,
+        // Both revisions are monotonic for this binding.
+        launchRevision: () => draft.get().revision + this.#intentRevision,
         action: () => {
           if (frontMismatch) {
             return Promise.reject(
@@ -512,8 +518,7 @@ export class VsilRunControlsElement extends Part {
         tracker,
         alive,
         requireSameLink: false,
-        action: (target: RunTarget | null) =>
-          target !== null ? client.run.stop({ target }) : client.run.stop(),
+        action: (target) => client.run.stop({ target }),
       }),
     );
 
@@ -528,8 +533,7 @@ export class VsilRunControlsElement extends Part {
         tracker,
         alive,
         requireSameLink: false,
-        action: (target: RunTarget | null) =>
-          target !== null ? client.run.forceStop({ target }) : client.run.forceStop(),
+        action: (target) => client.run.forceStop({ target }),
       }),
     );
     const force = h('span', { class: 'vsil-force' }, forceBtn, forceWhy);
@@ -556,14 +560,8 @@ export class VsilRunControlsElement extends Part {
       }
     }
 
-    const intentOptionOverride = (key: RunOptionKey): boolean | undefined => {
-      if (this.#intent === null || key === 'freeRun') return undefined;
-      const { draftPatch } = intentPatchToLaunchDraftPatch(this.#intent);
-      if (key in draftPatch && draftPatch[key] !== undefined) {
-        return draftPatch[key] === true;
-      }
-      return undefined;
-    };
+    const optionOverrides = (): LaunchDraftPatch =>
+      this.#intent === null ? {} : intentPatchToLaunchDraftPatch(this.#intent).draftPatch;
 
     const makeOption = (attr: RunOptionAttr, key: RunOptionKey) => {
       const input = h('input', { type: 'checkbox', 'data-option': attr });
@@ -575,7 +573,7 @@ export class VsilRunControlsElement extends Part {
       const label = h('label', { class: 'vsil-run-option' }, input, text);
       input.addEventListener('change', () => {
         if (!alive() || frontMismatch) return;
-        if (intentOptionOverride(key) !== undefined) {
+        if (optionOverrides()[key] !== undefined) {
           syncOptionsFromDraft();
           return;
         }
@@ -606,17 +604,13 @@ export class VsilRunControlsElement extends Part {
     const syncOptionsFromDraft = () => {
       if (!alive() || frontMismatch) return;
       const sel = draft.get().selection;
-      const overridePatch =
-        this.#intent !== null ? intentPatchToLaunchDraftPatch(this.#intent).draftPatch : null;
+      const overrides = optionOverrides();
       this.#syncingAttr = true;
       try {
         for (const opt of allOptions) {
-          const locked =
-            overridePatch !== null &&
-            opt.key !== 'freeRun' &&
-            opt.key in overridePatch &&
-            overridePatch[opt.key] !== undefined;
-          const on = locked ? overridePatch[opt.key] === true : sel[opt.key] === true;
+          const override = overrides[opt.key];
+          const locked = override !== undefined;
+          const on = override ?? sel[opt.key];
           opt.input.checked = on;
           opt.input.disabled = locked;
           setData(opt.input, 'reason', locked ? 'intent-override' : null);
@@ -904,10 +898,7 @@ export class VsilTimeControlsElement extends Part {
     const stepLabel = () => this.getAttribute('label-step') ?? uiText('step');
     const untilLabel = () => this.getAttribute('label-run-until') ?? uiText('run-until');
 
-    const makeTimeButton = (
-      label: string,
-      action: (target: RunTarget | null) => Promise<unknown>,
-    ) => {
+    const makeTimeButton = (label: string, action: (target: RunTarget) => Promise<unknown>) => {
       const btn = h('button', { type: 'button' }, label);
       const why = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
       why.hidden = true;
@@ -926,21 +917,13 @@ export class VsilTimeControlsElement extends Part {
       return { btn, why };
     };
 
-    const pause = makeTimeButton(pauseLabel(), (target) =>
-      target !== null ? client.time.pause({ target }) : client.time.pause(),
-    );
-    const resume = makeTimeButton(resumeLabel(), (target) =>
-      target !== null ? client.time.resume({ target }) : client.time.resume(),
-    );
+    const pause = makeTimeButton(pauseLabel(), (target) => client.time.pause({ target }));
+    const resume = makeTimeButton(resumeLabel(), (target) => client.time.resume({ target }));
     const step = makeTimeButton(stepLabel(), (target) =>
-      target !== null
-        ? client.time.step(Number(stepMs.value), { target })
-        : client.time.step(Number(stepMs.value)),
+      client.time.step(Number(stepMs.value), { target }),
     );
     const runUntil = makeTimeButton(untilLabel(), (target) =>
-      target !== null
-        ? client.time.runUntil(Number(untilMs.value), { target })
-        : client.time.runUntil(Number(untilMs.value)),
+      client.time.runUntil(Number(untilMs.value), { target }),
     );
     const speedWhy = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
     speedWhy.hidden = true;

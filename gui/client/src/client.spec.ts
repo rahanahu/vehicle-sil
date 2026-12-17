@@ -289,7 +289,15 @@ describe('createClient', () => {
       http: new FakeHttp().transport,
     });
     expect(Object.keys(client.connection).sort()).toEqual(
-      ['failures', 'lastClose', 'onBatch', 'onUnreadable', 'state', 'tryAgainReason'].sort(),
+      [
+        'epoch',
+        'failures',
+        'lastClose',
+        'onBatch',
+        'onUnreadable',
+        'state',
+        'tryAgainReason',
+      ].sort(),
     );
     expect(client.session).not.toHaveProperty('resumeFields');
     expect(client.time).not.toHaveProperty('dispose');

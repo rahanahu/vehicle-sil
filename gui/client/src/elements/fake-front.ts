@@ -211,6 +211,8 @@ export interface FakeVariable extends FrontVariable {
 export interface FakeFront extends Front {
   cells: {
     status: Cell<FrontStatus>;
+    linkEpoch: Cell<number>;
+    runSwitchSeq: Cell<number>;
     clock: Cell<FrontClock>;
     controls: Cell<FrontControls>;
     scenario: Cell<FrontScenario | null>;
@@ -270,6 +272,8 @@ export function fakeFront(): FakeFront {
     result: null,
     problem: null,
   });
+  const linkEpoch = new Cell(0);
+  const runSwitchSeq = new Cell(0);
   const clock = new Cell<FrontClock>({
     sim_ms: null,
     speed: null,
@@ -437,7 +441,8 @@ export function fakeFront(): FakeFront {
     low: {
       app,
       scenarios: spies.lowScenarios,
-      session: { session, timelines },
+      session: { session, timelines, runSwitchSeq: runSwitchSeq.get },
+      connection: { epoch: linkEpoch },
       limits,
       variables: {
         state: variablesState,
@@ -926,6 +931,8 @@ export function fakeFront(): FakeFront {
     close: vi.fn(),
     cells: {
       status,
+      linkEpoch,
+      runSwitchSeq,
       clock,
       controls,
       scenario,

@@ -82,6 +82,8 @@ export interface ClientSession {
   readonly session: Readable<SessionView | null>;
   /** Identity of the session suitable for a targeted action. */
   currentTarget(): RunTarget | null;
+  /** Changes on run or server replacement, including switches hidden within a single batch. */
+  runSwitchSeq(): number;
   /** The last authenticated server instance, even when there is no session. */
   currentInstance(): string | null;
   /**
