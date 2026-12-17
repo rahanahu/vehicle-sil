@@ -1566,6 +1566,8 @@ describe('PR 5b U2 momentary', () => {
     expect(select.value).toBe('0');
 
     // 5. Adjacent path: Enter -> Escape -> Run swap -> fresh Enter -> ArrowDown -> Enter writes cleanly.
+    // Chromium can move focus to the body when the select is disabled during reconnect.
+    select.focus();
     await userEvent.keyboard('{Enter}');
     await userEvent.keyboard('{Escape}');
     await rig.switchRun(3, 'inst-c');
