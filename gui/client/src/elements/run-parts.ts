@@ -21,7 +21,7 @@ import type {
   SpeedPreference,
 } from '../index';
 import { intentPatchToLaunchDraftPatch } from './page-intent';
-import { Part, draftFrontOf, h, isQuietReason, setData } from './part';
+import { Part, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
   bindPinnedRunButton,
@@ -124,8 +124,11 @@ function evaluateStartWithIntentOverride(
     };
   }
   const { draftPatch, hasSpeed, speed } = intentPatchToLaunchDraftPatch(overrideIntent);
-  if (!hasSpeed && snap.startRefusal?.code === 'invalid-speed') {
-    return { startRequest: null, refusal: snap.startRefusal };
+  if (!hasSpeed) {
+    const invalidSpeed = snap.blockingReasons.find((r) => r.code === 'invalid-speed');
+    if (invalidSpeed) {
+      return { startRequest: null, refusal: invalidSpeed };
+    }
   }
   const baseState = { selection: snap.selection, validation: snap.validation };
   const merged = reduceLaunchDraft(baseState, { type: 'update', patch: draftPatch }).state;
@@ -328,11 +331,9 @@ export class VsilRunControlsElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
       explicitFile: this.getAttribute('file') || null,
     });
-    const draftFront = draftFrontOf(draft);
-    const frontMismatch = draftFront !== null && draftFront !== client;
     const mismatchReason: Reason = {
       code: 'client-mismatch',
       message: 'launch draft belongs to a different client',
@@ -511,32 +512,35 @@ export class VsilRunControlsElement extends Part {
     );
     const force = h('span', { class: 'vsil-force' }, forceBtn, forceWhy);
 
-    // Seed authored host run-option attributes once per LaunchDraft so runtime-reflected checkbox state
-    // on an earlier Front never contaminates a newly bound Front's draft, then flush any same-turn updates.
-    const pendingOptions = [...this.#pendingOptionUpdates.entries()];
-    this.#pendingOptionUpdates.clear();
-    const initialPatch: Partial<Record<RunOptionKey, boolean>> = {};
-    if (!this.#seededDrafts.has(draft)) {
-      this.#seededDrafts.add(draft);
-      if (this.#authoredOptions.has('start-paused')) initialPatch.start_paused = true;
-      if (this.#authoredOptions.has('record-can')) initialPatch.record_can = true;
-      if (this.#authoredOptions.has('record-events')) initialPatch.record_events = true;
-      if (this.#authoredOptions.has('free-run')) initialPatch.freeRun = true;
-    }
-    for (const [attr, enabled] of pendingOptions) {
-      initialPatch[RUN_OPTION_KEY[attr]] = enabled;
-    }
-    if (!frontMismatch && Object.keys(initialPatch).length > 0) {
-      draft.update(initialPatch);
-      if (!alive()) return;
+    if (!frontMismatch) {
+      // Seed authored host run-option attributes once per LaunchDraft so runtime-reflected checkbox state
+      // on an earlier Front never contaminates a newly bound Front's draft, then flush any same-turn updates.
+      const pendingOptions = [...this.#pendingOptionUpdates.entries()];
+      this.#pendingOptionUpdates.clear();
+      const initialPatch: Partial<Record<RunOptionKey, boolean>> = {};
+      if (!this.#seededDrafts.has(draft)) {
+        this.#seededDrafts.add(draft);
+        if (this.#authoredOptions.has('start-paused')) initialPatch.start_paused = true;
+        if (this.#authoredOptions.has('record-can')) initialPatch.record_can = true;
+        if (this.#authoredOptions.has('record-events')) initialPatch.record_events = true;
+        if (this.#authoredOptions.has('free-run')) initialPatch.freeRun = true;
+      }
+      for (const [attr, enabled] of pendingOptions) {
+        initialPatch[RUN_OPTION_KEY[attr]] = enabled;
+      }
+      if (Object.keys(initialPatch).length > 0) {
+        draft.update(initialPatch);
+        if (!alive()) return;
+      }
     }
 
     const makeOption = (attr: RunOptionAttr, key: RunOptionKey) => {
       const input = h('input', { type: 'checkbox', 'data-option': attr });
+      if (frontMismatch) input.disabled = true;
       const text = document.createTextNode(uiText(attr));
       const label = h('label', { class: 'vsil-run-option' }, input, text);
       input.addEventListener('change', () => {
-        if (!alive()) return;
+        if (!alive() || frontMismatch) return;
         const checked = input.checked;
         this.#syncingAttr = true;
         try {
@@ -562,7 +566,7 @@ export class VsilRunControlsElement extends Part {
     );
 
     const syncOptionsFromDraft = () => {
-      if (!alive()) return;
+      if (!alive() || frontMismatch) return;
       const sel = draft.get().selection;
       this.#syncingAttr = true;
       try {
@@ -580,6 +584,7 @@ export class VsilRunControlsElement extends Part {
 
     this.#applyOptionAttr = (attr, enabled) => {
       if (!alive()) return false;
+      if (frontMismatch) return true;
       const key = RUN_OPTION_KEY[attr];
       if (key === 'freeRun') draft.setFreeRun(enabled);
       else draft.update({ [key]: enabled });
@@ -597,15 +602,19 @@ export class VsilRunControlsElement extends Part {
     };
 
     root.append(startBtn, startWhy, stopBtn, stopWhy, force, optionsGroup);
-    this.own(
-      draft.subscribe(
-        () => {
-          syncStart();
-          syncOptionsFromDraft();
-        },
-        { immediate: true },
-      ),
-    );
+    if (frontMismatch) {
+      syncStart();
+    } else {
+      this.own(
+        draft.subscribe(
+          () => {
+            syncStart();
+            syncOptionsFromDraft();
+          },
+          { immediate: true },
+        ),
+      );
+    }
     this.own(
       watch(client.controls, (controls) => {
         force.hidden = !controls.force_stop.ok;

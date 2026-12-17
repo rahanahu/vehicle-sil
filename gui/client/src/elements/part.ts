@@ -34,6 +34,8 @@ export interface SessionHost extends HTMLElement {
 /** Resolved `LaunchDraft` handle for a part's current binding. */
 export interface ResolvedDraft {
   readonly draft: LaunchDraft;
+  /** True when an externally injected `LaunchDraft` belongs to a different `Front` than this element's active `client`. */
+  readonly frontMismatch: boolean;
 }
 
 /** Finds the nearest enclosing `<vsil-session>`, traversing across Shadow DOM boundaries if present. */
@@ -249,34 +251,34 @@ export abstract class VsilPartElement extends HTMLElement {
     },
   ): ResolvedDraft | null {
     if (explicitDraft !== null) {
-      if (options?.selectorMode) {
+      const owner = draftFrontOf(explicitDraft);
+      const frontMismatch = owner !== null && owner !== client;
+      if (!frontMismatch && options?.selectorMode) {
         explicitDraft.enableSelectorMode({ initialFilePolicy: 'default' });
       }
-      return { draft: explicitDraft };
+      return { draft: explicitDraft, frontMismatch };
     }
 
     const explicitFile = options?.explicitFile || null;
     const session = this.#session;
     if (session !== null) {
       this.#borrowedSessionDraft = true;
-      if (options?.selectorMode) {
-        session._enableSelectorMode();
-      }
       const parentDraft = session.draft;
+      const parentOwner = draftFrontOf(parentDraft);
+      const parentMismatch = parentOwner !== null && parentOwner !== client;
       if (explicitFile !== null) {
         const snap = parentDraft.get();
-        if (
-          snap.mode === 'fixed' &&
-          snap.file === explicitFile &&
-          (draftFrontOf(parentDraft) ?? client) === client
-        ) {
-          return { draft: parentDraft };
+        if (snap.mode === 'fixed' && snap.file === explicitFile && !parentMismatch) {
+          return { draft: parentDraft, frontMismatch: false };
         }
         const borrowed = session._borrowFixedDraft(explicitFile);
         this.own(borrowed.release);
-        return { draft: borrowed.draft };
+        return { draft: borrowed.draft, frontMismatch: false };
       }
-      return { draft: parentDraft };
+      if (options?.selectorMode) {
+        session._enableSelectorMode();
+      }
+      return { draft: parentDraft, frontMismatch: parentMismatch };
     }
 
     if (!isDraftCapableFront(client)) return null;
@@ -286,7 +288,7 @@ export abstract class VsilPartElement extends HTMLElement {
       ...(options?.loadScenarios !== undefined ? { loadScenarios: options.loadScenarios } : {}),
     });
     this.own(bridged.release);
-    return { draft: bridged.draft };
+    return { draft: bridged.draft, frontMismatch: false };
   }
 
   /** Resolves the `LaunchDraft` for this part (assumes a draft-capable `Front`). */

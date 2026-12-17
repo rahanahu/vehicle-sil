@@ -1582,4 +1582,130 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       vi.useRealTimers();
     }
   });
+
+  it('guards all 6 draft-consuming elements against cross-client external .draft mismatch (0 HTTP, 0 draftX mutation) and recovers cleanly', async () => {
+    const frontX = fakeFront();
+    const frontY = fakeFront();
+    frontX.cells.status.patch({ link: 'online', run: 'none', file: 'x.yaml' });
+    frontY.cells.status.patch({ link: 'online', run: 'none', file: 'y.yaml' });
+    frontY.spies.configs.mockResolvedValue({
+      files: [{ path: 'y.yaml', simulation: true }],
+      truncated: false,
+    });
+    frontY.spies.scenarios.mockResolvedValue([
+      { name: 'y-scen.yaml', path: 'scenarios/y-scen.yaml', title: null },
+    ]);
+    frontY.spies.check.mockResolvedValue({
+      result: 'usage',
+      findings: [],
+      variants: ['vY'],
+      scenario: {
+        file: 'scenarios/y-scen.yaml',
+        name: 'y-scen',
+        case: null,
+        cases: [{ name: 'cY', only: null }],
+        steps: 0,
+      },
+    });
+    frontY.spies.connections.mockResolvedValue([
+      { backend: 'packet', value: 'ethY', label: 'ethY', detail: 'up', usable: true, reason: null },
+    ]);
+
+    const draftX = createLaunchDraft(frontX, {
+      mode: 'server-default',
+      loadScenarios: 'on-demand',
+    });
+    draftX.update({ scenario: 'scenarios/x.yaml' });
+    const revBefore = draftX.get().revision;
+
+    const session = document.createElement('vsil-session');
+    session.client = frontY;
+    session.draft = draftX;
+
+    const cfg = document.createElement('vsil-config-select');
+    const scen = document.createElement('vsil-scenario-select');
+    const variant = document.createElement('vsil-variant-select');
+    const kase = document.createElement('vsil-case-select');
+    const conn = document.createElement('vsil-connect');
+    conn.network = 'ETH_EXT';
+    const run = document.createElement('vsil-run-controls');
+    session.append(cfg, scen, variant, kase, conn, run);
+    document.body.append(session);
+    await settle();
+
+    // All 6 elements mark client-mismatch, disable controls, emit 0 HTTP to X or Y, and do NOT promote/mutate draftX.
+    for (const el of [cfg, scen, variant, kase, conn]) {
+      expect(el.dataset['reason']).toBe('client-mismatch');
+      expect(el.querySelector('select')!.disabled).toBe(true);
+    }
+    const startBtn = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('client-mismatch');
+    for (const cb of run.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+      expect(cb.disabled).toBe(true);
+    }
+
+    // Attempt every user interaction & reconnect while mismatched: 0 HTTP to X or Y, 0 mutations to draftX.
+    conn.querySelector('select')!.dispatchEvent(new Event('pointerdown'));
+    conn.querySelector('select')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    for (const el of [cfg, scen, variant, kase, conn]) {
+      el.querySelector('select')!.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    const pausedCb = run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
+    pausedCb.checked = true;
+    pausedCb.dispatchEvent(new Event('change'));
+    run.recordCan = true;
+    startBtn.click();
+    frontY.cells.status.patch({ link: 'offline' });
+    frontY.cells.status.patch({ link: 'online' });
+    await settle();
+
+    expect(draftX.get().mode).toBe('server-default');
+    expect(draftX.get().revision).toBe(revBefore);
+    expect(draftX.get().disposed).toBe(false);
+    expect(frontX.spies.configs).not.toHaveBeenCalled();
+    expect(frontX.spies.scenarios).not.toHaveBeenCalled();
+    expect(frontX.spies.check).not.toHaveBeenCalled();
+    expect(frontX.spies.connections).not.toHaveBeenCalled();
+    expect(frontX.spies.start).not.toHaveBeenCalled();
+    expect(frontY.spies.configs).not.toHaveBeenCalled();
+    expect(frontY.spies.scenarios).not.toHaveBeenCalled();
+    expect(frontY.spies.check).not.toHaveBeenCalled();
+    expect(frontY.spies.connections).not.toHaveBeenCalled();
+    expect(frontY.spies.start).not.toHaveBeenCalled();
+
+    // Re-aligning session.draft to a draft owned by frontY restores all 6 elements cleanly on frontY.
+    const draftY = createLaunchDraft(frontY, {
+      mode: 'server-default',
+      loadScenarios: 'on-demand',
+    });
+    session.draft = draftY;
+    await settle();
+    await settle();
+
+    for (const el of [cfg, scen, variant, kase, conn]) {
+      expect(el.dataset['reason']).toBeUndefined();
+    }
+    expect(cfg.querySelector('select')!.disabled).toBe(false);
+    expect(cfg.querySelector('select')!.value).toBe('y.yaml');
+    expect(scen.querySelector('select')!.disabled).toBe(false);
+    expect(variant.querySelector('select')!.disabled).toBe(false);
+    expect(conn.querySelector('select')!.disabled).toBe(false);
+    expect(frontY.spies.configs).toHaveBeenCalledTimes(1);
+    expect(frontY.spies.scenarios).toHaveBeenCalledTimes(1);
+    expect(frontY.spies.check).toHaveBeenCalledTimes(1);
+    conn.querySelector('select')!.dispatchEvent(new Event('pointerdown'));
+    await settle();
+    expect(frontY.spies.connections).toHaveBeenCalledTimes(1);
+
+    run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(frontY.spies.start).toHaveBeenCalledTimes(1);
+    expect(frontX.spies.start).not.toHaveBeenCalled();
+
+    session.remove();
+    await settle();
+    draftX.dispose();
+    draftY.dispose();
+  });
 });

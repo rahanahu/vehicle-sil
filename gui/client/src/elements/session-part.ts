@@ -36,6 +36,7 @@ class PreferredSpeedProxy implements Readable<DraftSpeed | null> {
   #source: SpeedPreference | null = null;
   #upstreamStop: (() => void) | null = null;
   readonly #listeners = new Set<(value: DraftSpeed | null) => void>();
+  #emitGen = 0;
 
   setSource(next: SpeedPreference | null): void {
     if (next === this.#source) return;
@@ -100,7 +101,9 @@ class PreferredSpeedProxy implements Readable<DraftSpeed | null> {
   }
 
   #emit(value: DraftSpeed | null): void {
+    const gen = ++this.#emitGen;
     for (const listener of [...this.#listeners]) {
+      if (this.#emitGen !== gen) return;
       if (this.#listeners.has(listener)) listener(value);
     }
   }
@@ -357,10 +360,20 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     return null;
   }
 
+  /** @internal Returns the currently bound `Front` without lazily creating an owned `Front`. */
+  _peekFront(): Front | null {
+    return this.#injectedClient ?? this.#activeFront ?? this.#ownedFront;
+  }
+
   /** @internal Persistently promotes this session's default draft to `'selector'` mode synchronously. */
   _enableSelectorMode(): void {
     this.#selectorModeEnabled = true;
     if (this.#injectedDraft !== null) {
+      const currentFront = this._peekFront();
+      const draftOwner = draftFrontOf(this.#injectedDraft);
+      if (currentFront !== null && draftOwner !== null && draftOwner !== currentFront) {
+        return;
+      }
       this.#injectedDraft.enableSelectorMode({ initialFilePolicy: 'default' });
       return;
     }
@@ -857,6 +870,15 @@ export class VsilConfigSelectElement extends Part {
 
   #notifySelectorModeSync(): void {
     if (this.#draft !== null) {
+      const host =
+        this.client === null
+          ? (findSessionHost(this) as (SessionHost & { _peekFront?: () => Front | null }) | null)
+          : null;
+      const targetFront = this.client ?? host?._peekFront?.() ?? null;
+      const draftOwner = draftFrontOf(this.#draft);
+      if (targetFront !== null && draftOwner !== null && draftOwner !== targetFront) {
+        return;
+      }
       this.#draft.enableSelectorMode({ initialFilePolicy: 'default' });
       return;
     }
@@ -959,7 +981,21 @@ export class VsilConfigSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft } = this.resolveDraft(client, this.#draft, { selectorMode: true });
+    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, { selectorMode: true });
+
+    if (frontMismatch) {
+      const select = h('select', { disabled: '' }, new Option(uiText('no-configs'), ''));
+      root.append(select);
+      setData(this, 'configs', 'none');
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'configs', null);
+        setData(this, 'fileStatus', null);
+        setData(this, 'truncated', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
 
     const rawPending = this.#pendingValueUpdate;
     const pendingDraft = this.#pendingTargetDraft;

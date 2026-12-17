@@ -13,7 +13,7 @@ import type {
   Outside,
 } from '../index';
 import { applyPageIntentAction, pageIntent } from './page-intent';
-import { Part, draftFrontOf, h, setData } from './part';
+import { Part, h, setData } from './part';
 
 let ids = 0;
 
@@ -131,8 +131,7 @@ export class VsilConnectElement extends Part {
       loadScenarios: 'on-demand',
     });
     const draft = resolved?.draft ?? null;
-    const draftFront = draft !== null ? draftFrontOf(draft) : null;
-    const frontMismatch = draftFront !== null && draftFront !== client;
+    const frontMismatch = resolved?.frontMismatch ?? false;
 
     const network = this.getAttribute('network');
     if (!network) {
@@ -146,6 +145,21 @@ export class VsilConnectElement extends Part {
     select.setAttribute('aria-describedby', `${notes.id} ${findings.id}`);
     root.append(select, notes, findings);
     setData(this, 'network', network);
+
+    if (frontMismatch) {
+      select.disabled = true;
+      select.value = 'none';
+      setData(this, 'chosen', 'none');
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'network', null);
+        setData(this, 'chosen', null);
+        setData(this, 'reverted', null);
+        setData(this, 'error', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
 
     const activeFile = (): string | null => {
       if (draft !== null) return draft.get().file;

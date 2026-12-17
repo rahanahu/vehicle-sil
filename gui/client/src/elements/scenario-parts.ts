@@ -44,11 +44,23 @@ export class VsilScenarioSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', {}, new Option(uiText('no-scenario'), ''));
     root.append(select);
+
+    if (frontMismatch) {
+      select.disabled = true;
+      select.value = '';
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'scenarioStatus', null);
+        setData(this, 'freeRun', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
 
     select.addEventListener('change', () => {
       if (!alive()) return;
@@ -158,12 +170,21 @@ export class VsilVariantSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', { disabled: '' }, new Option(uiText('no-variants'), ''));
     root.append(select);
     setData(this, 'variants', 'none');
+
+    if (frontMismatch) {
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'variants', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
 
     select.addEventListener('change', () => {
       if (!alive()) return;
@@ -335,12 +356,21 @@ export class VsilCaseSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', { disabled: '' }, new Option(uiText('no-cases'), ''));
     root.append(select);
     setData(this, 'cases', 'none');
+
+    if (frontMismatch) {
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'cases', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
 
     select.addEventListener('change', () => {
       if (!alive()) return;
