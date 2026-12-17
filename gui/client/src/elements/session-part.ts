@@ -493,7 +493,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         this.#disposeAllFixedDrafts();
         // Reads during disposal see the retiring value. A listener can also
         // request the other resource for the first time. Retire that one too.
-        while (detached() && (this.#ownedDraft || this.#ownedSpeedPref)) {
+        while (detached() && (this.#ownedDraft || this.#ownedSpeedPref || this.#ownedFront)) {
           if (this.#ownedDraft) {
             closing.draft = this.#ownedDraft;
             this.#disposeOwnedDraft();
@@ -502,17 +502,19 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
             closing.speed = this.#ownedSpeedPref;
             this.#disposeOwnedSpeedPref();
           }
+          if (detached() && this.#ownedFront) {
+            const front = this.#ownedFront;
+            closing.draft = null;
+            closing.speed = null;
+            this.#stopOwnedAutoConnect();
+            this.#ownedFront = null;
+            this.#ownedStarted = false;
+            if (this.#activeFront === front) this.#activeFront = null;
+            front.close();
+          }
         }
         if (!detached()) return;
         this.#unbindIdleCheck();
-        const candidateFront = this.#ownedFront;
-        if (candidateFront !== null) {
-          this.#stopOwnedAutoConnect();
-          this.#ownedFront = null;
-          this.#ownedStarted = false;
-          if (this.#activeFront === candidateFront) this.#activeFront = null;
-          candidateFront.close();
-        }
       } finally {
         if (this.#closing === closing) this.#closing = null;
       }
