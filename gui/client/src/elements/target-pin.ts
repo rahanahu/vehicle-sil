@@ -76,14 +76,13 @@ function findAssociatedLabel(ev: Event, control: HTMLButtonElement): HTMLLabelEl
 // The binding owns the only RunTarget pin. The label remembers which binding
 // started the gesture even if the associated button is recreated mid-press.
 interface LabelPress {
-  readonly owner: symbol;
   phase: 'held' | 'released' | 'clicked';
   readonly dispose: () => void;
 }
 
 const activeLabelPresses = new WeakMap<HTMLLabelElement, LabelPress>();
 
-function trackLabelPress(label: HTMLLabelElement, owner: symbol, pointerId: number | null) {
+function trackLabelPress(label: HTMLLabelElement, pointerId: number | null): LabelPress {
   activeLabelPresses.get(label)?.dispose();
   const win = label.ownerDocument.defaultView;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -113,7 +112,7 @@ function trackLabelPress(label: HTMLLabelElement, owner: symbol, pointerId: numb
   const onMouseUp = (ev: MouseEvent) => {
     if (ev.button === 0) release();
   };
-  const press: LabelPress = { owner, phase: 'held', dispose };
+  const press: LabelPress = { phase: 'held', dispose };
   activeLabelPresses.set(label, press);
   if (pointerId === null) {
     win?.addEventListener('mouseup', onMouseUp, true);
@@ -121,6 +120,7 @@ function trackLabelPress(label: HTMLLabelElement, owner: symbol, pointerId: numb
     win?.addEventListener('pointerup', onPointerEnd, true);
     win?.addEventListener('pointercancel', onPointerEnd, true);
   }
+  return press;
 }
 
 function labelPresses(button: HTMLButtonElement): LabelPress[] {
@@ -157,7 +157,9 @@ function bindAssociatedLabelPress(
   };
   const handleMouseDown = (ev: Event) => {
     const label = findAssociatedLabel(ev, button);
-    if (!label) return;
+    // Compatibility mousedown can see a *new* binding after pointerdown.
+    // The first event on the label owns the gesture, even across a rebind.
+    if (!label || activeLabelPresses.has(label)) return;
     handlers.onMouseDown(ev as MouseEvent, label);
   };
 
@@ -196,7 +198,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
   let mousePressed = false;
   const heldKeys = new Set<string>();
   let expireTimer: ReturnType<typeof setTimeout> | undefined;
-  const owner = Symbol();
+  let source: LabelPress | undefined;
 
   const clearExpire = () => {
     clearTimeout(expireTimer);
@@ -207,7 +209,10 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     clearExpire();
     expireTimer = setTimeout(() => {
       expireTimer = undefined;
-      if (activePointerId === null && !mousePressed && heldKeys.size === 0) pin = undefined;
+      if (activePointerId === null && !mousePressed && heldKeys.size === 0) {
+        pin = undefined;
+        source = undefined;
+      }
     }, 0);
   };
 
@@ -216,6 +221,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     for (const press of labelPresses(button)) {
       if (press.phase !== 'held') press.dispose();
     }
+    source = undefined;
     pin = capture();
   };
 
@@ -233,7 +239,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     const pid = pointerIdOf(ev);
     activePointerId = pid;
     if (wasIdle) capturePress();
-    if (label) trackLabelPress(label, owner, pid);
+    if (label) source = trackLabelPress(label, pid);
   };
 
   const onMouseDown = (ev: MouseEvent, label?: HTMLLabelElement) => {
@@ -243,7 +249,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     const wasIdle = heldKeys.size === 0;
     mousePressed = true;
     if (wasIdle) capturePress();
-    if (label) trackLabelPress(label, owner, null);
+    if (label) source = trackLabelPress(label, null);
   };
 
   const onPointerUp = (ev: PointerEvent) => {
@@ -302,11 +308,8 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     const presses = labelPresses(button);
     // A non-pointer activation can follow a link-only click before the release
     // timer runs. It is independent and must not consume a pending pointer click.
-    if (
-      ev instanceof PointerEvent &&
-      ev.pointerId === -1 &&
-      presses.some((p) => p.phase === 'clicked')
-    ) {
+    const standalone = !ev.isTrusted || (ev instanceof PointerEvent && ev.pointerId === -1);
+    if (standalone && (source?.phase === 'clicked' || presses.some((p) => p.phase === 'clicked'))) {
       if (alive() && !isDisabled()) onCommit(undefined);
       return;
     }
@@ -316,7 +319,8 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
       activePointerId === null && !mousePressed && heldKeys.size === 0
         ? undefined
         : { kind: 'invalidated' };
-    const labelInvalidated = presses.some((press) => press.owner !== owner);
+    const labelInvalidated = presses.some((press) => press !== source);
+    if (pin === undefined) source = undefined;
     for (const press of presses) {
       if (press.phase !== 'held') press.dispose();
     }

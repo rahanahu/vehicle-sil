@@ -1655,7 +1655,9 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
       const next = { ...TARGET_B, instance: 'inst-2' };
       await userEvent.pointer([{ coords: down, keys: '[MouseLeft>]' }]);
       front.cells.status.patch({ target: next });
+      link.addEventListener('click', () => label.remove(), { once: true });
       await userEvent.pointer([{ coords: down, keys: '[/MouseLeft]' }]);
+      expect(label.isConnected).toBe(false);
       expect(front.spies.stop).toHaveBeenCalledTimes(1);
       stop.click();
       expect(front.spies.stop).toHaveBeenCalledTimes(2);
@@ -1663,6 +1665,40 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps the original label press when pointerdown rebinds the button before mousedown', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A.run_id,
+      target: TARGET_A,
+    });
+    front.cells.controls.patch({ pause: ok() });
+    const first = button(await mount('vsil-time-controls', front), 'Pause');
+    const next = button(await mount('vsil-time-controls', front), 'Pause');
+    first.id = 'first-pause';
+    next.id = 'next-pause';
+    const label = document.createElement('label');
+    label.textContent = 'Pause';
+    label.htmlFor = first.id;
+    document.body.prepend(label);
+    label.addEventListener(
+      'pointerdown',
+      () => {
+        front.cells.status.patch({ target: TARGET_A_OTHER_INST });
+        label.htmlFor = next.id;
+      },
+      { once: true },
+    );
+    const box = label.getBoundingClientRect();
+    const coords = { x: box.left + 5, y: box.top + box.height / 2 };
+    await userEvent.pointer([{ coords, keys: '[MouseLeft]' }]);
+    expect(label.control).toBe(next);
+    expect(front.spies.pause).not.toHaveBeenCalled();
+    await userEvent.pointer([{ coords, keys: '[MouseLeft]' }]);
+    expect(front.spies.pause).toHaveBeenCalledExactlyOnceWith({ target: TARGET_A_OTHER_INST });
   });
 
   it('pins associated <label> press inside a closed ShadowRoot for Stop and Pause across run swaps', async () => {
