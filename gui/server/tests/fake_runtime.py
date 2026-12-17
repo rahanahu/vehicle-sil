@@ -515,6 +515,9 @@ class FakeRuntime:
         self.escalate_wait_s = escalate_wait_s
         self.ignore_kill = False
         self.kill_all_called = 0
+        self.closing = False
+        self.hurry_requested = False
+        self.begin_shutdown_calls = 0
 
     async def start_run(self, spec: RunSpec) -> FakeRun:
         self.start_entered.set()
@@ -528,7 +531,14 @@ class FakeRuntime:
         self._active.add(run)
         return run
 
+    def begin_shutdown(self, *, hurry: bool = False) -> None:
+        self.closing = True
+        self.begin_shutdown_calls += 1
+        if hurry:
+            self.hurry_requested = True
+
     async def shutdown(self, hurry: asyncio.Event, stop_timeout_s: float | None) -> None:
+        self.begin_shutdown(hurry=hurry.is_set())
         await asyncio.gather(*(self._stop_run(run, hurry, stop_timeout_s) for run in list(self._active)))
 
     async def _stop_run(self, run: FakeRun, hurry: asyncio.Event, stop_timeout_s: float | None) -> None:

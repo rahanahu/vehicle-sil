@@ -121,6 +121,12 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
         cred_path = Path(argv[argv.index("--control-credentials") + 1])
     once_mode = "--once" in argv
     cfg = argv[-1]
+    log_event({"cmd": "serve-spawn", "pid": os.getpid(), "config": cfg, "argv": argv, "once": once_mode})
+
+    if mode == "startup-hang-ignore-eof":
+        import time as _time
+        _time.sleep(float(os.environ.get("FAKE_SERVE_HANG_S", "30.0")))
+        sys.exit(0)
 
     if mode == "startup-refuse" or (mode == "resident-startup-refuse" and not once_mode):
         emit({
@@ -2554,6 +2560,17 @@ def _run_receive_counts(log_path: Path) -> tuple[int, int, int]:
     return resident, single, len(run_entries)
 
 
+def _serve_spawn_counts(log_path: Path) -> tuple[int, int, int]:
+    """Returns `(resident_spawns, single_spawns, total_spawns)` recorded by FAKE_SERVE_SCRIPT."""
+    if not log_path.exists():
+        return 0, 0, 0
+    entries = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    spawns = [e for e in entries if e.get("cmd") == "serve-spawn"]
+    resident = sum(1 for e in spawns if not e.get("once"))
+    single = sum(1 for e in spawns if e.get("once"))
+    return resident, single, len(spawns)
+
+
 class _RuntimeAsyncioTimeoutProxy:
     """Forwards `runtime.asyncio` while synchronizing a sentinel `RUN_START_TIMEOUT_S` on a receipt marker."""
 
@@ -2965,22 +2982,23 @@ def test_pre_send_failures_preserve_single_run_fallback_and_block_during_shutdow
             once_called = False
             orig_once = rt3._start_once
 
-            async def close_then_mark_closing(r):
+            async def close_then_begin_shutdown(r):
                 await orig_close(r)
-                rt3._closing = True
+                rt3.begin_shutdown()
 
             async def spy_once(spec):
                 nonlocal once_called
                 once_called = True
                 return await orig_once(spec)
 
-            rt3._close_resident_shielded = close_then_mark_closing  # type: ignore[method-assign]
+            rt3._close_resident_shielded = close_then_begin_shutdown  # type: ignore[method-assign]
             rt3._start_once = spy_once  # type: ignore[method-assign]
             with pytest.raises(Refused) as exc_info:
                 await rt3.start_run(RunSpec(config="a.yaml", request=req_file, hot_decision=HotDecision(True)))
             assert exc_info.value.status == 503 and exc_info.value.code == "shutting-down"
             assert once_called is False
             assert _run_receive_counts(log_path3) == (0, 0, 0)
+            assert _serve_spawn_counts(log_path3)[1] == 0
             assert rt3.active_pids() == []
         finally:
             await rt3.shutdown(asyncio.Event(), 0.1)
@@ -3124,5 +3142,118 @@ def test_resident_stdout_demux_strict_command_id_and_refusal_matching() -> None:
         )
         assert resident.pending_prepare is None
         assert fut.done() and fut.result()["id"] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("config", "behavior", "control_counts"),
+    [
+        ("a.yaml", "resident-startup-refuse", (0, 1, 1)),
+        ("a.yaml", "normal", (1, 0, 1)),
+        ("manual.yaml", "normal", (0, 1, 1)),
+    ],
+)
+def test_server_shutdown_during_launcher_startup_blocks_unsent_run_and_fallback(
+    tmp_path: Path,
+    config: str,
+    behavior: str,
+    control_counts: tuple[int, int, int],
+) -> None:
+    """Real `server.shutdown()` before startup readiness blocks unsent `run` and any `--once` fallback across all 3 routes."""
+    async def run() -> None:
+        # 1. Control: normal start without shutdown runs once via the expected route.
+        ctrl_dir = tmp_path / "control"
+        ctrl_dir.mkdir()
+        async with _serve_gui(ctrl_dir, variables=False, env={"FAKE_SERVE_BEHAVIOR": behavior}) as (server, c, log_path):
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            st, body = await c.post("api/run", {"file": config})
+            assert st == 200, body
+            msgs = await sock.until(is_ended)
+            assert msgs[-1]["session"]["result"]["result"] == "passed"
+            assert _run_receive_counts(log_path) == control_counts
+            if behavior == "resident-startup-refuse":
+                assert _serve_spawn_counts(log_path) == (1, 1, 2)
+            await sock.close()
+
+        # 2. Shutdown: real `server.shutdown()` after child registration and before readiness sends zero `run`
+        #    commands, spawns zero `--once` replacements on resident failure, and reaps all child PIDs.
+        shut_dir = tmp_path / "shutdown"
+        shut_dir.mkdir()
+        async with _serve_gui(shut_dir, variables=False, env={"FAKE_SERVE_BEHAVIOR": behavior}) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            req = asyncio.create_task(c.post("api/run", {"file": config}))
+            async with asyncio.timeout(scaled(5.0)):
+                while not rt._residents:
+                    if req.done():
+                        raise AssertionError(f"missed startup window: {await req}")
+                    await asyncio.sleep(0)
+            child, = rt._residents
+            assert not child.ready_or_ended.is_set(), "missed pre-ready startup window"
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+
+            await server.shutdown()
+            st, body = await req
+            assert st == 503 and body["error"]["code"] == "shutting-down", (st, body)
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+            assert rt.active_pids() == []
+            if behavior == "resident-startup-refuse":
+                assert _serve_spawn_counts(log_path)[1] == 0
+                if log_path.exists():
+                    entries = [
+                        json.loads(ln)
+                        for ln in log_path.read_text(encoding="utf-8").splitlines()
+                        if ln.strip()
+                    ]
+                    assert not any("--once" in e.get("argv", ()) for e in entries), entries
+
+    asyncio.run(run())
+
+
+def test_second_server_shutdown_hurries_unresponsive_startup_child(tmp_path: Path) -> None:
+    """A second `server.shutdown()` (`hurry`) shortens closing an unresponsive startup child without sending `run`."""
+    async def run() -> None:
+        async with _serve_gui(
+            tmp_path,
+            variables=False,
+            stop_timeout_s=scaled(30.0),
+            env={
+                "FAKE_SERVE_BEHAVIOR": "startup-hang-ignore-eof",
+                "FAKE_SERVE_HANG_S": str(scaled(60.0)),
+            },
+        ) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            rt._escalate_wait_s = scaled(30.0)
+
+            req = asyncio.create_task(c.post("api/run", {"file": "a.yaml"}))
+            async with asyncio.timeout(scaled(5.0)):
+                while not rt._residents:
+                    if req.done():
+                        raise AssertionError(f"missed startup window: {await req}")
+                    await asyncio.sleep(0)
+            child, = rt._residents
+            assert not child.ready_or_ended.is_set()
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+
+            shutdown_task = asyncio.create_task(server.shutdown())
+            async with asyncio.timeout(scaled(5.0)):
+                while not (child.ending and child.proc.stdin is not None and child.proc.stdin.is_closing()):
+                    await asyncio.sleep(0)
+            assert not shutdown_task.done()
+            assert child.proc.returncode is None
+            assert not rt._hurry.is_set()
+
+            # Second shutdown request escalates via `hurry`, shortening the 30s close wait immediately.
+            await server.shutdown()
+            await asyncio.wait_for(shutdown_task, timeout=scaled(5.0))
+            st, body = await asyncio.wait_for(req, timeout=scaled(5.0))
+            assert st == 503 and body["error"]["code"] == "shutting-down", (st, body)
+            assert rt._hurry.is_set()
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+            assert _serve_spawn_counts(log_path)[1] == 0
+            assert rt.active_pids() == []
 
     asyncio.run(run())

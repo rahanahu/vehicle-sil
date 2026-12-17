@@ -1823,8 +1823,10 @@ class RunManager:
         """Starts shutdown (returning True), or hurries an in-progress shutdown (returning False)."""
         if self._closing:
             self._hurry.set()
+            self.runtime.begin_shutdown(hurry=True)
             return False
         self._closing = True
+        self.runtime.begin_shutdown()
         self.step_coord.on_shutdown()
         self.time_waiters.on_shutdown()
         self._push_allowed()

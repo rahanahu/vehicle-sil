@@ -137,6 +137,7 @@ class ServeRuntime:
         self._resident: _Resident | None = None
         self._active_resident: _Resident | None = None
         self._closing = False
+        self._hurry = asyncio.Event()
         self.resident_starts = 0
         self.runs_completed = 0
         self._cold_status: tuple[str | None, str | None, str | None] | None = None
@@ -252,7 +253,7 @@ class ServeRuntime:
     async def _close_resident_shielded(self, resident: _Resident) -> None:
         resident.ending = True
         task = self._track_cleanup_task(
-            asyncio.create_task(self._close_resident(resident, asyncio.Event(), self._escalate_wait_s))
+            asyncio.create_task(self._close_resident(resident, self._hurry, self._escalate_wait_s))
         )
         await asyncio.shield(task)
 
@@ -278,6 +279,8 @@ class ServeRuntime:
         enable: tuple[str, ...] = (),
         manual: tuple[str, ...] = (),
     ) -> ConfigInspection:
+        if self._closing:
+            raise Refused(503, "shutting-down", "the GUI server is stopping")
         argv = file_only_check_command(
             self._launcher, config, variant=variant, disable=disable, enable=enable, manual=manual,
         )
@@ -314,7 +317,7 @@ class ServeRuntime:
         enable: tuple[str, ...] = (),
         manual: tuple[str, ...] = (),
     ) -> dict | None:
-        if not resident.can_accept_command():
+        if self._closing or not resident.can_accept_command():
             return None
         stdin = resident.proc.stdin
         assert stdin is not None
@@ -469,6 +472,8 @@ class ServeRuntime:
                 self._cold_status = (config, decision.reason, decision.message)
                 if self._resident is not None:
                     await self._reset_resident(self._resident, config)
+                if self._closing:
+                    raise Refused(503, "shutting-down", "the GUI server is stopping")
                 return self._sync_status()
 
             already_prepared_hint = (
@@ -482,6 +487,8 @@ class ServeRuntime:
                 self._sync_status()
             try:
                 resident = await self._ensure_resident(config, want_control=want_control)
+                if self._closing:
+                    raise Refused(503, "shutting-down", "the GUI server is stopping")
                 if resident is None:
                     self._preparing_config = None
                     return self._sync_status()
@@ -512,11 +519,15 @@ class ServeRuntime:
                             "the persistent launcher could not prepare the configuration",
                         )
                         await self._close_resident_shielded(resident)
+                        if self._closing:
+                            raise Refused(503, "shutting-down", "the GUI server is stopping")
                         return self._sync_status()
                     if not parsed.hot.hot:
                         self._preparing_config = None
                         self._cold_status = (config, parsed.hot.reason, parsed.hot.message)
                         await self._reset_resident(resident, config)
+                        if self._closing:
+                            raise Refused(503, "shutting-down", "the GUI server is stopping")
                         return self._sync_status()
             finally:
                 self._preparing_config = None
@@ -575,6 +586,12 @@ class ServeRuntime:
         )
 
     async def _start_run_on_resident(self, resident: _Resident, spec: RunSpec) -> _RunStartResult:
+        if self._closing:
+            return _RunStartResult(
+                _RunStartStatus.NOT_SENT,
+                message="the GUI server is stopping",
+                reason="shutting-down",
+            )
         if not resident.can_accept_command():
             return _RunStartResult(
                 _RunStartStatus.NOT_SENT,
@@ -677,6 +694,8 @@ class ServeRuntime:
         )
 
     async def _start_once(self, spec: RunSpec) -> RunHandle:
+        if self._closing:
+            raise Refused(503, "shutting-down", "the GUI server is stopping")
         resident = await self._spawn_process(
             spec.config,
             once=True,
@@ -685,6 +704,8 @@ class ServeRuntime:
         )
         assert resident is not None
         try:
+            if self._closing:
+                raise Refused(503, "shutting-down", "the GUI server is stopping")
             outcome = await self._start_run_on_resident(resident, spec)
             if outcome.status is not _RunStartStatus.STARTED:
                 to_close, resident = resident, None
@@ -737,10 +758,10 @@ class ServeRuntime:
 
             outcome = await self._start_run_on_resident(resident, spec)
             if outcome.status is _RunStartStatus.NOT_SENT:
-                self._cold_status = (spec.config, "resident-failed", outcome.message)
                 await self._close_resident_shielded(resident)
                 if self._closing:
                     raise Refused(503, "shutting-down", "the GUI server is stopping")
+                self._cold_status = (spec.config, "resident-failed", outcome.message)
                 self._sync_status()
                 return await self._start_once(spec)
             if outcome.status is not _RunStartStatus.STARTED:
@@ -755,11 +776,15 @@ class ServeRuntime:
             return outcome.handle
 
     async def _ensure_resident(self, config: str, *, want_control: bool) -> _Resident | None:
+        if self._closing:
+            raise Refused(503, "shutting-down", "the GUI server is stopping")
         resident = self._resident
         if resident is not None and resident.is_reusable(config, want_control):
             return resident
         if resident is not None:
             await self._reset_resident(resident, config)
+            if self._closing:
+                raise Refused(503, "shutting-down", "the GUI server is stopping")
 
         return await self._spawn_process(config, once=False, want_control=want_control)
 
@@ -784,15 +809,16 @@ class ServeRuntime:
     async def _await_resident_ready(self, resident: _Resident, config: str, *, once: bool) -> _Resident | None:
         owned: _Resident | None = resident
         try:
-            try:
-                async with asyncio.timeout(RESIDENT_READY_TIMEOUT_S):
-                    await resident.ready_or_ended.wait()
-            except TimeoutError:
-                resident.startup_error = (
-                    "the single-run launcher did not become ready in time"
-                    if once
-                    else "the persistent launcher did not report initial status in time"
-                )
+            if not self._closing:
+                try:
+                    async with asyncio.timeout(RESIDENT_READY_TIMEOUT_S):
+                        await resident.ready_or_ended.wait()
+                except TimeoutError:
+                    resident.startup_error = (
+                        "the single-run launcher did not become ready in time"
+                        if once
+                        else "the persistent launcher did not report initial status in time"
+                    )
             if self._closing:
                 raise Refused(503, "shutting-down", "the GUI server is stopping")
             if (
@@ -811,6 +837,8 @@ class ServeRuntime:
                     raise Refused(502, "launcher-output", msg)
                 to_close, owned = resident, None
                 await self._close_resident_shielded(to_close)
+                if self._closing:
+                    raise Refused(503, "shutting-down", "the GUI server is stopping")
                 self._cold_status = (config, "resident-failed", msg)
                 return None
             owned = None
@@ -861,6 +889,8 @@ class ServeRuntime:
             except OSError as e:
                 control.remove(owned_credentials)
                 owned_credentials = None
+                if self._closing:
+                    raise Refused(503, "shutting-down", "the GUI server is stopping") from None
                 if once:
                     raise Refused(502, "launcher-start", f"cannot start {self._launcher.path}: {e}") from None
                 self._cold_status = (config, "resident-failed", f"cannot start {self._launcher.path} serve: {e}")
@@ -1014,8 +1044,20 @@ class ServeRuntime:
         if self._resident is resident:
             self._resident = None
 
-    async def shutdown(self, hurry: asyncio.Event, stop_timeout_s: float | None) -> None:
+    def begin_shutdown(self, *, hurry: bool = False) -> None:
         self._closing = True
+        if hurry:
+            self._hurry.set()
+        for resident in list(self._residents):
+            resident.ready_or_ended.set()
+            if (prep := resident.pending_prepare) is not None:
+                resident.pending_prepare = None
+                _, fut = prep
+                if not fut.done():
+                    fut.set_exception(RuntimeError("the GUI server is stopping"))
+
+    async def shutdown(self, hurry: asyncio.Event, stop_timeout_s: float | None) -> None:
+        self.begin_shutdown(hurry=hurry.is_set())
         await asyncio.gather(
             *(self._close_resident(r, hurry, stop_timeout_s) for r in list(self._residents)),
         )
