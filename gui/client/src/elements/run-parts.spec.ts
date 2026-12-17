@@ -1676,6 +1676,51 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     }
   });
 
+  it('distinguishes a forwarded pointer click and key repeat from standalone activation', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A.run_id,
+      target: TARGET_A,
+    });
+    front.cells.controls.patch({ stop: ok() });
+    const stop = button(await mount('vsil-run-controls', front), 'Stop');
+    stop.id = 'action';
+    const label = document.createElement('label');
+    label.htmlFor = stop.id;
+    const link = document.createElement('a');
+    link.href = '#help';
+    link.addEventListener('click', (e) => e.preventDefault());
+    label.append(link);
+    document.body.append(label);
+    const pointer = (element: HTMLElement, type: string) =>
+      element.dispatchEvent(
+        new PointerEvent(type, { bubbles: true, pointerId: 42, cancelable: true }),
+      );
+
+    pointer(link, 'pointerdown');
+    front.cells.status.patch({ run_id: TARGET_B.run_id, target: TARGET_B });
+    pointer(label, 'pointerup');
+    pointer(label, 'click');
+    expect(front.spies.stop).not.toHaveBeenCalled();
+
+    stop.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    stop.click();
+    expect(front.spies.stop).toHaveBeenCalledExactlyOnceWith({ target: TARGET_B });
+    pointer(link, 'pointerdown');
+    front.cells.status.patch({ run_id: TARGET_A.run_id, target: TARGET_A });
+    pointer(link, 'pointerup');
+    pointer(link, 'click');
+    stop.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true }));
+    stop.click();
+    expect(front.spies.stop).toHaveBeenCalledTimes(1);
+    stop.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+    await userEvent.click(stop);
+    expect(front.spies.stop).toHaveBeenCalledTimes(2);
+    expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_A });
+  });
+
   it('keeps the original label press when pointerdown rebinds the button before mousedown', async () => {
     const front = fakeFront();
     front.cells.status.patch({

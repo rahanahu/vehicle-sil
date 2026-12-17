@@ -216,12 +216,16 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     }, 0);
   };
 
-  const capturePress = () => {
-    clearExpire();
+  const clearReleasedLabels = () => {
     for (const press of labelPresses(button)) {
       if (press.phase !== 'held') press.dispose();
     }
-    source = undefined;
+    if (source?.phase !== 'held') source = undefined;
+  };
+
+  const capturePress = () => {
+    clearExpire();
+    clearReleasedLabels();
     pin = capture();
   };
 
@@ -289,6 +293,9 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
   const onKeyUp = (ev: KeyboardEvent) => {
     if (!isActivationKey(ev.key)) return;
     if (!heldKeys.delete(ev.key)) return;
+    // Space can activate on keyup. A completed label click during the hold
+    // must not turn this key's click into an independent activation.
+    clearReleasedLabels();
     if (activePointerId === null && !mousePressed && heldKeys.size === 0) scheduleExpire();
   };
 
@@ -308,7 +315,8 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     const presses = labelPresses(button);
     // A non-pointer activation can follow a link-only click before the release
     // timer runs. It is independent and must not consume a pending pointer click.
-    const standalone = !ev.isTrusted || (ev instanceof PointerEvent && ev.pointerId === -1);
+    const standalone =
+      heldKeys.size === 0 && (ev instanceof PointerEvent ? ev.pointerId === -1 : !ev.isTrusted);
     if (standalone && (source?.phase === 'clicked' || presses.some((p) => p.phase === 'clicked'))) {
       if (alive() && !isDisabled()) onCommit(undefined);
       return;
